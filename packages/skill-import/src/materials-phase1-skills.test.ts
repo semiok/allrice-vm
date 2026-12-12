@@ -49,6 +49,7 @@ const volumeSchema = z.strictObject({
   role: z.enum(['env', 'data']),
   guestMount: z.string().regex(/^\/opt\/(?:science|refdata)\/[a-z0-9-]+$/u),
   mode: z.enum(['ro,nosuid,nodev', 'ro,noexec,nosuid,nodev']),
+  status: z.enum(['sealed', 'pending']),
 });
 
 const upstreamSchema = z.strictObject({

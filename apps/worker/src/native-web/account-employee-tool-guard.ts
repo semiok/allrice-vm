@@ -2627,6 +2627,8 @@ export function installAccountEmployeeToolGuard(
         shell ||
         access.ant ||
         exec.name === 'web_search' ||
+        exec.name === 'materials_project_query' ||
+        exec.name === 'present' ||
         vocational ||
         epoch !== undefined;
       const read = observed

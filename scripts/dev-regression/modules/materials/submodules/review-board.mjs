@@ -23,6 +23,25 @@ export async function run(ctx) {
       `HTTP ${listRes.status}`,
     );
 
+    const bundles = Array.isArray(listRes.json?.bundles)
+      ? listRes.json.bundles
+      : [];
+    const draftReceipts = Array.isArray(listRes.json?.draftReceipts)
+      ? listRes.json.draftReceipts
+      : [];
+    ctx.assert.ok(
+      Array.isArray(listRes.json?.bundles) &&
+        Array.isArray(listRes.json?.draftReceipts),
+      'GET science bundles must return bundles[] and draftReceipts[] arrays',
+      '{ bundles: [], draftReceipts: [] }',
+      JSON.stringify(listRes.json),
+    );
+    if (bundles.length === 0) {
+      t.skip(
+        `No seeded science bundles on employee (${draftReceipts.length} draft receipt(s)); skipping Review Board UI draft-backfill interaction instead of vacuous pass`,
+      );
+    }
+
     const { page } = await t.newPage({ width: 1440, height: 900 }, 'light');
     let submitCount = 0;
     let runCount = 0;
@@ -34,18 +53,48 @@ export async function run(ctx) {
     });
 
     await openWorkbench(page, ctx.env.webUrl);
-    const backfillBtn = page
-      .locator('button:has-text("填入对话让 Agent 修改")')
+    const reviewTab = page
+      .locator(
+        'button:has-text("科研评审板"), [role="tab"]:has-text("科研评审板"), button:has-text("评审板")',
+      )
       .first();
-    if (await backfillBtn.isVisible().catch(() => false)) {
-      await backfillBtn.click();
+    if (await reviewTab.isVisible().catch(() => false)) {
+      await reviewTab.click();
     }
+    const backfillBtn = page
+      .locator('button:has-text("填入对话草稿（零误发）")')
+      .first();
+    const visible = await backfillBtn.isVisible().catch(() => false);
+    if (!visible) {
+      t.skip(
+        'Review Board draft-backfill button（「填入对话草稿（零误发）」）not visible without an active bundle selection/annotation',
+      );
+    }
+    const disabled = await backfillBtn.isDisabled().catch(() => true);
+    if (disabled) {
+      t.skip(
+        'Review Board draft-backfill button（「填入对话草稿（零误发）」）is disabled because no annotations are checked',
+      );
+    }
+    await backfillBtn.click();
+    const composer = page
+      .locator('textarea, [contenteditable="true"][role="textbox"]')
+      .first();
+    const draftVal = await composer
+      .inputValue()
+      .catch(async () => composer.innerText());
+    ctx.assert.ok(
+      draftVal.trim().length > 0,
+      'Clicking 「填入对话草稿（零误发）」 must populate the composer draft',
+      'non-empty composer draft',
+      JSON.stringify(draftVal),
+    );
     ctx.assert.zeroRunSubmitted(
       { submitCount, runCount },
       'PR-2 science review board annotation backfill',
     );
     t.note(
-      'PR-2 science review board bundle API & draft-only backfill verified',
+      `PR-2 science review board bundle API (${bundles.length} bundle(s)) & draft-only backfill verified`,
     );
   });
 
@@ -69,15 +118,9 @@ export async function run(ctx) {
     const bundles = Array.isArray(listRes.json?.bundles)
       ? listRes.json.bundles
       : [];
+    let verifiedMultiVersionSeries = 0;
     for (const bundle of bundles) {
-      if (bundle.version === 2) {
-        ctx.assert.ok(
-          Boolean(bundle.parentVersionId ?? bundle.parent_version_id),
-          'v2 science bundle must keep immutable parent_version_id chain to v1',
-          'non-empty parentVersionId',
-          String(bundle.parentVersionId ?? bundle.parent_version_id),
-        );
-      } else if (bundle.latestVersion >= 2 && bundle.seriesId) {
+      if (bundle.latestVersion >= 2 && bundle.seriesId) {
         const seriesRes = await ctx.sandbox.apiFetch(
           `/api/v1/d-entry/employees/${encodeURIComponent(instanceId)}/science/bundles/${encodeURIComponent(bundle.seriesId)}${query}`,
           { headers: identityHeaders },
@@ -92,16 +135,17 @@ export async function run(ctx) {
           ? seriesRes.json.versions
           : [];
         const v2 = versions.find((v) => v.version === 2);
-        if (v2) {
-          ctx.assert.ok(
-            Boolean(v2.parentVersionId ?? v2.parent_version_id),
-            'v2 science bundle must keep immutable parent_version_id chain to v1',
-            'non-empty parentVersionId',
-            String(v2.parentVersionId ?? v2.parent_version_id),
-          );
-        }
+        ctx.assert.ok(
+          Boolean(v2 && (v2.parentVersionId ?? v2.parent_version_id)),
+          'v2 science bundle must keep immutable parent_version_id chain to v1',
+          'version 2 with non-empty parentVersionId',
+          JSON.stringify(v2 ?? null),
+        );
+        verifiedMultiVersionSeries += 1;
       }
     }
-    t.note(`PR-2 v1->v2 revision chain verified (${bundles.length} bundle(s))`);
+    t.note(
+      `PR-2 v1->v2 revision chain verified (${bundles.length} bundle(s), ${verifiedMultiVersionSeries} multi-version series checked)`,
+    );
   });
 }

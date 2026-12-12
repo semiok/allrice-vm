@@ -4,21 +4,19 @@ import {
 } from '../../../core/workbench-helpers.mjs';
 
 function extractWarningIds(receipt) {
-  const warnings = Array.isArray(receipt?.citationSummary?.warnings)
-    ? receipt.citationSummary.warnings
+  const items = Array.isArray(receipt?.citationSummary?.items)
+    ? receipt.citationSummary.items
     : [];
-  const ids = warnings
-    .map((item) =>
-      typeof item === 'string'
-        ? item
-        : typeof item?.id === 'string'
-          ? item.id
-          : typeof item?.warningId === 'string'
-            ? item.warningId
-            : null,
-    )
-    .filter(Boolean);
-  return ids.length > 0 ? ids : ['warn-probe-1'];
+  const unique = new Set();
+  for (const item of items) {
+    if (
+      typeof item?.warningId === 'string' &&
+      item.warningId.trim().length > 0
+    ) {
+      unique.add(item.warningId.trim());
+    }
+  }
+  return [...unique];
 }
 
 export async function run(ctx) {
@@ -56,6 +54,7 @@ export async function run(ctx) {
 
     const blocked = draftReceipts.find((r) => r.citationVerdict === 'blocked');
     if (blocked?.receiptId && blocked?.candidateDigest) {
+      const blockedWarningIds = extractWarningIds(blocked);
       const overrideBlocked = await ctx.sandbox.apiFetch(
         `${overrideBase}/${encodeURIComponent(blocked.receiptId)}/override`,
         {
@@ -64,7 +63,12 @@ export async function run(ctx) {
           body: JSON.stringify({
             workspaceId,
             candidateDigest: blocked.candidateDigest,
-            warningIds: extractWarningIds(blocked),
+            // ScienceGateOverrideInputSchema requires min(1) warningId before hitting
+            // receipt_blocked_unoverridable (403); pure blocked receipts may have no warn items.
+            warningIds:
+              blockedWarningIds.length > 0
+                ? blockedWarningIds
+                : ['blocked-override-attempt'],
             reason: 'attempt override on blocked fabricated DOI',
           }),
         },
@@ -79,6 +83,13 @@ export async function run(ctx) {
 
     const warn = draftReceipts.find((r) => r.citationVerdict === 'warn');
     if (warn?.receiptId && warn?.candidateDigest) {
+      const warnIds = extractWarningIds(warn);
+      ctx.assert.ok(
+        warnIds.length > 0,
+        'Warn draft receipt must carry warningId values in citationSummary.items',
+        'non-empty warningIds from citationSummary.items',
+        JSON.stringify(warn.citationSummary ?? null),
+      );
       const shortReason = await ctx.sandbox.apiFetch(
         `${overrideBase}/${encodeURIComponent(warn.receiptId)}/override`,
         {
@@ -87,7 +98,7 @@ export async function run(ctx) {
           body: JSON.stringify({
             workspaceId,
             candidateDigest: warn.candidateDigest,
-            warningIds: extractWarningIds(warn),
+            warningIds: warnIds,
             reason: '短',
           }),
         },

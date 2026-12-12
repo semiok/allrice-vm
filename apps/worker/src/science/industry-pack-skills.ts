@@ -7,6 +7,14 @@ import { z } from 'zod';
 
 const MAX_PACK_ASSET_BYTES = 900_000;
 const PACK_REL_DIR = 'skills/industry/materials-phase1';
+
+/**
+ * Compiled SHA-256 pin of skills/industry/materials-phase1/pack-manifest.json.
+ * Prevents synchronized disk drift or tampering of pack-manifest.json + SKILL.md.
+ */
+export const MATERIALS_SCIENCE_PACK_MANIFEST_SHA256 =
+  'sha256:ecd986d5eee5b3bf908534949de8a20abac82415479338d5023d5728b4cc2145' as const;
+
 const SAFE_RESOURCE_PATH =
   /^(?:references|assets|scripts)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/u;
 
@@ -171,6 +179,14 @@ function extractSkillBody(rawText: string, skillName: string): string {
   if (end <= 4) {
     throw new Error(`INDUSTRY_SKILL_FRONTMATTER_INVALID:${skillName}`);
   }
+  const frontmatter = normalized.slice(4, end);
+  const nameMatch = /^name:\s*(?:"([^"]+)"|'([^']+)'|([^\s#]+))\s*$/m.exec(
+    frontmatter,
+  );
+  const declaredName = nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3];
+  if (declaredName !== skillName) {
+    throw new Error(`INDUSTRY_SKILL_FRONTMATTER_NAME_MISMATCH:${skillName}`);
+  }
   const body = normalized.slice(end + 5).trim();
   if (!body) {
     throw new Error(`INDUSTRY_SKILL_BODY_EMPTY:${skillName}`);
@@ -203,6 +219,7 @@ async function verifyPackRootDirectory(
 
 async function loadVerifiedSkills(
   canonicalPackRoot: string,
+  expectedManifestChecksum: string | null,
   signal?: AbortSignal,
 ): Promise<readonly IndustrySkillEntry[]> {
   const manifestBytes = await readRegularFileStrictlyUnder(
@@ -210,6 +227,12 @@ async function loadVerifiedSkills(
     'pack-manifest.json',
     signal,
   );
+  if (
+    expectedManifestChecksum !== null &&
+    skillBytesChecksum(manifestBytes) !== expectedManifestChecksum
+  ) {
+    throw new Error('INDUSTRY_SKILL_MANIFEST_CHECKSUM_MISMATCH');
+  }
   const manifest = PackManifestSchema.parse(
     JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(manifestBytes)),
   );
@@ -312,25 +335,36 @@ async function loadVerifiedSkills(
  */
 export async function readMaterialsSciencePackSkills(
   signal: AbortSignal,
-  options?: { readonly packRoot?: string },
+  options?: {
+    readonly packRoot?: string;
+    readonly expectedManifestChecksum?: string | null;
+  },
 ): Promise<readonly IndustrySkillEntry[]> {
   signal.throwIfAborted();
   const resolvedRoot =
     options?.packRoot ?? (await resolveDefaultPackRoot(signal));
   const canonicalPackRoot = await verifyPackRootDirectory(resolvedRoot, signal);
+  const expectedManifestChecksum =
+    options?.expectedManifestChecksum === undefined
+      ? MATERIALS_SCIENCE_PACK_MANIFEST_SHA256
+      : options.expectedManifestChecksum;
+  const cacheKey = `${canonicalPackRoot}\0${expectedManifestChecksum ?? '*'}`;
 
-  let pending = cachedSkillsByRoot.get(canonicalPackRoot);
+  let pending = cachedSkillsByRoot.get(cacheKey);
   if (!pending) {
     // Do not bind the shared cache load promise to a single caller's signal:
     // if one caller cancels mid-load, another concurrent caller should still
     // get the verified pack (or trigger a fresh load if the load truly failed).
-    pending = loadVerifiedSkills(canonicalPackRoot).catch((error) => {
-      if (cachedSkillsByRoot.get(canonicalPackRoot) === pending) {
-        cachedSkillsByRoot.delete(canonicalPackRoot);
+    pending = loadVerifiedSkills(
+      canonicalPackRoot,
+      expectedManifestChecksum,
+    ).catch((error) => {
+      if (cachedSkillsByRoot.get(cacheKey) === pending) {
+        cachedSkillsByRoot.delete(cacheKey);
       }
       throw error;
     });
-    cachedSkillsByRoot.set(canonicalPackRoot, pending);
+    cachedSkillsByRoot.set(cacheKey, pending);
   }
   const skills = await pending;
   signal.throwIfAborted();

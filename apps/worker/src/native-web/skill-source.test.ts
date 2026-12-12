@@ -7,17 +7,18 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
   packState: { enabled: false } as { enabled: boolean },
   packStateError: undefined as Error | undefined,
+  packStateSpy: vi.fn(),
   readActiveOfficialSkills: vi.fn(async () => ({
     skills: [],
     managedNames: new Set<string>(),
     read: vi.fn(),
   })),
-  readDEntryWorkflowSkills: vi.fn(async () => []),
+  readDEntryWorkflowSkills: vi.fn(async () => [] as unknown[]),
   readOfficialSkillBody: vi.fn(async () => ''),
   requireCurrentWorkspaceWriteAuthority: vi.fn(async () => {}),
   requireDEntryNativeIdentity: vi.fn(),
   subscribeDEntrySkillChanges: vi.fn(),
-  personalListPins: vi.fn(async () => []),
+  personalListPins: vi.fn(async () => [] as unknown[]),
   personalReadPackage: vi.fn(),
   platformRows: [] as unknown[],
 }));
@@ -45,7 +46,8 @@ vi.mock('@allrice/database', async (original) => {
       mocks.requireCurrentWorkspaceWriteAuthority,
     requireDEntryNativeIdentity: mocks.requireDEntryNativeIdentity,
     subscribeDEntrySkillChanges: mocks.subscribeDEntrySkillChanges,
-    readEmployeeMaterialsSciencePackState: vi.fn(async () => {
+    readEmployeeMaterialsSciencePackState: vi.fn(async (...args: unknown[]) => {
+      mocks.packStateSpy(...args);
       if (mocks.packStateError) throw mocks.packStateError;
       return mocks.packState;
     }),
@@ -103,6 +105,10 @@ const vm = {
 beforeEach(() => {
   mocks.packState = { enabled: false };
   mocks.packStateError = undefined;
+  mocks.packStateSpy.mockReset();
+  mocks.personalListPins.mockReset().mockResolvedValue([]);
+  mocks.personalReadPackage.mockReset();
+  mocks.readDEntryWorkflowSkills.mockReset().mockResolvedValue([]);
   mocks.requireDEntryNativeIdentity.mockResolvedValue(identity);
   vm.assertCurrentBinding.mockReset().mockResolvedValue(undefined);
 });
@@ -156,7 +162,59 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
       entries: [],
     });
 
-    // 4. Transient PG error MUST reject (fail closed) rather than silently returning an empty catalog!
+    // 4. Colliding personal skill & workflow named "mat-ase-structures" must NOT erase enabled industry skills.
+    mocks.personalListPins.mockResolvedValue([{ id: 'pin-collision' }]);
+    mocks.personalReadPackage.mockResolvedValue({
+      definition: {
+        name: 'mat-ase-structures',
+        description: 'User personal colliding skill',
+        content: '# user colliding body',
+        invocation: { userInvocable: true, modelInvocable: true },
+      },
+      manifest: null,
+      employeeAuthored: false,
+    });
+    mocks.readDEntryWorkflowSkills.mockResolvedValue([
+      {
+        name: 'mat-pymatgen-analysis',
+        description: 'Colliding workflow skill',
+        revision: 'sha256:' + 'a'.repeat(64),
+        userInvocable: true,
+        modelInvocable: true,
+        content: '# workflow colliding body',
+      },
+    ]);
+    const collisionCatalog = await accountSource.read({ kind: 'list' }, signal);
+    expect(collisionCatalog.kind).toBe('catalog');
+    if (collisionCatalog.kind !== 'catalog') throw Error('Expected catalog');
+    expect(collisionCatalog.entries).toHaveLength(10);
+    expect(
+      collisionCatalog.entries.find((e) => e.name === 'mat-ase-structures')
+        ?.revision,
+    ).toBe(ase.revision);
+    expect(
+      mocks.packStateSpy.mock.calls.every(
+        (args) => args[3] instanceof AbortSignal,
+      ),
+    ).toBe(true);
+
+    // When pack is disabled, the personal skill with the same name is NOT blocked.
+    mocks.packState = { enabled: false };
+    mocks.readDEntryWorkflowSkills.mockResolvedValue([]);
+    const disabledWithPersonal = await accountSource.read(
+      { kind: 'list' },
+      signal,
+    );
+    expect(disabledWithPersonal.kind).toBe('catalog');
+    if (disabledWithPersonal.kind === 'catalog') {
+      expect(disabledWithPersonal.entries.map((e) => e.name)).toEqual([
+        'mat-ase-structures',
+      ]);
+    }
+    mocks.personalListPins.mockResolvedValue([]);
+
+    // 5. Transient PG error MUST reject (fail closed) rather than silently returning an empty catalog!
+    mocks.packState = { enabled: true };
     mocks.packStateError = new Error('transient pg read timeout');
     await expect(accountSource.read({ kind: 'list' }, signal)).rejects.toThrow(
       'transient pg read timeout',

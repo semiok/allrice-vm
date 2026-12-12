@@ -63,23 +63,74 @@ describe('science-pack contracts', () => {
     }
   });
 
-  it('aligns all 10 catalog skills with skills/industry/materials-phase1/pack-manifest.json', () => {
+  it('aligns all 10 catalog skills and sealed volume bindings with skills/industry/materials-phase1/pack-manifest.json', () => {
     SciencePackCatalogSchema.parse(materialsSciencePackRelease.catalog);
     const manifestPath = new URL(
       '../../../skills/industry/materials-phase1/pack-manifest.json',
       import.meta.url,
     );
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
-      skills: Array<{ id: string; name: string }>;
+      vm: {
+        readOnlyVolumes: Array<{
+          artifactId: string;
+          role: 'env' | 'data';
+          guestMount: string;
+          mode: string;
+          status: 'sealed' | 'pending';
+        }>;
+      };
+      skills: Array<{
+        id: string;
+        name: string;
+        requirements: { envArtifactId: string };
+      }>;
     };
+    const sealedVolumes = manifest.vm.readOnlyVolumes.filter(
+      (v) => v.status === 'sealed',
+    );
+    const pendingVolumes = manifest.vm.readOnlyVolumes.filter(
+      (v) => v.status === 'pending',
+    );
+    const pendingArtifactIds = new Set(pendingVolumes.map((v) => v.artifactId));
+
+    // Sealed volumes in pack-manifest.json must match the frozen contract volumes 1:1.
+    expect(
+      sealedVolumes.map(({ artifactId, role, guestMount, mode }) => ({
+        artifactId,
+        role,
+        guestMount,
+        mode,
+      })),
+    ).toEqual(
+      materialsSciencePackRelease.volumes.map(
+        ({ artifactId, role, guestMount, mountFlags }) => ({
+          artifactId,
+          role,
+          guestMount,
+          mode: mountFlags,
+        }),
+      ),
+    );
+    // Pending-transfer placeholders are tracked explicitly until sealed and rolled into a new releaseDigest.
+    expect([...pendingArtifactIds].sort()).toEqual([
+      'chem-eam',
+      'chem-lammps',
+      'chem-mlip-cpu',
+      'chem-qe',
+    ]);
+
     const manifestMap = new Map(
-      manifest.skills.map((skill) => [skill.name, skill.id]),
+      manifest.skills.map((skill) => [skill.name, skill]),
     );
     expect(materialsSciencePackRelease.catalog.skills).toHaveLength(
       manifest.skills.length,
     );
     for (const skill of materialsSciencePackRelease.catalog.skills) {
-      expect(manifestMap.get(skill.name)).toBe(skill.skillUuid);
+      const entry = manifestMap.get(skill.name);
+      expect(entry?.id).toBe(skill.skillUuid);
+      if (entry && !pendingArtifactIds.has(entry.requirements.envArtifactId)) {
+        expect(entry.requirements.envArtifactId).toBe(skill.envArtifactId);
+      }
     }
   });
 

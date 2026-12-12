@@ -46,7 +46,10 @@ import {
   run as runSkillsSmoke,
   verifyMaterialsPhase1Manifest,
 } from './modules/materials/submodules/skills-smoke.mjs';
-import { verifyLocalSciencePacks } from './modules/materials/submodules/vm-volumes.mjs';
+import {
+  SEALED_VOLUME_IMAGE_NAMES,
+  verifyLocalSciencePacks,
+} from './modules/materials/submodules/vm-volumes.mjs';
 import { run as runVocationalToggles } from './modules/vocational/submodules/toggles.mjs';
 
 const SUITE_ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -845,24 +848,52 @@ describe('materials.vm-volumes & materials.skills-smoke manifest verification', 
     fs.mkdirSync(path.join(dir, 'images'), { recursive: true });
     fs.mkdirSync(path.join(dir, 'manifests'), { recursive: true });
 
+    const sealedImages = Object.entries(SEALED_VOLUME_IMAGE_NAMES).map(
+      ([artifactId, name]) => ({
+        name,
+        kind: name.startsWith('materials-env-') ? 'env' : 'data',
+        artifactId,
+      }),
+    );
+    const extraImages = [
+      ...Array.from({ length: 5 }, (_, i) => ({
+        name: `materials-env-extra-${String(i).padStart(2, '0')}.ext4`,
+        kind: 'env',
+      })),
+      ...Array.from({ length: 5 }, (_, i) => ({
+        name: `materials-data-extra-${String(i).padStart(2, '0')}.ext4`,
+        kind: 'data',
+      })),
+    ];
+    const allSpecs = [...sealedImages, ...extraImages];
+    expect(allSpecs).toHaveLength(26);
+
     const images: Array<{ name: string; bytes: number; sha256: string }> = [];
     const fsckRows: Array<{
       name: string;
       bytes: number;
       size_match_m5: boolean;
     }> = [];
-    for (let i = 0; i < 26; i += 1) {
-      const kind = i < 11 ? 'env' : 'data';
-      const name = `materials-${kind}-fixture-${String(i).padStart(2, '0')}.ext4`;
-      const payload = Buffer.from(`ext4-fixture-${i}`);
+    for (let i = 0; i < allSpecs.length; i += 1) {
+      const spec = allSpecs[i]!;
+      const payload = Buffer.from(`ext4-fixture-${i}-${spec.name}`);
       const sha256 = String(i).padStart(64, 'a');
-      fs.writeFileSync(path.join(dir, 'images', name), payload);
+      fs.writeFileSync(path.join(dir, 'images', spec.name), payload);
       fs.writeFileSync(
-        path.join(dir, 'manifests', `${name}.json`),
-        JSON.stringify({ name, kind, bytes: payload.length, sha256 }),
+        path.join(dir, 'manifests', `${spec.name}.json`),
+        JSON.stringify({
+          name: spec.name,
+          kind: spec.kind,
+          bytes: payload.length,
+          sha256,
+        }),
       );
-      images.push({ name, bytes: payload.length, sha256 });
-      fsckRows.push({ name, bytes: payload.length, size_match_m5: true });
+      images.push({ name: spec.name, bytes: payload.length, sha256 });
+      fsckRows.push({
+        name: spec.name,
+        bytes: payload.length,
+        size_match_m5: true,
+      });
     }
     for (let j = 0; j < 1154; j += 1) {
       fs.writeFileSync(
@@ -891,7 +922,74 @@ describe('materials.vm-volumes & materials.skills-smoke manifest verification', 
     expect(ok.summary?.envCount).toBe(11);
     expect(ok.summary?.dataCount).toBe(15);
     expect(ok.summary?.fsckVerified).toBe(true);
-    expect(ok.summary?.policyChecked).toBeGreaterThanOrEqual(20);
+    expect(ok.summary?.policyChecked).toBe(20);
+    expect(ok.summary?.sealedArtifactsVerified).toBe(16);
+    expect([...(ok.summary?.pendingArtifacts ?? [])].sort()).toEqual([
+      'chem-eam',
+      'chem-lammps',
+      'chem-mlip-cpu',
+      'chem-qe',
+    ]);
+
+    // Missing explicit packManifestPath -> must fail closed (never silently skipped).
+    const missingManifest = verifyLocalSciencePacks(dir, {
+      packManifestPath: path.join(dir, 'nonexistent-pack-manifest.json'),
+    });
+    expect(missingManifest.ok).toBe(false);
+    expect(
+      missingManifest.errors.some((e) => e.includes('Pack manifest not found')),
+    ).toBe(true);
+
+    // Replace one sealed image with an unmapped dummy image (still 26 total) -> must fail closed!
+    const missingSealedDir = makeTempDir('dev-reg-missing-sealed-');
+    fs.cpSync(dir, missingSealedDir, { recursive: true });
+    const dummyName = 'materials-env-dummy-replacement.ext4';
+    const replacedName = SEALED_VOLUME_IMAGE_NAMES['materials-crystal'];
+    fs.renameSync(
+      path.join(missingSealedDir, 'images', replacedName),
+      path.join(missingSealedDir, 'images', dummyName),
+    );
+    const oldManifest = JSON.parse(
+      fs.readFileSync(
+        path.join(missingSealedDir, 'manifests', `${replacedName}.json`),
+        'utf8',
+      ),
+    );
+    fs.writeFileSync(
+      path.join(missingSealedDir, 'manifests', `${dummyName}.json`),
+      JSON.stringify({ ...oldManifest, name: dummyName }),
+    );
+    fs.writeFileSync(
+      path.join(missingSealedDir, 'M5-COPY-MANIFEST.json'),
+      JSON.stringify({
+        copied_at: '2026-12-11T04:57:03Z',
+        count: 26,
+        images: images.map((img) =>
+          img.name === replacedName ? { ...img, name: dummyName } : img,
+        ),
+      }),
+    );
+    fs.writeFileSync(
+      path.join(missingSealedDir, 'M1-E2FSCK.json'),
+      JSON.stringify({
+        count: 26,
+        total_gb: 90.37,
+        rows: fsckRows.map((row) =>
+          row.name === replacedName ? { ...row, name: dummyName } : row,
+        ),
+      }),
+    );
+    const missingSealed = verifyLocalSciencePacks(missingSealedDir, {
+      packManifestPath,
+    });
+    expect(missingSealed.ok).toBe(false);
+    expect(
+      missingSealed.errors.some((e) =>
+        e.includes(
+          'Sealed readOnlyVolume "materials-crystal" requires missing',
+        ),
+      ),
+    ).toBe(true);
 
     // Tamper 1 image size -> must fail-closed.
     fs.appendFileSync(path.join(dir, 'images', images[0]!.name), 'extra');
@@ -1795,10 +1893,10 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
 
   it('aligns materials submodules (admin-install, capability-toggle, citation-l1, review-board, skills-smoke) with strict Dev API contracts', async () => {
     const orgId = '11111111-1111-4111-8111-111111111111';
-    const cpOrgId = '99999999-9999-4999-8999-999999999999';
     const wsId = '22222222-2222-4222-8222-222222222222';
     const viewerId = '33333333-3333-4333-8333-333333333333';
     const empId = '44444444-4444-4444-8444-444444444444';
+    const peerEmpId = '88888888-8888-4888-8888-888888888888';
     const seriesId = '55555555-5555-4555-8555-555555555555';
     const blockedReceiptId = '66666666-6666-4666-8666-666666666666';
     const warnReceiptId = '77777777-7777-4777-8777-777777777777';
@@ -1806,6 +1904,8 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
 
     let packRevision = 0;
     let packEnabled = false;
+    let primaryOptedOut = false;
+    let orgPagesFetched = 0;
     const empToggleBodies: Record<string, unknown>[] = [];
     const overrideCalls: Array<{
       receiptId: string;
@@ -1827,6 +1927,7 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
           JSON.stringify({
             instances: [
               { id: empId, kind: 'general', profile: { name: '小 A' } },
+              { id: peerEmpId, kind: 'general', profile: { name: '小 B' } },
             ],
           }),
         );
@@ -1836,41 +1937,40 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
         reqUrl.pathname === '/api/v1/admin/organizations' &&
         method === 'GET'
       ) {
+        // Mirror real listManagedOrganizations: excludes slug='allrice-platform', paginates via ?after=
+        orgPagesFetched += 1;
+        const after = reqUrl.searchParams.get('after');
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            organizations: [
-              {
-                id: cpOrgId,
-                name: 'allrice-platform',
-                slug: 'allrice-platform',
-              },
-              {
-                id: orgId,
-                name: 'regression-fixed-slot-1',
-                slug: 'regression-slot-1',
-              },
-            ],
-          }),
-        );
+        if (!after) {
+          res.end(
+            JSON.stringify({
+              organizations: [
+                {
+                  id: orgId,
+                  name: 'regression-fixed-slot-1',
+                  slug: 'regression-slot-1',
+                },
+              ],
+              nextCursor: 'cursor-page-2',
+            }),
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              organizations: [],
+              nextCursor: null,
+            }),
+          );
+        }
         return;
       }
       if (
-        reqUrl.pathname === `/api/v1/admin/tenants/${cpOrgId}/industry-packs`
+        reqUrl.pathname ===
+        '/api/v1/admin/tenants/allrice-platform/industry-packs'
       ) {
-        res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            organizationId: cpOrgId,
-            packs: [
-              {
-                packId: 'allrice.materials-science',
-                enabled: false,
-                revision: 0,
-              },
-            ],
-          }),
-        );
+        // Mirror real UuidSchema.parse(organizationId) -> HTTP 400 VALIDATION_FAILED
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'VALIDATION_FAILED' }));
         return;
       }
       if (reqUrl.pathname === `/api/v1/admin/tenants/${orgId}/industry-packs`) {
@@ -1945,6 +2045,24 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
               {
                 packId: 'allrice.materials-science',
                 revision: packRevision,
+                employees: [
+                  {
+                    instanceId: empId,
+                    enabled: !primaryOptedOut,
+                    optedOut: primaryOptedOut,
+                    bindingRevision: primaryOptedOut ? 1 : null,
+                    revokedAt: primaryOptedOut
+                      ? '2026-12-12T00:00:00.000Z'
+                      : null,
+                  },
+                  {
+                    instanceId: peerEmpId,
+                    enabled: true,
+                    optedOut: false,
+                    bindingRevision: null,
+                    revokedAt: null,
+                  },
+                ],
                 catalog: {
                   skills: [
                     'mat-ase-structures',
@@ -1981,6 +2099,7 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
           res.end(JSON.stringify({ code: 'VALIDATION_FAILED' }));
           return;
         }
+        primaryOptedOut = body.enabled === false;
         empToggleBodies.push(body);
         res.writeHead(200, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ ok: true }));
@@ -2008,13 +2127,39 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
                 receiptId: blockedReceiptId,
                 candidateDigest: digest,
                 citationVerdict: 'blocked',
-                citationSummary: { warnings: [{ id: 'blocked-1' }] },
+                // Exact ScienceCitationSummaryViewSchema shape (items[], NOT warnings[])!
+                citationSummary: {
+                  total: 1,
+                  verified: 0,
+                  warn: 0,
+                  blocked: 1,
+                  items: [
+                    {
+                      doi: '10.1000/retracted-probe',
+                      verdict: 'blocked_retracted',
+                      source: 'retraction-watch',
+                    },
+                  ],
+                },
               },
               {
                 receiptId: warnReceiptId,
                 candidateDigest: digest,
                 citationVerdict: 'warn',
-                citationSummary: { warnings: [{ id: 'warn-1' }] },
+                citationSummary: {
+                  total: 1,
+                  verified: 0,
+                  warn: 1,
+                  blocked: 0,
+                  items: [
+                    {
+                      doi: '10.1000/unverified-probe',
+                      verdict: 'warn_unverified',
+                      source: 'crossref-offline',
+                      warningId: 'warn-item-real-1',
+                    },
+                  ],
+                },
               },
             ],
           }),
@@ -2113,17 +2258,35 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
       };
     }
 
+    let composerDraft = '';
+    let backfillClicked = false;
     const fakePage = {
       on: () => {},
       goto: async () => ({ status: () => 200 }),
       waitForFunction: async () => {},
       waitForLoadState: async () => {},
-      evaluate: async () => ({ switches: 0 }),
-      locator: () => ({
+      evaluate: async () => ({
+        summaryFound: true,
+        pickerFound: true,
+        switchesOutsidePicker: 0,
+        missingGroups: [],
+        groupSwitches: 0,
+      }),
+      locator: (selector: string) => ({
         first: () => ({
           waitFor: async () => {},
-          click: async () => {},
-          isVisible: async () => false,
+          click: async () => {
+            if (selector.includes('填入对话草稿（零误发）')) {
+              backfillClicked = true;
+              composerDraft = '请根据评审板批注修订图 1 的纵轴单位';
+            }
+          },
+          isVisible: async () =>
+            selector.includes('填入对话草稿（零误发）') ||
+            selector.includes('评审板'),
+          isDisabled: async () => false,
+          inputValue: async () => composerDraft,
+          innerText: async () => composerDraft,
         }),
       }),
     };
@@ -2189,6 +2352,9 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
 
     expect(packEnabled).toBe(true);
     expect(packRevision).toBe(1);
+    expect(orgPagesFetched).toBe(2);
+    expect(primaryOptedOut).toBe(false);
+    expect(backfillClicked).toBe(true);
     expect(empToggleBodies.map((b) => b.enabled)).toEqual([false, true]);
     expect(overrideCalls).toHaveLength(2);
     expect(overrideCalls[0]).toMatchObject({
@@ -2198,6 +2364,9 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     expect(overrideCalls[1]).toMatchObject({
       receiptId: warnReceiptId,
       empHeader: empId,
+      body: expect.objectContaining({
+        warningIds: ['warn-item-real-1'],
+      }),
     });
     expect(ran).toContain('materials-admin-enable-and-member-403');
     expect(ran).toContain('materials-default-opt-out-and-six-readonly-cards');

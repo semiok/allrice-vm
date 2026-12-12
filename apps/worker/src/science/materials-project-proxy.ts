@@ -219,37 +219,51 @@ export function buildMaterialsProjectUpstreamUrl(
   return url;
 }
 
+const ALLOWED_WIRE_MATERIALS_PROJECT_KEYS = new Set([
+  'adapterId',
+  'sessionId',
+  'ticket',
+  'endpoint',
+  'materialIds',
+  'formula',
+  'elements',
+  'fields',
+  'limit',
+]);
+
 function normalizeRawMaterialsProjectRequest(raw: unknown): unknown {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return raw;
   }
-  const normalized = { ...(raw as Record<string, unknown>) };
-  for (const key of ['materialIds', 'elements', 'fields'] as const) {
-    if (!Object.hasOwn(normalized, key)) continue;
-    const val = normalized[key];
-    if (
-      val === undefined ||
-      val === null ||
-      (Array.isArray(val) && val.length === 0)
-    ) {
-      delete normalized[key];
+  const source = raw as Record<string, unknown>;
+  const normalized = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.getOwnPropertyNames(source)) {
+    if (!ALLOWED_WIRE_MATERIALS_PROJECT_KEYS.has(key)) {
+      throw new EgressError('DENIED');
     }
-  }
-  if (Object.hasOwn(normalized, 'formula')) {
-    const formula = normalized.formula;
-    if (
-      formula === undefined ||
-      formula === null ||
-      (typeof formula === 'string' && formula.trim().length === 0)
-    ) {
-      delete normalized.formula;
+    const val = source[key];
+    if (key === 'materialIds' || key === 'elements' || key === 'fields') {
+      if (
+        val === undefined ||
+        val === null ||
+        (Array.isArray(val) && val.length === 0)
+      ) {
+        continue;
+      }
+    } else if (key === 'formula') {
+      if (
+        val === undefined ||
+        val === null ||
+        (typeof val === 'string' && val.trim().length === 0)
+      ) {
+        continue;
+      }
+    } else if (key === 'limit') {
+      if (val === undefined || val === null) {
+        continue;
+      }
     }
-  }
-  if (
-    Object.hasOwn(normalized, 'limit') &&
-    (normalized.limit === undefined || normalized.limit === null)
-  ) {
-    delete normalized.limit;
+    normalized[key] = val;
   }
   return normalized;
 }

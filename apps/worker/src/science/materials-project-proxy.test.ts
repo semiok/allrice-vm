@@ -957,8 +957,21 @@ describe('materials-project-proxy', () => {
       ).rejects.toMatchObject({ code: 'DENIED' });
     }
 
-    // 4. Guest observeScienceProxyCalls strips empty optional arrays/blank formula before wire send
-    //    AND prevents query keys from clobbering protocol metadata (adapterId/sessionId/ticket/endpoint).
+    // Own "__proto__" key in raw JSON wire payload must be rejected by Host (not silently dropped).
+    const protoRawJson = `{"__proto__":{"polluted":true},"adapterId":"${adapterId}","sessionId":"sess-proto","ticket":"${randomUUID()}","endpoint":"materials/summary","formula":"Si"}`;
+    const protoReq = Object.assign(Readable.from([Buffer.from(protoRawJson)]), {
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(protoRawJson)),
+      },
+    }) as unknown as IncomingMessage;
+    await expect(
+      readGuestMaterialsProjectRequest(protoReq, new AbortController().signal),
+    ).rejects.toMatchObject({ code: 'DENIED' });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    // 4. Guest observeScienceProxyCalls strips empty optional arrays/blank formula before wire send,
+    //    rejects unknown/spoofed/__proto__ keys and empty selectors with actionable S3 hints (0 Host calls).
     const capturedBodies: Record<string, unknown>[] = [];
     const registered: {
       name: string;
@@ -1026,6 +1039,7 @@ describe('materials-project-proxy', () => {
       },
     );
     try {
+      // Valid real-world payload with empty elements / blank formula passes cleanly.
       await registered[0]!.execute(
         {
           endpoint: 'materials/summary',
@@ -1034,9 +1048,6 @@ describe('materials-project-proxy', () => {
           elements: [],
           fields: ['material_id'],
           limit: 1,
-          // Attempted metadata spoof in args must be overwritten by trusted values
-          adapterId: 'f'.repeat(64),
-          sessionId: 'forged-session',
         },
         { session: { id: sessionId }, callId: 'tool-mp-norm-1' },
       );
@@ -1051,6 +1062,58 @@ describe('materials-project-proxy', () => {
       });
       expect(Object.hasOwn(capturedBodies[0]!, 'elements')).toBe(false);
       expect(Object.hasOwn(capturedBodies[0]!, 'formula')).toBe(false);
+
+      // Metadata spoof keys, own "__proto__", empty selectors, and invalid limit are rejected
+      // on Guest with actionable S3 hints and ZERO extra Host requests.
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            materialIds: ['mp-149'],
+            adapterId: 'f'.repeat(64),
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-spoof' },
+        ),
+      ).rejects.toThrow(
+        /Invalid Materials Project query parameter "adapterId"/,
+      );
+
+      const protoArgs = JSON.parse(
+        '{"endpoint":"materials/summary","formula":"Si","__proto__":{"polluted":true}}',
+      ) as Record<string, unknown>;
+      await expect(
+        registered[0]!.execute(protoArgs, {
+          session: { id: sessionId },
+          callId: 'tool-mp-proto',
+        }),
+      ).rejects.toThrow(
+        /Invalid Materials Project query parameter "__proto__"/,
+      );
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            formula: '   ',
+            elements: [],
+            materialIds: [],
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-empty-selectors' },
+        ),
+      ).rejects.toThrow(/at least one non-empty selector/);
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            formula: 'Si',
+            limit: 500,
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-limit' },
+        ),
+      ).rejects.toThrow(/parameter "limit"/);
+
+      expect(capturedBodies).toHaveLength(1);
     } finally {
       guest.dispose();
     }

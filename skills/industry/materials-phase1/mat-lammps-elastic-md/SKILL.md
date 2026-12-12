@@ -30,7 +30,7 @@ metadata:
   - 4.2 正式挂载点：`/opt/science/chem-lammps/bin/lmp`（预装 LAMMPS `stable_22Jul2025` 及 Python 驱动接口）。
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lmp`（或同名 `lammps`）。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/refdata/chem-eam`（已封签 EAM/EAM-FS/EAM-alloy 金属势文件，如 `Al99.eam.alloy`、`Al_mm.eam.fs`、`Al_jnp.eam`）与 `/opt/refdata/materials-reference`。
+  - 4.2 正式挂载点：`/opt/refdata/chem-eam`（已封签 EAM/EAM-FS/EAM-alloy 金属势文件，如 `Al99.eam.alloy`、`Al_mm.eam.fs`、`Al_jnp.eam`）与 `/opt/refdata/materials-reference`（若未挂载 `/opt/science/chem-lammps` 或 `/opt/refdata/chem-eam`，须向用户说明待传输对应环境/数据盘，严禁捏造模拟结果）。
   - 所有轨迹 `dump`、日志与 `restart` 文件均写入任务可写目录，绝不写入 `/opt/refdata/`。
 - **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
 

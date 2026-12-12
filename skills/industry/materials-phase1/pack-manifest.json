@@ -13,121 +13,141 @@
         "artifactId": "materials-crystal",
         "role": "env",
         "guestMount": "/opt/science/materials-crystal",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-phase1-native",
         "role": "env",
         "guestMount": "/opt/science/materials-phase1-native",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-characterization-env",
         "role": "env",
         "guestMount": "/opt/science/materials-characterization-env",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-phase-equilibrium",
         "role": "env",
         "guestMount": "/opt/science/materials-phase-equilibrium",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-cod-query",
         "role": "env",
         "guestMount": "/opt/science/materials-cod-query",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-mattersim",
         "role": "env",
         "guestMount": "/opt/science/materials-mattersim",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "chem-qe",
         "role": "env",
         "guestMount": "/opt/science/chem-qe",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "pending"
       },
       {
         "artifactId": "chem-lammps",
         "role": "env",
         "guestMount": "/opt/science/chem-lammps",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "pending"
       },
       {
         "artifactId": "chem-mlip-cpu",
         "role": "env",
         "guestMount": "/opt/science/chem-mlip-cpu",
-        "mode": "ro,nosuid,nodev"
+        "mode": "ro,nosuid,nodev",
+        "status": "pending"
       },
       {
         "artifactId": "materials-reference",
         "role": "data",
         "guestMount": "/opt/refdata/materials-reference",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-cod",
         "role": "data",
         "guestMount": "/opt/refdata/materials-cod",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-phase1-models",
         "role": "data",
         "guestMount": "/opt/refdata/materials-phase1-models",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-tdb",
         "role": "data",
         "guestMount": "/opt/refdata/materials-tdb",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-oqmd",
         "role": "data",
         "guestMount": "/opt/refdata/materials-oqmd",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-alexandria",
         "role": "data",
         "guestMount": "/opt/refdata/materials-alexandria",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-powder-xrd",
         "role": "data",
         "guestMount": "/opt/refdata/materials-powder-xrd",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-raman-sers",
         "role": "data",
         "guestMount": "/opt/refdata/materials-raman-sers",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-eis-example",
         "role": "data",
         "guestMount": "/opt/refdata/materials-eis-example",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "materials-characterization",
         "role": "data",
         "guestMount": "/opt/refdata/materials-characterization",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "sealed"
       },
       {
         "artifactId": "chem-eam",
         "role": "data",
         "guestMount": "/opt/refdata/chem-eam",
-        "mode": "ro,noexec,nosuid,nodev"
+        "mode": "ro,noexec,nosuid,nodev",
+        "status": "pending"
       }
     ]
   },
@@ -386,8 +406,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-lammps-elastic-md",
-      "sourceChecksum": "sha256:3ab8397b18d56f470ee639e1839a2b2d8ddf56141c675bde82a437aa344559ac",
-      "contentChecksum": "sha256:f7b0cc29e404cbc486209471aaf75b8aff00b24d2cf079503298211e225bfb9d",
+      "sourceChecksum": "sha256:c94c8a2134f92d704aafbbe872044092baefa3c39c00ebe0169d4d71c1e338ec",
+      "contentChecksum": "sha256:2ee9e3473cfd485c774f3fdf0b771399840cd801b0f8b500c8b2f1e901ec4883",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",

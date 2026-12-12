@@ -311,7 +311,75 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
       readMaterialsSciencePackSkills(signal, { packRoot: hardlinkDir }),
     ).rejects.toThrow('INDUSTRY_SKILL_FILE_UNSAFE');
 
-    // 7. Path traversal in manifest resources -> rejected by Zod schema
+    // 7. Synchronized tamper of BOTH pack-manifest.json and SKILL.md -> rejected by compiled manifest SHA-256 pin!
+    const syncTamperDir = await copyPackToTemp();
+    const syncManifestPath = join(syncTamperDir, 'pack-manifest.json');
+    const syncSkillPath = join(syncTamperDir, 'mat-ase-structures/SKILL.md');
+    const syncManifest = JSON.parse(
+      await readFile(syncManifestPath, 'utf8'),
+    ) as {
+      skills: Array<{
+        name: string;
+        sourceChecksum: string;
+        contentChecksum: string;
+        resources: Array<{ path: string }>;
+      }>;
+    };
+    const forgedSkill = originalSkill + '\n# synchronized forge\n';
+    await writeFile(syncSkillPath, forgedSkill, 'utf8');
+    const aseEntry = syncManifest.skills.find(
+      (s) => s.name === 'mat-ase-structures',
+    )!;
+    const { skillBytesChecksum } = await import('@allrice/database');
+    aseEntry.sourceChecksum = skillBytesChecksum(forgedSkill);
+    const forgedBody = forgedSkill
+      .replaceAll('\r\n', '\n')
+      .slice(forgedSkill.replaceAll('\r\n', '\n').indexOf('\n---\n', 4) + 5)
+      .trim();
+    aseEntry.contentChecksum = skillBytesChecksum(forgedBody);
+    await writeFile(
+      syncManifestPath,
+      JSON.stringify(syncManifest, null, 2),
+      'utf8',
+    );
+    await expect(
+      readMaterialsSciencePackSkills(signal, { packRoot: syncTamperDir }),
+    ).rejects.toThrow('INDUSTRY_SKILL_MANIFEST_CHECKSUM_MISMATCH');
+
+    // 8. Frontmatter name mismatch -> rejected even if manifest checksum pin is disabled
+    const badFrontmatterDir = await copyPackToTemp();
+    const badFmManifestPath = join(badFrontmatterDir, 'pack-manifest.json');
+    const badFmSkillPath = join(
+      badFrontmatterDir,
+      'mat-ase-structures/SKILL.md',
+    );
+    const badFmText = originalSkill.replace(
+      'name: mat-ase-structures',
+      'name: mat-impostor',
+    );
+    await writeFile(badFmSkillPath, badFmText, 'utf8');
+    const badFmManifest = JSON.parse(
+      await readFile(badFmManifestPath, 'utf8'),
+    ) as typeof syncManifest;
+    const badFmEntry = badFmManifest.skills.find(
+      (s) => s.name === 'mat-ase-structures',
+    )!;
+    badFmEntry.sourceChecksum = skillBytesChecksum(badFmText);
+    await writeFile(
+      badFmManifestPath,
+      JSON.stringify(badFmManifest, null, 2),
+      'utf8',
+    );
+    await expect(
+      readMaterialsSciencePackSkills(signal, {
+        packRoot: badFrontmatterDir,
+        expectedManifestChecksum: null,
+      }),
+    ).rejects.toThrow(
+      'INDUSTRY_SKILL_FRONTMATTER_NAME_MISMATCH:mat-ase-structures',
+    );
+
+    // 9. Path traversal in manifest resources -> rejected by Zod schema even without manifest hash pin
     const traversalDir = await copyPackToTemp();
     const manifestPath = join(traversalDir, 'pack-manifest.json');
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
@@ -320,10 +388,13 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
     manifest.skills[0]!.resources[0]!.path = 'references/../../etc/passwd';
     await writeFile(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
     await expect(
-      readMaterialsSciencePackSkills(signal, { packRoot: traversalDir }),
+      readMaterialsSciencePackSkills(signal, {
+        packRoot: traversalDir,
+        expectedManifestChecksum: null,
+      }),
     ).rejects.toThrow();
 
-    // 8. Non-existent directory -> fails cleanly
+    // 10. Non-existent directory -> fails cleanly
     const missingDir = join(traversalDir, 'nonexistent');
     await mkdir(join(traversalDir, 'empty'), { recursive: true });
     await expect(

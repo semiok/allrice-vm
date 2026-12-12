@@ -1802,37 +1802,91 @@ export function observeScienceProxyCalls(
     if (active.aborted) {
       throw new Error('Materials Project proxy request aborted');
     }
-    const normalizedQuery = {};
-    if (query && typeof query === 'object' && !Array.isArray(query)) {
-      for (const [key, value] of Object.entries(query)) {
+    const ALLOWED_QUERY_KEYS = new Set([
+      'materialIds',
+      'formula',
+      'elements',
+      'fields',
+      'limit',
+    ]);
+    const normalizedQuery = Object.create(null);
+    if (query !== undefined) {
+      if (!query || typeof query !== 'object' || Array.isArray(query)) {
+        throw new Error(
+          'Invalid Materials Project query: expected an object with optional selectors (materialIds, formula, elements, fields, limit).',
+        );
+      }
+      for (const key of Object.getOwnPropertyNames(query)) {
+        if (!ALLOWED_QUERY_KEYS.has(key)) {
+          throw new Error(
+            `Invalid Materials Project query parameter "${key}". Allowed parameters: endpoint, materialIds, formula, elements, fields, limit.`,
+          );
+        }
+        const value = query[key];
         if (value === undefined) continue;
-        if (
-          (key === 'materialIds' || key === 'elements' || key === 'fields') &&
-          (value === null || (Array.isArray(value) && value.length === 0))
-        ) {
+        if (key === 'materialIds' || key === 'elements' || key === 'fields') {
+          if (value === null || (Array.isArray(value) && value.length === 0)) {
+            continue;
+          }
+          const maxItems =
+            key === 'materialIds' ? 20 : key === 'elements' ? 8 : 25;
+          if (
+            !Array.isArray(value) ||
+            value.length > maxItems ||
+            value.some(
+              (item) => typeof item !== 'string' || item.trim().length === 0,
+            )
+          ) {
+            throw new Error(
+              `Invalid Materials Project query parameter "${key}": expected 1 to ${maxItems} non-empty strings.`,
+            );
+          }
+          normalizedQuery[key] = value;
           continue;
         }
-        if (
-          key === 'formula' &&
-          (value === null ||
-            (typeof value === 'string' && value.trim().length === 0))
-        ) {
+        if (key === 'formula') {
+          if (
+            value === null ||
+            (typeof value === 'string' && value.trim().length === 0)
+          ) {
+            continue;
+          }
+          if (typeof value !== 'string' || value.length > 64) {
+            throw new Error(
+              'Invalid Materials Project query parameter "formula": expected a non-empty string of at most 64 characters.',
+            );
+          }
+          normalizedQuery[key] = value;
           continue;
         }
-        if (key === 'limit' && value === null) {
-          continue;
+        if (key === 'limit') {
+          if (value === null) continue;
+          if (!Number.isSafeInteger(value) || value < 1 || value > 50) {
+            throw new Error(
+              'Invalid Materials Project query parameter "limit": expected an integer between 1 and 50.',
+            );
+          }
+          normalizedQuery[key] = value;
         }
-        normalizedQuery[key] = value;
       }
     }
+    if (
+      !normalizedQuery.materialIds &&
+      !normalizedQuery.formula &&
+      !normalizedQuery.elements
+    ) {
+      throw new Error(
+        'Invalid Materials Project query: provide at least one non-empty selector (materialIds, formula, or elements).',
+      );
+    }
     const ticket = randomUUID();
-    const body = JSON.stringify({
-      ...normalizedQuery,
+    const wirePayload = Object.assign(Object.create(null), normalizedQuery, {
       adapterId,
       sessionId,
       ticket,
       endpoint,
     });
+    const body = JSON.stringify(wirePayload);
     if (body.includes(capability)) {
       throw new Error('Materials Project query contains a host credential');
     }
@@ -1914,7 +1968,7 @@ export function observeScienceProxyCalls(
     disposeTool = scope.tools.register({
       name: 'materials_project_query',
       description:
-        'Query the host-proxied Materials Project API without exposing MP_API_KEY in the sandbox. When MP_API_KEY is unconfigured, returns offline COD/OQMD/Alexandria fallback guidance.',
+        'Query the host-proxied Materials Project API without exposing MP_API_KEY in the sandbox. Provide at least one non-empty selector (materialIds, formula, or elements); empty optional arrays/strings are omitted. When MP_API_KEY is unconfigured, returns offline COD/OQMD/Alexandria fallback guidance.',
       timeoutMs: 15_000,
       parameters: {
         type: 'object',
@@ -1927,18 +1981,18 @@ export function observeScienceProxyCalls(
           },
           materialIds: {
             type: 'array',
-            items: { type: 'string' },
+            items: { type: 'string', minLength: 1 },
             maxItems: 20,
           },
           formula: { type: 'string', maxLength: 64 },
           elements: {
             type: 'array',
-            items: { type: 'string' },
+            items: { type: 'string', minLength: 1 },
             maxItems: 8,
           },
           fields: {
             type: 'array',
-            items: { type: 'string' },
+            items: { type: 'string', minLength: 1 },
             maxItems: 25,
           },
           limit: { type: 'integer', minimum: 1, maximum: 50 },

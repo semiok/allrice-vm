@@ -484,7 +484,9 @@ export async function readEmployeeMaterialsSciencePackState(
   },
   sql: Sql = getDatabase(),
   lockForWrite = false,
+  signal?: AbortSignal,
 ): Promise<EmployeeMaterialsSciencePackState> {
+  signal?.throwIfAborted();
   const organizationId = UuidSchema.parse(scope.organizationId).toLowerCase();
   const workspaceId = UuidSchema.parse(scope.workspaceId).toLowerCase();
   const ownerId = UuidSchema.parse(scope.ownerId).toLowerCase();
@@ -500,10 +502,26 @@ export async function readEmployeeMaterialsSciencePackState(
     revoked_at: Date | null;
   };
 
+  async function runAbortable<T>(
+    query: Promise<T> & { cancel?: () => void },
+  ): Promise<T> {
+    if (!signal) return query;
+    signal.throwIfAborted();
+    const onAbort = () => query.cancel?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      const result = await query;
+      signal.throwIfAborted();
+      return result;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   let row: Row | undefined;
   if (lockForWrite) {
     // Follows global lock order: org_industry_packs FOR SHARE -> employee_module_bindings FOR SHARE.
-    const [pack] = await sql<
+    const [pack] = await runAbortable(sql<
       {
         pack_version: string;
         release_digest: string;
@@ -516,9 +534,9 @@ export async function readEmployeeMaterialsSciencePackState(
       where organization_id = ${organizationId}
         and pack_id = ${MATERIALS_SCIENCE_PACK_ID}
         and enabled = true
-      for share`;
+      for share`);
     if (!pack) return { enabled: false };
-    const [binding] = await sql<{ revoked_at: Date | null }[]>`
+    const [binding] = await runAbortable(sql<{ revoked_at: Date | null }[]>`
       select revoked_at
       from allrice_employee_module_bindings
       where organization_id = ${organizationId}
@@ -526,10 +544,10 @@ export async function readEmployeeMaterialsSciencePackState(
         and owner_id = ${ownerId}
         and instance_id = ${employeeInstanceId}
         and module_id = ${MATERIALS_SCIENCE_PACK_ID}
-      for share`;
+      for share`);
     row = { ...pack, revoked_at: binding?.revoked_at ?? null };
   } else {
-    const [joined] = await sql<Row[]>`
+    const [joined] = await runAbortable(sql<Row[]>`
       select
         p.pack_version,
         p.release_digest,
@@ -545,7 +563,7 @@ export async function readEmployeeMaterialsSciencePackState(
         and b.module_id = p.pack_id
       where p.organization_id = ${organizationId}
         and p.pack_id = ${MATERIALS_SCIENCE_PACK_ID}
-        and p.enabled = true`;
+        and p.enabled = true`);
     row = joined;
   }
 

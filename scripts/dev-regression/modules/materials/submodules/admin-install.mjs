@@ -1,8 +1,7 @@
 import { assertSafeOrganizationRecord } from '../../../core/sandbox-tenant.mjs';
 
 const PACK_ID = 'allrice.materials-science';
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_ORG_PAGES = 20;
 
 async function readCurrentPackState(ctx, orgId) {
   const route = `/api/v1/admin/tenants/${encodeURIComponent(orgId)}/industry-packs`;
@@ -106,38 +105,73 @@ export async function run(ctx) {
     );
     ctx.sandbox.trackResource('industry-pack', PACK_ID);
 
-    // 3. Read-only verification that control-plane org never holds an enabled industry pack
-    //    (mutating requests to control-plane orgs are hard-blocked by sandbox-tenant safety guard).
-    const orgListRes = await ctx.sandbox.adminFetch(
-      '/api/v1/admin/organizations',
-      { method: 'GET' },
+    // Verify persisted state via GET after PUT.
+    const after = await readCurrentPackState(ctx, orgId);
+    ctx.assert.ok(
+      after.res.ok &&
+        after.pack?.enabled === true &&
+        after.pack?.memoryTierMiB === 8192,
+      `Persisted admin industry-pack state mismatch after PUT: ${JSON.stringify(after.pack)}`,
+      'enabled=true, memoryTierMiB=8192',
+      JSON.stringify(after.pack),
     );
-    const orgs = Array.isArray(orgListRes.json?.organizations)
-      ? orgListRes.json.organizations
-      : [];
-    const controlPlaneOrg = orgs.find(
-      (org) =>
-        org?.slug === 'allrice-platform' || org?.name === 'allrice-platform',
-    );
-    const cpTargetId =
-      controlPlaneOrg?.id && UUID_PATTERN.test(String(controlPlaneOrg.id))
-        ? String(controlPlaneOrg.id)
-        : 'allrice-platform';
+
+    // 3. Control-plane isolation: paginate /api/v1/admin/organizations and assert
+    //    `allrice-platform` is excluded from managed tenants, AND direct GET against
+    //    `allrice-platform` slug is explicitly rejected (HTTP 400 or 404, never 200).
+    let afterCursor = null;
+    let pagesScanned = 0;
+    const seenCursors = new Set();
+    while (pagesScanned < MAX_ORG_PAGES) {
+      pagesScanned += 1;
+      const listRoute = afterCursor
+        ? `/api/v1/admin/organizations?after=${encodeURIComponent(afterCursor)}`
+        : '/api/v1/admin/organizations';
+      const orgListRes = await ctx.sandbox.adminFetch(listRoute, {
+        method: 'GET',
+      });
+      ctx.assert.ok(
+        orgListRes.ok,
+        `Admin GET ${listRoute} expected 200, got ${orgListRes.status}`,
+        'HTTP 200',
+        `HTTP ${orgListRes.status}`,
+      );
+      const orgs = Array.isArray(orgListRes.json?.organizations)
+        ? orgListRes.json.organizations
+        : [];
+      const leakedControlPlane = orgs.find(
+        (org) =>
+          org?.slug === 'allrice-platform' || org?.name === 'allrice-platform',
+      );
+      ctx.assert.equal(
+        Boolean(leakedControlPlane),
+        false,
+        'Control-plane org allrice-platform must be excluded from /api/v1/admin/organizations',
+      );
+      const nextCursor = orgListRes.json?.nextCursor;
+      if (
+        typeof nextCursor !== 'string' ||
+        !nextCursor ||
+        seenCursors.has(nextCursor)
+      ) {
+        break;
+      }
+      seenCursors.add(nextCursor);
+      afterCursor = nextCursor;
+    }
+
     const controlPlaneRes = await ctx.sandbox.adminFetch(
-      `/api/v1/admin/tenants/${encodeURIComponent(cpTargetId)}/industry-packs`,
+      '/api/v1/admin/tenants/allrice-platform/industry-packs',
       { method: 'GET' },
     );
-    const cpPacks = Array.isArray(controlPlaneRes.json?.packs)
-      ? controlPlaneRes.json.packs
-      : [];
-    const cpEnabled = cpPacks.some((p) => p.enabled === true);
-    ctx.assert.equal(
-      cpEnabled,
-      false,
-      'Control-plane tenant must never have industry packs enabled',
+    ctx.assert.ok(
+      controlPlaneRes.status === 400 || controlPlaneRes.status === 404,
+      `Direct GET for control-plane slug allrice-platform must be rejected with 400 or 404, got HTTP ${controlPlaneRes.status}`,
+      'HTTP 400 or 404',
+      `HTTP ${controlPlaneRes.status}`,
     );
     t.note(
-      'materials-science@1.0.0 enabled on regression org (8192 MiB); member 403 & control-plane read guard verified',
+      `materials-science@1.0.0 enabled on regression org (8192 MiB); member 403 & control-plane exclusion (${pagesScanned} org page(s), slug GET HTTP ${controlPlaneRes.status}) verified`,
     );
   });
 
