@@ -40,8 +40,6 @@ def find_lammps(explicit: Path | None) -> Path:
     for c in (
         Path("/opt/science/chem-lammps/bin/lmp"),
         Path("/opt/science/chem-lammps/bin/lammps"),
-        Path("/opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lmp"),
-        Path("/opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lammps"),
     ):
         if c.is_file():
             return c
@@ -153,20 +151,20 @@ def render_svg(rows: list[dict], b_p: float, b_e: float, out_svg: Path) -> None:
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="540" height="230" viewBox="0 0 540 230" '
-            'role="img" aria-label="LAMMPS FCC Al EOS and Bulk Modulus">',
+            'role="img" aria-label="LAMMPS 面心立方铝状态方程与体积模量">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            f"MAT05 LAMMPS FCC Al (108 atoms): B_P={b_p:.2f} GPa | B_E={b_e:.2f} GPa</text>",
-            '<text x="45" y="45" font-family="sans-serif" font-size="11" fill="#334155">Energy vs Volume (eV/atom)</text>',
+            f"MAT05 LAMMPS 面心立方铝（108 原子）: B_P={b_p:.2f} GPa | B_E={b_e:.2f} GPa</text>",
+            '<text x="45" y="45" font-family="sans-serif" font-size="11" fill="#334155">能量 (eV/atom) 与体积</text>',
             '<line x1="45" y1="175" x2="245" y2="175" stroke="#64748b"/>',
             '<line x1="45" y1="55" x2="45" y2="175" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#2563eb" stroke-width="2" points="{pts_e}"/>',
-            '<text x="305" y="45" font-family="sans-serif" font-size="11" fill="#334155">Pressure vs Volume (GPa)</text>',
+            '<text x="305" y="45" font-family="sans-serif" font-size="11" fill="#334155">压力 (GPa) 与体积</text>',
             '<line x1="305" y1="175" x2="505" y2="175" stroke="#64748b"/>',
             '<line x1="305" y1="55" x2="305" y2="175" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#059669" stroke-width="2" points="{pts_p}"/>',
             '<text x="20" y="212" font-family="sans-serif" font-size="11" fill="#475569">'
-            "Experimental FCC Al B0 = 76.0 GPa (Kittel); volumetric strain sweep -2% to +2%</text>",
+            "面心立方铝参考值 B₀ = 76.0 GPa（Kittel） · 体积应变 −2% 至 +2%</text>",
             "</svg>",
             "",
         ]

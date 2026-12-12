@@ -76,7 +76,7 @@
         ]
       },
       "tier": "preinstalled",
-      "version": "1.0.2",
+      "version": "1.1.0",
       "category": "数据分析",
       "tags": ["统计", "图表", "可复算"],
       "requiredToolRefs": [
@@ -85,18 +85,18 @@
         "python.execute",
         "workspace.export.create"
       ],
-      "sourceChecksum": "sha256:0f1e2ceb1e32b872056cd0bbcafbc5f06585b9ced968e78ad2c2fd77436f75c9",
-      "contentChecksum": "sha256:0c2326a4640239326f38cc591c05c478961a595108571c9a2de8e8c7da231d85",
+      "sourceChecksum": "sha256:ee430749205a39b731b08f7af509d787ad4e0b1dd00ff327679d9dd143bbead1",
+      "contentChecksum": "sha256:721c5dbe81a56f2a29e6fef99ac9de5288e92c0b6779f085cf7ee15dbd2451bc",
       "resources": [
         {
           "path": "references/delivery.md",
-          "bytes": 2596,
-          "checksum": "sha256:cbd2b732b48feb0ea40d14ed209fe23378e441f8fdc52e8a42c0089cc571b821"
+          "bytes": 3881,
+          "checksum": "sha256:168c43c6a225875addf23bc7995a3b596820ec91a566929d2d4a5ab4201fb133"
         },
         {
           "path": "references/workflow.md",
-          "bytes": 2047,
-          "checksum": "sha256:a3ec77d107a7998a3f73c741a9c218b0f174f9f792f71254725b9800c1425e31"
+          "bytes": 2960,
+          "checksum": "sha256:7659ada65549f9e316edd7b112f5f73263f330ae12d20e4b506468e2d571d2b0"
         }
       ],
       "directory": "skills/vocational/scientific-analysis"

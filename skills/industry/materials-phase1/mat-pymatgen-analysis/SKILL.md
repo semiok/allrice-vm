@@ -1,9 +1,9 @@
 ---
 name: mat-pymatgen-analysis
-description: "用 pymatgen 完成晶体结构校验、对称性容差扫描、原胞/常规胞标准化、StructureMatcher 对齐与局域配位/相图分析，交付可追溯计算包。"
+description: "用 pymatgen 完成晶体结构校验、对称性容差扫描、原胞/常规胞标准化、StructureMatcher 对齐与局域配位/相图分析，交付可追溯计算包。通用计算与中文绘图首选 /opt/science/materials-crystal/crystal/bin/python。"
 metadata:
   displayName: "pymatgen 晶体结构与性质分析"
-  version: "1.0.0"
+  version: "1.1.0"
   matId: "MAT11"
   packId: "materials-science-phase1"
   deliverableType: "research-computation-bundle"
@@ -14,6 +14,8 @@ metadata:
 
 本技能基于 `pymatgen` 提供严谨、可追溯的晶体结构解析、对称性分析、原胞/常规胞标准化、结构等价性对齐（`StructureMatcher`）、配位环境分析和局域相图计算。所有对称性、匹配与热力学结果一律显式绑定容差与方法参数。
 
+通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。对 Si 用晶胞体积与原子数反算晶格常数，比较前统一原胞口径。卤化物带隙分列实验与理论，注明温度、物相与泛函，查库值不得称作本轮 DFT。
+
 ## 科学工作流与关键守则
 
 1. **安全解析与双通道告警捕获。** 解析 CIF 必须同时捕获 `CifParser.warnings` 与 Python `warnings` 通道（`CifParser(path, check_cif=True).parse_structures(primitive=False, check_occu=True, on_error="raise")`），绝不静默接受位点合并或化学计量比修正；禁止使用 `pickle` 或反序列化不可信 MSON 对象图。
@@ -22,11 +24,38 @@ metadata:
 4. **结构对齐与标准化。** 比较同一材料的不同晶胞表达（例如原胞 vs 常规胞、不同基矢取向）时，使用 `StructureMatcher(ltol=0.2, stol=0.3, angle_tol=5.0)` 显式记录容差、RMS 位移与晶格映射矩阵，并输出 `get_primitive_standard_structure()` 与 `get_conventional_standard_structure()` 两份标准化 CIF 及其 SHA-256。
 5. **相图方法一致性与离线默认。** 构造 `PhaseDiagram` 仅允许混用同一 DFT 泛函、赝势与能量修正方案（如统一 MP2020Compatibility）的条目，明确凸包结果以所给条目集合为条件。外部 Materials Project API 默认关闭；如确需在线查询，必须走 AllRice 宿主代理且密钥绝不进入 Guest 或交付产物。
 
+## 离线运行与最小交付
+
+同员工共享工作目录和只读卷。bash 断网，禁止 curl、pip、apt 探网。子代无 `web_search`、`materials_project_query`（MP）或 `present`。主员工按权限检索并落盘输入，子代查 `/opt/refdata/*`、离线计算和绘图。并发各用独立相对目录 `work/sub_<task>/`。每次 shell 都不继承 export 或 /tmp。派活时内联以下五行，换成实际目录和脚本，专用计算按下文换解释器。
+
+```bash
+set -eu
+mkdir -p work/sub_task && cd work/sub_task
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
+export FONT=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
+/opt/science/materials-crystal/crystal/bin/python plot.py
+```
+
+选配命令用 `shutil.which`、模块用 `importlib.util.find_spec` 判断。必需导入失败保留真实错误。每个绘图进程先执行
+
+```python
+import os
+from matplotlib import font_manager as fm, rcParams
+font = os.environ["FONT"]
+fm.fontManager.addfont(font)
+family = fm.FontProperties(fname=font).get_name()
+assert fm.findfont(fm.FontProperties(family=family), fallback_to_default=False) == font
+rcParams.update({"font.family": [family, "DejaVu Sans"], "axes.unicode_minus": True})
+```
+
+过程摘要、图题、坐标轴、图例默认中文，用户指定语言优先，保留公式、单位、专名和 DOI。对比图有同量纲同条件实验值时默认加参考线，标注条件与出处。主员工 `present` 前亲自读盘，核对 metrics.json/CSV 并复算关键值，回读 PNG，检查中文、−、Å、Ω、θ 和边界。多子图或密集图用 Pillow 局部裁剪，检查标注、误差棒和图例。仅当路由返回可见图像且实际看过才能称视觉复查，否则说明仅做程序检查，不凭口头汇总交付。
+
+下文及附件的全包要求只适用于复现包，SVG 留在包内。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列实际引用的题名、DOI 或出处，不编造。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
+
 ## AllRice 运行环境与资源适配
 
-- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+- **专用环境路径（`role: 'env'`，`ro,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/science/materials-crystal/crystal/bin/python`（预装 `pymatgen`、`spglib`、`ase`、`numpy`、`scipy`、`matplotlib`）。
-  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-crystal-20261130/crystal/bin/python`。
   - 仅使用预装只读栈，禁止在 VM 内执行 `uv pip install` / `pip install`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-reference`（标准结构夹具）、`/opt/refdata/materials-cod`（离线实验 CIF 参考）。
@@ -43,7 +72,7 @@ metadata:
   - 若需后续高通量 DFT 校核，请切换 8 GiB 临时档或经用户授权的 SSH/HPC 算力接力，并将输入结构 SHA-256、兼容修正方案与回执一并归档。
 - **标准化交付包与渲染规范**：
   - 交付对象类型为 `research-computation-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
-  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/symmetry_sweep.csv`、`results/standardized_conventional.cif`、`results/standardized_primitive.cif`、`results/symmetry_comparison.svg` 及 `results/report.md`。
+  - 完整复现包须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/symmetry_sweep.csv`、`results/standardized_conventional.cif`、`results/standardized_primitive.cif`、`results/symmetry_comparison.svg` 及 `results/report.md`。
   - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
 
 ## 上游来源与许可

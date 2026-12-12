@@ -34,15 +34,32 @@ describe('science-pack contracts', () => {
     expect(materialsSciencePackModuleRelease).toEqual({
       moduleId: MATERIALS_SCIENCE_PACK_ID,
       contractVersion: 1,
-      contentVersion: '1.0.0',
+      contentVersion: '1.1.0',
       digest: computed,
     });
   });
 
   it('aligns every volume binding with #186 role mount roots, artifact ids, digests, and mount flags', () => {
-    expect(materialsSciencePackRelease.volumes.length).toBeGreaterThanOrEqual(
-      10,
-    );
+    expect(materialsSciencePackRelease.volumes).toHaveLength(17);
+    expect(materialsSciencePackRelease.volumes.at(-1)).toMatchObject({
+      artifactId: 'materials-fonts',
+      role: 'data',
+      guestMount: '/opt/refdata/materials-fonts',
+      bytes: 25_165_824,
+      digest:
+        '9ee72380bf5a69a224ec71aed5922bb733b79dd7e04d3ed658476b3361f31114',
+    });
+    const font = materialsSciencePackRelease.volumes.at(-1)!;
+    for (const change of [
+      { role: 'env' },
+      { digest: 'sha256:' + font.digest },
+      { mountFlags: 'ro,nosuid,nodev' },
+    ]) {
+      expect(
+        SciencePackVolumeBindingSchema.safeParse({ ...font, ...change })
+          .success,
+      ).toBe(false);
+    }
     const seen = new Set<string>();
     for (const volume of materialsSciencePackRelease.volumes) {
       expect(SciencePackVolumeBindingSchema.parse(volume)).toEqual(volume);
@@ -70,6 +87,8 @@ describe('science-pack contracts', () => {
       import.meta.url,
     );
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      version: string;
+      releaseDigest: string;
       vm: {
         readOnlyVolumes: Array<{
           artifactId: string;
@@ -77,6 +96,9 @@ describe('science-pack contracts', () => {
           guestMount: string;
           mode: string;
           status: 'sealed' | 'pending';
+          bytes?: number;
+          digest?: string;
+          imageName?: string;
         }>;
       };
       skills: Array<{
@@ -94,22 +116,14 @@ describe('science-pack contracts', () => {
     const pendingArtifactIds = new Set(pendingVolumes.map((v) => v.artifactId));
 
     // Sealed volumes in pack-manifest.json must match the frozen contract volumes 1:1.
-    expect(
-      sealedVolumes.map(({ artifactId, role, guestMount, mode }) => ({
-        artifactId,
-        role,
-        guestMount,
-        mode,
+    expect(manifest.version).toBe(materialsSciencePackRelease.contentVersion);
+    expect(manifest.releaseDigest).toBe(MATERIALS_SCIENCE_PACK_RELEASE_DIGEST);
+    expect(sealedVolumes).toEqual(
+      materialsSciencePackRelease.volumes.map(({ mountFlags, ...volume }) => ({
+        ...volume,
+        mode: mountFlags,
+        status: 'sealed',
       })),
-    ).toEqual(
-      materialsSciencePackRelease.volumes.map(
-        ({ artifactId, role, guestMount, mountFlags }) => ({
-          artifactId,
-          role,
-          guestMount,
-          mode: mountFlags,
-        }),
-      ),
     );
     // Pending-transfer placeholders are tracked explicitly until sealed and rolled into a new releaseDigest.
     expect([...pendingArtifactIds].sort()).toEqual([
@@ -148,7 +162,7 @@ describe('science-pack contracts', () => {
     expect(encoded).not.toContain('/Users/');
     expect(decodeScienceMention(encoded)).toEqual({
       packId: MATERIALS_SCIENCE_PACK_ID,
-      packVersion: '1.0.0',
+      packVersion: '1.1.0',
       releaseDigest: materialsSciencePackRelease.releaseDigest,
       itemKind: 'software',
       itemId: 'lammps',

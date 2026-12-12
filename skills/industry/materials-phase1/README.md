@@ -2,6 +2,8 @@
 
 本目录交付 AllRice 4.2.5 材料科研行业包一期的 **10 条核心精品技能**、固定上游原件与许可证、标准化计算/表征交付契约及可复现 Linux ARM64 基准脚本。
 
+包 1.1.0 的所有绘图任务共用只读 `/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf`。通用计算和绘图用 crystal，EIS 用 electrochemical-impedance。diffraction 与 spectra 分别负责精修和光谱处理，传表回 crystal 绘图。表内仅另列学科数据盘。
+
 ## 技能矩阵（10 条覆盖高频材料科研闭环）
 
 | # | MAT 编号 | 技能名 | 环境挂载点 (`/opt/science/...`) | 数据挂载点 (`/opt/refdata/...`) | 推荐内存档 | 交付对象 | 上游许可 |
@@ -24,8 +26,7 @@
 - `MAT17/18` 严格锁定 `R3ze959` MIT v2.1.0（`6638e54e5161173ddb3a4bedc8854827b7c8ab67`），隔离 v2.2.0+ PolyForm Noncommercial；
 - 完整出处、40 位 commit SHA、原件 SHA-256 与许可映射见 [SOURCES-LICENSES.tsv](SOURCES-LICENSES.tsv) 与 [pack-manifest.json](pack-manifest.json)。
 
-## 集成与零碰撞边界
+## 集成与验证
 
-- 本目录为独立行业技能包产物，不修改 `skills/catalog.json`、`skills/vocational/`、`packages/person-vm/**` 或 `apps/worker/src/person-vm/**`；
-- 自动化校验测试位于 `packages/skill-import/src/materials-phase1-skills.test.ts`，直接通过 `@allrice/skill-import` 的真实 DSH rc.2 `FileSystemSkillProvider` 解析器验证全部 10 条技能。
-- 待 4.2 行业 VM 底座（`role: 'env' | 'data'` 卷挂载与 `IndustryPackRelease` 后台注册）合流后，可直接按 `pack-manifest.json` 挂载整包注册。
+- `packages/skill-import/src/materials-phase1-skills.test.ts` 经真实 DSH 导入器校验十项技能。Worker 以清单原始字节摘要校验正文和资源。`m5TestEnvPrefix` 仅作基准测试记录。
+- 按 [独立发布附录](../../../docs/runbooks/4.1-cutover.md) 对齐公开合同、私有 Host 策略与组织版本。只挂 sealed 卷，pending 项不可作为已安装环境。

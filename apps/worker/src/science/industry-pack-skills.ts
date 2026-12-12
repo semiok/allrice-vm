@@ -13,7 +13,7 @@ const PACK_REL_DIR = 'skills/industry/materials-phase1';
  * Prevents synchronized disk drift or tampering of pack-manifest.json + SKILL.md.
  */
 export const MATERIALS_SCIENCE_PACK_MANIFEST_SHA256 =
-  'sha256:ecd986d5eee5b3bf908534949de8a20abac82415479338d5023d5728b4cc2145' as const;
+  'sha256:6d894047e3fe4dd0fd868f5a1805cf2bf418010fade51d17c2be4eb77a3afe0e' as const;
 
 const SAFE_RESOURCE_PATH =
   /^(?:references|assets|scripts)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*$/u;

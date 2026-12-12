@@ -11,7 +11,7 @@ import {
 } from './platform-person-vm-configuration.ts';
 
 export const MATERIALS_SCIENCE_PACK_ID = 'allrice.materials-science' as const;
-export const MATERIALS_SCIENCE_PACK_VERSION = '1.0.0' as const;
+export const MATERIALS_SCIENCE_PACK_VERSION = '1.1.0' as const;
 
 export const IndustryPackIdSchema = z.enum([MATERIALS_SCIENCE_PACK_ID]);
 export type IndustryPackId = z.infer<typeof IndustryPackIdSchema>;
@@ -423,6 +423,13 @@ const materialsScienceVolumes: readonly SciencePackVolumeBinding[] = [
     digest: '692399b568e774f2fd0386dbb9eb3418daa8f74a70cf4f4792479d575b8428a5',
     bytes: 107_484_926,
   }),
+  makeVolume({
+    artifactId: 'materials-fonts',
+    role: 'data',
+    imageName: 'materials-data-fonts-noto-sans-cjk-sc-2.004.ext4',
+    digest: '9ee72380bf5a69a224ec71aed5922bb733b79dd7e04d3ed658476b3361f31114',
+    bytes: 25_165_824,
+  }),
 ];
 
 const materialsScienceCatalog: SciencePackCatalog = {
@@ -464,7 +471,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
     {
       id: 'pymatgen',
       name: 'pymatgen + ASE',
-      version: '2025.10.7 / 3.26.0',
+      version: '2026.10.24 / 3.30.0',
       envArtifactId: 'materials-crystal',
       memoryHintMiB: 2048,
       license: 'MIT / LGPL-2.1',
@@ -953,7 +960,7 @@ export const materialsSciencePackCanonicalDescriptor = {
   displayName: '材料科研行业解决方案',
   shortName: '材料科研',
   description:
-    '面向材料计算与表征科研场景的整包行业能力：包含封签只读计算环境盘、离线晶体/赝势/热力学参考库、机器学习原子势模型、10 项材料科研专用技能与 L1 自动引用质检规范。',
+    '面向材料计算与表征科研场景的整包行业能力：包含封签只读计算环境盘、Noto Sans CJK SC 中文字体、离线晶体/赝势/热力学参考库、机器学习原子势模型、10 项材料科研专用技能与 L1 自动引用质检规范。',
   defaultMemoryTierMiB: 4096 as const,
   supportedMemoryTiersMiB: [2048, 4096, 8192] as const,
   volumes: materialsScienceVolumes,
@@ -962,7 +969,7 @@ export const materialsSciencePackCanonicalDescriptor = {
 
 /** SHA-256 of JSON.stringify(materialsSciencePackCanonicalDescriptor), verified by unit test. */
 export const MATERIALS_SCIENCE_PACK_RELEASE_DIGEST =
-  'sha256:ab713d1e29c07cfbba9d7a0eb220e75933a43dc682a30812c9d317b4510962ec' as const;
+  'sha256:c5cd948979e04b1b53f9144f52133fbd6f9e9c2d3347c0343fb485b66c8effa7' as const;
 
 export const materialsSciencePackRelease = {
   ...materialsSciencePackCanonicalDescriptor,

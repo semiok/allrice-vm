@@ -97,18 +97,18 @@ def render_svg(atoms, out_svg: Path) -> None:
     svg = "\n".join(
         [
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{int(w)}" height="{int(h)}" '
-            f'viewBox="0 0 {int(w)} {int(h)}" role="img" aria-label="Si 2x2x1 supercell [001] projection and radial distribution">',
+            f'viewBox="0 0 {int(w)} {int(h)}" role="img" aria-label="硅超胞的 [001] 投影和径向分布">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            "MAT12 ASE: Si 2x2x1 Supercell [001] Projection &amp; Radial Pair Distribution</text>",
+            "MAT12 ASE · 硅 2×2×1 超胞 [001] 投影与原子对径向分布</text>",
             f'<polygon points="{poly}" fill="none" stroke="#64748b" stroke-width="1.4" stroke-dasharray="5,4"/>',
             *circles,
-            '<text x="320" y="54" font-family="sans-serif" font-size="11" fill="#334155">Radial Pair Shells (1.5-5.5 A)</text>',
+            '<text x="320" y="54" font-family="sans-serif" font-size="11" fill="#334155">原子对距离分布（1.5–5.5 Å）</text>',
             f'<line x1="320" y1="{h - pad:.1f}" x2="555" y2="{h - pad:.1f}" stroke="#64748b"/>',
             f'<line x1="320" y1="65" x2="320" y2="{h - pad:.1f}" stroke="#64748b"/>',
             *bars,
             f'<text x="20" y="{h - 12:.1f}" font-family="sans-serif" font-size="11" fill="#334155">'
-            f"N={len(atoms)} atoms | V={atoms.get_volume():.3f} A^3 | d_min={min_interatomic_distance(atoms):.6f} A</text>",
+            f"原子数 {len(atoms)} | 体积 {atoms.get_volume():.3f} Å³ | 最近距离 {min_interatomic_distance(atoms):.6f} Å</text>",
             "</svg>",
             "",
         ]

@@ -282,8 +282,8 @@ def verify_alexandria(bz2_path: Path) -> dict:
 
 def render_svg(cod: dict, oqmd: dict, jarvis: dict, alex: dict, data_source: str, out_svg: Path) -> None:
     rows = [
-        ("COD (Experimental)", f"{cod['recordId']} | NaCl SG#{cod['spaceGroup']} a={cod['latticeAAng']} A", "#2563eb"),
-        ("OQMD (DFT standard)", f"{oqmd['recordId']} | {oqmd['formula']} dH={oqmd['formationEnergyEvPerAtom']:.4f} eV/at", "#059669"),
+        ("COD（实验）", f"{cod['recordId']} | NaCl SG#{cod['spaceGroup']} a={cod['latticeAAng']} A", "#2563eb"),
+        ("OQMD（DFT 标准态）", f"{oqmd['recordId']} | {oqmd['formula']} dH={oqmd['formationEnergyEvPerAtom']:.4f} eV/at", "#059669"),
         ("JARVIS-DFT (NIST)", f"{jarvis['recordId']} | Si optB88={jarvis['optb88vdwBandgapEv']} eV, mBJ={jarvis['mbjBandgapEv']} eV", "#d97706"),
         ("Alexandria (PBE 3D)", f"{alex['recordId']} | {alex['formula']} E={alex['energyPerAtomEv']:.4f} eV/at", "#7c3aed"),
     ]
@@ -298,12 +298,12 @@ def render_svg(cod: dict, oqmd: dict, jarvis: dict, alex: dict, data_source: str
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="560" height="240" viewBox="0 0 560 240" '
-            'role="img" aria-label="Offline reference database verification summary">',
+            'role="img" aria-label="离线参考库核验摘要">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="26" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            f"MAT14-16 Offline Reference DB Verification ({data_source})</text>",
+            f"MAT14-16 离线参考库核验 ({data_source})</text>",
             '<text x="20" y="44" font-family="sans-serif" font-size="10" fill="#b91c1c">'
-            "Method separation rule: NEVER mix DFT reference states across OQMD / JARVIS / Alexandria in one convex hull.</text>",
+            "不得将 OQMD、JARVIS 和 Alexandria 的不同 DFT 参考态混入同一凸包。</text>",
             *items,
             "</svg>",
             "",

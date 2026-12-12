@@ -116,30 +116,34 @@ def render_svg(freqs: np.ndarray, z_obs: np.ndarray, z_fit: np.ndarray, rel_res_
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="240" viewBox="0 0 600 240" '
-            'role="img" aria-label="EIS Nyquist, Bode magnitude/phase, and normalized complex residuals">',
+            'role="img" aria-label="电化学阻抗谱的阻抗平面、幅相与复数残差">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="22" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            "MAT26 EIS: Nyquist (-Im Z vs Re Z), Bode (|Z| &amp; Phase), &amp; Residuals</text>",
-            '<text x="35" y="46" font-family="sans-serif" font-size="10" fill="#334155">Nyquist (ohm)</text>',
+            "MAT26 电化学阻抗谱 · 模拟数据与模量加权拟合</text>",
+            '<text x="35" y="46" font-family="sans-serif" font-size="10" fill="#334155">阻抗平面 · 负虚部 −Im Z (Ω)</text>',
             '<line x1="35" y1="175" x2="195" y2="175" stroke="#64748b"/>',
             '<line x1="35" y1="55" x2="35" y2="175" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#1e293b" stroke-width="1.6" points="{obs_pts}"/>',
             f'<polyline fill="none" stroke="#dc2626" stroke-width="1.3" stroke-dasharray="4,2" points="{fit_pts}"/>',
-            '<text x="230" y="46" font-family="sans-serif" font-size="10" fill="#334155">Bode log|Z| &amp; -Phase</text>',
+            '<text x="230" y="46" font-family="sans-serif" font-size="10" fill="#334155">幅相 · lg(|Z|/Ω) 与负相角 (°)</text>',
             '<line x1="230" y1="175" x2="385" y2="175" stroke="#64748b"/>',
             '<line x1="230" y1="55" x2="230" y2="175" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#1e293b" stroke-width="1.5" points="{bode_mag_obs}"/>',
             f'<polyline fill="none" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="4,2" points="{bode_mag_fit}"/>',
             f'<polyline fill="none" stroke="#7c3aed" stroke-width="1.2" points="{bode_ph}"/>',
-            '<text x="420" y="46" font-family="sans-serif" font-size="10" fill="#334155">Rel. Residuals vs log10(f)</text>',
+            '<text x="420" y="46" font-family="sans-serif" font-size="10" fill="#334155">复数相对残差（无量纲）</text>',
             '<line x1="420" y1="118" x2="575" y2="118" stroke="#94a3b8" stroke-dasharray="3,3"/>',
             '<line x1="420" y1="55" x2="420" y2="175" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#2563eb" stroke-width="1.3" points="{re_pts}"/>',
             f'<polyline fill="none" stroke="#059669" stroke-width="1.3" points="{im_pts}"/>',
+            '<g font-family="sans-serif" font-size="10" fill="#334155" text-anchor="middle" y="190">'
+            '<text x="115" y="190">实部 Re Z (Ω)</text>'
+            '<text x="307" y="190">频率 lg(f/Hz)</text>'
+            '<text x="497" y="190">频率 lg(f/Hz)</text></g>',
             '<text x="20" y="205" font-family="sans-serif" font-size="10" fill="#475569">'
-            "Black: Obs | Red dashed: Fit | Purple: -Phase | Blue/Green: Re/Im relative residuals</text>",
+            "深蓝实线为模拟观测，红虚线为拟合，紫线为负相角。右图蓝线为实部残差，绿线为虚部残差。</text>",
             '<text x="20" y="224" font-family="sans-serif" font-size="10" fill="#334155">'
-            "Sign convention: capacitive Z_imag &lt; 0 plotted upward as -Im(Z); weighted by |Z|</text>",
+            "容性阻抗虚部为负，左图向上绘制 −Im Z。中图幅值与相角分别缩放，拟合残差按 1/|Z| 加权。</text>",
             "</svg>",
             "",
         ]
@@ -204,6 +208,25 @@ def main() -> None:
     dev_pcts = {k: abs(fitted[k] - v) / v * 100.0 for k, v in true_params.items()}
     assert all(d < 2.0 for d in dev_pcts.values()) and hold_rel_err_pct < 2.0
 
+    # Same filtered points, split, circuit and starting values. Keep the original
+    # weighted fit as the benchmark, independently of the holdout scores.
+    equal = CustomCircuit(circuit="R0-p(R1,C1)", initial_guess=init_guess.copy())
+    equal.fit(freqs_f[~holdout], z_f[~holdout], weight_by_modulus=False, maxfev=100_000)
+
+    def compare(model):
+        observed = z_f[holdout]
+        error = model.predict(freqs_f[holdout]) - observed
+        return {
+            "holdoutRmseOhm": float(np.sqrt(np.mean(np.abs(error) ** 2))),
+            "holdoutRelativePct": float(100 * np.linalg.norm(error) / np.linalg.norm(observed)),
+            "parameters": dict(zip(names, map(float, model.parameters_))),
+        }
+
+    comparison = {"equal": compare(equal), "inverseModulus": compare(circuit)}
+    assert all(np.isfinite(list(row["parameters"].values())).all()
+               and math.isfinite(row["holdoutRmseOhm"])
+               and math.isfinite(row["holdoutRelativePct"]) for row in comparison.values())
+
     # 2. If sealed /opt/refdata/materials-eis-example/exampleData.csv is mounted, validate it too!
     sealed_example = None
     ex_csv = args.refdata / "exampleData.csv"
@@ -236,6 +259,7 @@ def main() -> None:
         "matId": "MAT26",
         "imagSignConvention": "capacitive_negative_Z_imag_plotted_as_minus_Z_imag",
         "weightByModulus": True,
+        "sameSpectrumComparison": comparison,
         "circuit": "R0-p(R1,C1)",
         "pointsTotal": int(len(freqs)),
         "pointsRetained": int(len(freqs_f)),
@@ -281,7 +305,11 @@ def main() -> None:
         f"- Lin-KK 检验（`{linkk_res['method']}`）：最大相对残差 `{linkk_res['maxRelResidualPct']}%`\n"
         f"- 等效电路 `R0-p(R1,C1)` 拟合回读：`R0={fitted['R0']:.4f} Ω`（真值 `4.2`），`R1={fitted['R1']:.4f} Ω`（真值 `31.0`），"
         f"`C1={fitted['C1']*1e3:.4f} mF`（真值 `1.1 mF`）；最大参数相对偏差 `{metrics['referenceComparison']['maxParamDeviationRelPct']}%`；"
-        f"20% 留出频点复数相对残差 `{hold_rel_err_pct:.4f}%`\n"
+        f"留出频点复数相对残差 `{hold_rel_err_pct:.4f}%`\n"
+        "- 同谱同初值、同一留出集的复阻抗均方根误差与相对残差分别为"
+        f"等权 {comparison['equal']['holdoutRmseOhm']:.5g} Ω、{comparison['equal']['holdoutRelativePct']:.4f}%，"
+        f"模量加权 {comparison['inverseModulus']['holdoutRmseOhm']:.5g} Ω、{hold_rel_err_pct:.4f}%。"
+        "合成噪声标准差正比于无噪声阻抗模量，因此预先选择 1/|Z| 残差加权。两组参数见 metrics.json。\n"
     )
     payload = {
         "results/parameters.csv": ("\n".join(params_csv) + "\n").encode("utf-8"),

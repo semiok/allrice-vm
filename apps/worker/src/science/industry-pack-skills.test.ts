@@ -98,6 +98,39 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
       expect(skill.revision).toMatch(/^sha256:[a-f0-9]{64}$/u);
       expect(skill.description.length).toBeGreaterThan(10);
       expect(skill.description.length).toBeLessThanOrEqual(500);
+      expect(skill.description).toContain('/opt/science/');
+      for (const instruction of [
+        'MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1',
+        '/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf',
+        'fm.fontManager.addfont(font)',
+        'fallback_to_default=False',
+        'bash 断网',
+        'web_search',
+        'materials_project_query',
+        'work/sub_<task>/',
+        '亲自读盘',
+        'Pillow 局部裁剪',
+        'sources.md',
+        'replacesFeedbackIds',
+        'citations',
+      ])
+        expect(skill.content, skill.name).toContain(instruction);
+      expect(skill.content).not.toContain('/opt/allrice/science');
+      if (
+        ['mat-xrd-phase-rietveld', 'mat-raman-spectroscopy'].includes(
+          skill.name,
+        )
+      ) {
+        expect(skill.content).toContain('不预装 Matplotlib');
+        expect(skill.content).toContain('紧凑 CSV/JSON');
+      }
+      if (skill.name === 'mat-eis-impedance-fit') {
+        expect(skill.content).toContain(
+          '/opt/science/materials-phase1-native/electrochemical-impedance/bin/python plot.py',
+        );
+        expect(skill.content).toContain('sameSpectrumComparison');
+        expect(skill.content).toContain('负相角');
+      }
       // Frontmatter stripped; actionable resources embedded.
       expect(skill.content.startsWith('---\n')).toBe(false);
       expect(skill.content).toContain(

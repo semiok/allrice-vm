@@ -108,18 +108,18 @@ def render_svg(sweep_rows: list[dict], gm_700: float, gm_analytic: float, out_sv
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="540" height="230" viewBox="0 0 540 230" '
-            'role="img" aria-label="pycalphad equilibrium phase fraction vs temperature">',
+            'role="img" aria-label="平衡相分数随温度变化">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="24" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            "MAT25 pycalphad: Molar Phase Fraction vs Temperature (101325 Pa)</text>",
+            "MAT25 pycalphad · 相摩尔分数随温度的变化（101325 Pa）</text>",
             '<line x1="55" y1="175" x2="490" y2="175" stroke="#64748b"/>',
             '<line x1="55" y1="55" x2="55" y2="175" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#2563eb" stroke-width="2" points="{series("FCC_A1")}"/>',
             f'<polyline fill="none" stroke="#dc2626" stroke-width="2" points="{series("LIQUID")}"/>',
             f'<text x="55" y="200" font-family="sans-serif" font-size="11" fill="#0f172a">'
-            f"Ideal 700 K x=0.25 G_mix: pycalphad={gm_700:.3f} J/mol | Analytic={gm_analytic:.3f} J/mol</text>",
+            f"理想溶液 700 K x=0.25 G_mix: pycalphad={gm_700:.3f} J/mol | 解析值={gm_analytic:.3f} J/mol</text>",
             '<text x="55" y="218" font-family="sans-serif" font-size="10" fill="#475569">'
-            "Blue: FCC_A1 fraction | Red: LIQUID fraction | Lever rule &amp; pdens doubling verified</text>",
+            "蓝线为 FCC_A1 相分数，红线为 LIQUID 相分数 · 已核对杠杆规则与 pdens 加倍结果</text>",
             "</svg>",
             "",
         ]

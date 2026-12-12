@@ -1,9 +1,9 @@
 ---
 name: mat-pycalphad-phase-diagram
-description: "用 pycalphad 基于热力学 TDB 数据库计算有限温度 CALPHAD 相平衡、相分数、系联线与杠杆规则验证，区分评估版本并交付计算包。"
+description: "用 pycalphad 基于热力学 TDB 数据库计算有限温度 CALPHAD 相平衡、相分数、系联线与杠杆规则验证，区分评估版本并交付计算包。通用计算与中文绘图首选 /opt/science/materials-crystal/crystal/bin/python。"
 metadata:
   displayName: "pycalphad 相平衡与相图计算"
-  version: "1.0.0"
+  version: "1.1.0"
   matId: "MAT25"
   packId: "materials-science-phase1"
   deliverableType: "research-computation-bundle"
@@ -13,6 +13,8 @@ metadata:
 # pycalphad 相平衡与相图计算（MAT25）
 
 本技能基于 `pycalphad`（Linux ARM64 SymEngine LLVM 后端）从已审核热力学数据库（`.tdb`）计算合金相平衡、摩尔相分数、相成分、系联线（tie-line）与二元/等温截面相图，并对质量守恒、杠杆规则与采样密度收敛性执行强制自检。
+
+通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。
 
 ## 科学工作流与关键守则
 
@@ -29,11 +31,38 @@ metadata:
    - 注意 pycalphad 对独立摩尔分数的内部截断（如 `[1e-10, 1 - 1e-10]`），不据此宣称超痕量纯组元精确解。
 4. **物理适用边界。** CALPHAD 平衡仅刻画所选数据库在热力学平衡下的稳态相组合，不预测析出动力学、亚稳相滞留或数据库缺失相的性质；数值校验通过不代表该 TDB 对特定实验合金具有实验准确性。
 
+## 离线运行与最小交付
+
+同员工共享工作目录和只读卷。bash 断网，禁止 curl、pip、apt 探网。子代无 `web_search`、`materials_project_query`（MP）或 `present`。主员工按权限检索并落盘输入，子代查 `/opt/refdata/*`、离线计算和绘图。并发各用独立相对目录 `work/sub_<task>/`。每次 shell 都不继承 export 或 /tmp。派活时内联以下五行，换成实际目录和脚本，专用计算按下文换解释器。
+
+```bash
+set -eu
+mkdir -p work/sub_task && cd work/sub_task
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
+export FONT=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
+/opt/science/materials-crystal/crystal/bin/python plot.py
+```
+
+选配命令用 `shutil.which`、模块用 `importlib.util.find_spec` 判断。必需导入失败保留真实错误。每个绘图进程先执行
+
+```python
+import os
+from matplotlib import font_manager as fm, rcParams
+font = os.environ["FONT"]
+fm.fontManager.addfont(font)
+family = fm.FontProperties(fname=font).get_name()
+assert fm.findfont(fm.FontProperties(family=family), fallback_to_default=False) == font
+rcParams.update({"font.family": [family, "DejaVu Sans"], "axes.unicode_minus": True})
+```
+
+过程摘要、图题、坐标轴、图例默认中文，用户指定语言优先，保留公式、单位、专名和 DOI。对比图有同量纲同条件实验值时默认加参考线，标注条件与出处。主员工 `present` 前亲自读盘，核对 metrics.json/CSV 并复算关键值，回读 PNG，检查中文、−、Å、Ω、θ 和边界。多子图或密集图用 Pillow 局部裁剪，检查标注、误差棒和图例。仅当路由返回可见图像且实际看过才能称视觉复查，否则说明仅做程序检查，不凭口头汇总交付。
+
+下文及附件的全包要求只适用于复现包，SVG 留在包内。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列实际引用的题名、DOI 或出处，不编造。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
+
 ## AllRice 运行环境与资源适配
 
-- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+- **专用环境路径（`role: 'env'`，`ro,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/science/materials-phase-equilibrium/phase-equilibrium-portable/bin/python`（预装 `pycalphad >= 0.11.2`、Linux ARM64 `symengine` LLVM 后端、`numpy`、`xarray`、`matplotlib`）。
-  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-phase-arm64-20261130/phase-equilibrium-portable/bin/python`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-tdb`（已封签 Al–Zn SGTE TDB：`AlZn-00Mat.tdb`、`AlZn-20Din-3g.tdb`）。
   - 禁止从未经审核的远程 URL 直接拉取商业 TDB；用户私有评估 TDB 仅放当前受权项目目录。
@@ -49,7 +78,7 @@ metadata:
   - 若需 8 组元以上高通量网格扫图，建议切换 8 GiB 临时档或经用户授权的 SSH/HPC 算力接力，回传完整 TDB SHA-256、条件 JSON 与平衡表归档。
 - **标准化交付包与渲染规范**：
   - 交付对象类型为 `research-computation-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
-  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/phase_equilibria.csv`、`results/phase_diagram.svg`（带相区标签、系联线端点标注与温度/摩尔分数轴单位的相图或相分数-温度曲线图）及 `results/report.md`。
+  - 完整复现包须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/phase_equilibria.csv`、`results/phase_diagram.svg`（带相区标签、系联线端点标注与温度/摩尔分数轴单位的相图或相分数-温度曲线图）及 `results/report.md`。
   - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
 
 ## 上游来源与许可

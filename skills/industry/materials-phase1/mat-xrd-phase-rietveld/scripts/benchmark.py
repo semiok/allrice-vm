@@ -212,10 +212,10 @@ def render_svg(
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="540" height="270" viewBox="0 0 540 270" '
-            'role="img" aria-label="Powder XRD staged profile fit overlay, background, Bragg ticks, and residual">',
+            'role="img" aria-label="粉末 XRD 分阶段拟合、背景、布拉格峰位与残差">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="22" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            f"MAT17/MAT18 Powder XRD (Cu K-alpha): Si + NaCl Staged Fit (Rwp={rwp:.2f}%)</text>",
+            f"MAT17/MAT18 粉末 XRD (Cu Kα) · Si + NaCl 分阶段拟合 (Rwp={rwp:.2f}%)</text>",
             '<line x1="45" y1="165" x2="515" y2="165" stroke="#64748b"/>',
             '<line x1="45" y1="40" x2="45" y2="165" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#1e293b" stroke-width="1.2" points="{obs_pts}"/>',
@@ -225,7 +225,7 @@ def render_svg(
             '<line x1="45" y1="222" x2="515" y2="222" stroke="#94a3b8" stroke-dasharray="3,3"/>',
             f'<polyline fill="none" stroke="#2563eb" stroke-width="1.1" points="{res_pts}"/>',
             '<text x="45" y="260" font-family="sans-serif" font-size="10" fill="#475569">'
-            "Black: Obs | Red: Calc | Purple: Bkg | Ticks: Si (green) / NaCl (amber) | Blue: Residual</text>",
+            "衍射角 2θ (°) | 深蓝为模拟观测，红为计算，紫为背景，刻度为 Si（绿）与 NaCl（橙），蓝为残差</text>",
             "</svg>",
             "",
         ]

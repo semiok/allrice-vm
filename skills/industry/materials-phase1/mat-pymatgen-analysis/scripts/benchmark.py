@@ -50,23 +50,23 @@ def render_svg(sweep_rows: list[dict], density: float, density_lit: float, out_s
         bars.append(
             f'<rect x="145" y="{y}" width="260" height="24" rx="4" fill="#2563eb" opacity="0.88"/>'
             f'<text x="20" y="{y + 16}" font-family="sans-serif" font-size="12" fill="#0f172a">'
-            f'symprec={row["symprecAng"]} A</text>'
+            f'容差 {row["symprecAng"]} Å</text>'
             f'<text x="155" y="{y + 16}" font-family="sans-serif" font-size="12" fill="#ffffff">'
-            f'SG #{row["spaceGroupNumber"]} ({row["spaceGroupSymbol"]}) | Z={row["conventionalAtoms"]}</text>'
+            f'空间群 #{row["spaceGroupNumber"]} ({row["spaceGroupSymbol"]}) | 常规胞原子数{row["conventionalAtoms"]}</text>'
         )
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="540" height="260" viewBox="0 0 540 260" '
-            'role="img" aria-label="pymatgen NaCl symmetry tolerance sweep">',
+            'role="img" aria-label="NaCl 对称性容差扫描">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="28" font-family="sans-serif" font-size="14" font-weight="600" fill="#0f172a">'
-            "MAT11 pymatgen: NaCl Symmetry Tolerance Sweep &amp; Standardization</text>",
+            "MAT11 pymatgen · NaCl 对称性容差扫描与标准化</text>",
             '<text x="20" y="50" font-family="sans-serif" font-size="11" fill="#475569">'
-            "angle_tolerance=5.0 deg | StructureMatcher(ltol=0.2, stol=0.3, angle_tol=5.0)</text>",
+            "角度容差 5.0° | StructureMatcher(ltol=0.2, stol=0.3, angle_tol=5.0)</text>",
             *bars,
             f'<text x="20" y="232" font-family="sans-serif" font-size="12" fill="#0f172a">'
-            f"Computed density: {density:.4f} g/cm^3 | Literature (ICSD/COD): {density_lit:.4f} g/cm^3 "
-            f"(dev: {abs(density - density_lit) / density_lit * 100:.3f}%)</text>",
+            f"计算密度 {density:.4f} g/cm³ | 参考值（ICSD/COD）{density_lit:.4f} g/cm³ "
+            f"(偏差 {abs(density - density_lit) / density_lit * 100:.3f}%)</text>",
             "</svg>",
             "",
         ]

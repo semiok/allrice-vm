@@ -45,7 +45,7 @@ export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 export TORCH_NUM_THREADS="${TORCH_NUM_THREADS:-1}"
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="${TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD:-1}"
-export PYTHONDONTWRITEBYTECODE=1
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
 
 ALLOW_SYSTEM_PYTHON="${ALLOW_SYSTEM_PYTHON:-0}"
 
@@ -82,6 +82,7 @@ SKILLS=(
 
 for skill in "${SKILLS[@]}"; do
   out="$EVIDENCE_DIR/$skill"
+  solver_args=()
   case "$skill" in
     mat-ase-structures|mat-pymatgen-analysis)
       py="$(resolve_python \
@@ -95,6 +96,15 @@ for skill in "${SKILLS[@]}"; do
         && ! command -v pw.x >/dev/null 2>&1; then
         echo "SKIP $skill (pw.x / /opt/science/chem-qe not mounted)"
         continue
+      fi
+      if [[ ! -x /opt/science/chem-qe/bin/pw.x ]]; then
+        solver=/opt/allrice/science/envs/chem/test-native-20261130/qe/bin/pw.x
+        if [[ -x "$solver" ]]; then solver_args=(--solver "$solver"); fi
+      fi
+      if [[ ! -f /opt/refdata/materials-reference/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF ]]; then
+        for ref in /opt/refdata/materials/sssp/efficiency /opt/refdata/materials-sssp; do
+          if [[ -f "$ref/Si.pbe-n-rrkjus_psl.1.0.0.UPF" ]]; then solver_args+=(--refdata "$ref"); break; fi
+        done
       fi
       py="$(resolve_python \
         /opt/science/chem-qe/bin/python \
@@ -111,6 +121,11 @@ for skill in "${SKILLS[@]}"; do
         && ! command -v lammps >/dev/null 2>&1; then
         echo "SKIP $skill (lmp / /opt/science/chem-lammps not mounted)"
         continue
+      fi
+      if [[ ! -x /opt/science/chem-lammps/bin/lmp && ! -x /opt/science/chem-lammps/bin/lammps ]]; then
+        for solver in /opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lmp /opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lammps; do
+          if [[ -x "$solver" ]]; then solver_args=(--solver "$solver"); break; fi
+        done
       fi
       py="$(resolve_python \
         /opt/science/chem-lammps/bin/python \
@@ -161,6 +176,6 @@ for skill in "${SKILLS[@]}"; do
   rm -rf "$out"
   mkdir -p "$out"
   echo "--- Running $skill with $py ---"
-  "$py" "$PACK_ROOT/$skill/scripts/benchmark.py" --output "$out" > "$out/stdout.json"
+  "$py" "$PACK_ROOT/$skill/scripts/benchmark.py" --output "$out" "${solver_args[@]}" > "$out/stdout.json"
   echo "PASS $skill"
 done

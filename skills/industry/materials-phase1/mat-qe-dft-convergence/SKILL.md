@@ -1,9 +1,9 @@
 ---
 name: mat-qe-dft-convergence
-description: "用 Quantum ESPRESSO (pw.x) 执行平面波 DFT 截断能与 k 点网格独立收敛测试及基础 SCF/弛豫计算，固定赝势摘要并交付标准计算包。"
+description: "用 Quantum ESPRESSO (pw.x) 执行平面波 DFT 截断能与 k 点网格独立收敛测试及基础 SCF/弛豫计算，固定赝势摘要并交付标准计算包。通用计算与中文绘图首选 /opt/science/materials-crystal/crystal/bin/python。专用 chem 卷待挂载，不承诺求解。"
 metadata:
   displayName: "Quantum ESPRESSO DFT 收敛与基础算例"
-  version: "1.0.0"
+  version: "1.1.0"
   matId: "MAT01"
   packId: "materials-science-phase1"
   deliverableType: "research-computation-bundle"
@@ -13,6 +13,8 @@ metadata:
 # Quantum ESPRESSO DFT 收敛与基础算例（MAT01）
 
 本技能基于 Quantum ESPRESSO（`pw.x`）执行可审计、可复现的平面波第一性原理（DFT）截断能（`ecutwfc` / `ecutrho`）与 k 点网格独立收敛扫描，以及基础单点 SCF 与结构弛豫（`relax` / `vc-relax`）。
+
+通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。专用 chem 卷待挂载，不承诺求解。
 
 ## 科学工作流与关键守则
 
@@ -25,15 +27,41 @@ metadata:
 4. **独立 `prefix` 与终止核验。** 每次扫描必须使用独立 `prefix`（或 `disk_io='none'`）避免覆盖 `.save/` 波函数目录；仅当输出同时包含 `convergence has been achieved`、`!` 总能行与 `JOB DONE.` 且进程退出码为 0 时记为成功。`vc-relax` 完成后必须追加一次固定晶胞 `scf` 重算能量与应力。
 5. **非收敛排错边界。** 若 SCF 震荡，可适度降低 `mixing_beta`（`0.5 → 0.2`）、调大 `electron_maxstep` 或金属体系改用 Methfessel-Paxton (`mp`) 展宽；禁止通过放宽 `conv_thr` 掩盖不收敛。
 
+## 离线运行与最小交付
+
+同员工共享工作目录和只读卷。bash 断网，禁止 curl、pip、apt 探网。子代无 `web_search`、`materials_project_query`（MP）或 `present`。主员工按权限检索并落盘输入，子代查 `/opt/refdata/*`、离线计算和绘图。并发各用独立相对目录 `work/sub_<task>/`。每次 shell 都不继承 export 或 /tmp。派活时内联以下五行，换成实际目录和脚本，专用计算按下文换解释器。
+
+```bash
+set -eu
+mkdir -p work/sub_task && cd work/sub_task
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
+export FONT=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
+/opt/science/materials-crystal/crystal/bin/python plot.py
+```
+
+选配命令用 `shutil.which`、模块用 `importlib.util.find_spec` 判断。必需导入失败保留真实错误。每个绘图进程先执行
+
+```python
+import os
+from matplotlib import font_manager as fm, rcParams
+font = os.environ["FONT"]
+fm.fontManager.addfont(font)
+family = fm.FontProperties(fname=font).get_name()
+assert fm.findfont(fm.FontProperties(family=family), fallback_to_default=False) == font
+rcParams.update({"font.family": [family, "DejaVu Sans"], "axes.unicode_minus": True})
+```
+
+过程摘要、图题、坐标轴、图例默认中文，用户指定语言优先，保留公式、单位、专名和 DOI。对比图有同量纲同条件实验值时默认加参考线，标注条件与出处。主员工 `present` 前亲自读盘，核对 metrics.json/CSV 并复算关键值，回读 PNG，检查中文、−、Å、Ω、θ 和边界。多子图或密集图用 Pillow 局部裁剪，检查标注、误差棒和图例。仅当路由返回可见图像且实际看过才能称视觉复查，否则说明仅做程序检查，不凭口头汇总交付。
+
+下文及附件的全包要求只适用于复现包，SVG 留在包内。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列实际引用的题名、DOI 或出处，不编造。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
+
 ## AllRice 运行环境与资源适配
 
-- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/chem-qe/bin/pw.x`（预装 `conda-forge` Quantum ESPRESSO `7.5+`、Wannier90 及配套 Python 后处理环境；注意 Ubuntu 24.04 系统源 `quantum-espresso 6.7` 在 ARM64 上因 `_FORTIFY_SOURCE=3` 存在 `__snprintf_chk` 读赝势崩溃，必须使用 `conda-forge` 7.5+ 封盘构建）。
-  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/chem/test-native-20261130/qe/bin/pw.x`。
+- **专用环境路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 待挂载，当前不可用，封盘后路径为 `/opt/science/chem-qe/bin/pw.x`（预装 `conda-forge` Quantum ESPRESSO `7.5+`、Wannier90 及配套 Python 后处理环境；注意 Ubuntu 24.04 系统源 `quantum-espresso 6.7` 在 ARM64 上因 `_FORTIFY_SOURCE=3` 存在 `__snprintf_chk` 读赝势崩溃，必须使用 `conda-forge` 7.5+ 封盘构建）。
   - 禁止在运行时下载或编译赝势/求解器。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-reference`（已验封 `sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF` 等 SSSP UPF 赝势库与 `gpaw/` 数据）与 `/opt/refdata/materials-cod`（若未挂载 `/opt/science/chem-qe`，须向用户说明待传输 `chem-qe` 环境盘）。
-  - 兼容当前只读测试盘前缀：`/opt/refdata/materials/sssp/efficiency/`。
   - 计算 `outdir` 仅指向当前任务可写目录，绝不写入 `/opt/refdata/`。
 - **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
 
@@ -47,7 +75,7 @@ metadata:
   - 超过 48 原子超胞、HSE06 杂化泛函或生产级声子/NEB 任务，必须提示用户切换 8 GiB 临时档或通过已授权 SSH/HPC 算力接力运行，远端回传完整 `.in`/`.out`/UPF SHA-256 校验后再封装入包。
 - **标准化交付包与渲染规范**：
   - 交付对象类型为 `research-computation-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
-  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/convergence.csv`、`results/convergence_curves.svg`（双联图：截断能收敛曲线 + k 点收敛曲线，标注阈值线与单位 eV/atom）及 `results/report.md`。
+  - 完整复现包须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/convergence.csv`、`results/convergence_curves.svg`（双联图：截断能收敛曲线 + k 点收敛曲线，标注阈值线与单位 eV/atom）及 `results/report.md`。
   - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
 
 ## 上游来源与许可

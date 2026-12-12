@@ -1,9 +1,9 @@
 ---
 name: mat-raman-spectroscopy
-description: "用 SciPy、pybaselines 与 lmfit 执行拉曼光谱宇宙射线去尖峰、AsLS 基线校正与 Voigt 峰位/峰宽拟合，保留原谱与残差并交付表征包。"
+description: "用 SciPy、pybaselines 与 lmfit 执行拉曼光谱宇宙射线去尖峰、AsLS 基线校正与 Voigt 峰位/峰宽拟合，保留原谱与残差并交付表征包。通用计算与中文绘图首选 /opt/science/materials-crystal/crystal/bin/python。spectra 只做光谱处理，回 crystal 绘图。"
 metadata:
   displayName: "拉曼光谱基线校正与峰位拟合"
-  version: "1.0.0"
+  version: "1.1.0"
   matId: "MAT20"
   packId: "materials-science-phase1"
   deliverableType: "research-characterization-bundle"
@@ -14,6 +14,8 @@ metadata:
 
 本技能基于 `SciPy`、`pybaselines` 与 `lmfit` 完成拉曼光谱（Raman / SERS）的预处理与定量峰分析：涵盖单调波数轴与缺测值审计、宇宙射线尖峰识别、非对称最小二乘（AsLS）基线扣除、Voigt 峰形拟合以及跨批次峰位漂移与不确定度评估。
 
+通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。spectra 只做光谱处理，回 crystal 绘图。只有光谱去基线与拟合才进 spectra。比较硅峰时标明激光波长、温度、校准与应变条件，叠加实测参考线并给出基线敏感度。
+
 ## 科学工作流与关键守则
 
 1. **原始谱与仪器条件强制存证。** 读入拉曼光谱后先核查：波数单位（$\text{cm}^{-1}$）、轴单调性、激发光波长（如 `532 nm` / `785 nm`）、基底与激光功率、硅标样校准峰位（单晶 Si 主峰标准值 $520.5\text{ cm}^{-1}$，常用教学/仪器窗口 $490\text{–}550\text{ cm}^{-1}$）。缺测值（如跨实验室对齐谱中的 `NA`）必须原样保留为 `NaN/null`，**绝不填零**。
@@ -23,11 +25,38 @@ metadata:
    - 仪器展宽主导呈 Gaussian，寿命/声子弛豫展宽主导呈 Lorentzian，拉曼主峰一般优先采用 **Voigt**（`lmfit.models.VoigtModel` 或 `PseudoVoigtModel`），并显式报告拟合窗口、中心波数 $\omega_0 \pm \sigma_{\omega_0}$、半高宽 FWHM、峰面积、reduced $\chi^2$ 与 $R^2$；
    - 碳材料分析需同时说明 532 nm / 633 nm / 785 nm 激光色散对 D 峰与 2D 峰的影响，区分峰高比 $I_D/I_G$ 与峰面积比 $A_D/A_G$。
 
+## 离线运行与最小交付
+
+同员工共享工作目录和只读卷。bash 断网，禁止 curl、pip、apt 探网。子代无 `web_search`、`materials_project_query`（MP）或 `present`。主员工按权限检索并落盘输入，子代查 `/opt/refdata/*`、离线计算和绘图。并发各用独立相对目录 `work/sub_<task>/`。每次 shell 都不继承 export 或 /tmp。派活时内联以下五行，换成实际目录和脚本，专用计算按下文换解释器。
+
+```bash
+set -eu
+mkdir -p work/sub_task && cd work/sub_task
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
+export FONT=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
+/opt/science/materials-crystal/crystal/bin/python plot.py
+```
+
+选配命令用 `shutil.which`、模块用 `importlib.util.find_spec` 判断。必需导入失败保留真实错误。每个绘图进程先执行
+
+```python
+import os
+from matplotlib import font_manager as fm, rcParams
+font = os.environ["FONT"]
+fm.fontManager.addfont(font)
+family = fm.FontProperties(fname=font).get_name()
+assert fm.findfont(fm.FontProperties(family=family), fallback_to_default=False) == font
+rcParams.update({"font.family": [family, "DejaVu Sans"], "axes.unicode_minus": True})
+```
+
+过程摘要、图题、坐标轴、图例默认中文，用户指定语言优先，保留公式、单位、专名和 DOI。对比图有同量纲同条件实验值时默认加参考线，标注条件与出处。主员工 `present` 前亲自读盘，核对 metrics.json/CSV 并复算关键值，回读 PNG，检查中文、−、Å、Ω、θ 和边界。多子图或密集图用 Pillow 局部裁剪，检查标注、误差棒和图例。仅当路由返回可见图像且实际看过才能称视觉复查，否则说明仅做程序检查，不凭口头汇总交付。
+
+下文及附件的全包要求只适用于复现包，SVG 留在包内。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列实际引用的题名、DOI 或出处，不编造。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
+
 ## AllRice 运行环境与资源适配
 
-- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-characterization-env/spectra/bin/python`（预装 `scipy`、`lmfit >= 1.3`、`pybaselines >= 1.2`、`numpy`、`matplotlib`）。
-  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/spectra/bin/python`。
+- **专用环境路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/science/materials-characterization-env/spectra/bin/python`（预装 `scipy`、`lmfit >= 1.3`、`pybaselines >= 1.2`、`numpy`）。此环境不预装 Matplotlib 或 Pillow。把紧凑 CSV/JSON 写入工作目录，回 crystal 绘图，禁止混拼 PYTHONPATH。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-raman-sers`（Zenodo 3572359 跨实验室 SERS 3,516 条实测谱）与 `/opt/refdata/materials-characterization`（合成硅拉曼标准夹具）。
   - 原始实验谱只读不可改，所有拟合曲线、参数表与残差落盘到任务可写目录。
@@ -43,7 +72,7 @@ metadata:
   - 若面扫数据超出 8 GiB 或需全局贝叶斯 MCMC 峰分解，提示切换 8 GiB 临时档或经用户授权的 SSH 计算节点接力并归档完整回执。
 - **标准化交付包与渲染规范**：
   - 交付对象类型为 `research-characterization-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
-  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/peaks.csv`、`results/fit.csv`、`results/residual.csv`、`results/raman_overlay.svg`（双联图：原始谱/AsLS 基线/Voigt 拟合叠图 + 拟合残差子图，标出拟合窗口与波数单位 $\text{cm}^{-1}$）及 `results/report.md`。
+  - 完整复现包须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/peaks.csv`、`results/fit.csv`、`results/residual.csv`、`results/raman_overlay.svg`（双联图：原始谱/AsLS 基线/Voigt 拟合叠图 + 拟合残差子图，标出拟合窗口与波数单位 $\text{cm}^{-1}$）及 `results/report.md`。
   - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
 
 ## 上游来源与许可

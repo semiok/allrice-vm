@@ -712,6 +712,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       beforePublish?: () => Promise<void>,
       verdict: ScienceGateEvaluation['verdict'] = 'not_applicable',
       manifestPath = '/work/manifest.json',
+      extra: { path: string; base64: string }[] = [],
     ) =>
       publishCapturedDEntryDelivery(
         scope.candidate,
@@ -735,6 +736,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
                   },
                 ]
               : []),
+            ...extra,
           ],
         },
         scope.storage,
@@ -1081,8 +1083,31 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         { version: 1, annotations: [{ state: 'submitted' }] },
       ]);
 
+      const citedRevision = {
+        ...declaration,
+        citations: [{ doi: '10.1038/s41586-020-2649-2' }],
+      };
+      await expect(
+        publish(
+          env,
+          27,
+          nextPath,
+          citedRevision,
+          undefined,
+          'not_applicable',
+          '/work/manifest.json',
+          [
+            {
+              path: '/work/sources.md',
+              base64: Buffer.from('doi:10.1038/s41586-020-2649-2').toString(
+                'base64',
+              ),
+            },
+          ],
+        ),
+      ).rejects.toMatchObject(rejected);
       counter.reset();
-      const second = await publish(env, 27, nextPath, declaration);
+      const second = await publish(env, 27, nextPath, citedRevision);
       const oneCount = counter.getCount();
       const v2 = second.versionIds[0]!;
       expect(second.versionIds).toHaveLength(2);
@@ -1117,7 +1142,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         },
       ]);
       expect(
-        (await publish(env, 27, nextPath, declaration)).versionIds,
+        (await publish(env, 27, nextPath, citedRevision)).versionIds,
       ).toEqual(second.versionIds);
       await expect(
         publish(env, 28, nextPath, declaration),

@@ -50,6 +50,12 @@ const volumeSchema = z.strictObject({
   guestMount: z.string().regex(/^\/opt\/(?:science|refdata)\/[a-z0-9-]+$/u),
   mode: z.enum(['ro,nosuid,nodev', 'ro,noexec,nosuid,nodev']),
   status: z.enum(['sealed', 'pending']),
+  imageName: z.string().min(1).optional(),
+  bytes: z.int().positive().optional(),
+  digest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/u)
+    .optional(),
 });
 
 const upstreamSchema = z.strictObject({
@@ -126,6 +132,7 @@ const skillEntrySchema = z.strictObject({
 
 const packManifestSchema = z.strictObject({
   schemaVersion: z.literal(1),
+  releaseDigest: ChecksumSchema,
   packId: z.literal('materials-science-phase1'),
   version: z.string().regex(/^\d+\.\d+\.\d+$/u),
   industryId: z.literal('materials-science'),
@@ -243,6 +250,10 @@ describe('AllRice 4.2.5 materials-phase1 industry skill pack', () => {
           `${skill.name} undeclared refdataMount ${refMount}`,
         ).toBe(true);
       }
+      expect(skill.version).toBe(manifest.version);
+      expect(skill.requirements.refdataMounts).toContain(
+        '/opt/refdata/materials-fonts',
+      );
       const skillDir = join(repositoryRoot, skill.directory);
       const rawSkill = await readFile(join(skillDir, 'SKILL.md'));
       const rawText = rawSkill.toString('utf8');

@@ -1,9 +1,9 @@
 ---
 name: mat-lammps-elastic-md
-description: "用 LAMMPS 执行经典分子动力学与准静态弹性/体积模量模拟，核对单位制、力场摘要、应力-应变与能量曲率交叉验证，交付标准计算包。"
+description: "用 LAMMPS 执行经典分子动力学与准静态弹性/体积模量模拟，核对单位制、力场摘要、应力-应变与能量曲率交叉验证，交付标准计算包。通用计算与中文绘图首选 /opt/science/materials-crystal/crystal/bin/python。专用 chem 卷待挂载，不承诺求解。"
 metadata:
   displayName: "LAMMPS 分子动力学与弹性模拟"
-  version: "1.0.0"
+  version: "1.1.0"
   matId: "MAT05"
   packId: "materials-science-phase1"
   deliverableType: "research-computation-bundle"
@@ -13,6 +13,8 @@ metadata:
 # LAMMPS 分子动力学与弹性模拟（MAT05）
 
 本技能基于 LAMMPS 执行经典分子动力学（NVE/NVT/NPT）与固体弹性常数/体积模量计算，强调单位制一致性、力场文件 SHA-256 锁定、平衡态诊断及压力斜率与能量曲率双重物理交叉核对。
+
+通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。专用 chem 卷待挂载，不承诺求解。
 
 ## 科学工作流与关键守则
 
@@ -24,13 +26,40 @@ metadata:
    - 计算全弹性张量 $C_{ij}$ 时按晶系对称性核验（例如立方晶系 $C_{11}, C_{12}, C_{44}$ 与 Born 稳定性判据 $C_{11} > |C_{12}|$, $C_{11}+2C_{12}>0$, $C_{44}>0$）。
 4. **MD 平衡与重启规范。** 跑生产轨迹前必须先 `minimize` 消除原子重叠再重新 `velocity create`（固定随机种子且 `mom yes rot yes`）；输出 `thermo_style custom step temp press vol etotal ke pe` 核查总能无漂移；长轨迹通过 `restart` 二进制文件续算而非仅靠 `write_data`。
 
+## 离线运行与最小交付
+
+同员工共享工作目录和只读卷。bash 断网，禁止 curl、pip、apt 探网。子代无 `web_search`、`materials_project_query`（MP）或 `present`。主员工按权限检索并落盘输入，子代查 `/opt/refdata/*`、离线计算和绘图。并发各用独立相对目录 `work/sub_<task>/`。每次 shell 都不继承 export 或 /tmp。派活时内联以下五行，换成实际目录和脚本，专用计算按下文换解释器。
+
+```bash
+set -eu
+mkdir -p work/sub_task && cd work/sub_task
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
+export FONT=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
+/opt/science/materials-crystal/crystal/bin/python plot.py
+```
+
+选配命令用 `shutil.which`、模块用 `importlib.util.find_spec` 判断。必需导入失败保留真实错误。每个绘图进程先执行
+
+```python
+import os
+from matplotlib import font_manager as fm, rcParams
+font = os.environ["FONT"]
+fm.fontManager.addfont(font)
+family = fm.FontProperties(fname=font).get_name()
+assert fm.findfont(fm.FontProperties(family=family), fallback_to_default=False) == font
+rcParams.update({"font.family": [family, "DejaVu Sans"], "axes.unicode_minus": True})
+```
+
+过程摘要、图题、坐标轴、图例默认中文，用户指定语言优先，保留公式、单位、专名和 DOI。对比图有同量纲同条件实验值时默认加参考线，标注条件与出处。主员工 `present` 前亲自读盘，核对 metrics.json/CSV 并复算关键值，回读 PNG，检查中文、−、Å、Ω、θ 和边界。多子图或密集图用 Pillow 局部裁剪，检查标注、误差棒和图例。仅当路由返回可见图像且实际看过才能称视觉复查，否则说明仅做程序检查，不凭口头汇总交付。
+
+下文及附件的全包要求只适用于复现包，SVG 留在包内。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列实际引用的题名、DOI 或出处，不编造。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
+
 ## AllRice 运行环境与资源适配
 
-- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/chem-lammps/bin/lmp`（预装 LAMMPS `stable_22Jul2025` 及 Python 驱动接口）。
-  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/chem/test-native-20261130/lammps/bin/lmp`（或同名 `lammps`）。
+- **专用环境路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 待挂载，当前不可用，封盘后路径为 `/opt/science/chem-lammps/bin/lmp`（预装 LAMMPS `stable_22Jul2025` 及 Python 驱动接口）。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/refdata/chem-eam`（已封签 EAM/EAM-FS/EAM-alloy 金属势文件，如 `Al99.eam.alloy`、`Al_mm.eam.fs`、`Al_jnp.eam`）与 `/opt/refdata/materials-reference`（若未挂载 `/opt/science/chem-lammps` 或 `/opt/refdata/chem-eam`，须向用户说明待传输对应环境/数据盘，严禁捏造模拟结果）。
+  - 待挂载的 `/opt/refdata/chem-eam`（计划提供 EAM/EAM-FS/EAM-alloy 金属势文件，如 `Al99.eam.alloy`、`Al_mm.eam.fs`、`Al_jnp.eam`）与 `/opt/refdata/materials-reference`（若未挂载 `/opt/science/chem-lammps` 或 `/opt/refdata/chem-eam`，须向用户说明待传输对应环境/数据盘，严禁捏造模拟结果）。
   - 所有轨迹 `dump`、日志与 `restart` 文件均写入任务可写目录，绝不写入 `/opt/refdata/`。
 - **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
 
@@ -44,7 +73,7 @@ metadata:
   - 超出 8 GiB 或需 GPU 加速（如 Kokkos/MLIP 百万原子模拟）的任务，须提示用户切换 8 GiB 临时档或经授权的 SSH/HPC 节点接力，并带回势文件 SHA-256、输入脚本、日志与弹性/轨迹摘要入包。
 - **标准化交付包与渲染规范**：
   - 交付对象类型为 `research-computation-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
-  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/eos_strain.csv`、`results/eos_bulk_modulus.svg`（能量-体积抛物线与压力-应变线性拟合双联图，标注 $B_P$、$B_E$ 及单位 GPa）与 `results/report.md`。
+  - 完整复现包须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/eos_strain.csv`、`results/eos_bulk_modulus.svg`（能量-体积抛物线与压力-应变线性拟合双联图，标注 $B_P$、$B_E$ 及单位 GPa）与 `results/report.md`。
   - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
 
 ## 上游来源与许可
