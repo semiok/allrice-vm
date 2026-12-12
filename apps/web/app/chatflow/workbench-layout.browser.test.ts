@@ -19048,9 +19048,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
   );
 
   for (const name of ['企业资料', '交付成果'] as const) {
-    it(
-      'MET247 scrolls the toolbar with the tall image in ' + name,
-      async () => {
+    it.each([
+      ['scrolls the toolbar with the tall image', false],
+      ['preserves the first image wheel after outer scrolling', true],
+    ] as const)(
+      'MET247 %s in ' + name,
+      async (_scenario, preScrolled) => {
         const f = await materialFixture({ width: 390 });
         try {
           await f.page.setViewportSize({ width: 390, height: 844 });
@@ -19074,6 +19077,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           });
           f.state.workbenchFiles.push(file);
           f.materials.references[0]!.fileName = file.fileName;
+          if (preScrolled && name === '企业资料')
+            f.materials.references[0]!.purpose =
+              '企业资料的独立阅读副本'.repeat(48);
           f.state.filePreview = {
             kind: 'image',
             mediaType: 'image/png',
@@ -19113,28 +19119,107 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               (n) => n.scrollHeight - n.clientHeight - n.scrollTop,
             ),
           });
-          const before = await getBoxes();
-          const b = (await port.boundingBox())!;
-          await f.page.mouse.move(b.x + b.width / 2, b.y + 220);
-          await f.page.mouse.wheel(0, 180);
-          await expect
-            .poll(() => port.evaluate((n) => n.scrollTop))
-            .toBeGreaterThan(0);
-          await expect
-            .poll(async () => (await getBoxes()).tools.y)
-            .toBeLessThan(before.tools.y);
-          const after = await getBoxes();
-          expect(after.inner).toBe(180);
-          expect(after.room).toBeGreaterThan(0);
-          expect(after.outer).toBe(before.outer);
-          expect(after.back).toBe(before.back);
-          expect(after.img).toBeLessThan(before.img);
-          expect(after.tools.y + after.tools.height).toBeLessThanOrEqual(
-            (await area.boundingBox())!.y + 1,
-          );
-          expect(
-            Math.abs(before.tools.y - after.tools.y - (before.img - after.img)),
-          ).toBeLessThanOrEqual(1);
+          if (preScrolled) {
+            // The 200 label on the 600 x 2400 fixture must consume the first input.
+            const marker = () =>
+              image.evaluate((n) => {
+                const box = n.getBoundingClientRect();
+                const y = box.y + (box.height * 240) / 2400;
+                const x = box.x + (box.width * 65) / 600;
+                return { y, hit: document.elementFromPoint(x, y) === n };
+              });
+            const original = await port.elementHandle();
+            const offset = name === '企业资料' ? 260 : 42;
+            await f.page.mouse.move(150, 120);
+            await f.page.mouse.wheel(0, offset);
+            await expect
+              .poll(() => area.evaluate((n) => n.scrollTop))
+              .toBe(offset);
+            const start = await getBoxes();
+            expect(start.outer).toBeGreaterThan(0);
+            expect(start.inner).toBe(0);
+            const first = await marker();
+            expect(first.hit).toBe(true);
+            await f.page.mouse.move(150, first.y);
+            await f.page.mouse.wheel(0, 42);
+            await port
+              .locator('header[aria-label="文件操作"]')
+              .waitFor({ state: 'attached' });
+            const moved = await getBoxes();
+            const last = await marker();
+            expect(last.hit).toBe(true);
+            expect(Math.abs(first.y - last.y - 42)).toBeLessThanOrEqual(1);
+            expect(
+              Math.abs(start.tools.y - moved.tools.y - 42),
+            ).toBeLessThanOrEqual(1);
+            expect(moved.room).toBeGreaterThan(0);
+            expect(moved.back).toBe(start.back);
+            await f.page.mouse.wheel(0, -10000);
+            await expect.poll(() => port.evaluate((n) => n.scrollTop)).toBe(0);
+            await expect.poll(() => port.locator('header').count()).toBe(0);
+            if ((await area.evaluate((n) => n.scrollTop)) > 0) {
+              await f.page.mouse.move(150, 120);
+              await f.page.mouse.wheel(0, -10000);
+            }
+            await expect.poll(() => area.evaluate((n) => n.scrollTop)).toBe(0);
+
+            const top = await marker();
+            expect(top.hit).toBe(true);
+            await f.page.mouse.move(150, top.y);
+            await f.page.mouse.wheel(0, 500);
+            await expect
+              .poll(() => port.evaluate((n) => n.scrollTop))
+              .toBe(500);
+            const frame = area.locator('[data-document-zoom-frame]');
+            await frame
+              .getByRole('button', { name: '选择缩放比例', exact: true })
+              .press('Enter');
+            await f.page
+              .getByRole('menuitem', { name: '150%', exact: true })
+              .click();
+            const zoom = () =>
+              frame.evaluate((n) =>
+                n.style.getPropertyValue('--document-zoom'),
+              );
+            await expect.poll(zoom).toBe('1.5');
+            const left = await port.evaluate((n) => n.scrollLeft);
+            const dx = left > 60 ? 50 : -50;
+            await f.page.mouse.move(180, 420);
+            await f.page.mouse.down();
+            await f.page.mouse.move(180 + dx, 380, { steps: 4 });
+            await f.page.mouse.up();
+            expect(await port.evaluate((n) => n.scrollLeft)).toBe(left - dx);
+            expect(await port.evaluate((n, old) => n === old, original)).toBe(
+              true,
+            );
+            expect(await zoom()).toBe('1.5');
+            expect((await getBoxes()).back).toBe(start.back);
+          } else {
+            const before = await getBoxes();
+            const b = (await port.boundingBox())!;
+            await f.page.mouse.move(b.x + b.width / 2, b.y + 220);
+            await f.page.mouse.wheel(0, 180);
+            await expect
+              .poll(() => port.evaluate((n) => n.scrollTop))
+              .toBeGreaterThan(0);
+            await expect
+              .poll(async () => (await getBoxes()).tools.y)
+              .toBeLessThan(before.tools.y);
+            const after = await getBoxes();
+            expect(after.inner).toBe(180);
+            expect(after.room).toBeGreaterThan(0);
+            expect(after.outer).toBe(before.outer);
+            expect(after.back).toBe(before.back);
+            expect(after.img).toBeLessThan(before.img);
+            expect(after.tools.y + after.tools.height).toBeLessThanOrEqual(
+              (await area.boundingBox())!.y + 1,
+            );
+            expect(
+              Math.abs(
+                before.tools.y - after.tools.y - (before.img - after.img),
+              ),
+            ).toBeLessThanOrEqual(1);
+          }
           await f.page.mouse.wheel(0, 100000);
           await expect
             .poll(() =>
@@ -19339,17 +19424,30 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     );
   }
 
-  async function checkMaterialPurpose(scrollBeforeResponse: boolean) {
+  it.each(['response', 'module'])(
+    'MET247 keeps the purpose after wheeling away from focused download at %s',
+    (phase) => checkMaterialPurpose(phase === 'response', true),
+    30000,
+  );
+
+  async function checkMaterialPurpose(
+    scrollBeforeResponse: boolean,
+    leaveDownload = false,
+  ) {
     const f = await materialFixture(
-      { width: 390, touch: scrollBeforeResponse },
+      { width: 390, touch: scrollBeforeResponse && !leaveDownload },
       deliverablePdf(),
     );
     const preview = delayResponse();
     const chunk = delayResponse();
     try {
-      await f.page.setViewportSize({ width: 390, height: 844 });
+      await f.page.setViewportSize({
+        width: 390,
+        height: leaveDownload ? 866 : 844,
+      });
       const marker = '退货核验';
-      const purpose = '华东 华南 西南 华北 东北 西北 华中 港澳 海外'
+      const regions = '华东 华南 西南 华北 东北 西北 华中 港澳 海外';
+      const purpose = (leaveDownload ? regions + ' 东南 西部' : regions)
         .split(' ')
         .map((region) => {
           const topic = region === '华中' ? marker : '月度结算';
@@ -19406,10 +19504,40 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           const hit = document.elementFromPoint(x + 1, y + height / 2);
           return { y, visible: node.contains(hit) };
         }, marker);
-      const scrollPurpose = () =>
-        area.evaluate((n) => {
-          n.scrollTop = 160;
-        });
+      const downloads: string[] = [];
+      f.page.on('download', (d) => downloads.push(d.suggestedFilename()));
+      const original = (await area
+        .locator('footer')
+        .getByText('下载', { exact: true })
+        .elementHandle())!;
+      const focused = () =>
+        original.evaluate((n) => n === document.activeElement);
+      const scrollPurpose = async () => {
+        if (!leaveDownload) {
+          await area.evaluate((n) => {
+            n.scrollTop = 160;
+          });
+          return;
+        }
+        await f.panel
+          .getByRole('button', { name: '‹ 企业资料', exact: true })
+          .focus();
+        for (let i = 0; i < 20 && !(await focused()); i++)
+          await f.page.keyboard.press('Tab');
+        expect(await focused()).toBe(true);
+        const box = (await area.boundingBox())!;
+        const bottom = box.y + box.height;
+        const action = (await original.boundingBox())!;
+        expect(action.y).toBeGreaterThanOrEqual(box.y);
+        expect(action.y + action.height).toBeLessThanOrEqual(bottom);
+        const offset = await area.evaluate((n) => n.scrollTop);
+        expect(offset).toBeGreaterThan(12);
+        await f.page.mouse.move(145, 340);
+        await f.page.mouse.wheel(0, 12 - offset);
+        await expect.poll(() => area.evaluate((n) => n.scrollTop)).toBe(12);
+        expect((await original.boundingBox())!.y).toBeGreaterThan(bottom);
+        expect(await focused()).toBe(true);
+      };
       if (scrollBeforeResponse) await scrollPurpose();
       const pending = scrollBeforeResponse ? await position() : null;
       if (pending) {
@@ -19426,6 +19554,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       expect(f.materials.reads).toEqual([ref.revisionId]);
       if (!scrollBeforeResponse) await scrollPurpose();
       const before = await position();
+      if (leaveDownload) expect(await focused()).toBe(true);
+      expect(downloads).toEqual([]);
       expect(await area.evaluate((n) => n.scrollTop)).toBeGreaterThan(0);
       expect(before.visible).toBe(true);
       if (pending)
@@ -19437,6 +19567,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       expect(await placeholder.count()).toBe(0);
       const after = await position();
       expect(after.visible).toBe(true);
+      if (leaveDownload) expect(await focused()).toBe(true);
+      expect(downloads).toEqual([]);
       expect(f.materials.reads).toEqual([ref.revisionId]);
       expect([previewRequests, moduleRequests]).toEqual([1, 1]);
       expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(1);
@@ -19520,6 +19652,126 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     },
     30000,
   );
+
+  it('MET247 keeps the offset when retrying a complete metadata alert below a clipped download error', async () => {
+    const f = await fixture({ width: 390 });
+    try {
+      await f.page.setViewportSize({ width: 390, height: 844 });
+      const file = {
+        ...catalogFile(9589, { fileName: '双告警.pdf', category: 'artifact' }),
+        origin: 'business-deliverable',
+        sources: [],
+        favorite: false,
+      };
+      const api = '/api/v1/d-entry/panels/' + id(17) + '/deliverables';
+      const resource = api + '/' + file.objectId;
+      const calls: string[] = [];
+      const downloads: string[] = [];
+      f.page.on('download', (d) => downloads.push(d.suggestedFilename()));
+      await f.page.route('**' + api + '**', async (route) => {
+        const url = new URL(route.request().url());
+        const path = url.pathname;
+        if (path === resource + '/download') {
+          calls.push('download');
+          return route.fulfill({ status: 502, json: {} });
+        }
+        if (path === resource + '/favorite') {
+          calls.push('favorite');
+          file.favorite = route.request().postDataJSON().favorite;
+          return route.fulfill({
+            json: {
+              objectId: file.objectId,
+              viewerId: user,
+              favorite: file.favorite,
+            },
+          });
+        }
+        if (path === resource + '/preview') {
+          calls.push('preview');
+          return route.fulfill({ json: deliverablePdf([], 8) });
+        }
+        if (path !== api || url.searchParams.get('objectId') !== file.objectId)
+          return route.fallback();
+        if (file.favorite && !calls.includes('error')) {
+          calls.push('error');
+          return route.fulfill({ status: 500, json: {} });
+        }
+        calls.push('metadata');
+        return route.fulfill({
+          json: {
+            viewerId: user,
+            files: [file],
+            employees: [],
+            nextCursor: null,
+          },
+        });
+      });
+      await f.page.goto(
+        origin +
+          '/?' +
+          new URLSearchParams({
+            scopedDelivery: file.objectId,
+            workspace,
+            employee: id(17),
+            viewer: user,
+          }),
+      );
+      const panel = f.page.locator('[data-document-id]');
+      await retainedPdfReader({ ...f, panel });
+      const frame = panel.locator('[data-document-zoom-frame]');
+      const port = frame.locator('[data-document-zoom-scrollport]');
+      const original = (await port.elementHandle())!;
+      const toolbar = frame.locator('header[aria-label="文件操作"]');
+      const download = frame
+        .getByRole('alert')
+        .filter({ hasText: '文件服务请求失败 (502)。' });
+      const metadata = frame
+        .getByRole('alert')
+        .filter({ hasText: '预览加载失败' });
+      await toolbar.getByRole('button', { name: '下载', exact: true }).click();
+      await download.waitFor();
+      await toolbar.getByRole('button', { name: '收藏', exact: true }).click();
+      await metadata.waitFor();
+      const viewport = (await port.boundingBox())!;
+      const b = (await download.boundingBox())!;
+      const prior = await port.evaluate(
+        (node, offset) => (node.scrollTop += offset),
+        b.y + b.height / 2 - viewport.y,
+      );
+      const upper = (await download.boundingBox())!;
+      const lower = (await metadata.boundingBox())!;
+      expect(upper.y).toBeLessThan(viewport.y);
+      expect(upper.y + upper.height).toBeGreaterThan(viewport.y);
+      expect(lower.y).toBeGreaterThanOrEqual(viewport.y);
+      expect(lower.y + lower.height).toBeLessThanOrEqual(
+        viewport.y + viewport.height,
+      );
+      await metadata.getByRole('button', { name: '重新加载' }).click();
+      await metadata.waitFor({ state: 'hidden' });
+      await toolbar
+        .getByRole('button', { name: '取消收藏', exact: true })
+        .waitFor();
+      expect(await download.isVisible()).toBe(true);
+      expect(await port.evaluate((n, old) => n === old, original)).toBe(true);
+      expect(
+        await frame.evaluate((n) =>
+          n.style.getPropertyValue('--document-zoom'),
+        ),
+      ).toBe('1.5');
+      expect(downloads).toEqual([]);
+      expect(calls).toEqual([
+        'metadata',
+        'preview',
+        'download',
+        'favorite',
+        'error',
+        'metadata',
+      ]);
+      expect(await port.evaluate((n) => n.scrollTop)).toBe(prior);
+    } finally {
+      await f.close();
+    }
+  }, 30000);
 
   it.each([
     'page 1',
@@ -22596,14 +22848,47 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             .evaluate((e) => getComputedStyle(e).visibility),
         )
         .toBe('hidden');
-      // Read every paint, not a screenshot taken after the motion has finished.
-      const frames = await f.page.evaluate(async () => {
+      // Opening work can consume most of a wall-clock window before CSS
+      // starts. Sample both native transitions through their actual finish.
+      const motion = await f.page.evaluate(async () => {
         const panel = document.querySelector('#artifact-workbench')!;
         const entry = Array.from(
           document.querySelectorAll<HTMLButtonElement>('button'),
         ).find((e) => e.getAttribute('aria-label') === '展开工作台')!;
-        const samples: Array<{ x: number; width: number; track: number }> = [];
+        const main = document.querySelector('main')!;
+        const samples: Array<{
+          time: number;
+          x: number;
+          width: number;
+          track: number;
+        }> = [];
+        const events: Array<{
+          time: number;
+          type: string;
+          property: string;
+          seconds: number;
+        }> = [];
+        const targets = new Map([
+          [panel, '--allrice-workbench-offset'],
+          [main, 'grid-template-columns'],
+        ]);
         const start = performance.now();
+        const observe = (e: TransitionEvent) => {
+          if (targets.get(e.target as Element) === e.propertyName)
+            events.push({
+              time: performance.now() - start,
+              type: e.type,
+              property: e.propertyName,
+              seconds: e.elapsedTime,
+            });
+        };
+        const types = [
+          'transitionrun',
+          'transitionstart',
+          'transitionend',
+          'transitioncancel',
+        ] as const;
+        for (const type of types) document.addEventListener(type, observe);
         entry.click();
         await new Promise<void>((done) => {
           const tick = () => {
@@ -22612,21 +22897,45 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                 '[data-dockkit-host="dock"]:not([hidden])',
               )!
               .getBoundingClientRect();
-            const columns = getComputedStyle(
-              document.querySelector('main')!,
-            ).gridTemplateColumns.split(' ');
+            const columns =
+              getComputedStyle(main).gridTemplateColumns.split(' ');
             samples.push({
+              time: performance.now() - start,
               x: rect.x,
               width: rect.width,
               track: parseFloat(columns[2]!),
             });
-            if (performance.now() - start > 450) done();
-            else requestAnimationFrame(tick);
+            const running = Array.from(targets).some(([node, property]) =>
+              node
+                .getAnimations()
+                .some(
+                  (animation) =>
+                    animation instanceof CSSTransition &&
+                    animation.transitionProperty === property,
+                ),
+            );
+            if (running) requestAnimationFrame(tick);
+            else done();
           };
           requestAnimationFrame(tick);
         });
-        return samples;
+        for (const type of types) document.removeEventListener(type, observe);
+        return {
+          samples,
+          events,
+          reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
+        };
       });
+      onTestFailed(() =>
+        console.error('Native dock transition', JSON.stringify(motion)),
+      );
+      const frames = motion.samples;
+      expect(
+        motion.events
+          .filter((e) => e.type === 'transitionend')
+          .map((e) => e.property)
+          .sort(),
+      ).toEqual(['--allrice-workbench-offset', 'grid-template-columns']);
       const end = frames.at(-1)!;
       expect(frames.some((f) => f.x > end.x + 20 && f.x < 1440 - 20)).toBe(
         true,

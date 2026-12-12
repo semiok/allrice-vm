@@ -3,6 +3,7 @@ import {
   createContext,
   createRef,
   forwardRef,
+  useContext,
   type ComponentProps,
   type ReactNode,
   type RefCallback,
@@ -23,7 +24,16 @@ export const ImageHeadingSlot = createContext<
   ((port: HTMLElement | null) => void) | null
 >(null);
 
-type PdfAnchor = { scroll: HTMLElement; top: number; height: number };
+const PreviewLoaderRef = createContext<RefCallback<HTMLDivElement> | null>(
+  null,
+);
+
+type PdfAnchor = {
+  scroll: HTMLElement;
+  top: number;
+  height: number;
+  clipped?: Element[];
+};
 
 type ReadingSlots = {
   slot: HTMLDivElement | null;
@@ -44,6 +54,20 @@ export class DocumentReadingArea extends Component<
     footer: null,
   };
   private stopFit?: () => void;
+  private offscreenAction: Element | null = null;
+  // The next layout can push even a visible action out of view before the
+  // slots attach. Measure while the outgoing loader is still in the DOM.
+  private readonly loaderRef = (node: HTMLDivElement | null) => {
+    if (node) return;
+    this.offscreenAction = null;
+    const action = document.activeElement;
+    const area = this.area.current;
+    if (!area || !action || !this.footerHost?.contains(action)) return;
+    const rect = action.getBoundingClientRect();
+    const view = area.getBoundingClientRect();
+    if (rect.top >= view.bottom || rect.bottom <= view.top)
+      this.offscreenAction = action;
+  };
   private readonly area = createRef<HTMLDivElement>();
   private readonly host =
     typeof document === 'undefined' ? null : document.createElement('div');
@@ -80,14 +104,13 @@ export class DocumentReadingArea extends Component<
     const top = scroll.scrollTop;
     if (!height) return null;
     if (top < height) {
-      // Keep the original offset while retrying a fully visible alert.
-      // Once its top scrolls out, anchor the page under the remaining tail.
-      const alert = this.host?.querySelector(':scope > [role="alert"]');
-      if (
-        !alert ||
-        alert.getBoundingClientRect().top >= scroll.getBoundingClientRect().top
-      )
-        return null;
+      // A clipped download error can coexist with a fully visible retry.
+      // Only compensate for a disappearing alert if its own top was clipped.
+      const edge = scroll.getBoundingClientRect().top;
+      const clipped = Array.from(
+        this.host?.querySelectorAll(':scope > [role="alert"]') ?? [],
+      ).filter((alert) => alert.getBoundingClientRect().top < edge);
+      return clipped.length ? { scroll, top, height, clipped } : null;
     }
     return { scroll, top, height };
   }
@@ -111,7 +134,9 @@ export class DocumentReadingArea extends Component<
     const focused = document.activeElement;
     host.className = detail.footerHost!;
     parent.append(host);
-    if (this.restore(host, focused)) {
+    const revealAction = focused !== this.offscreenAction;
+    this.offscreenAction = null;
+    if (this.restore(host, focused) && revealAction) {
       const reveal = () => {
         if (document.activeElement === focused && host.contains(focused))
           focused.scrollIntoView({
@@ -153,6 +178,7 @@ export class DocumentReadingArea extends Component<
     if (host.parentElement === parent) {
       // Use the pre-update geometry even when a new alert makes the heading taller.
       if (before && slot && before.scroll.contains(slot)) {
+        if (before.clipped?.every((alert) => slot.contains(alert))) return;
         const height = slot.getBoundingClientRect().height;
         if (height && height !== before.height)
           before.scroll.scrollTop = before.top + height - before.height;
@@ -171,9 +197,11 @@ export class DocumentReadingArea extends Component<
         ? (image ??
           slot?.closest<HTMLElement>('[data-document-zoom-scrollport]'))
         : null;
-    const top = scroll ? host.getBoundingClientRect().top : 0;
+    // For images, preserve the frame position after the first wheel or swipe.
+    const anchor = image?.querySelector('[data-image-preview]') ?? host;
+    const top = scroll ? anchor.getBoundingClientRect().top : 0;
     parent.prepend(host);
-    if (scroll) scroll.scrollTop += host.getBoundingClientRect().top - top;
+    if (scroll) scroll.scrollTop += anchor.getBoundingClientRect().top - top;
     this.restore(host, focused);
   }
 
@@ -206,7 +234,9 @@ export class DocumentReadingArea extends Component<
         {this.footerHost && createPortal(this.props.footer, this.footerHost)}
         <PdfSlots.Provider value={pdf ? this.slots : null}>
           <ImageHeadingSlot.Provider value={this.setImage}>
-            {children}
+            <PreviewLoaderRef.Provider value={this.loaderRef}>
+              {children}
+            </PreviewLoaderRef.Provider>
           </ImageHeadingSlot.Provider>
         </PdfSlots.Provider>
       </div>
@@ -262,8 +292,13 @@ export function DocumentPreviewLoading({
 }: {
   label?: string;
 }) {
+  const ref = useContext(PreviewLoaderRef);
   return (
-    <div className={styles.previewLoading} data-document-preview-loading>
+    <div
+      ref={ref}
+      className={styles.previewLoading}
+      data-document-preview-loading
+    >
       <LoadingIndicator label={label} />
     </div>
   );
