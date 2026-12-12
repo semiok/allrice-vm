@@ -1,21 +1,12 @@
-import {
-  DataAccessError,
-  correctManagedEmployeeMemory,
-  deleteManagedEmployeeMemory,
-} from '@allrice/database';
+import { DataAccessError } from '@allrice/database';
 import {
   EmployeeMemoryListQuerySchema,
-  EmployeeMemoryWriteResponseSchema,
   MemoryDetailQueryProjectionSchema,
 } from '@allrice/contracts';
-
 import { getRequestContext } from '../../../../../lib/identity/session';
 import { sameOriginBrowserWrite } from '../../../../../lib/identity/request-origin';
 import { storageErrorResponse } from '../../../../../lib/storage/responses';
-import {
-  personalEmployeeMemory,
-  requireEmployeeMemoryModule,
-} from '../../../../../lib/memory/employee-memory-personal-source';
+import { personalEmployeeMemory } from '../../../../../lib/memory/employee-memory-personal-source';
 
 export const runtime = 'nodejs';
 
@@ -26,6 +17,13 @@ export async function GET(
   try {
     const context = await getRequestContext(request);
     if (!context) throw new DataAccessError('authentication_required');
+    const expected = request.headers.get('x-allrice-expected-session-id');
+    const viewer = request.headers.get('x-allrice-expected-viewer-id');
+    if (
+      (expected && expected !== context.sessionId) ||
+      (viewer && viewer !== context.actor.id)
+    )
+      throw new DataAccessError('authentication_required');
     const query = EmployeeMemoryListQuerySchema.parse(
       Object.fromEntries(new URL(request.url).searchParams),
     );
@@ -56,25 +54,25 @@ export async function PATCH(
       throw new DataAccessError('authorization_denied');
     const context = await getRequestContext(request);
     if (!context) throw new DataAccessError('authentication_required');
+    const expected = request.headers.get('x-allrice-expected-session-id');
+    const viewer = request.headers.get('x-allrice-expected-viewer-id');
+    if (
+      (expected && expected !== context.sessionId) ||
+      (viewer && viewer !== context.actor.id)
+    )
+      throw new DataAccessError('authentication_required');
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
     const { id } = await route.params;
     const input = await request.json();
-    await requireEmployeeMemoryModule(request.signal);
-    const { counts, ...memory } = await correctManagedEmployeeMemory(
+    const result = await personalEmployeeMemory.correct(
       context,
-      workspaceId,
-      id,
-      input,
+      { target: { workspaceId, memoryId: id }, body: input },
+      request.signal,
     );
-    return Response.json(
-      EmployeeMemoryWriteResponseSchema.parse({
-        schemaVersion: 2,
-        memory,
-        counts,
-      }),
-      { headers: { 'cache-control': 'private, no-store' } },
-    );
+    return Response.json(result, {
+      headers: { 'cache-control': 'private, no-store' },
+    });
   } catch (error) {
     const response = storageErrorResponse(error);
     response.headers.set('cache-control', 'private, no-store');
@@ -91,16 +89,20 @@ export async function DELETE(
       throw new DataAccessError('authorization_denied');
     const context = await getRequestContext(request);
     if (!context) throw new DataAccessError('authentication_required');
+    const expected = request.headers.get('x-allrice-expected-session-id');
+    const viewer = request.headers.get('x-allrice-expected-viewer-id');
+    if (
+      (expected && expected !== context.sessionId) ||
+      (viewer && viewer !== context.actor.id)
+    )
+      throw new DataAccessError('authentication_required');
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
     const { id } = await route.params;
-    const body = await request.text();
-    await requireEmployeeMemoryModule(request.signal);
-    await deleteManagedEmployeeMemory(
+    await personalEmployeeMemory.withdraw(
       context,
-      workspaceId,
-      id,
-      body ? JSON.parse(body) : undefined,
+      { target: { workspaceId, memoryId: id }, body: await request.json() },
+      request.signal,
     );
     return new Response(null, {
       status: 204,

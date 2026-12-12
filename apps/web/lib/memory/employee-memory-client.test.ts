@@ -4,7 +4,6 @@ import {
   adminEmployeeMemorySourceReader,
   employeeMemoryClient,
   MemoryAccessLost,
-  memoryFull,
   memorySaveUnknown,
   memoryUnknown,
   memorySourceReadFailed,
@@ -47,7 +46,7 @@ const ack = (
     {
       schemaVersion: 2,
       memory,
-      counts: { active: 1, pending: 0, maxActive: 100 },
+      counts: { active: 1, pending: 0 },
     },
     { status },
   );
@@ -74,9 +73,6 @@ const conflict = (reason: string, message = 'not a UI discriminator') =>
         details: {
           domain: 'employee_memory',
           reason,
-          ...(reason === 'memory_limit_reached'
-            ? { counts: { active: 100, maxActive: 100 } }
-            : {}),
         },
       },
     },
@@ -415,7 +411,11 @@ describe('employee memory v2 consumer operation identity', () => {
             schemaVersion: 2,
             workspaceId: id(1),
             instanceId: id(2),
-            counts: { active: 0, pending: 0, maxActive: 100 },
+            counts: { active: 0, pending: 0 },
+            nextActiveCursor: null,
+            nextPendingCursor: null,
+            pageVersion: 'sha256:' + 'a'.repeat(64),
+            collectionVersion: 'sha256:' + 'b'.repeat(64),
             active: [],
             pending: [],
           });
@@ -495,7 +495,6 @@ describe('employee memory v2 consumer operation identity', () => {
   it('uses structured memory reason and never treats unrelated 409/message text as CAS', async () => {
     const fetch = vi
       .fn()
-      .mockResolvedValueOnce(conflict('memory_limit_reached', 'cas_conflict'))
       .mockResolvedValueOnce(
         Response.json(
           {
@@ -512,7 +511,6 @@ describe('employee memory v2 consumer operation identity', () => {
       .mockResolvedValueOnce(conflict('cas_conflict'));
     vi.stubGlobal('fetch', fetch);
     const client = employeeMemoryClient(target, new Map());
-    await expect(client.confirm(record)).rejects.toThrow(memoryFull);
     await expect(client.confirm(record)).rejects.toThrow(memoryUnknown);
     await expect(client.confirm(record)).rejects.toThrow(
       '记忆已变化，请重新读取后再操作。',

@@ -13,7 +13,10 @@ import {
   type ApiProblemCode,
   isRequestValidationError,
 } from '../api-error-response';
-import { executionErrorResponse } from '../execution/responses';
+import {
+  executionErrorResponse,
+  extractPgConcurrencyError,
+} from '../execution/responses';
 import { employeeHubErrorResponse } from '../employeehub/responses';
 
 export type StorageErrorOptions = {
@@ -81,6 +84,21 @@ export function storageErrorResponse(
     code = 'SIGNED_ACCESS_DENIED';
     message = 'Signed access denied';
   } else if (!isRequestValidationError(error)) {
+    const pg = extractPgConcurrencyError(error);
+    if (pg?.code === '23505')
+      return apiProblem({
+        status: 409,
+        code: 'CONFLICT',
+        message: '数据已变化，请重新读取。',
+        retryable: false,
+      });
+    if (pg && ['40P01', '55P03', '40001'].includes(pg.code))
+      return apiProblem({
+        status: 503,
+        code: 'DEPENDENCY_UNAVAILABLE',
+        message: '服务繁忙，请稍后重试。',
+        retryable: true,
+      });
     if (options.onUnexpectedError) options.onUnexpectedError(error);
     else
       console.error('Unhandled storage request error', {
