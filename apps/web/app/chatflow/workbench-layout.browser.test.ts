@@ -2223,7 +2223,10 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             schemaVersion: 2,
             workspaceId: state.workspace,
             instanceId: state.employeeDetails.profile.instanceId,
-            counts: { active: 0, pending: 0, maxActive: 100 },
+            counts: { active: 0, pending: 0 },
+            nextActiveCursor: null,
+            collectionVersion: 'sha256:' + 'a'.repeat(64),
+            pageVersion: 'sha256:' + 'b'.repeat(64),
             active: [],
             pending: [],
           }),
@@ -4188,11 +4191,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     expect(
       await header.getByRole('button', { name: /记忆，.*项新增/ }).count(),
     ).toBe(0);
-    await header.getByRole('button', { name: '记忆', exact: true }).click();
-    await f.page
-      .getByRole('region', { name: '个人记忆', exact: true })
+    expect(await header.getByRole('button', { name: /记忆/ }).count()).toBe(0);
+    await header.getByRole('button', { name: '企业资料', exact: true }).click();
+    await f.panel
+      .getByRole('region', { name: '企业资料', exact: true })
       .waitFor();
-    evidence.mark('memory-visible');
+    evidence.mark('materials-visible');
     expect(
       await header
         .getByRole('button', { name: '交付成果，1 项新增', exact: true })
@@ -9257,7 +9261,6 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             '子智能体',
             /^交付成果(?:，\d+ 项新增)?$/,
             '企业资料',
-            '记忆',
             '能力',
             '展开工作台',
           ]) {
@@ -9268,7 +9271,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           // Check every currently rendered native header control, including
           // the panel entry, rather than retaining the retired text buttons.
           const buttons = actions.getByRole('button');
-          expect(await buttons.count()).toBe(7);
+          expect(await buttons.count()).toBe(6);
+          expect(
+            await actions
+              .getByRole('button', { name: /员工记忆|个人记忆/ })
+              .count(),
+          ).toBe(0);
           for (const button of await buttons.all()) {
             await button.focus();
             await button.click({ trial: true });
@@ -19374,7 +19382,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       }, 30000);
     }
 
-  it('MET247 mobile deliverables, personal memory and capabilities icons open their real panels', async () => {
+  it('MET247 mobile deliverables, company materials and capabilities icons open their real panels', async () => {
     const f = await fixture({
       width: 390,
       employeeDetails: true,
@@ -19396,22 +19404,18 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       await f.panel
         .getByRole('button', { name: '关闭工作台', exact: true })
         .click();
-      await header.getByRole('button', { name: '记忆', exact: true }).click();
-      await f.panel
-        .getByRole('region', { name: '个人记忆', exact: true })
-        .waitFor();
-      await f.panel
-        .getByRole('heading', { name: '还没有记忆', exact: true })
-        .waitFor();
-      await f.panel
-        .getByRole('button', { name: '返回员工详情', exact: true })
+      expect(await header.getByRole('button', { name: /记忆/ }).count()).toBe(
+        0,
+      );
+      await header
+        .getByRole('button', { name: '企业资料', exact: true })
         .click();
-      const details = f.page.getByRole('dialog', {
-        name: `${f.state.employeeDetails.profile.name}员工详情`,
-        exact: true,
-      });
-      await details.getByRole('button', { name: '关闭', exact: true }).click();
-      await details.waitFor({ state: 'hidden' });
+      await f.panel
+        .getByRole('region', { name: '企业资料', exact: true })
+        .waitFor();
+      await f.panel
+        .getByRole('button', { name: '关闭工作台', exact: true })
+        .click();
       await header.getByRole('button', { name: '能力', exact: true }).click();
       await f.page
         .getByRole('region', { name: 'Rice · 能力', exact: true })
@@ -19920,7 +19924,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     try {
       const entry = f.page
         .locator('header')
-        .getByRole('button', { name: '记忆', exact: true });
+        .getByRole('button', { name: '企业资料', exact: true });
       const files = f.page
         .locator('header')
         .getByRole('button', { name: '交付成果', exact: true });
@@ -19937,7 +19941,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         await expect
           .poll(() =>
             f.panel
-              .getByRole('tab', { name: /^记忆/ })
+              .getByRole('tab', { name: /^企业资料/ })
               .getAttribute('aria-selected'),
           )
           .toBe('true');
@@ -19989,7 +19993,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       await entry.click();
       expect(
         await f.panel
-          .getByRole('tab', { name: /^记忆/ })
+          .getByRole('tab', { name: /^企业资料/ })
           .getAttribute('aria-selected'),
       ).toBe('true');
       await files.click();

@@ -75,10 +75,12 @@ export function createPanelsCausalDom() {
   };
   const content = () => {
     const nodes = [
-      ...document.querySelectorAll('section[aria-label="Rice · 记忆"]'),
+      ...document.querySelectorAll('section[aria-label="Rice · 能力"]'),
     ].filter((node) => rect(node).width > 0 && rect(node).height > 0);
     if (nodes.length !== 1)
-      throw Error('Diagnostic requires exactly one real visible memory panel');
+      throw Error(
+        'Diagnostic requires exactly one real visible workflow panel',
+      );
     return nodes[0]!;
   };
   const identities = new WeakMap<Element, number>();

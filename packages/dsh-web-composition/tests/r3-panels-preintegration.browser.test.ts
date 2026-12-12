@@ -28,7 +28,7 @@ const organizationId = uid(4);
 const threadId = uid(7);
 const nativeSessionId = 'session-00000000-0000-4000-8000-000000000036';
 const employeeName = '虚拟哥';
-const labels = ['交付成果', '企业资料', '记忆', '能力'];
+const labels = ['交付成果', '企业资料', '能力'];
 const messages = '请核对三条销售记录，计算合计，并简要说明结果。';
 
 interface FixtureWorkbench {
@@ -78,30 +78,6 @@ async function fixtureApis(page: Page, requests: string[]) {
     const url = new URL(request.url());
     const method = request.method();
     requests.push(method + ' ' + url.pathname);
-    if (url.pathname === '/api/v1/memories/manage') {
-      expect(url.searchParams.get('workspaceId')).toBe(panelsWorkspace);
-      expect(url.searchParams.get('instanceId')).toBe(panelsEmployee);
-      const rows = sample.memories.map((row) => ({
-        ...row,
-        details: undefined,
-      }));
-      const active = rows.filter((row) => row.state === 'active');
-      const pending = rows.filter((row) => row.state === 'pending');
-      return route.fulfill({
-        json: {
-          schemaVersion: 2,
-          workspaceId: panelsWorkspace,
-          instanceId: panelsEmployee,
-          counts: {
-            active: active.length,
-            pending: pending.length,
-            maxActive: 100,
-          },
-          active,
-          pending,
-        },
-      });
-    }
     const prefix = `/api/v1/d-entry/panels/${panelsEmployee}/`;
     if (!url.pathname.startsWith(prefix))
       throw Error(`Unexpected production request: ${method} ${url.pathname}`);
@@ -476,7 +452,7 @@ suite('R3 preintegration through the installed workbench', () => {
   );
 
   it.each([1440, 390])(
-    'opens four data panes and native settings, and keeps both references at %ipx',
+    'opens three data panes and native settings, and keeps both references at %ipx',
     async (width) => {
       const mobile = width === 390;
       const context = await browser.newContext({
@@ -595,17 +571,12 @@ suite('R3 preintegration through the installed workbench', () => {
           .click();
         await shot('materials');
 
-        await open('记忆');
-        const memory = page.getByRole('region', {
-          name: `${employeeName} · 记忆`,
-          exact: true,
-        });
-        await memory
-          .getByText(data.memories[0]!.summary, { exact: true })
-          .first()
-          .waitFor();
-        await shot('memory');
-
+        expect(
+          await entries.getByRole('button', { name: /记忆/ }).count(),
+        ).toBe(0);
+        expect(requests.filter((path) => path.includes('/memories'))).toEqual(
+          [],
+        );
         await open('能力');
         const capability = page.getByRole('region', {
           name: `${employeeName} · 能力`,

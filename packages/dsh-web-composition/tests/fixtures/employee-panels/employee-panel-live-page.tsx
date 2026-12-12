@@ -9,9 +9,9 @@ import '@allrice/ui/styles.css';
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import { Context } from '@deepseek-ai/cordis';
 import { useState, useSyncExternalStore } from 'react';
+import { EmployeeDetailsDialog } from '../../../../../apps/web/app/chatflow/employee-details-dialog';
 import { createRoot } from 'react-dom/client';
 import {
-  EmployeePanelBody,
   EmployeePanelContent,
   EmployeePanelsEntries,
   useEmployeePanelsUnread,
@@ -24,7 +24,7 @@ const sessionId = container.dataset.nativeSessionId as SessionIdOf;
 const lifetime = new AbortController();
 Object.assign(globalThis, { __ALLRICE_D_ENTRY_LIFETIME__: lifetime.signal });
 const ctx = new Context();
-type FixturePanel = 'files' | 'materials' | 'experience';
+type FixturePanel = 'files' | 'materials';
 let openPanel: ((kind: FixturePanel) => void) | undefined;
 // The independent BFF is exercised without starting a VM. Give the real
 // panel the same mounted-session value that its native Dock supplies.
@@ -38,13 +38,13 @@ ctx.provide('sidebarRight', {
   openTab(id: string) {
     if (id === employeePanelKinds.files) openPanel?.('files');
     if (id === employeePanelKinds.materials) openPanel?.('materials');
-    if (id === employeePanelKinds.experience) openPanel?.('experience');
   },
 } as unknown as Context['sidebarRight']);
 const root = createRoot(container);
 ctx.inject(['allriceEmployeePanels'], (scope) => {
   const binding = scope.allriceEmployeePanels;
   function App() {
+    const [details, setDetails] = useState(false);
     const [kind, setKind] = useState<FixturePanel | null>('files');
     openPanel = setKind;
     const snapshot = useSyncExternalStore(
@@ -66,23 +66,24 @@ ctx.inject(['allriceEmployeePanels'], (scope) => {
           </nav>
         )}
         <input aria-label="对话草稿" />
-        {snapshot && kind === 'experience' && (
-          <>
-            <button onClick={() => setKind(null)}>关闭记忆</button>
-            <EmployeePanelBody
-              {...({
-                ctx: scope,
-                binding,
-                sessionId,
-                kind,
-                useTabInfo: () => ({
-                  tab: { visible: true, signal: lifetime.signal },
-                }),
-              } as Parameters<typeof EmployeePanelBody>[0])}
-            />
-          </>
+        <button onClick={() => setDetails(true)}>查看另一员工详情</button>
+        {details && (
+          <EmployeeDetailsDialog
+            open
+            personaOnly
+            onClose={() => setDetails(false)}
+            workspaceId={container.dataset.workspaceId!}
+            scopeId={container.dataset.scopeId!}
+            instanceId={container.dataset.detailId!}
+            headers={{
+              'x-allrice-expected-session-id': container.dataset.loginId!,
+              'x-allrice-expected-viewer-id': container.dataset.viewerId!,
+              'x-allrice-workspace-id': container.dataset.workspaceId!,
+              'x-allrice-organization-id': container.dataset.organizationId!,
+            }}
+          />
         )}
-        {snapshot && kind && kind !== 'experience' && (
+        {snapshot && kind && (
           <EmployeePanelContent
             key={kind}
             ctx={scope}

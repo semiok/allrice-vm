@@ -29,6 +29,7 @@ const workspace: Workspace = {
   canAdminister: false,
 };
 const headers = {
+  'x-allrice-expected-session-id': id(81),
   'x-allrice-expected-viewer-id': principal.personId,
   'x-allrice-workspace-id': workspace.workspaceId,
   'x-allrice-organization-id': principal.organizationId,

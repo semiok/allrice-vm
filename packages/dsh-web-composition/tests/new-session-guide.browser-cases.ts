@@ -239,7 +239,8 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
         .evaluate((element) => element === document.activeElement),
     )
     .toBe(true);
-  for (const item of ['交付资料', '企业资料', '记忆', '职业能力', '定时任务'])
+  expect(await guide.getByRole('button', { name: /记忆/ }).count()).toBe(0);
+  for (const item of ['交付资料', '企业资料', '职业能力', '定时任务'])
     await guide.getByRole('button', { name: new RegExp('^' + item) }).waitFor();
 
   // Moving the caret without editing after opening the guide must win.
@@ -316,7 +317,7 @@ async function checkFullHeightGuide(
   expect(list.bottom).toBeLessThanOrEqual(originalComposer.y);
   expect(list.fitsWidth).toBe(true);
   if (width === 1440) {
-    expect(list.shownCards).toBe(5);
+    expect(list.shownCards).toBe(4);
     expect(list.scrollHeight).toBe(list.clientHeight);
   }
   if (width === 390) {
@@ -681,7 +682,11 @@ async function checkLandscapeHeroAntiClip(page: Page) {
       (button) => button.getAttribute('aria-label') ?? '',
     ),
   );
-  expect(desktopEntryLabels.length).toBeGreaterThanOrEqual(3);
+  // The native guide has no workflow button without a workflow snapshot.
+  expect(desktopEntryLabels.map((label) => label.split('，')[0])).toEqual([
+    '交付成果',
+    '企业资料',
+  ]);
   try {
     for (const size of [
       { width: 740, height: 360 },
@@ -797,7 +802,7 @@ export async function captureNewSessionGuide(
         ),
     ).toEqual(
       variant === 'guide'
-        ? ['files', 'materials', 'experience', 'skills', 'schedules']
+        ? ['files', 'materials', 'skills', 'schedules']
         : [variant === 'apps' ? 'brand' : 'team'],
     );
   }

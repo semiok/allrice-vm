@@ -78,7 +78,6 @@ function TerminalSurface(props: { identity: typeof identity }) {
     return (
       <div className={workbench.panel} style={{ height: 'calc(100vh - 30px)' }}>
         <WorkbenchStart
-          experience
           workflow
           onOpen={() => {}}
           terminal={
