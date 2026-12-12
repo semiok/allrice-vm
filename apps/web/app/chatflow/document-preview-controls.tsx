@@ -61,10 +61,10 @@ export class DocumentReadingArea extends Component<
     const host = this.host;
     if (!host || !parent) return;
     if (host.parentElement === parent) {
-      // Leave the offset alone if the heading itself is in view.
+      // Only the pre-update heading determines whether the reader was past it.
       if (before && slot && before.scroll.contains(slot)) {
         const height = slot.getBoundingClientRect().height;
-        if (height && height !== before.height && before.top >= height)
+        if (height && height !== before.height)
           before.scroll.scrollTop = before.top + height - before.height;
       }
       return;

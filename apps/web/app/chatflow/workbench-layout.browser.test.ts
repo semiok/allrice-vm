@@ -18662,6 +18662,24 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     });
   }
 
+  function pdfHeading(frame: Locator) {
+    return frame.locator(
+      '[data-document-zoom-scrollport] > :has(header[aria-label="文件操作"])',
+    );
+  }
+
+  // At 80px the toolbar is already offscreen. A new alert moves the start
+  // of the pages, so the same reading position has a larger scrollTop.
+  async function measurePdfAlertGrowth(frame: Locator) {
+    const heading = pdfHeading(frame);
+    const before = (await heading.boundingBox())!.height;
+    return async () => {
+      const growth = (await heading.boundingBox())!.height - before;
+      expect(growth).toBeGreaterThan(0);
+      return growth;
+    };
+  }
+
   async function retainedPdfReader(f: Awaited<ReturnType<typeof fixture>>) {
     await f.panel
       .getByText('Delivery original preview', { exact: true })
@@ -18696,7 +18714,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       node.style.getPropertyValue('--document-zoom'),
     );
     const previewReads = f.state.workbenchPreviewReads;
-    return async (visible: boolean | 'tab-hidden' = false) => {
+    return async (visible: boolean | 'tab-hidden' = false, alertGrowth = 0) => {
       expect(await original.evaluate((node) => node.isConnected)).toBe(true);
       expect(
         await original.evaluate((node) =>
@@ -18721,7 +18739,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               node.querySelector<HTMLElement>('[data-document-zoom-scrollport]')
                 ?.scrollTop,
           ),
-        ).toEqual(pixelGeometry(top));
+        ).toEqual(pixelGeometry(top + alertGrowth));
       expect(f.state.workbenchPreviewReads).toBe(previewReads);
       if (visible === true)
         expect(
@@ -18942,6 +18960,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           await button.waitFor();
           expect(await button.isEnabled()).toBe(true);
           expect(f.state.favoriteSettled.has(index * 2)).toBe(false);
+          const growth = await measurePdfAlertGrowth(
+            f.panel.locator('[data-document-zoom-frame]:visible'),
+          );
           release();
           await expect
             .poll(() => f.state.favoriteSettled.has(index * 2))
@@ -18956,7 +18977,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             f.state.favoriteIds.has(`${user}/${workspace}/${file.objectId}`),
           ).toBe(!desired);
           expect(f.state.favoriteWrites).toHaveLength(index * 2 + 1);
-          await expectReaderRetained(true);
+          await expectReaderRetained(true, await growth());
           await f.panel
             .getByRole('button', { name: '关闭工作台', exact: true })
             .click();
@@ -19073,6 +19094,10 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           .getByText('Delivery original preview', { exact: true })
           .waitFor();
         expect(await focused(), 'PDF viewport').toBe(true);
+        const shortName = toolbar.locator('[data-path-label]');
+        expect(await shortName.textContent()).toBe(file.fileName);
+        expect(await shortName.getAttribute('tabindex')).toBeNull();
+        expect(await shortName.getAttribute('role')).toBeNull();
       } finally {
         preview.resolve();
         chunk.resolve();
@@ -19082,7 +19107,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     30000,
   );
 
-  it.each(['page 3', 'last page'] as const)(
+  it.each(['page 1', 'page 3', 'last page', 'visible toolbar'] as const)(
     'MET247 anchors visible PDF content on %s when a metadata alert appears and clears above it',
     async (position) => {
       const f = await fixture({ width: 390 });
@@ -19115,12 +19140,22 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         const scale = await zoom();
         expect(Number(scale)).toBeCloseTo(1.5);
         const reads = f.state.workbenchPreviewReads;
+        const atStart = position === 'page 1';
         const atEnd = position === 'last page';
-        const anchor = atEnd
-          ? frame.locator('[data-pdf-page]').last()
-          : frame.getByText('Delivery original preview page 3', {
-              exact: true,
-            });
+        const toolbarVisible = position === 'visible toolbar';
+        const heading = pdfHeading(frame);
+        const anchor = toolbarVisible
+          ? toolbar
+          : atEnd
+            ? frame.locator('[data-pdf-page]').last()
+            : frame.getByText(
+                atStart
+                  ? 'Delivery original preview'
+                  : 'Delivery original preview page 3',
+                {
+                  exact: true,
+                },
+              );
         const y = async () =>
           anchor.evaluate(async (node, end) => {
             await new Promise<void>((done) =>
@@ -19128,7 +19163,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             );
             const rect = node.getBoundingClientRect();
             return end ? rect.bottom : rect.top;
-          }, atEnd);
+          }, atEnd || toolbarVisible);
         const failure = f.panel
           .getByRole('alert')
           .filter({ hasText: '预览加载失败' });
@@ -19152,7 +19187,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               .poll(() => f.state.deliverableRequests.length)
               .toBeGreaterThan(requests);
           }
-          if (atEnd) {
+          if (atStart || toolbarVisible) {
+            const height = (await heading.boundingBox())!.height;
+            await scroll.evaluate(
+              (n, top) => {
+                n.scrollTop = top;
+              },
+              toolbarVisible ? 20 : Math.ceil(height),
+            );
+          } else if (atEnd) {
             await scroll.evaluate((n) => {
               n.scrollTop = n.scrollHeight;
             });
@@ -19169,12 +19212,22 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           const box = (await scroll.boundingBox())!;
           expect(before).toBeGreaterThan(box.y);
           expect(before).toBeLessThan(box.y + box.height);
+          const prior = await scroll.evaluate((n) => n.scrollTop);
+          if (atStart) {
+            const old = (await heading.boundingBox())!;
+            expect(prior).toBe(Math.ceil(old.height));
+            expect(old.y + old.height).toBeLessThanOrEqual(box.y);
+          }
           (adding ? favorite : recovery).resolve();
           await failure.waitFor({ state: adding ? 'visible' : 'hidden' });
           if (!adding)
             await toolbar
               .getByRole('button', { name: '取消收藏', exact: true })
               .waitFor();
+          if (atStart && adding)
+            expect(prior).toBeLessThan((await heading.boundingBox())!.height);
+          if (toolbarVisible)
+            expect(await scroll.evaluate((n) => n.scrollTop)).toBe(20);
           expect
             .soft(
               Math.abs((await y()) - before),
@@ -19420,6 +19473,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             n.scrollTop = t;
           }, top);
           f.state.deliverablesStatus = 500;
+          const growth = await measurePdfAlertGrowth(frame);
           release();
           readerStage = 'metadata-failure';
           const failure = f.panel
@@ -19434,7 +19488,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           );
           expect(await fonts.isVisible()).toBe(true);
           expect(await scroll.evaluate((node) => node.scrollTop)).toEqual(
-            pixelGeometry(top),
+            pixelGeometry(top + (await growth())),
           );
           expect(
             await frame.evaluate((node) =>

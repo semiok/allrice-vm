@@ -1,8 +1,23 @@
 'use client';
 
-import { memo, useId, useMemo, useState, type ReactNode } from 'react';
+import {
+  memo,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -28,6 +43,71 @@ import styles from './document-reader.module.css';
 import { FontNotice } from './dsh-upstream/document/office/FontNotice';
 import { zh as officeZh } from './dsh-upstream/document/office/locales';
 import { DocumentToolbarButton } from './document-preview-controls';
+
+function DocumentIdentity({ title, id }: { title: string; id?: string }) {
+  const identity = useRef<HTMLDivElement>(null);
+  const [clipped, setClipped] = useState(false);
+  const [open, setOpen] = useState(false);
+
+  // Only material and delivery details supply an id. Follow PathLabel's
+  // own fit decision, including changes after the PDF viewport mounts.
+  useLayoutEffect(() => {
+    if (!id) return;
+    const label = identity.current?.querySelector('[data-path-label]');
+    if (!label) return;
+    const sync = () => setClipped(label.hasAttribute('data-path-clipped'));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(label, { attributeFilter: ['data-path-clipped'] });
+    return () => observer.disconnect();
+  }, [id]);
+
+  const reveal = !!id && clipped;
+  return (
+    <div className={styles.identity} ref={identity}>
+      <FileTypeIcon path={title} size={id ? 28 : 20} />
+      <PathLabel
+        id={id}
+        path={title}
+        className={styles.name}
+        {...(reveal && {
+          role: 'button',
+          tabIndex: 0,
+          'aria-haspopup': 'dialog',
+          onClick: () => setOpen(true),
+          onKeyDown(event) {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              event.currentTarget.click();
+            }
+          },
+        })}
+      />
+      {id && (
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogContent
+            size="compact"
+            finalFocus={() =>
+              identity.current?.querySelector<HTMLElement>(
+                '[data-path-label]',
+              ) ?? false
+            }
+          >
+            <DialogHeader>
+              <DialogTitle>文件名</DialogTitle>
+            </DialogHeader>
+            <DialogBody>
+              <DialogDescription>{title}</DialogDescription>
+            </DialogBody>
+            <DialogFooter>
+              <Button onClick={() => setOpen(false)}>关闭</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+    </div>
+  );
+}
 
 /** DSH primitives and preview chrome; Allrice only supplies scoped file actions. */
 export function DocumentToolbar(props: {
@@ -61,14 +141,7 @@ export function DocumentToolbar(props: {
       className={`${native.header} ${styles.toolbar} ${props.delivery ? styles.deliveryToolbar : ''}`}
       aria-label="文件操作"
     >
-      <div className={styles.identity}>
-        <FileTypeIcon path={props.title} size={props.delivery ? 28 : 20} />
-        <PathLabel
-          id={fileDescription}
-          path={props.title}
-          className={styles.name}
-        />
-      </div>
+      <DocumentIdentity title={props.title} id={fileDescription} />
       {props.description && (
         <p className={styles.materialPurpose}>{props.description}</p>
       )}

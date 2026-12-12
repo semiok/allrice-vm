@@ -155,8 +155,13 @@ suite('mobile employee shell in the installed native profile', () => {
         const data = createSyntheticPanelsData();
         data.catalog.references[0]!.fileName = title;
         data.files.files[0]!.fileName = deliveryTitle;
+        // The host syncs its theme in the background. Track every AllRice
+        // request and any direct download during name inspection.
+        const requests: string[] = [];
+        page.on('download', (download) => requests.push(download.url()));
         await page.route('**/api/v1/**', async (route) => {
           const p = new URL(route.request().url()).pathname;
+          requests.push(p);
           if (p.endsWith('/preview'))
             return route.fulfill({
               json: {
@@ -477,6 +482,36 @@ suite('mobile employee shell in the installed native profile', () => {
           }));
           expect(fileLabel.mask).toContain('linear-gradient');
           expect(fileLabel.gap).toBeGreaterThanOrEqual(12);
+          const requestCount = requests.length;
+          const dialog = page.getByRole('dialog', { name: '文件名' });
+          const fullName = dialog.getByText(name, { exact: true });
+          const active = () =>
+            path.evaluate((n) => n === document.activeElement);
+          for (const keyboard of [false, true]) {
+            if (keyboard) {
+              await back.focus();
+              await page.keyboard.press('Tab');
+              expect(await active()).toBe(true);
+              await page.keyboard.press('Enter');
+            } else if (touch) await path.tap();
+            else await path.click();
+            await reachable(fullName);
+            expect(
+              await fullName.evaluate((n) => n.scrollWidth <= n.clientWidth),
+            ).toBe(true);
+            if (keyboard) await page.keyboard.press('Escape');
+            else {
+              await shots(state + '-name');
+              const closeName = dialog.getByRole('button', { name: '关闭' });
+              if (touch) await closeName.tap();
+              else await closeName.click();
+            }
+            await dialog.waitFor({ state: 'hidden' });
+            await settle();
+            expect(await active()).toBe(true);
+            expect(requests.slice(requestCount)).toEqual([]);
+          }
+          await path.blur();
           await shots(state);
           const before = (await toolbar.boundingBox())!;
           await toolbar.evaluate((el) => {
