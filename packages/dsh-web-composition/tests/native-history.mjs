@@ -12,7 +12,7 @@ export async function importFromHost(hostRequire, name) {
 }
 
 /** Replay static history through native persistence; no event execution layer. */
-export async function prepareNativeHistory(hostRequire, root) {
+export async function prepareNativeHistory(hostRequire, root, mobile = false) {
   const { Context } = await importFromHost(hostRequire, '@deepseek-ai/cordis');
   const persistence = await importFromHost(
     hostRequire,
@@ -37,6 +37,47 @@ export async function prepareNativeHistory(hostRequire, root) {
       const [physical, ...events] = JSON.parse(
         raw.replaceAll('__WORKSPACE__', JSON.stringify(workspace).slice(1, -1)),
       );
+      if (mobile && name !== 'question-document') {
+        const reply = events.findLast((e) => e.type === 'assistant/message');
+        const text = reply.data.message.content[0];
+        if (name === 'subagent') {
+          text.text =
+            '## 销售记录复核\n\n' +
+            Array.from(
+              { length: 24 },
+              (_, i) =>
+                `**第 ${i + 1} 项**\u3000按订单号逐一比对销售明细与汇总表，三笔金额均一致，合计 5630 分。`,
+            ).join('\n\n');
+        } else {
+          text.text = [
+            '已核对三条销售记录，合计 **56.30 元**。\n',
+            '| 区域 | 单号 | 销售金额（元） | 复核金额（元） | 差额（元） | 核对结果 |',
+            '| --- | --- | ---: | ---: | ---: | --- |',
+            '| 华东 | AR-20261121-001 | 12.30 | 12.30 | 0.00 | 一致 |',
+            '| 华北 | AR-20261121-002 | 24.00 | 24.00 | 0.00 | 一致 |',
+            '| 华南 | AR-20261121-003 | 20.00 | 20.00 | 0.00 | 一致 |',
+            '\n明细见下方核对说明。',
+          ].join('\n');
+          // DSH selects deliveries preceding the closing assistant message.
+          const seq = reply.seq;
+          for (const event of events) if (event.seq >= seq) event.seq++;
+          events.splice(events.indexOf(reply), 0, {
+            type: 'deliverables/presented',
+            seq,
+            time: reply.time,
+            data: {
+              turn: 1,
+              callId: 'fixture-present',
+              files: [
+                {
+                  path: join(workspace, deliveryName),
+                  description: '三条销售记录的核对说明',
+                },
+              ],
+            },
+          });
+        }
+      }
       const header = { ...physical };
       delete header.type;
       // The public backend owns filename/layout/codec selection and validates rows.

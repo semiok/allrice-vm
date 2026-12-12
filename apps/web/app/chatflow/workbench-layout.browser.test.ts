@@ -16431,14 +16431,22 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             const areaBox = (await reading.boundingBox())!;
             const previewBox = (await preview.boundingBox())!;
             expect(areaBox.height).toBeGreaterThan(0);
-            expect(Math.abs(previewBox.y - areaBox.y)).toBeLessThan(1);
-            expect(previewBox.height).toBeGreaterThanOrEqual(
-              areaBox.height - 1,
-            );
+            const heading = (await toolbar.boundingBox())!;
+            const pdf = kind === 'pdf' || kind === 'docx';
+            const inset = pdf ? 0 : heading.height;
+            expect(Math.abs(previewBox.y - areaBox.y - inset)).toBeLessThan(1);
+            if (pdf) {
+              expect(
+                await toolbar.evaluate(
+                  (n) => !!n.closest('[data-document-zoom-scrollport]'),
+                ),
+              ).toBe(true);
+            } else expect(Math.abs(heading.y - areaBox.y)).toBeLessThan(1);
+            const available = areaBox.height - inset;
+            expect(available).toBeGreaterThan(0);
+            expect(previewBox.height).toBeGreaterThanOrEqual(available - 1);
             if (kind !== 'md')
-              expect(Math.abs(previewBox.height - areaBox.height)).toBeLessThan(
-                1,
-              );
+              expect(Math.abs(previewBox.height - available)).toBeLessThan(1);
             await captureF3(f.page, `reading-${kind}-page`, { width, theme });
             if (kind === 'md') {
               await toolbar
@@ -16539,6 +16547,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                 pageCount,
               );
             }
+            expect(
+              (await toolbar.boundingBox())!.y + heading.height,
+            ).toBeLessThanOrEqual(areaBox.y + 1);
             const footerBox = (await footer.boundingBox())!;
             expect(footerBox.y).toBeGreaterThanOrEqual(areaBox.y - 1);
             expect(footerBox.y + footerBox.height).toBeLessThanOrEqual(
@@ -17152,7 +17163,13 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             .locator('[class*="deliveryPreview"]:visible')
             .boundingBox())!;
           const areaBox = (await readingArea.boundingBox())!;
-          expect(Math.abs(previewBox.y - areaBox.y)).toBeLessThan(1);
+          const heading = (await readingArea
+            .locator('header[aria-label="文件操作"]')
+            .boundingBox())!;
+          expect(Math.abs(heading.y - areaBox.y)).toBeLessThan(1);
+          expect(
+            Math.abs(previewBox.y - heading.y - heading.height),
+          ).toBeLessThan(1);
           // The approved canvas keeps short text natural after recovering,
           // with its actions immediately below instead of a full-height gap.
           expect(previewBox.height).toBeGreaterThan(0);
@@ -18006,14 +18023,21 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             const areaBox = (await reading.boundingBox())!;
             const previewBox = (await preview.boundingBox())!;
             expect(areaBox.height).toBeGreaterThan(0);
-            expect(Math.abs(previewBox.y - areaBox.y)).toBeLessThan(1);
-            expect(previewBox.height).toBeGreaterThanOrEqual(
-              areaBox.height - 1,
-            );
+            const heading = (await toolbar.boundingBox())!;
+            const inset = pdfKind ? 0 : heading.height;
+            expect(Math.abs(previewBox.y - areaBox.y - inset)).toBeLessThan(1);
+            if (pdfKind) {
+              expect(
+                await toolbar.evaluate(
+                  (n) => !!n.closest('[data-document-zoom-scrollport]'),
+                ),
+              ).toBe(true);
+            } else expect(Math.abs(heading.y - areaBox.y)).toBeLessThan(1);
+            const available = areaBox.height - inset;
+            expect(available).toBeGreaterThan(0);
+            expect(previewBox.height).toBeGreaterThanOrEqual(available - 1);
             if (kind !== 'md')
-              expect(Math.abs(previewBox.height - areaBox.height)).toBeLessThan(
-                1,
-              );
+              expect(Math.abs(previewBox.height - available)).toBeLessThan(1);
             expect((await footer.boundingBox())!.y).toBeGreaterThanOrEqual(
               areaBox.y + areaBox.height - 1,
             );
@@ -18170,6 +18194,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                 pdfPageCount,
               );
             }
+            expect(
+              (await toolbar.boundingBox())!.y + heading.height,
+            ).toBeLessThanOrEqual(areaBox.y + 1);
             const footerBox = (await footer.boundingBox())!;
             expect(footerBox.y).toBeGreaterThanOrEqual(areaBox.y - 1);
             expect(footerBox.y + footerBox.height).toBeLessThanOrEqual(
@@ -18508,7 +18535,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     await failure.waitFor();
     const geometry = await failure.evaluate((node) => {
       const toolbar = node.previousElementSibling!;
-      const preview = node.nextElementSibling!;
+      const preview = node.parentElement!.nextElementSibling!;
       const alertBox = node.getBoundingClientRect();
       const toolbarBox = toolbar.getBoundingClientRect();
       const toolbarStyle = getComputedStyle(toolbar);
@@ -18525,7 +18552,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           toolbar.matches('header[aria-label="文件操作"]') &&
           alertBox.top >= toolbarBox.bottom,
         beforePreview:
-          preview.matches('[class*="deliveryReadingArea"]') &&
+          (preview.matches('[class*="deliveryPreview"]') ||
+            preview.querySelector('[data-pdf-page]') !== null) &&
           alertBox.bottom <= preview.getBoundingClientRect().top,
         inViewport: alertBox.top >= 0 && alertBox.bottom <= innerHeight,
         inlineInsetError: Math.max(
@@ -18598,6 +18626,22 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           ),
       )
       .toEqual([true, true, true]);
+  }
+
+  // The file actions now scroll away with the pages. Bring the action into
+  // view, then keep reading at the original offset while the write is pending.
+  async function clickPdfActionAndRead(button: Locator) {
+    const scroll = button
+      .page()
+      .locator('[data-document-zoom-scrollport]:visible');
+    await scroll.evaluate((n) => {
+      n.scrollTop = 20;
+    });
+    await button.click();
+    expect(await scroll.evaluate((n) => n.scrollTop)).toBe(20);
+    await scroll.evaluate((n) => {
+      n.scrollTop = 80;
+    });
   }
 
   async function retainedPdfReader(f: Awaited<ReturnType<typeof fixture>>) {
@@ -18710,7 +18754,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           f.state.favoriteDelay = new Promise<void>((done) => {
             release = done;
           });
-          await button.click();
+          await clickPdfActionAndRead(button);
           await expect
             .poll(() => f.state.favoriteWrites.length)
             .toBe(index + 1);
@@ -18847,7 +18891,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             name: desired ? '收藏' : '取消收藏',
             exact: true,
           });
-          await button.click();
+          await clickPdfActionAndRead(button);
           await expect
             .poll(() => f.state.favoriteWrites.length)
             .toBe(index * 2 + 1);
@@ -18906,7 +18950,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           await failure.waitFor();
           f.state.favoriteStatus = 200;
           f.state.favoriteDelay = null;
-          await button.click();
+          await clickPdfActionAndRead(button);
           const recovered = toolbar.getByRole('button', {
             name: desired ? '取消收藏' : '收藏',
             exact: true,
@@ -19100,6 +19144,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             (request) => request.objectId === file.objectId,
           ).length;
           readerStage = 'favorite-write';
+          await scroll.evaluate((n) => {
+            n.scrollTop = 20;
+          });
           f.state.favoriteDelay = new Promise<void>((done) => {
             release = done;
           });
@@ -19118,6 +19165,10 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             exact: true,
           });
           await fonts.waitFor();
+          expect(await scroll.evaluate((n) => n.scrollTop)).toBe(20);
+          await scroll.evaluate((n, t) => {
+            n.scrollTop = t;
+          }, top);
           f.state.deliverablesStatus = 500;
           release();
           readerStage = 'metadata-failure';
@@ -25008,6 +25059,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
                 parseFloat(parentStyle.paddingRight),
               host: rect('[class*="deliveryViewport"]'),
               reading: rect('[class*="deliveryReadingArea"]'),
+              toolbar: rect('header[aria-label="文件操作"]'),
             };
           });
           await diagnostics.mark('image-scrollport-geometry', geometry);
@@ -25030,10 +25082,14 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               geometry.parent.width - geometry.insetLeft - geometry.insetRight,
             ),
           );
-          for (const key of ['x', 'y', 'height'] as const)
-            expect(geometry.reading[key]).toEqual(
-              pixelGeometry(geometry.host[key]),
-            );
+          expect(geometry.reading.x).toEqual(pixelGeometry(geometry.host.x));
+          expect(geometry.reading.y).toEqual(pixelGeometry(geometry.toolbar.y));
+          expect(geometry.toolbar.bottom).toEqual(
+            pixelGeometry(geometry.host.y),
+          );
+          expect(geometry.reading.bottom).toEqual(
+            pixelGeometry(geometry.host.bottom),
+          );
           for (const key of ['y', 'height'] as const)
             expect(geometry.frame[key]).toEqual(
               pixelGeometry(geometry.host[key]),

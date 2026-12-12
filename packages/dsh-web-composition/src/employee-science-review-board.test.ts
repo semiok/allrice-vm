@@ -1,6 +1,7 @@
 import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { IconChecklistOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { materialsSciencePackRelease } from '@allrice/contracts';
 import {
   bindEmployeeScienceReviewBoard,
@@ -790,6 +791,19 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
 
       expect(renderPane()).toContain('data-slot="science-review-board"');
       // Verify deliverables.file.actions works in headless SaaS (`available: false`, P1-NEW-1):
+      const HeaderAction = registeredSlots.find(
+        (slot) => slot.meta.name === 'conversation.session.header.actions',
+      )!.component;
+      const header = renderToStaticMarkup(
+        createElement(HeaderAction, { sessionId: 'native-sess-1' }),
+      );
+      expect(header).toContain('aria-label="打开科研评审板"');
+      expect(header).toContain(
+        renderToStaticMarkup(
+          createElement(IconChecklistOutlineRegular, { size: 16 }),
+        ),
+      );
+
       const DeliverableAction = registeredSlots.find(
         (s) => s.meta.name === 'deliverables.file.actions',
       )?.component;

@@ -12,17 +12,19 @@ export function DocumentBackButton({
   onClick: () => void;
 }) {
   return (
-    <Button
-      type="button"
-      variant="ghost"
-      size="sm"
-      className={styles.back}
-      aria-label={`‹ ${label}`}
-      startIcon={<IconChevronLeftOutlineRegular size={16} />}
-      onClick={onClick}
-    >
-      {label}
-    </Button>
+    <div className={styles.backBar}>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        className={styles.back}
+        aria-label={`‹ ${label}`}
+        startIcon={<IconChevronLeftOutlineRegular size={16} />}
+        onClick={onClick}
+      >
+        {label}
+      </Button>
+    </div>
   );
 }
 

@@ -18,7 +18,6 @@ import {
   IconCloseCircleFillRegular,
   IconCloseOutlineRegular,
   IconCodeOutlineRegular,
-  IconCompareSplitOutlineRegular,
   IconEditOutlineRegular,
   IconPlusOutlineRegular,
   IconRefreshOutlineRegular,
@@ -4031,7 +4030,7 @@ export function bindEmployeeScienceReviewBoard(
             className={css.headerTrigger}
             aria-label="打开科研评审板"
             title="科研评审板"
-            icon={<IconCompareSplitOutlineRegular size={16} />}
+            icon={<IconChecklistOutlineRegular size={16} />}
             onClick={() => {
               native.sidebarRight.openResource(
                 formatScienceBundleResourceAddress({ sessionId }),

@@ -153,7 +153,127 @@
   flex: none;
 }
 
+.workbenchShell :global([data-child-readonly]) {
+  padding: var(--ar-space-3);
+  background: var(--dsw-alias-bg-base);
+  border-top: 1px solid var(--dsw-alias-border-l2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-caption);
+}
+
+.conversationReturn.conversationReturn {
+  display: none;
+}
+
 @media (width < 768px) {
+  /* The zero-width grid track must not be the panel's containing block. */
+  .workbenchShell :global([data-rightbar-col]) {
+    position: static;
+  }
+
+  .workbenchShell :global([data-sidebar-right-panel]) {
+    left: 0;
+    right: 0;
+    width: 100% !important;
+    max-width: 100% !important;
+    --dsh-sidebar-width: 100% !important;
+  }
+
+  .workbenchShell :global([data-sidebar-right-mode]) {
+    display: none;
+  }
+
+  /* Keep DockKit's command mounted while removing its hit area, keyboard
+     target and blocked-command tooltip from the mobile tab strip. */
+  .workbenchShell
+    :global([data-dockkit-strip] > span:has(> [data-dockkit-split-button])) {
+    display: contents;
+    interactivity: inert;
+  }
+  .workbenchShell :global([data-dockkit-split-button]) {
+    interactivity: inert;
+    position: absolute;
+    width: 0;
+    height: 0;
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .workbenchShell :global([data-sidebar-right-panel] [data-dockkit-strip]) {
+    padding-left: 86px;
+  }
+
+  .workbenchShell:global(
+      body:has([data-rightbar-fullscreen][data-sidebar-collapsed])
+    )
+    .conversationReturn {
+    position: fixed;
+    top: var(--ar-space-1);
+    left: var(--ar-space-1);
+    z-index: 55;
+    display: inline-flex;
+    width: 78px;
+    padding-inline: 0;
+    gap: 2px;
+    font: var(--dsw-font-xs-13);
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .workbenchShell
+    :global(header[data-window-drag] [aria-label='打开科研评审板']) {
+    width: 26px;
+    padding-inline: 0;
+    flex: none;
+  }
+
+  .workbenchShell :global(header[data-window-drag] [aria-haspopup='tree']) {
+    padding-inline: 0;
+    gap: 2px;
+    max-width: 86px;
+  }
+  .workbenchShell
+    :global(header[data-window-drag] [aria-haspopup='tree'] > span) {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .workbenchShell :global([data-presented-file]) {
+    height: auto;
+    min-height: 60px;
+    align-items: flex-start;
+    padding-block: 10px;
+  }
+
+  .workbenchShell :global([data-presented-file] > div) {
+    flex-wrap: wrap;
+    gap: var(--ar-space-2);
+  }
+
+  .workbenchShell
+    :global(
+      [data-presented-file] > div > div:has([data-presented-description])
+    ) {
+    flex: 1 1 100%;
+  }
+
+  .workbenchShell :global([data-presented-file] > div > div:has(button)) {
+    max-width: 100%;
+    flex-wrap: wrap;
+    gap: var(--ar-space-2);
+  }
+
+  .workbenchShell :global([data-conversation-content] [data-composer-seat]) {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+
+  .workbenchShell :global([data-composer-seat]:has([data-child-readonly])) {
+    background-color: var(--dsw-alias-bg-base);
+  }
+
   /* Collapse the native 56px web rail on phones so View A uses 100% width. */
   .workbenchShell :global(div:has(> [data-shell-bottom]):has(#chat-sidebar)) {
     grid-template-columns: 0px minmax(0, 1fr) 0px !important;
@@ -182,7 +302,7 @@
     overflow: visible;
   }
 
-  /* Compact mobile header spacing so =, title, catalog, 4 entries and [|] fit cleanly at 390px. */
+  /* Compact mobile header spacing so the back arrow, title, catalog, 4 entries and [|] fit cleanly at 390px. */
   .workbenchShell
     :global(
       header[data-window-drag]:has(> [data-conversation-header-leading])

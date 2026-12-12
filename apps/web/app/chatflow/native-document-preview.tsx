@@ -43,6 +43,7 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
   toolResult = false,
   active = true,
   onReadFailure,
+  heading,
   footer,
   imageHorizontalInset,
 }: {
@@ -56,6 +57,7 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
   toolResult?: boolean;
   active?: boolean;
   onReadFailure?: () => void;
+  heading?: ReactNode;
   footer?: ReactNode;
   imageHorizontalInset?: number;
 }) {
@@ -160,7 +162,13 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
       <NativeHtmlPreview base64={preview.base64} interactive={interactive} />
     );
   if (preview.kind === 'pdf')
-    return <NativePdfPreview base64={preview.base64} footer={footer} />;
+    return (
+      <NativePdfPreview
+        base64={preview.base64}
+        heading={heading}
+        footer={footer}
+      />
+    );
   if (preview.kind === 'image')
     return (
       <NativeImagePreview

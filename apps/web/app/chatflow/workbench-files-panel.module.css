@@ -22,6 +22,29 @@
   min-width: 0;
   overflow: auto;
 }
+.deliveryHeading {
+  flex: none;
+  min-width: 0;
+}
+/* PDF uses its own scrollport for both the heading and the footer. */
+.deliveryViewport:only-child {
+  grid-row: 2;
+}
+.deliveryViewport .deliveryHeading {
+  position: sticky;
+  left: 0;
+  width: 100%;
+}
+/* Reserve the visible remainder for the native zoom/sheet viewport. Its
+   ordinary footer overflows the zero track into the same outer scrollport. */
+.deliveryReadingArea:has(> .deliveryViewport) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) 0;
+}
+.deliveryReadingArea > .detailFooter {
+  align-self: start;
+}
 .deliveryDetail .deliveryPreview {
   box-sizing: border-box;
   flex: none;
@@ -236,7 +259,7 @@
   color: var(--ar-danger-text);
 }
 @media (max-width: 600px) {
-  .deliveryDetail > .error {
+  .deliveryHeading > .error {
     margin-inline: var(--ar-space-2, 8px);
   }
 }

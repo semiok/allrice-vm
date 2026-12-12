@@ -38,6 +38,14 @@
 }
 .deliveryToolbar .identity {
   flex-basis: 100%;
+  gap: var(--ar-space-3);
+}
+.deliveryToolbar .name[data-path-clipped] {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    currentColor var(--ar-space-3)
+  );
 }
 .deliveryToolbar .name {
   font: var(--ar-font-heading);
@@ -64,12 +72,16 @@
 .controls > * {
   flex: none;
 }
-.back.back {
+.backBar {
   flex: none;
-  align-self: flex-start;
-  margin: 12px 12px 4px;
-  padding-inline: 10px;
-  border-radius: var(--dsw-radius-sm);
+  padding-block: 2px 1px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+}
+.back.back {
+  width: 100%;
+  justify-content: flex-start;
+  border-radius: 0;
   color: var(--dsw-alias-label-secondary);
   font: var(--ar-font-caption);
 }
@@ -209,6 +221,11 @@
 .pdfWithFooter {
   min-height: 0;
   overflow: auto;
+}
+/* Keep the native scroll offset when a metadata notice above the pages
+   appears or clears during a favorite write. */
+.pdfWithFooter [data-document-zoom-scrollport] {
+  overflow-anchor: none;
 }
 .pdfWithFooter [data-pdf-preview] {
   padding: 6px;

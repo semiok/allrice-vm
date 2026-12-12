@@ -767,50 +767,8 @@ export function WorkspaceFilePreview(props: {
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter =
     !!props.deliverable && !error && preview?.kind === 'pdf' && !source;
-  const content = (
-    <div
-      className={`${reader.content} ${nativeViewport ? reader.officeContent : ''} ${props.deliverable ? detail.deliveryPreview : ''} ${props.deliverable && nativeViewport ? detail.deliveryViewport : ''} ${props.deliverable ? documentPreviewPresentation(preview, source) : ''}`}
-    >
-      {preview ? (
-        <>
-          <NativeDocumentPreview
-            active={props.active}
-            preview={preview}
-            fileName={props.title}
-            pageUrl={props.dataClient ? undefined : `${base}/preview${query}`}
-            readPage={props.dataClient ? readPage : undefined}
-            headers={props.tenantHeaders}
-            source={source}
-            interactive={interactive}
-            toolResult={toolResult}
-            footer={pdfFooter ? footer : undefined}
-            imageHorizontalInset={props.deliverable ? 16 : undefined}
-          />
-          {props.deliverable &&
-            preview.kind === 'download_only' &&
-            preview.retryable === true && (
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={reloadPreview}
-              >
-                重新加载
-              </Button>
-            )}
-        </>
-      ) : !error ? (
-        <DocumentPreviewLoading />
-      ) : null}
-    </div>
-  );
-  return (
-    <div
-      className={`${reader.reader} ${props.deliverable ? detail.deliveryDetail : ''}`}
-    >
-      {props.deliverable && props.onBack && (
-        <DocumentBackButton label="交付成果" onClick={props.onBack} />
-      )}
+  const heading = (
+    <>
       <DocumentToolbar
         key={
           props.deliverable ? `${props.objectId}/${props.active}` : undefined
@@ -955,13 +913,65 @@ export function WorkspaceFilePreview(props: {
           )}
         </WorkbenchPanelAlert>
       )}
+    </>
+  );
+  const fileHeading = <div className={detail.deliveryHeading}>{heading}</div>;
+  const content = (
+    <div
+      className={`${reader.content} ${nativeViewport ? reader.officeContent : ''} ${props.deliverable ? detail.deliveryPreview : ''} ${props.deliverable && nativeViewport ? detail.deliveryViewport : ''} ${props.deliverable ? documentPreviewPresentation(preview, source) : ''}`}
+    >
+      {preview ? (
+        <>
+          <NativeDocumentPreview
+            active={props.active}
+            preview={preview}
+            fileName={props.title}
+            pageUrl={props.dataClient ? undefined : `${base}/preview${query}`}
+            readPage={props.dataClient ? readPage : undefined}
+            headers={props.tenantHeaders}
+            source={source}
+            interactive={interactive}
+            toolResult={toolResult}
+            heading={pdfFooter ? fileHeading : undefined}
+            footer={pdfFooter ? footer : undefined}
+            imageHorizontalInset={props.deliverable ? 16 : undefined}
+          />
+          {props.deliverable &&
+            preview.kind === 'download_only' &&
+            preview.retryable === true && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={reloadPreview}
+              >
+                重新加载
+              </Button>
+            )}
+        </>
+      ) : !error ? (
+        <DocumentPreviewLoading />
+      ) : null}
+    </div>
+  );
+  return (
+    <div
+      className={`${reader.reader} ${props.deliverable ? detail.deliveryDetail : ''}`}
+    >
+      {props.deliverable && props.onBack && (
+        <DocumentBackButton label="交付成果" onClick={props.onBack} />
+      )}
       {props.deliverable ? (
         <div className={detail.deliveryReadingArea}>
+          {!pdfFooter && fileHeading}
           {content}
           {!pdfFooter && footer}
         </div>
       ) : (
-        content
+        <>
+          {heading}
+          {content}
+        </>
       )}
     </div>
   );

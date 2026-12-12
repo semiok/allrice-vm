@@ -35,6 +35,7 @@ type PdfModule = { PdfBody: React.ComponentType<NativePdfProps> };
 const loadPdf = () => loadNativeDocumentModule<PdfModule>('pdf');
 const retain = () => {};
 const PdfFooterContext = React.createContext<{
+  heading?: React.ReactNode;
   footer: React.ReactNode;
   setViewportMounted: (mounted: boolean) => void;
 } | null>(null);
@@ -49,6 +50,7 @@ function PdfFooterViewport(props: ZoomViewportProps) {
   }, [setViewportMounted]);
   return (
     <ZoomViewport {...props} horizontalInset={12}>
+      {integration?.heading}
       <div className={reader.pdfPages}>{props.children}</div>
       <div className={reader.pdfFooter}>{integration?.footer}</div>
     </ZoomViewport>
@@ -57,9 +59,11 @@ function PdfFooterViewport(props: ZoomViewportProps) {
 
 export function NativePdfPreview({
   base64,
+  heading,
   footer,
 }: {
   base64: string;
+  heading?: React.ReactNode;
   footer?: React.ReactNode;
 }) {
   const scrollport = useNativePreviewGestures();
@@ -71,8 +75,8 @@ export function NativePdfPreview({
   const [error, setError] = React.useState('');
   const [viewportMounted, setViewportMounted] = React.useState(false);
   const integration = React.useMemo(
-    () => ({ footer, setViewportMounted }),
-    [footer],
+    () => ({ heading, footer, setViewportMounted }),
+    [heading, footer],
   );
   const [store] = React.useState(() => createPdfStore().create());
   const state = React.useSyncExternalStore(
@@ -139,6 +143,7 @@ export function NativePdfPreview({
   return footer ? (
     <PdfFooterContext.Provider value={integration}>
       <div className={`${styles.zoomPreview} ${reader.pdfWithFooter}`}>
+        {!viewportMounted && heading}
         <div className={reader.pdfRenderer}>{body}</div>
         {!viewportMounted && footer}
       </div>

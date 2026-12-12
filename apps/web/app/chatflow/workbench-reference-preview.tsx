@@ -203,32 +203,8 @@ export function ReferenceSnapshotPreview(props: {
 
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter = !!props.material && preview?.kind === 'pdf' && !source;
-  const content = (
-    <div
-      className={`${css.content} ${nativeViewport ? css.officeContent : ''} ${props.material ? detail.deliveryPreview : ''} ${props.material && nativeViewport ? detail.deliveryViewport : ''} ${props.material ? documentPreviewPresentation(preview, source) : ''}`}
-    >
-      {preview ? (
-        <NativeDocumentPreview
-          active={props.active}
-          preview={preview}
-          fileName={props.title}
-          pageUrl={props.dataClient ? undefined : base + '/preview' + query}
-          readPage={props.dataClient ? readPage : undefined}
-          headers={props.headers}
-          source={source}
-          footer={pdfFooter ? props.material?.footer : undefined}
-        />
-      ) : !error ? (
-        <DocumentPreviewLoading
-          label={props.material ? undefined : '正在读取资料版本…'}
-        />
-      ) : null}
-    </div>
-  );
-  return (
-    <div
-      className={`${css.reader} ${props.material ? detail.deliveryDetail : ''}`}
-    >
+  const heading = (
+    <>
       <DocumentToolbar
         key={base}
         delivery={!!props.material}
@@ -291,13 +267,47 @@ export function ReferenceSnapshotPreview(props: {
         </WorkbenchPanelAlert>
       )}
       {props.material?.beforePreview}
+    </>
+  );
+  const fileHeading = <div className={detail.deliveryHeading}>{heading}</div>;
+  const content = (
+    <div
+      className={`${css.content} ${nativeViewport ? css.officeContent : ''} ${props.material ? detail.deliveryPreview : ''} ${props.material && nativeViewport ? detail.deliveryViewport : ''} ${props.material ? documentPreviewPresentation(preview, source) : ''}`}
+    >
+      {preview ? (
+        <NativeDocumentPreview
+          active={props.active}
+          preview={preview}
+          fileName={props.title}
+          pageUrl={props.dataClient ? undefined : base + '/preview' + query}
+          readPage={props.dataClient ? readPage : undefined}
+          headers={props.headers}
+          source={source}
+          heading={pdfFooter ? fileHeading : undefined}
+          footer={pdfFooter ? props.material?.footer : undefined}
+        />
+      ) : !error ? (
+        <DocumentPreviewLoading
+          label={props.material ? undefined : '正在读取资料版本…'}
+        />
+      ) : null}
+    </div>
+  );
+  return (
+    <div
+      className={`${css.reader} ${props.material ? detail.deliveryDetail : ''}`}
+    >
       {props.material ? (
         <div className={detail.deliveryReadingArea}>
+          {!pdfFooter && fileHeading}
           {content}
           {!pdfFooter && props.material.footer}
         </div>
       ) : (
-        content
+        <>
+          {heading}
+          {content}
+        </>
       )}
     </div>
   );

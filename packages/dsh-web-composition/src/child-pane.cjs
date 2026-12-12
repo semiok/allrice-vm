@@ -105,11 +105,7 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
         React.createElement(
           'div',
           {
-            style: {
-              padding: '12px',
-              fontSize: '12px',
-              color: 'var(--dsw-alias-label-tertiary)',
-            },
+            'data-child-readonly': '',
             role: 'status',
           },
           '只读会话 · 由主员工安排后续工作',

@@ -1,0 +1,392 @@
+import { mkdir, mkdtemp } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { chromium, type Browser, type Locator } from 'playwright-core';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startInstalledProfile } from './installed-profile';
+import { writeEmployeePanelsFixture } from './employee-panels-fixture';
+import {
+  createSyntheticPanelsData,
+  panelsClock,
+} from './fixtures/employee-panels/data';
+import { createSidebarFixtureData } from './fixtures/sidebar-data.mjs';
+
+const suite =
+  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+    ? describe
+    : describe.skip;
+const title =
+  '699378a4ab37d6c0db879f6ec20939a52d717fceb9ae367e2b1bc69071e50b32_opt.webp';
+const sample = Array.from(
+  { length: 40 },
+  (_, i) =>
+    `第 ${i + 1} 条\u3000核对销售明细。按订单所属区域汇总各项金额，核对产品交付时间和客户信息。`,
+).join('\n\n');
+
+suite('mobile employee shell in the installed native profile', () => {
+  let browser: Browser,
+    host: Awaited<ReturnType<typeof startInstalledProfile>>,
+    artifacts: string;
+  beforeAll(async () => {
+    const parent = resolve(
+      process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ?? tmpdir(),
+    );
+    await mkdir(parent, { recursive: true });
+    artifacts = await mkdtemp(join(parent, 'mobile-shell-'));
+    console.info('Mobile shell evidence', artifacts);
+    host = await startInstalledProfile(
+      await writeEmployeePanelsFixture(artifacts),
+      {
+        mobileHistory: true,
+        fixtureGlobals: { __mobileShell: createSidebarFixtureData() },
+      },
+    );
+    browser = await chromium.launch({
+      headless: true,
+      executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+    });
+  }, 180000);
+  afterAll(async () => {
+    try {
+      await browser?.close();
+    } finally {
+      await host?.close();
+    }
+  });
+
+  it.each([390, 1440])(
+    'keeps navigation, read-only history and document actions reachable at %ipx',
+    async (width) => {
+      const mobile = width < 768;
+      const height = mobile ? 844 : 900;
+      const page = await browser.newPage({
+        viewport: { width, height },
+        deviceScaleFactor: 1,
+        timezoneId: 'UTC',
+        reducedMotion: 'reduce',
+      });
+      page.setDefaultTimeout(10000);
+      const errors: string[] = [];
+      page.on('pageerror', (err) => errors.push(err.message));
+      const phoneBack = page.getByRole('button', {
+        name: '返回对话',
+        exact: true,
+      });
+      const right = page.locator(
+        '[data-sidebar-right-panel][data-sidebar-right-open]:visible',
+      );
+      const corner = page.locator('[data-sidebar-right-expand]:visible');
+      const catalog = page.getByRole('button', {
+        name: '1 个子智能体',
+        exact: true,
+      });
+      const entry = page.locator('[aria-label="工作台入口"]');
+      const settle = async () =>
+        page.evaluate(
+          () =>
+            new Promise<void>((done) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => done())),
+            ),
+        );
+      const shots = async (state: string) => {
+        for (const theme of ['light', 'dark'] as const) {
+          await page.mouse.move(1, 405);
+          await page.evaluate(
+            (mode) => window.__allricePanelsIntegration!.setTheme(mode),
+            theme,
+          );
+          await settle();
+          expect(
+            await page.evaluate(() => document.documentElement.scrollWidth),
+          ).toBe(width);
+          if (process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR)
+            await page.screenshot({
+              path: join(artifacts, `${width}-${theme}-${state}.png`),
+              animations: 'disabled',
+            });
+        }
+      };
+      const reachable = async (el: Locator) => {
+        await el.waitFor();
+        expect(
+          await el.evaluate((n) => {
+            const r = n.getBoundingClientRect();
+            return (
+              r.left >= 0 &&
+              r.right <= innerWidth &&
+              n.contains(
+                document.elementFromPoint(
+                  r.left + r.width / 2,
+                  r.top + r.height / 2,
+                ),
+              )
+            );
+          }),
+        ).toBe(true);
+      };
+      const close = async () => {
+        await (
+          mobile ? phoneBack : right.locator('[data-sidebar-right-toggle]')
+        ).click();
+        await right.waitFor({ state: 'detached' });
+        await page
+          .locator('[data-dockkit-strip]:visible')
+          .waitFor({ state: 'hidden' });
+        await reachable(corner);
+        if (mobile)
+          expect(
+            await corner.evaluate((n) => n === document.activeElement),
+          ).toBe(true);
+      };
+      try {
+        await page.addInitScript((clock) => {
+          Date.now = () => Date.parse(clock);
+        }, panelsClock);
+        const data = createSyntheticPanelsData();
+        data.catalog.references[0]!.fileName = title;
+        data.files.files[0]!.fileName = title;
+        await page.route('**/api/v1/**', async (route) => {
+          const p = new URL(route.request().url()).pathname;
+          if (p.endsWith('/preview'))
+            return route.fulfill({
+              json: {
+                kind: 'text',
+                text: sample,
+                mediaType: 'text/plain',
+                offset: 1,
+                lines: 79,
+                eof: true,
+              },
+            });
+          if (p.endsWith('/publications'))
+            return route.fulfill({ json: data.catalog });
+          if (p.endsWith('/files')) return route.fulfill({ json: data.files });
+          return route.fulfill({ status: 404, json: {} });
+        });
+        await page.goto(host.authUrl);
+        const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
+        await proceed.or(entry).first().waitFor();
+        if (await proceed.isVisible()) await proceed.click();
+        await page.waitForFunction(
+          () => window.__allricePanelsIntegration?.evidence().nativeInputReady,
+        );
+        await page.evaluate(async () => {
+          const owner = window.__allricePanelsIntegration!;
+          await owner.clearInput();
+          await owner.renameSession(
+            '核对销售记录并计算合计，整理每个部门本季度交付成果和工作参考资料',
+          );
+        });
+        if (!mobile)
+          await page
+            .getByRole('button', { name: '收起侧边栏', exact: true })
+            .click();
+        const card = page.locator('[data-presented-file]');
+        await card.waitFor();
+        await settle();
+        const board = page.getByRole('button', {
+          name: '打开科研评审板',
+          exact: true,
+        });
+        const actions = card.getByRole('button', {
+          name: /^(科研评审板|查看详情)$/,
+        });
+        expect(await actions.count()).toBe(2);
+        await reachable(catalog);
+        await reachable(board);
+        await reachable(corner);
+        if (mobile) {
+          expect((await board.boundingBox())!.width).toBe(26);
+          for (const control of await entry.getByRole('button').all())
+            await reachable(control);
+          const a = (await actions.first().boundingBox())!,
+            b = (await actions.last().boundingBox())!;
+          expect(b.x - a.x - a.width).toBeGreaterThanOrEqual(4);
+          expect((await card.boundingBox())!.height).toBeGreaterThan(60);
+          for (const action of await actions.all()) await reachable(action);
+        }
+        await shots('chat');
+        if (mobile) {
+          const cdp = await page.context().newCDPSession(page);
+          await cdp.send('Emulation.setSafeAreaInsetsOverride', {
+            insets: { bottom: 34 },
+          });
+          await settle();
+          const seat = page.locator(
+            '[data-conversation-content] [data-composer-seat]:visible',
+          );
+          expect(
+            await seat.evaluate((n) => getComputedStyle(n).paddingBottom),
+          ).toBe('34px');
+          const rect = (await seat.boundingBox())!;
+          expect(rect.y + rect.height).toBeLessThanOrEqual(height);
+          await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: {} });
+          await cdp.detach();
+        }
+        const menu = page
+          .getByRole('button', { name: '展开侧边栏', exact: true })
+          .first();
+        await menu.click();
+        const dismiss = page
+          .getByRole('button', { name: '收起侧边栏', exact: true })
+          .first();
+        await reachable(dismiss);
+        await shots('drawer');
+        await dismiss.click();
+        await reachable(catalog);
+        await catalog.click();
+        const tree = page.getByRole('tree', { name: '子智能体会话' });
+        await (
+          mobile
+            ? tree.getByRole('treeitem').first()
+            : tree.getByRole('button', { name: /在侧边栏打开/ })
+        ).click();
+        const child = right.locator('[data-sidebar-chat]');
+        const status = child
+          .getByRole('status')
+          .filter({ hasText: '只读会话' });
+        await status.waitFor();
+        const scroller = child.locator('[data-conversation-scroll]').first();
+        await expect
+          .poll(() => scroller.evaluate((n) => n.scrollHeight - n.clientHeight))
+          .toBeGreaterThan(0);
+        const bottom = (await status.boundingBox())!.y;
+        await scroller.evaluate((n) => {
+          n.scrollTop = (n.scrollHeight - n.clientHeight) / 2;
+        });
+        await settle();
+        expect(
+          await scroller.evaluate(
+            (n) =>
+              n.scrollTop > 0 && n.scrollTop < n.scrollHeight - n.clientHeight,
+          ),
+        ).toBe(true);
+        expect((await status.boundingBox())!.y).toBeCloseTo(bottom, 0);
+        await scroller.evaluate((n) => {
+          n.scrollTop = n.scrollHeight * 0.425;
+        });
+        await settle();
+        const box = (await right.boundingBox())!;
+        if (mobile) {
+          expect(box).toEqual({ x: 0, y: 0, width, height });
+          expect(
+            await page
+              .locator('[data-rightbar-col]')
+              .evaluate((n) => getComputedStyle(n).position),
+          ).toBe('static');
+          await reachable(phoneBack);
+          expect(
+            await right.locator('[data-sidebar-right-mode]').isVisible(),
+          ).toBe(false);
+          expect(
+            await right.locator('[data-dockkit-split-button]').isVisible(),
+          ).toBe(false);
+        } else {
+          expect(box.width).toBeLessThan(width);
+          expect(await phoneBack.count()).toBe(0);
+          await reachable(right.locator('[data-sidebar-right-mode]'));
+        }
+        expect(
+          await status.evaluate((n) => getComputedStyle(n).backgroundColor),
+        ).toMatch(/^rgb\(/);
+        expect(
+          await child
+            .locator('textarea:visible,[contenteditable=true]:visible')
+            .count(),
+        ).toBe(0);
+        expect((await status.boundingBox())!.y).toBeGreaterThan(height - 65);
+        await shots('child');
+        if (mobile) {
+          const cdp = await page.context().newCDPSession(page);
+          await cdp.send('Emulation.setSafeAreaInsetsOverride', {
+            insets: { bottom: 34 },
+          });
+          await settle();
+          expect(
+            await child
+              .locator('[data-composer-seat]')
+              .evaluate((el) => getComputedStyle(el).paddingBottom),
+          ).toBe('34px');
+          expect((await status.boundingBox())!.y).toBeCloseTo(bottom - 34, 0);
+          await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: {} });
+          await cdp.detach();
+          for (const compactWidth of [740, width]) {
+            await page.setViewportSize({ width: compactWidth, height });
+            await settle();
+            await reachable(phoneBack);
+            expect(await right.boundingBox()).toEqual({
+              x: 0,
+              y: 0,
+              width: compactWidth,
+              height,
+            });
+            const split = right.locator('[data-dockkit-split-button]');
+            expect(
+              await split.evaluate((n) => {
+                (n as HTMLElement).focus();
+                return document.activeElement === n;
+              }),
+            ).toBe(false);
+          }
+        }
+        await close();
+        for (const [label, state] of [
+          ['企业资料', 'materials'],
+          ['交付成果', 'delivery'],
+        ] as const) {
+          await entry
+            .getByRole('button', { name: new RegExp('^' + label) })
+            .click();
+          const row = right
+            .getByText(title, { exact: true })
+            .filter({ visible: true })
+            .first();
+          await row.waitFor();
+          await shots(state + '-list');
+          await row.click();
+          const toolbar = right.locator(
+            'header[aria-label="文件操作"]:visible',
+          );
+          const back = right.getByRole('button', {
+            name: '‹ ' + label,
+            exact: true,
+          });
+          await right
+            .getByText(/第 1 条\u3000核对销售明细/)
+            .first()
+            .waitFor();
+          await reachable(back);
+          const origin = (await back.boundingBox())!;
+          expect(
+            (await toolbar.boundingBox())!.y - origin.y,
+          ).toBeLessThanOrEqual(38);
+          await shots(state);
+          const before = (await toolbar.boundingBox())!;
+          await toolbar.evaluate((el) => {
+            el.parentElement!.parentElement!.scrollTop = 355;
+          });
+          await settle();
+          expect((await toolbar.boundingBox())!.y).toBeLessThan(
+            before.y - before.height,
+          );
+          expect(await back.boundingBox()).toEqual(origin);
+          await shots(state + '-scroll');
+          await back.click();
+          await toolbar.waitFor({ state: 'hidden' });
+          await row.waitFor();
+          await close();
+        }
+        expect(errors).toEqual([]);
+      } catch (error) {
+        console.error(errors);
+        await page.screenshot({
+          path: join(artifacts, `failure-${width}.png`),
+        });
+        throw error;
+      } finally {
+        await page.close();
+      }
+    },
+    60000,
+  );
+});
