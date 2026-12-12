@@ -23,6 +23,7 @@ import {
   type VmStartupMemoryWait,
 } from '../memory-gate.js';
 import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js';
+import { dEntryHttpProblem, sendDEntryHttpProblem } from './http.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { deferred } from './native-entry.fixture.js';
 
@@ -50,6 +51,12 @@ async function fixture(
   options?: {
     reconnectGraceMs?: number;
     nextCarrierRevoked?: () => AbortSignal;
+    admitAttempt?: Parameters<
+      typeof createStageAAccountWorkbenchOwner
+    >[0]['admitAttempt'];
+    startVm?: Parameters<
+      typeof createStageAAccountWorkbenchOwner
+    >[0]['startVm'];
   },
 ) {
   const root: DEntryAccountWorkbenchRoot = {
@@ -110,9 +117,16 @@ async function fixture(
     typeof createStageAAccountWorkbenchOwner
   >[0]['runtime'];
   const start = vi.fn<
-    (context: RequestContext, signal: AbortSignal) => Promise<void>
+    (
+      context: RequestContext,
+      signal: AbortSignal,
+      attempt?: object,
+    ) => Promise<void>
   >(async () => {});
   const resolve = vi.fn(async () => host);
+  const read = vi.fn<() => Promise<{ phase: string } | null>>(async () => ({
+    phase: 'running',
+  }));
   const runningControl = vi.fn(async () => ({ host, jobId }));
   const openWorkbenchRoot = vi.fn<Runtime['openWorkbenchRoot']>(
     async () => root,
@@ -127,6 +141,7 @@ async function fixture(
     service: {
       start,
       resolve,
+      read,
       async assertCurrentBinding() {},
     },
     runningControl,
@@ -149,6 +164,8 @@ async function fixture(
     startFirstVm: start,
     waitForStartupMemory,
     ...(resumeRunningVm && { resumeRunningVm }),
+    ...(options?.admitAttempt && { admitAttempt: options.admitAttempt }),
+    ...(options?.startVm && { startVm: options.startVm }),
     openCarrier: async () => ({
       host,
       jobId,
@@ -189,6 +206,7 @@ async function fixture(
     identity,
     start,
     resolve,
+    read,
     host,
     jobId,
     runningControl,
@@ -601,6 +619,7 @@ it.each(['ready', 'failed'] as const)(
         f.context,
         expect.any(AbortSignal),
         f.identity,
+        expect.any(Object),
       );
       expect(wait).not.toHaveBeenCalled();
       expect(f.start).not.toHaveBeenCalled();
@@ -1903,4 +1922,434 @@ it('clears armed detach and expired timers cleanly on owner shutdown', async () 
     vi.useRealTimers();
     await f.owner.close();
   }
+});
+
+it('does not reuse a cached firstEntry ready proof on normal refresh after VM deletion', async () => {
+  const f = await fixture();
+  vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+  try {
+    await expect
+      .poll(() =>
+        f.owner.firstEntry!(
+          f.context,
+          { workspaceId: f.root.workspaceId, phase: 'prepare' },
+          f.lifetime,
+        ),
+      )
+      .toMatchObject({ state: 'ready', proofId: expect.any(String) });
+    const firstProof = (await f.owner.firstEntry!(
+      f.context,
+      { workspaceId: f.root.workspaceId, phase: 'prepare' },
+      f.lifetime,
+    )) as { state: 'ready'; proofId: string };
+
+    // Simulate admin VM deletion before the user refreshes without retry: true.
+    f.resolve.mockRejectedValue(new PersonVmError('NOT_FOUND'));
+    f.read.mockResolvedValue({ phase: 'deleted' });
+    const restart = deferred<void>();
+    f.start.mockImplementationOnce(async (_ctx, _sig, attempt) => {
+      expect(attempt).toBeTypeOf('object');
+      await restart.promise;
+    });
+
+    const refreshed = await f.owner.firstEntry!(
+      f.context,
+      { workspaceId: f.root.workspaceId, phase: 'prepare' },
+      f.lifetime,
+    );
+    expect(refreshed).toEqual({ state: 'preparing' });
+    await expect.poll(() => f.start.mock.calls.length).toBe(1);
+
+    const replacementHost = {
+      ...f.host,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: f.host.leaseEpoch + 1,
+      generation: randomUUID(),
+    };
+    const replacementJobId = randomUUID();
+    f.resolve.mockResolvedValue(replacementHost);
+    f.read.mockResolvedValue({ phase: 'running' });
+    f.runningControl.mockResolvedValue({
+      host: replacementHost,
+      jobId: replacementJobId,
+    });
+    restart.resolve();
+
+    await expect
+      .poll(() =>
+        f.owner.firstEntry!(
+          f.context,
+          { workspaceId: f.root.workspaceId, phase: 'prepare' },
+          f.lifetime,
+        ),
+      )
+      .toMatchObject({ state: 'ready', proofId: expect.any(String) });
+    const secondProof = (await f.owner.firstEntry!(
+      f.context,
+      { workspaceId: f.root.workspaceId, phase: 'prepare' },
+      f.lifetime,
+    )) as { state: 'ready'; proofId: string };
+    expect(secondProof.proofId).not.toBe(firstProof.proofId);
+  } finally {
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('passes the same attempt token across LEASE_CONFLICT retries in firstEntry', async () => {
+  const f = await fixture();
+  vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+  const attempts: unknown[] = [];
+  f.resolve.mockRejectedValue(new PersonVmError('NOT_FOUND'));
+  const done = deferred<void>();
+  f.start
+    .mockImplementationOnce(async (_ctx, _sig, attempt) => {
+      attempts.push(attempt);
+      throw new PersonVmError('LEASE_CONFLICT');
+    })
+    .mockImplementationOnce(async (_ctx, _sig, attempt) => {
+      attempts.push(attempt);
+      f.resolve.mockResolvedValue(f.host);
+      done.resolve();
+    });
+  try {
+    await expect(
+      f.owner.firstEntry!(
+        f.context,
+        { workspaceId: f.root.workspaceId, phase: 'prepare' },
+        f.lifetime,
+      ),
+    ).resolves.toEqual({ state: 'preparing' });
+    await done.promise;
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toBeTypeOf('object');
+    expect(attempts[0]).toBe(attempts[1]);
+  } finally {
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('does not reuse cached firstEntry ready proof when replacement VM is starting or short reads fail twice', async () => {
+  const f = await fixture();
+  vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+  try {
+    await expect
+      .poll(() =>
+        f.owner.firstEntry!(
+          f.context,
+          { workspaceId: f.root.workspaceId, phase: 'prepare' },
+          f.lifetime,
+        ),
+      )
+      .toMatchObject({ state: 'ready', proofId: expect.any(String) });
+
+    // Case 1: firstHost fails while a replacement VM is starting (service.read returns 'starting').
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    f.read.mockResolvedValue({ phase: 'starting' });
+    const replacementStart = deferred<void>();
+    f.start.mockImplementationOnce(async () => {
+      await replacementStart.promise;
+    });
+    await expect(
+      f.owner.firstEntry!(
+        f.context,
+        { workspaceId: f.root.workspaceId, phase: 'prepare' },
+        f.lifetime,
+      ),
+    ).resolves.toEqual({ state: 'preparing' });
+    await expect.poll(() => f.start.mock.calls.length).toBe(1);
+
+    // Finish replacement start to populate a new cached ready entry.
+    const nextHost = {
+      ...f.host,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: f.host.leaseEpoch + 1,
+      generation: randomUUID(),
+    };
+    const nextJobId = randomUUID();
+    f.resolve.mockResolvedValue(nextHost);
+    f.runningControl.mockResolvedValue({ host: nextHost, jobId: nextJobId });
+    replacementStart.resolve();
+    await expect
+      .poll(() =>
+        f.owner.firstEntry!(
+          f.context,
+          { workspaceId: f.root.workspaceId, phase: 'prepare' },
+          f.lifetime,
+        ),
+      )
+      .toMatchObject({ state: 'ready' });
+
+    // Case 2: both firstHost AND service.read fail (transient short-read failures) -> must NOT return stale ready!
+    f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
+    f.read.mockRejectedValue(new Error('short-read-2'));
+    const secondRestart = deferred<void>();
+    f.start.mockImplementationOnce(async () => {
+      await secondRestart.promise;
+    });
+    await expect(
+      f.owner.firstEntry!(
+        f.context,
+        { workspaceId: f.root.workspaceId, phase: 'prepare' },
+        f.lifetime,
+      ),
+    ).resolves.toEqual({ state: 'preparing' });
+    await expect.poll(() => f.start.mock.calls.length).toBe(2);
+    secondRestart.resolve();
+  } finally {
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('runs admitAttempt before returning preparing and forwards attempt to resumeRunningVm in both firstEntry and prepare', async () => {
+  const admitted: unknown[] = [];
+  const resumed: unknown[] = [];
+  const startAttempts: unknown[] = [];
+  const gate = deferred<void>();
+  const f = await fixture(
+    async () => {
+      await gate.promise;
+    },
+    async (_ctx, _sig, _id, attempt) => {
+      resumed.push(attempt);
+      return false;
+    },
+    {
+      admitAttempt: async (_ctx, _sig, attempt) => {
+        admitted.push(attempt);
+      },
+      startVm: async (_ctx, _id, _sig, attempt) => {
+        startAttempts.push(attempt);
+      },
+    },
+  );
+  vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
+  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  f.resolve.mockRejectedValue(new PersonVmError('NOT_FOUND'));
+  f.start.mockImplementation(async (...args: unknown[]) => {
+    startAttempts.push(args.at(-1));
+    f.resolve.mockResolvedValue(f.host);
+  });
+  try {
+    // 1. firstEntry calls admitAttempt BEFORE returning { state: 'preparing' }.
+    expect(
+      await f.owner.firstEntry!(
+        f.context,
+        { workspaceId: f.root.workspaceId, phase: 'prepare' },
+        f.lifetime,
+      ),
+    ).toEqual({ state: 'preparing' });
+    expect(admitted).toHaveLength(1);
+    expect(startAttempts).toHaveLength(0);
+
+    // 2. prepare calls admitAttempt BEFORE returning { state: 'preparing' }.
+    expect(
+      await f.owner.prepare!(
+        f.context,
+        {
+          selection: {
+            workspaceId: f.root.workspaceId,
+            employeeInstanceId: f.root.employeeInstanceId,
+            threadId: f.root.threadId,
+          },
+        },
+        f.lifetime,
+      ),
+    ).toEqual({ state: 'preparing' });
+    expect(admitted).toHaveLength(2);
+    expect(startAttempts).toHaveLength(0);
+
+    gate.resolve();
+    await expect.poll(() => startAttempts.length).toBe(2);
+    expect(resumed).toEqual(expect.arrayContaining([admitted[0], admitted[1]]));
+    expect(startAttempts).toEqual(
+      expect.arrayContaining([admitted[0], admitted[1]]),
+    );
+  } finally {
+    gate.resolve();
+    vi.mocked(database.isDEntryFirstEmployee).mockReset();
+    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    await f.owner.close();
+  }
+});
+
+it('maps direct and cause-wrapped PostgreSQL SQLSTATEs per D4.8 while preserving auth/domain priority and hiding SQL', () => {
+  // Auth / domain errors always take priority over wrapped SQLSTATEs.
+  const deniedWithSql = Object.assign(
+    new database.DataAccessError('authorization_denied'),
+    {
+      cause: {
+        code: '23505',
+        detail: 'Key (thread_id)=(secret) already exists.',
+      },
+    },
+  );
+  expect(dEntryHttpProblem(deniedWithSql)).toEqual({
+    status: 404,
+    code: 'RESOURCE_NOT_FOUND',
+  });
+  const unauthWithSql = Object.assign(
+    new database.DataAccessError('authentication_required'),
+    { cause: { code: '55P03' } },
+  );
+  expect(dEntryHttpProblem(unauthWithSql)).toEqual({
+    status: 401,
+    code: 'AUTHENTICATION_REQUIRED',
+  });
+  // P2-4: Neutral outer wrapper -> nested domain/auth error -> deeper SQLSTATE
+  // still resolves to the domain/auth problem rather than leaking 409/503.
+  expect(
+    dEntryHttpProblem(
+      new Error('outer neutral wrapper', { cause: deniedWithSql }),
+    ),
+  ).toEqual({
+    status: 404,
+    code: 'RESOURCE_NOT_FOUND',
+  });
+  expect(
+    dEntryHttpProblem(
+      new Error('outer neutral wrapper', {
+        cause: new Error('middle wrapper', {
+          cause: Object.assign(
+            new database.DataAccessError('authentication_required'),
+            { cause: { code: '40P01' } },
+          ),
+        }),
+      }),
+    ),
+  ).toEqual({
+    status: 401,
+    code: 'AUTHENTICATION_REQUIRED',
+  });
+
+  // Direct and .cause-wrapped 40P01 / 55P03 / 40001 -> retryable 503.
+  for (const state of ['40P01', '55P03', '40001'] as const) {
+    expect(dEntryHttpProblem({ code: state })).toEqual({
+      status: 503,
+      code: 'DEPENDENCY_UNAVAILABLE',
+      retryable: true,
+    });
+    expect(
+      dEntryHttpProblem(
+        new Error('outer', {
+          cause: new Error('middle', {
+            cause: { code: state, message: 'SELECT * FROM secret_table' },
+          }),
+        }),
+      ),
+    ).toEqual({
+      status: 503,
+      code: 'DEPENDENCY_UNAVAILABLE',
+      retryable: true,
+    });
+  }
+
+  // Direct and .cause-wrapped 23505 -> 409 CONFLICT, retryable: false.
+  expect(dEntryHttpProblem({ code: '23505' })).toEqual({
+    status: 409,
+    code: 'CONFLICT',
+    retryable: false,
+  });
+  const wrappedUnique = new Error('insert failed', {
+    cause: { code: '23505', detail: 'Key (thread_id, vm_id) already exists' },
+  });
+  expect(dEntryHttpProblem(wrappedUnique)).toEqual({
+    status: 409,
+    code: 'CONFLICT',
+    retryable: false,
+  });
+
+  // Verify sendDEntryHttpProblem writes exact retryable flag and never leaks SQL details.
+  const capture = (err: unknown) => {
+    let status = 0;
+    let body = '';
+    const res = {
+      destroyed: false,
+      writableEnded: false,
+      headersSent: false,
+      writeHead(code: number) {
+        status = code;
+        return this;
+      },
+      end(chunk: string) {
+        body = chunk;
+        return this;
+      },
+    } as unknown as Parameters<typeof sendDEntryHttpProblem>[0];
+    sendDEntryHttpProblem(res, err, randomUUID());
+    return {
+      status,
+      body,
+      json: JSON.parse(body) as { error: Record<string, unknown> },
+    };
+  };
+  const lockTimeoutResp = capture(
+    new Error('lock failed', {
+      cause: { code: '55P03', query: 'SELECT * FROM person_virtual_machines' },
+    }),
+  );
+  expect(lockTimeoutResp.status).toBe(503);
+  expect(lockTimeoutResp.json.error).toMatchObject({
+    code: 'DEPENDENCY_UNAVAILABLE',
+    retryable: true,
+  });
+  expect(lockTimeoutResp.body).not.toContain('SELECT');
+  expect(lockTimeoutResp.body).not.toContain('55P03');
+
+  const uniqueResp = capture(wrappedUnique);
+  expect(uniqueResp.status).toBe(409);
+  expect(uniqueResp.json.error).toMatchObject({
+    code: 'CONFLICT',
+    retryable: false,
+  });
+  expect(uniqueResp.body).not.toContain('thread_id');
+  expect(uniqueResp.body).not.toContain('23505');
+
+  // P2-5: Unrelated outer 5-char code (e.g. EPIPE) must NOT mask inner supported SQLSTATE 23505.
+  expect(
+    dEntryHttpProblem(
+      Object.assign(new Error('broken pipe'), {
+        code: 'EPIPE',
+        cause: { code: '23505' },
+      }),
+    ),
+  ).toEqual({
+    status: 409,
+    code: 'CONFLICT',
+    retryable: false,
+  });
+
+  // P2-5: Deep .cause chain (> 8 levels, e.g. depth 12) must still classify domain and SQLSTATE errors.
+  let deepAuth: unknown = new database.DataAccessError('authorization_denied');
+  let deepUnique: unknown = { code: '23505' };
+  for (let i = 0; i < 12; i++) {
+    deepAuth = new Error(`wrap-auth-${i}`, { cause: deepAuth });
+    deepUnique = new Error(`wrap-unique-${i}`, { cause: deepUnique });
+  }
+  expect(dEntryHttpProblem(deepAuth)).toEqual({
+    status: 404,
+    code: 'RESOURCE_NOT_FOUND',
+  });
+  expect(dEntryHttpProblem(deepUnique)).toEqual({
+    status: 409,
+    code: 'CONFLICT',
+    retryable: false,
+  });
+
+  // P2-5: Cyclic .cause graph terminates cleanly without infinite loop or stack overflow.
+  const cycleA: { message: string; cause?: unknown } = { message: 'cycleA' };
+  const cycleB: { message: string; cause?: unknown } = {
+    message: 'cycleB',
+    cause: cycleA,
+  };
+  cycleA.cause = cycleB;
+  expect(dEntryHttpProblem(cycleA)).toEqual({
+    status: 503,
+    code: 'DEPENDENCY_UNAVAILABLE',
+    retryable: false,
+  });
 });

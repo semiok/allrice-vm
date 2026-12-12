@@ -158,6 +158,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const workspaceId = principal.workspaceId;
       const personId = principal.user.id;
       const vmId = randomUUID();
+      await db`insert into person_virtual_machines
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,phase,disk_tier,disk_retained,native_created,egress_receipt)
+        values (${personId},${organizationId},${vmId},${randomUUID()},1,'running','warm',true,true,'{}'::jsonb)`;
 
       // Seed two employee instances (lead + colleague) so delegation/team-return joins match real data.
       async function seedEmployee(label: string) {

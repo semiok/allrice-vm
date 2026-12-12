@@ -944,12 +944,53 @@ async function readChatSessionPage(
       and s.execution_generation='4.0'
       ${
         dEntry.accountVmId !== undefined
-          ? sql`and s.visibility='private' and exists (
-              select 1 from allrice_d_entry_employee_sessions origin
-              where origin.vm_id=${dEntry.accountVmId} and origin.thread_id=s.id
-                and origin.organization_id=s.organization_id and origin.workspace_id=s.workspace_id
-                and origin.person_id=s.owner_id and origin.employee_instance_id=s.employee_instance_id
-                and origin.parent_native_session_id is null)`
+          ? sql`and s.visibility='private' and (
+              exists (
+                select 1 from allrice_d_entry_employee_sessions origin
+                where origin.vm_id=${dEntry.accountVmId} and origin.thread_id=s.id
+                  and origin.organization_id=s.organization_id and origin.workspace_id=s.workspace_id
+                  and origin.person_id=s.owner_id and origin.employee_instance_id=s.employee_instance_id
+                  and origin.parent_native_session_id is null
+              )
+              or (
+                exists (
+                  select 1 from person_virtual_machines vm
+                  where vm.person_id=s.owner_id and vm.organization_id=s.organization_id
+                    and vm.vm_id=${dEntry.accountVmId} and vm.disk_retained and vm.phase<>'deleted'
+                )
+                and exists (
+                  select 1 from allrice_d_entry_employee_sessions prev
+                  where prev.thread_id=s.id and prev.vm_id<>${dEntry.accountVmId}
+                    and prev.organization_id=s.organization_id and prev.workspace_id=s.workspace_id
+                    and prev.person_id=s.owner_id and prev.employee_instance_id=s.employee_instance_id
+                    and prev.parent_native_session_id is null
+                )
+                and not exists (
+                  select 1 from (
+                    select prev.vm_id from allrice_d_entry_employee_root_claims prev
+                    where prev.thread_id=s.id and prev.vm_id<>${dEntry.accountVmId}
+                    union
+                    select prev.vm_id from allrice_d_entry_employee_sessions prev
+                    where prev.thread_id=s.id and prev.vm_id<>${dEntry.accountVmId}
+                  ) prior
+                  where not exists (
+                    select 1 from allrice_audit_events e
+                    where e.resource_type='person_vm'
+                      and e.action='person_vm.platform.purge-disk.succeeded'
+                      and e.organization_id=s.organization_id
+                      and e.resource_id=prior.vm_id
+                      and e.metadata @> jsonb_build_object('personId', s.owner_id::text)
+                    union all
+                    select 1 from person_vm_audit a
+                    where a.vm_id=prior.vm_id
+                      and a.person_id=s.owner_id
+                      and a.organization_id=s.organization_id
+                      and a.action='delete-disk'
+                      and a.result='succeeded'
+                  )
+                )
+              )
+            )`
           : sql`and s.d_entry_native_root->>'nativeSessionId' is not null`
       }
       ${dEntry.threadId ? sql`and s.id=${dEntry.threadId}` : sql``}

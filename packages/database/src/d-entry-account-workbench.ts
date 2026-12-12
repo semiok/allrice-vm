@@ -35,13 +35,14 @@ export function isDEntryFirstEmployee(
   workspaceId: string,
   signal?: AbortSignal,
   transaction?: TransactionSql,
+  options?: { lock?: boolean },
 ) {
   if (transaction)
     return firstEmployeeAvailable(
       context,
       workspaceId,
       transaction,
-      true,
+      options?.lock ?? true,
       signal,
     );
   return getDatabase().begin((tx) =>
@@ -290,7 +291,12 @@ export async function readDEntryAccountDirectory(
   selection: DEntrySelectionInput,
   vmId: string,
   signal: AbortSignal,
-  options: { allowArchivedAnchor?: boolean; transaction?: TransactionSql } = {},
+  options: {
+    allowArchivedAnchor?: boolean;
+    transaction?: TransactionSql;
+    cursor?: string;
+    limit?: number;
+  } = {},
 ) {
   const sql = options.transaction ?? getDatabase();
   if (options.allowArchivedAnchor) {
@@ -304,21 +310,25 @@ export async function readDEntryAccountDirectory(
         and thread_id=${selection.threadId} and parent_native_session_id is null`;
     if (!origin) throw new DataAccessError('not_found');
   }
-  const { workspace, roots } = await readDEntryEmployeeDirectoryProjection(
-    context,
-    options.allowArchivedAnchor
-      ? {
-          workspaceId: selection.workspaceId,
-          employeeInstanceId: selection.employeeInstanceId,
-        }
-      : selection,
-    signal,
-    {
-      accountVmId: vmId,
-      accountWorkspaceOnly: options.allowArchivedAnchor,
-      transaction: options.transaction,
-    },
-  );
+  const { workspace, roots, nextCursor } =
+    await readDEntryEmployeeDirectoryProjection(
+      context,
+      options.allowArchivedAnchor
+        ? {
+            workspaceId: selection.workspaceId,
+            employeeInstanceId: selection.employeeInstanceId,
+          }
+        : selection,
+      signal,
+      {
+        accountVmId: vmId,
+        accountWorkspaceOnly: options.allowArchivedAnchor,
+        anchorThreadId: selection.threadId ?? null,
+        transaction: options.transaction,
+        cursor: options.cursor,
+        limit: options.limit,
+      },
+    );
   signal.throwIfAborted();
   return {
     workspace: {
@@ -334,5 +344,10 @@ export async function readDEntryAccountDirectory(
       }),
     },
     roots,
+    ...(options.cursor !== undefined ||
+    options.limit !== undefined ||
+    (nextCursor !== undefined && nextCursor !== null)
+      ? { nextCursor: nextCursor ?? null }
+      : {}),
   };
 }

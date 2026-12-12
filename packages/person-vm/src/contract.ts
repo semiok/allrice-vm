@@ -257,7 +257,10 @@ export type PersonVmPrewarmObserver = {
 
 export type PersonVmPrewarmFence = PersonVmPrewarmTarget &
   PersonVmPrewarmObserver & {
-    assertAuthority(signal: AbortSignal): Promise<void>;
+    assertAuthority(
+      signal: AbortSignal,
+      transaction?: TransactionSql,
+    ): Promise<void>;
     dispatchUpgradeStop?(
       binding: PersonVmBinding,
       signal: AbortSignal,

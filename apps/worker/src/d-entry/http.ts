@@ -114,37 +114,93 @@ export async function currentDEntryRequest(
   return { context, identity };
 }
 
-export function dEntryHttpProblem(error: unknown) {
-  if (error instanceof AccountAttachmentFailure) {
-    switch (error.status) {
-      case 400:
-      case 413:
-        return { status: error.status, code: 'VALIDATION_FAILED' as const };
-      case 404:
-        return { status: 404, code: 'RESOURCE_NOT_FOUND' as const };
-      case 409:
-        return { status: 409, code: 'CONFLICT' as const };
+const SUPPORTED_PG_SQLSTATES = new Set(['40P01', '55P03', '40001', '23505']);
+
+function collectErrorGraph(root: unknown): object[] {
+  const seen = new Set<object>();
+  const ordered: object[] = [];
+  const queue: unknown[] = [root];
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || typeof current !== 'object' || seen.has(current)) continue;
+    seen.add(current);
+    ordered.push(current);
+    if ('cause' in current && current.cause !== undefined)
+      queue.push(current.cause);
+    if ('errors' in current && Array.isArray(current.errors)) {
+      for (const inner of current.errors) queue.push(inner);
     }
   }
-  const code =
-    error && typeof error === 'object' && 'code' in error
-      ? error.code
-      : undefined;
-  if (code === 'authentication_required')
-    return { status: 401, code: 'AUTHENTICATION_REQUIRED' as const };
-  if (
-    [
-      'authorization_denied',
-      'AUTHORIZATION_DENIED',
-      'not_found',
-      'tenant_context_invalid',
-      'execution_generation_mismatch',
-    ].includes(String(code))
-  )
-    return { status: 404, code: 'RESOURCE_NOT_FOUND' as const };
-  if (error instanceof SyntaxError || error instanceof z.ZodError)
-    return { status: 400, code: 'VALIDATION_FAILED' as const };
-  return { status: 503, code: 'DEPENDENCY_UNAVAILABLE' as const };
+  return ordered;
+}
+
+function readSupportedPgSqlState(nodes: readonly object[]): string | undefined {
+  for (const current of nodes) {
+    if (
+      'code' in current &&
+      typeof current.code === 'string' &&
+      SUPPORTED_PG_SQLSTATES.has(current.code)
+    )
+      return current.code;
+  }
+  return undefined;
+}
+
+type DEntryHttpProblem = {
+  status: number;
+  code:
+    | 'AUTHENTICATION_REQUIRED'
+    | 'RESOURCE_NOT_FOUND'
+    | 'VALIDATION_FAILED'
+    | 'CONFLICT'
+    | 'DEPENDENCY_UNAVAILABLE';
+  retryable?: boolean;
+};
+
+function classifyDEntryDomainError(
+  nodes: readonly object[],
+): DEntryHttpProblem | undefined {
+  for (const current of nodes) {
+    if (current instanceof AccountAttachmentFailure) {
+      switch (current.status) {
+        case 400:
+        case 413:
+          return { status: current.status, code: 'VALIDATION_FAILED' };
+        case 404:
+          return { status: 404, code: 'RESOURCE_NOT_FOUND' };
+        case 409:
+          return { status: 409, code: 'CONFLICT' };
+      }
+    }
+    const code = 'code' in current ? current.code : undefined;
+    if (code === 'authentication_required')
+      return { status: 401, code: 'AUTHENTICATION_REQUIRED' };
+    if (
+      [
+        'authorization_denied',
+        'AUTHORIZATION_DENIED',
+        'not_found',
+        'tenant_context_invalid',
+        'execution_generation_mismatch',
+      ].includes(String(code))
+    )
+      return { status: 404, code: 'RESOURCE_NOT_FOUND' };
+    if (current instanceof SyntaxError || current instanceof z.ZodError)
+      return { status: 400, code: 'VALIDATION_FAILED' };
+  }
+  return undefined;
+}
+
+export function dEntryHttpProblem(error: unknown): DEntryHttpProblem {
+  const nodes = collectErrorGraph(error);
+  const domain = classifyDEntryDomainError(nodes);
+  if (domain) return domain;
+  const sqlState = readSupportedPgSqlState(nodes);
+  if (sqlState === '40P01' || sqlState === '55P03' || sqlState === '40001')
+    return { status: 503, code: 'DEPENDENCY_UNAVAILABLE', retryable: true };
+  if (sqlState === '23505')
+    return { status: 409, code: 'CONFLICT', retryable: false };
+  return { status: 503, code: 'DEPENDENCY_UNAVAILABLE', retryable: false };
 }
 export function sendDEntryHttpProblem(
   response: ServerResponse,
@@ -158,7 +214,11 @@ export function sendDEntryHttpProblem(
     return;
   }
   const problem = options?.documentDenied
-    ? { status: options.documentDenied, code: 'AUTHORIZATION_DENIED' as const }
+    ? {
+        status: options.documentDenied,
+        code: 'AUTHORIZATION_DENIED' as const,
+        retryable: false,
+      }
     : dEntryHttpProblem(error);
   response.writeHead(problem.status, {
     'content-type': 'application/json',
@@ -170,7 +230,7 @@ export function sendDEntryHttpProblem(
         code: problem.code,
         message: 'The selected entry is not available',
         requestId,
-        retryable: false,
+        retryable: problem.retryable ?? false,
       },
     }),
   );

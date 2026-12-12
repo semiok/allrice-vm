@@ -1,15 +1,29 @@
-import { randomUUID } from 'node:crypto';
+import type { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { lstat, mkdir, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
+import { createRequire } from 'node:module';
+import type { AddressInfo, Socket } from 'node:net';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  accountFramePrefix,
   DEntryNativePrewarmAcceptedSchema,
   DEntryNativePrewarmResultSchema,
+  sameDEntryAccountHost,
+  sameDEntryAccountVm,
+  type DEntryAccountHostKey,
 } from '@allrice/contracts';
 import {
+  accountPublicationPeerHeader,
   authenticatePlatformSession,
   authenticateSession,
   closeDEntryAuthorityFeeds,
@@ -19,10 +33,20 @@ import {
   createDedicatedDatabase,
   createEmployeeInstance,
   createSession,
+  dEntryReleasePolicyKey,
   ensureBootstrapPortalPrincipal,
+  findExistingDEntryAccountThread,
+  hasUnfinishedDEntryA2Writes,
+  preparePersonNativeWebRoster,
+  publishDEntryAccountOutput,
+  readDEntryAccountDirectory,
+  readDEntryEmployeeSessionOrigin,
+  readPersonNativeWebRoster,
+  recordDEntryA2Write,
   requireDEntryNativeIdentity,
   revokeSession,
   updateDEntryReleasePolicy,
+  withDEntryAccountWorkDisk,
 } from '@allrice/database';
 import {
   ApfsPersonVmDisk,
@@ -48,8 +72,19 @@ import {
   createProductionPersonVmAuthority,
 } from './production-authority.js';
 import { createProductionCurrentPrewarm } from './production-prewarm.js';
+import { createProductionAccountWorkbench } from './production-account-workbench.js';
 import { installAssignedDEntryNativeRuntime } from '../business-runtime/native-prewarm.js';
 import { createAccountTaskRuntime } from '../native-web/account-task-runtime.js';
+import { accountWorkbenchCarrierRead } from '../native-web/account-authority-cache.js';
+import { personNativeWebRoster } from '../native-web/composition.js';
+import type {
+  StageAAccountControlPort,
+  StageAAccountGuestControl,
+} from '../native-web/account-runtime.js';
+import {
+  captureDEntryAccountPublicationOwner,
+  createDEntryAccountWorkbenchHandlers,
+} from '../d-entry/account-workbench-http.js';
 import { dEntryHttpDefaults } from '../d-entry/http.js';
 import {
   installDEntryNativeDataPort,
@@ -78,6 +113,8 @@ suite(
     ) => PersonVmService;
     let ledger: DiskPoolLedger;
     let store: PostgresPersonVmStore;
+    let diskRoot: string;
+    let disk: ApfsPersonVmDisk;
     let failKeyRemoval = false;
     let disconnectLeaseOnErase = false;
     let failImageCreation = false;
@@ -117,9 +154,11 @@ suite(
       return { status: response.status, json: await response.json() };
     }
     beforeAll(async () => {
-      fixture = await createRuntimeFixtureDatabase();
+      fixture = await createRuntimeFixtureDatabase({ ownDatabase: true });
+      if (!fixture.databaseUrl)
+        throw Error('Isolated database required for advisory lock namespace');
       // The authority feed owns a separate pg listener from the fixture pool.
-      vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
+      vi.stubEnv('DATABASE_URL', fixture.databaseUrl);
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
       await fixture.db.unsafe(`
         create function assert_retained_owner_released() returns trigger language plpgsql as $$
@@ -160,9 +199,9 @@ suite(
         if (failKeyRemoval) throw Error('synthetic interruption after unlink');
         await eraseKey(vmId);
       };
-      const diskRoot = join(root, 'volume');
+      diskRoot = join(root, 'volume');
       ledger = new DiskPoolLedger(diskRoot);
-      const disk = new ApfsPersonVmDisk({
+      disk = new ApfsPersonVmDisk({
         root: diskRoot,
         keys,
         capacityGiB: 1,
@@ -273,7 +312,7 @@ suite(
       if (!address || typeof address === 'string')
         throw Error('No test endpoint');
       origin = `http://127.0.0.1:${address.port}`;
-    });
+    }, 120_000);
     afterAll(async () => {
       stopped.abort();
       if (worker?.listening) {
@@ -2341,5 +2380,3415 @@ suite(
         });
       },
     );
+
+    async function accountWorkbenchDeletionTarget(
+      options: {
+        createEmployee?: boolean;
+        useProductionRoster?: boolean;
+        waitForStartupMemory?: Parameters<
+          typeof createProductionAccountWorkbench
+        >[0]['waitForStartupMemory'];
+        beforeCarrierAssert?: () => Promise<void> | void;
+        onLeaseSession?: (
+          sql: ReturnType<typeof createDedicatedDatabase>,
+        ) => void;
+        onNativeCreate?: (
+          binding: PersonVmBinding,
+          signal: AbortSignal,
+        ) => Promise<void> | void;
+        onNativeStart?: (
+          binding: PersonVmBinding,
+          signal: AbortSignal,
+        ) => Promise<void> | void;
+      } = {},
+    ) {
+      const withEmployee = options.createEmployee !== false;
+      const previousSettings = await fixture.db<
+        { key: string; value: unknown }[]
+      >`select key, value from allrice_settings
+        where scope_type='system' and scope_id is null
+          and key in (${dEntryReleasePolicyKey}, 'd_entry_account_cutover')`;
+      const owner = await createTarget();
+      const personId = owner.actor.id;
+      const admin = await authenticatePlatformSession(token);
+      if (!admin) throw Error('Expected fixture administrator');
+      await updateDEntryReleasePolicy(admin, {
+        revision: `account-delete-${randomUUID()}`,
+        defaultGeneration: '3.x',
+        selections: [{ organizationId: owner.organizationId, personId }],
+      });
+      const gate = fixture.db.json({
+        state: 'new-open',
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+        activation: 'b'.repeat(64),
+      });
+      await fixture.db`delete from allrice_settings
+        where scope_type='system' and scope_id is null and key='d_entry_account_cutover'`;
+      await fixture.db`insert into allrice_settings (scope_type,key,value)
+        values ('system','d_entry_account_cutover',${gate})`;
+      const employee = withEmployee
+        ? await createEmployeeInstance(owner, {
+            requestId: randomUUID(),
+            workspaceId: owner.workspaceId,
+            expectedOwnerId: personId,
+            profile: {
+              name: 'Account delete recreate employee',
+              description: 'Account workbench delete/recreate QA',
+            },
+          })
+        : null;
+      const thread = employee
+        ? await createChatSession(
+            owner,
+            {
+              workspaceId: owner.workspaceId,
+              employeeInstanceId: employee.id,
+              title: 'Account recreate thread',
+            },
+            { executionGeneration: '4.0' },
+          )
+        : null;
+      const login = await createSession(personId);
+      const selection =
+        employee && thread
+          ? {
+              workspaceId: owner.workspaceId,
+              employeeInstanceId: employee.id,
+              threadId: thread.id,
+            }
+          : null;
+      const identity = selection
+        ? await requireDEntryNativeIdentity(owner, selection)
+        : null;
+      const originalService = service;
+      const originalStore = store;
+      const localLifetime = new AbortController();
+      const current = createProductionPersonVmAuthority(localLifetime.signal);
+      const accountVmStore = new PostgresPersonVmStore(() => {
+        leaseClient = createDedicatedDatabase(fixture.db);
+        options.onLeaseSession?.(leaseClient);
+        return leaseClient;
+      });
+      const accountStore = createDEntryAccountHostStore(fixture.db, undefined, {
+        requireCutover: true,
+      });
+      const h = harness(accountVmStore);
+      const runtimeDigest = 'c'.repeat(64);
+      // Enforce the production single-controller-per-person invariant
+      // (account-host/lifecycle.ts:519) so lingering old controllers are caught.
+      const activeControls = new Map<
+        string,
+        {
+          host: DEntryAccountHostKey;
+          jobId: string;
+          revoked: AbortController;
+          control: StageAAccountGuestControl;
+        }
+      >();
+      // Per-VM native DSH session storage: retained disks preserve sessions
+      // across retain-disk, while a new replacement VM starts fresh.
+      const nativeSessionsByVm = new Map<
+        string,
+        Map<
+          string,
+          {
+            nativeSessionId: string;
+            workspaceId: string;
+            cwd: string;
+            agentPreset: string;
+          }
+        >
+      >();
+      const workspaceToCwd = new Map<string, string>();
+      const control: StageAAccountControlPort = {
+        async command(host) {
+          if (activeControls.has(host.personId))
+            throw Error('D_ENTRY_ACCOUNT_CONTROL_UNAVAILABLE');
+          return {
+            executable: 'node',
+            args: [
+              `/opt/allrice/dsh/${runtimeDigest}/node_modules/@deepseek-ai/dsh/lib/bin.js`,
+            ],
+            env: { DSH_HOME: '/var/lib/allrice/host-private/dsh' },
+            workdir: '/var/lib/allrice/host-private/dsh',
+          };
+        },
+        adopt(host, job) {
+          const existing = activeControls.get(host.personId);
+          if (
+            existing &&
+            (!sameDEntryAccountHost(existing.host, host) ||
+              existing.jobId !== job.jobId)
+          )
+            throw Error('D_ENTRY_ACCOUNT_CONTROL_CONFLICT');
+          const revoked = new AbortController();
+          let vmSessions = nativeSessionsByVm.get(host.vmId);
+          if (!vmSessions) {
+            vmSessions = new Map();
+            nativeSessionsByVm.set(host.vmId, vmSessions);
+          }
+          const guest: StageAAccountGuestControl = {
+            host,
+            jobId: job.jobId,
+            revoked: revoked.signal,
+            startTaskObserver: async () => {},
+            scheduleRetirement: {
+              active: async () => [],
+              delete: async () => {},
+            },
+            sessions: {
+              async ensurePreset() {},
+              async create(createInput) {
+                const sessionId = createInput.sessionId ?? randomUUID();
+                const cwd = workspaceToCwd.get(createInput.workspaceId) ?? '';
+                vmSessions!.set(sessionId, {
+                  nativeSessionId: sessionId,
+                  workspaceId: createInput.workspaceId,
+                  cwd,
+                  agentPreset: createInput.agentPreset,
+                });
+                return { sessionId, agentPreset: createInput.agentPreset };
+              },
+              async inspect(sessionId, workspaceId) {
+                const entry = vmSessions!.get(sessionId);
+                if (!entry || entry.workspaceId !== workspaceId)
+                  throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+                return {
+                  nativeSessionId: entry.nativeSessionId,
+                  parentNativeSessionId: null,
+                  cwd: entry.cwd,
+                  nativeWorkspaceId: entry.workspaceId,
+                  agentPreset: entry.agentPreset,
+                  liveAgentPreset: entry.agentPreset,
+                  started: false,
+                  subagent: false,
+                };
+              },
+              async selectBlankPreset(sessionId, agentPreset) {
+                const entry = vmSessions!.get(sessionId);
+                if (!entry) throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+                entry.agentPreset = agentPreset;
+              },
+            },
+            employeeWorkspace: async (employeeInstanceId) => {
+              const wsId = `native-ws-${employeeInstanceId}`;
+              workspaceToCwd.set(wsId, `/work/employees/${employeeInstanceId}`);
+              return wsId;
+            },
+            editor: async () => ({
+              authenticated: true,
+              editorReady: true,
+              canSend: true,
+            }),
+            activity: async () => ({
+              binding: host,
+              observedAt: new Date().toISOString(),
+              state: 'known',
+              activeTurns: 0,
+              activeJobs: 0,
+              activeSubtasks: 0,
+              pendingApprovals: 0,
+            }),
+            assertScheduledReady: async () => {},
+          };
+          activeControls.set(host.personId, {
+            host,
+            jobId: job.jobId,
+            revoked,
+            control: guest,
+          });
+        },
+        async get(host, jobId) {
+          const entry = activeControls.get(host.personId);
+          return entry &&
+            !entry.revoked.signal.aborted &&
+            sameDEntryAccountHost(entry.host, host) &&
+            entry.jobId === jobId
+            ? entry.control
+            : null;
+        },
+        async retireAfterPhysicalStop(binding) {
+          const entry = activeControls.get(binding.personId);
+          if (entry && sameDEntryAccountVm(entry.host, binding)) {
+            entry.revoked.abort(new PersonVmError('LEASE_LOST'));
+            activeControls.delete(binding.personId);
+          }
+        },
+      };
+      const native = {
+        ...h.native,
+        requireAccountLaunchProfile: () => {},
+        bootstrap: async (binding: PersonVmBinding) => ({
+          launch: async () => ({
+            jobId: randomUUID(),
+            binding,
+            wait: async () => ({ exitCode: 0, timedOut: false }),
+            cancelAndWait: async () => ({ exitCode: 0, timedOut: false }),
+          }),
+        }),
+        create: async (binding: PersonVmBinding, ...rest: unknown[]) => {
+          nativeStates.delete(binding.vmId);
+          const active =
+            rest[1] instanceof AbortSignal
+              ? rest[1]
+              : new AbortController().signal;
+          await options.onNativeCreate?.(binding, active);
+          await (
+            h.native.create as (
+              b: PersonVmBinding,
+              ...args: unknown[]
+            ) => Promise<void>
+          )(binding, ...rest);
+          nativeStates.set(binding.vmId, 'running');
+        },
+        start: async (binding: PersonVmBinding, ...rest: unknown[]) => {
+          nativeStates.delete(binding.vmId);
+          const active =
+            rest[1] instanceof AbortSignal
+              ? rest[1]
+              : new AbortController().signal;
+          await options.onNativeStart?.(binding, active);
+          await (
+            h.native.start as (
+              b: PersonVmBinding,
+              ...args: unknown[]
+            ) => Promise<void>
+          )(binding, ...rest);
+          nativeStates.set(binding.vmId, 'running');
+        },
+        stop: async (
+          binding: PersonVmBinding,
+          active: AbortSignal,
+          stopOptions?: Parameters<typeof h.native.stop>[2],
+        ) => {
+          await h.native.stop(binding, active, stopOptions);
+          nativeStates.set(binding.vmId, 'stopped');
+        },
+        status: async (binding: PersonVmBinding, active: AbortSignal) =>
+          nativeStates.get(binding.vmId) ?? h.native.status(binding, active),
+        ping: async (binding: PersonVmBinding, active: AbortSignal) => {
+          if (nativeStates.get(binding.vmId) === 'running') return;
+          await h.native.ping(binding, active);
+        },
+        prepareWebEndpoints: async (
+          binding: PersonVmBinding,
+          roster: {
+            digest: string;
+            entries: readonly {
+              workspaceId: string;
+              employeeInstanceId: string;
+              employeeRevision: number;
+              employeeVersionId: string;
+            }[];
+          },
+        ) => ({
+          binding,
+          rosterDigest: roster.digest,
+          endpoints: roster.entries.map((entry, index) => ({
+            ...entry,
+            hostPort: 39_000 + index,
+            guestPort: 39_000 + index,
+          })),
+          slots: Array.from(
+            { length: Math.max(10, roster.entries.length) },
+            (_, index) => ({
+              hostPort: 39_000 + index,
+              guestPort: 39_000 + index,
+            }),
+          ),
+        }),
+        assertWebEndpoints: async () => {},
+        attestAccountGuest: async () => ({ runtimeDigest }),
+        launchPreparedAccountGuest: async (
+          scope: { binding: PersonVmBinding; signal: AbortSignal },
+          _plan: unknown,
+          _command: unknown,
+          _profile: unknown,
+          _mount: string,
+          dispatch: (
+            active: AbortSignal,
+            launch: (current: AbortSignal) => Promise<string>,
+          ) => Promise<string>,
+        ) => {
+          const jobId = await dispatch(scope.signal, async () => randomUUID());
+          return {
+            jobId,
+            binding: scope.binding,
+            wait: async () => ({ exitCode: 0, timedOut: false }),
+            cancelAndWait: async () => ({ exitCode: 0, timedOut: false }),
+          };
+        },
+        inspectAccountGuestJob: async () => ({
+          joined: false as const,
+          job: { state: 'running' as const },
+        }),
+        releaseDiskHome: async (vmId: string) => {
+          releasedHomes.add(vmId);
+        },
+      };
+      const unexpectedCarrierOp = async () => {
+        throw Error('Unexpected carrier sub-operation in deletion test');
+      };
+      let muxOpenCount = 0;
+      const muxOpenWaiters = new Set<() => void>();
+      const muxSenders = new Set<(frame: string) => Promise<void>>();
+      const workbench = createProductionAccountWorkbench({
+        providers: {
+          native: native as unknown as Parameters<
+            typeof createProductionAccountWorkbench
+          >[0]['providers']['native'],
+          disk,
+          resolveLaunchProfile: () => ({
+            imageRef: 'registry.example.test/allrice-account:test',
+            imageDigest: 'sha256:' + 'd'.repeat(64),
+            platform: 'linux/arm64',
+            memoryMiB: 2048,
+            readOnlyVolumes: [],
+          }),
+          memoryGuestPlan: async () => ({
+            files: [],
+            initialize: { executable: 'node', args: [] },
+            launcher: '/synthetic/launcher',
+            env: {},
+          }),
+        },
+        vm: {
+          store: accountVmStore,
+          diskPool: new PersonVmDiskPool(
+            diskRoot,
+            accountVmStore.diskPoolLocks(diskRoot),
+            () => {},
+          ),
+          authority: current.authority,
+          egress: h.egress,
+          ownsEgressReceipt: (receipt) => h.active.has(receipt.bindingId),
+          nativeWeb: options.useProductionRoster
+            ? personNativeWebRoster
+            : {
+                async prepare(context) {
+                  const entries =
+                    employee && identity
+                      ? [
+                          {
+                            workspaceId: owner.workspaceId,
+                            employeeInstanceId: employee.id,
+                            employeeRevision: identity.employeeRevision,
+                            employeeVersionId: identity.employeeVersionId,
+                          },
+                        ]
+                      : [];
+                  const facts = {
+                    personId: context.actor.id,
+                    organizationId: context.organizationId,
+                    entries,
+                  };
+                  const digest = `sha256:${createHash('sha256').update(JSON.stringify(facts)).digest('hex')}`;
+                  return { ...facts, digest };
+                },
+              },
+          authorizePlatformDeletion: async (context, active, sql) => {
+            await authorizeProductionPersonVmDeletion(context, active, sql);
+          },
+          observeOwnedStop: async (binding) => {
+            await workbench.confirmPhysicalStop(
+              binding,
+              AbortSignal.timeout(2_000),
+            );
+          },
+          leaseTtlMs: 5000,
+          activityMaxAgeMs: 100,
+          cleanupTimeoutMs: 1000,
+        },
+        upgradeVmReader: accountVmStore,
+        store: accountStore,
+        control,
+        openCarrier: async ({ host, jobId, initial }) => {
+          let currentRoot = initial;
+          return {
+            host,
+            jobId,
+            profile: {
+              manifestSha256: 'e'.repeat(64),
+              graph: {
+                rev: 'test',
+                release: { version: '0.2.1-rc.2' },
+                entries: [
+                  {
+                    id: 'app',
+                    url: 'plugins/??app.js',
+                    rev: 'test',
+                  },
+                ],
+                batches: [
+                  {
+                    phase: 'bootstrap',
+                    url: 'plugins/??boot.js',
+                    rev: 'test',
+                    entries: ['app'],
+                  },
+                ],
+              },
+              injections: [
+                {
+                  kind: 'script',
+                  placement: 'head',
+                  text: 'window.__allriceDeleteTest__=true;',
+                },
+              ],
+            },
+            revoked:
+              activeControls.get(host.personId)?.revoked.signal ??
+              localLifetime.signal,
+            setSelection(next) {
+              currentRoot = next;
+            },
+            assertCurrent: async (_context, active) => {
+              await options.beforeCarrierAssert?.();
+              const carrierRead = accountWorkbenchCarrierRead(host, jobId);
+              if (carrierRead) await carrierRead(active, async () => {});
+              captureDEntryAccountPublicationOwner(
+                { host, jobId },
+                {
+                  employeeInstanceId: currentRoot.employeeInstanceId,
+                  threadId: currentRoot.threadId,
+                  nativeSessionId: currentRoot.nativeSessionId,
+                  nativeWorkspaceId: currentRoot.nativeWorkspaceId,
+                },
+              );
+            },
+            close: async () => {},
+            bundle: unexpectedCarrierOp,
+            mux: async ({ signal: muxSignal, send }) => {
+              const push = (frame: string) =>
+                muxSignal.aborted
+                  ? Promise.resolve()
+                  : send(frame, undefined, undefined, undefined, [
+                      {
+                        employeeInstanceId: currentRoot.employeeInstanceId,
+                        threadId: currentRoot.threadId,
+                        nativeSessionId: currentRoot.nativeSessionId,
+                        nativeWorkspaceId: currentRoot.nativeWorkspaceId,
+                      },
+                    ]);
+              muxSenders.add(push);
+              muxOpenCount += 1;
+              for (const wake of [...muxOpenWaiters]) wake();
+              try {
+                if (!muxSignal.aborted)
+                  await once(muxSignal, 'abort').catch(() => {});
+              } finally {
+                muxSenders.delete(push);
+              }
+            },
+            rpc: unexpectedCarrierOp,
+            task: { prompt: unexpectedCarrierOp },
+          };
+        },
+        ...(options.waitForStartupMemory && {
+          waitForStartupMemory: options.waitForStartupMemory,
+        }),
+        lifetime: localLifetime.signal,
+        idle: {
+          idleMs: 1_200_000,
+          sampleIntervalMs: 60_000,
+          enabled: () => false,
+        },
+        authority: current,
+      });
+      service = workbench.runtime.service;
+      store = accountVmStore;
+      workbench.publish();
+      const handlers = createDEntryAccountWorkbenchHandlers(
+        localLifetime.signal,
+      );
+      const accountServer = createServer((req, res) => {
+        void handlers.handle(req, res).then((handled) => {
+          if (!handled && !res.writableEnded) {
+            res.writeHead(404);
+            res.end();
+          }
+        });
+      });
+      accountServer.on('upgrade', (req, socket, head) => {
+        if (handlers.matches(req)) handlers.upgrade(req, socket, head);
+        else socket.destroy();
+      });
+      accountServer.listen(0, '127.0.0.1');
+      await once(accountServer, 'listening');
+      const address = accountServer.address();
+      if (!address || typeof address === 'string')
+        throw Error('No account workbench test endpoint');
+      const accountPort = address.port;
+      const accountOrigin = `http://127.0.0.1:${accountPort}`;
+      const openSockets = new Set<WebSocket>();
+      async function openMux(accountId: string) {
+        const peer = new WebSocket(
+          `ws://127.0.0.1:${accountPort}/internal/d-entry/account/mux?` +
+            new URLSearchParams({
+              accountId,
+              organizationId: owner.organizationId,
+              workspaceId: owner.workspaceId,
+              brandMedia: '1',
+            }),
+          {
+            headers: {
+              authorization: `Bearer ${login.token}`,
+              [accountPublicationPeerHeader]: randomUUID(),
+            },
+          },
+        );
+        openSockets.add(peer);
+        peer.once('close', () => openSockets.delete(peer));
+        const firstMessage = once(peer, 'message');
+        await once(peer, 'open');
+        const [raw] = await firstMessage;
+        const envelope = JSON.parse(String(raw)) as { frame?: string };
+        const payload = envelope.frame ?? String(raw);
+        const { brandMediaConnectionId } = JSON.parse(
+          payload.startsWith(accountFramePrefix)
+            ? payload.slice(accountFramePrefix.length)
+            : payload,
+        ) as { brandMediaConnectionId: string };
+        let sequence = 0;
+        return {
+          peer,
+          nextNavigation: () => ({
+            connectionId: brandMediaConnectionId,
+            sequence: ++sequence,
+          }),
+          close: () => {
+            if (peer.readyState === WebSocket.OPEN) peer.close();
+          },
+        };
+      }
+
+      async function prepareOnce(retry = false, overrideToken?: string) {
+        if (!selection) throw Error('Expected employee selection');
+        const response = await fetch(
+          `${accountOrigin}/internal/d-entry/account/prepare`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${overrideToken ?? login.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              organizationId: owner.organizationId,
+              selection,
+              ...(retry && { retry: true }),
+            }),
+          },
+        );
+        return {
+          status: response.status,
+          json: (await response.json()) as { state?: string },
+        };
+      }
+      async function waitForPrepare(
+        expected: 'ready' | 'failed',
+        retry = false,
+        overrideToken?: string,
+      ) {
+        let first = true;
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const result = await prepareOnce(first && retry, overrideToken);
+          first = false;
+          expect(result.status).toBe(200);
+          if (result.json.state === expected) return result.json;
+          if (result.json.state !== 'preparing' || Date.now() >= deadline)
+            throw Error(
+              `Expected account prepare state ${expected}, got ${JSON.stringify(result.json)}`,
+            );
+          await delay(25);
+        }
+      }
+      async function bootstrap(
+        overrideSelection?: {
+          workspaceId: string;
+          employeeInstanceId: string;
+          threadId?: string | null;
+        },
+        overrideAuth?: { token: string; organizationId: string },
+      ) {
+        const targetSelection = overrideSelection ?? selection;
+        if (!targetSelection) throw Error('Expected employee selection');
+        const response = await fetch(
+          `${accountOrigin}/internal/d-entry/account/bootstrap`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${overrideAuth?.token ?? login.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              organizationId:
+                overrideAuth?.organizationId ?? owner.organizationId,
+              selection: targetSelection,
+            }),
+          },
+        );
+        return {
+          status: response.status,
+          json: (await response.json()) as {
+            accountId?: string;
+            vmId?: string;
+            initial?: {
+              workspaceId: string;
+              employeeInstanceId: string;
+              threadId: string;
+            };
+            directory?: {
+              workspace: {
+                sessions: {
+                  id: string;
+                  employeeInstanceId?: string;
+                  title: string;
+                }[];
+              };
+              roots: {
+                vmId: string;
+                threadId: string;
+                employeeInstanceId: string;
+                nativeSessionId: string;
+                nativeWorkspaceId: string;
+              }[];
+            };
+          },
+        };
+      }
+      async function select(
+        accountId: string,
+        targetSelection: {
+          workspaceId: string;
+          employeeInstanceId: string;
+          threadId?: string;
+        },
+        overrideAuth?: { token: string; organizationId: string },
+        navigation?: { connectionId: string; sequence: number },
+      ) {
+        const response = await fetch(
+          `${accountOrigin}/internal/d-entry/account/select`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${overrideAuth?.token ?? login.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              organizationId:
+                overrideAuth?.organizationId ?? owner.organizationId,
+              accountId,
+              selection: targetSelection,
+              ...(navigation && { navigation }),
+            }),
+          },
+        );
+        return {
+          status: response.status,
+          json: (await response.json()) as {
+            threadId?: string;
+            directory?: {
+              workspace: {
+                sessions: { id: string; title: string }[];
+              };
+              roots: {
+                vmId: string;
+                threadId: string;
+                employeeInstanceId: string;
+                nativeSessionId: string;
+                nativeWorkspaceId: string;
+              }[];
+            };
+          },
+        };
+      }
+      async function firstEntryOnce(
+        fields:
+          | { phase: 'prepare'; retry?: true }
+          | { phase: 'create'; proofId: string },
+      ) {
+        const response = await fetch(
+          `${accountOrigin}/internal/d-entry/account/first-entry`,
+          {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${login.token}`,
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify({
+              organizationId: owner.organizationId,
+              workspaceId: owner.workspaceId,
+              ...fields,
+            }),
+          },
+        );
+        return {
+          status: response.status,
+          json: (await response.json()) as {
+            state?: string;
+            proofId?: string;
+            selection?: {
+              workspaceId: string;
+              employeeInstanceId: string;
+              threadId: string;
+            };
+          },
+        };
+      }
+      async function waitForFirstEntryReady(retry = false) {
+        let first = true;
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          const result = await firstEntryOnce({
+            phase: 'prepare',
+            ...(first && retry ? { retry: true as const } : {}),
+          });
+          first = false;
+          expect(result.status).toBe(200);
+          if (result.json.state === 'ready' && result.json.proofId)
+            return result.json as { state: 'ready'; proofId: string };
+          if (result.json.state !== 'preparing' || Date.now() >= deadline)
+            throw Error(
+              `Expected firstEntry ready, got ${JSON.stringify(result.json)}`,
+            );
+          await delay(25);
+        }
+      }
+      async function purge(vmId: string, expectedStatus = 200) {
+        const review = await post(token, { action: 'review', personId });
+        expect(review.status).toBe(200);
+        expect(review.json.target.vmId).toBe(vmId);
+        const erased = await post(token, {
+          action: 'purge-disk',
+          personId,
+          vmId,
+          confirmationId: review.json.confirmationId,
+        });
+        expect(erased.status, JSON.stringify(erased.json)).toBe(expectedStatus);
+        return erased;
+      }
+      async function retain(vmId: string, leaseEpoch: number) {
+        const retained = await post(token, {
+          action: 'retain-disk',
+          personId,
+          vmId,
+          leaseEpoch,
+        });
+        expect(retained.status, JSON.stringify(retained.json)).toBe(200);
+        return retained;
+      }
+      async function close() {
+        failKeyRemoval = false;
+        const errors: unknown[] = [];
+        const step = async (fn: () => Promise<void> | void) => {
+          try {
+            await fn();
+          } catch (error) {
+            errors.push(error);
+          }
+        };
+        await step(async () => {
+          for (const ws of openSockets) ws.terminate();
+          openSockets.clear();
+          if (accountServer.listening) {
+            accountServer.close();
+            await once(accountServer, 'close');
+          }
+        });
+        await step(() => handlers.close());
+        await step(() => {
+          localLifetime.abort();
+        });
+        await step(() => workbench.close());
+        await step(async () => {
+          const persisted = await accountVmStore.read(personId);
+          if (persisted?.diskRetained) {
+            nativeStates.set(persisted.vmId, 'stopped');
+            await purge(persisted.vmId);
+            nativeStates.delete(persisted.vmId);
+          }
+        });
+        await step(async () => {
+          await fixture.db`delete from allrice_settings
+            where scope_type='system' and scope_id is null
+              and key in (${dEntryReleasePolicyKey}, 'd_entry_account_cutover')`;
+          for (const row of previousSettings) {
+            await fixture.db`insert into allrice_settings (scope_type,key,value)
+              values ('system',${row.key},${fixture.db.json(row.value as never)})`;
+          }
+        });
+        await step(() => current.close());
+        service = originalService;
+        store = originalStore;
+        if (errors.length)
+          throw new AggregateError(
+            errors,
+            'Account workbench deletion fixture cleanup failed',
+          );
+      }
+      return {
+        owner,
+        personId,
+        login,
+        employee,
+        selection,
+        identity,
+        current,
+        workbench,
+        accountVmStore,
+        accountStore,
+        activeControls,
+        accountOrigin,
+        accountPort,
+        native,
+        muxOpenCount: () => muxOpenCount,
+        waitForMuxOpen: async (expectedCount: number) => {
+          if (muxOpenCount >= expectedCount) return;
+          await new Promise<void>((resolve, reject) => {
+            const check = () => {
+              if (muxOpenCount >= expectedCount) {
+                clearTimeout(timer);
+                muxOpenWaiters.delete(check);
+                resolve();
+              }
+            };
+            const timer = setTimeout(() => {
+              muxOpenWaiters.delete(check);
+              reject(
+                Error(`Timed out waiting for muxOpenCount >= ${expectedCount}`),
+              );
+            }, 3_000);
+            muxOpenWaiters.add(check);
+            check();
+          });
+        },
+        emitMuxEvent: async (frame: string) => {
+          await Promise.allSettled([...muxSenders].map((send) => send(frame)));
+        },
+        prepareOnce,
+        waitForPrepare,
+        bootstrap,
+        openMux,
+        select,
+        firstEntryOnce,
+        waitForFirstEntryReady,
+        purge,
+        retain,
+        close,
+      };
+    }
+
+    it('reopens an already-bootstrapped thread after both retain-disk (reusing root) and purge-disk (new VM root, preserving prior origins)', async () => {
+      const f = await accountWorkbenchDeletionTarget();
+      try {
+        await f.waitForPrepare('ready');
+        const initial = await f.accountVmStore.read(f.personId);
+        expect(initial).toMatchObject({
+          phase: 'running',
+          diskRetained: true,
+          nativeCreated: true,
+          leaseEpoch: 1,
+        });
+        const firstDoc = await f.bootstrap();
+        expect(firstDoc.status, JSON.stringify(firstDoc.json)).toBe(200);
+        expect(firstDoc.json.vmId).toBe(initial!.vmId);
+        expect(firstDoc.json.initial?.threadId).toBe(f.selection!.threadId);
+        const originalRootId = firstDoc.json.directory?.roots.find(
+          (r) => r.threadId === f.selection!.threadId,
+        )?.nativeSessionId;
+        expect(originalRootId).toBeTruthy();
+
+        // 1. retain-disk -> reopen: same vmId, reuses the original native root session.
+        nativeStates.set(initial!.vmId, 'stopped');
+        await f.retain(initial!.vmId, initial!.leaseEpoch);
+        const retained = await f.accountVmStore.read(f.personId);
+        expect(retained).toMatchObject({
+          vmId: initial!.vmId,
+          phase: 'deleted',
+          diskRetained: true,
+          leaseEpoch: 1,
+        });
+        expect(await f.accountStore.read(f.personId)).toMatchObject({
+          phase: 'stopped',
+        });
+
+        await f.waitForPrepare('ready');
+        const restored = await f.accountVmStore.read(f.personId);
+        expect(restored).toMatchObject({
+          vmId: initial!.vmId,
+          phase: 'running',
+          diskRetained: true,
+          leaseEpoch: 2,
+          prewarmDeletionFence: retained!.prewarmDeletionFence,
+        });
+        expect(restored!.instanceId).not.toBe(initial!.instanceId);
+        const retainedDoc = await f.bootstrap();
+        expect(retainedDoc.status, JSON.stringify(retainedDoc.json)).toBe(200);
+        expect(retainedDoc.json.vmId).toBe(initial!.vmId);
+        expect(retainedDoc.json.initial?.threadId).toBe(f.selection!.threadId);
+        expect(
+          retainedDoc.json.directory?.roots.find(
+            (r) => r.threadId === f.selection!.threadId,
+          )?.nativeSessionId,
+        ).toBe(originalRootId);
+
+        // 2. purge-disk -> reopen: fresh vmId, binds a new native root for the same thread,
+        //    and preserves V1's immutable root claim and employee session rows untouched.
+        nativeStates.set(initial!.vmId, 'stopped');
+        await f.purge(initial!.vmId);
+        const purged = await f.accountVmStore.read(f.personId);
+        expect(purged).toMatchObject({
+          vmId: initial!.vmId,
+          phase: 'deleted',
+          diskRetained: false,
+          nativeCreated: false,
+          instanceId: null,
+          leaseEpoch: 2,
+        });
+        expect(await f.accountStore.read(f.personId)).toMatchObject({
+          phase: 'stopped',
+        });
+
+        await f.waitForPrepare('ready');
+        const recreated = await f.accountVmStore.read(f.personId);
+        expect(recreated).toMatchObject({
+          phase: 'running',
+          diskRetained: true,
+          nativeCreated: true,
+          leaseEpoch: 3,
+          prewarmDeletionFence: purged!.prewarmDeletionFence,
+        });
+        expect(recreated!.vmId).not.toBe(initial!.vmId);
+        const purgedDoc = await f.bootstrap();
+        expect(purgedDoc.status, JSON.stringify(purgedDoc.json)).toBe(200);
+        expect(purgedDoc.json.vmId).toBe(recreated!.vmId);
+        expect(purgedDoc.json.initial?.threadId).toBe(f.selection!.threadId);
+        const replacementRootId = purgedDoc.json.directory?.roots.find(
+          (r) => r.threadId === f.selection!.threadId,
+        )?.nativeSessionId;
+        expect(replacementRootId).toBeTruthy();
+        expect(replacementRootId).not.toBe(originalRootId);
+
+        // Both V1's immutable origin and V2's new root exist cleanly in PG.
+        const roots = await fixture.db<
+          { vm_id: string; native_session_id: string }[]
+        >`select vm_id, native_session_id from allrice_d_entry_employee_sessions
+          where thread_id=${f.selection!.threadId} and parent_native_session_id is null
+          order by vm_id`;
+        expect(roots).toEqual(
+          [
+            { vm_id: initial!.vmId, native_session_id: originalRootId! },
+            {
+              vm_id: recreated!.vmId,
+              native_session_id: replacementRootId!,
+            },
+          ].sort((a, b) => a.vm_id.localeCompare(b.vm_id)),
+        );
+        const audits = await fixture.db<{ action: string; result: string }[]>`
+          select action, result from person_vm_audit
+          where person_id=${f.personId} and vm_id=${recreated!.vmId}
+          order by id`;
+        expect(audits).toEqual(
+          expect.arrayContaining([
+            { action: 'create', result: 'succeeded' },
+            { action: 'start', result: 'succeeded' },
+          ]),
+        );
+      } finally {
+        await f.close();
+      }
+    });
+
+    it('fences pure deletionFence-only change, create-to-start races, LEASE_CONFLICT retries, and interrupted erasure with zero stale start side effects', async () => {
+      const f = await accountWorkbenchDeletionTarget();
+      try {
+        await f.waitForPrepare('ready');
+        const initial = await f.accountVmStore.read(f.personId);
+        nativeStates.set(initial!.vmId, 'stopped');
+        await f.retain(initial!.vmId, initial!.leaseEpoch);
+        const retainFence1 = (await f.accountVmStore.read(f.personId))!
+          .prewarmDeletionFence;
+        expect(retainFence1).toBeTruthy();
+
+        const loginContext = (await authenticateSession(f.login.token, {
+          organizationId: f.owner.organizationId,
+          workspaceId: f.owner.workspaceId,
+        }))!;
+        const countStartAudits = async (vmId?: string) => {
+          const [row] = await fixture.db<{ count: number }[]>`
+            select count(*)::int as count from person_vm_audit
+            where person_id=${f.personId} and action='start'
+              ${vmId ? fixture.db`and vm_id=${vmId}` : fixture.db``}`;
+          return row!.count;
+        };
+
+        // 1. Pure deletionFence-only race: vmId, leaseEpoch, phase='deleted', and
+        //    diskRetained=true are ALL identical; ONLY prewarmDeletionFence changes.
+        {
+          const entered = deferred<void>();
+          const release = deferred<void>();
+          const originalCreate = f.workbench.runtime.service.create.bind(
+            f.workbench.runtime.service,
+          );
+          const createSpy = vi
+            .spyOn(f.workbench.runtime.service, 'create')
+            .mockImplementationOnce(async (...args) => {
+              entered.resolve();
+              await release.promise;
+              return originalCreate(...args);
+            });
+          const startSpy = vi.spyOn(f.workbench.runtime.service, 'start');
+          const startAuditsBefore = await countStartAudits();
+          const racing = f.waitForPrepare('failed');
+          try {
+            await entered.promise;
+            // Restore to stopped using retainFence1, then retain-disk again at the SAME
+            // vmId & leaseEpoch to advance ONLY prewarmDeletionFence -> retainFence2.
+            await f.current.withCurrentSelection(
+              loginContext,
+              f.identity!,
+              signal(),
+              () =>
+                originalCreate(loginContext, signal(), {
+                  vmId: initial!.vmId,
+                  instanceId: null,
+                  leaseEpoch: initial!.leaseEpoch + 1,
+                  restoreRetained: true,
+                  deletionFence: retainFence1,
+                  assertAuthority: async () => {},
+                }),
+            );
+            await f.retain(initial!.vmId, initial!.leaseEpoch);
+            const afterSecondRetain = await f.accountVmStore.read(f.personId);
+            expect(afterSecondRetain).toMatchObject({
+              vmId: initial!.vmId,
+              leaseEpoch: initial!.leaseEpoch,
+              phase: 'deleted',
+              diskRetained: true,
+            });
+            expect(afterSecondRetain!.prewarmDeletionFence).not.toBe(
+              retainFence1,
+            );
+            release.resolve();
+            await racing;
+            expect(startSpy).not.toHaveBeenCalled();
+            expect(await countStartAudits()).toBe(startAuditsBefore);
+          } finally {
+            release.resolve();
+            await Promise.allSettled([racing]);
+            createSpy.mockRestore();
+            startSpy.mockRestore();
+          }
+        }
+
+        // 2. create() -> start() race (tombstone left): admin deletes between create() and start().
+        {
+          const entered = deferred<void>();
+          const release = deferred<void>();
+          const originalStart = f.workbench.runtime.service.start.bind(
+            f.workbench.runtime.service,
+          );
+          const startSpy = vi
+            .spyOn(f.workbench.runtime.service, 'start')
+            .mockImplementationOnce(async (...args) => {
+              entered.resolve();
+              await release.promise;
+              return originalStart(...args);
+            });
+          const startAuditsBefore = await countStartAudits();
+          const racing = f.waitForPrepare('failed', true);
+          try {
+            await entered.promise;
+            await f.retain(initial!.vmId, initial!.leaseEpoch);
+            release.resolve();
+            await racing;
+            expect(await countStartAudits()).toBe(startAuditsBefore);
+            expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+              vmId: initial!.vmId,
+              phase: 'deleted',
+              diskRetained: true,
+            });
+          } finally {
+            release.resolve();
+            await Promise.allSettled([racing]);
+            startSpy.mockRestore();
+          }
+        }
+
+        // 3. create() -> start() race (another legitimate request restores 'stopped' with newer fence):
+        //    stale open's start() must still reject with LEASE_LOST and zero start audits.
+        {
+          const entered = deferred<void>();
+          const release = deferred<void>();
+          const originalCreate = f.workbench.runtime.service.create.bind(
+            f.workbench.runtime.service,
+          );
+          const originalStart = f.workbench.runtime.service.start.bind(
+            f.workbench.runtime.service,
+          );
+          const startSpy = vi
+            .spyOn(f.workbench.runtime.service, 'start')
+            .mockImplementationOnce(async (...args) => {
+              entered.resolve();
+              await release.promise;
+              return originalStart(...args);
+            });
+          const startAuditsBefore = await countStartAudits();
+          const racing = f.waitForPrepare('failed', true);
+          try {
+            await entered.promise;
+            await f.retain(initial!.vmId, initial!.leaseEpoch);
+            const newerFence = (await f.accountVmStore.read(f.personId))!
+              .prewarmDeletionFence;
+            // Another request restores the VM to 'stopped' at the exact same vmId & leaseEpoch.
+            await f.current.withCurrentSelection(
+              loginContext,
+              f.identity!,
+              signal(),
+              () =>
+                originalCreate(loginContext, signal(), {
+                  vmId: initial!.vmId,
+                  instanceId: null,
+                  leaseEpoch: initial!.leaseEpoch + 1,
+                  restoreRetained: true,
+                  deletionFence: newerFence,
+                  assertAuthority: async () => {},
+                }),
+            );
+            expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+              vmId: initial!.vmId,
+              leaseEpoch: initial!.leaseEpoch,
+              phase: 'stopped',
+              prewarmDeletionFence: newerFence,
+            });
+            release.resolve();
+            await racing;
+            expect(await countStartAudits()).toBe(startAuditsBefore);
+            expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+              vmId: initial!.vmId,
+              phase: 'stopped',
+            });
+          } finally {
+            release.resolve();
+            await Promise.allSettled([racing]);
+            startSpy.mockRestore();
+          }
+        }
+
+        // 4. Admin holds deletion lease -> stale open hits LEASE_CONFLICT -> owner retries
+        //    after deletion completes: retry preserves the original fence and fails with LEASE_LOST
+        //    instead of resurrecting the just-deleted VM!
+        {
+          const deleteEntered = deferred<void>();
+          const releaseDelete = deferred<void>();
+          const originalDetach = disk.detach.bind(disk);
+          const detachSpy = vi
+            .spyOn(disk, 'detach')
+            .mockImplementationOnce(async (...args) => {
+              deleteEntered.resolve();
+              await releaseDelete.promise;
+              return originalDetach(...args);
+            });
+          const startAuditsBefore = await countStartAudits();
+          const deleting = f.retain(initial!.vmId, initial!.leaseEpoch);
+          let racing: Promise<{ state?: string }> | undefined;
+          try {
+            await deleteEntered.promise;
+            // Launch prepare while admin holds the physical lease -> triggers LEASE_CONFLICT.
+            const conflictSeen = deferred<void>();
+            const originalStart = f.workbench.runtime.service.start.bind(
+              f.workbench.runtime.service,
+            );
+            const startSpy = vi
+              .spyOn(f.workbench.runtime.service, 'start')
+              .mockImplementationOnce(async (...args) => {
+                try {
+                  return await originalStart(...args);
+                } catch (error) {
+                  if (
+                    error instanceof PersonVmError &&
+                    error.code === 'LEASE_CONFLICT'
+                  )
+                    conflictSeen.resolve();
+                  throw error;
+                }
+              });
+            try {
+              racing = f.waitForPrepare('failed', true);
+              await conflictSeen.promise;
+              releaseDelete.resolve();
+              await deleting;
+              await racing;
+              expect(await countStartAudits()).toBe(startAuditsBefore);
+              expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+                vmId: initial!.vmId,
+                phase: 'deleted',
+                diskRetained: true,
+              });
+            } finally {
+              startSpy.mockRestore();
+            }
+          } finally {
+            releaseDelete.resolve();
+            await Promise.allSettled([deleting, ...(racing ? [racing] : [])]);
+            detachSpy.mockRestore();
+          }
+        }
+
+        // 5. A fresh request after deletion succeeds, and interrupted purge-disk erasure is fenced.
+        await f.purge(initial!.vmId);
+        await f.waitForPrepare('ready', true);
+        const second = await f.accountVmStore.read(f.personId);
+        expect(second).toMatchObject({
+          phase: 'running',
+          diskRetained: true,
+          leaseEpoch: 2,
+        });
+        expect(second!.vmId).not.toBe(initial!.vmId);
+
+        nativeStates.set(second!.vmId, 'stopped');
+        failKeyRemoval = true;
+        try {
+          await f.purge(second!.vmId, 503);
+        } finally {
+          failKeyRemoval = false;
+        }
+        expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+          vmId: second!.vmId,
+          phase: 'deleted',
+          diskRetained: true,
+        });
+        await f.waitForPrepare('failed', true);
+        expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+          vmId: second!.vmId,
+          phase: 'deleted',
+          diskRetained: true,
+        });
+
+        await f.purge(second!.vmId);
+        await f.waitForPrepare('ready', true);
+        const third = await f.accountVmStore.read(f.personId);
+        expect(third).toMatchObject({
+          phase: 'running',
+          diskRetained: true,
+          leaseEpoch: 3,
+        });
+        expect(third!.vmId).not.toBe(second!.vmId);
+      } finally {
+        await f.close();
+      }
+    }, 30_000);
+
+    it('settles a pre-existing purged tombstone with active old host + local controller and a lagging job-joined host with open A2 writes', async () => {
+      const f = await accountWorkbenchDeletionTarget();
+      try {
+        await f.waitForPrepare('ready');
+        const doc1 = await f.bootstrap();
+        expect(doc1.status).toBe(200);
+        const initial = await f.accountVmStore.read(f.personId);
+        const host1 = (await f.accountStore.read(f.personId))!;
+        expect(host1.phase).toBe('running');
+        expect(f.activeControls.has(f.personId)).toBe(true);
+
+        // 1. Pre-existing purged tombstone (as if purged BEFORE this fix deployed)
+        //    while allrice_d_entry_account_hosts is STILL 'running' AND the local
+        //    in-memory controller for V1 is still occupying activeControls[personId]!
+        nativeStates.set(initial!.vmId, 'stopped');
+        await f.purge(initial!.vmId);
+        // Simulate pre-upgrade state: Host row remained 'running' and old controller stayed alive.
+        await fixture.db`update allrice_d_entry_account_hosts
+          set phase='running', stop_reason=null, stop_receipt=null
+          where person_id=${f.personId} and generation=${host1.key.generation}`;
+        const staleRevoked = new AbortController();
+        f.activeControls.set(f.personId, {
+          host: host1.key,
+          jobId: host1.jobId!,
+          revoked: staleRevoked,
+          control: {} as StageAAccountGuestControl,
+        });
+
+        // Reopen must settle old Host, retire old local controller (so command() succeeds!),
+        // replace VM identity, and bootstrap the thread on V2.
+        await f.waitForPrepare('ready');
+        expect(staleRevoked.signal.aborted).toBe(true);
+        const recreated = await f.accountVmStore.read(f.personId);
+        expect(recreated).toMatchObject({
+          phase: 'running',
+          diskRetained: true,
+          leaseEpoch: 2,
+        });
+        expect(recreated!.vmId).not.toBe(initial!.vmId);
+        expect(await f.accountStore.read(f.personId)).toMatchObject({
+          phase: 'running',
+          key: expect.objectContaining({
+            vmId: recreated!.vmId,
+            instanceId: recreated!.instanceId,
+            leaseEpoch: 2,
+          }),
+        });
+        const doc2 = await f.bootstrap();
+        expect(doc2.status).toBe(200);
+        expect(doc2.json.vmId).toBe(recreated!.vmId);
+
+        // 2. Lagging prior-epoch Host already marked 'stopped' by job-joined with an open
+        //    A2 write: confirmPhysicalStop during purge-disk must settle the A2 write cleanly.
+        const host2 = (await f.accountStore.read(f.personId))!;
+        const root2 = doc2.json.initial!;
+        const root2SessionId = doc2.json.directory!.roots.find(
+          (r) => r.threadId === root2.threadId,
+        )!.nativeSessionId;
+        const [session2] = await fixture.db<
+          {
+            native_workspace_id: string;
+            cwd: string;
+            preset_id: string;
+            employee_revision: number;
+            employee_version_id: string;
+          }[]
+        >`select s.native_workspace_id, s.cwd, s.preset_id, p.employee_revision, p.employee_version_id
+          from allrice_d_entry_employee_sessions s
+          join allrice_d_entry_employee_presets p on p.id=s.preset_id
+          where s.vm_id=${recreated!.vmId} and s.native_session_id=${root2SessionId}`;
+        await f.accountStore.withWriter(host2.key, ({ tx }) =>
+          recordDEntryA2Write(
+            tx,
+            host2.key,
+            host2.jobId!,
+            {
+              organizationId: f.owner.organizationId,
+              personId: f.personId,
+              vmId: recreated!.vmId,
+              workspaceId: root2.workspaceId,
+              employeeInstanceId: root2.employeeInstanceId,
+              threadId: root2.threadId,
+              nativeWorkspaceId: session2!.native_workspace_id,
+              cwd: session2!.cwd,
+              nativeSessionId: root2SessionId,
+              parentNativeSessionId: null,
+              preset: {
+                agentPreset: session2!.preset_id,
+                employeeRevision: session2!.employee_revision,
+                employeeVersionId: session2!.employee_version_id,
+              },
+            },
+            randomUUID(),
+          ),
+        );
+        expect(await hasUnfinishedDEntryA2Writes(host2.key, fixture.db)).toBe(
+          true,
+        );
+        // Mark host2 stopped via job-joined (A2 write remains unfinished) and advance VM to epoch 3.
+        await f.accountStore.confirmStopped({
+          kind: 'job-joined',
+          host: host2.key,
+          jobId: host2.jobId!,
+          receiptId: randomUUID(),
+        });
+        expect(await hasUnfinishedDEntryA2Writes(host2.key, fixture.db)).toBe(
+          true,
+        );
+        await fixture.db`insert into person_vm_audit
+          (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+          values (${recreated!.vmId},${f.personId},${f.owner.organizationId},
+            ${randomUUID()},'stop','succeeded',${host2.key.leaseEpoch})`;
+        await fixture.db`update person_virtual_machines
+          set phase='stopped', instance_id=${randomUUID()}, lease_epoch=3,
+            egress_receipt=null, stopped_at=now()
+          where person_id=${f.personId}`;
+        nativeStates.set(recreated!.vmId, 'stopped');
+
+        await f.purge(recreated!.vmId);
+        expect(await hasUnfinishedDEntryA2Writes(host2.key, fixture.db)).toBe(
+          false,
+        );
+
+        await f.waitForPrepare('ready');
+        const third = await f.accountVmStore.read(f.personId);
+        expect(third).toMatchObject({
+          phase: 'running',
+          leaseEpoch: 4,
+        });
+        expect(third!.vmId).not.toBe(recreated!.vmId);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it('recovers employee-less firstEntry on normal refresh (!retry) after purge-disk and completes first employee creation', async () => {
+      const f = await accountWorkbenchDeletionTarget({ createEmployee: false });
+      try {
+        const firstReady = await f.waitForFirstEntryReady();
+        const initial = await f.accountVmStore.read(f.personId);
+        expect(initial).toMatchObject({
+          phase: 'running',
+          leaseEpoch: 1,
+        });
+
+        nativeStates.set(initial!.vmId, 'stopped');
+        await f.purge(initial!.vmId);
+
+        // Normal refresh WITHOUT retry: true must NOT return the dead firstReady.proofId!
+        const refreshed = await f.firstEntryOnce({ phase: 'prepare' });
+        expect(refreshed.status).toBe(200);
+        expect(refreshed.json).toEqual({ state: 'preparing' });
+
+        const secondReady = await f.waitForFirstEntryReady();
+        expect(secondReady.proofId).not.toBe(firstReady.proofId);
+        const recreated = await f.accountVmStore.read(f.personId);
+        expect(recreated!.vmId).not.toBe(initial!.vmId);
+
+        const created = await f.firstEntryOnce({
+          phase: 'create',
+          proofId: secondReady.proofId,
+        });
+        expect(created.status, JSON.stringify(created.json)).toBe(200);
+        expect(created.json).toMatchObject({
+          state: 'created',
+          selection: {
+            workspaceId: f.owner.workspaceId,
+            employeeInstanceId: expect.any(String),
+            threadId: expect.any(String),
+          },
+        });
+      } finally {
+        await f.close();
+      }
+    });
+
+    it('delivers zero VM start or bootstrap content on mid-recreate revocation, pre-final-send revocation, and same/cross-tenant unauthorized access on replacement VM', async () => {
+      let hookBeforeCarrierAssert: (() => Promise<void> | void) | undefined;
+      const f = await accountWorkbenchDeletionTarget({
+        beforeCarrierAssert: () => hookBeforeCarrierAssert?.(),
+      });
+      try {
+        await f.waitForPrepare('ready');
+        const initial = await f.accountVmStore.read(f.personId);
+        nativeStates.set(initial!.vmId, 'stopped');
+        await f.purge(initial!.vmId);
+
+        // 1. Mid-recreate login revocation: deterministically await background attempt settlement (no fixed sleep!).
+        const entered = deferred<void>();
+        const release = deferred<void>();
+        const settled = deferred<void>();
+        const originalCreate = f.workbench.runtime.service.create.bind(
+          f.workbench.runtime.service,
+        );
+        const createSpy = vi
+          .spyOn(f.workbench.runtime.service, 'create')
+          .mockImplementationOnce(async (...args) => {
+            entered.resolve();
+            await release.promise;
+            try {
+              return await originalCreate(...args);
+            } finally {
+              settled.resolve();
+            }
+          });
+        const startSpy = vi.spyOn(f.workbench.runtime.service, 'start');
+        const [auditsBefore] = await fixture.db<{ count: number }[]>`
+          select count(*)::int as count from person_vm_audit
+          where person_id=${f.personId} and action='start'`;
+        const kickoff = await f.prepareOnce();
+        expect(kickoff.status).toBe(200);
+        expect(kickoff.json).toEqual({ state: 'preparing' });
+        try {
+          await entered.promise;
+          await revokeSession(f.login.token);
+          release.resolve();
+          await settled.promise;
+          // Fresh valid login verifies the stale attempt settled cleanly without starting a VM.
+          const freshLogin = await createSession(f.personId);
+          await expect
+            .poll(async () => {
+              const row = await f.accountVmStore.read(f.personId);
+              return row?.leaseOwner ?? null;
+            })
+            .toBeNull();
+          expect(startSpy).not.toHaveBeenCalled();
+          const [auditsAfter] = await fixture.db<{ count: number }[]>`
+            select count(*)::int as count from person_vm_audit
+            where person_id=${f.personId} and action='start'`;
+          expect(auditsAfter!.count).toBe(auditsBefore!.count);
+          expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+            vmId: initial!.vmId,
+            phase: 'deleted',
+            diskRetained: false,
+          });
+          // Revoked login receives 401 on bootstrap with zero delivered content.
+          const deniedBootstrap = await f.bootstrap();
+          expect(deniedBootstrap.status).toBe(401);
+          expect(deniedBootstrap.json.initial).toBeUndefined();
+
+          // 2. Recreate cleanly with fresh login, then test pre-final-send delivery revocation
+          //    and same-tenant / cross-tenant unauthorized thread access on replacement VM V2!
+          const freshAuth = {
+            token: freshLogin.token,
+            organizationId: f.owner.organizationId,
+          };
+          createSpy.mockRestore();
+          startSpy.mockRestore();
+
+          // Use fresh login directly on real HTTP /prepare -> ready on V2.
+          await f.waitForPrepare('ready', true, freshLogin.token);
+          const recreated = await f.accountVmStore.read(f.personId);
+          expect(recreated!.vmId).not.toBe(initial!.vmId);
+
+          // 2a. Pre-final-send Web delivery revocation on V2: revoke freshLogin INSIDE carrier
+          //     assertCurrent (after root opened on V2, before HTTP response bytes are published!).
+          let revokedBeforeSend = false;
+          hookBeforeCarrierAssert = async () => {
+            if (!revokedBeforeSend) {
+              revokedBeforeSend = true;
+              await revokeSession(freshLogin.token);
+            }
+          };
+          const revokedBeforeSendResp = await f.bootstrap(undefined, freshAuth);
+          hookBeforeCarrierAssert = undefined;
+          expect([401, 404]).toContain(revokedBeforeSendResp.status);
+          expect(revokedBeforeSendResp.json.initial).toBeUndefined();
+          expect(revokedBeforeSendResp.json.directory).toBeUndefined();
+
+          // 2b. Legitimate owner with third valid session opens V2 cleanly.
+          const ownerLogin3 = await createSession(f.personId);
+          const ownerAuth3 = {
+            token: ownerLogin3.token,
+            organizationId: f.owner.organizationId,
+          };
+          const okDoc = await f.bootstrap(undefined, ownerAuth3);
+          expect(okDoc.status, JSON.stringify(okDoc.json)).toBe(200);
+          expect(okDoc.json.vmId).toBe(recreated!.vmId);
+
+          // 2c. Same-tenant unauthorized user targeting owner's recreated thread on V2 -> 404, 0 bytes.
+          const sameTenantPeer = await createTarget('member');
+          const sameTenantPeerLogin = await createSession(
+            sameTenantPeer.actor.id,
+          );
+          const peerAuth = {
+            token: sameTenantPeerLogin.token,
+            organizationId: sameTenantPeer.organizationId,
+          };
+          const sameTenantBoot = await f.bootstrap(f.selection!, peerAuth);
+          expect(sameTenantBoot.status).toBe(404);
+          expect(sameTenantBoot.json.initial).toBeUndefined();
+          expect(sameTenantBoot.json.directory).toBeUndefined();
+          const sameTenantSelect = await f.select(
+            okDoc.json.accountId!,
+            f.selection!,
+            peerAuth,
+          );
+          expect(sameTenantSelect.status).toBe(404);
+          expect(sameTenantSelect.json.directory).toBeUndefined();
+
+          // 2d. Cross-tenant user targeting owner's recreated thread on V2 -> 404, 0 bytes.
+          const otherTenant = await ensureBootstrapPortalPrincipal({
+            organizationSlug: `other-tenant-${randomUUID()}`,
+            organizationName: 'Other Org',
+            workspaceSlug: 'other-workspace',
+            workspaceName: 'Other Workspace',
+            email: `${randomUUID()}@other.test`,
+            displayName: 'Other Tenant User',
+            role: 'member',
+          });
+          const otherTenantLogin = await createSession(otherTenant.user.id);
+          const otherAuth = {
+            token: otherTenantLogin.token,
+            organizationId: otherTenant.organizationId,
+          };
+          const crossTenantBoot = await f.bootstrap(f.selection!, otherAuth);
+          expect(crossTenantBoot.status).toBe(404);
+          expect(crossTenantBoot.json.initial).toBeUndefined();
+          const crossTenantSelect = await f.select(
+            okDoc.json.accountId!,
+            f.selection!,
+            otherAuth,
+          );
+          expect(crossTenantSelect.status).toBe(404);
+          expect(crossTenantSelect.json.directory).toBeUndefined();
+        } finally {
+          hookBeforeCarrierAssert = undefined;
+          release.resolve();
+          createSpy.mockRestore();
+          startSpy.mockRestore();
+        }
+      } finally {
+        await f.close();
+      }
+    }, 30_000);
+
+    it.each(['prepare', 'firstEntry'] as const)(
+      'P1-1: binds initial VM target and deletionFence before returning preparing (%s) so admin deletion during memory wait yields zero disk create or VM start',
+      async (entryMode) => {
+        let gate: ReturnType<typeof deferred<void>> | null = null;
+        let memoryEntered: ReturnType<typeof deferred<void>> | null = null;
+        const f = await accountWorkbenchDeletionTarget({
+          createEmployee: entryMode === 'prepare',
+          waitForStartupMemory: async (waitSignal) => {
+            if (!gate) return;
+            memoryEntered?.resolve();
+            await gate.promise;
+            waitSignal.throwIfAborted();
+          },
+        });
+        try {
+          // 1. Bring VM up, then stop it so the next open must wait for startup memory.
+          if (entryMode === 'prepare') await f.waitForPrepare('ready');
+          else await f.waitForFirstEntryReady();
+          const initial = (await f.accountVmStore.read(f.personId))!;
+          nativeStates.set(initial.vmId, 'stopped');
+          await f.retain(initial.vmId, initial.leaseEpoch);
+          // Restore to stopped cleanly first? Wait: VM is now deleted/retained — test
+          // deletion transitioning from stopped (after ordinary restore -> stopped) or retained -> purge!
+          // Let's put VM into ordinary stopped state so admin purge-disk happens DURING memory wait!
+          await fixture.db`update person_virtual_machines
+            set phase='stopped', disk_retained=true, stopped_at=clock_timestamp(), egress_receipt=null
+            where person_id=${f.personId}`;
+
+          // 2. Arm memory gate, invoke HTTP prepare / firstEntry -> MUST return { state: 'preparing' }.
+          gate = deferred<void>();
+          memoryEntered = deferred<void>();
+          const createSpy = vi.spyOn(f.workbench.runtime.service, 'create');
+          const startSpy = vi.spyOn(f.workbench.runtime.service, 'start');
+          const kickoff =
+            entryMode === 'prepare'
+              ? await f.prepareOnce()
+              : await f.firstEntryOnce({ phase: 'prepare' });
+          expect(kickoff.status).toBe(200);
+          expect(kickoff.json).toEqual({ state: 'preparing' });
+          try {
+            await memoryEntered.promise;
+            // Admin purges the stopped VM AFTER HTTP returned { state: 'preparing' }!
+            await f.purge(initial.vmId);
+            const [auditsAfterPurge] = await fixture.db<{ count: number }[]>`
+              select count(*)::int as count from person_vm_audit
+              where person_id=${f.personId} and action in ('create','start')`;
+
+            // Release memory gate -> stale attempt must fail immediately with ZERO create/start!
+            gate.resolve();
+            gate = null;
+            if (entryMode === 'prepare') {
+              await f.waitForPrepare('failed');
+            } else {
+              await expect
+                .poll(
+                  async () =>
+                    (await f.firstEntryOnce({ phase: 'prepare' })).json.state,
+                  { timeout: 10_000 },
+                )
+                .toBe('failed');
+            }
+            expect(createSpy).not.toHaveBeenCalled();
+            expect(startSpy).not.toHaveBeenCalled();
+            const [auditsAfterStale] = await fixture.db<{ count: number }[]>`
+              select count(*)::int as count from person_vm_audit
+              where person_id=${f.personId} and action in ('create','start')`;
+            expect(auditsAfterStale!.count).toBe(auditsAfterPurge!.count);
+            expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+              vmId: initial.vmId,
+              phase: 'deleted',
+              diskRetained: false,
+            });
+          } finally {
+            gate?.resolve();
+            gate = null;
+            createSpy.mockRestore();
+            startSpy.mockRestore();
+          }
+
+          // 3. A fresh post-deletion retry request succeeds and creates a replacement VM.
+          if (entryMode === 'prepare') await f.waitForPrepare('ready', true);
+          else await f.waitForFirstEntryReady(true);
+          const fresh = (await f.accountVmStore.read(f.personId))!;
+          expect(fresh.vmId).not.toBe(initial.vmId);
+          expect(fresh.phase).toBe('running');
+        } finally {
+          gate?.resolve();
+          await f.close();
+        }
+      },
+      30_000,
+    );
+
+    it('P1-2: fences erasing-checkpoint LEASE_CONFLICT retry so a restore-retained attempt cannot flip to replacesVmId when disk erasure completes with the same fence', async () => {
+      const f = await accountWorkbenchDeletionTarget();
+      const erasingEntered = deferred<void>();
+      const releaseErasure = deferred<void>();
+      const originalDiskDelete = disk.delete.bind(disk);
+      let pauseNextErase = false;
+      const diskDeleteSpy = vi
+        .spyOn(disk, 'delete')
+        .mockImplementation(async (...args) => {
+          if (pauseNextErase) {
+            pauseNextErase = false;
+            erasingEntered.resolve();
+            await releaseErasure.promise;
+          }
+          return originalDiskDelete(...args);
+        });
+      try {
+        await f.waitForPrepare('ready');
+        const initial = (await f.accountVmStore.read(f.personId))!;
+        nativeStates.set(initial.vmId, 'stopped');
+
+        // Start purge-disk and pause inside disk.delete AFTER erasing checkpoint committed
+        // (row is phase='deleted', disk_retained=true, prewarmDeletionFence=F2, physical lock HELD!).
+        pauseNextErase = true;
+        const purgeInFlight = f.purge(initial.vmId);
+        await erasingEntered.promise;
+
+        const duringErase = (await f.accountVmStore.read(f.personId))!;
+        expect(duringErase).toMatchObject({
+          vmId: initial.vmId,
+          phase: 'deleted',
+          diskRetained: true,
+          instanceId: null,
+          nativeCreated: false,
+        });
+        expect(duringErase.prewarmDeletionFence).toBeTruthy();
+
+        const createConflictSeen = deferred<void>();
+        const originalCreate = f.workbench.runtime.service.create.bind(
+          f.workbench.runtime.service,
+        );
+        const createSpy = vi
+          .spyOn(f.workbench.runtime.service, 'create')
+          .mockImplementation(async (...args) => {
+            try {
+              return await originalCreate(...args);
+            } catch (error) {
+              if (
+                error instanceof PersonVmError &&
+                error.code === 'LEASE_CONFLICT'
+              )
+                createConflictSeen.resolve();
+              throw error;
+            }
+          });
+        const startSpy = vi.spyOn(f.workbench.runtime.service, 'start');
+        try {
+          // Open attempt reads erasing checkpoint (mode='restore-retained', fence=F2) and hits LEASE_CONFLICT.
+          const kickoff = await f.prepareOnce();
+          expect(kickoff.status).toBe(200);
+          expect(kickoff.json).toEqual({ state: 'preparing' });
+          await createConflictSeen.promise;
+
+          // Complete purge-disk: disk_retained flips true -> false while deletionFence STAYS F2!
+          releaseErasure.resolve();
+          await purgeInFlight;
+          const afterPurge = (await f.accountVmStore.read(f.personId))!;
+          expect(afterPurge).toMatchObject({
+            vmId: initial.vmId,
+            phase: 'deleted',
+            diskRetained: false,
+            prewarmDeletionFence: duringErase.prewarmDeletionFence,
+          });
+
+          // Stale attempt retries after 1s and MUST reject with LEASE_LOST — NEVER flipping to replacesVmId!
+          await f.waitForPrepare('failed');
+          expect(createSpy).toHaveBeenCalledTimes(1);
+          expect(startSpy).not.toHaveBeenCalled();
+          expect(await f.accountVmStore.read(f.personId)).toMatchObject({
+            vmId: initial.vmId,
+            phase: 'deleted',
+            diskRetained: false,
+          });
+        } finally {
+          releaseErasure.resolve();
+          createSpy.mockRestore();
+          startSpy.mockRestore();
+        }
+
+        // Fresh retry request cleanly creates replacement VM V2.
+        await f.waitForPrepare('ready', true);
+        const recreated = (await f.accountVmStore.read(f.personId))!;
+        expect(recreated.vmId).not.toBe(initial.vmId);
+        expect(recreated.phase).toBe('running');
+      } finally {
+        releaseErasure.resolve();
+        diskDeleteSpy.mockRestore();
+        await f.close();
+      }
+    }, 30_000);
+
+    it('P1-1 & P2-4: completes cold start, retain-disk restore, purge-disk recreate, and 1/8/50-workspace roster using real personNativeWebRoster and withDEntryAccountWorkDisk with zero shared-pool borrows, zero lock-held disk I/O, and O(1) SQL', async () => {
+      const businessPool = createDedicatedDatabase(fixture.db, {
+        max: 1,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 2_000,
+      });
+      let insideCreateOrStartLease = false;
+      let businessPoolQueriesInsideLease = 0;
+      let businessPoolQueriesTotal = 0;
+      let leaseSqlCount = 0;
+      let workDiskInvocations = 0;
+      let unlockedDuringDiskIo = 0;
+      const leaseConnections = new Set<number>();
+      const businessConnections = new Set<number>();
+      const getDbSpy = vi
+        .spyOn(client, 'getDatabase')
+        .mockReturnValue(businessPool);
+      const originalBusinessDebug = businessPool.options.debug;
+      let measuredPersonId = '';
+      businessPool.options.debug = (connection) => {
+        businessPoolQueriesTotal += 1;
+        businessConnections.add(connection);
+        if (
+          insideCreateOrStartLease &&
+          measuredPersonId &&
+          PostgresPersonVmStore.activeLeaseFor(measuredPersonId)
+        )
+          businessPoolQueriesInsideLease += 1;
+      };
+      const f = await accountWorkbenchDeletionTarget({
+        useProductionRoster: true,
+        onLeaseSession(sql) {
+          sql.options.debug = (connection) => {
+            if (
+              !insideCreateOrStartLease ||
+              !measuredPersonId ||
+              !PostgresPersonVmStore.activeLeaseFor(measuredPersonId)
+            )
+              return;
+            leaseSqlCount += 1;
+            leaseConnections.add(connection);
+          };
+        },
+        async onNativeCreate(binding, active) {
+          // Exercise REAL production withDEntryAccountWorkDisk (used by provisionFresh &
+          // readPreparedPublicImageCache) inside withLease while businessPool is 100% saturated!
+          await withDEntryAccountWorkDisk(
+            businessPool,
+            binding,
+            true,
+            active,
+            async (_scoped, assertCurrent) => {
+              workDiskInvocations += 1;
+              // Prove ZERO PG row lock is held on person_virtual_machines during disk I/O (D3):
+              await fixture.db.begin(async (probe) => {
+                await probe`select vm_id from person_virtual_machines
+                  where person_id=${binding.personId} for update nowait`;
+              });
+              unlockedDuringDiskIo += 1;
+              await assertCurrent();
+            },
+          );
+        },
+      });
+      measuredPersonId = f.personId;
+      // Wrap withLease to saturate the ENTIRE max:1 shared businessPool while physical lock is held!
+      const originalWithLease = f.accountVmStore.withLease.bind(
+        f.accountVmStore,
+      );
+      const leaseSpy = vi
+        .spyOn(f.accountVmStore, 'withLease')
+        .mockImplementation((personIdArg, opts, work) =>
+          originalWithLease(personIdArg, opts, async (lease) => {
+            if (opts.deletionAction) return work(lease);
+            const held = await businessPool.reserve();
+            insideCreateOrStartLease = true;
+            try {
+              return await work(lease);
+            } finally {
+              insideCreateOrStartLease = false;
+              held.release();
+            }
+          }),
+        );
+      try {
+        const metrics: Record<
+          string,
+          { sqlCount: number; connections: number; durationMs: number }
+        > = {};
+
+        // 1. Ordinary cold start (1 employee) under 100% saturated shared businessPool during withLease.
+        leaseSqlCount = 0;
+        leaseConnections.clear();
+        let t0 = performance.now();
+        await f.waitForPrepare('ready');
+        metrics.coldStart = {
+          sqlCount: leaseSqlCount,
+          connections: leaseConnections.size,
+          durationMs: Math.round(performance.now() - t0),
+        };
+        const initial = (await f.accountVmStore.read(f.personId))!;
+        expect(initial.phase).toBe('running');
+
+        // 2. retain-disk restore under 100% saturated shared businessPool during withLease.
+        nativeStates.set(initial.vmId, 'stopped');
+        await f.retain(initial.vmId, initial.leaseEpoch);
+        leaseSqlCount = 0;
+        leaseConnections.clear();
+        t0 = performance.now();
+        await f.waitForPrepare('ready');
+        metrics.retainRestore = {
+          sqlCount: leaseSqlCount,
+          connections: leaseConnections.size,
+          durationMs: Math.round(performance.now() - t0),
+        };
+        const restored = (await f.accountVmStore.read(f.personId))!;
+        expect(restored.vmId).toBe(initial.vmId);
+        expect(restored.phase).toBe('running');
+
+        // 3. purge-disk recreate (1 employee) under 100% saturated shared businessPool during withLease.
+        nativeStates.set(initial.vmId, 'stopped');
+        await f.purge(initial.vmId);
+        leaseSqlCount = 0;
+        leaseConnections.clear();
+        t0 = performance.now();
+        await f.waitForPrepare('ready');
+        metrics.purgeRecreate1 = {
+          sqlCount: leaseSqlCount,
+          connections: leaseConnections.size,
+          durationMs: Math.round(performance.now() - t0),
+        };
+        const recreated1 = (await f.accountVmStore.read(f.personId))!;
+        expect(recreated1.vmId).not.toBe(initial.vmId);
+        expect(recreated1.phase).toBe('running');
+
+        // 4. Add 7 more employees (total = 8) and purge-disk recreate again -> O(1) SQL independent of employee count!
+        for (let i = 0; i < 7; i++) {
+          await createEmployeeInstance(f.owner, {
+            requestId: randomUUID(),
+            workspaceId: f.owner.workspaceId,
+            expectedOwnerId: f.personId,
+            profile: { name: `Roster scale employee ${i + 2}` },
+          });
+        }
+        nativeStates.set(recreated1.vmId, 'stopped');
+        await f.purge(recreated1.vmId);
+        leaseSqlCount = 0;
+        leaseConnections.clear();
+        t0 = performance.now();
+        await f.waitForPrepare('ready');
+        metrics.purgeRecreate8 = {
+          sqlCount: leaseSqlCount,
+          connections: leaseConnections.size,
+          durationMs: Math.round(performance.now() - t0),
+        };
+        const recreated8 = (await f.accountVmStore.read(f.personId))!;
+        expect(recreated8.vmId).not.toBe(recreated1.vmId);
+        expect(recreated8.phase).toBe('running');
+
+        // 5. P2-4: Scale across 1 / 8 / 50 authorized workspaces and verify O(1) SQL & O(1) connections
+        // for BOTH direct roster prepare/read AND complete account recreate request (including pre-lease prepare)!
+        const rosterMetrics: Record<
+          string,
+          { prepareSql: number; readSql: number; connections: number }
+        > = {};
+        const measureRoster = async (label: string) => {
+          businessPoolQueriesTotal = 0;
+          businessConnections.clear();
+          await preparePersonNativeWebRoster(f.owner, businessPool);
+          const prepareSql = businessPoolQueriesTotal;
+          businessPoolQueriesTotal = 0;
+          await readPersonNativeWebRoster(f.owner, businessPool);
+          const readSql = businessPoolQueriesTotal;
+          rosterMetrics[label] = {
+            prepareSql,
+            readSql,
+            connections: businessConnections.size,
+          };
+        };
+        await measureRoster('workspaces1');
+        const addWorkspaces = async (count: number, offset: number) => {
+          for (let i = 0; i < count; i++) {
+            const wsId = randomUUID();
+            const idx = offset + i;
+            await fixture.db`insert into allrice_workspaces (id, organization_id, slug, name)
+              values (${wsId}, ${f.owner.organizationId}, ${`scale-ws-${idx}-${wsId.slice(0, 8)}`}, ${`Scale WS ${idx}`})`;
+            await fixture.db`insert into allrice_memberships (organization_id, workspace_id, user_id, role, active)
+              values (${f.owner.organizationId}, ${wsId}, ${f.personId}, 'member', true)`;
+          }
+        };
+        await addWorkspaces(7, 2);
+        await measureRoster('workspaces8');
+        await addWorkspaces(42, 9);
+        await measureRoster('workspaces50');
+        // Exact O(1) SQL across 1 / 8 / 50 workspaces (zero per-workspace SQL loop!).
+        expect(rosterMetrics.workspaces8!.prepareSql).toBe(
+          rosterMetrics.workspaces1!.prepareSql,
+        );
+        expect(rosterMetrics.workspaces50!.prepareSql).toBe(
+          rosterMetrics.workspaces1!.prepareSql,
+        );
+        expect(rosterMetrics.workspaces8!.readSql).toBe(
+          rosterMetrics.workspaces1!.readSql,
+        );
+        expect(rosterMetrics.workspaces50!.readSql).toBe(
+          rosterMetrics.workspaces1!.readSql,
+        );
+        expect(rosterMetrics.workspaces50!.connections).toBeLessThanOrEqual(1);
+
+        // Full end-to-end purge-disk recreate with 50 authorized workspaces (counting BOTH pre-lease
+        // shared-pool SQL and in-lease SQL!).
+        nativeStates.set(recreated8.vmId, 'stopped');
+        await f.purge(recreated8.vmId);
+        leaseSqlCount = 0;
+        businessPoolQueriesTotal = 0;
+        leaseConnections.clear();
+        businessConnections.clear();
+        t0 = performance.now();
+        await f.waitForPrepare('ready');
+        metrics.purgeRecreate50Workspaces = {
+          sqlCount: leaseSqlCount + businessPoolQueriesTotal,
+          connections: leaseConnections.size + businessConnections.size,
+          durationMs: Math.round(performance.now() - t0),
+        };
+        const recreated50 = (await f.accountVmStore.read(f.personId))!;
+        expect(recreated50.vmId).not.toBe(recreated8.vmId);
+        expect(recreated50.phase).toBe('running');
+        expect(
+          metrics.purgeRecreate50Workspaces!.connections,
+        ).toBeLessThanOrEqual(3);
+        expect(metrics.purgeRecreate50Workspaces!.sqlCount).toBeLessThanOrEqual(
+          1100,
+        );
+
+        // Zero shared-pool queries occurred while holding ANY physical advisory lock!
+        expect(businessPoolQueriesInsideLease).toBe(0);
+        // Real withDEntryAccountWorkDisk ran on all 4 fresh creates (coldStart + purgeRecreate1 + purgeRecreate8 + purgeRecreate50)
+        // with ZERO row lock held during disk I/O!
+        expect(workDiskInvocations).toBe(4);
+        expect(unlockedDuringDiskIo).toBe(4);
+        // Bounded O(1) SQL on at most 2 sequential lease connections (1 per lease for create + start),
+        // and 8 employees uses the EXACT same SQL budget as 1 employee (no per-employee N+1 loop!).
+        for (const key of [
+          'coldStart',
+          'retainRestore',
+          'purgeRecreate1',
+          'purgeRecreate8',
+        ]) {
+          expect(metrics[key]!.sqlCount).toBeGreaterThan(0);
+          expect(metrics[key]!.sqlCount).toBeLessThanOrEqual(800);
+          expect(metrics[key]!.connections).toBeLessThanOrEqual(2);
+        }
+        expect(metrics.retainRestore!.sqlCount).toBeLessThanOrEqual(
+          metrics.coldStart!.sqlCount + 25,
+        );
+        expect(metrics.purgeRecreate1!.sqlCount).toBeLessThanOrEqual(
+          metrics.coldStart!.sqlCount + 25,
+        );
+        expect(metrics.purgeRecreate8!.sqlCount).toBeLessThanOrEqual(
+          metrics.purgeRecreate1!.sqlCount + 4,
+        );
+        console.info(
+          'P1_1_ACCOUNT_START_METRICS',
+          JSON.stringify({ ...metrics, rosterMetrics }),
+        );
+      } finally {
+        insideCreateOrStartLease = false;
+        measuredPersonId = '';
+        leaseSpy.mockRestore();
+        businessPool.options.debug = originalBusinessDebug;
+        getDbSpy.mockReturnValue(fixture.db);
+        await f.close();
+        await businessPool.end({ timeout: 2 });
+      }
+    }, 60_000);
+
+    it('P1-2 & P2-1: revoking thread, employee revision, org release, or first-employee eligibility before native start stops all native side effects and persists deferred denial audits after lease unlock', async () => {
+      async function waitForRevokedPrepare(
+        poll: () => Promise<{ status: number; json: { state?: string } }>,
+      ) {
+        await expect
+          .poll(
+            async () => {
+              const res = await poll();
+              return res.status === 404 || res.json.state === 'failed';
+            },
+            { timeout: 5_000, interval: 25 },
+          )
+          .toBe(true);
+      }
+
+      // Case A: Thread archived between initial admission and native start dispatch -> 0 native create/start calls!
+      {
+        let nativeCreateCalls = 0;
+        let nativeStartCalls = 0;
+        const f = await accountWorkbenchDeletionTarget({
+          useProductionRoster: true,
+          onNativeCreate() {
+            nativeCreateCalls += 1;
+          },
+          onNativeStart() {
+            nativeStartCalls += 1;
+          },
+        });
+        try {
+          const origStart = f.workbench.runtime.service.start.bind(
+            f.workbench.runtime.service,
+          );
+          vi.spyOn(f.workbench.runtime.service, 'start').mockImplementationOnce(
+            async (ctx, active, target) => {
+              // Archive the thread AFTER initial admission & create, BEFORE start's native dispatch!
+              await fixture.db`update allrice_chat_sessions set archived_at=now()
+                where id=${f.selection!.threadId}`;
+              return origStart(ctx, active, target);
+            },
+          );
+          await waitForRevokedPrepare(() => f.prepareOnce());
+          expect(nativeCreateCalls).toBe(0);
+          expect(nativeStartCalls).toBe(0);
+        } finally {
+          await f.close();
+        }
+      }
+
+      // Case B: Employee revision incremented between admission and native start -> 0 native create/start calls!
+      {
+        let nativeCreateCalls = 0;
+        let nativeStartCalls = 0;
+        const f = await accountWorkbenchDeletionTarget({
+          useProductionRoster: true,
+          onNativeCreate() {
+            nativeCreateCalls += 1;
+          },
+          onNativeStart() {
+            nativeStartCalls += 1;
+          },
+        });
+        try {
+          const origStart = f.workbench.runtime.service.start.bind(
+            f.workbench.runtime.service,
+          );
+          vi.spyOn(f.workbench.runtime.service, 'start').mockImplementationOnce(
+            async (ctx, active, target) => {
+              await fixture.db`update allrice_employee_instances set revision=revision+1
+                where id=${f.employee!.id}`;
+              return origStart(ctx, active, target);
+            },
+          );
+          await waitForRevokedPrepare(() => f.prepareOnce());
+          expect(nativeCreateCalls).toBe(0);
+          expect(nativeStartCalls).toBe(0);
+        } finally {
+          await f.close();
+        }
+      }
+
+      // Case C: Org release policy revoked between admission and native start -> 0 native create/start calls!
+      {
+        let nativeCreateCalls = 0;
+        let nativeStartCalls = 0;
+        const f = await accountWorkbenchDeletionTarget({
+          useProductionRoster: true,
+          onNativeCreate() {
+            nativeCreateCalls += 1;
+          },
+          onNativeStart() {
+            nativeStartCalls += 1;
+          },
+        });
+        try {
+          const admin = await authenticatePlatformSession(token);
+          const origStart = f.workbench.runtime.service.start.bind(
+            f.workbench.runtime.service,
+          );
+          vi.spyOn(f.workbench.runtime.service, 'start').mockImplementationOnce(
+            async (ctx, active, target) => {
+              await updateDEntryReleasePolicy(admin!, {
+                revision: `revoked-${randomUUID()}`,
+                defaultGeneration: '3.x',
+                selections: [],
+              });
+              return origStart(ctx, active, target);
+            },
+          );
+          await waitForRevokedPrepare(() => f.prepareOnce());
+          expect(nativeCreateCalls).toBe(0);
+          expect(nativeStartCalls).toBe(0);
+        } finally {
+          await f.close();
+        }
+      }
+
+      // Case D: First-employee eligibility disappears between first-entry admission and native start -> 0 native side effects!
+      {
+        let nativeCreateCalls = 0;
+        let nativeStartCalls = 0;
+        const f = await accountWorkbenchDeletionTarget({
+          createEmployee: false,
+          useProductionRoster: true,
+          onNativeCreate() {
+            nativeCreateCalls += 1;
+          },
+          onNativeStart() {
+            nativeStartCalls += 1;
+          },
+        });
+        try {
+          let startRejected = false;
+          const origStart = f.workbench.runtime.service.start.bind(
+            f.workbench.runtime.service,
+          );
+          vi.spyOn(f.workbench.runtime.service, 'start').mockImplementationOnce(
+            async (ctx, active, target) => {
+              await createEmployeeInstance(f.owner, {
+                requestId: randomUUID(),
+                workspaceId: f.owner.workspaceId,
+                expectedOwnerId: f.personId,
+                profile: { name: 'Raced employee invalidating first-entry' },
+              });
+              try {
+                return await origStart(ctx, active, target);
+              } catch (error) {
+                startRejected = true;
+                throw error;
+              }
+            },
+          );
+          const firstPrep = await f.firstEntryOnce({ phase: 'prepare' });
+          expect(firstPrep.status).toBe(200);
+          await expect
+            .poll(
+              async () => {
+                const res = await f.firstEntryOnce({ phase: 'prepare' });
+                return (
+                  startRejected &&
+                  res.status === 200 &&
+                  res.json.state === 'existing'
+                );
+              },
+              { timeout: 5_000, interval: 25 },
+            )
+            .toBe(true);
+          expect(nativeCreateCalls).toBe(0);
+          expect(nativeStartCalls).toBe(0);
+        } finally {
+          await f.close();
+        }
+      }
+
+      // Case E (P2-1): In-lease resource_policy_denied audit is deferred until AFTER physical lease
+      // unlock (zero pool borrow while locked) and actually persisted to allrice_audit_events!
+      {
+        const businessPool = createDedicatedDatabase(fixture.db, {
+          max: 1,
+          lockTimeoutMs: 500,
+          statementTimeoutMs: 2_000,
+        });
+        let insideLease = false;
+        let poolQueriesInLease = 0;
+        const getDbSpy = vi
+          .spyOn(client, 'getDatabase')
+          .mockReturnValue(businessPool);
+        businessPool.options.debug = () => {
+          if (insideLease) poolQueriesInLease += 1;
+        };
+        const f = await accountWorkbenchDeletionTarget({
+          useProductionRoster: true,
+        });
+        const originalWithLease = f.accountVmStore.withLease.bind(
+          f.accountVmStore,
+        );
+        const leaseSpy = vi
+          .spyOn(f.accountVmStore, 'withLease')
+          .mockImplementation((personIdArg, opts, work) =>
+            originalWithLease(personIdArg, opts, async (lease) => {
+              if (opts.deletionAction) return work(lease);
+              const held = await businessPool.reserve();
+              insideLease = true;
+              try {
+                return await work(lease);
+              } finally {
+                insideLease = false;
+                held.release();
+              }
+            }),
+          );
+        try {
+          // Create a second user in the SAME org & workspace with a private chat session!
+          const siblingUserId = randomUUID();
+          await fixture.db`insert into allrice_users (id, email, display_name, password_hash, status)
+            values (${siblingUserId}, ${`sibling-${siblingUserId}@example.test`}, 'Sibling User', 'not-a-real-password', 'active')`;
+          await fixture.db`insert into allrice_memberships (organization_id, workspace_id, user_id, role, active)
+            values (${f.owner.organizationId}, ${f.owner.workspaceId}, ${siblingUserId}, 'member', true)`;
+          const siblingLogin = await createSession(siblingUserId);
+          const siblingCtx = (await authenticateSession(siblingLogin.token, {
+            organizationId: f.owner.organizationId,
+            workspaceId: f.owner.workspaceId,
+          }))!;
+          const siblingThread = await createChatSession(
+            siblingCtx,
+            {
+              workspaceId: f.owner.workspaceId,
+              title: 'Private sibling thread for P2-1 audit proof',
+            },
+            { executionGeneration: '4.0' },
+          );
+          // Invoke in-lease authority check targeting siblingThread (triggers canReadSession=false -> deferDenialAudit).
+          const auditResult = f.accountVmStore.withLease(
+            f.personId,
+            { now: () => new Date(), ttlMs: 5_000 },
+            async (lease) => {
+              await lease.withTransaction!(async (tx) => {
+                await requireDEntryNativeIdentity(
+                  f.owner,
+                  {
+                    workspaceId: f.owner.workspaceId,
+                    employeeInstanceId: f.employee!.id,
+                    threadId: siblingThread.id,
+                  },
+                  {
+                    tx,
+                    deferDenialAudit: (record) => {
+                      expect(
+                        PostgresPersonVmStore.deferAfterActiveLease(
+                          f.personId,
+                          record,
+                        ),
+                      ).toBe(true);
+                    },
+                  },
+                );
+              });
+            },
+          );
+          await expect(auditResult).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+          expect(poolQueriesInLease).toBe(0);
+          const persistedAudit = await fixture.db`
+            select action, resource_type, resource_id, decision, reason
+            from allrice_audit_events
+            where organization_id=${f.owner.organizationId}
+              and actor_id=${f.personId}
+              and action='session.read'
+              and resource_type='chat_session'
+              and resource_id=${siblingThread.id}
+              and decision='denied'
+              and reason='resource_policy_denied'`;
+          expect(persistedAudit).toHaveLength(1);
+
+          // P2-3: When a deferred post-lease audit callback rejects, the original
+          // authorization_denied error is preserved AND operational error telemetry is emitted!
+          const errorSpy = vi
+            .spyOn(console, 'error')
+            .mockImplementation(() => {});
+          try {
+            await expect(
+              f.accountVmStore.withLease(
+                f.personId,
+                { now: () => new Date(), ttlMs: 5_000 },
+                async () => {
+                  expect(
+                    PostgresPersonVmStore.deferAfterActiveLease(
+                      f.personId,
+                      async () => {
+                        throw Object.assign(new Error('audit sink failed'), {
+                          code: '57P01',
+                        });
+                      },
+                    ),
+                  ).toBe(true);
+                  throw Object.assign(new Error('authorization_denied'), {
+                    code: 'authorization_denied',
+                  });
+                },
+              ),
+            ).rejects.toMatchObject({ code: 'authorization_denied' });
+            expect(errorSpy).toHaveBeenCalledWith(
+              '[person-vm] deferred post-lease callback failed',
+              expect.objectContaining({
+                personId: f.personId,
+                errorName: 'Error',
+                errorCode: '57P01',
+              }),
+            );
+          } finally {
+            errorSpy.mockRestore();
+          }
+        } finally {
+          insideLease = false;
+          leaseSpy.mockRestore();
+          getDbSpy.mockReturnValue(fixture.db);
+          await f.close();
+          await businessPool.end({ timeout: 2 });
+        }
+      }
+    }, 60_000);
+
+    it('P1-4: refuses recreation when predecessor Host is stopped with unfinished A2 writes and no physical stop proof, preserving old generation', async () => {
+      const f = await accountWorkbenchDeletionTarget();
+      try {
+        await f.waitForPrepare('ready');
+        const boot1 = await f.bootstrap();
+        expect(boot1.status).toBe(200);
+        const oldHost = (await f.accountStore.read(f.personId))!;
+        expect(oldHost.phase).toBe('running');
+        const root1 = boot1.json.directory!.roots[0]!;
+        const v1Origin = await readDEntryEmployeeSessionOrigin({
+          organizationId: f.owner.organizationId,
+          personId: f.personId,
+          vmId: root1.vmId,
+          nativeSessionId: root1.nativeSessionId,
+        });
+        expect(v1Origin).not.toBeNull();
+        const openA2OpId = randomUUID();
+        await f.accountStore.withWriter(oldHost.key, async ({ tx }) => {
+          await recordDEntryA2Write(
+            tx,
+            oldHost.key,
+            oldHost.jobId!,
+            v1Origin!.binding,
+            openA2OpId,
+          );
+        });
+        // Stop Host via job-joined ONLY (Host is now 'stopped', A2 write is STILL open, NO physical stop proof!).
+        expect(
+          await f.accountStore.confirmStopped({
+            kind: 'job-joined',
+            host: oldHost.key,
+            jobId: oldHost.jobId!,
+            receiptId: randomUUID(),
+          }),
+        ).toBe(true);
+        expect(await hasUnfinishedDEntryA2Writes(oldHost.key, fixture.db)).toBe(
+          true,
+        );
+        // Mark VM deleted without purge-disk/delete-disk physical stop audit (no proof!).
+        await fixture.db`update person_virtual_machines
+          set phase='deleted', disk_retained=false, native_created=false,
+            instance_id=null, egress_receipt=null, stopped_at=clock_timestamp()
+          where person_id=${f.personId}`;
+        // Attempt to recreate MUST fail closed (CLEANUP_INCOMPLETE) and preserve the old Host generation!
+        await f.waitForPrepare('failed', true);
+        const preserved = (await f.accountStore.read(f.personId))!;
+        expect(preserved.key).toEqual(oldHost.key);
+        expect(preserved.phase).toBe('stopped');
+        expect(await hasUnfinishedDEntryA2Writes(oldHost.key, fixture.db)).toBe(
+          true,
+        );
+        // Restore disk_retained=true so fixture teardown detaches & purges the synthetic APFS volume cleanly.
+        await fixture.db`update person_virtual_machines
+          set disk_retained=true where person_id=${f.personId}`;
+      } finally {
+        await f.close();
+      }
+    }, 30_000);
+
+    it('P2-3: exercises real Web no-threadId entry, /mux, /select, reload persistence, and pre-Web-send revocation delivering 0 protected bytes and 0 events after purge-disk', async () => {
+      const f = await accountWorkbenchDeletionTarget({
+        useProductionRoster: true,
+      });
+      const loadNext = createRequire(
+        new URL('../../../web/package.json', import.meta.url),
+      );
+      loadNext('next/dist/server/node-environment-baseline.js');
+      const { workAsyncStorage } = loadNext(
+        'next/dist/server/app-render/work-async-storage.external.js',
+      ) as { workAsyncStorage: AsyncLocalStorage<{ route: string }> };
+      const { workUnitAsyncStorage } = loadNext(
+        'next/dist/server/app-render/work-unit-async-storage.external.js',
+      ) as { workUnitAsyncStorage: AsyncLocalStorage<object> };
+      const { createRequestStoreForAPI } = loadNext(
+        'next/dist/server/async-storage/request-store.js',
+      ) as {
+        createRequestStoreForAPI(request: IncomingMessage, url: URL): object;
+      };
+      const { pipeToNodeResponse } = loadNext(
+        'next/dist/server/pipe-readable.js',
+      ) as {
+        pipeToNodeResponse(
+          body: ReadableStream<Uint8Array>,
+          response: ServerResponse,
+        ): Promise<void>;
+      };
+      const [
+        { AllRiceHttpServer, handleDEntryBrowserHttp },
+        { createDEntryNativeGateway },
+        { controlAccountWorkbench, renderAccountWorkbenchDocument },
+      ] = await Promise.all([
+        vi.importActual<{
+          AllRiceHttpServer: new (
+            listener?: (
+              request: IncomingMessage,
+              response: ServerResponse,
+            ) => void,
+          ) => Server & { dEntryNativeGateway: unknown };
+          handleDEntryBrowserHttp(
+            request: IncomingMessage,
+            response: ServerResponse,
+            run: () => Promise<void>,
+            publish: typeof publishDEntryAccountOutput,
+          ): Promise<void>;
+        }>('../../../web/server.mjs'),
+        vi.importActual<{
+          createDEntryNativeGateway(input: {
+            port: number;
+            probe: () => Promise<Response>;
+            publishAccount: typeof publishDEntryAccountOutput;
+          }): {
+            matches(req: IncomingMessage): boolean;
+            upgrade(req: IncomingMessage, sock: Socket, head: Buffer): void;
+            close(): Promise<void>;
+          };
+        }>('../../../web/server/d-entry-native.mjs'),
+        vi.importActual<{
+          controlAccountWorkbench(
+            request: Request,
+            operation: string,
+          ): Promise<Response>;
+          renderAccountWorkbenchDocument(request: Request): Promise<Response>;
+        }>('../../../web/lib/d-entry/account-workbench-http.ts'),
+      ]);
+
+      const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
+      process.env.ALLRICE_WORKER_INTERNAL_URL = f.accountOrigin;
+      let beforeBrowserWrite: (() => Promise<void>) | undefined;
+      let beforeWsWrite: (() => Promise<void>) | undefined;
+      const webServer = new AllRiceHttpServer((request, response) => {
+        const url = new URL(request.url!, 'http://' + request.headers.host);
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(request.headers))
+          if (typeof value === 'string') headers.set(key, value);
+        void handleDEntryBrowserHttp(
+          request,
+          response,
+          async () => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            const webReq = new Request(url, {
+              method: request.method,
+              headers,
+              ...(request.method !== 'GET' && request.method !== 'HEAD'
+                ? { body: Buffer.concat(chunks) }
+                : {}),
+            });
+            const result = await workAsyncStorage.run(
+              { route: url.pathname },
+              () =>
+                workUnitAsyncStorage.run(
+                  createRequestStoreForAPI(request, url),
+                  () => {
+                    if (url.pathname === '/api/v1/d-entry/account/document')
+                      return renderAccountWorkbenchDocument(webReq);
+                    const op = url.pathname.split('/').at(-1) ?? '';
+                    return controlAccountWorkbench(webReq, op);
+                  },
+                ),
+            );
+            response.statusCode = result.status;
+            for (const [key, value] of result.headers)
+              response.setHeader(key, value);
+            if (result.body) await pipeToNodeResponse(result.body, response);
+            else response.end();
+          },
+          async (scope, pubToken, active, write) => {
+            active.throwIfAborted();
+            await beforeBrowserWrite?.();
+            await publishDEntryAccountOutput(scope, pubToken, active, write);
+          },
+        ).catch(() => {
+          response.destroy();
+        });
+      });
+      webServer.listen(0, '127.0.0.1');
+      await once(webServer, 'listening');
+      const webPort = (webServer.address() as AddressInfo).port;
+      const webOrigin = `http://127.0.0.1:${webPort}`;
+      const webGateway = createDEntryNativeGateway({
+        port: webPort,
+        probe: async () => new Response(null, { status: 204 }),
+        publishAccount: async (scope, pubToken, active, write) => {
+          await beforeWsWrite?.();
+          await publishDEntryAccountOutput(scope, pubToken, active, write);
+        },
+      });
+      webServer.dEntryNativeGateway = webGateway;
+      webServer.on('upgrade', (_req, sock) => sock.destroy());
+      const webSockets = new Set<WebSocket>();
+      const webHeaders = {
+        origin: webOrigin,
+        cookie: 'allrice_session=' + f.login.token,
+        'content-type': 'application/json',
+        'x-allrice-organization-id': f.owner.organizationId,
+        'x-allrice-workspace-id': f.owner.workspaceId,
+        'x-allrice-expected-session-id': f.login.id,
+        'x-allrice-expected-viewer-id': f.personId,
+      };
+      const webPost = (op: string, body: object) =>
+        fetch(`${webOrigin}/api/v1/d-entry/account/${op}`, {
+          method: 'POST',
+          headers: webHeaders,
+          body: JSON.stringify(body),
+        });
+      const openWebMux = async (accountId: string) => {
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${webPort}/api/v1/d-entry/account-mux?` +
+            new URLSearchParams({
+              accountId,
+              organizationId: f.owner.organizationId,
+              workspaceId: f.owner.workspaceId,
+              brandMedia: '1',
+            }),
+          {
+            headers: {
+              origin: webOrigin,
+              cookie: 'allrice_session=' + f.login.token,
+            },
+          },
+        );
+        webSockets.add(ws);
+        ws.once('close', () => webSockets.delete(ws));
+        const received: string[] = [];
+        const firstMessage = once(ws, 'message');
+        await once(ws, 'open');
+        const [raw] = await firstMessage;
+        const text = String(raw);
+        const payload = text.startsWith(accountFramePrefix)
+          ? text.slice(accountFramePrefix.length)
+          : text;
+        const { brandMediaConnectionId } = JSON.parse(payload) as {
+          brandMediaConnectionId: string;
+        };
+        ws.on('message', (msg) => received.push(String(msg)));
+        let sequence = 0;
+        return {
+          ws,
+          received,
+          nextNavigation: () => ({
+            connectionId: brandMediaConnectionId,
+            sequence: ++sequence,
+          }),
+          close: () => {
+            if (ws.readyState === WebSocket.OPEN) ws.close();
+          },
+        };
+      };
+
+      try {
+        // Create a second business thread on the same employee before V1 is purged.
+        const secondTitle = 'Secret Second Pre-Purge Thread Title';
+        const secondThread = await createChatSession(
+          f.owner,
+          {
+            workspaceId: f.owner.workspaceId,
+            employeeInstanceId: f.employee!.id,
+            title: secondTitle,
+          },
+          { executionGeneration: '4.0' },
+        );
+        const sel1 = f.selection!;
+        const sel2 = {
+          workspaceId: f.owner.workspaceId,
+          employeeInstanceId: f.employee!.id,
+          threadId: secondThread.id,
+        };
+
+        // Open BOTH threads on V1 through real Web + Worker path.
+        await f.waitForPrepare('ready');
+        const initial = (await f.accountVmStore.read(f.personId))!;
+        const boot1 = await f.bootstrap(sel1);
+        expect(boot1.status).toBe(200);
+        const v1Root1 = boot1.json.directory!.roots.find(
+          (r) => r.threadId === sel1.threadId,
+        )!.nativeSessionId;
+        const mux1 = await openWebMux(boot1.json.accountId!);
+        try {
+          const select1Res = await webPost('select', {
+            accountId: boot1.json.accountId!,
+            selection: sel2,
+            navigation: mux1.nextNavigation(),
+          });
+          expect(select1Res.status).toBe(200);
+          const select1Json = (await select1Res.json()) as {
+            directory: {
+              roots: { threadId: string; nativeSessionId: string }[];
+            };
+          };
+          const v1Root2 = select1Json.directory.roots.find(
+            (r) => r.threadId === sel2.threadId,
+          )!.nativeSessionId;
+          expect(v1Root2).toBeTruthy();
+          mux1.close();
+
+          // Purge V1!
+          nativeStates.set(initial.vmId, 'stopped');
+          await f.purge(initial.vmId);
+
+          // 1) Real Web no-threadId entry: /api/v1/d-entry/account/document without threadId
+          // redirects to /chatflow/4.0, which discovers existing prior-VM thread via
+          // findExistingDEntryAccountThread and prepares V2 via real Web POST /prepare!
+          const noThreadEntry = await fetch(
+            `${webOrigin}/api/v1/d-entry/account/document?` +
+              new URLSearchParams({
+                workspaceId: f.owner.workspaceId,
+                employeeInstanceId: f.employee!.id,
+              }),
+            {
+              headers: {
+                cookie: 'allrice_session=' + f.login.token,
+                'sec-fetch-dest': 'document',
+              },
+              redirect: 'manual',
+            },
+          );
+          expect(noThreadEntry.status).toBe(307);
+          expect(noThreadEntry.headers.get('location')).toContain(
+            '/chatflow/4.0?',
+          );
+          const discoveredThreadId = await findExistingDEntryAccountThread(
+            f.owner,
+            {
+              workspaceId: f.owner.workspaceId,
+              employeeInstanceId: f.employee!.id,
+            },
+          );
+          expect([sel1.threadId, sel2.threadId]).toContain(discoveredThreadId);
+          // Poll real Web POST /api/v1/d-entry/account/prepare until ready.
+          let preparedState = '';
+          const prepDeadline = Date.now() + 10_000;
+          while (preparedState !== 'ready' && Date.now() < prepDeadline) {
+            const prepRes = await webPost('prepare', {
+              selection: {
+                workspaceId: f.owner.workspaceId,
+                employeeInstanceId: f.employee!.id,
+                threadId: discoveredThreadId!,
+              },
+            });
+            expect(prepRes.status).toBe(200);
+            preparedState = ((await prepRes.json()) as { state: string }).state;
+            if (preparedState !== 'ready') await delay(25);
+          }
+          expect(preparedState).toBe('ready');
+          const recreated = (await f.accountVmStore.read(f.personId))!;
+          expect(recreated.vmId).not.toBe(initial.vmId);
+
+          // 2) Bootstrap V2 with discovered thread, open real Web /mux, select second prior-VM
+          // thread via real Web POST /select, and verify reload via real Web POST /status!
+          const boot2 = await f.bootstrap({
+            workspaceId: f.owner.workspaceId,
+            employeeInstanceId: f.employee!.id,
+            threadId: discoveredThreadId!,
+          });
+          expect(boot2.status).toBe(200);
+          const autoOpenedThreadId = boot2.json.initial!.threadId;
+          const otherThreadId =
+            autoOpenedThreadId === sel1.threadId
+              ? sel2.threadId
+              : sel1.threadId;
+          expect(
+            boot2.json.directory!.workspace.sessions.map((s) => s.id),
+          ).toEqual(expect.arrayContaining([sel1.threadId, sel2.threadId]));
+          expect(JSON.stringify(boot2.json)).not.toContain(v1Root1);
+          expect(JSON.stringify(boot2.json)).not.toContain(v1Root2);
+
+          const mux2 = await openWebMux(boot2.json.accountId!);
+          try {
+            const select2Res = await webPost('select', {
+              accountId: boot2.json.accountId!,
+              selection: {
+                workspaceId: f.owner.workspaceId,
+                employeeInstanceId: f.employee!.id,
+                threadId: otherThreadId,
+              },
+              navigation: mux2.nextNavigation(),
+            });
+            expect(select2Res.status).toBe(200);
+            const select2Text = await select2Res.text();
+            expect(select2Text).not.toContain(v1Root1);
+            expect(select2Text).not.toContain(v1Root2);
+            const select2Json = JSON.parse(select2Text) as {
+              threadId: string;
+              directory: {
+                roots: {
+                  vmId: string;
+                  threadId: string;
+                  nativeSessionId: string;
+                }[];
+              };
+            };
+            expect(select2Json.threadId).toBe(otherThreadId);
+            const v2RootOther = select2Json.directory.roots.find(
+              (r) => r.threadId === otherThreadId,
+            )!.nativeSessionId;
+            expect(select2Json.directory.roots).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({
+                  vmId: recreated.vmId,
+                  threadId: sel1.threadId,
+                }),
+                expect.objectContaining({
+                  vmId: recreated.vmId,
+                  threadId: sel2.threadId,
+                }),
+              ]),
+            );
+
+            // Reload persistence: real Web POST /status returns both persisted V2 roots and zero V1 IDs!
+            const reloadStatus = await webPost('status', {
+              accountId: boot2.json.accountId!,
+              workspaceId: f.owner.workspaceId,
+            });
+            expect(reloadStatus.status).toBe(200);
+            const reloadText = await reloadStatus.text();
+            expect(reloadText).toContain(secondTitle);
+            expect(reloadText).toContain(v2RootOther);
+            expect(reloadText).not.toContain(v1Root1);
+            expect(reloadText).not.toContain(v1Root2);
+
+            // 3) Final Web send revocation (HTTP): Worker ACCEPTS /status (200), THEN membership
+            // is revoked right BEFORE Web publishDEntryAccountOutput writes final bytes -> 0 protected bytes!
+            beforeBrowserWrite = async () => {
+              beforeBrowserWrite = undefined;
+              await fixture.db`update allrice_memberships set active=false
+                where user_id=${f.personId} and organization_id=${f.owner.organizationId}`;
+            };
+            const revokedHttp = await webPost('status', {
+              accountId: boot2.json.accountId!,
+              workspaceId: f.owner.workspaceId,
+            });
+            expect(revokedHttp.status).toBe(403);
+            const revokedBody = await revokedHttp.text();
+            expect(revokedBody).not.toContain(secondTitle);
+            expect(revokedBody).not.toContain(v2RootOther);
+
+            // 4) Final Web send revocation (WS /mux event): Close mux2, restore membership,
+            // open a fresh live Web /mux socket, verify an authorized event delivers, THEN
+            // revoke membership right BEFORE Web gateway relays the next protected event ->
+            // 0 protected events delivered after revocation!
+            mux2.close();
+            await fixture.db`update allrice_memberships set active=true
+              where user_id=${f.personId} and organization_id=${f.owner.organizationId}`;
+            const boot3 = await f.bootstrap({
+              workspaceId: f.owner.workspaceId,
+              employeeInstanceId: f.employee!.id,
+              threadId: otherThreadId,
+            });
+            expect(boot3.status).toBe(200);
+            const beforeMux3 = f.muxOpenCount();
+            const mux3 = await openWebMux(boot3.json.accountId!);
+            await f.waitForMuxOpen(beforeMux3 + 1);
+            try {
+              const allowedMarker = `allowed-ws-event-${randomUUID()}`;
+              await f.emitMuxEvent(JSON.stringify({ event: allowedMarker }));
+              await expect
+                .poll(
+                  () => mux3.received.some((m) => m.includes(allowedMarker)),
+                  {
+                    timeout: 3_000,
+                    interval: 20,
+                  },
+                )
+                .toBe(true);
+
+              const revokedMarker = `protected-ws-event-${randomUUID()}`;
+              let wsGateTriggered = false;
+              beforeWsWrite = async () => {
+                beforeWsWrite = undefined;
+                wsGateTriggered = true;
+                await fixture.db`update allrice_memberships set active=false
+                  where user_id=${f.personId} and organization_id=${f.owner.organizationId}`;
+              };
+              const closed = once(mux3.ws, 'close');
+              await f.emitMuxEvent(JSON.stringify({ event: revokedMarker }));
+              await closed;
+              expect(wsGateTriggered).toBe(true);
+              expect(mux3.received.some((m) => m.includes(revokedMarker))).toBe(
+                false,
+              );
+            } finally {
+              mux3.close();
+              await fixture.db`update allrice_memberships set active=true
+                where user_id=${f.personId} and organization_id=${f.owner.organizationId}`;
+            }
+          } finally {
+            mux2.close();
+          }
+        } finally {
+          mux1.close();
+        }
+      } finally {
+        beforeBrowserWrite = undefined;
+        beforeWsWrite = undefined;
+        if (previousWorkerUrl === undefined)
+          delete process.env.ALLRICE_WORKER_INTERNAL_URL;
+        else process.env.ALLRICE_WORKER_INTERNAL_URL = previousWorkerUrl;
+        for (const ws of webSockets) ws.terminate();
+        webSockets.clear();
+        await webGateway.close();
+        if (webServer.listening) {
+          webServer.close();
+          await once(webServer, 'close');
+        }
+        await f.close();
+      }
+    }, 60_000);
+
+    it('P1-5: deterministically serializes leased and standalone withDEntryAccountWorkDisk provisioning on the shared per-person PG advisory lock in both directions', async () => {
+      const f = await accountWorkbenchDeletionTarget();
+      try {
+        const vm = {
+          organizationId: f.owner.organizationId,
+          personId: f.personId,
+          vmId: randomUUID(),
+          instanceId: randomUUID(),
+          leaseEpoch: 1,
+        };
+        await fixture.db`insert into person_virtual_machines
+          (vm_id, organization_id, person_id, instance_id, lease_epoch, phase, disk_tier,
+           lease_owner, lease_expires_at, disk_retained, native_created)
+          values (${vm.vmId}, ${vm.organizationId}, ${vm.personId}, ${vm.instanceId}, ${vm.leaseEpoch},
+           'starting', 'warm', null, null, true, false)`;
+
+        // Direction 1: Leased path holds withLease + enters withDEntryAccountWorkDisk ->
+        // concurrent standalone withDEntryAccountWorkDisk(provision: true) is immediately denied!
+        const leasedEntered = deferred<void>();
+        const releaseLeased = deferred<void>();
+        let standaloneEnteredCount = 0;
+        let leasedEnteredCount = 0;
+        let leasedVm = vm;
+        const leasedPromise = f.accountVmStore.withLease(
+          f.personId,
+          { now: () => new Date(), ttlMs: 5_000 },
+          async (lease) => {
+            leasedVm = {
+              ...vm,
+              leaseEpoch: lease.row?.leaseEpoch ?? vm.leaseEpoch,
+            };
+            await withDEntryAccountWorkDisk(
+              fixture.db,
+              leasedVm,
+              true,
+              signal(),
+              async () => {
+                leasedEnteredCount += 1;
+                leasedEntered.resolve();
+                await releaseLeased.promise;
+              },
+            );
+          },
+        );
+        try {
+          await Promise.race([
+            leasedEntered.promise,
+            leasedPromise.then(() => {
+              throw Error('leased path exited before entering work disk');
+            }),
+          ]);
+          await expect(
+            withDEntryAccountWorkDisk(
+              fixture.db,
+              leasedVm,
+              true,
+              signal(),
+              async () => {
+                standaloneEnteredCount += 1;
+              },
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+        } finally {
+          releaseLeased.resolve();
+          await leasedPromise;
+        }
+        expect(leasedEnteredCount).toBe(1);
+        expect(standaloneEnteredCount).toBe(0);
+
+        // Direction 2: Standalone path enters withDEntryAccountWorkDisk(provision: true) FIRST ->
+        // holds person-vm:<personId> PG advisory lock, so concurrent withLease cannot enter until
+        // standalone finishes (deterministic conflict / serialization)!
+        await fixture.db`update person_virtual_machines
+          set lease_owner=${randomUUID()}, lease_expires_at=clock_timestamp() + interval '1 minute'
+          where person_id=${f.personId}`;
+        const standaloneEntered = deferred<void>();
+        const releaseStandalone = deferred<void>();
+        let leasedDuringStandalone = false;
+        const standalonePromise = withDEntryAccountWorkDisk(
+          fixture.db,
+          leasedVm,
+          true,
+          signal(),
+          async () => {
+            standaloneEnteredCount += 1;
+            standaloneEntered.resolve();
+            await releaseStandalone.promise;
+          },
+        );
+        let competingLease: Promise<void> | undefined;
+        try {
+          await Promise.race([
+            standaloneEntered.promise,
+            standalonePromise.then(() => {
+              throw Error('standalone path exited before entering work disk');
+            }),
+          ]);
+          // Direct non-blocking probe on the exact same PG advisory lock key proves mutual exclusion!
+          const [tryLock] = await fixture.db<{ locked: boolean }[]>`
+            select pg_try_advisory_lock(hashtextextended(${'person-vm:' + f.personId}, 0)) as locked`;
+          expect(tryLock?.locked).toBe(false);
+          competingLease = f.accountVmStore
+            .withLease(
+              f.personId,
+              { now: () => new Date(Date.now() + 120_000), ttlMs: 5_000 },
+              async () => {
+                leasedDuringStandalone = true;
+              },
+            )
+            .catch(() => {});
+          await delay(100);
+          expect(leasedDuringStandalone).toBe(false);
+        } finally {
+          releaseStandalone.resolve();
+          await standalonePromise;
+          await competingLease;
+        }
+        expect(standaloneEnteredCount).toBe(1);
+        // Clean up synthetic starting row before f.close()
+        await fixture.db`delete from person_virtual_machines where person_id=${f.personId}`;
+      } finally {
+        await f.close();
+      }
+    }, 30_000);
+
+    it('P2-2: releases PG authority row locks before slow native stop in dispatchUpgradeStop so concurrent revocations commit without lock wait', async () => {
+      const f = await accountWorkbenchDeletionTarget();
+      try {
+        await f.waitForPrepare('ready');
+        const running = (await f.accountVmStore.read(f.personId))!;
+        const binding = {
+          personId: f.personId,
+          organizationId: f.owner.organizationId,
+          vmId: running.vmId,
+          instanceId: running.instanceId!,
+          leaseEpoch: running.leaseEpoch,
+        };
+        const stopStarted = deferred<void>();
+        const releaseStop = deferred<void>();
+        const revocationDb = createDedicatedDatabase(fixture.db, {
+          max: 1,
+          lockTimeoutMs: 250,
+          statementTimeoutMs: 2_000,
+        });
+        try {
+          const upgradePromise = f.current.withCurrentSelection(
+            f.owner,
+            f.identity!,
+            signal(),
+            () =>
+              f.current.dispatchUpgradeStop(
+                f.owner,
+                f.identity!,
+                binding,
+                signal(),
+                async () => {},
+                async () => {
+                  stopStarted.resolve();
+                  await releaseStop.promise;
+                },
+              ),
+          );
+          await stopStarted.promise;
+          // While slow native stop is in flight, real PG revocations on session, thread, and
+          // membership MUST commit immediately with 0 lock wait (no 55P03)!
+          await revocationDb.begin(async (tx) => {
+            await tx`set local lock_timeout = '200ms'`;
+            await tx`update allrice_sessions set revoked_at=now() where id=${f.owner.sessionId}`;
+            await tx`update allrice_chat_sessions set archived_at=now() where id=${f.selection!.threadId}`;
+            await tx`update allrice_memberships set active=false
+              where user_id=${f.personId} and organization_id=${f.owner.organizationId}`;
+          });
+          releaseStop.resolve();
+          // Post-stop withCurrentSelection rechecks authority and detects the revocation cleanly.
+          await expect(upgradePromise).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+          // Restore membership/session/thread cleanly before f.close()
+          await fixture.db`update allrice_sessions set revoked_at=null where id=${f.owner.sessionId}`;
+          await fixture.db`update allrice_chat_sessions set archived_at=null where id=${f.selection!.threadId}`;
+          await fixture.db`update allrice_memberships set active=true
+            where user_id=${f.personId} and organization_id=${f.owner.organizationId}`;
+        } finally {
+          releaseStop.resolve();
+          await revocationDb.end({ timeout: 2 });
+        }
+      } finally {
+        await f.close();
+      }
+    }, 30_000);
+
+    it('P1-4: preserves selected thread #205 past the 200-row directory cap and emits nextCursor across real Web HTTP /status and WS /mux publication', async () => {
+      const f = await accountWorkbenchDeletionTarget();
+      const loadNext = createRequire(
+        new URL('../../../web/package.json', import.meta.url),
+      );
+      loadNext('next/dist/server/node-environment-baseline.js');
+      const { workAsyncStorage } = loadNext(
+        'next/dist/server/app-render/work-async-storage.external.js',
+      ) as { workAsyncStorage: AsyncLocalStorage<{ route: string }> };
+      const { workUnitAsyncStorage } = loadNext(
+        'next/dist/server/app-render/work-unit-async-storage.external.js',
+      ) as { workUnitAsyncStorage: AsyncLocalStorage<object> };
+      const { createRequestStoreForAPI } = loadNext(
+        'next/dist/server/async-storage/request-store.js',
+      ) as {
+        createRequestStoreForAPI(request: IncomingMessage, url: URL): object;
+      };
+      const { pipeToNodeResponse } = loadNext(
+        'next/dist/server/pipe-readable.js',
+      ) as {
+        pipeToNodeResponse(
+          body: ReadableStream<Uint8Array>,
+          response: ServerResponse,
+        ): Promise<void>;
+      };
+      const [
+        { AllRiceHttpServer, handleDEntryBrowserHttp },
+        { createDEntryNativeGateway },
+        { controlAccountWorkbench },
+      ] = await Promise.all([
+        vi.importActual<{
+          AllRiceHttpServer: new (
+            listener?: (
+              request: IncomingMessage,
+              response: ServerResponse,
+            ) => void,
+          ) => Server & { dEntryNativeGateway: unknown };
+          handleDEntryBrowserHttp(
+            request: IncomingMessage,
+            response: ServerResponse,
+            run: () => Promise<void>,
+            publish: typeof publishDEntryAccountOutput,
+          ): Promise<void>;
+        }>('../../../web/server.mjs'),
+        vi.importActual<{
+          createDEntryNativeGateway(input: {
+            port: number;
+            probe: () => Promise<Response>;
+            publishAccount: typeof publishDEntryAccountOutput;
+          }): {
+            matches(req: IncomingMessage): boolean;
+            upgrade(req: IncomingMessage, sock: Socket, head: Buffer): void;
+            close(): Promise<void>;
+          };
+        }>('../../../web/server/d-entry-native.mjs'),
+        vi.importActual<{
+          controlAccountWorkbench(
+            request: Request,
+            operation: string,
+          ): Promise<Response>;
+        }>('../../../web/lib/d-entry/account-workbench-http.ts'),
+      ]);
+      const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
+      process.env.ALLRICE_WORKER_INTERNAL_URL = f.accountOrigin;
+      const webServer = new AllRiceHttpServer((request, response) => {
+        const url = new URL(request.url!, 'http://' + request.headers.host);
+        const headers = new Headers();
+        for (const [key, value] of Object.entries(request.headers))
+          if (typeof value === 'string') headers.set(key, value);
+        void handleDEntryBrowserHttp(
+          request,
+          response,
+          async () => {
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            const webReq = new Request(url, {
+              method: request.method,
+              headers,
+              ...(request.method !== 'GET' && request.method !== 'HEAD'
+                ? { body: Buffer.concat(chunks) }
+                : {}),
+            });
+            const result = await workAsyncStorage.run(
+              { route: url.pathname },
+              () =>
+                workUnitAsyncStorage.run(
+                  createRequestStoreForAPI(request, url),
+                  () => {
+                    const op = url.pathname.split('/').at(-1) ?? '';
+                    return controlAccountWorkbench(webReq, op);
+                  },
+                ),
+            );
+            response.statusCode = result.status;
+            for (const [key, value] of result.headers)
+              response.setHeader(key, value);
+            if (result.body) await pipeToNodeResponse(result.body, response);
+            else response.end();
+          },
+          publishDEntryAccountOutput,
+        ).catch(() => {
+          response.destroy();
+        });
+      });
+      webServer.listen(0, '127.0.0.1');
+      await once(webServer, 'listening');
+      const webPort = (webServer.address() as AddressInfo).port;
+      const webOrigin = `http://127.0.0.1:${webPort}`;
+      const webGateway = createDEntryNativeGateway({
+        port: webPort,
+        probe: async () => new Response(null, { status: 204 }),
+        publishAccount: publishDEntryAccountOutput,
+      });
+      webServer.dEntryNativeGateway = webGateway;
+      webServer.on('upgrade', (_req, sock) => sock.destroy());
+      const webSockets = new Set<WebSocket>();
+      const webHeaders = {
+        origin: webOrigin,
+        cookie: 'allrice_session=' + f.login.token,
+        'content-type': 'application/json',
+        'x-allrice-organization-id': f.owner.organizationId,
+        'x-allrice-workspace-id': f.owner.workspaceId,
+        'x-allrice-expected-session-id': f.login.id,
+        'x-allrice-expected-viewer-id': f.personId,
+      };
+      try {
+        await f.waitForPrepare('ready');
+        const vm = (await f.accountVmStore.read(f.personId))!;
+        // Bootstrap the oldest thread (thread #205, pushed far in the past) first so it has a real root.
+        const oldestBoot = await f.bootstrap(f.selection!);
+        expect(oldestBoot.status).toBe(200);
+        const oldestRoot = oldestBoot.json.directory!.roots.find(
+          (r) => r.threadId === f.selection!.threadId,
+        )!;
+        expect(oldestRoot).toBeTruthy();
+        await fixture.db`update allrice_chat_sessions
+          set updated_at = '2020-01-01T00:00:00Z'::timestamptz
+          where id = ${f.selection!.threadId}`;
+        // Seed 204 newer visible private 4.0 sessions & pinned roots on the same VM so f.selection!
+        // sits at rank #205 (past the 200-row page cap!).
+        const [presetRow] = await fixture.db<{ id: string }[]>`
+          select id from allrice_d_entry_employee_presets
+          where employee_instance_id=${f.employee!.id} order by id limit 1`;
+        await fixture.db.begin(async (tx) => {
+          for (let i = 0; i < 204; i++) {
+            const tid = randomUUID();
+            const nsid = randomUUID();
+            const ts = new Date(
+              Date.UTC(2026, 0, 1, 0, 0, i + 1),
+            ).toISOString();
+            await tx`insert into allrice_chat_sessions
+              (id, organization_id, workspace_id, owner_id, title, visibility,
+               employee_assignment_id, employee_version_id, employee_instance_id,
+               execution_generation, updated_at)
+              values (${tid}, ${f.owner.organizationId}, ${f.owner.workspaceId}, ${f.personId},
+                ${`Visible thread #${i + 1}`}, 'private', ${f.employee!.assignmentId},
+                ${f.employee!.source.employeeVersionId}, ${f.employee!.id}, '4.0', ${ts}::timestamptz)`;
+            await tx`insert into allrice_d_entry_employee_root_claims
+              (thread_id, operation_id, vm_id, native_workspace_id, preset_id)
+              values (${tid}, ${nsid}, ${vm.vmId}, ${oldestRoot.nativeWorkspaceId}, ${presetRow!.id})`;
+            await tx`insert into allrice_d_entry_employee_sessions
+              (vm_id, native_session_id, organization_id, workspace_id, person_id,
+               employee_instance_id, thread_id, native_workspace_id, cwd, preset_id, parent_native_session_id)
+              values (${vm.vmId}, ${nsid}, ${f.owner.organizationId}, ${f.owner.workspaceId}, ${f.personId},
+                ${f.employee!.id}, ${tid}, ${oldestRoot.nativeWorkspaceId},
+                ${'/work/employees/' + f.employee!.id}, ${presetRow!.id}, null)`;
+          }
+        });
+
+        // 1) Real Web POST /status refresh with selected thread #205 (uses allowArchivedAnchor: true!)
+        // MUST preserve thread #205 in BOTH sessions and roots AND emit non-null nextCursor!
+        const statusRes = await fetch(
+          `${webOrigin}/api/v1/d-entry/account/status`,
+          {
+            method: 'POST',
+            headers: webHeaders,
+            body: JSON.stringify({
+              accountId: oldestBoot.json.accountId!,
+              workspaceId: f.owner.workspaceId,
+            }),
+          },
+        );
+        expect(statusRes.status).toBe(200);
+        const statusDir = (await statusRes.json()) as {
+          nextCursor?: string | null;
+          workspace: { sessions: { id: string }[] };
+          roots: { threadId: string; nativeSessionId: string }[];
+        };
+        expect(statusDir.nextCursor).toBeTruthy();
+        expect(
+          statusDir.workspace.sessions.some(
+            (s) => s.id === f.selection!.threadId,
+          ),
+        ).toBe(true);
+        expect(
+          statusDir.roots.some(
+            (r) =>
+              r.threadId === f.selection!.threadId &&
+              r.nativeSessionId === oldestRoot.nativeSessionId,
+          ),
+        ).toBe(true);
+
+        // 2) Real Web WS /api/v1/d-entry/account-mux directory publication MUST ALSO preserve
+        // selected thread #205's session & root AND emit nextCursor!
+        const ws = new WebSocket(
+          `ws://127.0.0.1:${webPort}/api/v1/d-entry/account-mux?` +
+            new URLSearchParams({
+              accountId: oldestBoot.json.accountId!,
+              organizationId: f.owner.organizationId,
+              workspaceId: f.owner.workspaceId,
+              brandMedia: '1',
+            }),
+          {
+            headers: {
+              origin: webOrigin,
+              cookie: 'allrice_session=' + f.login.token,
+            },
+          },
+        );
+        webSockets.add(ws);
+        ws.once('close', () => webSockets.delete(ws));
+        const firstMsg = once(ws, 'message');
+        await once(ws, 'open');
+        const [raw] = await firstMsg;
+        const text = String(raw);
+        const frameJson = JSON.parse(
+          text.startsWith(accountFramePrefix)
+            ? text.slice(accountFramePrefix.length)
+            : text,
+        ) as {
+          type: string;
+          directory: {
+            nextCursor?: string | null;
+            workspace: { sessions: { id: string }[] };
+            roots: { threadId: string; nativeSessionId: string }[];
+          };
+        };
+        expect(frameJson.type).toBe('directory');
+        expect(frameJson.directory.nextCursor).toBeTruthy();
+        expect(
+          frameJson.directory.workspace.sessions.some(
+            (s) => s.id === f.selection!.threadId,
+          ),
+        ).toBe(true);
+        expect(
+          frameJson.directory.roots.some(
+            (r) =>
+              r.threadId === f.selection!.threadId &&
+              r.nativeSessionId === oldestRoot.nativeSessionId,
+          ),
+        ).toBe(true);
+        ws.close();
+
+        // 3) Continuation cursor cleanly fetches Page 2 (remaining 5 sessions, including #205) with nextCursor: null.
+        const page2 = await readDEntryAccountDirectory(
+          f.owner,
+          f.selection!,
+          vm.vmId,
+          signal(),
+          { cursor: statusDir.nextCursor!, limit: 200 },
+        );
+        expect(page2.workspace.sessions).toHaveLength(5);
+        expect(
+          page2.workspace.sessions.some((s) => s.id === f.selection!.threadId),
+        ).toBe(true);
+        expect(page2.nextCursor).toBeNull();
+      } finally {
+        if (previousWorkerUrl === undefined)
+          delete process.env.ALLRICE_WORKER_INTERNAL_URL;
+        else process.env.ALLRICE_WORKER_INTERNAL_URL = previousWorkerUrl;
+        for (const ws of webSockets) ws.terminate();
+        webSockets.clear();
+        await webGateway.close();
+        if (webServer.listening) {
+          webServer.close();
+          await once(webServer, 'close');
+        }
+        await f.close();
+      }
+    }, 60_000);
   },
 );

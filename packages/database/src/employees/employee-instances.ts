@@ -912,7 +912,51 @@ export async function listEmployeeInstances(
   context: Identity,
   workspaceId: string,
   sql: Sql = getDatabase(),
+  workspaceIds?: readonly string[],
 ) {
+  const uniqueWorkspaceIds =
+    workspaceIds && workspaceIds.length > 1
+      ? [...new Set(workspaceIds.map((id) => UuidSchema.parse(id)))].sort()
+      : null;
+  if (uniqueWorkspaceIds) {
+    const personId = actorId(context);
+    const organizationId = UuidSchema.parse(context.organizationId);
+    const sessionId = context.sessionId
+      ? UuidSchema.parse(context.sessionId)
+      : null;
+    const [verified] = await sql<{ allowed_count: number }[]>`
+      select count(distinct w.id)::int as allowed_count
+      from allrice_workspaces w
+      join allrice_organizations o on o.id=w.organization_id and o.archived_at is null
+      join allrice_users u on u.id=${personId} and u.status='active'
+      where w.organization_id=${organizationId}
+        and w.id=any(${sql.array(uniqueWorkspaceIds)}::uuid[])
+        and w.archived_at is null
+        and exists(
+          select 1 from allrice_memberships m
+          where m.organization_id=o.id and m.user_id=u.id and m.active
+            and (m.workspace_id is null or m.workspace_id=w.id)
+        )
+        and (${sessionId}::uuid is null or exists(
+          select 1 from allrice_sessions s
+          where s.id=${sessionId} and s.user_id=u.id
+            and s.revoked_at is null and s.expires_at>clock_timestamp()
+        ))`;
+    if (verified?.allowed_count !== uniqueWorkspaceIds.length)
+      throw new DataAccessError('authorization_denied');
+    const rows = await sql<InstanceRow[]>`
+      select i.*,a.employee_version_id current_version_id from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      join allrice_employees e on e.id=a.employee_id
+      where i.organization_id=${organizationId}
+        and i.workspace_id=any(${sql.array(uniqueWorkspaceIds)}::uuid[])
+        and i.owner_id=${personId} and i.archived_at is null and a.active and e.status='active'
+        and not exists(select 1 from allrice_platform_employee_tenant_assignments d
+          where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
+            and d.tenant_employee_id=a.employee_id and not d.active)
+      order by i.kind desc,i.created_at,i.id`;
+    return mapInstances(rows, sql);
+  }
   const scope = { ...context, workspaceId: UuidSchema.parse(workspaceId) };
   await authority(scope, sql);
   const rows = await sql<InstanceRow[]>`
@@ -1717,6 +1761,55 @@ export async function assertEmployeeInstanceAdmission(
 export async function lockEmployeeInstanceAdmissionIdentity(
   tx: Tx,
   context: Identity,
+  workspaceIds?: readonly string[],
 ) {
-  await authority(context, tx, 'update_user');
+  if (!workspaceIds || workspaceIds.length <= 1) {
+    await authority(context, tx, 'update_user');
+    return;
+  }
+  const personId = actorId(context);
+  const organizationId = UuidSchema.parse(context.organizationId);
+  const sessionId = context.sessionId
+    ? UuidSchema.parse(context.sessionId)
+    : null;
+  const uniqueWorkspaceIds = [
+    ...new Set(workspaceIds.map((id) => UuidSchema.parse(id))),
+  ].sort();
+  // Batch identity locking across all authorized workspaces in O(1) SQL while
+  // preserving the exact readContentPrincipal lock order:
+  // organizations -> workspaces (ORDER BY id) -> user -> session -> memberships -> organization_people.
+  await tx`select id from allrice_organizations where id=${organizationId} for share`;
+  await tx`select id from allrice_workspaces
+    where organization_id=${organizationId} and id=any(${tx.array(uniqueWorkspaceIds)}::uuid[])
+    order by id for share`;
+  await tx`select id from allrice_users where id=${personId} for no key update`;
+  if (sessionId)
+    await tx`select id from allrice_sessions where id=${sessionId} and user_id=${personId} for share`;
+  await tx`select id from allrice_memberships
+    where organization_id=${organizationId} and user_id=${personId} and active
+      and (workspace_id is null or workspace_id=any(${tx.array(uniqueWorkspaceIds)}::uuid[]))
+    order by id for share`;
+  await tx`select user_id from allrice_organization_people
+    where organization_id=${organizationId} and user_id=${personId} for share`;
+  const [verified] = await tx<{ writable_count: number }[]>`
+    select count(distinct w.id)::int as writable_count
+    from allrice_workspaces w
+    join allrice_organizations o on o.id=w.organization_id and o.archived_at is null
+    join allrice_users u on u.id=${personId} and u.status='active'
+    where w.organization_id=${organizationId}
+      and w.id=any(${tx.array(uniqueWorkspaceIds)}::uuid[])
+      and w.archived_at is null
+      and exists(
+        select 1 from allrice_memberships m
+        where m.organization_id=o.id and m.user_id=u.id and m.active
+          and m.role in ('admin','member')
+          and (m.workspace_id is null or m.workspace_id=w.id)
+      )
+      and (${sessionId}::uuid is null or exists(
+        select 1 from allrice_sessions s
+        where s.id=${sessionId} and s.user_id=u.id
+          and s.revoked_at is null and s.expires_at>clock_timestamp()
+      ))`;
+  if (verified?.writable_count !== uniqueWorkspaceIds.length)
+    throw new DataAccessError('authorization_denied');
 }

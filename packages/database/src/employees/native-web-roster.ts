@@ -6,7 +6,6 @@ import { DataAccessError } from '../data.ts';
 import { PersonVmError } from '@allrice/person-vm';
 import {
   ensureGeneralEmployeeInstances,
-  getEmployeeInstance,
   listEmployeeInstances,
   lockEmployeeInstanceAdmissionIdentity,
 } from './employee-instances.ts';
@@ -33,6 +32,14 @@ export async function preparePersonNativeWebRoster(
   return sql.begin(
     async (tx) => (await readRoster(context, tx, 'prepare')).roster,
   );
+}
+
+export async function preparePersonNativeWebRosterInTransaction(
+  context: RequestContext,
+  tx: Tx,
+  signal?: AbortSignal,
+): Promise<PersonNativeWebRoster> {
+  return (await readRoster(context, tx, 'prepare', signal)).roster;
 }
 
 /** Same current authority and complete roster, without materializing assignments.
@@ -389,38 +396,58 @@ async function readRoster(
   const owner = { personId, organizationId };
   const workspaces = await rosterWorkspaces(tx, owner);
   if (!workspaces.length) throw new DataAccessError('authorization_denied');
+  const workspaceIds = workspaces.map(({ id }) => id);
+  signal?.throwIfAborted();
+  // Lock identity once in O(1) SQL across all authorized workspaces, preserving
+  // the exact readContentPrincipal lock order before assignment SHARE locks.
+  await lockEmployeeInstanceAdmissionIdentity(
+    tx,
+    { ...context, workspaceId: workspaceIds[0]! },
+    workspaceIds,
+  );
+  signal?.throwIfAborted();
+  const assignments = await tx<
+    { id: string; employee_id: string; materialized: boolean }[]
+  >`
+    select a.id,a.employee_id,${hasAssignmentRoot(tx)} materialized
+    from allrice_employee_assignments a
+    join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
+      and e.workspace_id=a.workspace_id and e.status='active'
+    join allrice_employee_versions v on v.id=a.employee_version_id and v.employee_id=e.id
+      and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
+    where a.organization_id=${organizationId}
+      and a.workspace_id=any(${tx.array(workspaceIds)}::uuid[])
+      and a.user_id=${personId} and a.active
+      and not exists(select 1 from allrice_platform_employee_tenant_assignments d
+        where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
+          and d.tenant_employee_id=e.id and not d.active)
+    order by a.id for share of a`;
+  signal?.throwIfAborted();
+  if (mode === 'prepare') {
+    const missing = assignments
+      .filter((assignment) => !assignment.materialized)
+      .map((assignment) => assignment.id);
+    if (missing.length) await ensureGeneralEmployeeInstances(tx, missing);
+  } else if (assignments.some((assignment) => !assignment.materialized))
+    throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
+  const allowed = new Set(assignments.map(({ id }) => id));
   const entries: PersonNativeWebRoster['entries'][number][] = [];
-  for (const workspace of workspaces) {
+  for (const instance of await listEmployeeInstances(
+    { ...context, workspaceId: workspaceIds[0]! },
+    workspaceIds[0]!,
+    tx,
+    workspaceIds,
+  )) {
+    if (!allowed.has(instance.assignmentId)) continue;
     signal?.throwIfAborted();
-    const scope = { ...context, workspaceId: workspace.id };
-    // Lock the actual session and membership before the assignment rows.
-    await lockEmployeeInstanceAdmissionIdentity(tx, scope);
-    const assignments = await rosterAssignments(tx, owner, workspace.id, true);
-    if (mode === 'prepare') {
-      const missing = assignments
-        .filter((assignment) => !assignment.materialized)
-        .map((assignment) => assignment.id);
-      if (missing.length) await ensureGeneralEmployeeInstances(tx, missing);
-    } else if (assignments.some((assignment) => !assignment.materialized))
-      throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
-    const allowed = new Set(assignments.map(({ id }) => id));
-    for (const instance of await listEmployeeInstances(
-      scope,
-      workspace.id,
-      tx,
-    )) {
-      if (!allowed.has(instance.assignmentId)) continue;
-      signal?.throwIfAborted();
-      const current = await getEmployeeInstance(scope, instance.id, tx);
-      entries.push(
-        Object.freeze({
-          workspaceId: workspace.id,
-          employeeInstanceId: current.id,
-          employeeRevision: current.revision,
-          employeeVersionId: current.source.employeeVersionId,
-        }),
-      );
-    }
+    entries.push(
+      Object.freeze({
+        workspaceId: instance.workspaceId,
+        employeeInstanceId: instance.id,
+        employeeRevision: instance.revision,
+        employeeVersionId: instance.source.employeeVersionId,
+      }),
+    );
   }
   entries.sort((a, b) =>
     a.employeeInstanceId.localeCompare(b.employeeInstanceId),

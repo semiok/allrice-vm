@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { open, rename, rm } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
+import type postgres from 'postgres';
 import {
   MAX_PERSON_VM_EMPLOYEE_PORT_SLOTS,
   readPlatformPersonVmConfiguration,
@@ -80,9 +81,13 @@ export type PersonVmWebStartup = Readonly<
   )
 >;
 export interface PersonVmWebRosterPort {
+  /** When true, interactive starts materialize missing general assignments
+   * outside the physical VM lease, then re-read on the lease's SQL session. */
+  readonly prepareBeforeLease?: true;
   prepare(
     context: RequestContext,
     signal: AbortSignal,
+    transaction?: postgres.TransactionSql,
   ): Promise<PersonVmWebRoster>;
 }
 const filename = 'allrice-native-web-endpoints.json';

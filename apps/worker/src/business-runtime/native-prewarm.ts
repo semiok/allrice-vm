@@ -55,6 +55,7 @@ type Coordination = {
 type ReadCoordination = (
   identity: DEntryIdentity,
   sessionId: string,
+  transaction?: PrewarmAuthorityTransaction,
 ) => Promise<Coordination>;
 
 // The release restart reuses the same query under its already-held
@@ -124,10 +125,16 @@ async function readCoordinationInTransaction(
     vm: vm ? { ...vm, leaseEpoch: Number(vm.leaseEpoch) } : null,
   };
 }
-const readCurrentCoordination: ReadCoordination = (identity, sessionId) =>
-  getDatabase().begin('isolation level repeatable read read only', (sql) =>
-    readCoordinationInTransaction(sql, identity, sessionId),
-  );
+const readCurrentCoordination: ReadCoordination = (
+  identity,
+  sessionId,
+  transaction,
+) =>
+  transaction
+    ? readCoordinationInTransaction(transaction, identity, sessionId)
+    : getDatabase().begin('isolation level repeatable read read only', (sql) =>
+        readCoordinationInTransaction(sql, identity, sessionId),
+      );
 
 function targetGeneration(
   vm: VmStamp | null,
@@ -286,8 +293,11 @@ export function createDEntryNativePrewarmPort(input: {
   const ownsRunningBinding = input.ownsRunningBinding;
   const readCoordination: ReadCoordination | undefined =
     load &&
-    (async (identity, sessionId) => {
-      const stamp = await load(identity, sessionId);
+    (async (identity, sessionId, transaction) => {
+      const stamp =
+        transaction !== undefined
+          ? await load(identity, sessionId, transaction)
+          : await load(identity, sessionId);
       const vm = stamp.vm;
       if (
         (vm?.phase === 'running' || vm?.phase === 'failed') &&
@@ -392,6 +402,7 @@ export function createDEntryNativePrewarmPort(input: {
     caller: AbortSignal,
     mode: PrewarmVerificationMode,
     purpose?: 'publish',
+    transaction?: PrewarmAuthorityTransaction,
   ) {
     const signal = AbortSignal.any([admission, caller]);
     signal.throwIfAborted();
@@ -400,7 +411,11 @@ export function createDEntryNativePrewarmPort(input: {
     const target = observedPrewarmTarget(plan);
     const startedElsewhere =
       plan.target.instanceId !== null && !plan.reservation?.instance;
-    const stamp = await readCoordination?.(identity, context.sessionId);
+    const stamp = await readCoordination?.(
+      identity,
+      context.sessionId,
+      transaction,
+    );
     signal.throwIfAborted();
     if (
       (mode === 'issue' || purpose === 'publish') &&
@@ -805,7 +820,7 @@ export function createDEntryNativePrewarmPort(input: {
                       },
                     },
                   }),
-                  async assertAuthority(current) {
+                  async assertAuthority(current, transaction) {
                     if (
                       !(await isCurrent(
                         context,
@@ -813,6 +828,8 @@ export function createDEntryNativePrewarmPort(input: {
                         plan,
                         current,
                         'authority',
+                        undefined,
+                        transaction,
                       ))
                     )
                       throw new DataAccessError('authorization_denied');

@@ -18,6 +18,7 @@ import {
 } from '@allrice/database';
 import {
   PersonVmError,
+  PostgresPersonVmStore,
   withLinkedAbortSignal,
   type PersonVmAction,
   type PersonVmAuthority,
@@ -93,13 +94,23 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
     signal.throwIfAborted();
     if (!operation.active) denied();
   }
-  async function current(operation: Operation, signal: AbortSignal) {
+  async function current(
+    operation: Operation,
+    signal: AbortSignal,
+    transaction?: BusinessTransaction,
+  ) {
     guard(operation, signal);
     const { expected, context } = operation;
     if (!expected) {
       if (
         !context.workspaceId ||
-        !(await isDEntryFirstEmployee(context, context.workspaceId, signal))
+        !(await isDEntryFirstEmployee(
+          context,
+          context.workspaceId,
+          signal,
+          transaction,
+          transaction ? { lock: false } : undefined,
+        ))
       )
         denied();
       guard(operation, signal);
@@ -108,19 +119,63 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
         organizationId: context.organizationId,
       };
     }
-    const identity = await requireDEntryNativeIdentity(context, {
-      workspaceId: expected.workspaceId,
-      employeeInstanceId: expected.employeeInstanceId,
-      ...(expected.threadId ? { threadId: expected.threadId } : {}),
-    });
+    const fallbackAudits: (() => Promise<void>)[] = [];
+    const proof = transaction
+      ? {
+          tx: transaction,
+          deferDenialAudit: (record: () => Promise<void>) => {
+            if (
+              !PostgresPersonVmStore.deferAfterActiveLease(
+                context.actor.id,
+                record,
+              )
+            )
+              fallbackAudits.push(record);
+          },
+        }
+      : undefined;
+    let identity: DEntryIdentity;
+    try {
+      identity = await requireDEntryNativeIdentity(
+        context,
+        {
+          workspaceId: expected.workspaceId,
+          employeeInstanceId: expected.employeeInstanceId,
+          ...(expected.threadId ? { threadId: expected.threadId } : {}),
+        },
+        proof,
+      );
+    } finally {
+      if (fallbackAudits.length) {
+        const settled = await Promise.allSettled(
+          fallbackAudits.map((record) => Promise.resolve().then(record)),
+        );
+        for (const outcome of settled) {
+          if (outcome.status === 'rejected') {
+            const reason: unknown = outcome.reason;
+            console.error('[person-vm] deferred denial audit write failed', {
+              personId: context.actor.id,
+              errorName: reason instanceof Error ? reason.name : typeof reason,
+              errorCode:
+                reason && typeof reason === 'object' && 'code' in reason
+                  ? String(reason.code)
+                  : undefined,
+            });
+          }
+        }
+      }
+    }
     guard(operation, signal);
     if (!sameDEntryIdentity(identity, expected)) denied();
     // The original gate awaits rollout policy. Re-read the original current
     // principal afterward; old RC memberships cannot survive that async gap.
-    const principal = await readContentPrincipal({
-      ...context,
-      workspaceId: expected.workspaceId,
-    });
+    const principal = await readContentPrincipal(
+      {
+        ...context,
+        workspaceId: expected.workspaceId,
+      },
+      transaction,
+    );
     guard(operation, signal);
     if (
       !principal ||
@@ -214,7 +269,7 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
               operation.context.workspaceId !== scope.workspaceId
             )
               denied();
-            return current(operation, stop);
+            return current(operation, stop, transaction);
           }),
         operation,
       );
@@ -352,11 +407,13 @@ export function createProductionPersonVmAuthority(lifetime?: AbortSignal) {
               order by m.id for share of m nowait`;
                   await assertTicket(tx, locked);
                   guard(operation, locked);
-                  // The authorization connection orders revocation against dispatch.
-                  // The native command has its own physical lease and bounded join.
-                  await dispatch();
                 },
               );
+              // Release all PG authority row locks before awaiting the native
+              // stop command so slow stop I/O never blocks concurrent
+              // revocation commits (AGENTS.md D3 / D4.2).
+              guard(operation, checking);
+              await dispatch();
             },
           ),
         operation,

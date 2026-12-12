@@ -201,19 +201,28 @@ export function createStageAAccountWorkbenchOwner(input: {
   runtime: Omit<WorkbenchRuntime, 'checkWorkbenchRoute'> &
     Partial<Pick<WorkbenchRuntime, 'checkWorkbenchRoute'>>;
   openCarrier: OpenAccountNativeCarrier;
+  admitAttempt?: (
+    context: RequestContext,
+    signal: AbortSignal,
+    attempt: object,
+    identity?: DEntryIdentity,
+  ) => Promise<void>;
   startVm?: (
     context: RequestContext,
     identity: DEntryIdentity,
     signal: AbortSignal,
+    attempt?: object,
   ) => Promise<unknown>;
   startFirstVm?: (
     context: RequestContext,
     signal: AbortSignal,
+    attempt?: object,
   ) => Promise<unknown>;
   resumeRunningVm?: (
     context: RequestContext,
     signal: AbortSignal,
     identity?: DEntryIdentity,
+    attempt?: object,
   ) => Promise<boolean>;
   lifetime: AbortSignal;
   reconnectGraceMs?: number;
@@ -293,6 +302,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     signal: AbortSignal,
     current: () => Promise<T>,
     identity?: DEntryIdentity,
+    openAttempt?: object,
   ) {
     try {
       return await current();
@@ -306,7 +316,15 @@ export function createStageAAccountWorkbenchOwner(input: {
         [signal],
         async (attempt) => {
           try {
-            if (!(await resume.call(input, context, attempt, identity)))
+            if (
+              !(await resume.call(
+                input,
+                context,
+                attempt,
+                identity,
+                openAttempt,
+              ))
+            )
               throw error;
           } finally {
             attempt.throwIfAborted();
@@ -492,21 +510,13 @@ export function createStageAAccountWorkbenchOwner(input: {
       }
       if (currentPrior && currentPrior.expires > Date.now()) {
         if (currentPrior.ready) {
-          const current = fields.retry
-            ? await firstHost(context, caller).catch(() => null)
-            : currentPrior.ready;
-          const physical = current
-            ? null
-            : await runtime.service.read(context, caller).catch(() => null);
+          const current = await firstHost(context, caller).catch(() => null);
           caller.throwIfAborted();
           if (setups.get(key) !== currentPrior) return { state: 'preparing' };
           if (
-            current
-              ? sameDEntryAccountHost(current.host, currentPrior.ready.host) &&
-                current.jobId === currentPrior.ready.jobId
-              : !physical ||
-                physical.phase === 'running' ||
-                physical.phase === 'starting'
+            current &&
+            sameDEntryAccountHost(current.host, currentPrior.ready.host) &&
+            current.jobId === currentPrior.ready.jobId
           ) {
             currentPrior.logins.add(login);
             return { state: 'ready', proofId: currentPrior.proofId };
@@ -534,6 +544,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         wait: waitSignal.wait,
       };
       const { settle } = waitSignal;
+      if (input.admitAttempt) {
+        await input.admitAttempt(context, caller, attempt);
+        caller.throwIfAborted();
+        if (setups.get(key)?.state === 'preparing')
+          return { state: 'preparing' };
+      }
       setups.set(key, attempt);
       const task = (async () => {
         let timingScope:
@@ -551,8 +567,12 @@ export function createStageAAccountWorkbenchOwner(input: {
             const { host, jobId } = await timingScope.run(() =>
               startWhenAdmitted(
                 (active) =>
-                  readyOrResume(context, active, () =>
-                    firstHost(context, active),
+                  readyOrResume(
+                    context,
+                    active,
+                    () => firstHost(context, active),
+                    undefined,
+                    attempt,
                   ),
                 async (boot) => {
                   failedPhase = 'start';
@@ -562,7 +582,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                       PERSON_VM_DISJOINT_START_PHASES,
                     );
                   try {
-                    await start(context, boot);
+                    await start(context, boot, attempt);
                   } finally {
                     const disjointDelta =
                       readActivePersonVmStartupTimingTotal(
@@ -661,6 +681,8 @@ export function createStageAAccountWorkbenchOwner(input: {
             await readIdentity();
             caller.throwIfAborted();
           }
+          if (preparations.get(key)?.state === 'failed')
+            preparations.delete(key);
           return { state: 'ready' };
         } catch (error) {
           caller.throwIfAborted();
@@ -704,6 +726,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         wait: waitSignal.wait,
       };
       const { settle } = waitSignal;
+      if (input.admitAttempt) {
+        await input.admitAttempt(context, caller, attempt, identity);
+        caller.throwIfAborted();
+        if (preparations.get(key)?.state === 'preparing')
+          return { state: 'preparing' };
+      }
       preparations.set(key, attempt);
       const start = input.startVm;
       // The admitted tenant and login travel to the Worker owner. The HTTP
@@ -729,12 +757,13 @@ export function createStageAAccountWorkbenchOwner(input: {
                     active,
                     () => readyHost(context, active),
                     identity,
+                    attempt,
                   );
                 },
                 (boot) => {
                   failedPhase = 'start';
                   return start
-                    ? start(context, identity, boot)
+                    ? start(context, identity, boot, attempt)
                     : runtime.service.start(context, boot);
                 },
                 timing,

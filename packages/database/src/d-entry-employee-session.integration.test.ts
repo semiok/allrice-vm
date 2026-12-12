@@ -7,16 +7,24 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import {
+  claimDEntryDelegatedEmployeeSessionRoot,
   claimDEntryEmployeeSessionRoot,
   pinDEntryEmployeeSession,
+  readDEntryEmployeeSessionOrigin,
+  readDEntryEmployeeSessionRoot,
+  releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
 } from './d-entry-employee-session.ts';
+import { readDEntryAccountDirectory } from './d-entry-account-workbench.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
 import { createEmployeeInstance } from './employees/employee-instances.ts';
 import { authenticateSession, createSession } from './identity.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
-import { createChatSession } from './workspace/service.ts';
+import {
+  createChatSession,
+  readDEntrySidebarSessionPage,
+} from './workspace/service.ts';
 
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'd-entry-employee-session PostgreSQL concurrency and isolation',
@@ -413,5 +421,971 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
     }, 30_000);
+
+    it('authorizes a replacement VM root on an existing thread only after purge-disk proof while preserving prior origins', async () => {
+      const { db, f, context, host, preset, createTarget } = await setupAccount(
+        'Purged VM re-root employee',
+      );
+      const targetV1 = await createTarget('Purged VM thread 1');
+      const targetV1Second = await createTarget('Purged VM thread 2');
+      const delayedThreadV1 = await createTarget('Delayed unpinned V1 thread');
+      const snapshot = {
+        ...preset,
+        instructions: 'Canonical purged VM preset',
+      };
+
+      // Measure wire-level SQL statement count for an ordinary first claim (D1/P2-9):
+      // BEGIN + preset insert + preset readback + single guarded claim insert + COMMIT <= 5.
+      const prevDebug = db.options.debug;
+      let ordinaryClaimStatements = 0;
+      const ordinaryClaimConnections = new Set<number>();
+      db.options.debug = (connection) => {
+        ordinaryClaimStatements += 1;
+        ordinaryClaimConnections.add(connection);
+      };
+      try {
+        await db.begin(async (tx) => {
+          expect(
+            await claimDEntryEmployeeSessionRoot(tx, targetV1, snapshot),
+          ).toBeTruthy();
+        });
+      } finally {
+        db.options.debug = prevDebug;
+      }
+      expect(ordinaryClaimStatements).toBeLessThanOrEqual(5);
+      expect(ordinaryClaimConnections.size).toBe(1);
+
+      const rootV1: DEntryEmployeeSessionBinding = {
+        ...targetV1,
+        nativeSessionId: randomUUID(),
+        parentNativeSessionId: null,
+        preset,
+      };
+      await db.begin((tx) => pinDEntryEmployeeSession(tx, rootV1));
+
+      // Open a second thread on V1 (to verify ordinary directory discoverability on V2).
+      await db.begin(async (tx) => {
+        expect(
+          await claimDEntryEmployeeSessionRoot(tx, targetV1Second, snapshot),
+        ).toBeTruthy();
+      });
+      const rootV1Second: DEntryEmployeeSessionBinding = {
+        ...targetV1Second,
+        nativeSessionId: randomUUID(),
+        parentNativeSessionId: null,
+        preset,
+      };
+      await db.begin((tx) => pinDEntryEmployeeSession(tx, rootV1Second));
+
+      // Claim delayedThreadV1 on V1 WITHOUT pinning it yet (to test delayed V1 root pin after purge).
+      await db.begin(async (tx) => {
+        expect(
+          await claimDEntryEmployeeSessionRoot(tx, delayedThreadV1, snapshot),
+        ).toBeTruthy();
+      });
+
+      // Before V1 is purged, another VM cannot claim or pin a root on the same thread.
+      const unpurgedVmId = randomUUID();
+      const targetV2 = { ...targetV1, vmId: unpurgedVmId };
+      await expect(
+        db.begin((tx) =>
+          claimDEntryEmployeeSessionRoot(tx, targetV2, snapshot),
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        db`insert into allrice_d_entry_employee_root_claims
+          (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+          values (${targetV2.threadId},${randomUUID()},${targetV2.vmId},${targetV2.nativeWorkspaceId},${preset.agentPreset})`,
+      ).rejects.toMatchObject({ code: '23514' });
+
+      // Record completed purge-disk proof for V1 and promote V2 as the current retained VM.
+      const purgeMeta = {
+        personId: f.user,
+        vmId: host.vmId,
+        organizationId: f.org,
+      };
+      await db`insert into allrice_audit_events
+        (organization_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+        values (${f.org},${f.user},'person_vm.platform.purge-disk.succeeded','person_vm',${host.vmId},
+          'recorded','explicit_platform_vm_deletion',${randomUUID()},
+          ${db.json(purgeMeta)})`;
+      const hostV2 = {
+        ...host,
+        vmId: unpurgedVmId,
+        instanceId: randomUUID(),
+        leaseEpoch: 2,
+      };
+      await db`update person_virtual_machines
+        set vm_id=${hostV2.vmId}, instance_id=${hostV2.instanceId}, lease_epoch=${hostV2.leaseEpoch},
+          phase='running', disk_retained=true, native_created=true, egress_receipt='{}', lease_owner=null
+        where person_id=${host.personId}`;
+
+      // An already-purged VM cannot claim any new thread.
+      const freshThread = await createTarget('Fresh thread after purge');
+      await expect(
+        db.begin((tx) =>
+          claimDEntryEmployeeSessionRoot(
+            tx,
+            { ...freshThread, vmId: host.vmId },
+            snapshot,
+          ),
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        db`insert into allrice_d_entry_employee_root_claims
+          (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+          values (${freshThread.threadId},${randomUUID()},${host.vmId},${freshThread.nativeWorkspaceId},${preset.agentPreset})`,
+      ).rejects.toMatchObject({ code: '23514' });
+
+      // Unsent claim on V2 can be released cleanly without being blocked by V1's historical session row.
+      const unsentOp = await withDEntryEmployeeSessionAuthority(
+        context,
+        hostV2,
+        targetV2,
+        signal,
+        (tx) => claimDEntryEmployeeSessionRoot(tx, targetV2, snapshot),
+        db,
+      );
+      expect(unsentOp).toBeTruthy();
+      await releaseUnsentDEntryEmployeeSessionRoot(targetV2, unsentOp!);
+      expect(
+        await db`select vm_id from allrice_d_entry_employee_root_claims
+          where thread_id=${targetV2.threadId} and vm_id=${hostV2.vmId}`,
+      ).toEqual([]);
+
+      // Re-claim and pin the replacement root on V2 through full session authority.
+      const opV2 = await withDEntryEmployeeSessionAuthority(
+        context,
+        hostV2,
+        targetV2,
+        signal,
+        (tx) => claimDEntryEmployeeSessionRoot(tx, targetV2, snapshot),
+        db,
+      );
+      expect(opV2).toBeTruthy();
+      const rootV2: DEntryEmployeeSessionBinding = {
+        ...targetV2,
+        nativeSessionId: randomUUID(),
+        parentNativeSessionId: null,
+        preset,
+      };
+      await withDEntryEmployeeSessionAuthority(
+        context,
+        hostV2,
+        targetV2,
+        signal,
+        (tx) => pinDEntryEmployeeSession(tx, rootV2),
+        db,
+      );
+
+      // P2-6: Ordinary account directory on V2 lists BOTH thread 1 (rooted on V2)
+      // and thread 2 (prior purged V1 root) in workspace.sessions, while roots
+      // discloses ONLY thread 1 on V2 (zero V1 native addresses!).
+      const directoryBeforeSelect = await readDEntryAccountDirectory(
+        context,
+        {
+          workspaceId: targetV2.workspaceId,
+          employeeInstanceId: targetV2.employeeInstanceId,
+          threadId: targetV2.threadId,
+        },
+        hostV2.vmId,
+        signal,
+      );
+      expect(directoryBeforeSelect.workspace.sessions.map((s) => s.id)).toEqual(
+        expect.arrayContaining([targetV1.threadId, targetV1Second.threadId]),
+      );
+      expect(directoryBeforeSelect.roots).toEqual([
+        expect.objectContaining({
+          vmId: hostV2.vmId,
+          threadId: targetV1.threadId,
+          nativeSessionId: rootV2.nativeSessionId,
+        }),
+      ]);
+      expect(JSON.stringify(directoryBeforeSelect)).not.toContain(
+        rootV1.nativeSessionId,
+      );
+      expect(JSON.stringify(directoryBeforeSelect)).not.toContain(
+        rootV1Second.nativeSessionId,
+      );
+
+      // Delegated root re-entry on V2 for delayedThreadV1 succeeds with matching
+      // operationId, while stale V1 delegated calls and wrong operationIds return null.
+      const delayedTargetV2 = { ...delayedThreadV1, vmId: hostV2.vmId };
+      const delegatedOp = randomUUID();
+      const firstDelegated = await db.begin((tx) =>
+        claimDEntryDelegatedEmployeeSessionRoot(
+          tx,
+          delayedTargetV2,
+          snapshot,
+          delegatedOp,
+        ),
+      );
+      expect(firstDelegated).toMatchObject({
+        operationId: delegatedOp,
+        fresh: true,
+      });
+      const replayDelegated = await db.begin((tx) =>
+        claimDEntryDelegatedEmployeeSessionRoot(
+          tx,
+          delayedTargetV2,
+          snapshot,
+          delegatedOp,
+        ),
+      );
+      expect(replayDelegated).toMatchObject({
+        operationId: delegatedOp,
+        fresh: false,
+      });
+      await expect(
+        db.begin((tx) =>
+          claimDEntryDelegatedEmployeeSessionRoot(
+            tx,
+            delayedTargetV2,
+            snapshot,
+            randomUUID(),
+          ),
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        db.begin((tx) =>
+          claimDEntryDelegatedEmployeeSessionRoot(
+            tx,
+            delayedThreadV1,
+            snapshot,
+            delegatedOp,
+          ),
+        ),
+      ).resolves.toBeNull();
+
+      // P2-5: Pin delayedThreadV1 on V2, then prove a late V1 root pin (even with V1's
+      // existing claim row) is rejected by BOTH pinDEntryEmployeeSession and raw SQL (23514),
+      // while idempotent re-pin of already-pinned historical rootV1 still succeeds!
+      const delayedRootV2: DEntryEmployeeSessionBinding = {
+        ...delayedTargetV2,
+        nativeSessionId: randomUUID(),
+        parentNativeSessionId: null,
+        preset,
+      };
+      await db.begin((tx) => pinDEntryEmployeeSession(tx, delayedRootV2));
+      const lateRootV1: DEntryEmployeeSessionBinding = {
+        ...delayedThreadV1,
+        nativeSessionId: randomUUID(),
+        parentNativeSessionId: null,
+        preset,
+      };
+      await expect(
+        db.begin((tx) => pinDEntryEmployeeSession(tx, lateRootV1)),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        db`insert into allrice_d_entry_employee_sessions
+          (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+            native_workspace_id,cwd,preset_id,parent_native_session_id)
+          values (${lateRootV1.vmId},${lateRootV1.nativeSessionId},${lateRootV1.organizationId},
+            ${lateRootV1.workspaceId},${lateRootV1.personId},${lateRootV1.employeeInstanceId},
+            ${lateRootV1.threadId},${lateRootV1.nativeWorkspaceId},${lateRootV1.cwd},
+            ${preset.agentPreset},null)`,
+      ).rejects.toMatchObject({ code: '23514' });
+      // Historical already-pinned V1 root retains exact idempotent readback.
+      await expect(
+        db.begin((tx) => pinDEntryEmployeeSession(tx, rootV1)),
+      ).resolves.toEqual(rootV1);
+
+      // Both V1's historical origin and V2's new root are intact and independently addressable.
+      const originV1 = await readDEntryEmployeeSessionOrigin(rootV1, db);
+      const originV2 = await readDEntryEmployeeSessionOrigin(rootV2, db);
+      expect(originV1?.binding).toEqual(rootV1);
+      expect(originV2?.binding).toEqual(rootV2);
+      const foundV2 = await db.begin((tx) =>
+        readDEntryEmployeeSessionRoot(tx, targetV2),
+      );
+      const foundV1 = await db.begin((tx) =>
+        readDEntryEmployeeSessionRoot(tx, targetV1),
+      );
+      expect(foundV2?.binding).toEqual(rootV2);
+      expect(foundV1?.binding).toEqual(rootV1);
+
+      // P2-5 deterministic 2-connection write-gate: concurrent cross-VM claim for targetV1Second
+      // on V2 serializes on person_virtual_machines FOR SHARE against a deletion writer on V2!
+      const deleteDb = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 5_000,
+        statementTimeoutMs: 10_000,
+      });
+      const claimDb = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 5_000,
+        statementTimeoutMs: 10_000,
+      });
+      let releaseDelete!: () => void;
+      const deleteGate = new Promise<void>((resolve) => {
+        releaseDelete = resolve;
+      });
+      let deleteLocked!: () => void;
+      const lockedReady = new Promise<void>((resolve) => {
+        deleteLocked = resolve;
+      });
+      try {
+        const deleting = deleteDb.begin(async (tx) => {
+          await tx`update person_virtual_machines
+            set phase='deleted', disk_retained=false, native_created=false, instance_id=null
+            where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+          deleteLocked();
+          await deleteGate;
+        });
+        await lockedReady;
+        const [claimPidRow] = await claimDb<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        const claimPid = claimPidRow!.pid;
+        let claimFinished = false;
+        const racingClaim = claimDb
+          .begin((tx) =>
+            claimDEntryEmployeeSessionRoot(
+              tx,
+              { ...targetV1Second, vmId: hostV2.vmId },
+              snapshot,
+            ),
+          )
+          .finally(() => {
+            claimFinished = true;
+          });
+        await expect
+          .poll(
+            async () => {
+              const [waiting] = await db`select 1 from pg_stat_activity
+                where pid = ${claimPid} and wait_event_type = 'Lock'`;
+              return Boolean(waiting);
+            },
+            { timeout: 3_000, interval: 10 },
+          )
+          .toBe(true);
+        expect(claimFinished).toBe(false);
+        releaseDelete();
+        await deleting;
+        await expect(racingClaim).resolves.toBeNull();
+      } finally {
+        releaseDelete();
+        await Promise.allSettled([
+          deleteDb.end({ timeout: 2 }),
+          claimDb.end({ timeout: 2 }),
+        ]);
+      }
+
+      // P1-3: Unified lock order (person_virtual_machines FOR SHARE -> thread advisory lock)
+      // and active retained-disk VM invariant apply to ALL fresh claims & pins (not only cross-VM):
+      // 1) Reject fresh first-time claim & pin during erasing checkpoint (phase='deleted', disk_retained=true, no purge audit).
+      // 2) Deterministic 2-connection write-gates for first-time claim AND delayed pin vs deletion in BOTH commit orders.
+      await db`update person_virtual_machines
+        set phase='deleted', disk_retained=true, native_created=false, instance_id=null
+        where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+      const erasingTarget = {
+        ...(await createTarget('Erasing checkpoint thread')),
+        vmId: hostV2.vmId,
+      };
+      await expect(
+        db.begin((tx) =>
+          claimDEntryEmployeeSessionRoot(tx, erasingTarget, snapshot),
+        ),
+      ).resolves.toBeNull();
+      await expect(
+        db`insert into allrice_d_entry_employee_root_claims
+          (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+          values (${erasingTarget.threadId},${randomUUID()},${hostV2.vmId},${erasingTarget.nativeWorkspaceId},${preset.agentPreset})`,
+      ).rejects.toMatchObject({ code: '23514' });
+      await expect(
+        db`insert into allrice_d_entry_employee_sessions
+          (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,
+            thread_id,native_workspace_id,cwd,preset_id,parent_native_session_id)
+          values (${hostV2.vmId},${randomUUID()},${f.org},${f.workspace},${f.user},${targetV1.employeeInstanceId},
+            ${erasingTarget.threadId},${erasingTarget.nativeWorkspaceId},${erasingTarget.cwd},${preset.agentPreset},null)`,
+      ).rejects.toMatchObject({ code: '23514' });
+
+      // Restore V2 as active running retained-disk VM before first-claim/pin write-gates and scale checks.
+      await db`update person_virtual_machines
+        set phase='running', disk_retained=true, native_created=true, instance_id=${hostV2.instanceId}
+        where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+      const raceDb1 = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 5_000,
+        statementTimeoutMs: 10_000,
+      });
+      const raceDb2 = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 5_000,
+        statementTimeoutMs: 10_000,
+      });
+      try {
+        // Order A: Deletion locks V2 first -> concurrent first-time claim waits on VM FOR SHARE, then fails after delete commits.
+        const firstClaimDelFirst = {
+          ...(await createTarget('First claim vs delete-first')),
+          vmId: hostV2.vmId,
+        };
+        let releaseA!: () => void;
+        const gateA = new Promise<void>((r) => {
+          releaseA = r;
+        });
+        let lockedA!: () => void;
+        const readyA = new Promise<void>((r) => {
+          lockedA = r;
+        });
+        const delA = raceDb1.begin(async (tx) => {
+          await tx`update person_virtual_machines
+            set phase='deleted', disk_retained=true, native_created=false, instance_id=null
+            where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+          lockedA();
+          await gateA;
+        });
+        await readyA;
+        const [pidRowA] = await raceDb2<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        const claimA = raceDb2.begin((tx) =>
+          claimDEntryEmployeeSessionRoot(tx, firstClaimDelFirst, snapshot),
+        );
+        await expect
+          .poll(
+            async () => {
+              const [w] = await db`select 1 from pg_stat_activity
+                where pid = ${pidRowA!.pid} and wait_event_type = 'Lock'`;
+              return Boolean(w);
+            },
+            { timeout: 3_000, interval: 10 },
+          )
+          .toBe(true);
+        releaseA();
+        await delA;
+        await expect(claimA).resolves.toBeNull();
+
+        // Order B: First-time claim locks V2 FOR SHARE first -> concurrent deletion waits, claim commits, then deletion commits.
+        await db`update person_virtual_machines
+          set phase='running', disk_retained=true, native_created=true, instance_id=${hostV2.instanceId}
+          where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+        const firstClaimWins = {
+          ...(await createTarget('First claim wins before delete')),
+          vmId: hostV2.vmId,
+        };
+        let releaseB!: () => void;
+        const gateB = new Promise<void>((r) => {
+          releaseB = r;
+        });
+        let lockedB!: () => void;
+        const readyB = new Promise<void>((r) => {
+          lockedB = r;
+        });
+        const claimB = raceDb1.begin(async (tx) => {
+          const op = await claimDEntryEmployeeSessionRoot(
+            tx,
+            firstClaimWins,
+            snapshot,
+          );
+          lockedB();
+          await gateB;
+          return op;
+        });
+        await readyB;
+        const [pidRowB] = await raceDb2<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        const delB = raceDb2.begin(async (tx) => {
+          await tx`update person_virtual_machines
+            set phase='deleted', disk_retained=true, native_created=false, instance_id=null
+            where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+        });
+        await expect
+          .poll(
+            async () => {
+              const [w] = await db`select 1 from pg_stat_activity
+                where pid = ${pidRowB!.pid} and wait_event_type = 'Lock'`;
+              return Boolean(w);
+            },
+            { timeout: 3_000, interval: 10 },
+          )
+          .toBe(true);
+        releaseB();
+        const opB = await claimB;
+        expect(opB).toBeTruthy();
+        await delB;
+
+        // Delayed pin vs deletion (Order C: delete commits first -> pin rejected; Order D: pin commits first -> delete waits then commits).
+        await db`update person_virtual_machines
+          set phase='running', disk_retained=true, native_created=true, instance_id=${hostV2.instanceId}
+          where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+        let releaseC!: () => void;
+        const gateC = new Promise<void>((r) => {
+          releaseC = r;
+        });
+        let lockedC!: () => void;
+        const readyC = new Promise<void>((r) => {
+          lockedC = r;
+        });
+        const delC = raceDb1.begin(async (tx) => {
+          await tx`update person_virtual_machines
+            set phase='deleted', disk_retained=true, native_created=false, instance_id=null
+            where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+          lockedC();
+          await gateC;
+        });
+        await readyC;
+        const [pidRowC] = await raceDb2<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        const pinC = raceDb2.begin((tx) =>
+          pinDEntryEmployeeSession(tx, {
+            ...firstClaimWins,
+            nativeSessionId: opB!,
+            parentNativeSessionId: null,
+            preset,
+          }),
+        );
+        await expect
+          .poll(
+            async () => {
+              const [w] = await db`select 1 from pg_stat_activity
+                where pid = ${pidRowC!.pid} and wait_event_type = 'Lock'`;
+              return Boolean(w);
+            },
+            { timeout: 3_000, interval: 10 },
+          )
+          .toBe(true);
+        releaseC();
+        await delC;
+        await expect(pinC).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+
+        await db`update person_virtual_machines
+          set phase='running', disk_retained=true, native_created=true, instance_id=${hostV2.instanceId}
+          where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+        let releaseD!: () => void;
+        const gateD = new Promise<void>((r) => {
+          releaseD = r;
+        });
+        let lockedD!: () => void;
+        const readyD = new Promise<void>((r) => {
+          lockedD = r;
+        });
+        const pinD = raceDb1.begin(async (tx) => {
+          const bound = await pinDEntryEmployeeSession(tx, {
+            ...firstClaimWins,
+            nativeSessionId: opB!,
+            parentNativeSessionId: null,
+            preset,
+          });
+          lockedD();
+          await gateD;
+          return bound;
+        });
+        await readyD;
+        const [pidRowD] = await raceDb2<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        const delD = raceDb2.begin(async (tx) => {
+          await tx`update person_virtual_machines
+            set phase='deleted', disk_retained=true, native_created=false, instance_id=null
+            where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+        });
+        await expect
+          .poll(
+            async () => {
+              const [w] = await db`select 1 from pg_stat_activity
+                where pid = ${pidRowD!.pid} and wait_event_type = 'Lock'`;
+              return Boolean(w);
+            },
+            { timeout: 3_000, interval: 10 },
+          )
+          .toBe(true);
+        releaseD();
+        expect((await pinD).nativeSessionId).toBe(opB);
+        await delD;
+        // Historical idempotent readback still succeeds even when VM is deleted.
+        await expect(
+          db.begin((tx) =>
+            pinDEntryEmployeeSession(tx, {
+              ...firstClaimWins,
+              nativeSessionId: opB!,
+              parentNativeSessionId: null,
+              preset,
+            }),
+          ),
+        ).resolves.toMatchObject({ nativeSessionId: opB });
+      } finally {
+        await Promise.allSettled([
+          raceDb1.end({ timeout: 2 }),
+          raceDb2.end({ timeout: 2 }),
+        ]);
+      }
+
+      // Restore V2 as active live VM before seeding multi-generation scale dataset!
+      await db`update person_virtual_machines
+        set phase='running', disk_retained=true, native_created=true, instance_id=${hostV2.instanceId}
+        where person_id=${host.personId} and vm_id=${hostV2.vmId}`;
+
+      // P2-9 / P2-2 / D4.7: Representative row volume (2,000 audit rows + 120 active V2 sessions
+      // + prior purged V1 threads), ANALYZE, PG keyset pagination, and EXPLAIN (ANALYZE, BUFFERS)
+      // with DEFAULT planner settings on BOTH index queries AND the FULL production directory SQL.
+      await db`insert into allrice_audit_events
+        (organization_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+        select ${f.org},${f.user},
+          case when g % 5 = 0 then 'employee.instance.create' else 'session.access' end,
+          case when g % 5 = 0 then 'employee_instance' else 'chat_session' end,
+          gen_random_uuid(),'allowed','benchmark',gen_random_uuid(),'{}'::jsonb
+        from generate_series(1, 2000) g`;
+      const extraTargets = await Promise.all(
+        Array.from({ length: 120 }, async (_, idx) => ({
+          ...(await createTarget(`Scale session ${idx}`)),
+          vmId: hostV2.vmId,
+        })),
+      );
+      await db.begin(async (tx) => {
+        for (const extra of extraTargets) {
+          const op = await claimDEntryEmployeeSessionRoot(tx, extra, snapshot);
+          await pinDEntryEmployeeSession(tx, {
+            ...extra,
+            nativeSessionId: op!,
+            parentNativeSessionId: null,
+            preset,
+          });
+        }
+      });
+      await db`analyze allrice_chat_sessions, allrice_d_entry_employee_sessions, allrice_d_entry_employee_root_claims, allrice_audit_events, person_virtual_machines`;
+
+      // P2-2: Walk paginated readDEntryAccountDirectory (limit 40) across all pages and verify
+      // exact keyset continuity, zero duplicates, bounded page sizes, and discovery of prior purged-VM
+      // thread targetV1Second without disclosing V1 native IDs. Also verify sidebar pagination.
+      const seenPageIds: string[] = [];
+      let pageCursor: string | undefined;
+      let pageCount = 0;
+      do {
+        const page = await readDEntryAccountDirectory(
+          context,
+          {
+            workspaceId: f.workspace,
+            employeeInstanceId: targetV1.employeeInstanceId,
+            threadId: targetV2.threadId,
+          },
+          hostV2.vmId,
+          signal,
+          { limit: 40, ...(pageCursor ? { cursor: pageCursor } : {}) },
+        );
+        expect(page.workspace.sessions.length).toBeLessThanOrEqual(40);
+        expect(page.roots.every((r) => r.vmId === hostV2.vmId)).toBe(true);
+        seenPageIds.push(...page.workspace.sessions.map((s) => s.id));
+        pageCursor = page.nextCursor ?? undefined;
+        pageCount += 1;
+      } while (pageCursor);
+      expect(pageCount).toBeGreaterThanOrEqual(4);
+      expect(new Set(seenPageIds).size).toBe(seenPageIds.length);
+      expect(seenPageIds).toContain(targetV1Second.threadId);
+      expect(seenPageIds).toContain(targetV2.threadId);
+
+      // Sidebar pagination with accountVmId also discovers prior purged-VM threads.
+      const sidebarIds: string[] = [];
+      let sidebarCursor: string | undefined;
+      await db.begin(async (tx) => {
+        do {
+          const page = await readDEntrySidebarSessionPage(
+            context,
+            f.workspace,
+            [targetV1.employeeInstanceId],
+            sidebarCursor,
+            tx,
+            { accountVmId: hostV2.vmId },
+          );
+          sidebarIds.push(...page.sessions.map((s) => s.id));
+          sidebarCursor = page.nextCursor ?? undefined;
+        } while (sidebarCursor);
+      });
+      expect(sidebarIds).toContain(targetV1Second.threadId);
+
+      const [rootPlan] = await db<[{ 'QUERY PLAN': unknown }]>`
+        explain (analyze, buffers, format json)
+        select native_session_id from allrice_d_entry_employee_sessions
+        where thread_id=${targetV2.threadId} and vm_id=${hostV2.vmId}
+          and parent_native_session_id is null`;
+      const [purgePlan] = await db<[{ 'QUERY PLAN': unknown }]>`
+        explain (analyze, buffers, format json)
+        select coalesce(e.request_id,e.id) as request_id
+        from allrice_audit_events e
+        where e.resource_type='person_vm'
+          and e.action='person_vm.platform.purge-disk.succeeded'
+          and e.organization_id=${f.org}
+          and e.resource_id=${host.vmId}
+          and e.metadata @> ${db.json({ personId: f.user })}
+        order by e.occurred_at desc, e.id desc limit 1`;
+      const [otherAuditPlan] = await db<[{ 'QUERY PLAN': unknown }]>`
+        explain (analyze, buffers, format json)
+        select 1 from allrice_audit_events
+        where organization_id=${f.org}
+          and actor_id=${f.user}
+          and action='employee.instance.create'
+          and resource_type='employee_instance'
+          and decision='allowed'`;
+      // P2-1 & D4.1: Verify alphabetical BEFORE INSERT trigger order on
+      // allrice_d_entry_employee_sessions (00_root_vm_guard fires BEFORE immutable)
+      // and verify that first claim / first pin are rejected when NO person_virtual_machines row exists!
+      const rootTriggers = await db<{ tgname: string }[]>`
+        select t.tgname
+        from pg_trigger t
+        where t.tgrelid = 'allrice_d_entry_employee_sessions'::regclass
+          and not t.tgisinternal
+          and t.tgname in (
+            'allrice_d_entry_employee_session_00_root_vm_guard',
+            'allrice_d_entry_employee_session_immutable'
+          )
+        order by t.tgname`;
+      expect(rootTriggers.map((r) => r.tgname)).toEqual([
+        'allrice_d_entry_employee_session_00_root_vm_guard',
+        'allrice_d_entry_employee_session_immutable',
+      ]);
+      {
+        const orphanAuth = await createRunAuthorityFixture(db, {
+          configure: false,
+        });
+        const orphanLogin = await createSession(orphanAuth.user);
+        const orphanCtx = (await authenticateSession(orphanLogin.token, {
+          organizationId: orphanAuth.org,
+          workspaceId: orphanAuth.workspace,
+        }))!;
+        await db`delete from allrice_settings
+          where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}`;
+        await db`insert into allrice_settings(scope_type,key,value)
+          values ('system',${dEntryReleasePolicyKey},${db.json({
+            revision: randomUUID(),
+            defaultGeneration: '3.x',
+            selections: [
+              { organizationId: f.org, personId: f.user },
+              { organizationId: orphanAuth.org, personId: orphanAuth.user },
+            ],
+          })})`;
+        const orphanEmp = await createEmployeeInstance(orphanCtx, {
+          expectedOwnerId: orphanAuth.user,
+          workspaceId: orphanAuth.workspace,
+          requestId: randomUUID(),
+          profile: { name: 'Orphan No-VM Employee' },
+        });
+        const orphanThread = await createChatSession(
+          orphanCtx,
+          {
+            workspaceId: orphanAuth.workspace,
+            employeeInstanceId: orphanEmp.id,
+            title: 'Orphan No-VM Thread',
+          },
+          { executionGeneration: '4.0' },
+        );
+        const orphanVmId = randomUUID();
+        const orphanTarget = {
+          organizationId: orphanAuth.org,
+          personId: orphanAuth.user,
+          vmId: orphanVmId,
+          workspaceId: orphanAuth.workspace,
+          employeeInstanceId: orphanEmp.id,
+          threadId: orphanThread.id,
+          nativeWorkspaceId: `ws-${orphanEmp.id}`,
+          cwd: '/work/employees/' + orphanEmp.id,
+        };
+        const orphanPreset = {
+          agentPreset: dEntryEmployeeAgentPresetId(
+            orphanEmp.id,
+            orphanEmp.revision,
+            orphanEmp.source.employeeVersionId,
+          ),
+          employeeRevision: orphanEmp.revision,
+          employeeVersionId: orphanEmp.source.employeeVersionId,
+          instructions: 'Orphan VM guard test',
+        };
+        // Helper claim rejects (returns null) when no person_virtual_machines row exists!
+        const orphanClaim = await db.begin((tx) =>
+          claimDEntryEmployeeSessionRoot(tx, orphanTarget, orphanPreset),
+        );
+        expect(orphanClaim).toBeNull();
+        // Direct SQL claim insert is rejected by 0283 trigger!
+        await expect(
+          db`insert into allrice_d_entry_employee_root_claims
+            (thread_id, operation_id, vm_id, native_workspace_id, preset_id)
+            values (${orphanThread.id}, ${randomUUID()}, ${orphanVmId}, ${orphanTarget.nativeWorkspaceId}, ${orphanPreset.agentPreset})`,
+        ).rejects.toMatchObject({
+          code: '23514',
+          message: expect.stringContaining('requires active retained-disk VM'),
+        });
+        // Helper pin rejects when no person_virtual_machines row exists!
+        await expect(
+          db.begin((tx) =>
+            pinDEntryEmployeeSession(tx, {
+              ...orphanTarget,
+              nativeSessionId: randomUUID(),
+              parentNativeSessionId: null,
+              preset: {
+                agentPreset: orphanPreset.agentPreset,
+                employeeRevision: orphanPreset.employeeRevision,
+                employeeVersionId: orphanPreset.employeeVersionId,
+              },
+            }),
+          ),
+        ).rejects.toBeInstanceOf(DataAccessError);
+        // Direct SQL root session insert is rejected by 0283 00_root_vm_guard trigger
+        // BEFORE immutable trigger runs (proving D4.1 alphabetical trigger order)!
+        await expect(
+          db`insert into allrice_d_entry_employee_sessions
+            (vm_id, native_session_id, organization_id, workspace_id, person_id,
+             employee_instance_id, thread_id, native_workspace_id, cwd, preset_id, parent_native_session_id)
+            values (${orphanVmId}, ${randomUUID()}, ${orphanAuth.org}, ${orphanAuth.workspace}, ${orphanAuth.user},
+             ${orphanEmp.id}, ${orphanThread.id}, ${orphanTarget.nativeWorkspaceId}, ${orphanTarget.cwd}, ${orphanPreset.agentPreset}, null)`,
+        ).rejects.toMatchObject({
+          code: '23514',
+          message: expect.stringContaining('requires active retained-disk VM'),
+        });
+      }
+
+      // Full production readAccountDirectorySessions SQL EXPLAIN (ANALYZE, BUFFERS) for BOTH
+      // Page 1 and Page 2 (keyset continuation cursor), including active_run_ids, pending_approval,
+      // pending_question, team_session, brand_media, and delegation predicates (AGENTS.md D4.7).
+      const firstPage = await readDEntryAccountDirectory(
+        context,
+        {
+          workspaceId: f.workspace,
+          employeeInstanceId: targetV1.employeeInstanceId,
+          threadId: targetV2.threadId,
+        },
+        hostV2.vmId,
+        signal,
+        { limit: 40 },
+      );
+      expect(firstPage.nextCursor).toBeTruthy();
+      const decodedPage2 = JSON.parse(
+        Buffer.from(firstPage.nextCursor!, 'base64url').toString('utf8'),
+      ) as { updatedAt: string; id: string; pinned: boolean };
+      const explainDirectoryPage = (
+        cursor: {
+          updatedAt: string;
+          id: string;
+          pinned: boolean;
+        } | null,
+      ) =>
+        db<[{ 'QUERY PLAN': unknown }]>`
+          explain (analyze, buffers, format json)
+          select s.id, s.employee_assignment_id, s.employee_instance_id, s.employee_version_id,
+            s.title, s.created_at, s.updated_at,
+            to_char(s.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_updated_at,
+            s.pinned_at, n.native_workspace_id, n.native_session_id,
+            coalesce(case when i.kind='custom' then i.profile->>'name' end, v.name) employee_name,
+            exists(select 1 from allrice_d_entry_task_queue q
+              where q.organization_id=s.organization_id and q.workspace_id=s.workspace_id
+                and q.person_id=s.owner_id and q.thread_id=s.id and q.source='delegation') team_session,
+            array(select er.run_id from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
+              and r.organization_id=er.organization_id and r.workspace_id=er.workspace_id and r.owner_id=er.owner_id
+              where er.session_id=s.id and er.organization_id=s.organization_id and er.workspace_id=s.workspace_id
+                and r.state in ('queued','running') order by er.run_id) active_run_ids,
+            exists(select 1 from allrice_employee_runs er
+              join allrice_approval_requests a on a.run_id=er.run_id
+                and a.organization_id=er.organization_id and a.workspace_id=er.workspace_id
+              join allrice_runtime_operations op on op.id=a.resource_id
+                and op.organization_id=a.organization_id and op.workspace_id=a.workspace_id
+              where er.session_id=s.id and er.owner_id=${f.user}
+                and a.runtime_request->>'respondentId'=${f.user}
+                and a.status='pending' and a.runtime_response is null and a.runtime_revoked_at is null
+                and a.runtime_expires_at>now() and op.snapshot->>'status'='waiting_user') pending_approval,
+            exists(select 1 from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
+              join allrice_task_questions q on q.run_id=er.run_id and q.pending
+              where er.session_id=s.id and er.owner_id=${f.user} and r.state in ('queued','running')) pending_question
+          from allrice_chat_sessions s
+          left join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${hostV2.vmId}
+            and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
+            and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
+            and n.parent_native_session_id is null
+          join allrice_employee_instances i on i.id=s.employee_instance_id
+          join allrice_employee_versions v on v.id=s.employee_version_id
+          where s.organization_id=${f.org} and s.workspace_id=${f.workspace} and s.owner_id=${f.user}
+            and s.employee_instance_id=any(${[targetV1.employeeInstanceId]}::uuid[])
+            and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+            and (
+              n.native_session_id is not null
+              or (
+                exists (
+                  select 1 from person_virtual_machines vm
+                  where vm.person_id=s.owner_id and vm.organization_id=s.organization_id
+                    and vm.vm_id=${hostV2.vmId} and vm.disk_retained and vm.phase<>'deleted'
+                )
+                and exists (
+                  select 1 from allrice_d_entry_employee_sessions prev
+                  where prev.thread_id=s.id and prev.vm_id<>${hostV2.vmId}
+                    and prev.organization_id=s.organization_id and prev.workspace_id=s.workspace_id
+                    and prev.person_id=s.owner_id and prev.employee_instance_id=s.employee_instance_id
+                    and prev.parent_native_session_id is null
+                )
+                and not exists (
+                  select 1 from (
+                    select prev.vm_id from allrice_d_entry_employee_root_claims prev
+                    where prev.thread_id=s.id and prev.vm_id<>${hostV2.vmId}
+                    union
+                    select prev.vm_id from allrice_d_entry_employee_sessions prev
+                    where prev.thread_id=s.id and prev.vm_id<>${hostV2.vmId}
+                  ) prior
+                  where not exists (
+                    select 1 from allrice_audit_events e
+                    where e.resource_type='person_vm'
+                      and e.action='person_vm.platform.purge-disk.succeeded'
+                      and e.organization_id=s.organization_id
+                      and e.resource_id=prior.vm_id
+                      and e.metadata @> jsonb_build_object('personId', s.owner_id::text)
+                    union all
+                    select 1 from person_vm_audit a
+                    where a.vm_id=prior.vm_id
+                      and a.person_id=s.owner_id
+                      and a.organization_id=s.organization_id
+                      and a.action='delete-disk'
+                      and a.result='succeeded'
+                  )
+                )
+              )
+            )
+            and (
+              ${cursor?.updatedAt ?? null}::text::timestamptz is null
+              or ((s.pinned_at is not null), s.updated_at, s.id)
+                < (${cursor?.pinned ?? false}, ${cursor?.updatedAt ?? null}::text::timestamptz, ${cursor?.id ?? null}::uuid)
+            )
+          order by (s.pinned_at is not null) desc, s.updated_at desc, s.id desc
+          limit 41`;
+      const [directoryPlan] = await explainDirectoryPage(null);
+      const [directoryPlanPage2] = await explainDirectoryPage(decodedPage2);
+      expect(JSON.stringify(rootPlan)).toContain(
+        'allrice_d_entry_employee_sessions_one_root',
+      );
+      expect(JSON.stringify(purgePlan)).toContain(
+        'allrice_audit_events_person_vm_purge_succeeded',
+      );
+      expect(JSON.stringify(otherAuditPlan)).not.toContain(
+        'allrice_audit_events_person_vm_purge_succeeded',
+      );
+      type DirectoryPlanNode = {
+        Plan: {
+          'Node Type': string;
+          'Actual Rows': number;
+          'Actual Total Time': number;
+          'Shared Hit Blocks': number;
+          Plans?: { 'Sort Method'?: string }[];
+        };
+      };
+      const page1Json = directoryPlan['QUERY PLAN'] as [DirectoryPlanNode];
+      const page2Json = directoryPlanPage2['QUERY PLAN'] as [DirectoryPlanNode];
+      for (const [label, planJson] of [
+        ['DIRECTORY_EXPLAIN_PAGE1', page1Json],
+        ['DIRECTORY_EXPLAIN_PAGE2', page2Json],
+      ] as const) {
+        expect(planJson[0].Plan['Node Type']).toBe('Limit');
+        expect(planJson[0].Plan['Actual Rows']).toBe(41);
+        expect(planJson[0].Plan['Actual Total Time']).toBeLessThan(150);
+        expect(planJson[0].Plan['Shared Hit Blocks']).toBeLessThan(2000);
+        console.info(
+          label,
+          JSON.stringify({
+            nodeType: planJson[0].Plan['Node Type'],
+            actualRows: planJson[0].Plan['Actual Rows'],
+            actualTotalTimeMs: planJson[0].Plan['Actual Total Time'],
+            sharedHitBlocks: planJson[0].Plan['Shared Hit Blocks'],
+            sortMethod: planJson[0].Plan.Plans?.[0]?.['Sort Method'],
+          }),
+        );
+      }
+    }, 60_000);
   },
 );

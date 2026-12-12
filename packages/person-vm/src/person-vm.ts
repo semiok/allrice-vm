@@ -201,14 +201,25 @@ function isAuthorizationFailure(error: unknown) {
   );
 }
 
+async function invokePrewarmAuthority(
+  target: PersonVmPrewarmFence,
+  signal: AbortSignal,
+  lease?: VmLease,
+) {
+  signal.throwIfAborted();
+  if (lease?.withTransaction)
+    await lease.withTransaction((tx) => target.assertAuthority(signal, tx));
+  else await target.assertAuthority(signal);
+  signal.throwIfAborted();
+}
+
 async function assertPrewarmAuthority(
   target: PersonVmPrewarmFence,
   signal: AbortSignal,
+  lease?: VmLease,
 ) {
   try {
-    signal.throwIfAborted();
-    await target.assertAuthority(signal);
-    signal.throwIfAborted();
+    await invokePrewarmAuthority(target, signal, lease);
   } catch (error) {
     if (isAuthorizationFailure(error))
       throw new PersonVmError('AUTHORIZATION_DENIED', { cause: error });
@@ -474,6 +485,18 @@ export class PersonVmService
       throw new PersonVmError('AUTHORIZATION_DENIED');
     return identity;
   }
+  private identityInLease(
+    context: RequestContext,
+    action: PersonVmAction,
+    signal: AbortSignal,
+    lease: VmLease,
+  ) {
+    return lease.withTransaction
+      ? lease.withTransaction((tx) =>
+          this.identity(context, action, signal, tx),
+        )
+      : this.identity(context, action, signal);
+  }
   private checkOrganization(row: VmRecord, organizationId: string) {
     if (row.organizationId !== organizationId)
       throw new PersonVmError('ORGANIZATION_CONFLICT');
@@ -531,7 +554,12 @@ export class PersonVmService
           const current = link.signal;
           current.throwIfAborted();
           if (lease.joinedOfflinePreparation) {
-            const latest = await this.identity(context, action, current);
+            const latest = await this.identityInLease(
+              context,
+              action,
+              current,
+              lease,
+            );
             if (
               latest.personId !== identity.personId ||
               latest.organizationId !== identity.organizationId
@@ -682,8 +710,7 @@ export class PersonVmService
             async (lease, identity, signal) => {
               this.assertPrewarmTarget(lease.row, target, true);
               if (target) {
-                await target.assertAuthority(signal);
-                signal.throwIfAborted();
+                await invokePrewarmAuthority(target, signal, lease);
               }
               const retry = isUnfinishedPersonVmCreate(lease.row);
               if (lease.row && lease.row.phase !== 'deleted' && !retry) {
@@ -698,8 +725,7 @@ export class PersonVmService
                 )
                   throw new PersonVmError('CLEANUP_INCOMPLETE');
                 if (target && this.options.diskPool) {
-                  await target.assertAuthority(signal);
-                  signal.throwIfAborted();
+                  await invokePrewarmAuthority(target, signal, lease);
                 }
                 observer?.observeVmReservation?.(lease.row.vmId);
                 return view(lease.row);
@@ -711,8 +737,7 @@ export class PersonVmService
                 )
                   throw new PersonVmError('CLEANUP_INCOMPLETE');
                 if (target && this.options.diskPool) {
-                  await target.assertAuthority(signal);
-                  signal.throwIfAborted();
+                  await invokePrewarmAuthority(target, signal, lease);
                 }
                 lease.row.phase =
                   lease.row.diskTier === 'cold' ? 'cold' : 'stopped';
@@ -730,16 +755,17 @@ export class PersonVmService
               const assertTicket =
                 target &&
                 ((active: AbortSignal) =>
-                  assertPrewarmAuthority(target, active));
+                  assertPrewarmAuthority(target, active, lease));
               await this.createDiskOwned(row, lease, signal, {
                 action: 'create',
                 requestId: context.requestId,
                 lane: 'foreground',
                 assertCurrent: async () => {
-                  const current = await this.identity(
+                  const current = await this.identityInLease(
                     context,
                     'create',
                     signal,
+                    lease,
                   );
                   if (
                     current.personId !== row.personId ||
@@ -1244,6 +1270,18 @@ export class PersonVmService
         const startup = target?.orphanedStart;
         let started: PersonVmBinding | undefined;
         let createdNative = false;
+        if (
+          this.options.nativeWeb?.prepareBeforeLease &&
+          !this.workerDrain &&
+          this.options.egress &&
+          this.options.runtime?.retireAfterNativeStop &&
+          this.options.native.prepareWebEndpoints &&
+          this.options.native.assertWebEndpoints
+        ) {
+          // Materialize missing general employee instances outside the physical
+          // VM advisory lock; startOwned re-reads on lease.withTransaction.
+          await this.webRoster(context, signal);
+        }
         const view = await measurePersonVmStartupTimingExcluded(
           () =>
             this.leased(
@@ -1252,7 +1290,8 @@ export class PersonVmService
               signal,
               async (lease, _identity, current) => {
                 this.assertPrewarmTarget(lease.row, target);
-                if (target) await target.assertAuthority(current);
+                if (target)
+                  await invokePrewarmAuthority(target, current, lease);
                 try {
                   const result = await this.startOwned(
                     context,
@@ -1476,12 +1515,21 @@ export class PersonVmService
     }
     return result;
   }
-  private async webRoster(context: RequestContext, signal: AbortSignal) {
+  private async webRoster(
+    context: RequestContext,
+    signal: AbortSignal,
+    lease?: VmLease,
+  ) {
     if (!this.options.nativeWeb) return undefined;
     try {
       signal.throwIfAborted();
+      const nativeWeb = this.options.nativeWeb;
       const roster = checkedWebRoster(
-        await this.options.nativeWeb.prepare(context, signal),
+        await (lease?.withTransaction
+          ? lease.withTransaction((tx) =>
+              nativeWeb.prepare(context, signal, tx),
+            )
+          : nativeWeb.prepare(context, signal)),
       );
       signal.throwIfAborted();
       return roster;
@@ -1528,7 +1576,7 @@ export class PersonVmService
     const action = scheduled ? 'scheduled-wake.start' : 'start';
     const assertAuthority =
       target &&
-      ((active: AbortSignal) => assertPrewarmAuthority(target, active));
+      ((active: AbortSignal) => assertPrewarmAuthority(target, active, lease));
     if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
     const accessOrder = ++this.idleAccessOrder;
     const row = this.required(lease.row);
@@ -1570,7 +1618,7 @@ export class PersonVmService
     const scheduledStartup = await scheduled?.readStartup(signal);
     const roster = scheduledStartup
       ? checkedWebRoster(scheduledStartup.roster)
-      : await this.webRoster(context!, signal);
+      : await this.webRoster(context!, signal, lease);
     if (
       roster &&
       (roster.personId !== row.personId ||
@@ -1646,7 +1694,8 @@ export class PersonVmService
           if (
             roster &&
             !accountRuntime &&
-            (await this.webRoster(context, signal))?.digest !== roster.digest
+            (await this.webRoster(context, signal, lease))?.digest !==
+              roster.digest
           )
             throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
           if (this.options.diskPool && assertAuthority)
@@ -1984,7 +2033,12 @@ export class PersonVmService
           throw new PersonVmError('LEASE_LOST');
         await lease.guard();
         if (context) {
-          const identity = await this.identity(context, 'start', active);
+          const identity = await this.identityInLease(
+            context,
+            'start',
+            active,
+            lease,
+          );
           if (
             identity.personId !== binding.personId ||
             identity.organizationId !== binding.organizationId
@@ -2005,7 +2059,7 @@ export class PersonVmService
         if (roster) {
           const current =
             scheduledStartup?.roster ??
-            (await this.webRoster(context!, active));
+            (await this.webRoster(context!, active, lease));
           if (
             current?.personId !== binding.personId ||
             current.organizationId !== binding.organizationId ||

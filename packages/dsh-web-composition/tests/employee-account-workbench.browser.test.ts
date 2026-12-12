@@ -2701,6 +2701,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             workspace: workspaceId,
           } = tenant;
           const vmId = randomUUID();
+          const vmInstanceId = randomUUID();
           const login = await createSession(viewerId);
           const context = await authenticateSession(login.token, {
             organizationId,
@@ -2713,6 +2714,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             defaultGeneration: '3.x',
             selections: [{ organizationId, personId: viewerId }],
           })})`;
+          await db`insert into person_virtual_machines
+            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt,verified_web_slot_capacity)
+            values (${viewerId},${vmId},${organizationId},'running','warm',true,${vmInstanceId},1,'{}',20)`;
           const directory = {
             revision: 1,
             workspace: {
@@ -2869,13 +2873,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             organizationId,
             personId: viewerId,
             vmId,
-            instanceId: randomUUID(),
+            instanceId: vmInstanceId,
             leaseEpoch: 1,
             generation: randomUUID(),
           };
-          await db`insert into person_virtual_machines
-            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-            values (${viewerId},${vmId},${organizationId},'running','warm',true,${hostKey.instanceId},1,'{}')`;
           await db`insert into allrice_d_entry_account_hosts
             (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
             values (${viewerId},${organizationId},${vmId},${hostKey.instanceId},1,${hostKey.generation},'running',${jobId},clock_timestamp())`;
