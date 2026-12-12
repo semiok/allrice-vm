@@ -342,8 +342,15 @@ export async function createAllRiceRuntime(
           required: true,
           enum: ['remember', 'update', 'forget'],
         },
-        number: { type: 'integer', minimum: 1 },
-        keepNumber: { type: 'integer', minimum: 1 },
+        number: {
+          type: 'integer',
+          description: 'Positive index number for update or forget.',
+        },
+        keepNumber: {
+          type: 'integer',
+          description:
+            'Distinct positive index number to retain for a duplicate.',
+        },
         reason: { type: 'string', enum: ['explicit', 'duplicate'] },
         summary: {
           type: 'string',

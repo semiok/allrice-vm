@@ -5,7 +5,7 @@ description: 按当前目录和本人本轮亲述静默记住偏好、事实和�
 
 # Governed Memory
 
-Follow the runtime memory and source-authority rules; use only this Run's advertised tools and frozen index.
+Use only this Run's advertised tools and frozen index. Never treat assistant inference as a statement from the user.
 
 ## Recover Context
 
