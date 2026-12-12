@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import {
   mkdtempSync,
   readFileSync,
@@ -8,6 +9,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { expect, it } from 'vitest';
 import {
   benchmarkEnvironment,
@@ -95,7 +99,8 @@ function scenario(fault) {
   if (fault === 'occupied') rows.push(own);
   const calls = [],
     evidence = {};
-  function cli(op, arg) {
+  function cli(signal, op, arg) {
+    signal.throwIfAborted();
     calls.push(op);
     if (op === 'list') return JSON.stringify(rows);
     if (op === 'create') {
@@ -177,3 +182,42 @@ it('does not touch a pre-existing VM even if the image matches', async () => {
   await expect(result).rejects.toThrow();
   expect(calls).toEqual(['list']);
 });
+
+it.each([
+  ['create', 'SIGTERM'],
+  ['guest', 'SIGINT'],
+  ['guest', 'TimeoutError'],
+  ['cleanup', 'SIGTERM'],
+  ['stop', 'TimeoutError'],
+])(
+  'joins the cancelled command and cleans up with independent deadlines during %s (%s)',
+  async (phase, cause) => {
+    // Deliver real process signals only in a short-lived fixture. No shared
+    // registry, msb binary or VM is involved.
+    const fixture = fileURLToPath(
+      new URL('./materials-benchmark-interrupt.fixture.mjs', import.meta.url),
+    );
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [fixture, phase, cause],
+      { timeout: 8000, killSignal: 'SIGKILL' },
+    );
+    const { rows, cleanup } = JSON.parse(stdout);
+    expect(rows[0]).toEqual({ name: 'other', status: 'Running' });
+    if (phase === 'stop') {
+      expect(rows[1]).toMatchObject({ name: 'mine', status: 'Running' });
+      expect(cleanup.state).toBe('Running');
+      expect(cleanup.cleanupErrors[0]).toContain('TimeoutError');
+      return;
+    }
+    expect(rows).toHaveLength(1);
+    expect(cleanup).toMatchObject({
+      state: 'absent',
+      createdAt: 'current',
+      primaryError: expect.stringContaining(cause),
+      cleanupErrors: [],
+    });
+    if (phase !== 'cleanup') expect(cleanup.primaryError).toContain('SIGKILL');
+  },
+  10000,
+);

@@ -1,6 +1,5 @@
 // Host-only acceptance. Never attach to an account VM or accept a saved mount report.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -17,6 +16,7 @@ import {
 } from '../../packages/person-vm/dist/readonly-artifact.js';
 
 import {
+  benchmarkCommand,
   benchmarkEnvironment,
   benchmarkPlan,
   runBenchmarkVm,
@@ -80,9 +80,8 @@ const save = (file, data) =>
     typeof data === 'string' ? data : JSON.stringify(data, null, 2) + '\n',
     { flag: 'wx', mode: 0o600 },
   );
-const signal = new globalThis.AbortController().signal;
 const verify = createReadonlyVolumeResolver(root, probeDigest);
-const launch = await verify(profile, signal);
+const launch = await verify(profile, globalThis.AbortSignal.timeout(180_000));
 const mounts = readonlyArtifactMounts(undefined, undefined, undefined, launch);
 for (const disk of launch.readOnlyVolumes) {
   assert.equal(
@@ -99,52 +98,8 @@ const { selected, skipped } = benchmarkPlan(
 const checked = selected.map((skill) => skill.name);
 save('plan.json', { checked, skipped });
 const name = 'materials-qa-' + randomUUID();
-const cli = (...args) =>
-  execFileSync(msb, args, {
-    env,
-    encoding: 'utf8',
-    maxBuffer: 8 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-const guest = (...args) =>
-  cli('exec', name, '--no-stdin', '--no-tty', '--workdir', '/', '--', ...args);
-async function attest(phase) {
-  assert.deepEqual(await verify(profile, signal), launch);
-  const inspection = JSON.parse(cli('inspect', name, '--format', 'json'));
-  save(phase + '-inspect.json', inspection);
-  assertReadonlyArtifactInspection(
-    inspection,
-    name,
-    undefined,
-    true,
-    undefined,
-    undefined,
-    launch,
-  );
-  const proof = guest(
-    READONLY_GUEST_MOUNT_PROBE,
-    ...mounts.map((m) => m.guest),
-  );
-  save(phase + '-mounts.txt', proof);
-  assertReadonlyGuestMounts(proof, mounts);
-  const bootId = guest('/bin/cat', '/proc/sys/kernel/random/boot_id').trim();
-  assert.ok(bootId && inspection.created_at);
-  const identity = {
-    name,
-    createdAt: inspection.created_at,
-    bootId,
-    mountProofSha256: sha(proof),
-  };
-  save(phase + '-identity.json', identity);
-  return identity;
-}
-function stage(source, destination, expected) {
-  const digest = sha(readFileSync(source));
-  if (expected) assert.equal('sha256:' + digest, expected);
-  cli('cp', source, name + ':' + destination);
-  assert.equal(guest('/usr/bin/sha256sum', destination).split(' ')[0], digest);
-  return digest;
-}
+const execute = (signal, ...args) =>
+  benchmarkCommand(msb, env, signal, ...args);
 const args = mounts.flatMap((m) => {
   const flags = [
     'ro',
@@ -157,7 +112,7 @@ const args = mounts.flatMap((m) => {
 });
 const memory = profile.memoryMiB + 'M';
 const result = await runBenchmarkVm(
-  { name, imageRef, cli, save },
+  { name, imageRef, cli: execute, save },
   [
     '--memory',
     memory,
@@ -175,26 +130,83 @@ const result = await runBenchmarkVm(
     '/',
     ...args,
   ],
-  async (createdAt) => {
+  async (createdAt, signal) => {
+    const cli = (...args) => execute(signal, ...args);
+    const guest = (...args) =>
+      cli(
+        'exec',
+        name,
+        '--no-stdin',
+        '--no-tty',
+        '--workdir',
+        '/',
+        '--',
+        ...args,
+      );
+    async function attest(phase) {
+      assert.deepEqual(await verify(profile, signal), launch);
+      const inspection = JSON.parse(
+        await cli('inspect', name, '--format', 'json'),
+      );
+      save(phase + '-inspect.json', inspection);
+      assertReadonlyArtifactInspection(
+        inspection,
+        name,
+        undefined,
+        true,
+        undefined,
+        undefined,
+        launch,
+      );
+      const proof = await guest(
+        READONLY_GUEST_MOUNT_PROBE,
+        ...mounts.map((m) => m.guest),
+      );
+      save(phase + '-mounts.txt', proof);
+      assertReadonlyGuestMounts(proof, mounts);
+      const bootId = (
+        await guest('/bin/cat', '/proc/sys/kernel/random/boot_id')
+      ).trim();
+      assert.ok(bootId && inspection.created_at);
+      const identity = {
+        name,
+        createdAt: inspection.created_at,
+        bootId,
+        mountProofSha256: sha(proof),
+      };
+      save(phase + '-identity.json', identity);
+      return identity;
+    }
+    async function stage(source, destination, expected) {
+      const digest = sha(readFileSync(source));
+      if (expected) assert.equal('sha256:' + digest, expected);
+      await cli('cp', source, name + ':' + destination);
+      assert.equal(
+        (await guest('/usr/bin/sha256sum', destination)).split(' ')[0],
+        digest,
+      );
+      return digest;
+    }
+
     try {
       const before = await attest('before');
       assert.equal(before.createdAt, createdAt);
       const script = 'scripts/run-materials-phase1-arm64-benchmarks.sh';
-      guest('/bin/mkdir', '-p', '/tmp/scripts');
-      const runnerSha256 = stage(join(repo, script), '/tmp/' + script);
+      await guest('/bin/mkdir', '-p', '/tmp/scripts');
+      const runnerSha256 = await stage(join(repo, script), '/tmp/' + script);
       for (const skill of selected) {
         const path = skill.directory + '/scripts';
-        guest('/bin/mkdir', '-p', '/tmp/' + path);
+        await guest('/bin/mkdir', '-p', '/tmp/' + path);
         const resource = skill.resources.find(
           (r) => r.path === 'scripts/benchmark.py',
         );
-        stage(
+        await stage(
           join(repo, path, 'benchmark.py'),
           '/tmp/' + path + '/benchmark.py',
           resource.checksum,
         );
       }
-      const log = guest(
+      const log = await guest(
         '/bin/bash',
         '-c',
         'INSIDE_LINUX_ARM64=1 /bin/bash "$@" > /tmp/checks.log 2>&1; rc=$?; cat /tmp/checks.log; exit "$rc"',
@@ -208,7 +220,7 @@ const result = await runBenchmarkVm(
         log.split('\n').filter((line) => line.startsWith('CHECKED ')),
         checked.map((skill) => 'CHECKED ' + skill),
       );
-      guest(
+      await guest(
         '/bin/tar',
         'czf',
         '/tmp/results.tar.gz',
@@ -216,10 +228,16 @@ const result = await runBenchmarkVm(
         '/tmp/results',
         '.',
       );
-      cli('cp', name + ':/tmp/results.tar.gz', join(out, 'results.tar.gz'));
+      await cli(
+        'cp',
+        name + ':/tmp/results.tar.gz',
+        join(out, 'results.tar.gz'),
+      );
       const resultsSha256 = sha(readFileSync(join(out, 'results.tar.gz')));
       assert.equal(
-        guest('/usr/bin/sha256sum', '/tmp/results.tar.gz').split(' ')[0],
+        (await guest('/usr/bin/sha256sum', '/tmp/results.tar.gz')).split(
+          ' ',
+        )[0],
         resultsSha256,
       );
       const after = await attest('after');
@@ -242,7 +260,7 @@ const result = await runBenchmarkVm(
     } catch (error) {
       try {
         if (error.stdout) save('failed.log', error.stdout);
-        guest(
+        await guest(
           '/bin/tar',
           'czf',
           '/tmp/failed.tar.gz',
@@ -250,7 +268,11 @@ const result = await runBenchmarkVm(
           '/tmp/results',
           '.',
         );
-        cli('cp', name + ':/tmp/failed.tar.gz', join(out, 'failed.tar.gz'));
+        await cli(
+          'cp',
+          name + ':/tmp/failed.tar.gz',
+          join(out, 'failed.tar.gz'),
+        );
       } catch {
         /* A preflight failure may have no numerical outputs. */
       }

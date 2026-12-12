@@ -17,6 +17,8 @@ SKIP_UNMOUNTED_SOLVERS=1 node --experimental-strip-types scripts/person-vm-image
 
 仅在明确允许跳过本版待挂载求解器时设置上面的跳过变量。Host 先按封签卷和技能的环境、数据依赖决定本次清单。缺少已声明的 pending 依赖时，允许跳过才记入跳过清单，否则中止。未选中的脚本不传入 Guest。Host 复用正式卷解析器验裸盘和探针，创建独立断网测试 VM。运行前后核对相同启动身份、实际 msb 配置及 Guest 块设备、挂点与标志，取回并比对结果包摘要，确认本轮实例已释放后才签发总回执并输出 `PASS`。保留 `launch.json`、`plan.json`、`attempt.json`、`cleanup.json`、两组 inspect、mounts 与 identity、`guest.log`、`results.tar.gz` 和 `receipt.json`，分列 7 项通过与 3 项 `SKIP`。目录含 Host 路径，仅限 QA 私存。只清理本次新建的 VM，保留首败。若清理报错，核对该 QA 配置下本次实例名称、镜像与创建时间，确认状态后才能处理残留。不得依据名称前缀批量删除。此步骤不证明生产账号切换或留存盘重建。
 
+Host 为离线验盘及后续创建与计算分别预留 180 秒。收到 SIGINT、SIGTERM 或计算超时会终止并等待在途命令退出，随后独立核对本轮实例。回收最多三次查状态、一次停止和一次删除，每条命令独立限时 12 秒。中断、超时或回收出错均拒绝签发成功回执。查看 `cleanup.json` 的首败、清理错误、末态与最后确认状态。若断电、进程被强杀或末态不明，保留原 QA 目录，通过 `attempt.json`、原配置和创建证据核对实例身份后再由当班人员处理。整个过程中请独占 QA 登记目录，不移动目录或替换配置。
+
 Guest 的 `scripts/run-materials-phase1-arm64-benchmarks.sh` 仅对 Host 指定的项目输出 `CHECKED`，独立运行不能取得挂盘通过凭据。仅用本版正式路径，缺必需输入、错误字体、无效显式求解器或任一检查失败即拒绝。ASE 和 pymatgen 使用解析晶体夹具。XRD 仅覆盖 GSAS-II 核心导入、矿物实谱寻峰和 SciPy 合成谱拟合，未执行 MAT18 求解。真实精修须另备同一实测谱的仪器参数和相结构并回读 GSAS-II 工程、收敛与残差证据。EIS 保留同谱双权重对照。回执用 `validityMethod` 区分 Lin-KK 与 RC 测量模型替代检验，对应 `linKKWithin2Pct` 或 `rcFallbackWithin2Pct`，两者均要求最大相对残差严格小于 2%。每份通过的 `checks/receipt.json` 记录 `chartFont`，回读 `manifest.json` 核对转换后的 SVG 字形与文件摘要。
 
 ## 技能矩阵（10 条覆盖高频材料科研闭环）

@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import process from 'node:process';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { hostEnvironment } from '../../packages/person-vm/dist/process.js';
@@ -61,82 +63,145 @@ export function benchmarkPlan(manifest, launch, allowSkip) {
   return { selected, skipped };
 }
 
-// Record the random name before create, even if the CLI later loses its reply.
-// A stop/rm failure must not mask the original failure or publish success.
+// Match profile-transport's kill-and-join behavior. Unlike runCommand, keep
+// the numerical output, original exit code and CLI diagnostics on failure.
+export function benchmarkCommand(executable, env, signal, ...args) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      executable,
+      args,
+      {
+        env,
+        encoding: 'utf8',
+        maxBuffer: 8 * 1024 * 1024,
+        killSignal: 'SIGKILL',
+      },
+      (error, stdout, stderr) => {
+        signal.removeEventListener('abort', abort);
+        if (stderr) process.stderr.write(stderr);
+        if (!error && !signal.aborted) return resolve(stdout);
+        const reason = signal.aborted
+          ? signal.reason.name + ': ' + signal.reason.message
+          : error.message;
+        const exit = error?.signal ?? error?.code;
+        reject(
+          Object.assign(
+            new Error(
+              'msb ' +
+                args[0] +
+                (exit != null ? ' (' + exit + ')' : '') +
+                ': ' +
+                reason,
+              { cause: error },
+            ),
+            { stdout },
+          ),
+        );
+      },
+    );
+    // Resolve only on the execFile completion callback, never on abort.
+    const abort = () => {
+      child.kill('SIGKILL');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+    child.stdin?.end();
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+  });
+}
+
 export async function runBenchmarkVm(
-  { name, imageRef, cli, save },
+  { name, imageRef, cli, save, timeoutMs = 180_000, cleanupMs = 12_000 },
   createArgs,
   run,
 ) {
-  let createdAt;
-  const status = () => {
-    const rows = JSON.parse(cli('list', '--format', 'json')).filter(
-      (row) => row.name === name,
-    );
-    if (!rows.length) return 'absent';
-    assert.equal(rows.length, 1);
-    const row = rows[0];
-    assert.equal(row.image, imageRef);
-    assert(row.created_at && row.status && row.status !== 'absent');
-    createdAt ??= row.created_at;
-    assert.equal(row.created_at, createdAt, 'Benchmark VM identity changed');
-    return row.status;
-  };
-  assert.equal(status(), 'absent');
-  save('attempt.json', { name, imageRef });
-  const failures = [];
-  let result;
+  const cancelled = new globalThis.AbortController();
+  const interrupt = (kind) => cancelled.abort(Error('Received ' + kind));
+  const signal = globalThis.AbortSignal.any([
+    cancelled.signal,
+    globalThis.AbortSignal.timeout(timeoutMs),
+  ]);
+  const signals = ['SIGTERM', 'SIGINT'];
+  for (const kind of signals) process.on(kind, interrupt);
   try {
-    cli('create', imageRef, '--name', name, ...createArgs);
-    assert.equal(status(), 'Running');
-    result = await run(createdAt);
-  } catch (error) {
-    failures.push(error);
-  }
-  const cleanupErrors = [];
-  let state;
-  const refresh = () => {
-    state = 'unconfirmed';
-    state = status();
-  };
-  try {
-    refresh();
-    if (state === 'Running') {
-      try {
-        cli('stop', name);
-      } catch (error) {
-        cleanupErrors.push(error);
-      }
-      refresh();
+    let createdAt;
+    let lastConfirmedState;
+    const status = async (active) => {
+      const rows = JSON.parse(
+        await cli(active, 'list', '--format', 'json'),
+      ).filter((row) => row.name === name);
+      if (!rows.length) return 'absent';
+      assert.equal(rows.length, 1);
+      const row = rows[0];
+      assert.equal(row.image, imageRef);
+      assert(row.created_at && row.status && row.status !== 'absent');
+      createdAt ??= row.created_at;
+      assert.equal(row.created_at, createdAt, 'Benchmark VM identity changed');
+      lastConfirmedState = row.status;
+      return row.status;
+    };
+    assert.equal(await status(signal), 'absent');
+    signal.throwIfAborted();
+    save('attempt.json', { name, imageRef });
+    const failures = [];
+    let result;
+    try {
+      await cli(signal, 'create', imageRef, '--name', name, ...createArgs);
+      assert.equal(await status(signal), 'Running');
+      result = await run(createdAt, signal);
+      signal.throwIfAborted();
+    } catch (error) {
+      failures.push(error);
     }
-    if (['Created', 'Stopped', 'Crashed'].includes(state)) {
-      try {
-        cli('rm', name);
-      } catch (error) {
-        cleanupErrors.push(error);
+    // Up to three identity reads, one stop and one removal. A stuck command
+    // cannot consume the next check's budget or reuse the cancelled signal.
+    const cleanupErrors = [];
+    const deadline = () => globalThis.AbortSignal.timeout(cleanupMs);
+    let state = 'unconfirmed';
+    try {
+      state = await status(deadline());
+      for (const [op, allowed] of [
+        ['stop', ['Running']],
+        ['rm', ['Created', 'Stopped', 'Crashed']],
+      ]) {
+        if (!allowed.includes(state)) continue;
+        try {
+          await cli(deadline(), op, name);
+        } catch (error) {
+          cleanupErrors.push(error);
+        }
+        state = 'unconfirmed';
+        state = await status(deadline());
       }
-      refresh();
+      assert.equal(state, 'absent', 'Benchmark VM cleanup incomplete: ' + name);
+    } catch (error) {
+      cleanupErrors.push(error);
     }
-    assert.equal(state, 'absent', 'Benchmark VM cleanup incomplete: ' + name);
-  } catch (error) {
-    cleanupErrors.push(error);
+    if (!failures.length && cancelled.signal.aborted)
+      failures.push(cancelled.signal.reason);
+    try {
+      save('cleanup.json', {
+        name,
+        imageRef,
+        createdAt,
+        state,
+        lastConfirmedState,
+        interruption: cancelled.signal.reason?.message,
+        primaryError: failures[0]?.message ?? null,
+        cleanupErrors: cleanupErrors.map((error) => error.message),
+      });
+    } catch (error) {
+      cleanupErrors.push(error);
+    }
+    if (failures.length || cleanupErrors.length)
+      throw new AggregateError(
+        [...failures, ...cleanupErrors],
+        'Benchmark or cleanup failed: ' + name,
+      );
+    return result;
+  } finally {
+    for (const kind of signals) process.removeListener(kind, interrupt);
   }
-  try {
-    save('cleanup.json', {
-      name,
-      imageRef,
-      createdAt,
-      state,
-      primaryError: failures[0]?.message ?? null,
-      cleanupErrors: cleanupErrors.map((error) => error.message),
-    });
-  } catch (error) {
-    cleanupErrors.push(error);
-  }
-  if (failures.length || cleanupErrors.length)
-    throw new AggregateError(
-      [...failures, ...cleanupErrors],
-      'Benchmark or cleanup failed: ' + name,
-    );
-  return result;
 }
