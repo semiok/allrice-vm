@@ -32,6 +32,7 @@ import {
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
+import { lockEmployeeMemoryOrder } from '../../../../packages/database/src/employee-memory-management.ts';
 import { checkMemoryReceipt } from '../../../../packages/database/src/employee-memory-receipt.ts';
 import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import { memoryPairDigest } from '../../../../packages/database/src/workspace/employee-memory-primitives.ts';
@@ -226,8 +227,22 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         );
       });
       const signal = AbortSignal.timeout(35_000);
+      // Next.js imports belong to the Web project's bundler typecheck.
       const fixture = '../../../web/test/native-memory-receipt-http.fixture.ts';
-      const { startReceiptServer } = await import(fixture);
+      const {
+        startReceiptServer,
+      }: {
+        startReceiptServer(): Promise<{
+          check(
+            session: typeof login,
+            organizationId: string,
+            workspaceId: string,
+            instanceId: string,
+            reference: string,
+          ): Promise<{ status: number; body: unknown }>;
+          close(): Promise<void>;
+        }>;
+      } = await import(fixture);
       const http = await startReceiptServer();
       cleanup.push(http.close);
       async function webReceipt(
@@ -250,6 +265,52 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
       }
       const unknown = { status: 200, body: { status: 'unknown' } };
       const host = createNativeEmployeeMemoryHost();
+      // Queue a real writer followed by the Web reader on the same serial
+      // point. Both have already preflighted the absent operation. No sleeps
+      // or synthetic event/operation rows determine the outcome.
+      async function raceReceipt(
+        ref: string,
+        ...request: Parameters<typeof host.remember>
+      ) {
+        let writing: ReturnType<typeof host.remember> | undefined;
+        let reading: ReturnType<typeof webReceipt> | undefined;
+        try {
+          await db.begin(async (tx) => {
+            await lockEmployeeMemoryOrder(tx, {
+              organizationId: f.org,
+              workspaceId: f.workspace,
+              ownerId: f.user,
+              instanceId: employee.id,
+              employeeId: f.employee,
+            });
+            const waiting = (n: number) =>
+              vi.waitFor(
+                async () => {
+                  const [row] = await tx<{ count: number }[]>`
+                select count(*)::int as count from pg_locks blocker join pg_locks waiter
+                  using (locktype, database, classid, objid, objsubid)
+                where blocker.pid=pg_backend_pid() and blocker.locktype='advisory'
+                  and blocker.granted and not waiter.granted`;
+                  expect(row?.count).toBe(n);
+                },
+                { timeout: 2500, interval: 20 },
+              );
+            writing = host.remember(...request);
+            void writing.catch(() => {});
+            await waiting(1);
+            reading = webReceipt(ref);
+            void reading.catch(() => {});
+            await waiting(2);
+          });
+          expect(await reading).toEqual({
+            status: 200,
+            body: { status: 'applied', current: true },
+          });
+          return await writing!;
+        } finally {
+          await Promise.allSettled([writing, reading]);
+        }
+      }
       const publication: MemoryHostPublication = host;
       const selected = selectNativeMemoryConfiguration(
         createProductionNativeMemorySource(),
@@ -846,20 +907,18 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
                     !unknownWrite
                   ) {
                     // The real tool event is durable but there is no operation yet.
-                    await expect
-                      .soft(
-                        checkMemoryReceipt(
-                          context,
-                          {
-                            workspaceId: f.workspace,
-                            instanceId: employee.id,
-                            reference: ref,
-                          },
-                          signal,
-                        ),
-                      )
-                      .resolves.toEqual({ status: 'unknown' });
-                    expect.soft(await webReceipt(ref)).toEqual(unknown);
+                    await expect(
+                      checkMemoryReceipt(
+                        context,
+                        {
+                          workspaceId: f.workspace,
+                          instanceId: employee.id,
+                          reference: ref,
+                        },
+                        signal,
+                      ),
+                    ).resolves.toEqual({ status: 'unknown' });
+                    expect(await webReceipt(ref)).toEqual(unknown);
                   }
                   const toolActions = unknownWrite
                     ? {
@@ -872,6 +931,8 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
                           async remember(
                             ...request: Parameters<typeof host.remember>
                           ) {
+                            if (delivery === 'host unknown')
+                              return raceReceipt(ref, ...request);
                             const trace = await traceMemory(db);
                             return trace
                               .measure('rc2-write', 1, () =>
@@ -1033,18 +1094,29 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
       ).resolves.toEqual({ status: 'applied', current: true });
       expect(otherRemembered.value).toBeNull();
       if (delivery === 'host unknown') {
-        expect
-          .soft(await webReceipt(ref))
-          .toEqual({ status: 200, body: { status: 'applied', current: true } });
-        expect
-          .soft(await webReceipt(otherRef))
-          .toEqual({
-            status: 200,
-            body: { status: 'no_change', current: true },
-          });
-        expect.soft(await webReceipt(readRef)).toEqual(unknown);
-        expect.soft(await webReceipt(ref, peer.assignment)).toEqual(unknown);
-        expect.soft(await webReceipt(randomUUID())).toEqual(unknown);
+        expect(await webReceipt(ref)).toEqual({
+          status: 200,
+          body: { status: 'applied', current: true },
+        });
+        expect(await webReceipt(otherRef)).toEqual({
+          status: 200,
+          body: { status: 'no_change', current: true },
+        });
+        expect(await webReceipt(readRef)).toEqual(unknown);
+        expect(await webReceipt(ref, peer.assignment)).toEqual(unknown);
+        expect(await webReceipt(randomUUID())).toEqual(unknown);
+        seal.mockRestore();
+        try {
+          await expect(
+            host.reconcileRemember(
+              context,
+              { ...target(ref), b: run.runId },
+              signal,
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+        } finally {
+          seal = sealWorker();
+        }
       }
       // The second dispatch is a committed no_change. Even when the model
       // retries with a new call ID the Guest must not dispatch a third write.
@@ -1763,6 +1835,13 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         expect(await webReceipt(otherRef, employee.id, newLogin)).toEqual({
           status: 200,
           body: { status: 'no_change', current: false },
+        });
+        await db`update allrice_memories set expires_at=clock_timestamp() where id=${pending!.id}`;
+        expect(await webReceipt(ref, employee.id, newLogin)).toEqual(unknown);
+        await db`update allrice_memories set expires_at=null where id=${pending!.id}`;
+        expect(await webReceipt(ref, employee.id, newLogin)).toEqual({
+          status: 200,
+          body: { status: 'applied', current: false },
         });
         await db`update allrice_chat_sessions set archived_at=now() where id=${primary.id}`;
         expect(await webReceipt(ref, employee.id, newLogin)).toEqual(unknown);
