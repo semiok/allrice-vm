@@ -115,6 +115,10 @@ function EmployeeDetailsReader(
   },
 ) {
   const queryScope = useOptionalWorkbenchQueryScope();
+  const evictDetails = useCallback(() => {
+    if (queryScope && !queryScope.signal.aborted)
+      void queryScope.evict('employee-details').catch(() => {});
+  }, [queryScope]);
   const skills = useEmployeeSkillsHostView();
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<
@@ -746,6 +750,7 @@ function EmployeeDetailsReader(
                       headers={props.headers}
                       name={data.profile.name}
                       signal={queryScope?.signal}
+                      onAccessLost={evictDetails}
                       onAuthenticationRequired={props.onAuthenticationRequired}
                     />
                   )

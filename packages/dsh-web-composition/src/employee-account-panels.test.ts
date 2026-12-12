@@ -74,25 +74,9 @@ function fixture(options?: { withQueryHub?: boolean }) {
   let view: EmployeeAccountActiveRoot | null = null;
   let scope = new AbortController();
   let employees = [firstEmployee, secondEmployee];
-  let memoryStatus = 500;
   const memoryReads = vi.fn<
     (input: string, init?: RequestInit) => Promise<Response>
-  >(async (input) => {
-    if (!String(input).startsWith('/api/v1/memories/manage?'))
-      return new Response(null, { status: 500 });
-    const query = new URL(input, 'http://example.test').searchParams;
-    const current = query.get('instanceId');
-    return memoryStatus === 200
-      ? Response.json({
-          schemaVersion: 2,
-          workspaceId,
-          instanceId: current,
-          counts: { active: 0, pending: 0, maxActive: 100 },
-          active: [],
-          pending: [],
-        })
-      : new Response(null, { status: memoryStatus });
-  });
+  >(async () => new Response(null, { status: 500 }));
   vi.stubGlobal('window', new EventTarget());
   vi.stubGlobal('fetch', memoryReads);
   const ctx = {
@@ -172,18 +156,9 @@ function fixture(options?: { withQueryHub?: boolean }) {
       employees = current;
       directory.forEach((listener) => listener());
     },
-    serveMemory(status: number) {
-      memoryStatus = status;
-    },
     memoryReads: () =>
       memoryReads.mock.calls.filter(([path]) =>
-        path.startsWith('/api/v1/memories/manage?'),
-      ),
-    createKeys: () =>
-      memoryReads.mock.calls.flatMap(([path, options]) =>
-        path === '/api/v1/memories' && typeof options?.body === 'string'
-          ? [JSON.parse(options.body).idempotencyKey as string]
-          : [],
+        path.startsWith('/api/v1/memories'),
       ),
     queryDocument,
     confirmLogout,
@@ -263,7 +238,6 @@ it('increments filesUnread on allrice:workbench-files-changed after prior read a
 it('never re-fetches memories when openEmployeeScope is denied for an active or unopened employee (P1-A)', async () => {
   const f = fixture({ withQueryHub: true });
   try {
-    f.serveMemory(200);
     f.open(firstEmployee, id(11));
     for (const employeeInstanceId of [firstEmployee, secondEmployee]) {
       f.queryDocument!.denyScope('employee', {

@@ -138,14 +138,17 @@ suite('U1 employee details personal-memory entry', () => {
     page.setDefaultTimeout(5500);
     const reads: string[] = [];
     const clears: Array<{ check: boolean; key: string; version: string }> = [];
-    let deny = false;
+    let deny = 0,
+      detailsReads = 0;
     await page.route('**/api/**', async (route) => {
       const request = route.request(),
         url = new URL(request.url()),
         path = url.pathname;
       if (path.endsWith('/content')) {
         const details = detailsFor(path.split('/').at(-2)!);
-        if (mode === 'disabled') details.profile.canManageMemory = false;
+        detailsReads++;
+        if (deny || mode === 'disabled')
+          details.profile.canManageMemory = false;
         if (mode === 'shared') {
           details.profile.canMaintainPersonal = false;
           details.profile.personalFields = [];
@@ -189,7 +192,7 @@ suite('U1 employee details personal-memory entry', () => {
       }
       const target = url.searchParams.get('instanceId')!;
       reads.push(target);
-      if (deny) return route.fulfill(json({}, 403));
+      if (deny) return route.fulfill(json({}, deny));
       const list = memoryPage(target, 1, 0);
       list.active[0]!.summary = target === id(7) ? '周报偏好' : '另一员工';
       list.active[0]!.resident = false;
@@ -207,8 +210,9 @@ suite('U1 employee details personal-memory entry', () => {
       reads,
       button,
       clears,
-      deny: () => {
-        deny = true;
+      detailsReads: () => detailsReads,
+      deny: (status = 403) => {
+        deny = status;
       },
     };
   }
@@ -289,6 +293,72 @@ suite('U1 employee details personal-memory entry', () => {
       }
     },
   );
+  it.each([403, 404])(
+    'evicts cached employee details after memory access is lost (%d)',
+    async (status) => {
+      const { page, button, detailsReads, deny } = await fixture(390);
+      try {
+        const reopen = async () => {
+          await page.keyboard.press('Escape');
+          await page.getByRole('dialog').waitFor({ state: 'detached' });
+          await page.locator('#reopen').click();
+          await page.getByText('Rice', { exact: true }).first().waitFor();
+        };
+        await button('员工记忆').waitFor();
+        await reopen();
+        await button('员工记忆').click();
+        await button('编辑 周报偏好').waitFor();
+        expect(detailsReads()).toBe(1);
+        deny(status);
+        await page.evaluate(() =>
+          window.dispatchEvent(new Event('allrice:memory-changed')),
+        );
+        await page
+          .getByRole('dialog', { name: '员工记忆' })
+          .waitFor({ state: 'detached' });
+        await reopen();
+        expect(detailsReads()).toBe(2);
+        expect(await button('员工记忆').count()).toBe(0);
+      } finally {
+        await page.close();
+      }
+    },
+    20000,
+  );
+  it('refreshes only the selected employee on a scoped change', async () => {
+    const { page, button, reads } = await fixture(390);
+    try {
+      await button('员工记忆').click();
+      await button('编辑 周报偏好').waitFor();
+      const current = {
+        workspaceId: id(4),
+        instanceId: id(7),
+        scopeId: [id(3), id(4), id(5)].join('/'),
+      };
+      const dispatch = (detail: typeof current) =>
+        page.evaluate(async (detail) => {
+          window.dispatchEvent(
+            new CustomEvent('allrice:memory-changed', { detail }),
+          );
+          await new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          );
+        }, detail);
+      for (const changed of [
+        { workspaceId: id(14) },
+        { instanceId: id(17) },
+        { scopeId: 'another-login' },
+      ]) {
+        await dispatch({ ...current, ...changed });
+      }
+      expect(reads).toEqual([id(7)]);
+      await dispatch(current);
+      await expect.poll(() => reads.length).toBe(2);
+      expect(reads).toEqual([id(7), id(7)]);
+    } finally {
+      await page.close();
+    }
+  }, 15000);
   it('retires the former selection and clears open private data on denial', async () => {
     const { page, button, reads, deny } = await fixture(390);
     try {

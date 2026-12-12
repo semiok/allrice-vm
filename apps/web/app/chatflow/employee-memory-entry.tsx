@@ -42,6 +42,7 @@ type Props = MemoryTarget & {
   name: string;
   signal?: AbortSignal;
   onAuthenticationRequired?: () => void;
+  onAccessLost?: () => void;
 };
 type Draft = {
   row: EmployeeMemoryRecord | null;
@@ -125,7 +126,15 @@ function EmployeeMemoryManager(
       readSource: personalEmployeeMemorySourceReader(props.headers),
     }),
   );
-  const { revoke, onAuthenticationRequired, close } = props;
+  const {
+    revoke,
+    onAuthenticationRequired,
+    onAccessLost,
+    close,
+    workspaceId,
+    instanceId,
+    scopeId,
+  } = props;
   const detailRead = useRef<AbortController | null>(null);
   const back = useRef(close);
   const onBack = useCallback(() => back.current(), []);
@@ -136,10 +145,11 @@ function EmployeeMemoryManager(
   const loseAccess = useCallback(
     (cause: MemoryAccessLost) => {
       lifetime.abort();
+      onAccessLost?.();
       revoke();
       if (cause.status === 401) onAuthenticationRequired?.();
     },
-    [lifetime, revoke, onAuthenticationRequired],
+    [lifetime, revoke, onAuthenticationRequired, onAccessLost],
   );
   const readSource = useCallback<MemorySourceRead>(
     async (row, signal) => {
@@ -182,7 +192,16 @@ function EmployeeMemoryManager(
   });
   useEffect(() => {
     mounted.current = true;
-    const changed = () => refresh();
+    const changed = (event: Event) => {
+      const detail = (event as CustomEvent<Partial<MemoryTarget>>).detail;
+      if (
+        detail == null ||
+        (detail.workspaceId === workspaceId &&
+          detail.instanceId === instanceId &&
+          (detail.scopeId === undefined || detail.scopeId === scopeId))
+      )
+        refresh();
+    };
     window.addEventListener('allrice:memory-changed', changed);
     return () => {
       window.removeEventListener('allrice:memory-changed', changed);
@@ -192,7 +211,7 @@ function EmployeeMemoryManager(
         if (!mounted.current) lifetime.abort();
       });
     };
-  }, [lifetime, refresh]);
+  }, [lifetime, refresh, workspaceId, instanceId, scopeId]);
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
