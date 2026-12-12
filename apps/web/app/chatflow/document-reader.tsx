@@ -46,6 +46,7 @@ import { DocumentToolbarButton } from './document-preview-controls';
 
 function DocumentIdentity({ title, id }: { title: string; id?: string }) {
   const identity = useRef<HTMLDivElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
   const [clipped, setClipped] = useState(false);
   const [open, setOpen] = useState(false);
 
@@ -61,6 +62,28 @@ function DocumentIdentity({ title, id }: { title: string; id?: string }) {
     observer.observe(label, { attributeFilter: ['data-path-clipped'] });
     return () => observer.disconnect();
   }, [id]);
+
+  function returnFocus() {
+    // An explicit Dialog target must respect focus already moved elsewhere.
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialog.current?.contains(active))
+      return false;
+
+    // Rotation can make PathLabel fit. The download control follows it in
+    // this file's toolbar and remains available without adding a tab stop.
+    const toolbar = identity.current?.closest('header');
+    const target = toolbar?.querySelector<HTMLElement>(
+      '[data-path-label][data-path-clipped][tabindex="0"], [aria-label="下载"]',
+    );
+    return target &&
+      target.tabIndex >= 0 &&
+      !target.matches(':disabled') &&
+      !target.closest('[inert], [hidden]') &&
+      target.getClientRects().length &&
+      getComputedStyle(target).visibility === 'visible'
+      ? target
+      : false;
+  }
 
   const reveal = !!id && clipped;
   return (
@@ -85,14 +108,7 @@ function DocumentIdentity({ title, id }: { title: string; id?: string }) {
       />
       {id && (
         <Dialog open={open} onOpenChange={setOpen}>
-          <DialogContent
-            size="compact"
-            finalFocus={() =>
-              identity.current?.querySelector<HTMLElement>(
-                '[data-path-label]',
-              ) ?? false
-            }
-          >
+          <DialogContent ref={dialog} size="compact" finalFocus={returnFocus}>
             <DialogHeader>
               <DialogTitle>文件名</DialogTitle>
             </DialogHeader>

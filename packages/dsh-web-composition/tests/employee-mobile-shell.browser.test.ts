@@ -490,8 +490,24 @@ suite('mobile employee shell in the installed native profile', () => {
           for (const keyboard of [false, true]) {
             if (keyboard) {
               await back.focus();
+              // A masked label can report a solid outline while painting none.
+              // Compare the empty strip immediately below the filename row.
+              const clip = await path.evaluate((n) => {
+                const row = n.parentElement!.getBoundingClientRect();
+                return {
+                  x: Math.floor(row.left + row.width / 2),
+                  y: Math.ceil(row.bottom),
+                  width: 32,
+                  height: 4,
+                };
+              });
+              const unfocused = await page.screenshot({ clip });
               await page.keyboard.press('Tab');
               expect(await active()).toBe(true);
+              expect((await page.screenshot({ clip })).equals(unfocused)).toBe(
+                false,
+              );
+              await shots(state + '-focus');
               await page.keyboard.press('Enter');
             } else if (touch) await path.tap();
             else await path.click();
@@ -526,6 +542,50 @@ suite('mobile employee shell in the installed native profile', () => {
           await back.click();
           await toolbar.waitFor({ state: 'hidden' });
           await row.waitFor();
+          if (touch) {
+            // The existing annual report fits in landscape only.
+            const report = data.catalog.references[3]!.fileName;
+            await right
+              .getByText(report, { exact: true })
+              .filter({ visible: true })
+              .click();
+            await right
+              .getByText(/第 1 条\u3000核对销售明细/)
+              .first()
+              .waitFor();
+            const beforeResize = requests.length;
+            for (const escape of [true, false]) {
+              await path.waitFor();
+              if (escape) await path.press('Space');
+              else await path.tap();
+              await reachable(dialog.getByText(report, { exact: true }));
+              await page.setViewportSize({ width: 740, height: 390 });
+              const fitted = toolbar.locator(
+                '[data-path-label]:not([data-path-clipped]):not([tabindex])',
+              );
+              await fitted.waitFor();
+              expect(await fitted.getAttribute('role')).toBeNull();
+              if (escape) await page.keyboard.press('Escape');
+              else await dialog.getByRole('button', { name: '关闭' }).tap();
+              await dialog.waitFor({ state: 'hidden' });
+              await settle();
+              expect(
+                await download.evaluate((n) => n === document.activeElement),
+              ).toBe(true);
+              await page.keyboard.press('Tab');
+              expect(
+                await toolbar.evaluate(
+                  (n) =>
+                    n.contains(document.activeElement) &&
+                    document.activeElement?.getAttribute('aria-label'),
+                ),
+              ).toBe(state === 'materials' ? '复制链接' : '收藏');
+              expect(requests.slice(beforeResize)).toEqual([]);
+              await page.setViewportSize({ width, height });
+            }
+            await back.click();
+            await toolbar.waitFor({ state: 'hidden' });
+          }
           await close();
         }
         if (!mobile) {

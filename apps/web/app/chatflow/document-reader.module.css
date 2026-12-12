@@ -141,7 +141,11 @@
 .deliveryToolbar .download:active {
   background: var(--dsw-alias-interactive-bg-active);
 }
-.toolbar .name:focus-visible,
+/* PathLabel masks its own outline along with the filename. */
+.deliveryToolbar .identity:has(.name:focus-visible) .name {
+  outline: none;
+}
+.deliveryToolbar :is(.identity:has(.name:focus-visible)),
 .toolbar a:focus-visible,
 .toolbar button:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid
