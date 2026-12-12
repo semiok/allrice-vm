@@ -915,6 +915,126 @@ suite('installed employee topbar and native Start', () => {
     }
   }
 
+  const mainContent = () =>
+    page.locator(`[data-conversation-session="${session}"]`);
+  const mainScroll = () =>
+    mainContent().locator(':scope > [data-conversation-scroll]');
+  const proxy = () => page.locator('[data-scroll-to-bottom]');
+  const nativeTail = (scroll: Locator) =>
+    scroll.locator('button[aria-label="回到底部"]');
+  async function scrollAway(scroll: Locator) {
+    const flow = scroll.locator(
+      '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])',
+    );
+    await flow.evaluate((node) => {
+      const spacer = document.createElement('div');
+      spacer.style.cssText = 'height:2600px;flex:none';
+      node.append(spacer);
+    });
+    await settle(page);
+    await scroll.evaluate((node) => {
+      node.scrollTop = 300;
+      node.dispatchEvent(new Event('scroll'));
+    });
+    await nativeTail(scroll).waitFor({ state: 'attached' });
+  }
+
+  it('keeps the embedded native tail independent of the main chat and hero', async () => {
+    await catalog().click();
+    await page
+      .getByRole('tree', { name: '子智能体会话' })
+      .getByRole('button', { name: /在侧边栏打开/ })
+      .click();
+    const side = right().locator(
+      '[data-sidebar-chat] [data-conversation-scroll]',
+    );
+    await side.getByText('请独立核对三条销售记录。', { exact: true }).waitFor();
+    await scrollAway(side);
+    await scrollAway(mainScroll());
+    await proxy().waitFor();
+    expect(await nativeTail(mainScroll()).isVisible()).toBe(false);
+    await reachable(nativeTail(side), '侧栏原生回底');
+    await proxy().click();
+    await mainScroll().locator('[data-chat-following-tail]').waitFor();
+    await proxy().waitFor({ state: 'hidden' });
+    expect(await side.locator('[data-chat-following-tail]').count()).toBe(0);
+
+    // Isolate the phase transition without closing the live child tab.
+    await mainContent().evaluate((node) =>
+      node.setAttribute('data-content-phase', 'hero'),
+    );
+    await settle(page);
+    expect(await proxy().isVisible()).toBe(false);
+    await nativeTail(side).click();
+    await side.locator('[data-chat-following-tail]').waitFor();
+    expect(runtimeErrors).toEqual([]);
+  });
+
+  it('rebinds the main native tail after conversation.view replaces the chat frame', async () => {
+    await command('addAlternateView');
+    const tabs = page.locator('[data-conversation-tabs]');
+    const alternate = tabs.getByRole('tab', { name: '测试视图' });
+    await alternate.waitFor();
+    await scrollAway(mainScroll());
+    await proxy().waitFor();
+    const previous = await nativeTail(mainScroll()).elementHandle();
+    const outlet = await mainScroll()
+      .locator('[data-slot="conversation.view"]')
+      .elementHandle();
+    await alternate.click();
+    await mainScroll().getByText('另一页内容', { exact: true }).waitFor();
+    expect(
+      await outlet.evaluate((node) => node.isConnected && node.textContent),
+    ).toBe('另一页内容');
+    await proxy().waitFor({ state: 'hidden' });
+    expect(
+      await previous.evaluate(
+        (node) => node.isConnected || node.hasAttribute('data-ar-tail-proxied'),
+      ),
+    ).toBe(false);
+    await tabs.getByRole('tab', { name: '对话', exact: true }).click();
+    await scrollAway(mainScroll());
+    await proxy().waitFor();
+    expect(
+      await page.getByRole('button', { name: '回到底部', exact: true }).count(),
+    ).toBe(1);
+    await proxy().click();
+    await mainScroll().locator('[data-chat-following-tail]').waitFor();
+    expect(runtimeErrors).toEqual([]);
+  });
+
+  it('leaves nested actions and the native tail without a usable composer anchor visible', async () => {
+    const scroll = mainScroll();
+    await scroll
+      .locator('[data-chat-flow]')
+      .first()
+      .evaluate((flow) => {
+        const group = document.createElement('div');
+        group.innerHTML =
+          '<div><div><div data-chat-flow></div></div></div><div><button type="button" aria-label="分组操作">分组操作</button></div>';
+        flow.append(group);
+      });
+    const nested = scroll.getByRole('button', { name: '分组操作' });
+    await scrollAway(scroll);
+    await proxy().waitFor();
+    expect(await nested.isVisible()).toBe(true);
+    expect(await nativeTail(scroll).isVisible()).toBe(false);
+    const seat = scroll.locator(':scope > [data-composer-seat]');
+    await seat.evaluate((node) => {
+      node.style.display = 'none';
+    });
+    await proxy().waitFor({ state: 'hidden' });
+    await nativeTail(scroll).waitFor();
+    await seat.evaluate((node) => {
+      node.style.removeProperty('display');
+    });
+    await proxy().waitFor();
+    await proxy().click();
+    await scroll.locator('[data-chat-following-tail]').waitFor();
+    expect(await nested.isVisible()).toBe(true);
+    expect(runtimeErrors).toEqual([]);
+  });
+
   it('cancels pending native history before loadThrough settles and resumes tail following', async () => {
     await command('renameSession', shortTitle);
     const active = page.locator(

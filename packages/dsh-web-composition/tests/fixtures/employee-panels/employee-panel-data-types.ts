@@ -37,6 +37,8 @@ export interface PanelDataFixture {
   ): void;
   finishPreview(): void;
   setLegacyPanel(enabled: boolean): void;
+  openPublicationScope(hosted: boolean): void;
+  denyPublicationScope(): void;
   holdPublication(): void;
   finishPublication(): void;
   finishReceipt(): void;

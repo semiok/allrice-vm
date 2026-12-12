@@ -144,8 +144,10 @@ export function nativeStartCorner(
 
 const SCROLL_TO_BOTTOM_GAP_PX = 12;
 const SCROLL_TO_BOTTOM_SIZE_PX = 36;
-const nativeTailAction =
-  'div:has(> div > [data-chat-flow]) + div > button[type="button"][aria-label]:only-child';
+const mainConversation =
+  '[data-phase] > [data-conversation-content]:not([data-sidebar-right-panel] *, [data-conversation-content] *)';
+const outerFlow = '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])';
+const nativeTailAction = `div:has(> div > ${outerFlow}) + div > button[type="button"][aria-label]:only-child`;
 
 function bindMobileViewportSync(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
@@ -229,7 +231,7 @@ function findActiveConversation(): {
   seat: HTMLElement;
 } | null {
   const candidates = document.querySelectorAll<HTMLElement>(
-    '[data-conversation-content][data-content-phase="active"]',
+    `${mainConversation}[data-content-phase="active"]`,
   );
   for (const content of candidates) {
     if (content.offsetHeight <= 0 || content.getClientRects().length === 0) {
@@ -238,7 +240,9 @@ function findActiveConversation(): {
     const scroller = content.querySelector<HTMLElement>(
       ':scope > [data-conversation-scroll]',
     );
-    const seat = content.querySelector<HTMLElement>('[data-composer-seat]');
+    const seat = scroller?.querySelector<HTMLElement>(
+      ':scope > [data-composer-seat]',
+    );
     if (scroller && seat && scroller.offsetHeight > 0) {
       return { content, scroller, seat };
     }
@@ -251,7 +255,7 @@ function createScrollToBottomController(): {
   start(): () => void;
 } {
   let snapshot: ScrollToBottomSnapshot = {
-    visible: false,
+    action: null,
     top: 0,
     left: 0,
     ownerId: null,
@@ -265,7 +269,7 @@ function createScrollToBottomController(): {
 
   const publish = (next: ScrollToBottomSnapshot) => {
     if (
-      next.visible === snapshot.visible &&
+      next.action === snapshot.action &&
       next.top === snapshot.top &&
       next.left === snapshot.left &&
       next.ownerId === snapshot.ownerId
@@ -301,9 +305,13 @@ function createScrollToBottomController(): {
     scrollToBottom() {
       // Activate the mounted DSH action. It owns pending follow, history
       // cancellation and followTail, including subsequent streamed rows.
-      findActiveConversation()
-        ?.scroller.querySelector<HTMLButtonElement>(nativeTailAction)
-        ?.click();
+      const { action } = snapshot;
+      if (
+        action &&
+        findActiveConversation()?.scroller.querySelector(nativeTailAction) ===
+          action
+      )
+        action.click();
     },
   };
 
@@ -321,7 +329,7 @@ function createScrollToBottomController(): {
     let resizeObserver: ResizeObserver | undefined;
 
     const hideButton = () => {
-      publish({ ...snapshot, visible: false });
+      publish({ ...snapshot, action: null });
     };
 
     const update = () => {
@@ -353,7 +361,9 @@ function createScrollToBottomController(): {
         }
       }
 
-      if (!currentScroller.querySelector(nativeTailAction)) {
+      const action =
+        currentScroller.querySelector<HTMLButtonElement>(nativeTailAction);
+      if (!action) {
         hideButton();
         return;
       }
@@ -372,14 +382,18 @@ function createScrollToBottomController(): {
       );
       const centerX = Math.round(scrollRect.left + scrollRect.width / 2);
 
-      if (scrollRect.width <= 0 || top < scrollRect.top + 8) {
-        publish({ ...snapshot, visible: false });
+      if (
+        scrollRect.width <= 0 ||
+        seatRect.width <= 0 ||
+        top < scrollRect.top + 8
+      ) {
+        hideButton();
         return;
       }
 
       publish({
         ...snapshot,
-        visible: true,
+        action,
         top,
         left: centerX,
       });
@@ -395,9 +409,7 @@ function createScrollToBottomController(): {
     const mutationObserver = new MutationObserver(() => bindConversations());
     const bindConversations = () => {
       mutationObserver.disconnect();
-      for (const content of document.querySelectorAll(
-        '[data-conversation-content]',
-      )) {
+      for (const content of document.querySelectorAll(mainConversation)) {
         if (content.parentElement)
           mutationObserver.observe(content.parentElement, { childList: true });
         mutationObserver.observe(content, {
@@ -409,16 +421,25 @@ function createScrollToBottomController(): {
           ':scope > [data-conversation-scroll]',
         );
         if (!scroller) continue;
-        const flow = scroller.querySelector('[data-chat-flow]');
-        // During initial mount the frame can arrive after the native slot.
-        const frame = flow?.parentElement?.parentElement?.parentElement;
-        mutationObserver.observe(scroller, {
-          childList: true,
-          subtree: !frame,
-        });
-        if (frame) mutationObserver.observe(frame, { childList: true });
+        mutationObserver.observe(scroller, { childList: true });
+        // The renderer keeps the conversation.view outlet inside viewArea
+        // even while another tab has replaced ChatView. Stay on that path
+        // through remounts, without observing streamed rows or the composer.
+        const start =
+          scroller.querySelector(outerFlow)?.parentElement ??
+          scroller.querySelector('[data-slot="conversation.view"]') ??
+          scroller.querySelector(':scope > [data-slot="conversation.session"]');
+        for (
+          let node = start;
+          node && node !== scroller;
+          node = node.parentElement
+        )
+          mutationObserver.observe(node, { childList: true });
       }
-      scheduleUpdate();
+      // Hand the native action to the portal before paint. Deferring this to
+      // resize's next frame briefly exposes a different click target.
+      if (rafId !== undefined) window.cancelAnimationFrame(rafId);
+      update();
     };
     refreshOwner = bindConversations;
     bindConversations();
@@ -426,7 +447,6 @@ function createScrollToBottomController(): {
     window.addEventListener('resize', scheduleUpdate);
     window.visualViewport?.addEventListener('resize', scheduleUpdate);
     window.visualViewport?.addEventListener('scroll', scheduleUpdate);
-    scheduleUpdate();
 
     return () => {
       if (rafId !== undefined) window.cancelAnimationFrame(rafId);

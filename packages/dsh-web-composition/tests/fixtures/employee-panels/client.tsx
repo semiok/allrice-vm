@@ -283,6 +283,18 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
   let releaseHistory: (() => void) | undefined;
   let restoreHistory: (() => void) | undefined;
   const test = {
+    addAlternateView() {
+      ctx.slots.inject('conversation.view', () =>
+        ctx.slots.register(
+          {
+            name: 'conversation.view',
+            id: 'fixture-alternate',
+            label: () => '测试视图',
+          },
+          () => <div>另一页内容</div>,
+        ),
+      );
+    },
     historyPending: () => !!releaseHistory,
     finishHistory() {
       if (!releaseHistory)

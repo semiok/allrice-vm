@@ -46,6 +46,21 @@ import css from './employee-brand-media.module.css';
 const brandMediaBack = Symbol('Return from BrandMedia opening');
 const shelfDialogHandoffs = new WeakSet<Element>();
 
+// A hover may already own the handshake. Cancel only this navigation's wait.
+async function waitForGrant<T>(ready: Promise<T>, opening: AbortSignal) {
+  let cancel!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(new EmployeePluginUnavailableError());
+  });
+  if (opening.aborted) cancel();
+  else opening.addEventListener('abort', cancel, { once: true });
+  try {
+    return await Promise.race([ready, cancelled]);
+  } finally {
+    opening.removeEventListener('abort', cancel);
+  }
+}
+
 export function isBrandMediaShelfHandoff(launcher: HTMLElement | null) {
   const dialog = launcher?.closest('[role="dialog"]');
   return !!dialog && shelfDialogHandoffs.has(dialog);
@@ -957,12 +972,15 @@ export function bindEmployeePluginCarrier(
               once: true,
               signal,
             });
-            const [brandMediaBootstrap] = await Promise.all([
+            const ready = Promise.all([
               bootstrap,
               queryLease
                 ? queryLease.ready
                 : registration.observeGrant?.(target, openSignal, interrupt),
             ]);
+            const [brandMediaBootstrap] = await (queryLease
+              ? waitForGrant(ready, openSignal)
+              : ready);
             assertOpening();
             let brandMediaOpeningMonth: BrandMediaMonth | undefined;
             if (brandMediaBootstrap) {

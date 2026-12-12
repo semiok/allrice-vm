@@ -58,26 +58,26 @@ export function useEmployeePanelDownload(
       const requestSignal = scopeSignal
         ? AbortSignal.any([controller.signal, scopeSignal])
         : controller.signal;
-      const live = () =>
+      const currentRequest = () =>
         !requestSignal.aborted &&
         current.current.options?.queryScope === owner &&
-        owner?.denialRevision === revision &&
         current.current.active &&
         current.current.client === client &&
         current.current.scope === scope;
+      const live = () => currentRequest() && owner?.denialRevision === revision;
       setError('');
       try {
         const bytes = await read(requestSignal);
         if (live()) savePanelDownload(bytes, fileName);
       } catch (cause) {
-        if (!requestSignal.aborted) {
-          if (isWorkbenchReadDeniedStatus(cause)) {
-            (downloadOptions?.onDenied ?? current.current.options?.onDenied)?.(
-              cause,
-            );
-          }
+        // Broadcasting this rejection can itself advance the denial revision.
+        const wasLive = live();
+        if (!requestSignal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+          (downloadOptions?.onDenied ?? current.current.options?.onDenied)?.(
+            cause,
+          );
         }
-        if (live())
+        if (wasLive && currentRequest())
           setError(
             cause instanceof Error ? cause.message : '文件下载失败，请重试。',
           );

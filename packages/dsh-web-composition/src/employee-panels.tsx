@@ -205,7 +205,9 @@ function EmployeePublicationPanel({
   const isActive = props.active !== false;
   const { workspaceId, headers, dataClient, queryScope, onAuthStatus } =
     snapshot[kind];
+  const authority = queryScope?.signal;
   const [publication, setPublication] = useState<{
+    authority?: AbortSignal;
     target: ReferencePublicationTarget;
     options?: ReferencePublicationOptions;
   } | null>(null);
@@ -214,6 +216,17 @@ function EmployeePublicationPanel({
     sourceId: string;
     revisionId: string;
   }>();
+  const sameAuthority = publication?.authority === authority;
+  useEffect(() => {
+    if (!publication) return;
+    const discard = () => setPublication(null);
+    if (!sameAuthority || authority?.aborted) {
+      discard();
+      return;
+    }
+    authority?.addEventListener('abort', discard, { once: true });
+    return () => authority?.removeEventListener('abort', discard);
+  }, [authority, sameAuthority, publication]);
   return (
     <>
       {isActive && dataClient && snapshot.publicationManagement && (
@@ -234,12 +247,12 @@ function EmployeePublicationPanel({
       {employeePanelView(props, {
         createdMaterial,
         edit(target, options) {
-          if (!isActive) return;
+          if (!isActive || authority?.aborted) return;
           setNotice('');
-          setPublication({ target, options });
+          setPublication({ authority, target, options });
         },
       })}
-      {publication && !queryScope?.signal.aborted && (
+      {publication && sameAuthority && !authority?.aborted && (
         <Suspense fallback={null}>
           <ReferencePublicationDialog
             active={isActive}

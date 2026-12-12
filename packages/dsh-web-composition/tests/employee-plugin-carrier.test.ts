@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { observeBrandMediaGrant } from '../src/employee-brand-media';
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { brandMediaRelease } from '@allrice/contracts';
@@ -134,6 +135,70 @@ it.each([false, true])(
     }
   },
 );
+
+it('releases a cancelled open before a shared hover grant is ready and keeps the prefetch live', async () => {
+  const lifetime = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      organizationId: 'org-a',
+      personId: 'person-a',
+      documentGeneration: 'hover',
+    },
+    lifetime.signal,
+  );
+  const ready = Promise.withResolvers<void>();
+  const f = fixture(brandMediaRelease.moduleId, undefined, undefined, {
+    open(selection, grant, signal) {
+      const scope = doc.openWorkspaceScope(
+        {
+          workspaceId: selection.scope.workspaceId,
+          moduleId: grant.release.moduleId,
+        },
+        signal,
+      );
+      return { scope, render: (children) => children };
+    },
+    async prefetch(_, scope) {
+      await scope.setData('seed', 'hover');
+    },
+  });
+  try {
+    f.observe.mockReturnValueOnce(ready.promise);
+    const hover = f.carrier.prefetch!(f.moduleId, f.grant);
+    await Promise.resolve();
+    const [target, handshake] = f.observe.mock.calls[0]!;
+    const listeners = () => getEventListeners(target.signal, 'abort').length;
+    const baseline = listeners();
+    const permission = Promise.withResolvers<EmployeePluginGrant>();
+    f.authorize.mockReturnValueOnce(permission.promise);
+    const caller = new AbortController();
+    const opening = f.carrier.open(f.moduleId, undefined, caller.signal);
+    permission.resolve(f.grant);
+    await permission.promise;
+    expect(listeners()).toBe(baseline + 1);
+    caller.abort();
+    await expect(opening).rejects.toBeInstanceOf(
+      EmployeePluginUnavailableError,
+    );
+    expect(listeners()).toBe(baseline);
+    expect(handshake.aborted).toBe(false);
+    expect(f.current()).toBeNull();
+
+    ready.resolve();
+    await hover;
+    expect(f.current()).toBeNull();
+    await f.carrier.open(f.moduleId);
+    expect(f.panel().queries!.getData('seed')).toBe('hover');
+    expect(f.observe).toHaveBeenCalledOnce();
+    expect(
+      getEventListeners(f.authorize.mock.calls[1]![2], 'abort'),
+    ).toHaveLength(0);
+  } finally {
+    ready.resolve();
+    f.lifetime.abort();
+    lifetime.abort();
+  }
+});
 
 it('refuses a delayed open after the original grant is replaced', async () => {
   const f = fixture();

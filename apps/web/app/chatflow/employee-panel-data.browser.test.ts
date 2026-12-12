@@ -418,6 +418,146 @@ suite(
       },
     );
 
+    it('shows a 404 from the publication download and clears the shared catalog', async () => {
+      const page = await browser.newPage();
+      const downloads: string[] = [];
+      page.on('download', (download) =>
+        downloads.push(download.suggestedFilename()),
+      );
+      try {
+        await page.goto(origin);
+        await page.evaluate(() =>
+          window.__panelDataFixture.openPublicationScope(true),
+        );
+        const row = root(page).getByRole('button', {
+          name: '资料选项 客户周报模板.docx',
+        });
+        await row.click();
+        await page.getByRole('menuitem', { name: '删除资料' }).click();
+        const dialog = page.getByRole('dialog', { name: '删除这份企业资料？' });
+        await page.evaluate(() => {
+          window.__panelDataFixture.withdrawOnMaterialRead('downloadMaterial');
+          window.__panelDataFixture.holdPreview('queryMaterials');
+        });
+        await dialog.getByRole('button', { name: '先下载' }).click();
+        await dialog
+          .getByRole('alert')
+          .filter({ hasText: '此资料版本已不可用。' })
+          .waitFor();
+        await dialog.getByRole('button', { name: '取消' }).click();
+        await dialog.waitFor({ state: 'hidden' });
+        expect(await row.count()).toBe(0);
+        await page.evaluate(() => window.__panelDataFixture.finishPreview());
+        await root(page).getByText('还没有企业资料', { exact: true }).waitFor();
+        expect(downloads).toEqual([]);
+        expect(
+          (await evidence(page)).calls.filter(
+            ({ method }) => method === 'downloadMaterial',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        await page.close();
+      }
+    });
+
+    it.each(['standalone', 'hosted', '401'] as const)(
+      'retires an in-flight publication on access loss (%s)',
+      async (mode) => {
+        const page = await browser.newPage();
+        try {
+          await page.goto(origin);
+          await page.evaluate((mode) => {
+            const fixture = window.__panelDataFixture;
+            fixture.openPublicationScope(mode === 'hosted');
+            if (mode === '401') fixture.rejectNextPublication(401);
+            else fixture.holdPublication();
+            window.addEventListener('allrice:workbench-files-changed', () => {
+              document.documentElement.dataset.published = 'true';
+            });
+          }, mode);
+          const upload = root(page).getByRole('button', {
+            name: '上传',
+            exact: true,
+          });
+          await upload.click();
+          const dialog = page.getByRole('dialog', { name: '上传企业资料' });
+          await dialog.getByLabel('选择文件', { exact: true }).setInputFiles({
+            name: '原授权.txt',
+            mimeType: 'text/plain',
+            buffer: Buffer.from('original'),
+          });
+          const close = dialog.getByRole('button', {
+            name: '关闭',
+            exact: true,
+          });
+          await dialog
+            .getByRole('button', { name: '发布', exact: true })
+            .click();
+          if (mode !== '401') {
+            await page.waitForFunction(() =>
+              window.__panelDataFixture
+                .evidence()
+                .calls.some(({ method }) => method === 'publishUpload'),
+            );
+            expect(await close.isDisabled()).toBe(true);
+            await page.evaluate(() =>
+              window.__panelDataFixture.denyPublicationScope(),
+            );
+          }
+          if (mode !== 'hosted') {
+            await dialog
+              .getByRole('alert')
+              .filter({ hasText: '无权访问' })
+              .waitFor();
+            expect(await close.isEnabled()).toBe(true);
+            expect(await dialog.locator('[aria-busy="true"]').count()).toBe(0);
+            expect(
+              await dialog
+                .getByRole('button', { name: '发布', exact: true })
+                .isDisabled(),
+            ).toBe(true);
+            await close.click();
+          }
+          await dialog.waitFor({ state: 'hidden' });
+          await root(page).getByText('无权访问', { exact: true }).waitFor();
+          const writes = async () =>
+            (await evidence(page)).calls.filter(
+              ({ method }) => method === 'publishUpload',
+            );
+          expect(await writes()).toEqual([
+            expect.objectContaining({ aborted: true }),
+          ]);
+          if (mode === 'hosted') {
+            // Same panel identity, fresh authority. The revoked upload must not reopen.
+            await page.evaluate(() =>
+              window.__panelDataFixture.openPublicationScope(true),
+            );
+            await upload.waitFor();
+            expect(await dialog.count()).toBe(0);
+          }
+          await page.evaluate(() =>
+            window.__panelDataFixture.finishPublication(),
+          );
+          await page.evaluate(
+            () =>
+              new Promise<void>((done) => requestAnimationFrame(() => done())),
+          );
+          expect(
+            await page.locator('html').getAttribute('data-published'),
+          ).toBeNull();
+          expect(await writes()).toHaveLength(1);
+          if (mode === 'hosted') {
+            await upload.click();
+            await dialog.waitFor();
+            expect(await dialog.getByText('已选：原授权.txt').count()).toBe(0);
+            await close.click();
+          }
+        } finally {
+          await page.close();
+        }
+      },
+    );
+
     it('reopens cleanly and retries the original publication through the normal button without a duplicate upload', async () => {
       const page = await browser.newPage();
       try {
@@ -1795,6 +1935,10 @@ suite(
           .getByRole('button', { name: `文件选项 ${firstFile}`, exact: true })
           .click();
         await page.getByRole('menuitem', { name: '下载', exact: true }).click();
+        await harness
+          .getByRole('alert')
+          .filter({ hasText: '无权访问' })
+          .waitFor();
         await expect
           .poll(() =>
             page.evaluate(() =>

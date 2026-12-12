@@ -1,9 +1,9 @@
-import { useEffect, useId, useSyncExternalStore } from 'react';
+import { useEffect, useId, useLayoutEffect, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { IconButton } from '@allrice/ui/workbench';
 
 export interface ScrollToBottomSnapshot {
-  visible: boolean;
+  action: HTMLButtonElement | null;
   top: number;
   left: number;
   ownerId: string | null;
@@ -32,6 +32,14 @@ export function ConversationScrollToBottomPortal({
     store.getSnapshot,
     store.getSnapshot,
   );
+  const action = snapshot.ownerId === id ? snapshot.action : null;
+  useLayoutEffect(() => {
+    if (!action) return;
+    action.dataset.arTailProxied = '';
+    return () => {
+      delete action.dataset.arTailProxied;
+    };
+  }, [action]);
   if (
     typeof document === 'undefined' ||
     !document.body ||
@@ -42,9 +50,9 @@ export function ConversationScrollToBottomPortal({
   return createPortal(
     <div
       className={anchorClassName}
-      hidden={!snapshot.visible}
+      hidden={!action}
       style={
-        snapshot.visible
+        action
           ? { top: `${snapshot.top}px`, left: `${snapshot.left}px` }
           : undefined
       }

@@ -11,7 +11,14 @@ import { createRoot } from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import { Context } from '@deepseek-ai/cordis';
-import { bindEmployeePanels } from '../../../src/employee-panels';
+import {
+  createWorkbenchQueryDocument,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
+import {
+  bindEmployeePanels,
+  EmployeePanelContent,
+} from '../../../src/employee-panels';
 import type { EmployeePanelsPort } from '../../../src/employee-panels-port';
 import { syntheticPanelSnapshot } from './presentation';
 import type { ReferenceRevision } from '../../../../contracts/src/index';
@@ -377,6 +384,13 @@ function textPage(offset = 1) {
 }
 
 function Fixture() {
+  const publicationDocument = useRef<ReturnType<
+    typeof createWorkbenchQueryDocument
+  > | null>(null);
+  const [owner, setOwner] = useState<{
+    hosted: boolean;
+    queryScope: WorkbenchQueryScope;
+  }>();
   const [kind, setKind] = useState<'files' | 'materials'>('files');
   const [revision, setRevision] = useState(0);
   const [opened, setOpened] = useState<string | null>(null);
@@ -456,6 +470,31 @@ function Fixture() {
         previewGate = undefined;
       },
       setLegacyPanel,
+      openPublicationScope(hosted) {
+        publicationDocument.current?.dispose();
+        const doc = createWorkbenchQueryDocument(
+          {
+            organizationId: uid(1),
+            personId: panelsViewer,
+            documentGeneration: crypto.randomUUID(),
+          },
+          unboundOwner.allriceEmployeePanels.signal,
+        );
+        publicationDocument.current = doc;
+        setKind('materials');
+        setOwner({
+          hosted,
+          queryScope: doc.openWorkspaceScope(
+            { workspaceId: panelsWorkspace, moduleId: 'enterprise-materials' },
+            doc.signal,
+          ),
+        });
+      },
+      denyPublicationScope() {
+        publicationDocument.current!.denyScope('workspace', {
+          workspaceId: panelsWorkspace,
+        });
+      },
       holdPublication() {
         publicationGate = Promise.withResolvers<void>();
       },
@@ -484,6 +523,15 @@ function Fixture() {
       }),
     };
   }, []);
+  const hosted = owner?.hosted && {
+    ...unboundSnapshot,
+    publicationManagement: { organizationId: uid(1), ...scope },
+    materials: {
+      ...unboundSnapshot.materials,
+      dataClient: client,
+      queryScope: owner.queryScope,
+    },
+  };
   return (
     <>
       <nav aria-label="测试控制（合同替身）">
@@ -538,9 +586,26 @@ function Fixture() {
           background: 'var(--dsw-alias-bg-base)',
         }}
       >
-        {kind === 'materials' ? (
+        {hosted ? (
+          <EmployeePanelContent
+            ctx={unboundOwner}
+            binding={{
+              signal: unboundOwner.allriceEmployeePanels.signal,
+              port: {
+                getSnapshot: () => hosted,
+                subscribe: () => () => {},
+                useReference: () => true,
+              },
+            }}
+            sessionId={unboundSession}
+            signal={unboundOwner.allriceEmployeePanels.signal}
+            snapshot={hosted}
+            kind="materials"
+          />
+        ) : kind === 'materials' ? (
           <EnterpriseMaterialsPanel
             {...common}
+            queryScope={owner?.queryScope}
             key={common.ownerKey + kind}
             readOnly={referenceReadOnly}
             onUse={onUse}
@@ -574,6 +639,7 @@ function Fixture() {
       </main>
       {publication && (
         <ReferencePublicationDialog
+          queryScope={owner?.queryScope}
           workspaceId={panelsWorkspace}
           viewerId={receiptViewer}
           headers={headers}
@@ -594,6 +660,9 @@ const unboundOwner = new Context();
 const unboundSession = uid(7) as Parameters<
   EmployeePanelsPort['getSnapshot']
 >[0];
+unboundOwner.provide('sidebarRight', {
+  mounted: { getSnapshot: () => unboundSession },
+} as unknown as Context['sidebarRight']);
 const unboundSnapshot = syntheticPanelSnapshot(
   'default-unbound',
   'list',

@@ -1,6 +1,13 @@
 'use client';
 
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from 'react';
 import { z } from 'zod';
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import {
@@ -485,7 +492,7 @@ function PublicationForm({
     >(),
   ).current;
   const [initialReceipts] = useState(() => restorePublications(receiptKey));
-  useEffect(() => {
+  useLayoutEffect(() => {
     alive.current = !queryScope.signal.aborted;
     const stop = () => {
       alive.current = false;
@@ -493,9 +500,19 @@ function PublicationForm({
       for (const { controller } of checks.values()) controller.abort();
       checks.clear();
     };
-    queryScope.signal.addEventListener('abort', stop, { once: true });
+    // A standalone form can stay mounted to show the denial and allow close.
+    const release = () => {
+      pending.current = false;
+      setBusy(false);
+    };
+    const revoke = () => {
+      stop();
+      release();
+    };
+    if (pending.current) release();
+    queryScope.signal.addEventListener('abort', revoke, { once: true });
     return () => {
-      queryScope.signal.removeEventListener('abort', stop);
+      queryScope.signal.removeEventListener('abort', revoke);
       stop();
     };
   }, [checks, queryScope]);

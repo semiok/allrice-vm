@@ -132,13 +132,7 @@
   display: none;
 }
 
-.workbenchShell
-  :global(
-    [data-conversation-scroll]
-      div:has(> div > [data-chat-flow])
-      + div
-      > button[type='button'][aria-label]:only-child
-  ) {
+.workbenchShell :global(button[data-ar-tail-proxied]) {
   display: none;
 }
 
