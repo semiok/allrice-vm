@@ -613,17 +613,19 @@ integration(
            null, null, 'warn',
            ${fixture.db.json({
              title: '待人工核验的预印本候选图',
-             total: 1,
-             verified: 0,
-             warn: 1,
-             blocked: 0,
-             items: [
+             totalCitations: 1,
+             verifiedCount: 0,
+             warnCount: 1,
+             blockedCount: 0,
+             warningIds: ['warn:doi:10.48550/arxiv.2602.00456'],
+             entries: [
                {
-                 doi: '10.48550/arXiv.2602.00456',
+                 id: 'ref-1',
+                 doi: '10.48550/arxiv.2602.00456',
                  title: 'Solid-state electrolyte impedance preprint',
-                 verdict: 'warn_unverified',
-                 source: 'CrossRef（未匹配 DOI）',
-                 warningId: 'warn-draft-arxiv',
+                 status: 'warn_unverified',
+                 sources: { crossref: 'timeout' },
+                 reasons: ['crossref_timeout'],
                },
              ],
            } as never)},
@@ -1191,7 +1193,14 @@ integration(
         await page
           .getByRole('textbox', { name: '人工核验放行依据' })
           .fill('已核对原文无误');
+        const overrideRequest = page.waitForRequest(
+          (request) =>
+            request.method() === 'POST' && request.url().endsWith('/override'),
+        );
         await page.getByRole('button', { name: '确认已核验并放行' }).click();
+        expect((await overrideRequest).postDataJSON()).toMatchObject({
+          warningIds: ['warn:doi:10.48550/arxiv.2602.00456'],
+        });
         await page
           .getByText('已记录 L1 人工核验放行')
           .waitFor({ state: 'visible' });

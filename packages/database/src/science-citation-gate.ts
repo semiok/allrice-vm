@@ -42,6 +42,7 @@ import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
 import { DataAccessError } from './data.ts';
+import { nativeDeliveryHead } from './native-delivery-lineage.ts';
 import { allocateWorkbenchFileName } from './workbench-file-name.ts';
 
 type Db = ReturnType<typeof getDatabase>;
@@ -1308,24 +1309,16 @@ export async function applyScienceGateOverride(
 
     // Lock 7: lineage read + atomic publication of deliverable_version, workbench_artifact,
     // override audit row, and receipt CAS link.
-    const [previous] = await tx<
+    const previous = await nativeDeliveryHead(
+      tx,
       {
-        id: string;
-        series_id: string;
-        version: number;
-        file_name: string;
-      }[]
-    >`
-      select d.id, d.series_id, d.version, d.file_name
-      from allrice_deliverable_versions d
-      join allrice_workbench_artifacts a on a.version_id = d.id
-      where d.organization_id = ${organizationId}
-        and d.workspace_id = ${workspaceId}
-        and d.owner_id = ${ownerId}
-        and d.session_id = ${receipt.thread_id}
-        and left(a.request_id, ${draftMeta.requestPrefix.length}) = ${draftMeta.requestPrefix}
-      order by d.version desc
-      limit 1`;
+        organizationId,
+        workspaceId,
+        ownerId,
+        threadId: receipt.thread_id,
+      },
+      draftMeta.requestPrefix,
+    );
 
     const fileName =
       previous?.file_name ??

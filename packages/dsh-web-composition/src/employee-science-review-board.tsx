@@ -1486,6 +1486,7 @@ function L1CitationPopover({
       verified: number;
       warn: number;
       blocked: number;
+      warningIds?: readonly string[];
       items: ReadonlyArray<{
         doi: string;
         title?: string;
@@ -1554,7 +1555,9 @@ function L1CitationPopover({
       await onOverrideWarning({
         receiptId: receipt.id,
         candidateDigest: receipt.candidateDigest,
-        warningIds: warningIds.length > 0 ? warningIds : ['warn-unverified'],
+        warningIds:
+          receipt.citationSummary.warningIds ??
+          (warningIds.length > 0 ? warningIds : ['warn-unverified']),
         reason: trimmed,
       });
       setReason('');

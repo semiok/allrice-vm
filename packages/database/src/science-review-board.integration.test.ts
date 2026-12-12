@@ -764,7 +764,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
            verified: 0,
            warn: 1,
            blocked: 0,
-           items: [
+           citations: [
              {
                doi: '10.48550/arXiv.2602.00001',
                verdict: 'warn_unverified',
@@ -828,6 +828,19 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     );
     expect(listed.bundles).toHaveLength(1);
     expect(listed.bundles[0]!.seriesId).toBe(seriesId);
+    expect(listed.bundles[0]!.citationCounts).toEqual({
+      total: 2,
+      verified: 2,
+      warn: 0,
+      blocked: 0,
+    });
+    expect(
+      listed.draftReceipts.find((r) => r.receiptId === blockedReceiptId)
+        ?.citationSummary.items[0],
+    ).toMatchObject({
+      verdict: 'blocked_retracted',
+      source: 'Retraction Watch',
+    });
     // Only warn & blocked draft receipts appear (unlinked pass is excluded), and warn draft includes override!
     expect(listed.draftReceipts).toHaveLength(2);
     expect(
@@ -838,6 +851,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       (r) => r.receiptId === warnDraftReceiptId,
     );
     expect(warnDraft?.citationVerdict).toBe('warn');
+    expect(warnDraft?.citationSummary.items[0]?.warningId).toBe('warn-arxiv-1');
     expect(warnDraft?.override?.id).toBe(overrideId);
     expect(warnDraft?.override?.reason).toBe('Verified preprint PDF manually');
 

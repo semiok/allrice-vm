@@ -215,6 +215,7 @@ export const ScienceCitationSummaryViewSchema = z
     verified: z.number().int().nonnegative(),
     warn: z.number().int().nonnegative(),
     blocked: z.number().int().nonnegative(),
+    warningIds: z.array(z.string().min(1).max(120)).max(50).optional(),
     items: z.array(ScienceCitationItemSchema).max(100),
   })
   .strict();
@@ -690,13 +691,19 @@ function resolveBundleTitle(
   return fallback.slice(0, 255);
 }
 
+const citationSources = Object.entries({
+  crossref: 'Crossref',
+  openalex: 'OpenAlex',
+  retractionWatch: 'Retraction Watch',
+  semanticScholar: 'Semantic Scholar',
+});
+
 function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
   const obj = asRecord(raw);
-  const rawItems = Array.isArray(obj.items)
-    ? obj.items
-    : Array.isArray(obj.citations)
-      ? obj.citations
-      : [];
+  const rawItems =
+    [obj.entries, obj.items, obj.citations].find(Array.isArray) ?? [];
+  const warningIds =
+    ScienceCitationSummaryViewSchema.shape.warningIds.safeParse(obj.warningIds);
   const items: ScienceCitationItem[] = [];
   for (const entry of rawItems) {
     if (items.length >= 100) break;
@@ -712,6 +719,24 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
           : verdictRaw === 'blocked_fabricated' || verdictRaw === 'fabricated'
             ? 'blocked_fabricated'
             : 'warn_unverified';
+    const sources = asRecord(entry.sources);
+    const sourceNames = citationSources
+      .filter(
+        ([key]) =>
+          typeof sources[key] === 'string' &&
+          sources[key] !== 'skipped' &&
+          sources[key] !== 'not_configured',
+      )
+      .map(([, label]) => label);
+    const detail =
+      typeof entry.detail === 'string' && entry.detail.trim()
+        ? entry.detail.trim()
+        : Array.isArray(entry.reasons)
+          ? entry.reasons
+              .filter((r): r is string => typeof r === 'string')
+              .join(' · ')
+          : '';
+    const retractedAt = entry.retractedAt ?? entry.retractionDate;
     const parsed = ScienceCitationItemSchema.safeParse({
       doi: rawDoi.slice(0, 256),
       ...(typeof entry.title === 'string' && entry.title.trim()
@@ -721,52 +746,51 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
       source:
         typeof entry.source === 'string' && entry.source.trim()
           ? entry.source.trim().slice(0, 160)
-          : 'CrossRef',
-      ...(typeof entry.detail === 'string' && entry.detail.trim()
-        ? { detail: entry.detail.trim().slice(0, 400) }
-        : {}),
+          : sourceNames.join(' / ') || (entry.sources ? '—' : 'CrossRef'),
+      ...(detail ? { detail: detail.slice(0, 400) } : {}),
       ...(typeof entry.warningId === 'string' && entry.warningId.trim()
         ? { warningId: entry.warningId.trim().slice(0, 120) }
         : {}),
-      ...(typeof entry.retractedAt === 'string' && entry.retractedAt.trim()
-        ? { retractedAt: entry.retractedAt.trim().slice(0, 64) }
+      ...(typeof retractedAt === 'string' && retractedAt.trim()
+        ? { retractedAt: retractedAt.trim().slice(0, 64) }
         : {}),
     });
     if (parsed.success) items.push(parsed.data);
   }
 
+  // Gate counts cover the entire receipt, including entries beyond the 100-row view.
+  const count = (value: unknown, legacy: unknown) =>
+    [value, legacy].find(
+      (n): n is number =>
+        typeof n === 'number' && Number.isSafeInteger(n) && n >= 0,
+    );
   const verifiedCount =
-    typeof obj.verified === 'number' &&
-    Number.isInteger(obj.verified) &&
-    obj.verified >= 0
-      ? obj.verified
-      : items.filter((item) => item.verdict === 'verified').length;
+    count(obj.verifiedCount, obj.verified) ??
+    items.filter((item) => item.verdict === 'verified').length;
   const warnCount =
-    typeof obj.warn === 'number' && Number.isInteger(obj.warn) && obj.warn >= 0
-      ? obj.warn
-      : items.filter((item) => item.verdict === 'warn_unverified').length;
+    count(obj.warnCount, obj.warn) ??
+    items.filter((item) => item.verdict === 'warn_unverified').length;
   const blockedCount =
-    typeof obj.blocked === 'number' &&
-    Number.isInteger(obj.blocked) &&
-    obj.blocked >= 0
-      ? obj.blocked
-      : items.filter(
-          (item) =>
-            item.verdict === 'blocked_retracted' ||
-            item.verdict === 'blocked_fabricated',
-        ).length;
-  const totalCount =
-    typeof obj.total === 'number' &&
-    Number.isInteger(obj.total) &&
-    obj.total >= 0
-      ? Math.max(obj.total, items.length)
-      : Math.max(verifiedCount + warnCount + blockedCount, items.length);
+    count(obj.blockedCount, obj.blocked) ??
+    items.filter(
+      (item) =>
+        item.verdict === 'blocked_retracted' ||
+        item.verdict === 'blocked_fabricated',
+    ).length;
+  const totalCount = Math.max(
+    items.length,
+    count(obj.totalCitations, obj.total) ??
+      verifiedCount + warnCount + blockedCount,
+  );
 
   return ScienceCitationSummaryViewSchema.parse({
     total: totalCount,
     verified: verifiedCount,
     warn: warnCount,
     blocked: blockedCount,
+    ...(warningIds.success && warningIds.data?.length
+      ? { warningIds: warningIds.data }
+      : {}),
     items,
   });
 }

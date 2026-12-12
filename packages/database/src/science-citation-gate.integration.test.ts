@@ -29,6 +29,7 @@ import {
   createSession,
   ensureBootstrapPortalPrincipal,
 } from './identity.ts';
+import { scienceRevisionParent } from './native-delivery-lineage.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -47,6 +48,10 @@ import {
   setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
 } from './science-pack.ts';
+import {
+  addScienceBundleAnnotation,
+  readScienceBundleSeries,
+} from './science-review-board.ts';
 import { listWorkspaceFiles } from './workspace/service.ts';
 
 type PlanNode = {
@@ -685,6 +690,268 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       ).toBeTruthy();
     } finally {
       env.cleanup();
+    }
+  });
+
+  it('binds only the current native science parent and all submitted annotations, atomically across renames and replay', async () => {
+    const env = await prepareDeliveryContext({ enablePack: true });
+    const other = await prepareDeliveryContext({ enablePack: true });
+    const { db } = fixture;
+    const signal = new AbortController().signal;
+    const counter = createCountingDatabase(db);
+    const publish = (
+      scope: typeof env,
+      seq: number,
+      path: string,
+      manifest?: object,
+      beforePublish?: () => Promise<void>,
+      verdict: ScienceGateEvaluation['verdict'] = 'not_applicable',
+      manifestPath = '/work/manifest.json',
+    ) =>
+      publishCapturedDEntryDelivery(
+        scope.candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: scope.rootSessionId,
+          turn: 1,
+          callId: 'revision-' + seq,
+          callSequence: seq,
+          attemptId: scope.attempt.attemptId,
+          cursor: scope.attempt.cursor,
+          files: [
+            { path, base64: Buffer.from('figure-' + seq).toString('base64') },
+            ...(manifest
+              ? [
+                  {
+                    path: manifestPath,
+                    base64: Buffer.from(JSON.stringify(manifest)).toString(
+                      'base64',
+                    ),
+                  },
+                ]
+              : []),
+          ],
+        },
+        scope.storage,
+        (tx) =>
+          assertDEntryNativeDeliveryRun(
+            tx,
+            scope.candidate,
+            scope.owner,
+            signal,
+          ),
+        signal,
+        counter.db,
+        beforePublish,
+        { evaluateScienceGate: async () => makeEvaluation(verdict) },
+      );
+    const { workspaceId, employeeInstanceId } = env.owner;
+    const firstPath = '/work/si_band_v1.png';
+    const nextPath = '/work/si_band_v2.png';
+    try {
+      const first = await publish(env, 20, firstPath);
+      const parentVersionId = first.versionIds[0]!;
+      const annotate = (id: string, checksum: string) =>
+        addScienceBundleAnnotation(
+          env.context,
+          employeeInstanceId,
+          id,
+          {
+            workspaceId,
+            checksum,
+            anchor: {
+              kind: 'rect',
+              panelId: 'main',
+              x0: 0.1,
+              y0: 0.1,
+              x1: 0.5,
+              y1: 0.5,
+            },
+            body: '调整坐标范围',
+          },
+          db,
+        );
+      const { seriesId, annotation } = await annotate(
+        parentVersionId,
+        first.receipts[0]!.candidateDigest,
+      );
+      const read = () =>
+        readScienceBundleSeries(
+          env.context,
+          employeeInstanceId,
+          seriesId,
+          { workspaceId },
+          db,
+        );
+      const declaration = {
+        seriesId,
+        parentVersionId,
+        replacesFeedbackIds: [annotation.id],
+      };
+      const rejected = { code: 'invalid_annotation_state' };
+      // Exercise the lineage fence independently of the caller's run validation.
+      for (const scope of [
+        {
+          ...env.candidate,
+          prompt: { ...env.candidate.prompt, threadId: randomUUID() },
+        },
+        {
+          ...env.candidate,
+          attempt: { ...env.candidate.attempt, sessionId: randomUUID() },
+        },
+        { ...env.candidate, ownerId: randomUUID() },
+        { ...env.candidate, workspaceId: randomUUID() },
+      ]) {
+        await expect(
+          db.begin((tx) =>
+            scienceRevisionParent(tx, scope, declaration, false),
+          ),
+        ).rejects.toMatchObject(rejected);
+      }
+      await expect(
+        publish(other, 21, nextPath, declaration),
+      ).rejects.toMatchObject(rejected);
+      await expect(
+        publish(env, 22, nextPath, { ...declaration, seriesId: randomUUID() }),
+      ).rejects.toMatchObject(rejected);
+      await expect(
+        publish(env, 23, nextPath, {
+          ...declaration,
+          replacesFeedbackIds: [annotation.id, randomUUID()],
+        }),
+      ).rejects.toMatchObject(rejected);
+      await expect(
+        publish(env, 24, '/work/other/si_band_v2.png', declaration),
+      ).rejects.toMatchObject(rejected);
+      await expect(
+        publish(env, 25, nextPath, declaration, undefined, 'blocked'),
+      ).resolves.toMatchObject({ outcome: 'blocked' });
+      await expect(
+        publish(env, 26, nextPath, declaration, undefined, 'warn'),
+      ).resolves.toMatchObject({ outcome: 'warn_draft' });
+      expect((await read()).versions).toMatchObject([
+        { version: 1, annotations: [{ state: 'submitted' }] },
+      ]);
+
+      counter.reset();
+      const second = await publish(env, 27, nextPath, declaration);
+      const oneCount = counter.getCount();
+      const v2 = second.versionIds[0]!;
+      expect(second.versionIds).toHaveLength(2);
+      const [metadata] =
+        await db`select a.provenance->'scienceBundle' as bundle, d.object_id
+        from allrice_workbench_artifacts a join allrice_deliverable_versions d on d.id=${second.versionIds[1]!}
+        where a.version_id=${v2}`;
+      expect(metadata?.bundle).toMatchObject({
+        ...declaration,
+        manifestObjectId: metadata?.object_id,
+        manifestChecksum: second.receipts[1]!.candidateDigest,
+      });
+      expect((await read()).versions).toMatchObject([
+        {
+          version: 2,
+          parentVersionId,
+          versionId: v2,
+          fileName: 'si_band_v2.png',
+          replacesFeedbackIds: [annotation.id],
+        },
+        {
+          version: 1,
+          versionId: parentVersionId,
+          checksum: first.receipts[0]!.candidateDigest,
+          annotations: [{ state: 'addressed', resultVersionId: v2 }],
+        },
+      ]);
+      expect(
+        (await publish(env, 27, nextPath, declaration)).versionIds,
+      ).toEqual(second.versionIds);
+      await expect(
+        publish(env, 28, nextPath, declaration),
+      ).rejects.toMatchObject(rejected);
+      const feedback: string[] = [];
+      for (let i = 0; i < 8; ++i) {
+        feedback.push(
+          (await annotate(v2, second.receipts[0]!.candidateDigest)).annotation
+            .id,
+        );
+      }
+      const updated = {
+        ...declaration,
+        parentVersionId: v2,
+        replacesFeedbackIds: feedback,
+      };
+      await expect(
+        publish(env, 29, '/work/si_band_v3.png', {
+          ...updated,
+          replacesFeedbackIds: [annotation.id],
+        }),
+      ).rejects.toMatchObject(rejected);
+      counter.reset();
+      // Use fresh paths for both files in each sample (includes name allocation).
+      const third = await publish(
+        env,
+        30,
+        '/work/v3/si_band_v3.png',
+        updated,
+        undefined,
+        'not_applicable',
+        '/work/v3/manifest.json',
+      );
+      expect(counter.getCount()).toBe(oneCount);
+      expect(
+        (await read()).versions[1]!.annotations.every(
+          (a) => a.resultVersionId === third.versionIds[0],
+        ),
+      ).toBe(true);
+      const audit = await db`select resource_id from allrice_audit_events
+        where action='science.annotation.addressed' and reason='science_revision_manifest'
+          and metadata->>'seriesId'=${seriesId} order by resource_id`;
+      expect(audit.map((r) => r.resource_id)).toEqual(
+        [annotation.id, ...feedback].sort(),
+      );
+      // Reusing v1's original path must advance the series head, never collide with v2.
+      const fourth = await publish(env, 31, firstPath);
+      expect((await read()).versions[0]).toMatchObject({
+        version: 4,
+        parentVersionId: third.versionIds[0],
+      });
+      const v4 = fourth.versionIds[0]!;
+      const open = await annotate(v4, fourth.receipts[0]!.candidateDigest);
+      const next = {
+        seriesId,
+        parentVersionId: v4,
+        replacesFeedbackIds: [open.annotation.id],
+      };
+      // Deterministic interleave between storage and publish. Only the competing commit wins.
+      await expect(
+        publish(env, 32, '/work/late.png', next, async () => {
+          await publish(env, 33, '/work/winner.png', next);
+        }),
+      ).rejects.toMatchObject(rejected);
+      const winner = (await read()).versions[0]!;
+      expect(winner).toMatchObject({ version: 5, fileName: 'winner.png' });
+      const last = await annotate(winner.versionId, winner.checksum);
+      const revoked = {
+        ...next,
+        parentVersionId: winner.versionId,
+        replacesFeedbackIds: [last.annotation.id],
+      };
+      await expect(
+        publish(env, 34, '/work/revoked.png', revoked, async () => {
+          await setMeIndustryPackEmployees(
+            env.context,
+            MATERIALS_SCIENCE_PACK_ID,
+            { workspaceId, employeeIds: [employeeInstanceId], enabled: false },
+            db,
+          );
+        }),
+      ).rejects.toMatchObject(rejected);
+      expect(
+        await db`select state,result_artifact_id from allrice_artifact_feedback where id=${last.annotation.id}`,
+      ).toMatchObject([{ state: 'submitted', result_artifact_id: null }]);
+    } finally {
+      env.cleanup();
+      other.cleanup();
     }
   });
 
