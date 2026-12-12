@@ -1,6 +1,6 @@
 'use client';
 import { documentPreviewPresentation } from './document-preview-presentation';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import {
   useEmployeePanelData,
@@ -177,6 +177,15 @@ export function WorkbenchDeliverablePreview(props: {
     }
   }, [detailQuery.error, forgetPreview]);
 
+  const wasActive = useRef(props.active);
+  useEffect(() => {
+    const reopened = props.active && !wasActive.current;
+    wasActive.current = props.active;
+    if (reopened && !denied && !detailQuery.error) {
+      void detailQuery.refetch().catch(() => {});
+    }
+  }, [props.active, denied, detailQuery.error, detailQuery.refetch]);
+
   useEffect(() => {
     const changed = () => {
       if (!queryScope.signal.aborted) {
@@ -208,7 +217,7 @@ export function WorkbenchDeliverablePreview(props: {
         <Button
           type="button"
           variant="outline"
-          size="sm"
+          size="xs"
           onClick={reloadMetadata}
         >
           重新加载
@@ -477,6 +486,7 @@ export function WorkspaceFilePreview(props: {
         !props.deliverable.favorite,
         props.deliverable,
         props.quotable,
+        { optimistic: false },
       );
   };
   const toolResult = isToolResultFile(props.title, props.objectId);
@@ -791,7 +801,7 @@ export function WorkspaceFilePreview(props: {
             <Button
               type="button"
               variant="outline"
-              size="sm"
+              size="xs"
               onClick={
                 props.metadataError ? props.onReloadMetadata : reloadPreview
               }

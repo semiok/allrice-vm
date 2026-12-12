@@ -166,8 +166,10 @@ function bindMobileViewportSync(): () => void {
       visualHeight > 0 &&
       (layoutHeight - visualHeight > 1 || vv.offsetTop > 0)
     ) {
+      root.dataset.arViewportShrunk = '';
       root.style.setProperty('--ar-viewport-height', `${visualHeight}px`);
     } else {
+      delete root.dataset.arViewportShrunk;
       root.style.removeProperty('--ar-viewport-height');
     }
     if (vv.offsetTop > 0 || window.scrollY > 0) {
@@ -204,6 +206,7 @@ function bindMobileViewportSync(): () => void {
     window.removeEventListener('resize', scheduleSync);
     document.removeEventListener('focusin', onFocusTransition);
     document.removeEventListener('focusout', onFocusTransition);
+    delete root.dataset.arViewportShrunk;
     root.style.removeProperty('--ar-viewport-height');
   };
 }

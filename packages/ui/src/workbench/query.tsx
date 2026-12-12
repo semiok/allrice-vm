@@ -198,7 +198,10 @@ export interface WorkbenchQueryScope {
   /** Hard eviction: retires the key generation and removes cached data immediately. */
   evict(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
   /** Hard eviction across all cached param variants of a resource. */
-  evictResource(resource: string): void;
+  evictResource(
+    resource: string,
+    options?: { excludeParams?: readonly WorkbenchKeyPart[] },
+  ): void;
   /** Hard eviction alias kept for existing callers. */
   invalidate(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
   /** Hard-evict every resource currently registered under this scope. */
@@ -812,11 +815,19 @@ export function createWorkbenchQueryDocument(
         lifetime.throwIfAborted();
         resourceFor(scope, resource, params).evict();
       },
-      evictResource(resource: string) {
+      evictResource(
+        resource: string,
+        options?: { excludeParams?: readonly WorkbenchKeyPart[] },
+      ) {
         if (lifetime.aborted) return;
         const targetName = identityPart(resource);
-        for (const entry of [...resources.values()]) {
-          if (entry.resourceName === targetName) entry.evict();
+        const excludeKey = options?.excludeParams
+          ? JSON.stringify(resourceKey(prefix, resource, options.excludeParams))
+          : null;
+        for (const [key, entry] of [...resources.entries()]) {
+          if (entry.resourceName === targetName && key !== excludeKey) {
+            entry.evict();
+          }
         }
       },
       async invalidate(resource: string, ...params: WorkbenchKeyPart[]) {

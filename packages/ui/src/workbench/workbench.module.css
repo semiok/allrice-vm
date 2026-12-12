@@ -157,6 +157,7 @@
   min-block-size: 36px;
   border: 1px solid var(--ar-workbench-edge);
   border-radius: var(--ar-radius-pill);
+  corner-shape: round;
   background: var(--ar-workbench-fill);
   box-shadow: var(--dsw-elevation-soft);
   transition:

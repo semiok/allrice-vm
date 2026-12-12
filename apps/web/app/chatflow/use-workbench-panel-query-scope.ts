@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   createWorkbenchQueryDocument,
   useOptionalWorkbenchQueryScope,
@@ -168,29 +168,66 @@ export interface PendingDeliverableFavorite {
   quotable?: boolean;
 }
 
+interface PendingFavoritesStore {
+  entries: Map<string, PendingDeliverableFavorite>;
+  version: number;
+  listeners: Set<() => void>;
+}
+
 const pendingFavoritesByScope = new WeakMap<
   WorkbenchQueryScope,
-  Map<string, PendingDeliverableFavorite>
+  PendingFavoritesStore
 >();
 
-export function getPendingDeliverableFavorites(
+function getPendingFavoritesStore(
   scope: WorkbenchQueryScope,
-): ReadonlyMap<string, PendingDeliverableFavorite> {
-  if (scope.signal.aborted) return new Map();
-  let map = pendingFavoritesByScope.get(scope);
-  if (!map) {
-    map = new Map();
-    pendingFavoritesByScope.set(scope, map);
+): PendingFavoritesStore {
+  let store = pendingFavoritesByScope.get(scope);
+  if (!store) {
+    store = { entries: new Map(), version: 0, listeners: new Set() };
+    pendingFavoritesByScope.set(scope, store);
     scope.signal.addEventListener(
       'abort',
       () => {
-        map?.clear();
+        if (!store) return;
+        store.entries.clear();
+        store.version += 1;
+        for (const listener of [...store.listeners]) listener();
+        store.listeners.clear();
         pendingFavoritesByScope.delete(scope);
       },
       { once: true },
     );
   }
-  return map;
+  return store;
+}
+
+function notifyPendingFavorites(store: PendingFavoritesStore) {
+  store.version += 1;
+  for (const listener of [...store.listeners]) listener();
+}
+
+export function getPendingDeliverableFavorites(
+  scope: WorkbenchQueryScope,
+): ReadonlyMap<string, PendingDeliverableFavorite> {
+  if (scope.signal.aborted) return new Map();
+  return getPendingFavoritesStore(scope).entries;
+}
+
+export function usePendingDeliverableFavoritesVersion(
+  scope: WorkbenchQueryScope,
+): number {
+  const subscribe = (listener: () => void) => {
+    if (scope.signal.aborted) return () => {};
+    const store = getPendingFavoritesStore(scope);
+    store.listeners.add(listener);
+    return () => {
+      store.listeners.delete(listener);
+    };
+  };
+  const getSnapshot = () =>
+    scope.signal.aborted ? -1 : getPendingFavoritesStore(scope).version;
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
 export function setPendingDeliverableFavorite(
@@ -199,18 +236,18 @@ export function setPendingDeliverableFavorite(
   entry: PendingDeliverableFavorite,
 ) {
   if (scope.signal.aborted) return;
-  const map = getPendingDeliverableFavorites(scope) as Map<
-    string,
-    PendingDeliverableFavorite
-  >;
-  map.set(objectId, entry);
+  const store = getPendingFavoritesStore(scope);
+  store.entries.set(objectId, entry);
+  notifyPendingFavorites(store);
 }
 
 export function clearPendingDeliverableFavorite(
   scope: WorkbenchQueryScope,
   objectId: string,
 ) {
-  pendingFavoritesByScope.get(scope)?.delete(objectId);
+  const store = pendingFavoritesByScope.get(scope);
+  if (!store || !store.entries.delete(objectId)) return;
+  notifyPendingFavorites(store);
 }
 
 export interface DeliverableDetailCacheEntry {

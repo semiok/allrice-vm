@@ -35,6 +35,7 @@
   border-radius: inherit;
   background: var(--dsw-alias-bg-base);
   font: var(--dsw-font-xs-13);
+  font-family: var(--ar-font-family-ui);
   font-weight: 400;
 }
 .uploadButton.uploadButton::before {

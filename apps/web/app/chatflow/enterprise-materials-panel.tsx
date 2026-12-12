@@ -222,7 +222,6 @@ export function EnterpriseMaterialsPanel(props: {
       getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
       staleTime: WORKBENCH_LIST_STALE_MS,
       gcTime: WORKBENCH_LIST_GC_MS,
-      keepPreviousData: !withdrawnCatalog,
       enabled: props.active && !!props.viewerId,
       async read(pageParam, signal) {
         const input = ReferencePublicationQuerySchema.parse({
@@ -251,6 +250,9 @@ export function EnterpriseMaterialsPanel(props: {
               ?.status;
             if (status === 401 || status === 403 || status === 404) {
               setWithdrawnCatalog(true);
+              queryScope.evictResource(ENTERPRISE_MATERIALS_RESOURCE, {
+                excludeParams: queryParams,
+              });
               previewLruForScope(queryScope).clear();
             }
           }
@@ -603,7 +605,7 @@ export function EnterpriseMaterialsPanel(props: {
               aria-label={label}
               onClick={onClick}
               disabled={disabled}
-              size="sm"
+              size="xs"
               variant="ghost"
               type="button"
               className={`${className} ${files.iconAction} ${files.rowIconButton}`}
@@ -1061,7 +1063,7 @@ function MaterialMenu(props: {
             render={
               <IconButton
                 variant="ghost"
-                size="sm"
+                size={props.iconSize && props.iconSize <= 16 ? 'xs' : 'sm'}
                 className={props.className ?? css.menuButton}
                 aria-label={`资料选项 ${props.reference.fileName}`}
               >

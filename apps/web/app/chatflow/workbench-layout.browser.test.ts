@@ -7733,7 +7733,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         });
         for (const category of ['全部', '员工交付', '我的上传']) {
           await directory
-            .getByRole('button', { name: category, exact: true })
+            .getByRole('tab', { name: category, exact: true })
             .click();
           await directory
             .getByText('还没有交付成果', { exact: true })
@@ -15288,6 +15288,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             `[data-file-id="${delivery.objectId}"]`,
           );
           await deliveryRow.waitFor();
+          await expect
+            .poll(async () => {
+              const box = await deliveryRow.boundingBox();
+              return box ? box.x + box.width : Infinity;
+            })
+            .toBeLessThanOrEqual(width);
           const delivered = await measure(deliveryRow);
           expect(delivered.subtitleTitle).toBe('今日 10:30');
           expect(delivered.subtitleText?.trim()).toBe('今日 10:30');
@@ -16966,6 +16972,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               exact: true,
             })
             .click();
+          await f.page.getByRole('menu').waitFor();
           expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
             '下载',
             '收藏',
@@ -17030,6 +17037,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               exact: true,
             })
             .click();
+          await f.page.getByRole('menu').waitFor();
           expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
             '下载',
             '取消收藏',
@@ -17631,7 +17639,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               ).toBe('rgb(255, 255, 255)');
               expect(
                 await body.evaluate((n) => getComputedStyle(n).color),
-              ).toBe('rgb(32, 36, 43)');
+              ).toBe('rgb(15, 17, 21)');
             }
             if (kind === 'txt-long') {
               expect(contentBox.height).toBeGreaterThan(areaBox.height);

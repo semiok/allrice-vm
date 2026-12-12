@@ -36,7 +36,13 @@ export function useWorkbenchFileFavorite(props: {
     data: EmployeePanelDataClient;
     controller: AbortController;
   } | null>(null);
-  const epoch = useRef(0);
+  const writeEpoch = useRef(0);
+  const activeEpoch = useRef(0);
+  const pendingOptimistic = useRef<{
+    generation: number;
+    objectId: string;
+    rollback: () => Promise<void>;
+  } | null>(null);
   const [state, setState] = useState({ key, data, using: '', error: '' });
   useEffect(() => {
     const controller =
@@ -46,24 +52,40 @@ export function useWorkbenchFileFavorite(props: {
         ? request.current.controller
         : new AbortController();
     request.current = { key, data, controller };
-    ++epoch.current;
+    ++writeEpoch.current;
+    ++activeEpoch.current;
+    pendingOptimistic.current = null;
     setState({ key, data, using: '', error: '' });
     return () => {
-      ++epoch.current;
+      ++writeEpoch.current;
+      ++activeEpoch.current;
+      pendingOptimistic.current = null;
       controller.abort();
     };
   }, [key, data]);
   useEffect(() => {
-    if (!props.active)
+    if (!props.active) {
+      ++activeEpoch.current;
+      const pending = pendingOptimistic.current;
+      if (pending) {
+        pendingOptimistic.current = null;
+        const scope = current.current.queryScope;
+        if (scope && !scope.signal.aborted) {
+          clearPendingDeliverableFavorite(scope, pending.objectId);
+        }
+        void pending.rollback().catch(() => {});
+      }
       setState((prior) =>
         prior.key === key && prior.using ? { ...prior, using: '' } : prior,
       );
+    }
   }, [key, props.active]);
   async function setFavorite(
     objectId: string,
     favorite: boolean,
     file?: WorkbenchDeliverable,
     quotable?: boolean,
+    options?: { optimistic?: boolean },
   ) {
     if (!props.active || !props.viewerId) return;
     const controller =
@@ -72,13 +94,15 @@ export function useWorkbenchFileFavorite(props: {
         !request.current.controller.signal.aborted
           ? request.current.controller
           : new AbortController(),
-      generation = ++epoch.current;
+      generation = ++writeEpoch.current,
+      startedActiveEpoch = activeEpoch.current;
     request.current = { key, data, controller };
     setState({ key, data, using: objectId, error: '' });
 
     const scope = current.current.queryScope;
+    const useOptimistic = options?.optimistic !== false;
     let optimistic: { rollback(): Promise<void> } | undefined;
-    if (scope && !scope.signal.aborted) {
+    if (useOptimistic && scope && !scope.signal.aborted) {
       try {
         optimistic = await applyDeliverableFavoriteToScope(scope, {
           objectId,
@@ -86,6 +110,20 @@ export function useWorkbenchFileFavorite(props: {
           file,
           quotable,
         });
+        if (
+          generation !== writeEpoch.current ||
+          startedActiveEpoch !== activeEpoch.current
+        ) {
+          clearPendingDeliverableFavorite(scope, objectId);
+          await optimistic.rollback().catch(() => {});
+          optimistic = undefined;
+        } else {
+          pendingOptimistic.current = {
+            generation,
+            objectId,
+            rollback: optimistic.rollback,
+          };
+        }
       } catch {
         optimistic = undefined;
       }
@@ -100,10 +138,14 @@ export function useWorkbenchFileFavorite(props: {
         },
         controller.signal,
       );
+      if (pendingOptimistic.current?.generation === generation) {
+        pendingOptimistic.current = null;
+      }
       if (
         controller.signal.aborted ||
         current.current.key !== key ||
-        current.current.data !== data
+        current.current.data !== data ||
+        generation !== writeEpoch.current
       )
         return;
       if (
@@ -119,21 +161,25 @@ export function useWorkbenchFileFavorite(props: {
             refetchType: 'active',
           })
           .catch(() => {});
-        void scope
-          .revalidate(WORKBENCH_FILE_DETAIL_RESOURCE, objectId)
-          .catch(() => {});
       }
-      if (generation === epoch.current)
-        setState({ key, data, using: '', error: '' });
+      setState({ key, data, using: '', error: '' });
       window.dispatchEvent(
         new CustomEvent('allrice:workbench-files-changed', {
           detail: { kind: 'favorite', objectId, favorite },
         }),
       );
     } catch (cause) {
-      if (optimistic) {
+      const stillOwned = pendingOptimistic.current?.generation === generation;
+      if (stillOwned) {
+        pendingOptimistic.current = null;
+      }
+      if (optimistic && stillOwned) {
         await optimistic.rollback().catch(() => {});
-      } else if (scope && !scope.signal.aborted) {
+      } else if (
+        scope &&
+        !scope.signal.aborted &&
+        generation === writeEpoch.current
+      ) {
         clearPendingDeliverableFavorite(scope, objectId);
       }
       if (
@@ -151,7 +197,7 @@ export function useWorkbenchFileFavorite(props: {
         !controller.signal.aborted &&
         current.current.key === key &&
         current.current.data === data &&
-        generation === epoch.current
+        generation === writeEpoch.current
       )
         setState({
           key,

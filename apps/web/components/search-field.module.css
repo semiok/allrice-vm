@@ -13,6 +13,7 @@
   background: var(--dsw-alias-bg-base);
   color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-xs-13);
+  font-family: var(--ar-font-family-ui);
   font-weight: 400;
 }
 

@@ -91,8 +91,9 @@
   width: 100%;
   max-width: 760px;
   padding: 28px 36px;
-  background: var(--dsw-alias-bg-base);
-  color: var(--dsw-alias-label-primary);
+  background: var(--dsw-static-neutral-00);
+  color: var(--dsw-static-neutral-bluish-1000);
+  color-scheme: light;
   box-shadow: var(--dsw-shadow-lv1);
   outline: 1px solid var(--dsw-alias-border-l2);
 }

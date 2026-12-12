@@ -5,6 +5,7 @@
   min-height: 0;
   color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-xs-13);
+  font-family: var(--ar-font-family-ui);
 }
 .deliveryDetail {
   overflow: hidden;
@@ -129,6 +130,7 @@
   padding: 0;
   background: var(--dsw-alias-bg-layer-1);
   font: var(--dsw-font-xs-13);
+  font-family: var(--ar-font-family-ui);
 }
 .favorite {
   display: inline-flex;
@@ -243,6 +245,9 @@
   margin: 10px var(--ar-space-5, 20px);
   border: 1px solid var(--dsw-alias-state-error-primary);
   border-radius: var(--dsw-radius-sm);
+}
+.error.error.error {
+  color: var(--ar-danger-text);
 }
 @media (max-width: 600px) {
   .deliveryDetail > .error {

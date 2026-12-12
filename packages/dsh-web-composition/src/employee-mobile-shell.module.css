@@ -1,9 +1,21 @@
 /* Scope viewport locking, sticky header, rightbar strip divider and mobile shell
  * overrides to this profile (same pattern as employee-settings.module.css). */
-.workbenchShell:global(html:has(#app, #root)),
-.workbenchShell:global(body:has(#app, #root)),
-.workbenchShell :global(:is(#app, #root)) {
+.workbenchShell:global(html:has(#app)),
+.workbenchShell:global(body:has(#app)),
+.workbenchShell :global(#app) {
   height: 100%;
+  height: var(--ar-viewport-height, 100dvh);
+  max-height: var(--ar-viewport-height, 100dvh);
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.workbenchShell:global(html[data-ar-viewport-shrunk]),
+.workbenchShell:global(html[data-ar-viewport-shrunk] body),
+.workbenchShell:global(html[data-ar-viewport-shrunk])
+  :global(:is(#app, #root)) {
   height: var(--ar-viewport-height, 100dvh);
   max-height: var(--ar-viewport-height, 100dvh);
   width: 100%;

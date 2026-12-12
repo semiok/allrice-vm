@@ -27,6 +27,7 @@ import {
   TabsList,
   TabsTrigger,
   useWorkbenchInfiniteQuery,
+  type WorkbenchKeyPart,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
 import {
@@ -55,6 +56,7 @@ import {
   deliverablesQueryParams,
   getPendingDeliverableFavorites,
   previewLruForScope,
+  usePendingDeliverableFavoritesVersion,
   useWorkbenchPanelQueryScope,
   WORKBENCH_FILE_DETAIL_RESOURCE,
   WORKBENCH_FILES_RESOURCE,
@@ -154,16 +156,30 @@ export function WorkbenchFilesPanel(props: {
     [category, employeeId, debouncedQuery],
   );
 
-  // Reset saved scroll position when filter/owner changes, not when tab hides/shows.
+  // Reset saved scroll position and multi-page pagination when filter/owner changes, not when tab hides/shows.
   const filterIdentity = `${props.ownerKey}/${category}/${employeeId}/${debouncedQuery}`;
-  const prevFilterIdentity = useRef(filterIdentity);
+  const prevFilterRef = useRef<{
+    identity: string;
+    params: readonly WorkbenchKeyPart[];
+    multiPage: boolean;
+  }>({ identity: filterIdentity, params: queryParams, multiPage: false });
   useLayoutEffect(() => {
-    if (prevFilterIdentity.current !== filterIdentity) {
-      prevFilterIdentity.current = filterIdentity;
+    const prev = prevFilterRef.current;
+    if (prev.identity !== filterIdentity) {
+      if (prev.multiPage && !queryScope.signal.aborted) {
+        void queryScope
+          .evict(WORKBENCH_FILES_RESOURCE, ...prev.params)
+          .catch(() => {});
+      }
+      prevFilterRef.current = {
+        identity: filterIdentity,
+        params: queryParams,
+        multiPage: false,
+      };
       savedScrollTop.current = 0;
       if (list.current) list.current.scrollTop = 0;
     }
-  }, [filterIdentity]);
+  }, [filterIdentity, queryParams, queryScope]);
 
   // Chromium resets scrollTop to 0 when an ancestor toggles display:none (`hidden`).
   useLayoutEffect(() => {
@@ -186,7 +202,6 @@ export function WorkbenchFilesPanel(props: {
       getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
       staleTime: WORKBENCH_LIST_STALE_MS,
       gcTime: WORKBENCH_LIST_GC_MS,
-      keepPreviousData: !withdrawnCatalog,
       enabled: props.active,
       async read(pageParam, signal) {
         try {
@@ -215,6 +230,9 @@ export function WorkbenchFilesPanel(props: {
               ?.status;
             if (status === 401 || status === 403 || status === 404) {
               setWithdrawnCatalog(true);
+              queryScope.evictResource(WORKBENCH_FILES_RESOURCE, {
+                excludeParams: queryParams,
+              });
               previewLruForScope(queryScope).clear();
             }
           }
@@ -225,7 +243,18 @@ export function WorkbenchFilesPanel(props: {
     queryScope,
   );
 
+  const pageCount = deliverablesQuery.data?.pages.length ?? 0;
+  useEffect(() => {
+    if (prevFilterRef.current.identity === filterIdentity && pageCount > 1) {
+      prevFilterRef.current.multiPage = true;
+    }
+  }, [filterIdentity, pageCount]);
+
+  const pendingFavoritesVersion =
+    usePendingDeliverableFavoritesVersion(queryScope);
+
   const catalog = useMemo<WorkbenchDeliverablesActionsCatalog | null>(() => {
+    void pendingFavoritesVersion;
     if (withdrawnCatalog) return null;
     const pages = deliverablesQuery.data?.pages;
     if (!pages?.length) return null;
@@ -275,6 +304,7 @@ export function WorkbenchFilesPanel(props: {
     withdrawnCatalog,
     props.dataClient,
     queryScope,
+    pendingFavoritesVersion,
     category,
     debouncedQuery,
   ]);
@@ -282,9 +312,10 @@ export function WorkbenchFilesPanel(props: {
   const error = deliverablesQuery.error ? message(deliverablesQuery.error) : '';
   const loading =
     props.active &&
-    ((!catalog && !error && deliverablesQuery.isFetching) ||
+    !error &&
+    (deliverablesQuery.isFetching ||
       deliverablesQuery.isFetchingNextPage ||
-      (!catalog && !error && deliverablesQuery.isPending));
+      (!catalog && deliverablesQuery.isPending));
 
   const referenceActions = useWorkbenchFileReference(props);
   const favorite = useWorkbenchFileFavorite({ ...props, queryScope });
@@ -717,7 +748,7 @@ function FileMenu({
       <Tooltip label="引用到对话" side="bottom" portal>
         <span data-reference-quote>
           <IconButton
-            size="sm"
+            size="xs"
             variant="ghost"
             type="button"
             className={`${nativeFiles.tool} ${css.iconAction} ${css.rowIconButton}`}
@@ -736,7 +767,7 @@ function FileMenu({
               render={
                 <IconButton
                   variant="ghost"
-                  size="sm"
+                  size="xs"
                   className={`${nativeFiles.tool} ${css.rowIconButton}`}
                   aria-label={`文件选项 ${file.fileName}`}
                 >
