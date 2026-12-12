@@ -198,7 +198,7 @@
         "status": "sealed",
         "imageName": "materials-data-fonts-noto-sans-cjk-sc-2.004.ext4",
         "bytes": 25165824,
-        "digest": "9ee72380bf5a69a224ec71aed5922bb733b79dd7e04d3ed658476b3361f31114"
+        "digest": "828f78a63649287077ad0f7b522000c596af94662ae2ed96fe9cba3806f997b3"
       },
       {
         "artifactId": "chem-eam",
@@ -248,8 +248,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-ase-structures",
-      "sourceChecksum": "sha256:b43fe0794aa4ff03d9f186b34f503e45b642645aaee00b077ac1a6f47b57288f",
-      "contentChecksum": "sha256:faa032f322e9e9af41753968fa73e75032b4c15c72098bef8fd9aa05e1c6e6f8",
+      "sourceChecksum": "sha256:3115c2b674cddd1f7aecfad67e64785eb734616d1dd034ba453c0a59eeeda975",
+      "contentChecksum": "sha256:8af0644085c93e2030d5643d377bd6e3e77a7f87e6c3505bc9b08ca6010f88b0",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -321,8 +321,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-pymatgen-analysis",
-      "sourceChecksum": "sha256:87aeb37331d7fd236c6749c522fe81e731ee6a27329b5583c9c36ebe6d39572e",
-      "contentChecksum": "sha256:dda63e666472680973de6a6329e1a3381257754f00ad2fef9c963dd0ae456ab2",
+      "sourceChecksum": "sha256:c78df935f1fb61248246f9660c9667f84c67bf2e78c196c4bbe8ceb4918ee2f4",
+      "contentChecksum": "sha256:ffc3040de70ca417aa2f433e1cbbee399a0b3ef3bdc1fbfa39d79abbee303e5e",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -394,8 +394,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-qe-dft-convergence",
-      "sourceChecksum": "sha256:872e5388fe1bd4b5a60592185fd73ee3e8e4aeeb218862b90a7901c7b6144e8f",
-      "contentChecksum": "sha256:8a635398d5468bdc0f13c07f694faa89a838da11686b224680258241c890f2d5",
+      "sourceChecksum": "sha256:891507283f68c00bba9d19a5210c6d5a7bade9f0098c74ba022a683863429e8d",
+      "contentChecksum": "sha256:2237ed8c5a6566ddd828f60202d501e29dacc8fa3037b8dd13fdf217c97dc31b",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -467,8 +467,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-lammps-elastic-md",
-      "sourceChecksum": "sha256:8a4ae8b30391565bd8b9395b5a5fe0109531f95b5c055ff1852626fda4950651",
-      "contentChecksum": "sha256:30f8fb6c056a6eea04474f9f058cd7efe0b84ad78160099d54b05a68affe246c",
+      "sourceChecksum": "sha256:b732e900de94391ac8560c9ec2b95474c4e17cdfeeb3c882da64427591ae1334",
+      "contentChecksum": "sha256:28c89cee770c85ed9ba30584a97048f81f1e562de5fb30b86639ec3f99c8ea46",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -549,8 +549,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-mlip-mace-chgnet",
-      "sourceChecksum": "sha256:2d04700b055dee5417c1cc3f8023a8a0623094ef332fe7f06dda8ee06988baad",
-      "contentChecksum": "sha256:9d872c779b5a2216edd2a99815a829b37c7dac35107dd826aa5e6f713ec3e2a0",
+      "sourceChecksum": "sha256:d42f0a6f17be5e2612da30cb626923f7b30c512a9c2a1356760624a938013ebb",
+      "contentChecksum": "sha256:93e35c439c7b93500fa9aa26a1e18202e9f830bf3b49c888797b9acd2f2faa13",
       "resources": [
         {
           "path": "references/LICENSE.chgnet.txt",
@@ -644,8 +644,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-xrd-phase-rietveld",
-      "sourceChecksum": "sha256:f735b8e6af84c8178dcef9b7a261fd6835390380fb733590a9922e0e95e66b15",
-      "contentChecksum": "sha256:7d8da04443437dfe98f40bd3c77178ded4442c257d8bfa2dd78270df7a31b007",
+      "sourceChecksum": "sha256:d46a7ffc00db4a6e885bdcfca30d2e05f0f3cd57da27ae185e10464f7066bf5a",
+      "contentChecksum": "sha256:11bdc9bbc830fb0de68f0fbd50bb21680a10748ba22c1fcbc2b33978d01a7f52",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -664,8 +664,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 20719,
-          "checksum": "sha256:2fa8fb3212671d57355ef49a4435db42d0ada6ae358b7ba731a44c2b467b4b35"
+          "bytes": 20570,
+          "checksum": "sha256:d868bc72eb3a0cfce99f03e2bbee5c360f3020f0d7f7c22b92db01f626ee8043"
         }
       ],
       "requirements": {
@@ -725,8 +725,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-pycalphad-phase-diagram",
-      "sourceChecksum": "sha256:3d9ce6b94e9813d585ee366c460c1907667f2b5d93eedd802961779c2f3e0a61",
-      "contentChecksum": "sha256:b4a74f0fcf29b21e7f827645ff1fc0cf9040a88c8a13adfac08f22f04e7731cd",
+      "sourceChecksum": "sha256:753ea1b122a34842c5a073d07b50613c967828b92f27a65470f21216d6250eaa",
+      "contentChecksum": "sha256:81d3903c50d2d38c84c9a60837a8d754d1d8441eca92de3140406ad32671d725",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -799,8 +799,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-offline-refdb-verify",
-      "sourceChecksum": "sha256:19569c23db3259fce938adb9985b29144400cf005ea3745b7a89737cfd213117",
-      "contentChecksum": "sha256:634043a7e135e7c814982b61738c873b39a174047ab37c3282609053e7a4a397",
+      "sourceChecksum": "sha256:e33d7f98c059873a95ac7bff1606ede1aff19567bbcfe3220a4fa1dc4afbea48",
+      "contentChecksum": "sha256:52883d5e41a798ecfb77c35c181915673cb77e251436b0f34b5404ee4c085a4f",
       "resources": [
         {
           "path": "references/LICENSE.axscience.txt",
@@ -895,8 +895,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-raman-spectroscopy",
-      "sourceChecksum": "sha256:41738e5d31dd868026efe50c563f87e1c49d2ac62b31e77fbcf24b9345ae680f",
-      "contentChecksum": "sha256:36de9066bb8920e2a48fcfd34120539400ce355a5123b864473cac7d6b5652cb",
+      "sourceChecksum": "sha256:a37e09ddcfdb5d1814df5f20b11f043ad30e0ac50b6ea371d16c040082c33aa7",
+      "contentChecksum": "sha256:0a7d9856bbdd8c41223b3b6b35ec671ccc7e631334a8c48e6a2289de5fc2f803",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -984,8 +984,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-eis-impedance-fit",
-      "sourceChecksum": "sha256:494e24b49746e26b6738ba73d51f0ae5008831f071c02319e261df21d457f6b8",
-      "contentChecksum": "sha256:45006cb5abaf90d118d020d9757a79f958fbdce8c2bff898daf2fc309ffaa4bd",
+      "sourceChecksum": "sha256:96d9a1a01f2b916fd14f46690c42b3ff0e5c743b9323fddbb21c0a15076b0290",
+      "contentChecksum": "sha256:66ed7d412809532828bbdcc7208ad58d6e20774afda0fb1846ab7868320de45d",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -1004,8 +1004,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 17577,
-          "checksum": "sha256:5880148e3ec641c3b5239abe33eef264c332b0e272656838189600f730ec5ee9"
+          "bytes": 15599,
+          "checksum": "sha256:c68179d0240b3697e133881eefdc921bfe0d3e8fe7fa44b8a99eef6dfa35ad4d"
         }
       ],
       "requirements": {
@@ -1039,5 +1039,5 @@
       ]
     }
   ],
-  "releaseDigest": "sha256:c5cd948979e04b1b53f9144f52133fbd6f9e9c2d3347c0343fb485b66c8effa7"
+  "releaseDigest": "sha256:61a94f2e045b93b3f524a841b060f125dc0cc471d0a790c16e69658128775028"
 }

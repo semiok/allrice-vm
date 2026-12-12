@@ -111,6 +111,7 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
         '亲自读盘',
         'Pillow 局部裁剪',
         'sources.md',
+        'https://doi.org/<DOI>',
         'replacesFeedbackIds',
         'citations',
       ])
@@ -130,6 +131,7 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
         );
         expect(skill.content).toContain('sameSpectrumComparison');
         expect(skill.content).toContain('负相角');
+        expect(skill.content).toContain('"svg.fonttype": "path"');
       }
       // Frontmatter stripped; actionable resources embedded.
       expect(skill.content.startsWith('---\n')).toBe(false);

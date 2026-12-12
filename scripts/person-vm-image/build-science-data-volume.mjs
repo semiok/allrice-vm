@@ -27,7 +27,8 @@ async function digest(file) {
   return hash.digest('hex');
 }
 
-export async function stageScienceData(manifest, tree) {
+export async function stageScienceData(manifest, staging) {
+  const tree = resolve(staging);
   const { files } = JSON.parse(readFileSync(manifest, 'utf8'));
   if (!Array.isArray(files) || !files.length)
     throw Error('Missing data assets');
@@ -90,6 +91,8 @@ export async function buildScienceDataVolume(manifest, output, sizeMiB) {
   if (!Number.isSafeInteger(sizeMiB) || sizeMiB <= 0)
     throw Error('Expected integer image size in MiB');
   const root = resolve(output);
+  if (realpathSync(dirname(root)) !== dirname(root))
+    throw Error('Expected a canonical output parent');
   const scratch = mkdtempSync(join(dirname(root), '.science-'));
   try {
     const tree = join(scratch, 'tree');
@@ -97,10 +100,15 @@ export async function buildScienceDataVolume(manifest, output, sizeMiB) {
     const publish = join(scratch, 'publish');
     mkdirSync(publish, { mode: 0o700 });
     const image = join(publish, 'volume.ext4');
+    const conf = join(scratch, 'mke2fs.conf');
+    writeFileSync(
+      conf,
+      '[defaults]\nbase_features = sparse_super,large_file,filetype,ext_attr,dir_index\n[fs_types]\next4 = {\nfeatures = extent,flex_bg,uninit_bg,dir_nlink,extra_isize\n}\n',
+    );
     const run = (tool, ...args) =>
       execFileSync(tool, args, {
         cwd: scratch,
-        env: { PATH: process.env.PATH, LC_ALL: 'C' },
+        env: { PATH: process.env.PATH, LC_ALL: 'C', MKE2FS_CONFIG: conf },
         encoding: 'utf8',
       });
     run(
@@ -126,9 +134,10 @@ export async function buildScienceDataVolume(manifest, output, sizeMiB) {
     // debugfs can exit successfully after a failed command. Read back inodes
     // and hash the actual extracted bytes with no writes to the image.
     const directories = new Set(['/']);
-    function checkMode(path, mode) {
+    function checkMode(path, type, mode) {
       const inode = run('debugfs', '-R', 'stat ' + path, image);
       if (
+        !inode.includes('Type: ' + type) ||
         !inode.includes('Mode:  ' + mode) ||
         !/^User:\s+0\s+Group:\s+0\b/m.test(inode)
       )
@@ -137,14 +146,14 @@ export async function buildScienceDataVolume(manifest, output, sizeMiB) {
     for (const { path, sha256 } of sources.files) {
       for (let dir = dirname('/' + path); dir !== '/'; dir = dirname(dir))
         directories.add(dir);
-      checkMode('/' + path, '0444');
+      checkMode('/' + path, 'regular', '0444');
       const extracted = join(scratch, 'verify');
       run('debugfs', '-R', 'dump /' + path + ' verify', image);
       if ((await digest(extracted)) !== sha256)
         throw Error('Image content mismatch: ' + path);
       rmSync(extracted);
     }
-    for (const dir of directories) checkMode(dir, '0555');
+    for (const dir of directories) checkMode(dir, 'directory', '0555');
     const bytes = lstatSync(image).size;
     if (bytes !== sizeMiB * 1024 ** 2) throw Error('Unexpected image size');
     const receipt = { ...sources, bytes, sha256: await digest(image) };
@@ -153,6 +162,7 @@ export async function buildScienceDataVolume(manifest, output, sizeMiB) {
       JSON.stringify(receipt, null, 2) + '\n',
       { mode: 0o444 },
     );
+    chmodSync(join(publish, 'volume.json'), 0o444);
     mkdirSync(root, { mode: 0o700 });
     try {
       renameSync(publish, root);
@@ -171,7 +181,7 @@ if (
   resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 ) {
   const [manifest, output, size] = process.argv.slice(2);
-  if (!manifest || !output || !size)
+  if (process.argv.length !== 5 || !manifest || !output || !size)
     throw Error(
       'Usage: build-science-data-volume.mjs assets.json output sizeMiB',
     );

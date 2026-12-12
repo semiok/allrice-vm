@@ -427,7 +427,7 @@ const materialsScienceVolumes: readonly SciencePackVolumeBinding[] = [
     artifactId: 'materials-fonts',
     role: 'data',
     imageName: 'materials-data-fonts-noto-sans-cjk-sc-2.004.ext4',
-    digest: '9ee72380bf5a69a224ec71aed5922bb733b79dd7e04d3ed658476b3361f31114',
+    digest: '828f78a63649287077ad0f7b522000c596af94662ae2ed96fe9cba3806f997b3',
     bytes: 25_165_824,
   }),
 ];
@@ -438,11 +438,11 @@ const materialsScienceCatalog: SciencePackCatalog = {
       id: 'qe',
       name: 'Quantum ESPRESSO',
       version: '7.5',
-      envArtifactId: 'materials-phase1-native',
+      envArtifactId: 'chem-qe',
       memoryHintMiB: 4096,
       license: 'GPL-2.0',
       summary:
-        '第一性原理平面波 DFT 求解器（pw.x），支持截断能与 k 点网格独立收敛、表面吸附与 SCF 弛豫。',
+        'chem-qe 待挂载。第一性原理平面波 DFT 求解器（pw.x），支持截断能与 k 点网格独立收敛、表面吸附与 SCF 弛豫。',
       aliases: [
         'Quantum ESPRESSO',
         'QE',
@@ -459,11 +459,11 @@ const materialsScienceCatalog: SciencePackCatalog = {
       id: 'lammps',
       name: 'LAMMPS',
       version: 'stable_22Jul2025',
-      envArtifactId: 'materials-phase1-native',
+      envArtifactId: 'chem-lammps',
       memoryHintMiB: 4096,
       license: 'GPL-2.0',
       summary:
-        '经典分子动力学与力学松弛引擎，支持 EAM 合金势弹性模量、应力-应变与能量曲率交叉复算。',
+        'chem-lammps 和 chem-eam 待挂载。经典分子动力学与力学松弛引擎，支持 EAM 合金势弹性模量、应力-应变与能量曲率交叉复算。',
       aliases: ['LAMMPS', 'EAM', 'MD', '分子动力学', '弹性应变', '体积模量'],
       recommendedParams: 'units=metal · pair_style=eam/alloy · 2-4 threads',
       requiresLocalVolume: true,
@@ -554,8 +554,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       mountSubpath: 'pseudo/sssp',
       sha256:
         '22815ea7b9baa7bdb47fff94c79a3cedba4cd6cb428c462c74d246418dacc760',
-      summary:
-        '固定摘要的 SSSP 赝势与标准晶体算例参考集，用于 QE 收敛与离线复核。',
+      summary: '固定摘要的 SSSP 赝势与 GPAW 数据，用于 QE 收敛与离线复核。',
       aliases: ['SSSP', 'UPF', '赝势', 'Si', 'reference'],
       requiresLocalVolume: true,
     },
@@ -627,7 +626,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       sha256:
         '0b43f17ad3ebb99a2240693da29fe4f1c724f31e4d347f101c8e59ec2c301d3b',
       summary:
-        '通用无机晶体等变机器学习原子间势（已核 MIT 权重许可），支持 ARM64 CPU 能量/受力推断。',
+        'chem-mlip-cpu 待挂载。通用无机晶体等变机器学习原子间势（已核 MIT 权重许可），支持 ARM64 CPU 能量/受力推断。',
       aliases: ['MACE', 'MACE-MP-0', 'MLIP', '机器学习势'],
       recommendedParams: 'device=cpu · default_dtype=float64 · 8192 MiB 档',
       requiresLocalVolume: true,
@@ -672,10 +671,10 @@ const materialsScienceCatalog: SciencePackCatalog = {
       title: 'MAT01 · Quantum ESPRESSO DFT 收敛与基础算例',
       category: '第一性原理计算',
       deliverableType: 'research-computation-bundle',
-      envArtifactId: 'materials-phase1-native',
+      envArtifactId: 'chem-qe',
       recommendedMemoryMiB: 4096,
       summary:
-        '执行平面波 DFT 截断能与 k 点网格独立收敛测试及基础 SCF/弛豫，固定赝势摘要并交付标准计算包。',
+        'chem-qe 待挂载。执行平面波 DFT 截断能与 k 点网格独立收敛测试及基础 SCF/弛豫，固定赝势摘要并交付标准计算包。',
       tags: ['Quantum ESPRESSO', 'DFT', '截断能', 'k点收敛'],
       exampleTask:
         '用固定 SSSP Si PBE 赝势对硅原胞分别独立扫描截断能（24/36/48 Ry）与 k 网格（2×2×2 到 6×6×6），按 5 meV/atom 阈值验收并交付计算包。',
@@ -689,10 +688,10 @@ const materialsScienceCatalog: SciencePackCatalog = {
       title: 'MAT05 · LAMMPS 分子动力学与弹性模拟',
       category: '分子动力学与力学',
       deliverableType: 'research-computation-bundle',
-      envArtifactId: 'materials-phase1-native',
+      envArtifactId: 'chem-lammps',
       recommendedMemoryMiB: 4096,
       summary:
-        '执行经典分子动力学与准静态弹性/体积模量模拟，核对单位制、力场摘要与应力-应变交叉验证。',
+        'chem-lammps 和 chem-eam 待挂载。执行经典分子动力学与准静态弹性/体积模量模拟，核对单位制、力场摘要与应力-应变交叉验证。',
       tags: ['LAMMPS', 'EAM', '体积模量', '分子动力学'],
       exampleTask:
         '用固定 Al EAM 势对 108 原子 FCC 铝超胞施加 ±2% 体积应变，分别从压力斜率与势能曲率交叉复算体积模量并交付计算包。',
@@ -706,10 +705,10 @@ const materialsScienceCatalog: SciencePackCatalog = {
       title: 'MAT08/10 · 机器学习原子势推断与松弛（MACE / CHGNet）',
       category: '机器学习原子势',
       deliverableType: 'research-computation-bundle',
-      envArtifactId: 'materials-phase1-native',
+      envArtifactId: 'chem-mlip-cpu',
       recommendedMemoryMiB: 8192,
       summary:
-        '在 ARM64 CPU 上用 MACE-MP-0 与 CHGNet 执行能量/受力/应力推断与受限步数结构松弛。',
+        'chem-mlip-cpu 待挂载。在 ARM64 CPU 上用 MACE-MP-0 与 CHGNet 执行能量/受力/应力推断与受限步数结构松弛。',
       tags: ['MACE', 'CHGNet', 'MLIP', '结构松弛'],
       exampleTask:
         '在 ARM64 CPU 上用封签 MIT MACE-MP-0 small 与 PyTorch CHGNet 对畸变硅晶胞执行单点推断与受限步数结构松弛，验证净合力与收敛曲线并交付计算包。',
@@ -868,8 +867,9 @@ const materialsScienceCatalog: SciencePackCatalog = {
       matId: 'MAT01',
       title: 'MAT01 · QE 硅原胞截断能与 k 点收敛',
       deliverableType: 'research-computation-bundle',
-      envArtifactId: 'materials-phase1-native',
-      summary: '固定 SSSP Si 赝势独立扫描截断能与 k 网格，输出收敛曲线计算包。',
+      envArtifactId: 'chem-qe',
+      summary:
+        'chem-qe 待挂载。固定 SSSP Si 赝势独立扫描截断能与 k 网格，输出收敛曲线计算包。',
       recommendedParams:
         'ecutwfc=24/36/48 Ry · k-mesh=2×2×2..6×6×6 · 阈值 5 meV/atom',
       draftPrompt:
@@ -883,8 +883,9 @@ const materialsScienceCatalog: SciencePackCatalog = {
       matId: 'MAT05',
       title: 'MAT05 · LAMMPS FCC 铝弹性应变趋势',
       deliverableType: 'research-computation-bundle',
-      envArtifactId: 'materials-phase1-native',
-      summary: '对 Al 超胞施加体积应变，从压力斜率与能量曲率交叉复算体积模量。',
+      envArtifactId: 'chem-lammps',
+      summary:
+        'chem-lammps 和 chem-eam 待挂载。对 Al 超胞施加体积应变，从压力斜率与能量曲率交叉复算体积模量。',
       recommendedParams: '108 atoms FCC Al · ±2% 体积应变 · EAM/alloy',
       draftPrompt:
         '请使用材料科研环境中的 LAMMPS 与固定 Al EAM 力场，对 108 原子 FCC 铝超胞施加 ±2% 体积应变，分别从压力斜率与势能曲率交叉复算体积模量，记录力场 SHA-256 并交付计算包。',
@@ -940,9 +941,9 @@ const materialsScienceCatalog: SciencePackCatalog = {
       matId: 'MAT08',
       title: 'MAT08 · MACE-MP-0 与 CHGNet 晶体松弛对比',
       deliverableType: 'research-computation-bundle',
-      envArtifactId: 'materials-phase1-native',
+      envArtifactId: 'chem-mlip-cpu',
       summary:
-        '用封签 MIT MACE-MP-0 small 与 CHGNet 执行单点推断与受限步数松弛。',
+        'chem-mlip-cpu 待挂载。用封签 MIT MACE-MP-0 small 与 CHGNet 执行单点推断与受限步数松弛。',
       recommendedParams: 'ARM64 CPU · 8192 MiB 档 · MACE-MP-0 small + CHGNet',
       draftPrompt:
         '请使用材料科研环境中的封签 MIT MACE-MP-0 small 与 CHGNet 模型，对畸变硅晶胞执行单点推断与受限步数结构松弛，校验净合力与收敛曲线并交付计算包。',
@@ -969,7 +970,7 @@ export const materialsSciencePackCanonicalDescriptor = {
 
 /** SHA-256 of JSON.stringify(materialsSciencePackCanonicalDescriptor), verified by unit test. */
 export const MATERIALS_SCIENCE_PACK_RELEASE_DIGEST =
-  'sha256:c5cd948979e04b1b53f9144f52133fbd6f9e9c2d3347c0343fb485b66c8effa7' as const;
+  'sha256:61a94f2e045b93b3f524a841b060f125dc0cc471d0a790c16e69658128775028' as const;
 
 export const materialsSciencePackRelease = {
   ...materialsSciencePackCanonicalDescriptor,

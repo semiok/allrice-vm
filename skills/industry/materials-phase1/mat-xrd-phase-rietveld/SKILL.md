@@ -54,7 +54,7 @@ rcParams.update({"font.family": [family, "DejaVu Sans"], "axes.unicode_minus": T
 
 过程摘要、图题、坐标轴、图例默认中文，用户指定语言优先，保留公式、单位、专名和 DOI。对比图有同量纲同条件实验值时默认加参考线，标注条件与出处。主员工 `present` 前亲自读盘，核对 metrics.json/CSV 并复算关键值，回读 PNG，检查中文、−、Å、Ω、θ 和边界。多子图或密集图用 Pillow 局部裁剪，检查标注、误差棒和图例。仅当路由返回可见图像且实际看过才能称视觉复查，否则说明仅做程序检查，不凭口头汇总交付。
 
-下文及附件的全包要求只适用于复现包，SVG 留在包内。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列实际引用的题名、DOI 或出处，不编造。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
+下文及附件的全包要求只适用于复现包，SVG 留在包内。基准 SVG 的文字依赖阅读端字体。面向用户的中文图用已注册字体渲染 PNG，复现包另制 SVG 时设 `rcParams["svg.fonttype"]="path"` 并核对成品。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列 `题名 — https://doi.org/<DOI>`，替换为真实 DOI，不裸写编号。无 DOI 则据实列出处。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
 
 ## AllRice 运行环境与资源适配
 

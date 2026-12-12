@@ -47,7 +47,7 @@ describe('science-pack contracts', () => {
       guestMount: '/opt/refdata/materials-fonts',
       bytes: 25_165_824,
       digest:
-        '9ee72380bf5a69a224ec71aed5922bb733b79dd7e04d3ed658476b3361f31114',
+        '828f78a63649287077ad0f7b522000c596af94662ae2ed96fe9cba3806f997b3',
     });
     const font = materialsSciencePackRelease.volumes.at(-1)!;
     for (const change of [
@@ -142,9 +142,25 @@ describe('science-pack contracts', () => {
     for (const skill of materialsSciencePackRelease.catalog.skills) {
       const entry = manifestMap.get(skill.name);
       expect(entry?.id).toBe(skill.skillUuid);
-      if (entry && !pendingArtifactIds.has(entry.requirements.envArtifactId)) {
-        expect(entry.requirements.envArtifactId).toBe(skill.envArtifactId);
-      }
+      expect(entry?.requirements.envArtifactId).toBe(skill.envArtifactId);
+    }
+    const { software, skills, examples } = materialsSciencePackRelease.catalog;
+    for (const item of [...software, ...skills, ...examples]) {
+      if (pendingArtifactIds.has(item.envArtifactId))
+        expect(item.summary).toContain('待挂载');
+    }
+    for (const example of examples) {
+      expect(example.envArtifactId).toBe(
+        manifestMap.get(example.skillId)?.requirements.envArtifactId,
+      );
+    }
+    for (const [id, artifact] of [
+      ['qe', 'chem-qe'],
+      ['lammps', 'chem-lammps'],
+    ]) {
+      expect(software.find((item) => item.id === id)?.envArtifactId).toBe(
+        artifact,
+      );
     }
   });
 

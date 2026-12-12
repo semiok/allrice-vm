@@ -67,7 +67,7 @@ it('stages only reviewed assets with fixed permissions and a sorted content dige
       ]),
     ),
   });
-  expect(await stage([license, asset], 'stage2')).toEqual(result);
+  expect(await stage([license, asset], 'stage2/')).toEqual(result);
   expect(readdirSync(join(root, 'stage')).sort()).toEqual(['LICENSE', 'fonts']);
   for (const path of ['', 'fonts', asset.path, 'LICENSE']) {
     const stat = lstatSync(join(root, 'stage', path));

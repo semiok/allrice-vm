@@ -141,6 +141,7 @@ it('validates all seven real managed packages and requires their complete tool s
     '不假定有 LibreOffice',
     '不追加用户未要求的成果',
     '只交图',
+    'https://doi.org/<DOI>',
     '不加第三件',
   ])
     expect(body).toContain(text);

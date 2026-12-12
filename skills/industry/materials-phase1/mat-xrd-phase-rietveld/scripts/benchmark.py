@@ -352,11 +352,7 @@ def main() -> None:
         "engine": "scipy-staged-profile-fit",
         "gsasIIImportCheck": gsas_available,
         "gsasIIUsedForFit": False,
-        "gsasIINote": (
-            "GSAS-II Python module import verified in sealed diffraction env; "
-            "benchmark staged profile fit executed via deterministic SciPy least_squares on synthetic SRM 640f + NaCl "
-            "alongside real Zenodo mineral .dat peak search."
-        ),
+        "gsasIINote": "GSASIIscriptable 已导入，未用于拟合" if gsas_available else "未能导入 GSASIIscriptable，未执行 GSAS-II 精修",
         "wavelengthAng": CU_KA_ANG,
         "radiation": "Cu K-alpha1",
         "twoThetaRangeDeg": [20.0, 80.0],
@@ -407,13 +403,14 @@ def main() -> None:
     ]
 
     report = (
-        "# MAT17/MAT18 粉末 XRD 物相初筛与分阶段精修实测报告\n\n"
+        "# MAT17/MAT18 粉末 XRD · SciPy 合成谱分阶段剖面拟合\n\n"
         f"- 拟合引擎：`{metrics['engine']}`（`{platform.system()} {platform.machine()}`；"
-        f"GSAS-II 模块导入可用：`{gsas_available}`，本基准分阶段剖面拟合由 SciPy 执行并独立完成实盘 Zenodo 矿物寻峰，不冒充 GSAS-II 精修）\n"
+        f"{metrics['gsasIINote']}）\n"
+        f"- 实盘 Zenodo 矿物寻峰 {len(real_minerals)}/3，{'、'.join(real_minerals) or '未读取到矿物谱，跳过'}\n"
         f"- 耗时：`{wall_s} s` | 峰值 RSS：`{rss_mib} MiB`\n"
         f"- 寻峰识别：共检出 `{len(peak_rows)}` 个显著衍射峰，相对零点未偏移参考峰匹配数 `{sum(1 for r in peak_rows if r['matched'])}`\n"
         f"- 选定保守候选（6 阶 Chebyshev 背景 + cell+Zero，锁定 U/V/W）：`Rwp={selected['rwpPct']}%`，`Rp={selected['rpPct']}%`，`wR-bkg={selected['wrBkgPct']}%`，`R-bkg={selected['rBkgPct']}%`，`GOF={selected['gof']}`\n"
-        f"- 精修晶胞：Si `a={selected['aSiAng']}({int(round(selected['aSiEsd']*1e6))}) Å`（偏差 `{si_dev_pct:.5f}%`）；"
+        f"- 合成谱拟合晶胞：Si `a={selected['aSiAng']}({int(round(selected['aSiEsd']*1e6))}) Å`（偏差 `{si_dev_pct:.5f}%`）；"
         f"NaCl `a={selected['aNaClAng']}({int(round(selected['aNaClEsd']*1e6))}) Å`（偏差 `{nacl_dev_pct:.5f}%`）\n"
         f"- 辩证审查：正残差未解释峰数 `{selected['unexplainedPositivePeaks']}`；10 阶背景未带来显著物理改善（`Rwp={fit_bkg10['rwpPct']}%`），保留 6 阶保守模型。\n"
     )

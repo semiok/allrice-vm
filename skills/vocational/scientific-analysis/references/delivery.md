@@ -18,7 +18,7 @@ Markdown 报告中的图片使用相对文件名，并交付对应 PNG，说明�
 
 工作簿重开核对范围、数值、公式与缓存、列宽和打印范围。长文核标题、图表与交叉引用。有授权渲染工具才检查分页、跨页表和裁切，不假定有 LibreOffice，不把结构回读说成重算或版式验收。
 
-仅在材料包原生 `present` 路径，依赖文献的首版默认同交极简 `sources.md`，列题名与真实 DOI 或出处。用户明确只要单张纯图就只交图。带 `replacesFeedbackIds` 的修订版仅交同目录主件和 `manifest.json`，保留真实 seriesId、parentVersionId、反馈 ID，引用写在清单顶层 `citations` 对象数组的 `doi` 中，不加第三件。若要求只交一件又需修订血缘，先澄清。
+仅在材料包原生 `present` 路径，依赖文献的首版默认同交极简 `sources.md`，逐项写 `题名 — https://doi.org/<DOI>`，替换为真实 DOI，不裸写编号。无 DOI 则据实列出处。用户明确只要单张纯图就只交图。带 `replacesFeedbackIds` 的修订版仅交同目录主件和 `manifest.json`，保留真实 seriesId、parentVersionId、反馈 ID，引用写在清单顶层 `citations` 对象数组的 `doi` 中，不加第三件。若要求只交一件又需修订血缘，先澄清。
 
 ## 原版本续办
 

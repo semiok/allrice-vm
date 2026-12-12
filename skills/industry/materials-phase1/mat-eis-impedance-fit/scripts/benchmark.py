@@ -72,83 +72,51 @@ def run_linkk_safe(freqs: np.ndarray, z: np.ndarray) -> dict:
 
 
 def render_svg(freqs: np.ndarray, z_obs: np.ndarray, z_fit: np.ndarray, rel_res_re: np.ndarray, rel_res_im: np.ndarray, out_svg: Path) -> None:
-    zr_min, zr_max = float(np.min(z_obs.real)), float(np.max(z_obs.real))
-    zi_max = max(float(np.max(-z_obs.imag)), 1e-6)
-    span_r = max(zr_max - zr_min, 1e-6)
+    from matplotlib import font_manager as fm, rc_context
+    from matplotlib.figure import Figure
 
-    def nyq_x(v):
-        return 35.0 + (v - zr_min) / span_r * 160.0
+    font = Path("/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf")
+    # The legacy standalone numerical fixture also runs without the industry volumes.
+    has_font = font.is_file()
+    if has_font:
+        fm.fontManager.addfont(str(font))
+        family = fm.FontProperties(fname=font).get_name()
+        assert Path(fm.findfont(fm.FontProperties(family=family), fallback_to_default=False)) == font
+    else:
+        family = "DejaVu Sans"
 
-    def nyq_y(v):
-        return 175.0 - ((-v) / zi_max) * 115.0
+    def label(zh, en):
+        return zh if has_font else en
 
-    obs_pts = " ".join(f"{nyq_x(z.real):.1f},{nyq_y(z.imag):.1f}" for z in z_obs)
-    fit_pts = " ".join(f"{nyq_x(z.real):.1f},{nyq_y(z.imag):.1f}" for z in z_fit)
-
-    logf = np.log10(freqs)
-    lf_min, lf_max = float(np.min(logf)), float(np.max(logf))
-    lf_span = max(lf_max - lf_min, 1e-6)
-
-    # Panel 2: Bode |Z| (log10) and phase (-deg)
-    logz_obs = np.log10(np.maximum(np.abs(z_obs), 1e-9))
-    logz_fit = np.log10(np.maximum(np.abs(z_fit), 1e-9))
-    lz_min, lz_max = float(min(np.min(logz_obs), np.min(logz_fit))), float(max(np.max(logz_obs), np.max(logz_fit)))
-    lz_span = max(lz_max - lz_min, 1e-6)
-    phase_obs = -np.degrees(np.angle(z_obs))
-    ph_max = max(float(np.max(np.abs(phase_obs))), 1.0)
-
-    def bx(lf):
-        return 230.0 + (lf - lf_min) / lf_span * 155.0
-
-    bode_mag_obs = " ".join(f"{bx(lf):.1f},{175.0 - ((lz - lz_min) / lz_span) * 115.0:.1f}" for lf, lz in zip(logf, logz_obs))
-    bode_mag_fit = " ".join(f"{bx(lf):.1f},{175.0 - ((lz - lz_min) / lz_span) * 115.0:.1f}" for lf, lz in zip(logf, logz_fit))
-    bode_ph = " ".join(f"{bx(lf):.1f},{175.0 - (max(ph, 0.0) / ph_max) * 115.0:.1f}" for lf, ph in zip(logf, phase_obs))
-
-    # Panel 3: Relative complex residuals
-    rmax = max(float(np.max(np.abs(rel_res_re))), float(np.max(np.abs(rel_res_im))), 0.01)
-
-    def rx(lf):
-        return 420.0 + (lf - lf_min) / lf_span * 155.0
-
-    re_pts = " ".join(f"{rx(lf):.1f},{118.0 - (r / rmax) * 52.0:.1f}" for lf, r in zip(logf, rel_res_re))
-    im_pts = " ".join(f"{rx(lf):.1f},{118.0 - (r / rmax) * 52.0:.1f}" for lf, r in zip(logf, rel_res_im))
-
-    svg = "\n".join(
-        [
-            '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="240" viewBox="0 0 600 240" '
-            'role="img" aria-label="电化学阻抗谱的阻抗平面、幅相与复数残差">',
-            '<rect width="100%" height="100%" fill="#ffffff"/>',
-            '<text x="20" y="22" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            "MAT26 电化学阻抗谱 · 模拟数据与模量加权拟合</text>",
-            '<text x="35" y="46" font-family="sans-serif" font-size="10" fill="#334155">阻抗平面 · 负虚部 −Im Z (Ω)</text>',
-            '<line x1="35" y1="175" x2="195" y2="175" stroke="#64748b"/>',
-            '<line x1="35" y1="55" x2="35" y2="175" stroke="#64748b"/>',
-            f'<polyline fill="none" stroke="#1e293b" stroke-width="1.6" points="{obs_pts}"/>',
-            f'<polyline fill="none" stroke="#dc2626" stroke-width="1.3" stroke-dasharray="4,2" points="{fit_pts}"/>',
-            '<text x="230" y="46" font-family="sans-serif" font-size="10" fill="#334155">幅相 · lg(|Z|/Ω) 与负相角 (°)</text>',
-            '<line x1="230" y1="175" x2="385" y2="175" stroke="#64748b"/>',
-            '<line x1="230" y1="55" x2="230" y2="175" stroke="#64748b"/>',
-            f'<polyline fill="none" stroke="#1e293b" stroke-width="1.5" points="{bode_mag_obs}"/>',
-            f'<polyline fill="none" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="4,2" points="{bode_mag_fit}"/>',
-            f'<polyline fill="none" stroke="#7c3aed" stroke-width="1.2" points="{bode_ph}"/>',
-            '<text x="420" y="46" font-family="sans-serif" font-size="10" fill="#334155">复数相对残差（无量纲）</text>',
-            '<line x1="420" y1="118" x2="575" y2="118" stroke="#94a3b8" stroke-dasharray="3,3"/>',
-            '<line x1="420" y1="55" x2="420" y2="175" stroke="#64748b"/>',
-            f'<polyline fill="none" stroke="#2563eb" stroke-width="1.3" points="{re_pts}"/>',
-            f'<polyline fill="none" stroke="#059669" stroke-width="1.3" points="{im_pts}"/>',
-            '<g font-family="sans-serif" font-size="10" fill="#334155" text-anchor="middle" y="190">'
-            '<text x="115" y="190">实部 Re Z (Ω)</text>'
-            '<text x="307" y="190">频率 lg(f/Hz)</text>'
-            '<text x="497" y="190">频率 lg(f/Hz)</text></g>',
-            '<text x="20" y="205" font-family="sans-serif" font-size="10" fill="#475569">'
-            "深蓝实线为模拟观测，红虚线为拟合，紫线为负相角。右图蓝线为实部残差，绿线为虚部残差。</text>",
-            '<text x="20" y="224" font-family="sans-serif" font-size="10" fill="#334155">'
-            "容性阻抗虚部为负，左图向上绘制 −Im Z。中图幅值与相角分别缩放，拟合残差按 1/|Z| 加权。</text>",
-            "</svg>",
-            "",
-        ]
-    )
-    out_svg.write_text(svg, encoding="utf-8")
+    with rc_context({"font.family": [family, "DejaVu Sans"], "svg.fonttype": "path",
+                     "svg.hashsalt": "mat26", "axes.unicode_minus": True, "font.size": 9}):
+        fig = Figure(figsize=(12, 4.2), layout="constrained")
+        nyquist, bode, residual = fig.subplots(1, 3)
+        fig.suptitle(label("电化学阻抗谱 · 模拟数据与模量加权拟合", "EIS · Synthetic data and modulus-weighted fit"))
+        observed = label("模拟观测", "Simulation")
+        fitted = label("拟合", "Fit")
+        frequency = label("频率 (Hz)", "Frequency (Hz)")
+        nyquist.plot(z_obs.real, -z_obs.imag, "o", markersize=3, label=observed)
+        nyquist.plot(z_fit.real, -z_fit.imag, "--", color="#c2410c", label=fitted)
+        nyquist.set(title=label("阻抗平面", "Nyquist"), xlabel=label("实部 Re Z (Ω)", "Re Z (Ω)"),
+                    ylabel=label("负虚部 −Im Z (Ω)", "−Im Z (Ω)"), aspect="equal")
+        nyquist.legend(loc="lower center")
+        points, = bode.loglog(freqs, np.abs(z_obs), "o", markersize=3, label=observed)
+        curve, = bode.loglog(freqs, np.abs(z_fit), "--", color="#c2410c", label=fitted)
+        bode.set(title=label("幅值与相角", "Bode"), xlabel=frequency, ylabel=label("模量 |Z| (Ω)", "|Z| (Ω)"))
+        phase = bode.twinx()
+        phase_line, = phase.semilogx(freqs, -np.angle(z_obs, deg=True), color="#7e22ce",
+                                     label=label("负相角", "−Phase"))
+        phase.set_ylabel(label("负相角 (°)", "−Phase (°)"), color=phase_line.get_color())
+        bode.legend(handles=[points, curve, phase_line], loc="upper right")
+        residual.axhline(0, color="#94a3b8", linestyle="--", linewidth=0.8)
+        residual.semilogx(freqs, 100 * rel_res_re, label=label("实部", "Real"))
+        residual.semilogx(freqs, 100 * rel_res_im, label=label("虚部", "Imaginary"), color="#047857")
+        residual.set(title=label("归一化复数残差", "Complex residuals"), xlabel=frequency,
+                     ylabel=label("相对残差 (%)", "Relative residual (%)"))
+        residual.margins(y=0.25)
+        residual.legend(loc="upper center", ncols=2)
+        fig.savefig(out_svg, format="svg", metadata={"Date": None})
 
 
 def write_bundle(out_dir: Path, payload: dict[str, bytes], env_lock: dict, receipt: dict) -> dict:
