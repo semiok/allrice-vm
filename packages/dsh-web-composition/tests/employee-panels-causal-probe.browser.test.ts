@@ -90,7 +90,7 @@ async function checkDomRestoration(page: Page, script: string) {
         next = document.createComment('owned-order-control');
       surface.className = 'surface-proof';
       if (raw !== null) surface.setAttribute('style', raw);
-      panel.setAttribute('aria-label', '企业资料');
+      panel.setAttribute('aria-label', 'Rice · 能力');
       panel.style.cssText = 'width:20px;height:20px';
       surface.append(panel);
       app.append(surface);
@@ -227,7 +227,7 @@ async function checkSamplingDom(page: Page, script: string) {
   ]) {
     const value = await page.evaluate((kind) => {
       document.body.innerHTML =
-        '<div id="frame" style="position:relative;width:200px;height:160px"><div data-rightbar-col style="position:absolute;left:80px;top:0;width:120px;height:160px;box-sizing:border-box;border-left:1px solid transparent;padding-top:12px"><div><section aria-label="企业资料" style="height:148px;position:relative"><i id="subject" class="diagnostic-subject" style="position:absolute;left:12px;top:12px;width:16px;height:16px;border-radius:8px;background:red"></i></section></div></div><div data-side="rightbar" style="position:absolute;left:80px;top:0;bottom:0;width:8px;margin-left:-4px;cursor:col-resize;z-index:11"></div></div>';
+        '<div id="frame" style="position:relative;width:200px;height:160px"><div data-rightbar-col style="position:absolute;left:80px;top:0;width:120px;height:160px;box-sizing:border-box;border-left:1px solid transparent;padding-top:12px"><div><section aria-label="Rice · 能力" style="height:148px;position:relative"><i id="subject" class="diagnostic-subject" style="position:absolute;left:12px;top:12px;width:16px;height:16px;border-radius:8px;background:red"></i></section></div></div><div data-side="rightbar" style="position:absolute;left:80px;top:0;bottom:0;width:8px;margin-left:-4px;cursor:col-resize;z-index:11"></div></div>';
       const control = document.querySelector<HTMLElement>(
         '[data-side="rightbar"]',
       )!;
@@ -465,7 +465,7 @@ suite('diagnostic-only panels causal probes; no acceptance claim', () => {
       );
       await native.evaluate(() => {
         window.__allricePanelsIntegration!.setTheme('light');
-        window.__allricePanelsIntegration!.setState('empty');
+        window.__allricePanelsIntegration!.setState('denied');
       });
       await native
         .locator('[aria-label="工作台入口"]')
@@ -485,7 +485,7 @@ suite('diagnostic-only panels causal probes; no acceptance claim', () => {
         '/?' +
         new URLSearchParams({
           kind: 'workflow',
-          state: 'empty',
+          state: 'denied',
           theme: 'light',
           paneWidth: String(original.root.width),
           paneHeight: String(original.root.height),

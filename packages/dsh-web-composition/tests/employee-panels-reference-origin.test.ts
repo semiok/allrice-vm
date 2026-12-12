@@ -3,6 +3,7 @@ import type { PanelsCausalSnapshot } from './employee-panels-causal-dom';
 import {
   classifyPanelsOriginEffect,
   comparePanelsOriginContent,
+  matchesTranslatedSvgEdges,
   cropPanelsOriginFrame,
 } from './employee-panels-reference-origin';
 import { screenshotPixels } from './sidebar-pixels';
@@ -118,6 +119,31 @@ describe('measured cross-side content differences', () => {
     expect(
       comparePanelsOriginContent(measured(793, 38), measured(0, 0)),
     ).toEqual([]);
+  });
+  it('requires exact projected SVG edges and the original rect at equal origins', () => {
+    const path = (x: number, width: number) => {
+      const snapshot = measured(x, 0);
+      Object.assign(snapshot.nodes[0]!, {
+        tag: 'path',
+        bbox: { x: 0, y: 0, width: 3.1375579833984375, height: 7 },
+        matrix: { a: 1, b: 0, c: 0, d: 1, e: x + 205.3125, f: 181 },
+        rect: { x: x + 205.3125, y: 181, width, height: 7 },
+      });
+      return snapshot;
+    };
+    const native = path(793, 3.1375732421875);
+    const zero = path(0, 3.1375579833984375);
+    expect(
+      comparePanelsOriginContent(native, zero).map((d) => d.field),
+    ).toEqual(['local-rect']);
+    expect(matchesTranslatedSvgEdges(native, zero, 0)).toBe(true);
+    expect(matchesTranslatedSvgEdges(native, native, 0)).toBe(false);
+    expect(
+      matchesTranslatedSvgEdges(path(793, 3.137573242187501), zero, 0),
+    ).toBe(false);
+    expect(matchesTranslatedSvgEdges(measured(793, 0), measured(0, 0), 0)).toBe(
+      false,
+    );
   });
   it('preserves the raw corner-token difference as evidence', () => {
     const reference = measured(0, 0);

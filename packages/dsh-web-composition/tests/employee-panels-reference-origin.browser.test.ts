@@ -25,6 +25,7 @@ import { compareSidebarPixels } from './sidebar-pixels';
 import {
   classifyPanelsOriginEffect,
   comparePanelsOriginContent,
+  matchesTranslatedSvgEdges,
   cropPanelsOriginFrame,
   type CapturedPanelPngs,
 } from './employee-panels-reference-origin';
@@ -419,7 +420,7 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
       );
       await native.evaluate(() => {
         window.__allricePanelsIntegration!.setTheme('light');
-        window.__allricePanelsIntegration!.setState('empty');
+        window.__allricePanelsIntegration!.setState('denied');
       });
       await native
         .locator('[aria-label="工作台入口"]')
@@ -449,7 +450,7 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         '/?' +
         new URLSearchParams({
           kind: 'workflow',
-          state: 'empty',
+          state: 'denied',
           theme: 'light',
           paneWidth: String(start.value.root.width),
           paneHeight: String(start.value.root.height),
@@ -604,7 +605,11 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
           nativeValue,
           current.value,
         );
-        const differences = rawDifferences;
+        const differences = rawDifferences.filter(
+          (entry) =>
+            entry.field !== 'local-rect' ||
+            !matchesTranslatedSvgEdges(nativeValue, current.value, entry.node),
+        );
         await save(label + '-content.json', {
           native: nativeValue,
           reference: current.value,
@@ -820,7 +825,7 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         supportsReferenceOrigin: originEffect.supportsReferenceOrigin,
         originEffect,
         measuredScope:
-          'One 1440/light/empty/workflow panel; existing discrete sampling validity only. No whole-domain visibility, other79 pairs or product fix is proved.',
+          'One 1440/light/denied/workflow panel; existing discrete sampling validity only. No whole-domain visibility, other79 pairs or product fix is proved.',
         referenceViewport: {
           appliedStyle: viewportControl ? viewportControlStyle : null,
           evidence: archived ? viewportEvidence : null,
