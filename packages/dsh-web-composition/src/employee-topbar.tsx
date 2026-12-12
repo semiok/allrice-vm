@@ -160,6 +160,13 @@ function bindMobileViewportSync(): () => void {
 
   const applyViewport = () => {
     rafId = undefined;
+    const scale =
+      typeof vv.scale === 'number' && Number.isFinite(vv.scale) ? vv.scale : 1;
+    if (Math.abs(scale - 1) > 0.02) {
+      delete root.dataset.arViewportShrunk;
+      root.style.removeProperty('--ar-viewport-height');
+      return;
+    }
     const visualHeight = Math.round(vv.height);
     const layoutHeight = window.innerHeight;
     if (

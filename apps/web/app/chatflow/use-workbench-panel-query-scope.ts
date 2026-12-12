@@ -1,6 +1,12 @@
 'use client';
 
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   createWorkbenchQueryDocument,
   useOptionalWorkbenchQueryScope,
@@ -73,7 +79,7 @@ export function useWorkbenchPanelQueryScope(input: {
 }): WorkbenchQueryScope {
   const inherited = useOptionalWorkbenchQueryScope();
   const provided = input.queryScope ?? inherited ?? undefined;
-  const [, setVersion] = useState(0);
+  const [version, setVersion] = useState(0);
   const localKey = provided
     ? ''
     : JSON.stringify([
@@ -136,7 +142,7 @@ export function useWorkbenchPanelQueryScope(input: {
         ownedRef.current = null;
       }
     };
-  }, [provided, localKey]);
+  }, [provided, localKey, version]);
 
   return provided ?? ownedRef.current!.scope;
 }
@@ -217,16 +223,21 @@ export function getPendingDeliverableFavorites(
 export function usePendingDeliverableFavoritesVersion(
   scope: WorkbenchQueryScope,
 ): number {
-  const subscribe = (listener: () => void) => {
-    if (scope.signal.aborted) return () => {};
-    const store = getPendingFavoritesStore(scope);
-    store.listeners.add(listener);
-    return () => {
-      store.listeners.delete(listener);
-    };
-  };
-  const getSnapshot = () =>
-    scope.signal.aborted ? -1 : getPendingFavoritesStore(scope).version;
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (scope.signal.aborted) return () => {};
+      const store = getPendingFavoritesStore(scope);
+      store.listeners.add(listener);
+      return () => {
+        store.listeners.delete(listener);
+      };
+    },
+    [scope],
+  );
+  const getSnapshot = useCallback(
+    () => (scope.signal.aborted ? -1 : getPendingFavoritesStore(scope).version),
+    [scope],
+  );
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 

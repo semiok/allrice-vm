@@ -571,10 +571,17 @@ export function bindEmployeeAccountWorkbench(
           'allrice:workbench-files-changed',
           (event) => {
             if (active.aborted) return;
-            const kind = (event as CustomEvent<{ kind?: string }>).detail?.kind;
+            const detail = (
+              event as CustomEvent<{ kind?: string; sourceScope?: unknown }>
+            ).detail;
+            const kind = detail?.kind;
             for (const [key, scope] of activeWorkspaceScopes) {
               const [, moduleId] = JSON.parse(key) as [string, string];
-              if (moduleId === 'workbench-files' && !scope.signal.aborted) {
+              if (
+                moduleId === 'workbench-files' &&
+                !(kind === 'favorite' && detail?.sourceScope === scope) &&
+                !scope.signal.aborted
+              ) {
                 void scope
                   .revalidateResource('deliverables', { refetchType: 'active' })
                   .catch(() => {});

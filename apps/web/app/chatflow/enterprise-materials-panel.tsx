@@ -250,6 +250,10 @@ export function EnterpriseMaterialsPanel(props: {
               ?.status;
             if (status === 401 || status === 403 || status === 404) {
               setWithdrawnCatalog(true);
+              queryScope.clearData(
+                ENTERPRISE_MATERIALS_RESOURCE,
+                ...queryParams,
+              );
               queryScope.evictResource(ENTERPRISE_MATERIALS_RESOURCE, {
                 excludeParams: queryParams,
               });
@@ -292,6 +296,7 @@ export function EnterpriseMaterialsPanel(props: {
           previewLruForScope(queryScope).delete(
             MATERIAL_PREVIEW_RESOURCE,
             failedRevisionId,
+            props.workspaceId,
           );
         }
       }
@@ -303,7 +308,7 @@ export function EnterpriseMaterialsPanel(props: {
       }));
       if ((cause as { status?: number }).status === 404) reload();
     },
-    [identity, data, queryScope, reload],
+    [identity, data, queryScope, reload, props.workspaceId],
   );
 
   const downloadFile = (r: ReferenceRevision) =>
@@ -492,6 +497,13 @@ export function EnterpriseMaterialsPanel(props: {
       )
         return;
       if (cause instanceof ReferenceSelectionUnavailableError) {
+        if (!queryScope.signal.aborted) {
+          previewLruForScope(queryScope).delete(
+            MATERIAL_PREVIEW_RESOURCE,
+            r.revisionId,
+            props.workspaceId,
+          );
+        }
         setDeniedRevisions((ids) => [...new Set([...ids, r.revisionId])]);
         setSelected(null);
       } else onResourceFailure(cause, r.revisionId);

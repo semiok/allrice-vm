@@ -674,7 +674,13 @@ export function EmployeePanelsEntries({
             currentEmployee,
             viewerId,
           } = snapshot.files;
-          if (!queryScope || queryScope.signal.aborted || !dataClient) return;
+          if (
+            !queryScope ||
+            queryScope.signal.aborted ||
+            !dataClient ||
+            !viewerId
+          )
+            return;
           const employeeId = currentEmployee?.id ?? '';
           void queryScope
             .prefetchInfinite<

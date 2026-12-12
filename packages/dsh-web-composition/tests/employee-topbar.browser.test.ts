@@ -603,6 +603,36 @@ suite('installed employee topbar and native Start', () => {
               : '',
           };
 
+          // Pinch-zoom (scale > 1) must NOT clamp --ar-viewport-height or lock shrunk mode.
+          const origScale = Object.getOwnPropertyDescriptor(
+            Object.getPrototypeOf(vv),
+            'scale',
+          );
+          let mockScale = 1.5;
+          Object.defineProperty(vv, 'scale', {
+            configurable: true,
+            get: () => mockScale,
+          });
+          let whilePinchZoomed: { cssVar: string; shrunk: boolean };
+          try {
+            mockHeight = 500;
+            mockOffsetTop = 100;
+            vv.dispatchEvent(new Event('resize'));
+            await new Promise<void>((r) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => r())),
+            );
+            whilePinchZoomed = {
+              cssVar: document.documentElement.style.getPropertyValue(
+                '--ar-viewport-height',
+              ),
+              shrunk: 'arViewportShrunk' in document.documentElement.dataset,
+            };
+          } finally {
+            mockScale = 1;
+            if (origScale) Object.defineProperty(vv, 'scale', origScale);
+            else delete (vv as unknown as Record<string, unknown>).scale;
+          }
+
           // Close keyboard -> viewport restores cleanly.
           mockHeight = window.innerHeight;
           mockOffsetTop = 0;
@@ -613,7 +643,7 @@ suite('installed employee topbar and native Start', () => {
           const restoredVar = document.documentElement.style.getPropertyValue(
             '--ar-viewport-height',
           );
-          return { whileOpen, restoredVar };
+          return { whileOpen, whilePinchZoomed, restoredVar };
         } finally {
           if (origHeight) Object.defineProperty(vv, 'height', origHeight);
           else delete (vv as unknown as Record<string, unknown>).height;
@@ -631,6 +661,7 @@ suite('installed employee topbar and native Start', () => {
       expect(metrics!.whileOpen.seatTop).toBeGreaterThanOrEqual(0);
       expect(metrics!.whileOpen.seatBottom).toBeLessThanOrEqual(501);
       expect(metrics!.whileOpen.scrollerOverflowY).toBe('auto');
+      expect(metrics!.whilePinchZoomed).toEqual({ cssVar: '', shrunk: false });
       expect(metrics!.restoredVar).toBe('');
       expect(runtimeErrors).toEqual([]);
     });

@@ -774,4 +774,102 @@ describe('workbench query authority', () => {
       document.dispose();
     }
   });
+
+  it('supports in-flight cancel, in-place clearData/clearResourceData, predicate eviction, and LRU deleteMatching', async () => {
+    const document = createWorkbenchQueryDocument(
+      identity,
+      new AbortController().signal,
+    );
+    try {
+      const scope = document.openWorkspaceScope(
+        { workspaceId: 'workspace-1', moduleId: 'preview-revocation' },
+        document.signal,
+      );
+      const lru = scope.createLru(16);
+
+      // Seed two previews for obj-1 and one for obj-2.
+      await lru.fetch({
+        resource: 'deliverable-preview',
+        params: ['obj-1', 'a.md', 'workbench'],
+        staleTime: 60_000,
+        read: async () => 'p1-a',
+      });
+      await lru.fetch({
+        resource: 'deliverable-preview',
+        params: ['obj-1', 'a.md', 'files'],
+        staleTime: 60_000,
+        read: async () => 'p1-b',
+      });
+      await lru.fetch({
+        resource: 'deliverable-preview',
+        params: ['obj-2', 'b.md', 'workbench'],
+        staleTime: 60_000,
+        read: async () => 'p2',
+      });
+
+      // deleteMatching + predicate eviction remove all obj-1 previews while preserving obj-2.
+      lru.deleteMatching(
+        'deliverable-preview',
+        (params) => params[0] === 'obj-1',
+      );
+      scope.evictResource('deliverable-preview', {
+        predicate: (params) => params[0] === 'obj-1',
+      });
+      expect(
+        scope.getData('deliverable-preview', 'obj-1', 'a.md', 'workbench'),
+      ).toBeUndefined();
+      expect(
+        scope.getData('deliverable-preview', 'obj-1', 'a.md', 'files'),
+      ).toBeUndefined();
+      expect(
+        scope.getData('deliverable-preview', 'obj-2', 'b.md', 'workbench'),
+      ).toBe('p2');
+      expect(lru.size()).toBe(1);
+
+      // clearData and clearResourceData physically clear cached data in-place.
+      await scope.fetch({
+        resource: 'deliverables',
+        params: ['all'],
+        staleTime: 60_000,
+        read: async () => 'list-all',
+      });
+      await scope.fetch({
+        resource: 'deliverables',
+        params: ['favorite'],
+        staleTime: 60_000,
+        read: async () => 'list-fav',
+      });
+      scope.clearData('deliverables', 'all');
+      expect(scope.getData('deliverables', 'all')).toBeUndefined();
+      expect(scope.getData('deliverables', 'favorite')).toBe('list-fav');
+      scope.clearResourceData('deliverables');
+      expect(scope.getData('deliverables', 'favorite')).toBeUndefined();
+
+      // cancel() aborts an in-flight readSignal immediately.
+      let observedSignal: AbortSignal | undefined;
+      const pending = scope
+        .fetch({
+          resource: 'deliverable-detail',
+          params: ['obj-9'],
+          staleTime: 0,
+          read: (signal) =>
+            new Promise<string>((_resolve, reject) => {
+              observedSignal = signal;
+              signal.addEventListener(
+                'abort',
+                () => reject(new DOMException('Aborted', 'AbortError')),
+                { once: true },
+              );
+            }),
+        })
+        .catch(() => 'cancelled');
+      await Promise.resolve();
+      expect(observedSignal?.aborted).toBe(false);
+      await scope.cancel('deliverable-detail', 'obj-9');
+      expect(observedSignal?.aborted).toBe(true);
+      await expect(pending).resolves.toBe('cancelled');
+    } finally {
+      document.dispose();
+    }
+  });
 });

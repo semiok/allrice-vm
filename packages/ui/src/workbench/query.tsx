@@ -157,6 +157,10 @@ export interface WorkbenchQueryLru {
   readonly maxEntries: number;
   touch(resource: string, ...params: WorkbenchKeyPart[]): void;
   delete(resource: string, ...params: WorkbenchKeyPart[]): void;
+  deleteMatching(
+    resource: string,
+    predicate: (params: readonly WorkbenchKeyPart[]) => boolean,
+  ): void;
   has(resource: string, ...params: WorkbenchKeyPart[]): boolean;
   fetch<T>(read: WorkbenchRead<T>): Promise<T>;
   size(): number;
@@ -195,12 +199,21 @@ export interface WorkbenchQueryScope {
     resource: string,
     options?: WorkbenchRevalidateOptions,
   ): Promise<void>;
+  /** Cancel an in-flight read without clearing cached data or recording an error. */
+  cancel(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
+  /** Clear cached payload data in-place without rotating key generation or triggering refetch. */
+  clearData(resource: string, ...params: WorkbenchKeyPart[]): void;
+  /** Clear cached payload data in-place across all variants of a resource without triggering refetch. */
+  clearResourceData(resource: string): void;
   /** Hard eviction: retires the key generation and removes cached data immediately. */
   evict(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
   /** Hard eviction across all cached param variants of a resource. */
   evictResource(
     resource: string,
-    options?: { excludeParams?: readonly WorkbenchKeyPart[] },
+    options?: {
+      excludeParams?: readonly WorkbenchKeyPart[];
+      predicate?: (params: readonly WorkbenchKeyPart[]) => boolean;
+    },
   ): void;
   /** Hard eviction alias kept for existing callers. */
   invalidate(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
@@ -401,7 +414,10 @@ function createResource(
             return;
           const rollbackEpoch = advanceWriteEpoch();
           if (previous === undefined) {
-            client.setQueryData(targetKey, undefined);
+            client
+              .getQueryCache()
+              .find({ queryKey: targetKey, exact: true })
+              ?.setState({ data: undefined, dataUpdatedAt: 0 });
           } else {
             client.setQueryData<T>(targetKey, previous);
           }
@@ -415,7 +431,14 @@ function createResource(
             epoch === rollbackEpoch &&
             client.getQueryData<T>(targetKey) !== previous
           ) {
-            client.setQueryData<T | undefined>(targetKey, previous);
+            if (previous === undefined) {
+              client
+                .getQueryCache()
+                .find({ queryKey: targetKey, exact: true })
+                ?.setState({ data: undefined, dataUpdatedAt: 0 });
+            } else {
+              client.setQueryData<T>(targetKey, previous);
+            }
           }
         },
       };
@@ -436,6 +459,26 @@ function createResource(
           refetchType: options?.refetchType ?? 'active',
         },
         { cancelRefetch: true },
+      );
+    },
+    clearData() {
+      const targetKey = current.key;
+      advanceWriteEpoch();
+      client
+        .getQueryCache()
+        .find({ queryKey: targetKey, exact: true })
+        ?.setState({ data: undefined, dataUpdatedAt: 0 });
+    },
+    async cancel() {
+      const targetKey = current.key;
+      const priorRead = readCycle;
+      readCycle = new AbortController();
+      priorRead.abort(
+        new DOMException('Workbench read cancelled', 'AbortError'),
+      );
+      await client.cancelQueries(
+        { queryKey: targetKey, exact: true },
+        { revert: false },
       );
     },
     evict,
@@ -811,13 +854,38 @@ export function createWorkbenchQueryDocument(
         );
         await Promise.all(targets.map((entry) => entry.revalidate(options)));
       },
+      async cancel(resource: string, ...params: WorkbenchKeyPart[]) {
+        if (lifetime.aborted) return;
+        const key = resourceKey(prefix, resource, params);
+        const entry = resources.get(JSON.stringify(key));
+        if (!entry) return;
+        await entry.cancel();
+      },
+      clearData(resource: string, ...params: WorkbenchKeyPart[]) {
+        if (lifetime.aborted) return;
+        const key = resourceKey(prefix, resource, params);
+        const entry = resources.get(JSON.stringify(key));
+        entry?.clearData();
+      },
+      clearResourceData(resource: string) {
+        if (lifetime.aborted) return;
+        const targetName = identityPart(resource);
+        for (const entry of [...resources.values()]) {
+          if (entry.resourceName === targetName) {
+            entry.clearData();
+          }
+        }
+      },
       async evict(resource: string, ...params: WorkbenchKeyPart[]) {
         lifetime.throwIfAborted();
         resourceFor(scope, resource, params).evict();
       },
       evictResource(
         resource: string,
-        options?: { excludeParams?: readonly WorkbenchKeyPart[] },
+        options?: {
+          excludeParams?: readonly WorkbenchKeyPart[];
+          predicate?: (params: readonly WorkbenchKeyPart[]) => boolean;
+        },
       ) {
         if (lifetime.aborted) return;
         const targetName = identityPart(resource);
@@ -825,7 +893,11 @@ export function createWorkbenchQueryDocument(
           ? JSON.stringify(resourceKey(prefix, resource, options.excludeParams))
           : null;
         for (const [key, entry] of [...resources.entries()]) {
-          if (entry.resourceName === targetName && key !== excludeKey) {
+          if (
+            entry.resourceName === targetName &&
+            key !== excludeKey &&
+            (!options?.predicate || options.predicate(entry.params))
+          ) {
             entry.evict();
           }
         }
@@ -882,6 +954,20 @@ export function createWorkbenchQueryDocument(
             resources.get(JSON.stringify(key))?.evict();
           }
         };
+        const deleteMatching = (
+          resource: string,
+          predicate: (params: readonly WorkbenchKeyPart[]) => boolean,
+        ) => {
+          for (const [logicalKey, item] of [...entries.entries()]) {
+            if (item.resource === resource && predicate(item.params)) {
+              entries.delete(logicalKey);
+              if (!lifetime.aborted) {
+                const key = resourceKey(prefix, item.resource, item.params);
+                resources.get(JSON.stringify(key))?.evict();
+              }
+            }
+          }
+        };
         const has = (resource: string, ...params: WorkbenchKeyPart[]) =>
           !lifetime.aborted &&
           entries.has(JSON.stringify([resource, ...params]));
@@ -889,6 +975,7 @@ export function createWorkbenchQueryDocument(
           maxEntries,
           touch,
           delete: remove,
+          deleteMatching,
           has,
           async fetch<T>(read: WorkbenchRead<T>) {
             lifetime.throwIfAborted();

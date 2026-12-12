@@ -166,7 +166,11 @@ export function WorkbenchFilesPanel(props: {
   useLayoutEffect(() => {
     const prev = prevFilterRef.current;
     if (prev.identity !== filterIdentity) {
-      if (prev.multiPage && !queryScope.signal.aborted) {
+      if (
+        prev.multiPage &&
+        !queryScope.signal.aborted &&
+        getPendingDeliverableFavorites(queryScope).size === 0
+      ) {
         void queryScope
           .evict(WORKBENCH_FILES_RESOURCE, ...prev.params)
           .catch(() => {});
@@ -225,11 +229,12 @@ export function WorkbenchFilesPanel(props: {
           setWithdrawnCatalog(false);
           return value;
         } catch (cause) {
-          if (!signal.aborted && props.dataClient) {
+          if (!signal.aborted) {
             const status = (cause as { status?: number } | null | undefined)
               ?.status;
             if (status === 401 || status === 403 || status === 404) {
               setWithdrawnCatalog(true);
+              queryScope.clearData(WORKBENCH_FILES_RESOURCE, ...queryParams);
               queryScope.evictResource(WORKBENCH_FILES_RESOURCE, {
                 excludeParams: queryParams,
               });
@@ -258,7 +263,18 @@ export function WorkbenchFilesPanel(props: {
     if (withdrawnCatalog) return null;
     const pages = deliverablesQuery.data?.pages;
     if (!pages?.length) return null;
-    if (deliverablesQuery.error && props.dataClient) return null;
+    const errorStatus = (
+      deliverablesQuery.error as { status?: number } | null | undefined
+    )?.status;
+    if (
+      deliverablesQuery.error &&
+      (props.dataClient ||
+        errorStatus === 401 ||
+        errorStatus === 403 ||
+        errorStatus === 404)
+    ) {
+      return null;
+    }
     const latest = pages[pages.length - 1]!;
     const mergedFiles = [
       ...new Map(
@@ -365,9 +381,13 @@ export function WorkbenchFilesPanel(props: {
   // Bridge external deliverable updates without fetching or acknowledging while hidden.
   useEffect(() => {
     const changed = (event: Event) => {
-      const detail = (event as CustomEvent<{ kind?: string }>).detail;
+      const detail = (
+        event as CustomEvent<{ kind?: string; sourceScope?: unknown }>
+      ).detail;
       if (detail?.kind !== 'favorite') {
         needsRead.current = true;
+      } else if (detail.sourceScope === queryScope) {
+        return;
       }
       if (!queryScope.signal.aborted) {
         void queryScope
@@ -697,7 +717,7 @@ export function WorkbenchFilesPanel(props: {
             />
           );
         })}
-        {!files.length && !loading && !error && (
+        {!files.length && !loading && !error && !favorite.error && (
           <div className={css.empty}>
             <WorkbenchIcon kind="files" size={36} />
             <h3>

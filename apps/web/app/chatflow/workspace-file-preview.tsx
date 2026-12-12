@@ -122,6 +122,13 @@ export function WorkbenchDeliverablePreview(props: {
       void queryScope
         .evict(WORKBENCH_FILE_DETAIL_RESOURCE, props.objectId)
         .catch(() => {});
+      queryScope.evictResource(WORKBENCH_FILE_PREVIEW_RESOURCE, {
+        predicate: (params) => params[0] === props.objectId,
+      });
+      previewLruForScope(queryScope).deleteMatching(
+        WORKBENCH_FILE_PREVIEW_RESOURCE,
+        (params) => params[0] === props.objectId,
+      );
     }
   }, [key, props.objectId, queryScope]);
 
@@ -184,7 +191,22 @@ export function WorkbenchDeliverablePreview(props: {
     if (reopened && !denied && !detailQuery.error) {
       void detailQuery.refetch().catch(() => {});
     }
-  }, [props.active, denied, detailQuery.error, detailQuery.refetch]);
+    if (!props.active) return;
+    return () => {
+      if (!queryScope.signal.aborted) {
+        void queryScope
+          .cancel(WORKBENCH_FILE_DETAIL_RESOURCE, props.objectId)
+          .catch(() => {});
+      }
+    };
+  }, [
+    props.active,
+    denied,
+    detailQuery.error,
+    detailQuery.refetch,
+    queryScope,
+    props.objectId,
+  ]);
 
   useEffect(() => {
     const changed = () => {
@@ -361,8 +383,7 @@ export function WorkspaceFilePreview(props: {
   const base = `${baseUrl}/${encodeURIComponent(props.objectId)}`;
   const query = `?workspaceId=${encodeURIComponent(props.workspaceId)}&name=${encodeURIComponent(props.title)}`;
   const downloadUrl = `${base}/download${query}`;
-  const previewActive =
-    (!props.dataClient || props.active !== false) && !denied;
+  const previewActive = props.active !== false && !denied;
 
   useEffect(() => {
     setDenied(false);

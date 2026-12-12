@@ -8,7 +8,9 @@ import { useEmployeePanelData } from './use-employee-panel-data';
 import {
   applyDeliverableFavoriteToScope,
   clearPendingDeliverableFavorite,
+  previewLruForScope,
   WORKBENCH_FILE_DETAIL_RESOURCE,
+  WORKBENCH_FILE_PREVIEW_RESOURCE,
   WORKBENCH_FILES_RESOURCE,
 } from './use-workbench-panel-query-scope';
 
@@ -165,7 +167,7 @@ export function useWorkbenchFileFavorite(props: {
       setState({ key, data, using: '', error: '' });
       window.dispatchEvent(
         new CustomEvent('allrice:workbench-files-changed', {
-          detail: { kind: 'favorite', objectId, favorite },
+          detail: { kind: 'favorite', objectId, favorite, sourceScope: scope },
         }),
       );
     } catch (cause) {
@@ -188,10 +190,22 @@ export function useWorkbenchFileFavorite(props: {
         !scope.signal.aborted &&
         isAccessDeniedError(cause)
       ) {
-        scope.evictResource(WORKBENCH_FILES_RESOURCE);
+        scope.clearResourceData(WORKBENCH_FILES_RESOURCE);
+        void scope
+          .revalidateResource(WORKBENCH_FILES_RESOURCE, {
+            refetchType: 'none',
+          })
+          .catch(() => {});
         void scope
           .evict(WORKBENCH_FILE_DETAIL_RESOURCE, objectId)
           .catch(() => {});
+        scope.evictResource(WORKBENCH_FILE_PREVIEW_RESOURCE, {
+          predicate: (params) => params[0] === objectId,
+        });
+        previewLruForScope(scope).deleteMatching(
+          WORKBENCH_FILE_PREVIEW_RESOURCE,
+          (params) => params[0] === objectId,
+        );
       }
       if (
         !controller.signal.aborted &&
