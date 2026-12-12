@@ -104,6 +104,7 @@ describe('science-pack contracts', () => {
       skills: Array<{
         id: string;
         name: string;
+        exampleTask: string;
         requirements: { envArtifactId: string };
       }>;
     };
@@ -142,6 +143,7 @@ describe('science-pack contracts', () => {
     for (const skill of materialsSciencePackRelease.catalog.skills) {
       const entry = manifestMap.get(skill.name);
       expect(entry?.id).toBe(skill.skillUuid);
+      expect(entry?.exampleTask).toBe(skill.exampleTask);
       expect(entry?.requirements.envArtifactId).toBe(skill.envArtifactId);
     }
     const { software, skills, examples } = materialsSciencePackRelease.catalog;
@@ -185,6 +187,47 @@ describe('science-pack contracts', () => {
         artifact,
       );
     }
+  });
+
+  it('limits pending examples to input preparation and identifies the CHGNet volume digest', () => {
+    const { catalog, volumes } = materialsSciencePackRelease;
+    expect(catalog.skills).toHaveLength(10);
+    for (const [exampleId, skillId, prompt] of [
+      [
+        'example-mat01-qe',
+        'mat-qe-dft-convergence',
+        'QE 待挂载。请准备硅原胞的 SCF 输入，列出截断能与 k 点网格扫描计划，核对 SSSP 赝势摘要。仅交输入和计划，暂不求解。',
+      ],
+      [
+        'example-mat05-lammps',
+        'mat-lammps-elastic-md',
+        'LAMMPS 与 EAM 势文件待挂载。请准备 108 原子 FCC 铝超胞和 ±2% 体积应变输入，核对单位并列出所需势文件。暂不计算体积模量。',
+      ],
+      [
+        'example-mat08-mlip',
+        'mat-mlip-mace-chgnet',
+        '请准备可回读的扩展 XYZ 晶体结构输入，核对元素与周期性，列出 MACE 和 CHGNet 对照条件。计算环境待挂载，暂不推断或松弛，不替换模型。',
+      ],
+    ] as const) {
+      expect(
+        catalog.examples.find((item) => item.id === exampleId),
+      ).toMatchObject({ skillId, draftPrompt: prompt });
+      expect(catalog.skills.find((item) => item.id === skillId)).toMatchObject({
+        exampleTask: prompt,
+      });
+    }
+    const volume = volumes.find(
+      (item) => item.artifactId === 'materials-phase1-models',
+    )!;
+    expect(catalog.models.find((item) => item.id === 'chgnet')).toMatchObject({
+      volumeArtifactId: volume.artifactId,
+      sha256: volume.digest,
+      summary:
+        'chem-mlip-cpu 待挂载。所示 SHA-256 为材料模型数据卷摘要，CHGNet 检查点随计算环境核验。',
+    });
+    expect(
+      catalog.models.find((item) => item.id === 'mattersim-1m'),
+    ).toMatchObject({ volumeArtifactId: 'materials-mattersim' });
   });
 
   it('round-trips structured science mentions without embedding host paths or secrets', () => {

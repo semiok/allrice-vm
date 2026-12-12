@@ -376,6 +376,70 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
     fx.dispose();
   });
 
+  it('fills preparation drafts only for pending examples and keeps skills and models as references', async () => {
+    const fx = setupMentionFixture(
+      vi.fn(async () => new Response(JSON.stringify(makeResponse()))),
+      makeView(EMP_A, SESSION_A),
+    );
+    const source = fx.source();
+    const signal = new AbortController().signal;
+    const { catalog, releaseDigest } = materialsSciencePackRelease;
+    async function pick(item: { id: string; summary: string }) {
+      const entries = await source.candidates(
+        { sessionId: SESSION_A },
+        { query: item.id, position: 'inline', drilled: false, signal },
+      );
+      const candidate = entries.find(
+        (entry) => entry.description === item.summary,
+      );
+      expect(candidate).toBeDefined();
+      return source.onPick({
+        candidate: candidate!,
+        session: { sessionId: SESSION_A },
+        position: 'inline',
+        via: 'menu',
+        action: 'pick',
+        span: { start: 0, end: 1, text: '@' },
+      });
+    }
+    async function checkReference(
+      item: { id: string; summary: string },
+      itemKind: 'skill' | 'model',
+    ) {
+      const selection = await pick(item);
+      expect(selection).toHaveProperty('insert');
+      const ref = (selection as { insert: { ref: string } }).insert.ref;
+      const text = await source.codec!.serialize(ref, signal);
+      expect(decodeScienceMention(text.trim())).toMatchObject({
+        itemId: item.id,
+        itemKind,
+        releaseDigest,
+      });
+    }
+    try {
+      for (const id of [
+        'example-mat01-qe',
+        'example-mat05-lammps',
+        'example-mat08-mlip',
+      ]) {
+        const example = catalog.examples.find((item) => item.id === id)!;
+        const skill = catalog.skills.find(
+          (item) => item.id === example.skillId,
+        )!;
+        expect(await pick(example)).toEqual({ text: skill.exampleTask });
+        await checkReference(skill, 'skill');
+      }
+      for (const id of ['chgnet', 'mattersim-1m']) {
+        await checkReference(
+          catalog.models.find((item) => item.id === id)!,
+          'model',
+        );
+      }
+    } finally {
+      fx.dispose();
+    }
+  });
+
   it('hides @材料科研 completely for opted-out employee B and rejects late serialize after opt-out', async () => {
     let payload = makeResponse({ enabledA: true, enabledB: false });
     const fetchMock = vi.fn<typeof globalThis.fetch>(

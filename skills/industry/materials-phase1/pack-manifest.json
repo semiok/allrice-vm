@@ -434,7 +434,7 @@
           "8GiB": 2
         }
       },
-      "exampleTask": "用固定 SSSP Si PBE 赝势对硅原胞分别独立扫描截断能（24/36/48 Ry）与 k 网格（2×2×2 到 6×6×6），按 5 meV/atom 阈值验收并交付计算包。",
+      "exampleTask": "QE 待挂载。请准备硅原胞的 SCF 输入，列出截断能与 k 点网格扫描计划，核对 SSSP 赝势摘要。仅交输入和计划，暂不求解。",
       "upstreams": [
         {
           "author": "Seifallah Elfetni / deep-matter-chem-skills contributors",
@@ -507,7 +507,7 @@
           "8GiB": 4
         }
       },
-      "exampleTask": "用固定 Al EAM 势对 108 原子 FCC 铝超胞施加 ±2% 体积应变，分别从压力斜率与势能曲率交叉复算体积模量并交付计算包。",
+      "exampleTask": "LAMMPS 与 EAM 势文件待挂载。请准备 108 原子 FCC 铝超胞和 ±2% 体积应变输入，核对单位并列出所需势文件。暂不计算体积模量。",
       "upstreams": [
         {
           "author": "Seifallah Elfetni / deep-matter-chem-skills contributors",
@@ -599,7 +599,7 @@
           "8GiB": 2
         }
       },
-      "exampleTask": "在 ARM64 CPU 上用封签 MIT MACE-MP-0 small 与 PyTorch CHGNet 对畸变硅晶胞执行单点推断与受限步数结构松弛，验证净合力与收敛曲线并交付计算包。",
+      "exampleTask": "请准备可回读的扩展 XYZ 晶体结构输入，核对元素与周期性，列出 MACE 和 CHGNet 对照条件。计算环境待挂载，暂不推断或松弛，不替换模型。",
       "upstreams": [
         {
           "author": "Bowen Deng / MIT Learning Matter Lab",
@@ -1039,5 +1039,5 @@
       ]
     }
   ],
-  "releaseDigest": "sha256:18f90ccb64946505c80ec6f1ccd959b851f6b8e84d2ac1bfd127a020b70e18a1"
+  "releaseDigest": "sha256:a196fa85bd0c8b2aa8932e911b6cceed1418f06218da67b527cff5f4c6e10b37"
 }

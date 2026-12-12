@@ -432,6 +432,13 @@ const materialsScienceVolumes: readonly SciencePackVolumeBinding[] = [
   }),
 ];
 
+const pendingInputPrompts = {
+  qe: 'QE 待挂载。请准备硅原胞的 SCF 输入，列出截断能与 k 点网格扫描计划，核对 SSSP 赝势摘要。仅交输入和计划，暂不求解。',
+  lammps:
+    'LAMMPS 与 EAM 势文件待挂载。请准备 108 原子 FCC 铝超胞和 ±2% 体积应变输入，核对单位并列出所需势文件。暂不计算体积模量。',
+  mlip: '请准备可回读的扩展 XYZ 晶体结构输入，核对元素与周期性，列出 MACE 和 CHGNet 对照条件。计算环境待挂载，暂不推断或松弛，不替换模型。',
+} as const;
+
 const materialsScienceCatalog: SciencePackCatalog = {
   software: [
     {
@@ -655,7 +662,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       sha256:
         '0b43f17ad3ebb99a2240693da29fe4f1c724f31e4d347f101c8e59ec2c301d3b',
       summary:
-        '权重已封签，chem-mlip-cpu 待挂载。带电荷态与磁矩感知的电池正极材料（如 LiFePO4 / NCM）晶体松弛机器学习势。',
+        'chem-mlip-cpu 待挂载。所示 SHA-256 为材料模型数据卷摘要，CHGNet 检查点随计算环境核验。',
       aliases: ['CHGNet', 'MLIP', '电荷态', '电池正极', '松弛'],
       recommendedParams: 'device=cpu · fmax=0.05 eV/Å · steps<=50',
       requiresLocalVolume: true,
@@ -675,8 +682,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       summary:
         'chem-qe 待挂载。执行平面波 DFT 截断能与 k 点网格独立收敛测试及基础 SCF/弛豫，固定赝势摘要并交付标准计算包。',
       tags: ['Quantum ESPRESSO', 'DFT', '截断能', 'k点收敛'],
-      exampleTask:
-        '用固定 SSSP Si PBE 赝势对硅原胞分别独立扫描截断能（24/36/48 Ry）与 k 网格（2×2×2 到 6×6×6），按 5 meV/atom 阈值验收并交付计算包。',
+      exampleTask: pendingInputPrompts.qe,
       requiresLocalVolume: true,
     },
     {
@@ -692,8 +698,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       summary:
         'chem-lammps 和 chem-eam 待挂载。执行经典分子动力学与准静态弹性/体积模量模拟，核对单位制、力场摘要与应力-应变交叉验证。',
       tags: ['LAMMPS', 'EAM', '体积模量', '分子动力学'],
-      exampleTask:
-        '用固定 Al EAM 势对 108 原子 FCC 铝超胞施加 ±2% 体积应变，分别从压力斜率与势能曲率交叉复算体积模量并交付计算包。',
+      exampleTask: pendingInputPrompts.lammps,
       requiresLocalVolume: true,
     },
     {
@@ -709,8 +714,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       summary:
         'chem-mlip-cpu 待挂载。在 ARM64 CPU 上用 MACE-MP-0 与 CHGNet 执行能量/受力/应力推断与受限步数结构松弛。',
       tags: ['MACE', 'CHGNet', 'MLIP', '结构松弛'],
-      exampleTask:
-        '在 ARM64 CPU 上用封签 MIT MACE-MP-0 small 与 PyTorch CHGNet 对畸变硅晶胞执行单点推断与受限步数结构松弛，验证净合力与收敛曲线并交付计算包。',
+      exampleTask: pendingInputPrompts.mlip,
       requiresLocalVolume: true,
     },
     {
@@ -871,8 +875,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
         'chem-qe 待挂载。固定 SSSP Si 赝势独立扫描截断能与 k 网格，输出收敛曲线计算包。',
       recommendedParams:
         'ecutwfc=24/36/48 Ry · k-mesh=2×2×2..6×6×6 · 阈值 5 meV/atom',
-      draftPrompt:
-        '请使用材料科研环境中的 Quantum ESPRESSO 与固定 SSSP Si PBE 赝势，对硅原胞分别独立扫描截断能（24/36/48 Ry）与 k 点网格（2×2×2 到 6×6×6），按 5 meV/atom 阈值输出收敛曲线、输入脚本与赝势 SHA-256 校验值的计算包。',
+      draftPrompt: pendingInputPrompts.qe,
       aliases: ['MAT01', 'QE', 'Quantum ESPRESSO', 'DFT', '截断能', 'k点收敛'],
       requiresLocalVolume: true,
     },
@@ -886,8 +889,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       summary:
         'chem-lammps 和 chem-eam 待挂载。对 Al 超胞施加体积应变，从压力斜率与能量曲率交叉复算体积模量。',
       recommendedParams: '108 atoms FCC Al · ±2% 体积应变 · EAM/alloy',
-      draftPrompt:
-        '请使用材料科研环境中的 LAMMPS 与固定 Al EAM 力场，对 108 原子 FCC 铝超胞施加 ±2% 体积应变，分别从压力斜率与势能曲率交叉复算体积模量，记录力场 SHA-256 并交付计算包。',
+      draftPrompt: pendingInputPrompts.lammps,
       aliases: ['MAT05', 'LAMMPS', 'EAM', '弹性应变', '体积模量', 'MD'],
       requiresLocalVolume: true,
     },
@@ -944,8 +946,7 @@ const materialsScienceCatalog: SciencePackCatalog = {
       summary:
         'chem-mlip-cpu 待挂载。用封签 MIT MACE-MP-0 small 与 CHGNet 执行单点推断与受限步数松弛。',
       recommendedParams: 'ARM64 CPU · 8192 MiB 档 · MACE-MP-0 small + CHGNet',
-      draftPrompt:
-        '请使用材料科研环境中的封签 MIT MACE-MP-0 small 与 CHGNet 模型，对畸变硅晶胞执行单点推断与受限步数结构松弛，校验净合力与收敛曲线并交付计算包。',
+      draftPrompt: pendingInputPrompts.mlip,
       aliases: ['MAT08', 'MACE', 'CHGNet', 'MLIP', '机器学习势', '松弛'],
       requiresLocalVolume: true,
     },
@@ -969,7 +970,7 @@ export const materialsSciencePackCanonicalDescriptor = {
 
 /** SHA-256 of JSON.stringify(materialsSciencePackCanonicalDescriptor), verified by unit test. */
 export const MATERIALS_SCIENCE_PACK_RELEASE_DIGEST =
-  'sha256:18f90ccb64946505c80ec6f1ccd959b851f6b8e84d2ac1bfd127a020b70e18a1' as const;
+  'sha256:a196fa85bd0c8b2aa8932e911b6cceed1418f06218da67b527cff5f4c6e10b37' as const;
 
 export const materialsSciencePackRelease = {
   ...materialsSciencePackCanonicalDescriptor,

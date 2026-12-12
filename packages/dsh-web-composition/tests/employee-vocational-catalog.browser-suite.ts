@@ -9,6 +9,8 @@ import {
   brandMediaModule,
   brandMediaRelease,
   EmployeeModuleBindingSchema,
+  materialsSciencePackRelease,
+  type MeIndustryPacksResponse,
   OfficialSkillViewSchema,
   OfficialSkillWriteSchema,
   PersonalSkillConfirmRequestSchema,
@@ -2244,6 +2246,172 @@ export function registerVocationalCatalogTests() {
           await shelf
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
+
+          // Exercise the release through the installed catalog and native composer.
+          const release = materialsSciencePackRelease;
+          const { catalog, releaseDigest, volumes } = release;
+          // The native @ menu also searches the active employee's files.
+          await page.route(
+            '**/api/v1/d-entry/panels/' +
+              target.employeeInstanceId +
+              '/deliverables?*',
+            async (route) => {
+              expect(route.request().method()).toBe('GET');
+              return route.fulfill({
+                json: {
+                  viewerId: target.personId,
+                  files: [],
+                  quotableFileIds: [],
+                  employees: [],
+                  nextCursor: null,
+                },
+              });
+            },
+          );
+          await page.route('**/api/v1/me/industry-packs?*', async (route) => {
+            expect(route.request().method()).toBe('GET');
+            return route.fulfill({
+              json: {
+                organizationId: target.organizationId,
+                workspaceId: target.workspaceId,
+                viewerId: target.personId,
+                packs: [
+                  {
+                    packId: release.packId,
+                    displayName: release.displayName,
+                    shortName: release.shortName,
+                    description: release.description,
+                    contentVersion: release.contentVersion,
+                    contractVersion: release.contractVersion,
+                    catalog,
+                    releaseDigest,
+                    memoryTierMiB: release.defaultMemoryTierMiB,
+                    volumes: [...volumes],
+                    revision: 1,
+                    volumeHealth: 'mounted',
+                    canManage: false,
+                    employees: [
+                      {
+                        instanceId: target.employeeInstanceId,
+                        enabled: true,
+                        optedOut: false,
+                        bindingRevision: null,
+                        revokedAt: null,
+                      },
+                    ],
+                  },
+                ],
+              } satisfies MeIndustryPacksResponse,
+            });
+          });
+
+          await openCatalog(page);
+          await page.evaluate(() =>
+            window.dispatchEvent(new Event('allrice:industry-pack-changed')),
+          );
+          const industry = page.getByRole('tab', { name: /^行业能力 1/ });
+          await industry.click();
+          const model = catalog.models.find((item) => item.id === 'chgnet')!;
+          const name = model.name + ' ' + model.version;
+          await detail(name).click();
+          const modelDialog = dialog(name);
+          await modelDialog.getByText(model.summary, { exact: true }).waitFor();
+          const volume = volumes.find(
+            (item) => item.artifactId === model.volumeArtifactId,
+          )!;
+          await modelDialog
+            .getByText(volume.artifactId, { exact: true })
+            .waitFor();
+          await modelDialog
+            .getByText(
+              volume.digest.slice(0, 18) + '…' + volume.digest.slice(-6),
+              { exact: true },
+            )
+            .waitFor();
+          expect(
+            await modelDialog
+              .getByRole('button', { name: '用这个例子' })
+              .count(),
+          ).toBe(0);
+          const modelText = await modelDialog.innerText();
+          if (process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR)
+            await capture(page, modelDialog, out, model.id);
+          await modelDialog
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await shelf
+            .getByRole('button', { name: '返回聊天', exact: true })
+            .click();
+          async function clearDraft() {
+            await draft.press('ControlOrMeta+a');
+            await draft.press('Backspace');
+            await expect
+              .poll(async () => (await draft.innerText()).trim())
+              .toBe('');
+          }
+          const drafts: string[] = [];
+          const mentions: string[] = [];
+          for (const id of [
+            'example-mat01-qe',
+            'example-mat05-lammps',
+            'example-mat08-mlip',
+          ]) {
+            const example = catalog.examples.find((item) => item.id === id)!;
+            const skill = catalog.skills.find(
+              (item) => item.id === example.skillId,
+            )!;
+            expect(skill.exampleTask).toBe(example.draftPrompt);
+            for (const item of [skill, example]) {
+              await clearDraft();
+              await openCatalog(page);
+              await industry.click();
+              await detail(item.title).click();
+              const surface = dialog(item.title);
+              await surface
+                .getByText(example.draftPrompt, { exact: true })
+                .waitFor();
+              if (process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR)
+                await capture(page, surface, out, item.id);
+              await surface.getByRole('button', { name: '用这个例子' }).click();
+              await surface.waitFor({ state: 'hidden' });
+              await expect
+                .poll(() => draft.innerText())
+                .toBe(example.draftPrompt);
+              drafts.push(await draft.innerText());
+            }
+            await clearDraft();
+            await draft.click();
+            await draft.pressSequentially('@' + example.matId);
+            await expect
+              .poll(() => draft.innerText())
+              .toBe('@' + example.matId);
+            await page
+              .locator('[data-trigger-menu]')
+              .getByRole('option', { name: example.title })
+              .click();
+            await expect
+              .poll(() => draft.innerText())
+              .toBe(example.draftPrompt);
+            mentions.push(await draft.innerText());
+          }
+          expect(await readSession()).toEqual(originalSession);
+          expect(promptRequests).toBe(0);
+          expect(writes).toHaveLength(confirmedWrites);
+          await writeFile(
+            join(out, 'materials.json'),
+            JSON.stringify(
+              {
+                releaseDigest,
+                drafts,
+                mentions,
+                model: modelText,
+                promptRequests,
+              },
+              null,
+              2,
+            ),
+          );
+
           const revoked = Promise.withResolvers<void>();
           const started = Promise.withResolvers<void>();
           await stale();
