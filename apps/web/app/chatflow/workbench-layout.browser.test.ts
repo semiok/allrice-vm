@@ -19047,6 +19047,34 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     30000,
   );
 
+  const tallImage = (page: Page) =>
+    page.evaluate(() => {
+      const c = document.createElement('canvas');
+      c.width = 600;
+      c.height = 2400;
+      const ctx = c.getContext('2d')!;
+      for (let y = 0; y < c.height; y += 100) {
+        ctx.fillStyle = y % 200 ? '#cde2ff' : '#fff';
+        ctx.fillRect(0, y, c.width, 100);
+        ctx.fillStyle = '#234';
+        ctx.font = '32px sans-serif';
+        ctx.fillText(String(y), 48, y + 50);
+      }
+      return c.toDataURL('image/png').split(',')[1]!;
+    });
+
+  async function wheelToImageFooter(page: Page, port: Locator) {
+    await page.mouse.wheel(0, 100000);
+    await expect
+      .poll(() =>
+        port.evaluate((n) => n.scrollHeight - n.clientHeight - n.scrollTop),
+      )
+      .toBeLessThanOrEqual(1);
+    // Start an independent wheel gesture for the native scroll chain.
+    await page.waitForTimeout(550);
+    await page.mouse.wheel(0, 1000);
+  }
+
   for (const name of ['企业资料', '交付成果'] as const) {
     it.each([
       ['scrolls the toolbar with the tall image', false],
@@ -19062,20 +19090,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             fileName: '纵向长图.png',
             category: 'artifact',
           });
-          const base64 = await f.page.evaluate(() => {
-            const c = document.createElement('canvas');
-            c.width = 600;
-            c.height = 2400;
-            const ctx = c.getContext('2d')!;
-            for (let y = 0; y < c.height; y += 100) {
-              ctx.fillStyle = y % 200 ? '#cde2ff' : '#fff';
-              ctx.fillRect(0, y, c.width, 100);
-              ctx.fillStyle = '#234';
-              ctx.font = '32px sans-serif';
-              ctx.fillText(String(y), 48, y + 50);
-            }
-            return c.toDataURL('image/png').split(',')[1]!;
-          });
+          const base64 = await tallImage(f.page);
           f.state.workbenchFiles.push(file);
           f.materials.references[0]!.fileName = file.fileName;
           if (preScrolled && name === '企业资料')
@@ -19240,17 +19255,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               ),
             ).toBeLessThanOrEqual(1);
           }
-          await f.page.mouse.wheel(0, 100000);
-          await expect
-            .poll(() =>
-              port.evaluate(
-                (n) => n.scrollHeight - n.clientHeight - n.scrollTop,
-              ),
-            )
-            .toBeLessThanOrEqual(1);
-          // Start an independent wheel gesture for the native scroll chain.
-          await f.page.waitForTimeout(550);
-          await f.page.mouse.wheel(0, 1000);
+          await wheelToImageFooter(f.page, port);
           await expect
             .poll(() =>
               area
@@ -19747,13 +19752,181 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     30000,
   );
 
-  async function checkScopedAlerts(lateDownload: boolean) {
+  const imageCases = [
+    'wheel',
+    'drag',
+    'edge',
+    'visible',
+    'return',
+    'pinned',
+    'away',
+  ] as const;
+  type ImageCase = (typeof imageCases)[number];
+
+  it.each(imageCases)(
+    'MET247 keeps the image reading position across download alerts (%s)',
+    (mode) => checkScopedAlerts(true, mode),
+    30000,
+  );
+
+  const centerHit = (target: Locator) =>
+    target.evaluate((n) => {
+      const r = n.getBoundingClientRect();
+      return n.contains(
+        document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2),
+      );
+    });
+
+  async function checkImageAlert(
+    page: Page,
+    panel: Locator,
+    mode: ImageCase,
+    calls: string[],
+    fail: () => void,
+  ) {
+    const frame = panel.locator('[data-document-zoom-frame]');
+    const port = frame.locator('[data-document-zoom-scrollport]');
+    const img = port.locator('[data-image-preview] img');
+    const toolbar = panel.locator('header[aria-label="文件操作"]');
+    const action = { name: '下载', exact: true };
+    const button = toolbar.getByRole('button', action);
+    const alert = panel
+      .getByRole('alert')
+      .filter({ hasText: '文件服务请求失败 (502)。' });
+    await expect
+      .poll(() => img.evaluate((n) => (n as HTMLImageElement).naturalHeight))
+      .toBe(2400);
+    const original = (await port.elementHandle())!;
+    const image = (await img.elementHandle())!;
+    const zoom = () =>
+      frame.evaluate((n) => n.style.getPropertyValue('--document-zoom'));
+    const scale = await zoom();
+    expect(Number(scale)).toBeGreaterThan(0);
+    const top = () => port.evaluate((n) => n.scrollTop);
+    const atFooter = mode === 'pinned' || mode === 'away';
+    // The 600 and 1900 labels on the same marked PNG.
+    const marker = async (y = 640) => {
+      expect(await port.evaluate((n, old) => n === old, original)).toBe(true);
+      expect(await zoom()).toBe(scale);
+      const point = await img.evaluate(
+        (n, { image, y }) => {
+          const b = n.getBoundingClientRect();
+          const x = b.left + (b.width * 65) / 600;
+          const py = b.top + (b.height * y) / 2400;
+          return {
+            y: py,
+            hit: n === image && document.elementFromPoint(x, py) === image,
+          };
+        },
+        { image, y },
+      );
+      expect(point.hit).toBe(true);
+      return point.y;
+    };
+    const focused = () => button.evaluate((n) => n === document.activeElement);
+    if (atFooter) await button.click();
+    else {
+      for (let i = 0; i < 8 && !(await focused()); i++)
+        await page.keyboard.press('Tab');
+      expect(await focused()).toBe(true);
+      await page.keyboard.press('Enter');
+    }
+    await expect.poll(() => calls.includes('download')).toBe(true);
+    const height = await toolbar.evaluate(
+      (n) => n.parentElement!.getBoundingClientRect().height,
+    );
+    await page.mouse.move(150, 560);
+    if (mode === 'drag') {
+      await page.mouse.down();
+      await page.mouse.move(150, 340);
+    } else
+      await page.mouse.wheel(
+        0,
+        mode === 'visible' ? 24 : mode === 'edge' ? Math.ceil(height) : 220,
+      );
+    const inner = port.locator('header[aria-label="文件操作"]');
+    await inner.waitFor({ state: 'attached' });
+    if (mode === 'return') {
+      await page.mouse.wheel(0, -10000);
+      await inner.waitFor({ state: 'detached' });
+      expect(await top()).toBe(0);
+    }
+    const offset = await top();
+    const visible = mode === 'visible' || mode === 'return';
+    const edge =
+      (await toolbar.evaluate(
+        (n) => n.parentElement!.getBoundingClientRect().bottom,
+      )) - (await port.boundingBox())!.y;
+    // At the top the heading is back outside the port, directly above it.
+    if (mode === 'return') expect(await centerHit(button)).toBe(true);
+    else if (visible) expect(edge).toBeGreaterThan(0);
+    else expect(edge).toBeLessThanOrEqual(0);
+    if (mode === 'edge') expect(Math.abs(edge)).toBeLessThanOrEqual(1);
+    const before = await marker();
+    expect(await alert.count()).toBe(0);
+    fail();
+    await alert.waitFor({ state: 'attached' });
+    const after = await marker();
+    if (visible) {
+      expect(await top()).toBe(offset);
+      expect(await inner.count()).toBe(mode === 'return' ? 0 : 1);
+      expect(await centerHit(alert)).toBe(true);
+      expect(after).toBeGreaterThan(before);
+    } else expect(Math.abs(after - before)).toBeLessThanOrEqual(1);
+    if (mode === 'drag') {
+      await page.mouse.move(150, 326);
+      const next = await marker();
+      await page.mouse.up();
+      expect(Math.abs(after - next - 14)).toBeLessThanOrEqual(1);
+    }
+    const footer = panel.locator('footer').getByRole('button', action);
+    const room = () =>
+      port.evaluate((n) => n.scrollHeight - n.clientHeight - n.scrollTop);
+    if (atFooter) {
+      await wheelToImageFooter(page, port);
+      await expect.poll(() => centerHit(footer)).toBe(true);
+      if (mode === 'away') {
+        await page.mouse.move(154, 320);
+        await page.mouse.down();
+        await page.mouse.move(154, 480);
+        await page.mouse.up();
+        expect(await room()).toBeGreaterThan(150);
+        expect(await centerHit(footer)).toBe(true);
+      }
+    }
+    const label = atFooter ? 1940 : 640;
+    const retry = await marker(label);
+    if (!atFooter) expect(await focused()).toBe(true);
+    const saved = page.waitForEvent('download');
+    if (atFooter) await footer.click();
+    else await page.keyboard.press('Enter');
+    await alert.waitFor({ state: 'detached' });
+    const file = await saved;
+    const cleared = await marker(label);
+    if (visible) {
+      expect(await top()).toBe(offset);
+      expect(await inner.count()).toBe(mode === 'return' ? 0 : 1);
+      expect(Math.abs(cleared - before)).toBeLessThanOrEqual(1);
+    } else expect(Math.abs(cleared - retry)).toBeLessThanOrEqual(1);
+    if (mode === 'pinned') expect(await room()).toBeLessThanOrEqual(1);
+    return file;
+  }
+
+  async function checkScopedAlerts(
+    lateDownload: boolean,
+    imageCase?: ImageCase,
+  ) {
     const pending = delayResponse();
     const f = await fixture({ width: 390 });
     try {
       await f.page.setViewportSize({ width: 390, height: 844 });
+      const base64 = imageCase && (await tallImage(f.page));
       const file = {
-        ...catalogFile(9589, { fileName: '双告警.pdf', category: 'artifact' }),
+        ...catalogFile(9589, {
+          fileName: base64 ? '纵向长图.png' : '双告警.pdf',
+          category: 'artifact',
+        }),
+        ...(base64 ? { mediaType: 'image/png' } : {}),
         origin: 'business-deliverable',
         sources: [],
         favorite: false,
@@ -19768,6 +19941,11 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         const path = url.pathname;
         if (path === resource + '/download') {
           calls.push('download');
+          if (base64 && calls.filter((x) => x === 'download').length === 2)
+            return route.fulfill({
+              contentType: 'image/png',
+              body: Buffer.from(base64, 'base64'),
+            });
           if (lateDownload) await pending.promise;
           return route.fulfill({ status: 502, json: {} });
         }
@@ -19784,7 +19962,11 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         }
         if (path === resource + '/preview') {
           calls.push('preview');
-          return route.fulfill({ json: deliverablePdf([], 8) });
+          return route.fulfill({
+            json: base64
+              ? { kind: 'image', mediaType: 'image/png', base64 }
+              : deliverablePdf([], 8),
+          });
         }
         if (path !== api || url.searchParams.get('objectId') !== file.objectId)
           return route.fallback();
@@ -19813,6 +19995,20 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           }),
       );
       const panel = f.page.locator('[data-document-id]');
+      if (imageCase && base64) {
+        const result = await checkImageAlert(
+          f.page,
+          panel,
+          imageCase,
+          calls,
+          pending.resolve,
+        );
+        const bytes = await readFile((await result.path())!);
+        expect(bytes.equals(Buffer.from(base64, 'base64'))).toBe(true);
+        expect(downloads).toEqual([file.fileName]);
+        expect(calls).toEqual(['metadata', 'preview', 'download', 'download']);
+        return;
+      }
       await retainedPdfReader({ ...f, panel });
       const frame = panel.locator('[data-document-zoom-frame]');
       const port = frame.locator('[data-document-zoom-scrollport]');
@@ -19912,6 +20108,45 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         'error',
         ...(lateDownload ? [] : ['metadata']),
       ]);
+
+      if (lateDownload) {
+        const lateNotice = (await download.elementHandle())!;
+        await f.page.mouse.move(viewport.x + 100, viewport.y + 250);
+        await f.page.mouse.wheel(0, -10000);
+        await expect.poll(() => port.evaluate((n) => n.scrollTop)).toBe(0);
+        expect(await centerHit(download)).toBe(true);
+        const retry = metadata.getByRole('button', { name: '重新加载' });
+        expect(await centerHit(retry)).toBe(true);
+        await retry.click();
+        await metadata.waitFor({ state: 'hidden' });
+        await toolbar
+          .getByRole('button', { name: '取消收藏', exact: true })
+          .waitFor();
+        expect(await download.evaluate((n, old) => n === old, lateNotice)).toBe(
+          true,
+        );
+        expect(await centerHit(download)).toBe(true);
+        expect(
+          await port.evaluate(
+            (n, old) => n === old && n.scrollTop === 0,
+            original,
+          ),
+        ).toBe(true);
+        expect(
+          await frame.evaluate((n) =>
+            n.style.getPropertyValue('--document-zoom'),
+          ),
+        ).toBe('1.5');
+        expect(downloads).toEqual([]);
+        expect(calls).toEqual([
+          'metadata',
+          'preview',
+          'download',
+          'favorite',
+          'error',
+          'metadata',
+        ]);
+      }
     } finally {
       pending.resolve();
       await f.close();

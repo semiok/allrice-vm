@@ -35,6 +35,9 @@ type PdfAnchor = {
   clipped?: { alert: Element; bottom: number };
 };
 
+type ReadingAnchor =
+  PdfAnchor | { scroll: HTMLElement; surface: Element; y: number };
+
 type ReadingSlots = {
   slot: HTMLDivElement | null;
   image: HTMLElement | null;
@@ -45,7 +48,7 @@ type ReadingSlots = {
 export class DocumentReadingArea extends Component<
   { heading: ReactNode; footer: ReactNode; pdf: boolean; children: ReactNode },
   ReadingSlots,
-  PdfAnchor | null
+  ReadingAnchor | null
 > {
   override state: ReadingSlots = {
     slot: null,
@@ -100,8 +103,15 @@ export class DocumentReadingArea extends Component<
 
   // Read before React changes the heading. At the last page the browser
   // already clamps scrollTop when an alert disappears.
-  override getSnapshotBeforeUpdate(): PdfAnchor | null {
-    const { slot } = this.state;
+  override getSnapshotBeforeUpdate(): ReadingAnchor | null {
+    const { slot, image } = this.state;
+    if (image && this.host?.parentElement === image && image.scrollTop > 0) {
+      const edge = image.getBoundingClientRect().top;
+      if (this.host.getBoundingClientRect().bottom > edge) return null;
+      const surface = image.querySelector('[data-image-preview] img');
+      if (!surface) return null;
+      return { scroll: image, surface, y: surface.getBoundingClientRect().top };
+    }
     const scroll = slot?.closest<HTMLElement>(
       '[data-document-zoom-scrollport]',
     );
@@ -126,7 +136,7 @@ export class DocumentReadingArea extends Component<
   override componentDidUpdate(
     _props: unknown,
     _state: unknown,
-    before: PdfAnchor | null,
+    before: ReadingAnchor | null,
   ) {
     this.moveHeading(before);
     this.moveFooter();
@@ -178,12 +188,20 @@ export class DocumentReadingArea extends Component<
     }
   }
 
-  private moveHeading(before: PdfAnchor | null) {
+  private moveHeading(before: ReadingAnchor | null) {
     const { slot, image } = this.state;
     const parent = slot ?? image ?? this.area.current;
     const host = this.host;
     if (!host || !parent) return;
     if (host.parentElement === parent) {
+      if (before && 'surface' in before) {
+        // Include alert margins and account for any clamping at the image bottom.
+        if (image === before.scroll && image.contains(before.surface)) {
+          const delta = before.surface.getBoundingClientRect().top - before.y;
+          if (delta) image.scrollTop += delta;
+        }
+        return;
+      }
       // Use the pre-update geometry even when a new alert makes the heading taller.
       if (before && slot && before.scroll.contains(slot)) {
         const { clipped } = before;
