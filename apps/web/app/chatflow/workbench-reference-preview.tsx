@@ -285,7 +285,6 @@ export function ReferenceSnapshotPreview(props: {
           readPage={props.dataClient ? readPage : undefined}
           headers={props.headers}
           source={source}
-          footer={pdfFooter ? props.material?.footer : undefined}
         />
       ) : !error ? (
         <DocumentPreviewLoading
@@ -299,9 +298,12 @@ export function ReferenceSnapshotPreview(props: {
       className={`${css.reader} ${props.material ? detail.deliveryDetail : ''}`}
     >
       {props.material ? (
-        <DocumentReadingArea heading={heading} pdf={pdfFooter}>
+        <DocumentReadingArea
+          heading={heading}
+          pdf={pdfFooter}
+          footer={props.material.footer}
+        >
           {content}
-          {!pdfFooter && props.material.footer}
         </DocumentReadingArea>
       ) : (
         <>

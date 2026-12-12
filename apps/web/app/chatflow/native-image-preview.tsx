@@ -1,6 +1,8 @@
 'use client';
 import {
   useCallback,
+  useContext,
+  useLayoutEffect,
   useEffect,
   useMemo,
   useState,
@@ -22,6 +24,7 @@ import {
 import { zh } from './dsh-upstream/document/image/locales';
 import { previewBytes, previewLocale } from './native-document-module';
 import { useNativePreviewGestures } from './native-preview-gestures';
+import { ImageHeadingSlot } from './document-preview-controls';
 const imageLocale = previewLocale(zh);
 const retain = () => {};
 
@@ -44,7 +47,37 @@ export function NativeImagePreview({
   alt: string;
   horizontalInset?: number;
 }) {
-  const scrollport = useNativePreviewGestures({ roundHeight: true });
+  const gestures = useNativePreviewGestures({ roundHeight: true });
+  const attachHeading = useContext(ImageHeadingSlot);
+  const [port, setPort] = useState<HTMLElement | null>(null);
+  const scrollport = useCallback(
+    (node: HTMLElement | null) => {
+      gestures(node);
+      setPort(node);
+    },
+    [gestures],
+  );
+  useLayoutEffect(() => {
+    if (!port || !attachHeading) return;
+    const mobile = matchMedia('(width < 768px)');
+    // Retain the native initial fit and give the heading to the scrolling
+    // image only while reading below its top on a phone.
+    let attached = false;
+    const sync = () => {
+      const scrolling = mobile.matches && port.scrollTop > 0;
+      if (attached === scrolling) return;
+      attached = scrolling;
+      attachHeading(scrolling ? port : null);
+    };
+    sync();
+    port.addEventListener('scroll', sync);
+    mobile.addEventListener('change', sync);
+    return () => {
+      port.removeEventListener('scroll', sync);
+      mobile.removeEventListener('change', sync);
+      if (attached) attachHeading(null);
+    };
+  }, [port, attachHeading]);
   const data = useMemo(
     () => previewBytes(src.slice(src.indexOf(',') + 1)),
     [src],

@@ -251,6 +251,15 @@
   height: 100%;
   min-height: 100%;
 }
+/* Keep the loader and publication details in flow until PdfBody mounts. */
+.pdfWithFooter:has(> .pdfRenderer > .previewLoading) {
+  display: flex;
+  flex-direction: column;
+}
+.pdfRenderer:has(> .previewLoading) {
+  flex: 1;
+  min-height: min-content;
+}
 .pdfPages {
   min-height: 100%;
 }

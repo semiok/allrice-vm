@@ -1,5 +1,5 @@
 'use client';
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import {
   parseArtifactPreview,
   workbenchJson,
@@ -43,7 +43,6 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
   toolResult = false,
   active = true,
   onReadFailure,
-  footer,
   imageHorizontalInset,
 }: {
   preview: ArtifactPreview;
@@ -56,7 +55,6 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
   toolResult?: boolean;
   active?: boolean;
   onReadFailure?: () => void;
-  footer?: ReactNode;
   imageHorizontalInset?: number;
 }) {
   const [sourceState, setSourceState] = useState<{
@@ -160,7 +158,7 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
       <NativeHtmlPreview base64={preview.base64} interactive={interactive} />
     );
   if (preview.kind === 'pdf')
-    return <NativePdfPreview base64={preview.base64} footer={footer} />;
+    return <NativePdfPreview base64={preview.base64} />;
   if (preview.kind === 'image')
     return (
       <NativeImagePreview

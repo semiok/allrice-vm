@@ -932,7 +932,6 @@ export function WorkspaceFilePreview(props: {
             source={source}
             interactive={interactive}
             toolResult={toolResult}
-            footer={pdfFooter ? footer : undefined}
             imageHorizontalInset={props.deliverable ? 16 : undefined}
           />
           {props.deliverable &&
@@ -961,9 +960,8 @@ export function WorkspaceFilePreview(props: {
         <DocumentBackButton label="交付成果" onClick={props.onBack} />
       )}
       {props.deliverable ? (
-        <DocumentReadingArea heading={heading} pdf={pdfFooter}>
+        <DocumentReadingArea heading={heading} pdf={pdfFooter} footer={footer}>
           {content}
-          {!pdfFooter && footer}
         </DocumentReadingArea>
       ) : (
         <>

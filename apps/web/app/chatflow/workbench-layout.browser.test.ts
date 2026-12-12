@@ -19036,8 +19036,314 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     return { promise, resolve };
   }
 
-  it('MET247 keeps the visible material purpose in place when the PDF viewport mounts', async () => {
-    const f = await materialFixture({ width: 390 }, deliverablePdf());
+  it(
+    'MET247 keeps the visible material purpose in place when the PDF viewport mounts',
+    () => checkMaterialPurpose(false),
+    30000,
+  );
+  it(
+    'MET247 keeps the visible material purpose across the preview response and PDF mount',
+    () => checkMaterialPurpose(true),
+    30000,
+  );
+
+  for (const name of ['企业资料', '交付成果'] as const) {
+    it(
+      'MET247 scrolls the toolbar with the tall image in ' + name,
+      async () => {
+        const f = await materialFixture({ width: 390 });
+        try {
+          await f.page.setViewportSize({ width: 390, height: 844 });
+          const file = catalogFile(9586, {
+            fileName: '纵向长图.png',
+            category: 'artifact',
+          });
+          const base64 = await f.page.evaluate(() => {
+            const c = document.createElement('canvas');
+            c.width = 600;
+            c.height = 2400;
+            const ctx = c.getContext('2d')!;
+            for (let y = 0; y < c.height; y += 100) {
+              ctx.fillStyle = y % 200 ? '#cde2ff' : '#fff';
+              ctx.fillRect(0, y, c.width, 100);
+              ctx.fillStyle = '#234';
+              ctx.font = '32px sans-serif';
+              ctx.fillText(String(y), 48, y + 50);
+            }
+            return c.toDataURL('image/png').split(',')[1]!;
+          });
+          f.state.workbenchFiles.push(file);
+          f.materials.references[0]!.fileName = file.fileName;
+          f.state.filePreview = {
+            kind: 'image',
+            mediaType: 'image/png',
+            base64,
+          };
+          f.materials.preview = f.state.filePreview;
+          await f.page
+            .locator('header')
+            .getByRole('button', { name, exact: true })
+            .click();
+          await f.panel
+            .getByRole('region', { name, exact: true })
+            .getByRole('button', { name: file.fileName, exact: true })
+            .click();
+          const area = f.panel.locator(
+            '[class*="deliveryReadingArea"]:visible',
+          );
+          const port = area.locator('[data-document-zoom-scrollport]');
+          const image = port.locator('[data-image-preview] img');
+          await expect
+            .poll(() =>
+              image.evaluate((n) => (n as HTMLImageElement).naturalHeight),
+            )
+            .toBe(2400);
+          const back = f.panel.getByRole('button', {
+            name: '‹ ' + name,
+            exact: true,
+          });
+          const toolbar = area.locator('header[aria-label="文件操作"]');
+          const getBoxes = async () => ({
+            back: (await back.boundingBox())!.y,
+            tools: (await toolbar.boundingBox())!,
+            outer: await area.evaluate((n) => n.scrollTop),
+            inner: await port.evaluate((n) => n.scrollTop),
+            img: (await image.boundingBox())!.y,
+            room: await port.evaluate(
+              (n) => n.scrollHeight - n.clientHeight - n.scrollTop,
+            ),
+          });
+          const before = await getBoxes();
+          const b = (await port.boundingBox())!;
+          await f.page.mouse.move(b.x + b.width / 2, b.y + 220);
+          await f.page.mouse.wheel(0, 180);
+          await expect
+            .poll(() => port.evaluate((n) => n.scrollTop))
+            .toBeGreaterThan(0);
+          await expect
+            .poll(async () => (await getBoxes()).tools.y)
+            .toBeLessThan(before.tools.y);
+          const after = await getBoxes();
+          expect(after.inner).toBe(180);
+          expect(after.room).toBeGreaterThan(0);
+          expect(after.outer).toBe(before.outer);
+          expect(after.back).toBe(before.back);
+          expect(after.img).toBeLessThan(before.img);
+          expect(after.tools.y + after.tools.height).toBeLessThanOrEqual(
+            (await area.boundingBox())!.y + 1,
+          );
+          expect(
+            Math.abs(before.tools.y - after.tools.y - (before.img - after.img)),
+          ).toBeLessThanOrEqual(1);
+          await f.page.mouse.wheel(0, 100000);
+          await expect
+            .poll(() =>
+              port.evaluate(
+                (n) => n.scrollHeight - n.clientHeight - n.scrollTop,
+              ),
+            )
+            .toBeLessThanOrEqual(1);
+          // Start an independent wheel gesture for the native scroll chain.
+          await f.page.waitForTimeout(550);
+          await f.page.mouse.wheel(0, 1000);
+          await expect
+            .poll(() =>
+              area
+                .locator('footer')
+                .getByText('下载', { exact: true })
+                .evaluate((n) => {
+                  const b = n.getBoundingClientRect();
+                  return n.contains(
+                    document.elementFromPoint(
+                      b.x + b.width / 2,
+                      b.y + b.height / 2,
+                    ),
+                  );
+                }),
+            )
+            .toBe(true);
+          expect(
+            name === '企业资料'
+              ? f.materials.reads.length
+              : f.state.workbenchPreviewReads,
+          ).toBe(1);
+        } finally {
+          await f.close();
+        }
+      },
+      30000,
+    );
+
+    it.each(['response', 'module', 'external'] as const)(
+      'MET247 preserves footer download focus at PDF %s in ' + name,
+      async (phase) => {
+        const pdf = deliverablePdf([], 4);
+        const f = await materialFixture({ width: 390 }, pdf);
+        const preview = delayResponse(),
+          chunk = delayResponse();
+        let key = '';
+        try {
+          await f.page.setViewportSize({ width: 390, height: 844 });
+          const file = catalogFile(9585, {
+            fileName: '操作位置.pdf',
+            category: 'artifact',
+          });
+          f.state.workbenchFiles.push(file);
+          f.state.filePreview = pdf;
+          const ref = f.materials.references[0]!;
+          ref.fileName = file.fileName;
+          const path =
+            name === '企业资料'
+              ? '/api/v1/references/revisions/' + ref.revisionId + '/download'
+              : '/api/v1/workbench/files/' + file.objectId + '/download';
+          const files: string[] = [];
+          f.page.on('download', (d) => files.push(d.suggestedFilename()));
+          const url =
+            path +
+            '?workspaceId=' +
+            workspace +
+            (name === '企业资料'
+              ? ''
+              : '&name=' + encodeURIComponent(file.fileName));
+          key = url;
+          downloadFixtures.set(url, { fileName: file.fileName, body: url });
+          await f.page.route('**/preview*', async (r) => {
+            await preview.promise;
+            await r.fallback();
+          });
+          await f.page.route('**/api/dsh-ui/pdf?*', async (r) => {
+            await chunk.promise;
+            await r.fallback();
+          });
+          await f.page
+            .locator('header')
+            .getByRole('button', { name, exact: true })
+            .click();
+          await f.panel
+            .getByRole('region', { name, exact: true })
+            .getByRole('button', { name: file.fileName, exact: true })
+            .click();
+          const area = f.panel.locator(
+            '[class*="deliveryReadingArea"]:visible',
+          );
+          const download = area
+            .locator('footer')
+            .getByText('下载', { exact: true });
+          const back = f.panel.getByRole('button', {
+            name: '‹ ' + name,
+            exact: true,
+          });
+          const focused = (target: Locator) =>
+            target.evaluate((n) => n === document.activeElement);
+          const tabToDownload = async () => {
+            await back.focus();
+            for (let i = 0; i < 20 && !(await focused(download)); i++)
+              await f.page.keyboard.press('Tab');
+            expect(await focused(download)).toBe(true);
+            if (phase === 'external') await back.focus();
+          };
+          const check = async (stage: string) => {
+            const target = phase === 'external' ? back : download;
+            const info = await target.evaluate((n) => {
+              const b = n.getBoundingClientRect();
+              return {
+                active: n === document.activeElement,
+                visible: n.contains(
+                  document.elementFromPoint(
+                    b.x + b.width / 2,
+                    b.y + b.height / 2,
+                  ),
+                ),
+              };
+            });
+            expect(info, stage).toEqual({ active: true, visible: true });
+          };
+          await area
+            .getByRole('status', { name: '正在加载文件预览…' })
+            .waitFor();
+          if (phase !== 'module') await tabToDownload();
+          preview.resolve();
+          await area
+            .getByRole('status', { name: '正在加载 PDF 预览…' })
+            .waitFor();
+          if (phase === 'module') await tabToDownload();
+          else await check('response');
+          chunk.resolve();
+          await area
+            .getByText('Delivery original preview', { exact: true })
+            .waitFor();
+          await f.page.evaluate(
+            () =>
+              new Promise<void>((resolve) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => resolve()),
+                ),
+              ),
+          );
+          await check('mounted');
+          expect(files).toEqual([]);
+          if (phase !== 'external') {
+            const [downloaded] = await Promise.all([
+              f.page.waitForEvent('download', { timeout: 5000 }),
+              f.page.keyboard.press('Enter'),
+            ]);
+            expect(await downloaded.failure()).toBeNull();
+            expect(await readFile((await downloaded.path())!, 'utf8')).toBe(
+              url,
+            );
+            expect(files).toEqual([file.fileName]);
+          }
+          expect(
+            name === '企业资料'
+              ? f.materials.reads.length
+              : f.state.workbenchPreviewReads,
+          ).toBe(1);
+        } finally {
+          downloadFixtures.delete(key);
+          preview.resolve();
+          chunk.resolve();
+          await f.close();
+        }
+      },
+      30000,
+    );
+  }
+
+  async function expectPreviewLoader(area: Locator, name: string) {
+    const placeholder = area.locator('[data-document-preview-loading]');
+    const layout = await placeholder
+      .getByRole('status', { name, exact: true })
+      .evaluate((node) => {
+        const slot = node.parentElement!.getBoundingClientRect();
+        const icon = node.querySelector('svg')!.getBoundingClientRect();
+        const label = node.lastElementChild!.getBoundingClientRect();
+        return {
+          iconTop: icon.top,
+          iconBottom: icon.bottom,
+          labelTop: label.top,
+          labelBottom: label.bottom,
+          top: slot.top,
+          bottom: slot.bottom,
+        };
+      });
+    const box = (await area.boundingBox())!;
+    expect(layout.iconTop).toBeGreaterThanOrEqual(box.y);
+    expect(layout.iconTop).toBeGreaterThanOrEqual(layout.top);
+    expect(layout.iconBottom).toBeGreaterThan(layout.iconTop);
+    expect(layout.labelBottom).toBeGreaterThan(layout.labelTop);
+    expect(layout.labelBottom).toBeLessThanOrEqual(box.y + box.height);
+    expect(layout.iconBottom).toBeLessThanOrEqual(layout.labelTop);
+    expect(layout.labelBottom).toBeLessThanOrEqual(layout.bottom);
+    expect(layout.bottom).toBeLessThanOrEqual(
+      (await area.locator('footer').boundingBox())!.y,
+    );
+  }
+
+  async function checkMaterialPurpose(scrollBeforeResponse: boolean) {
+    const f = await materialFixture(
+      { width: 390, touch: scrollBeforeResponse },
+      deliverablePdf(),
+    );
     const preview = delayResponse();
     const chunk = delayResponse();
     try {
@@ -19057,11 +19363,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         purpose,
       });
       f.materials.references = [ref];
+      let previewRequests = 0;
+      let moduleRequests = 0;
       await f.page.route('**/preview*', async (route) => {
+        previewRequests++;
         await preview.promise;
         await route.fallback();
       });
       await f.page.route('**/api/dsh-ui/pdf?*', async (route) => {
+        moduleRequests++;
         await chunk.promise;
         await route.fallback();
       });
@@ -19077,16 +19387,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           .click(),
       ]);
       expect(f.materials.reads).toEqual([]);
-      const loading = f.page.waitForRequest('**/api/dsh-ui/pdf?*');
-      preview.resolve();
-      await loading;
       const area = f.panel.locator('[class*="deliveryReadingArea"]:visible');
-      const viewport = area.locator('[data-document-zoom-scrollport]');
-      expect(await viewport.count()).toBe(0);
-      expect(f.materials.reads).toEqual([ref.revisionId]);
-      await area.evaluate((n) => {
-        n.scrollTop = 160;
-      });
+      const placeholder = area.locator('[data-document-preview-loading]');
+      await expectPreviewLoader(area, '正在加载文件预览…');
       const paragraph = (await area
         .getByText(purpose, { exact: true })
         .elementHandle())!;
@@ -19103,23 +19406,46 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           const hit = document.elementFromPoint(x + 1, y + height / 2);
           return { y, visible: node.contains(hit) };
         }, marker);
+      const scrollPurpose = () =>
+        area.evaluate((n) => {
+          n.scrollTop = 160;
+        });
+      if (scrollBeforeResponse) await scrollPurpose();
+      const pending = scrollBeforeResponse ? await position() : null;
+      if (pending) {
+        expect(pending.visible).toBe(true);
+        expect(await area.evaluate((n) => n.scrollTop)).toBeGreaterThan(0);
+        expect(f.materials.reads).toEqual([]);
+      }
+      const loading = f.page.waitForRequest('**/api/dsh-ui/pdf?*');
+      preview.resolve();
+      await loading;
+      await expectPreviewLoader(area, '正在加载 PDF 预览…');
+      const viewport = area.locator('[data-document-zoom-scrollport]');
+      expect(await viewport.count()).toBe(0);
+      expect(f.materials.reads).toEqual([ref.revisionId]);
+      if (!scrollBeforeResponse) await scrollPurpose();
       const before = await position();
       expect(await area.evaluate((n) => n.scrollTop)).toBeGreaterThan(0);
       expect(before.visible).toBe(true);
+      if (pending)
+        expect(Math.abs(before.y - pending.y)).toBeLessThanOrEqual(1);
       chunk.resolve();
       await viewport
         .getByText('Delivery original preview', { exact: true })
         .waitFor();
+      expect(await placeholder.count()).toBe(0);
       const after = await position();
       expect(after.visible).toBe(true);
       expect(f.materials.reads).toEqual([ref.revisionId]);
+      expect([previewRequests, moduleRequests]).toEqual([1, 1]);
       expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(1);
     } finally {
       preview.resolve();
       chunk.resolve();
       await f.close();
     }
-  }, 30000);
+  }
 
   it.each(['企业资料', '交付成果'])(
     'MET247 keeps the focused download through delayed preview and PDF viewport in %s',
@@ -19158,6 +19484,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         await f.panel
           .locator('[data-document-preview-loading]:visible')
           .waitFor();
+        const area = f.panel.locator('[class*="deliveryReadingArea"]:visible');
+        await expectPreviewLoader(area, '正在加载文件预览…');
         const download = toolbar.locator('[aria-label="下载"]');
         const original = (await download.elementHandle())!;
         const focused = () =>
@@ -19173,6 +19501,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         expect(
           await f.panel.locator('[data-document-zoom-frame]:visible').count(),
         ).toBe(0);
+        await expectPreviewLoader(area, '正在加载 PDF 预览…');
         expect(await focused(), 'preview response').toBe(true);
         chunk.resolve();
         await f.panel
@@ -19192,7 +19521,13 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     30000,
   );
 
-  it.each(['page 1', 'page 3', 'last page', 'visible toolbar'] as const)(
+  it.each([
+    'page 1',
+    'page 3',
+    'last page',
+    'visible toolbar',
+    'alert tail',
+  ] as const)(
     'MET247 anchors visible PDF content on %s when a metadata alert appears and clears above it',
     async (position) => {
       const f = await fixture({ width: 390 });
@@ -19225,6 +19560,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         const scale = await zoom();
         expect(Number(scale)).toBeCloseTo(1.5);
         const reads = f.state.workbenchPreviewReads;
+        const alertTail = position === 'alert tail';
         const atStart = position === 'page 1';
         const atEnd = position === 'last page';
         const toolbarVisible = position === 'visible toolbar';
@@ -19234,7 +19570,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           : atEnd
             ? frame.locator('[data-pdf-page]').last()
             : frame.getByText(
-                atStart
+                atStart || alertTail
                   ? 'Delivery original preview'
                   : 'Delivery original preview page 3',
                 {
@@ -19272,7 +19608,16 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               .poll(() => f.state.deliverableRequests.length)
               .toBeGreaterThan(requests);
           }
-          if (atStart || toolbarVisible) {
+          if (alertTail && !adding) {
+            const alert = (await failure.boundingBox())!;
+            const top = (await scroll.boundingBox())!.y;
+            await scroll.evaluate(
+              (n, y) => {
+                n.scrollTop = y;
+              },
+              alert.y + alert.height / 2 - top,
+            );
+          } else if (atStart || toolbarVisible || alertTail) {
             const height = (await heading.boundingBox())!.height;
             await scroll.evaluate(
               (n, top) => {
@@ -19302,6 +19647,14 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             const old = (await heading.boundingBox())!;
             expect(prior).toBe(Math.ceil(old.height));
             expect(old.y + old.height).toBeLessThanOrEqual(box.y);
+          }
+          if (alertTail && !adding) {
+            const tools = (await toolbar.boundingBox())!;
+            const alert = (await failure.boundingBox())!;
+            expect(tools.y + tools.height).toBeLessThanOrEqual(box.y);
+            expect(alert.y).toBeLessThan(box.y);
+            expect(alert.y + alert.height).toBeGreaterThan(box.y);
+            expect(before).toBeGreaterThan(alert.y + alert.height);
           }
           (adding ? favorite : recovery).resolve();
           await failure.waitFor({ state: adding ? 'visible' : 'hidden' });
