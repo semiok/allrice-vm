@@ -1,8 +1,6 @@
-import type { ComponentProps } from 'react';
-import {
-  Button,
-  IconChevronLeftOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import { forwardRef, type ComponentProps } from 'react';
+import { Button, IconButton } from '@allrice/ui/workbench';
+import { IconChevronLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
 import styles from './document-reader.module.css';
 
@@ -20,7 +18,7 @@ export function DocumentBackButton({
       size="sm"
       className={styles.back}
       aria-label={`‹ ${label}`}
-      icon={<IconChevronLeftOutlineRegular size={16} />}
+      startIcon={<IconChevronLeftOutlineRegular size={16} />}
       onClick={onClick}
     >
       {label}
@@ -28,22 +26,24 @@ export function DocumentBackButton({
   );
 }
 
-export function DocumentToolbarButton({
-  className,
-  ...props
-}: Omit<ComponentProps<typeof Button>, 'size' | 'variant'>) {
+export const DocumentToolbarButton = forwardRef<
+  HTMLElement,
+  Omit<ComponentProps<typeof IconButton>, 'size' | 'variant' | 'ref'>
+>(function DocumentToolbarButton({ className, style, ...props }, ref) {
+  void style;
   return (
-    <Button
-      type="button"
+    <IconButton
       {...props}
+      ref={ref}
+      type="button"
       variant="ghost"
-      size="sm"
+      size="xs"
       className={
         className ? `${styles.iconButton} ${className}` : styles.iconButton
       }
     />
   );
-}
+});
 
 export function DocumentPreviewLoading({
   label = '正在加载文件预览…',

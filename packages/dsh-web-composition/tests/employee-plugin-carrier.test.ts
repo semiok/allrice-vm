@@ -1,164 +1,14 @@
+import { randomUUID } from 'node:crypto';
+import { getEventListeners } from 'node:events';
+import { observeBrandMediaGrant } from '../src/employee-brand-media';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { brandMediaRelease } from '@allrice/contracts';
-import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
-import type { ReactElement } from 'react';
 import { expect, it, vi } from 'vitest';
-import {
-  bindEmployeePluginCarrier,
-  type EmployeePluginCarrier,
-  type EmployeePluginCarrierOwner,
-  type EmployeePluginPanel,
-  type EmployeePluginRegistration,
-} from '../src/employee-plugin-carrier';
-import type {
-  EmployeePluginGrant,
-  EmployeePluginScope,
-} from '../src/employee-plugin-carrier-authority';
-import type { PluginNativeSessionId } from '../src/employee-plugin-carrier-selection';
+import { pluginCarrierFixture as fixture } from './fixtures/employee-plugin-carrier';
+import type { EmployeePluginGrant } from '../src/employee-plugin-carrier-authority';
 import { EmployeePluginUnavailableError } from '../src/employee-plugin-carrier-authority';
 import { readEmployeePluginGrant } from '../src/employee-plugin-carrier-http';
-
-type RenderPanel = () => ReactElement<{
-  children: ReactElement<EmployeePluginPanel>;
-}> | null;
-
-function observable<T>(initial: T) {
-  let value = initial;
-  const listeners = new Set<() => void>();
-  return {
-    getSnapshot: () => value,
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
-    notify() {
-      for (const listener of [...listeners]) listener();
-    },
-    set(next: T) {
-      value = next;
-      this.notify();
-    },
-  };
-}
-
-function fixture(
-  moduleId = 'plugin-a',
-  bootstrapBrandMedia?: EmployeePluginCarrierOwner['bootstrapBrandMedia'],
-  brandMediaReadAuthority?: EmployeePluginCarrierOwner['brandMediaReadAuthority'],
-) {
-  const session = 'native-session' as PluginNativeSessionId;
-  const scope: EmployeePluginScope = {
-    organizationId: 'org-a',
-    personId: 'person-a',
-    workspaceId: 'work-a',
-    employeeInstanceId: 'instance-a',
-    threadId: 'thread-a',
-  };
-  const grant: EmployeePluginGrant = {
-    release: {
-      moduleId,
-      contractVersion: 1,
-      contentVersion: '1.0.0',
-      digest: 'sha256:' + 'a'.repeat(64),
-    },
-    revision: 1,
-  };
-  const owner = observable<EmployeePluginScope | null>(scope);
-  const access = observable<EmployeePluginGrant | null>(grant);
-  const mounted = observable<PluginNativeSessionId | undefined>(session);
-  const retainedBy = observable({ retainedBy: { mainView: 1 } });
-  const lifetime = new AbortController();
-  const resource = new AbortController();
-  const panelInfo = observable({ activePanelId: null as MainPanelId | null });
-  const slots = new Map<MainPanelId, RenderPanel>();
-  let navigation = new AbortController();
-  const selectPanel = (activePanelId: MainPanelId | null) => {
-    navigation.abort();
-    panelInfo.set({ activePanelId });
-    mounted.set(activePanelId ? undefined : session);
-  };
-  let carrier!: EmployeePluginCarrier;
-  const native = {
-    sidebarRight: { mounted },
-    sessions: { retainInfo: () => retainedBy },
-    layout: {
-      panelInfo,
-      selectPanel,
-      beginNavigation() {
-        navigation.abort();
-        navigation = new AbortController();
-        return navigation.signal;
-      },
-    },
-    slots: {
-      inject: (_slot: 'main', callback: () => () => void) => callback(),
-      register({ key }: { key: MainPanelId }, render: RenderPanel) {
-        slots.set(key, render);
-        return () => slots.delete(key);
-      },
-    },
-    effect: (callback: () => void) => callback(),
-    provide(_service: string, value: EmployeePluginCarrier) {
-      carrier = value;
-    },
-  };
-  const ctx = {
-    plugin: ({ apply }: { apply(ctx: Context): void }) =>
-      apply(native as unknown as Context),
-  } as unknown as Context;
-  const authorize = vi.fn<EmployeePluginCarrierOwner['readGrant']>(async () =>
-    access.getSnapshot(),
-  );
-  const observe = vi.fn<
-    NonNullable<EmployeePluginRegistration['observeGrant']>
-  >(async () => {});
-  bindEmployeePluginCarrier(ctx, {
-    signal: lifetime.signal,
-    resolveScope(id) {
-      const current = owner.getSnapshot();
-      return id === session && current
-        ? { scope: current, signal: resource.signal }
-        : null;
-    },
-    readGrant: authorize,
-    bootstrapBrandMedia,
-    brandMediaReadAuthority,
-    subscribe: owner.subscribe,
-  });
-  const register = () => carrier.register(definition);
-  const definition = {
-    moduleId,
-    Panel: () => null,
-    observeGrant: observe,
-    subscribeRevoked: access.subscribe,
-  };
-  const unregister = register();
-  const current = () => panelInfo.getSnapshot().activePanelId;
-  const panel = () => slots.get(current()!)?.()?.props.children.props;
-  return {
-    moduleId,
-    owner,
-    scope,
-    lifetime,
-    resource,
-    access,
-    grant,
-    authorize,
-    observe,
-    register,
-    unregister,
-    retainedBy,
-    current,
-    panel: () => panel()!,
-    ready: () => !!panel(),
-    carrier,
-    selectPanel,
-    subscribeLayout: panelInfo.subscribe,
-    beginNavigation: native.layout.beginNavigation,
-  };
-}
 
 it.each([
   'organizationId',
@@ -184,6 +34,171 @@ it.each([
     expect(submit).toHaveBeenCalledTimes(1);
   },
 );
+
+it.each([false, true])(
+  'maintains exactly one live grant through chat return and retires cached reads on withdrawal (hover=%s)',
+  async (hover) => {
+    const owner = new AbortController();
+    const doc = createWorkbenchQueryDocument(
+      {
+        organizationId: 'org-a',
+        personId: 'person-a',
+        documentGeneration: 'observed',
+      },
+      owner.signal,
+    );
+    const f = fixture(brandMediaRelease.moduleId, undefined, undefined, {
+      open(selection, grant, signal) {
+        const scope = doc.openScope(
+          {
+            workspaceId: selection.scope.workspaceId,
+            employeeInstanceId: selection.scope.employeeInstanceId,
+            rootId: selection.scope.threadId,
+            moduleId: grant.release.moduleId,
+            moduleRevision: grant.revision,
+          },
+          signal,
+        );
+        return { scope, render: (children) => children };
+      },
+      prefetch: async (_, scope) => {
+        await scope.setData('seed', 'hover');
+      },
+    });
+    const grant = {
+      ...f.grant,
+      release: brandMediaRelease,
+      employee: { revision: 1, versionId: randomUUID() },
+    };
+    f.owner.set({
+      ...f.scope,
+      workspaceId: randomUUID(),
+      threadId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+    });
+    f.access.set(grant);
+    f.observe.mockImplementation(observeBrandMediaGrant);
+    const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const events = vi.fn(async (url: string) => {
+      expect(new URL(url, 'https://test.invalid').pathname).toMatch(
+        /\/workspace\/events$/,
+      );
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streams.push(controller);
+          controller.enqueue(
+            new TextEncoder().encode('event: ready\ndata: {}\n\n'),
+          );
+        },
+      });
+      return new Response(stream, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    vi.stubGlobal('fetch', events);
+    try {
+      if (hover) await f.carrier.prefetch!(f.moduleId, grant);
+      await f.carrier.open(f.moduleId);
+      const original = f.panel().queries!;
+      if (hover) expect(original.getData('seed')).toBe('hover');
+      await original.setData('topics', 'private');
+      f.panel().returnToChat();
+      await f.carrier.open(f.moduleId);
+      expect(f.panel().queries).toBe(original);
+      expect(original.getData('topics')).toBe('private');
+      f.panel().returnToChat();
+      expect(f.observe).toHaveBeenCalledTimes(1);
+      const [target, , withdraw] = f.observe.mock.calls[0]!;
+      expect(target.signal.aborted).toBe(false);
+      expect(events).toHaveBeenCalledTimes(1);
+      const retired = new Promise<void>((resolve) =>
+        original.signal.addEventListener('abort', () => resolve(), {
+          once: true,
+        }),
+      );
+      streams[0]!.close();
+      await retired;
+      expect(target.signal.aborted).toBe(true);
+      expect(original.signal.aborted).toBe(true);
+      expect(original.getData('topics')).toBeUndefined();
+      await f.carrier.open(f.moduleId);
+      expect(f.observe).toHaveBeenCalledTimes(2);
+      expect(events).toHaveBeenCalledTimes(2);
+      withdraw();
+      expect(f.panel().queries!.signal.aborted).toBe(false);
+      f.observe.mock.calls[1]![2]();
+      expect(f.current()).toBeNull();
+    } finally {
+      f.lifetime.abort();
+      owner.abort();
+      vi.unstubAllGlobals();
+    }
+  },
+);
+
+it('releases a cancelled open before a shared hover grant is ready and keeps the prefetch live', async () => {
+  const lifetime = new AbortController();
+  const doc = createWorkbenchQueryDocument(
+    {
+      organizationId: 'org-a',
+      personId: 'person-a',
+      documentGeneration: 'hover',
+    },
+    lifetime.signal,
+  );
+  const ready = Promise.withResolvers<void>();
+  const f = fixture(brandMediaRelease.moduleId, undefined, undefined, {
+    open(selection, grant, signal) {
+      const scope = doc.openWorkspaceScope(
+        {
+          workspaceId: selection.scope.workspaceId,
+          moduleId: grant.release.moduleId,
+        },
+        signal,
+      );
+      return { scope, render: (children) => children };
+    },
+    async prefetch(_, scope) {
+      await scope.setData('seed', 'hover');
+    },
+  });
+  try {
+    f.observe.mockReturnValueOnce(ready.promise);
+    const hover = f.carrier.prefetch!(f.moduleId, f.grant);
+    await Promise.resolve();
+    const [target, handshake] = f.observe.mock.calls[0]!;
+    const listeners = () => getEventListeners(target.signal, 'abort').length;
+    const baseline = listeners();
+    const permission = Promise.withResolvers<EmployeePluginGrant>();
+    f.authorize.mockReturnValueOnce(permission.promise);
+    const caller = new AbortController();
+    const opening = f.carrier.open(f.moduleId, undefined, caller.signal);
+    permission.resolve(f.grant);
+    await permission.promise;
+    expect(listeners()).toBe(baseline + 1);
+    caller.abort();
+    await expect(opening).rejects.toBeInstanceOf(
+      EmployeePluginUnavailableError,
+    );
+    expect(listeners()).toBe(baseline);
+    expect(handshake.aborted).toBe(false);
+    expect(f.current()).toBeNull();
+
+    ready.resolve();
+    await hover;
+    expect(f.current()).toBeNull();
+    await f.carrier.open(f.moduleId);
+    expect(f.panel().queries!.getData('seed')).toBe('hover');
+    expect(f.observe).toHaveBeenCalledOnce();
+    expect(
+      getEventListeners(f.authorize.mock.calls[1]![2], 'abort'),
+    ).toHaveLength(0);
+  } finally {
+    ready.resolve();
+    f.lifetime.abort();
+    lifetime.abort();
+  }
+});
 
 it('refuses a delayed open after the original grant is replaced', async () => {
   const f = fixture();

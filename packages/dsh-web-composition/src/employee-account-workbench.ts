@@ -1,3 +1,4 @@
+import { createAccountReadLifetime } from './employee-account-read-lifetime';
 import {
   bindEmployeeDetailPlugins,
   type EmployeePluginSelectionAdmission,
@@ -15,6 +16,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
+  brandMediaModule,
   DEntrySelectionInputSchema,
   type DEntrySelectionInput,
   type DEntryDelegationStatus,
@@ -568,16 +570,32 @@ export function bindEmployeeAccountWorkbench(
         );
         window.addEventListener(
           'allrice:workbench-files-changed',
-          () => {
+          (event) => {
             if (active.aborted) return;
+            const detail = (
+              event as CustomEvent<{ kind?: string; sourceScope?: unknown }>
+            ).detail;
+            const kind = detail?.kind;
             for (const [key, scope] of activeWorkspaceScopes) {
               const [, moduleId] = JSON.parse(key) as [string, string];
               if (
-                (moduleId === 'workbench-files' ||
-                  moduleId === 'enterprise-materials') &&
+                moduleId === 'workbench-files' &&
+                !(kind === 'favorite' && detail?.sourceScope === scope) &&
                 !scope.signal.aborted
               ) {
-                void scope.revalidate(moduleId).catch(() => {});
+                void scope
+                  .revalidateResource('deliverables', { refetchType: 'active' })
+                  .catch(() => {});
+              } else if (
+                moduleId === 'enterprise-materials' &&
+                kind !== 'favorite' &&
+                !scope.signal.aborted
+              ) {
+                void scope
+                  .revalidateResource('enterprise-materials', {
+                    refetchType: 'active',
+                  })
+                  .catch(() => {});
               }
             }
           },
@@ -598,10 +616,7 @@ export function bindEmployeeAccountWorkbench(
         );
       }
 
-      const scopedReads = new WeakMap<
-        AbortSignal,
-        WeakMap<AbortSignal, { admitted: AbortSignal; lifetime: AbortSignal }>
-      >();
+      const readLifetime = createAccountReadLifetime(active);
       const queries: EmployeeAccountQueries | undefined = directoryReadAuthority
         ? {
             openScope(view, module, authority) {
@@ -609,28 +624,14 @@ export function bindEmployeeAccountWorkbench(
                 throw new DOMException('Session unavailable', 'AbortError');
               const admitted = directoryReadAuthority();
               admitted.throwIfAborted();
-              // Bind to root/document lifetime rather than focus lifetime
-              // (`view.signal`) so switching Employee A -> B -> A retains
-              // cached reads while preserving grant/authority revocation.
+              const brandAuthority =
+                module.moduleId === brandMediaModule.id
+                  ? port.brandMediaReadAuthority?.()
+                  : undefined;
+              brandAuthority?.throwIfAborted();
+              // The root bounds all reads. A plugin's observed grant can
+              // survive a return to chat, but retires on selection change.
               const rootAnchor = view.root.signal;
-              let byGrant = scopedReads.get(rootAnchor);
-              if (!byGrant) {
-                byGrant = new WeakMap();
-                scopedReads.set(rootAnchor, byGrant);
-              }
-              let grant = byGrant.get(authority);
-              if (grant?.admitted !== admitted) {
-                grant = {
-                  admitted,
-                  lifetime: AbortSignal.any([
-                    active,
-                    rootAnchor,
-                    authority,
-                    admitted,
-                  ]),
-                };
-                byGrant.set(authority, grant);
-              }
               const target = view.root.target;
               return queryDocument.openScope(
                 {
@@ -643,7 +644,7 @@ export function bindEmployeeAccountWorkbench(
                     target.nativeSessionId,
                   ]),
                 },
-                grant.lifetime,
+                readLifetime(rootAnchor, authority, admitted, brandAuthority),
               );
             },
           }
@@ -1736,12 +1737,14 @@ export function bindEmployeeAccountWorkbench(
             employeeFor(id)?.currentVersion.manifest.appearance?.accentColor,
         );
       }
+      let prefetchVocationalSkillsRef: (() => void) | undefined;
       bindEmployeeSidebar(native, {
         ...port.sidebar,
         getSnapshot: () => sidebarSnapshot,
         subscribe,
         ...(port.loginSessionId && {
           vocationalSkillsPanel,
+          prefetchVocationalSkills: () => prefetchVocationalSkillsRef?.(),
           EmployeePlugins: bindEmployeeDetailPlugins(
             native,
             port.principal,
@@ -1756,7 +1759,13 @@ export function bindEmployeeAccountWorkbench(
       });
       if (port.loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
-          ctx.effect(() => bindEmployeeVocationalSkills(ctx, port, selection)),
+          ctx.effect(() =>
+            bindEmployeeVocationalSkills(ctx, port, selection, {
+              onPrefetchReady(prefetch) {
+                prefetchVocationalSkillsRef = prefetch;
+              },
+            }),
+          ),
         );
         native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
           ctx.effect(() =>

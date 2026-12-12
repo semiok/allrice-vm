@@ -9,8 +9,8 @@ import {
   type BrandMediaAiRun,
   type BrandMediaArticle,
   type BrandMediaExportResult,
-  type BrandMediaWorkspaceCommand,
 } from '@allrice/contracts';
+import type { createEmployeeBrandMediaClient } from '../src/employee-brand-media-client';
 import { createBrowserArtifacts } from './browser-artifacts';
 import {
   brandMediaFixtureEmployee,
@@ -162,6 +162,9 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
       let release = () => {};
       let waitForRead: Promise<void> | undefined;
       let deny = false;
+      let removed: BrandMediaArticle | undefined;
+      let listReads = 0,
+        calendarReads = 0;
       const holdRead = () => {
         waitForRead = new Promise<void>((resume) => (release = resume));
       };
@@ -205,15 +208,18 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           });
         }
         const view = url.searchParams.get('view');
-        if (view === 'calendar')
+        if (view === 'calendar') {
+          calendarReads++;
           return route.fulfill({ json: { view, items: [] } });
+        }
+        if (view === 'articles') listReads++;
         if (view === 'articles' && url.searchParams.has('state'))
           await waitForRead;
         if (view === 'articles')
           return route.fulfill({
             json: {
               view,
-              items: articles,
+              items: articles.filter((article) => article !== removed),
               nextCursor: null,
               ...(url.searchParams.has('state')
                 ? {}
@@ -230,6 +236,8 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           const article = articles.find(
             ({ id }) => id === url.searchParams.get('articleId'),
           );
+          if (removed && article === removed)
+            return route.fulfill({ status: 404, json: {} });
           if (article === b) await waitForRead;
           if (article === a) await waitForMetadata;
           return deny
@@ -385,6 +393,34 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
         release();
         await open(b);
         expect(await draft.inputValue()).toBe('补一段第二篇的结尾。');
+        const beforeDenial = { listReads, calendarReads };
+        removed = articles[2]!;
+        await open(removed);
+        await expect
+          .poll(() => listReads)
+          .toBeGreaterThan(beforeDenial.listReads);
+        await workspace
+          .getByRole('button', { name: b.title, exact: true })
+          .waitFor();
+        expect(
+          await workspace
+            .getByRole('button', { name: removed.title, exact: true })
+            .count(),
+        ).toBe(0);
+        expect(await draft.count()).toBe(0);
+        await tab('排期表').click();
+        await expect
+          .poll(() => calendarReads)
+          .toBeGreaterThan(beforeDenial.calendarReads);
+        await tab('文章库').click();
+        await workspace
+          .getByRole('button', { name: a.title, exact: true })
+          .waitFor();
+        expect(
+          await workspace
+            .getByRole('button', { name: removed.title, exact: true })
+            .count(),
+        ).toBe(0);
         deny = true;
         await open(a);
         await workspace.waitFor({ state: 'detached' });
@@ -777,10 +813,9 @@ suite('BrandMedia workspace reading and rewrite continuity', () => {
           return route.fulfill({ json: exported });
         }
         if (method === 'POST' && url.pathname.endsWith('/workspace')) {
-          const payload = route.request().postDataJSON() as Omit<
-            BrandMediaWorkspaceCommand,
-            'workspaceId' | 'instanceId'
-          >;
+          const payload = route.request().postDataJSON() as Parameters<
+            ReturnType<typeof createEmployeeBrandMediaClient>['command']
+          >[0];
           if (payload.operation === 'article.publication') {
             commandActions.push(payload.change.action);
             const current = articles.get(payload.articleId);

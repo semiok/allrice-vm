@@ -1,5 +1,5 @@
 'use client';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
 import * as React from 'react';
 import type { TabId } from '@deepseek-ai/dsh-client-ui-dockkit';
 import {
@@ -12,7 +12,7 @@ import {
   type PdfState,
 } from './dsh-upstream/document/pdf/store';
 import { zh, type PdfLocaleKey } from './dsh-upstream/document/pdf/locales';
-import styles from './workbench.module.css';
+import styles from './document-canvas.module.css';
 import reader from './document-reader.module.css';
 import detail from './workbench-files-panel.module.css';
 import { loadNativeDocumentModule } from './native-document-module';
@@ -101,7 +101,7 @@ export function NativePdfPreview({
     <div className={detail.previewError} role="alert">
       <span>{error}</span>
       <Button
-        size="sm"
+        size="xs"
         variant="outline"
         type="button"
         onClick={() => {

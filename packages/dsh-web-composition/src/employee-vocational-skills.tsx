@@ -145,6 +145,7 @@ export function bindEmployeeVocationalSkills(
   ctx: Context,
   workbench: EmployeeAccountWorkbenchPort,
   selection: EmployeeAccountSelection,
+  options?: { onPrefetchReady?: (prefetch: (() => void) | undefined) => void },
 ) {
   const cache = new VocationalPanelCache({
     queryHub: ctx.get?.('allriceWorkbenchQueries'),
@@ -238,19 +239,10 @@ export function bindEmployeeVocationalSkills(
   window.addEventListener(employeePluginDirectoryChanged, clearBrandMedia);
   workbench.signal.addEventListener('abort', clearPrivateReads, { once: true });
   syncReadAuthority();
-  function Panel() {
-    const view = useSyncExternalStore(
-      selection.subscribe,
-      selection.getSnapshot,
-    );
-    const directory = useSyncExternalStore(
-      workbench.subscribeDirectory,
-      workbench.getDirectory,
-    );
-    const workspace = directory?.workspace;
-    const cacheRevision = useSyncExternalStore(cache.subscribe, cache.revision);
-    const readSignal = workbench.queryReadAuthority?.() ?? workbench.signal;
-    const back = () => ctx.layout.selectPanel(null);
+  function resolveTargetEmployee(
+    workspace: typeof priorWorkspace,
+    view: EmployeeAccountActiveRoot | null,
+  ) {
     const employees =
       workspace &&
       workspace.organizationId === workbench.principal.organizationId &&
@@ -281,6 +273,25 @@ export function bindEmployeeVocationalSkills(
       employees.some(({ id }) => id === workbench.initial.employeeInstanceId)
         ? workbench.initial.employeeInstanceId
         : employees[0]?.id);
+    return { employees, owned, employeeId };
+  }
+  function Panel() {
+    const view = useSyncExternalStore(
+      selection.subscribe,
+      selection.getSnapshot,
+    );
+    const directory = useSyncExternalStore(
+      workbench.subscribeDirectory,
+      workbench.getDirectory,
+    );
+    const workspace = directory?.workspace;
+    const cacheRevision = useSyncExternalStore(cache.subscribe, cache.revision);
+    const readSignal = workbench.queryReadAuthority?.() ?? workbench.signal;
+    const back = () => ctx.layout.selectPanel(null);
+    const { employees, owned, employeeId } = resolveTargetEmployee(
+      workspace,
+      view,
+    );
     const selectionScope = useMemo(
       () =>
         owned?.root.target ??
@@ -434,6 +445,37 @@ export function bindEmployeeVocationalSkills(
     onWriteSettled: cache.skillsChanged,
     onAccessLost: (scope, error) => cache.readFailed(scope, 'skills', error),
   });
+  const prefetchCatalog = () => {
+    const readSignal = workbench.queryReadAuthority?.() ?? workbench.signal;
+    if (
+      workbench.signal.aborted ||
+      readSignal.aborted ||
+      !workbench.loginSessionId
+    )
+      return;
+    const workspace = workbench.getDirectory()?.workspace;
+    if (!workspace) return;
+    const { owned, employeeId: employeeInstanceId } = resolveTargetEmployee(
+      workspace,
+      selection.getSnapshot(),
+    );
+    if (!employeeInstanceId) return;
+    const scope: VocationalSkillScope = {
+      organizationId: workbench.principal.organizationId,
+      personId: workbench.principal.personId,
+      loginSessionId: workbench.loginSessionId,
+      workspaceId: workspace.workspaceId,
+      employeeInstanceId,
+      ...(owned && { threadId: owned.root.target.threadId }),
+    };
+    if (cache.blocked(scope)) return;
+    void cache
+      .load(scope, 'skills', readSignal, (signal) =>
+        readVocationalCatalog(scope, signal),
+      )
+      .catch(() => {});
+  };
+  options?.onPrefetchReady?.(prefetchCatalog);
   const stopTrackingEmployee = selection.subscribe(() => {
     const current = selection.getSnapshot();
     if (!current || current.signal.aborted) return;
@@ -446,6 +488,7 @@ export function bindEmployeeVocationalSkills(
       });
   });
   return () => {
+    options?.onPrefetchReady?.(undefined);
     stopTrackingDirectory();
     stopWatchingCatalogue?.();
     window.removeEventListener(employeePluginDirectoryChanged, clearBrandMedia);

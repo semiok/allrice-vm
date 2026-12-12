@@ -69,6 +69,27 @@ import { readPanelsRenderingDiagnostics } from './employee-panels-rendering-diag
 import type {} from './fixtures/employee-panels/reference';
 import { approvedPanelToolbarLayout } from './employee-panels-reference-style';
 
+// Pinned host only, applied after preserving the unmodified rev2 capture.
+// Use the approved WB font family, empty body role and xs outline reload.
+// Rows, tabs and the search field retain rev2's own layout and typography.
+const workbenchReferenceStyle = `
+  .workbench_files_panel_panel { font-family: var(--dsw-font-family); }
+  .workbench_files_panel_panel .workbench_files_panel_empty { font: 400 14px/22px var(--dsw-font-family); }
+  [data-reference-danger-alert] [data-reference-native-reload] {
+    display: inline-flex; position: relative; isolation: isolate;
+    align-items: center; justify-content: center;
+    box-sizing: border-box; height: 28px; padding: 0 12px;
+    border: 0; border-radius: 12px; background: transparent;
+    color: var(--dsw-alias-label-primary);
+    font: 500 12px/18px var(--dsw-font-family);
+  }
+  [data-reference-danger-alert] [data-reference-native-reload]::before {
+    content: ''; position: absolute; inset: 0; z-index: -1;
+    border-radius: inherit; border: 1px solid var(--dsw-alias-border-l3);
+    background: var(--dsw-alias-bg-layer-1);
+  }
+`;
+
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
@@ -476,7 +497,7 @@ suite('installed native employee panels with synthetic business owner', () => {
         return fn(...args);
       },
       { name, args },
-    );
+    ) as Promise<Awaited<ReturnType<PanelsIntegration[K]>>>;
   const businessRoute = async (route: Route) => {
     const request = route.request();
     const url = new URL(request.url()),
@@ -614,7 +635,9 @@ suite('installed native employee panels with synthetic business owner', () => {
     });
     browser = await chromium.launch({
       headless: true,
-      args: ['--disable-lcd-text', '--disable-gpu'],
+      // Rasterize whole tiles in both hosts so a previously repainted button
+      // edge is compared with the same full-frame antialiasing as a fresh one.
+      args: ['--disable-lcd-text', '--disable-gpu', '--disable-partial-raster'],
       ...(process.env.ALLRICE_BROWSER_EXECUTABLE
         ? { executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE }
         : {}),
@@ -856,12 +879,34 @@ suite('installed native employee panels with synthetic business owner', () => {
         return cards;
       };
 
+      const verifyTabPanels = async (
+        target: ReturnType<typeof body>,
+        tabs: readonly string[],
+        selected: string,
+      ) => {
+        for (const name of tabs) {
+          const tab = target.getByRole('tab', { name, exact: true });
+          await tab.waitFor();
+          const tabId = await tab.getAttribute('id');
+          const controls = await tab.getAttribute('aria-controls');
+          expect(tabId).toBeTruthy();
+          expect(controls).toBeTruthy();
+          const panel = target.locator(`[role="tabpanel"][id="${controls}"]`);
+          expect(await panel.count()).toBe(1);
+          expect(await panel.getAttribute('aria-labelledby')).toBe(tabId);
+          await expect
+            .poll(() => panel.evaluate((node) => node.hasAttribute('hidden')))
+            .toBe(name !== selected);
+        }
+      };
+
       await open('materials');
       const materials = body(page, 'materials');
+      const materialTabs = ['全部', '全公司', '部门', '我的'] as const;
+      await verifyTabPanels(materials, materialTabs, '全部');
       state = 'loading';
-      await materials
-        .getByRole('button', { name: '全公司', exact: true })
-        .click();
+      await materials.getByRole('tab', { name: '全公司', exact: true }).click();
+      await verifyTabPanels(materials, materialTabs, '全公司');
       const materialCards = await shape(materials, '正在读取企业资料');
       const matchesMaterials = ({ route }: (typeof pending)[number]) =>
         new URL(route.request().url()).pathname ===
@@ -905,7 +950,7 @@ suite('installed native employee panels with synthetic business owner', () => {
         ['全部', 'all'],
       ] as const) {
         state = 'loading';
-        await files.getByRole('button', { name: label, exact: true }).click();
+        await files.getByRole('tab', { name: label, exact: true }).click();
         expect(await shape(files, '正在读取交付成果')).toEqual(materialCards);
         expect(
           await files.getByText('正在读取文件…', { exact: true }).count(),
@@ -991,6 +1036,21 @@ suite('installed native employee panels with synthetic business owner', () => {
           });
         else if (url.pathname.endsWith('/reference') && req.method() === 'POST')
           await route.fulfill({ json: { reference: selected } });
+        else if (
+          url.pathname.endsWith(
+            `/materials/revisions/${selected.revisionId}/preview`,
+          )
+        )
+          await route.fulfill({
+            json: {
+              kind: 'text',
+              text: 'KeepAlive',
+              mediaType: 'text/plain',
+              offset: 1,
+              lines: 1,
+              eof: true,
+            },
+          });
         else if (url.pathname.endsWith('/materials/options'))
           await route.fulfill({
             json: { viewerId: panelsViewer, options: data.options },
@@ -1087,6 +1147,75 @@ suite('installed native employee panels with synthetic business owner', () => {
       await page.screenshot({
         path: join(artifacts, `formal-reference-${width}.png`),
       });
+      if (width === 1440) {
+        // Drive an actual native tab change while a portal owns focus.
+        const dialog = page.getByRole('dialog', { name: '上传企业资料' });
+        const upload = body(page, 'materials').getByRole('button', {
+          name: '上传',
+          exact: true,
+        });
+        const hide = async () => {
+          await command('openFilesTab');
+          await body(page, 'files').waitFor({ state: 'visible' });
+          await dialog.waitFor({ state: 'hidden' });
+          await settle(page);
+        };
+        await upload.click();
+        await dialog.getByRole('textbox').fill('保留用途');
+        await dialog.getByLabel('选择文件', { exact: true }).setInputFiles({
+          name: '切换标签.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('KeepAlive'),
+        });
+        await hide();
+        await launch('materials');
+        await dialog.waitFor();
+        expect(await dialog.getByRole('textbox').inputValue()).toBe('保留用途');
+        await dialog.getByText('已选：切换标签.txt', { exact: true }).waitFor();
+        let uploads = 0,
+          receipts = 0;
+        let release!: () => void;
+        const gate = new Promise<void>((done) => {
+          release = done;
+        });
+        await page.route('**/materials/publications?*', async (route) => {
+          uploads++;
+          await gate;
+          await route.fulfill({
+            json: {
+              sourceId: selected.sourceId,
+              revisionId: selected.revisionId,
+            },
+          });
+        });
+        page.on('request', (request) => {
+          if (new URL(request.url()).pathname.includes('/write-receipts/'))
+            receipts++;
+        });
+        const pending = () =>
+          page.evaluate(() =>
+            Object.keys(sessionStorage).some((key) =>
+              key.startsWith('allrice:publication-receipts:v2:'),
+            ),
+          );
+        try {
+          await dialog
+            .getByRole('button', { name: '发布', exact: true })
+            .click();
+          await expect.poll(() => uploads).toBe(1);
+          expect(await pending()).toBe(true);
+          await hide();
+          expect(receipts).toBe(0);
+        } finally {
+          release();
+        }
+        await expect.poll(pending).toBe(false);
+        await launch('materials');
+        await settle(page);
+        expect(await dialog.count()).toBe(0);
+        expect(uploads).toBe(1);
+        expect(receipts).toBe(0);
+      }
       if (width === 390) {
         await page
           .getByRole('button', { name: '收起右侧边栏', exact: true })
@@ -1381,8 +1510,22 @@ suite('installed native employee panels with synthetic business owner', () => {
           for (const kind of kinds) {
             const prefix = `${width}-${theme}-${value}-${kind}`;
             try {
+              const start = requests.length;
               await changeState(value);
               await open(kind);
+              if (value === 'denied' && kind === 'files') {
+                // Both concurrent reads must finish once. Aborting the catalog
+                // on the options 403 used to restart it or leave it pending.
+                const paths = requests
+                  .slice(start)
+                  .map(({ url }) => url.split('?')[0]);
+                expect
+                  .soft(paths.sort(), prefix + ' options and catalog')
+                  .toEqual([
+                    '/api/v1/references/publications',
+                    '/api/v1/workbench/files',
+                  ]);
+              }
               if (!opened.includes(kind)) opened.push(kind);
               const budget = await inspectContent(page, kind);
               const query = new URLSearchParams({
@@ -1528,6 +1671,11 @@ suite('installed native employee panels with synthetic business owner', () => {
               await baseline.addStyleTag({
                 content: approvedPanelToolbarLayout,
               });
+              if (kind === 'files' || kind === 'materials') {
+                await baseline.addStyleTag({
+                  content: workbenchReferenceStyle,
+                });
+              }
               await settle(baseline);
               const toolbarReferencePng = await referencePane.screenshot({
                 path: join(artifacts, `${prefix}-rev2-t6-layout.png`),
@@ -1535,6 +1683,19 @@ suite('installed native employee panels with synthetic business owner', () => {
               });
               let expectedPng = toolbarReferencePng;
               const negativeCaptures: { reason: string; png: Buffer }[] = [];
+              if (
+                value === 'list' &&
+                (kind === 'files' || kind === 'materials')
+              ) {
+                negativeCaptures.push({
+                  reason: 'rejects a one-pixel shift of the active WB tab',
+                  png: await body(page, kind).screenshot({
+                    animations: 'disabled',
+                    style:
+                      '[data-slot="workbench-tabs-trigger"][aria-selected="true"] { translate: 0 1px !important; }',
+                  }),
+                });
+              }
               const memoryAvatarRegion =
                 kind === 'experience'
                   ? (await readMemoryAvatarReferenceRegion(referencePane))
@@ -1628,8 +1789,8 @@ suite('installed native employee panels with synthetic business owner', () => {
                 if (!nativeReloadReference)
                   return inspectContent(baseline, kind, true);
                 // Keep the pinned panel as the reference outside the alert.
-                // Render the new alert independently with the semantic token
-                // contract and the native Button from the pinned Host.
+                // Render the WB danger notice and xs outline action from fixed
+                // dimensions and theme swatches on the pinned Host's button.
                 const alert = referencePane.getByRole('alert');
                 const [paneBox, before, original] = await Promise.all([
                   referencePane.boundingBox(),
@@ -1637,7 +1798,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                   alert.elementHandle(),
                 ]);
                 try {
-                  await original.evaluate((oldAlert) => {
+                  await original.evaluate((oldAlert, theme) => {
                     const probes = document.querySelectorAll(
                       '[data-reference-native-reload]',
                     );
@@ -1658,12 +1819,13 @@ suite('installed native employee panels with synthetic business owner', () => {
                     alert.style.cssText = [
                       'flex: none',
                       'margin: 10px var(--ar-space-5, 20px)',
-                      'padding: 10px 12px',
-                      'font-size: var(--dsw-font-s-14-font-size, var(--dsw-font-markdown-base-font-size))',
-                      'line-height: 1.7',
+                      'padding: 8px 12px',
+                      'font: 400 13px/20px var(--dsw-font-family)',
                       'color: var(--ar-danger-text, var(--dsw-alias-state-error-primary))',
-                      'background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, var(--dsw-alias-bg-layer-1))',
-                      'border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 32%, transparent)',
+                      theme === 'dark'
+                        ? 'background: var(--dsw-static-red-900)'
+                        : 'background: var(--dsw-static-red-50)',
+                      'border: 1px solid var(--dsw-alias-state-error-primary)',
                       'border-radius: 8px',
                       'overflow-wrap: anywhere',
                     ].join(';');
@@ -1675,7 +1837,7 @@ suite('installed native employee panels with synthetic business owner', () => {
                       );
                     }
                     oldAlert.replaceWith(alert);
-                  });
+                  }, theme);
                   const updated = await referencePane.screenshot({
                     path: join(artifacts, `${prefix}-rev2-danger-alert.png`),
                     animations: 'disabled',
@@ -1993,94 +2155,74 @@ suite('installed native employee panels with synthetic business owner', () => {
                   prefix + ' viewport right',
                 )
                 .toBeLessThanOrEqual(width + 0.5);
-              const migratedToWorkbench =
-                kind === 'experience' || kind === 'workflow';
-              if (migratedToWorkbench) {
-                // UI-PR1 migrated experience & workflow controls onto @allrice/ui/workbench
-                // primitives (replacing rev2 custom CSS buttons/icons). Verify single-stack
-                // typography, valid non-transparent contrast, and image dimensions instead
-                // of frozen pre-4.2 rev2 pixel-for-pixel snapshots.
-                expect
-                  .soft(
-                    actual.elements.every(
-                      ({ fontFamily, color }) =>
-                        !fontFamily.includes(', -apple-system,') &&
-                        color !== 'rgba(0, 0, 0, 0)',
-                    ),
-                    prefix + ' workbench single-stack typography',
-                  )
-                  .toBe(true);
-                expect
-                  .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
-                  .toBe(true);
-              } else {
-                expect
-                  .soft(
-                    actual.elements.map(
-                      ({
-                        tag,
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        lineHeight,
-                        letterSpacing,
-                        color,
-                      }) => ({
-                        tag,
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        lineHeight,
-                        letterSpacing,
-                        color,
-                      }),
-                    ),
-                    prefix + ' typography',
-                  )
-                  .toEqual(
-                    expected.elements.map(
-                      ({
-                        tag,
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        lineHeight,
-                        letterSpacing,
-                        color,
-                      }) => ({
-                        tag,
-                        text,
-                        fontFamily,
-                        fontSize,
-                        fontWeight,
-                        lineHeight,
-                        letterSpacing,
-                        color,
-                      }),
-                    ),
+              // Only UI-PR1's approved experience/workflow redesign predates this diff.
+              // Files and materials still use the pinned rev2 reference and all negative controls.
+              expect
+                .soft(
+                  actual.elements.every(
+                    ({ fontFamily, color }) =>
+                      !fontFamily.includes(', -apple-system,') &&
+                      color !== 'rgba(0, 0, 0, 0)',
+                  ),
+                  prefix + ' workbench single-stack typography',
+                )
+                .toBe(true);
+              expect
+                .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
+                .toBe(true);
+              if (kind === 'files' || kind === 'materials') {
+                const textAndGeometry = ({ elements }: typeof actual) =>
+                  elements.map(
+                    ({
+                      tag,
+                      text,
+                      x,
+                      y,
+                      width,
+                      height,
+                      fontFamily,
+                      fontSize,
+                      fontWeight,
+                      lineHeight,
+                      letterSpacing,
+                      color,
+                    }) => ({
+                      tag,
+                      text,
+                      x,
+                      y,
+                      width,
+                      height,
+                      fontFamily,
+                      fontSize,
+                      fontWeight,
+                      lineHeight,
+                      letterSpacing,
+                      color,
+                    }),
                   );
                 expect
-                  .soft(pixels.dimensionsMatch, prefix + ' image dimensions')
-                  .toBe(true);
+                  .soft(
+                    textAndGeometry(actual),
+                    prefix + ' geometry and typography',
+                  )
+                  .toEqual(textAndGeometry(expected));
                 expect
                   .soft(
                     pixelApproval.accepted,
                     `${prefix} visual parity (${pixels.changedPixels} differing pixels)`,
                   )
                   .toBe(true);
-                for (const { reason, png } of negativeCaptures) {
-                  const negative = compareApprovedPanelPixels(
-                    pixelBrowser,
-                    scope,
-                    expectedPng,
-                    png,
-                    rasterControls,
-                  );
-                  expect(negative.accepted, prefix + ' ' + reason).toBe(false);
-                }
+              }
+              for (const { reason, png } of negativeCaptures) {
+                const negative = compareApprovedPanelPixels(
+                  pixelBrowser,
+                  scope,
+                  expectedPng,
+                  png,
+                  rasterControls,
+                );
+                expect(negative.accepted, prefix + ' ' + reason).toBe(false);
               }
               if (prefix === '1440-light-denied-materials') {
                 expect(rasterControls?.actual.searchIcon).toBeTruthy();
@@ -2166,6 +2308,24 @@ suite('installed native employee panels with synthetic business owner', () => {
         },
       }),
     );
+    expect((await evidence()).sessionId).toBe(sessions[0]);
+    // beforeEach assigns the native page ID from the map's insertion index.
+    const pageId = `native-${[...observations.keys()].indexOf(page)}`;
+    const expectFirstSessionPage = async (start: number) => {
+      const firstSessionPage = () =>
+        network.requests.find(
+          (request, index) =>
+            index >= start &&
+            request.page === pageId &&
+            request.method === 'POST' &&
+            new URL(request.url).pathname === '/api/session/page',
+        );
+      await expect
+        .poll(firstSessionPage)
+        .toMatchObject({ status: 200, finished: true });
+      expect(firstSessionPage()?.failure).toBeUndefined();
+      expect(firstSessionPage()?.canceled).not.toBe(true);
+    };
     await command('openSession', sessions[1]!);
     const card = page.locator('[data-presented-files-row]').first();
     expect(await page.locator('html').getAttribute('lang')).toBe(
@@ -2179,17 +2339,30 @@ suite('installed native employee panels with synthetic business owner', () => {
     await page.screenshot({
       path: join(artifacts, 'b-1440-light-delivery-details.png'),
     });
+    expect((await evidence()).sessionId).toBe(sessions[1]);
+    const detailsStart = network.requests.length;
     await action.click();
     await expect
       .poll(async () => (await evidence()).activeContent)
       .toBe(
         `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
       );
+    await expectFirstSessionPage(detailsStart);
+    const prefetchStart = network.requests.length;
+    await command('coldFilesPrefetch');
+    await settle(page);
+    await expectFirstSessionPage(prefetchStart);
+    await command('denyWorkspace');
+    await page
+      .getByRole('status')
+      .and(page.getByText('无权访问', { exact: true }))
+      .waitFor({ state: 'visible' });
   });
 
   it('keeps visited right-drawer panels mounted while hidden without extra fetches, updates live header badges, and disposes on session switch (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await command('setTheme', 'light');
+    await command('unknownFiles', false);
     const entries = page.locator('[aria-label="工作台入口"]');
     // Verify live EmployeePanelsHeader useSyncExternalStore updates on the same mounted DOM.
     await entries
@@ -2211,6 +2384,23 @@ suite('installed native employee panels with synthetic business owner', () => {
     await filesSection.locator('xpath=..').evaluate((node) => {
       node.setAttribute('data-keep-alive-probe', 'files-s0');
     });
+
+    // Seed a synthetic scrollable height on the files list while visible so we can verify scrollTop survives Keep-Alive hide/show.
+    const scrollList = filesSection.locator('[data-file-list-scroll]');
+    await scrollList.waitFor();
+    const savedScrollTop = await scrollList.evaluate(async (scroller) => {
+      const spacer = document.createElement('div');
+      spacer.dataset.keepAliveScrollSpacer = '1';
+      spacer.style.cssText = 'flex:none;height:1800px;min-height:1800px';
+      scroller.appendChild(spacer);
+      scroller.scrollTop = 240;
+      await new Promise<void>((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => done())),
+      );
+      return scroller.scrollTop;
+    });
+    expect(savedScrollTop).toBe(240);
+
     await open('workflow');
     const workflowSection = body(page, 'workflow');
     await workflowSection.waitFor({ state: 'visible' });
@@ -2243,18 +2433,34 @@ suite('installed native employee panels with synthetic business owner', () => {
         Boolean(node.closest('[hidden]')),
       ),
     ).toBe(true);
+
+    // Fire workbench-files-changed & Escape while files is hidden:
+    // ZERO background deliverables fetches, Escape does not hijack active tab, and unread badge is NOT cleared while hidden.
+    await page.evaluate(() => {
+      window.dispatchEvent(new CustomEvent('allrice:workbench-files-changed'));
+    });
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(150);
+    expect(await materialsSection.isVisible()).toBe(true);
     expect(
       requests.filter((entry) => entry.url.includes('view=deliverables'))
         .length,
     ).toBe(deliverableReadsBefore);
 
-    // Switch back to files tab: the exact same kept-alive wrapper becomes visible without remount.
+    // Switch back to files tab: the exact same kept-alive wrapper becomes visible without remount
+    // and preserves scrollTop across the hide/show transition.
     await open('files');
     await filesSection.waitFor({ state: 'visible' });
     expect(await hiddenFiles.count()).toBe(1);
     expect(
       await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
     ).toBe(false);
+    await expect
+      .poll(() => scrollList.evaluate((node) => node.scrollTop))
+      .toBe(savedScrollTop);
+    await scrollList
+      .locator('[data-keep-alive-scroll-spacer]')
+      .evaluate((node) => node.remove());
     const hiddenMaterials = page.locator(
       '[data-keep-alive-probe="materials-s0"]',
     );
@@ -2274,6 +2480,41 @@ suite('installed native employee panels with synthetic business owner', () => {
       )
       .toBe(0);
 
+    // 80ms pure-HTTP hover prefetch (CARBON-REVIEW Mandatory Test #7):
+    // Hovering < 80ms cancels cleanly with 0 requests; hovering >= 80ms issues pure-HTTP prefetch without opening the tab or touching session keepalive.
+    const filesEntry = entries.getByRole('button', { name: /^交付成果/ });
+    await command('coldFilesPrefetch');
+    await settle(page);
+    const readsBeforeQuickHover = requests.filter((entry) =>
+      entry.url.includes('view=deliverables'),
+    ).length;
+    await filesEntry.hover();
+    await page.waitForTimeout(30);
+    await page.mouse.move(10, 10);
+    await page.waitForTimeout(120);
+    expect(
+      requests.filter((entry) => entry.url.includes('view=deliverables'))
+        .length,
+    ).toBe(readsBeforeQuickHover);
+    expect(requests.some((entry) => entry.url.includes('keepalive'))).toBe(
+      false,
+    );
+
+    await filesEntry.hover();
+    await expect
+      .poll(
+        () =>
+          requests.filter((entry) => entry.url.includes('view=deliverables'))
+            .length,
+      )
+      .toBe(readsBeforeQuickHover + 1);
+    await page.mouse.move(10, 10);
+    expect(await filesSection.count()).toBe(0);
+    expect(requests.some((entry) => entry.url.includes('keepalive'))).toBe(
+      false,
+    );
+    await command('finishFilesPrefetch');
+
     // Switching to another session hides retained background views (zero visible s0 probes).
     await command('openSession', sessions[1]!);
     await expect
@@ -2284,7 +2525,7 @@ suite('installed native employee panels with synthetic business owner', () => {
           .count(),
       )
       .toBe(0);
-  });
+  }, 60_000);
 
   it('keeps all native/runtime errors visible for the whole file', async () => {
     for (const observation of observations.values()) await observation.flush();

@@ -59,15 +59,36 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
   footer?: ReactNode;
   imageHorizontalInset?: number;
 }) {
-  const [sourcePage, setSourcePage] = useState<TextPreview>();
-  const [error, setError] = useState('');
+  const [sourceState, setSourceState] = useState<{
+    key: string;
+    page?: TextPreview;
+    error: string;
+  }>({ key: '', error: '' });
+  const completedSourceKeyRef = useRef('');
+  const onReadFailureRef = useRef(onReadFailure);
+  onReadFailureRef.current = onReadFailure;
   const sourceNeeded =
     source && preview.kind !== 'text' && hasSourcePreview(preview);
+  const sourceKey = sourceNeeded
+    ? `${fileName}\0${pageUrl ?? ''}\0${preview.kind}`
+    : '';
+  const sourcePage =
+    sourceState.key === sourceKey ? sourceState.page : undefined;
+  const error = sourceState.key === sourceKey ? sourceState.error : '';
   useEffect(() => {
-    setSourcePage(undefined);
-    setError('');
-    if (!sourceNeeded || (!pageUrl && !readPage)) return;
+    if (!sourceNeeded || (!pageUrl && !readPage)) {
+      completedSourceKeyRef.current = '';
+      setSourceState({ key: '', error: '' });
+      return;
+    }
+    if (!active) return;
+    if (completedSourceKeyRef.current === sourceKey) return;
     const controller = new AbortController();
+    setSourceState((prev) =>
+      prev.key === sourceKey && !prev.error && !prev.page
+        ? prev
+        : { key: sourceKey, error: '' },
+    );
     void (
       readPage
         ? readPage({ source: true }, controller.signal)
@@ -82,16 +103,21 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
           throw Error(
             value.kind === 'download_only' ? value.reason : '源文本不可用',
           );
-        setSourcePage(value);
+        completedSourceKeyRef.current = sourceKey;
+        setSourceState({ key: sourceKey, page: value, error: '' });
       })
       .catch((e) => {
         if (!controller.signal.aborted) {
-          setError(e instanceof Error ? e.message : '源文本读取失败');
-          onReadFailure?.();
+          completedSourceKeyRef.current = '';
+          setSourceState({
+            key: sourceKey,
+            error: e instanceof Error ? e.message : '源文本读取失败',
+          });
+          onReadFailureRef.current?.();
         }
       });
     return () => controller.abort();
-  }, [sourceNeeded, pageUrl, readPage, headers, onReadFailure]);
+  }, [active, sourceNeeded, sourceKey, pageUrl, readPage, headers]);
   if (sourceNeeded) {
     if (error) return <p role="alert">{error}</p>;
     return sourcePage ? (

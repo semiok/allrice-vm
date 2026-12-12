@@ -240,15 +240,25 @@ export const PopoverClose = BasePopover.Close;
 export const PopoverTitle = BasePopover.Title;
 export const PopoverDescription = BasePopover.Description;
 
-export function PopoverContent({
-  container,
-  side = 'bottom',
-  align = 'start',
-  sideOffset = 6,
-  alignOffset,
-  className,
-  ...props
-}: Position & ComponentPropsWithRef<typeof BasePopover.Popup>) {
+export const PopoverContent = forwardRef<
+  HTMLDivElement,
+  Position &
+    ComponentPropsWithoutRef<typeof BasePopover.Popup> & {
+      size?: 'compact' | 'default' | 'wide';
+    }
+>(function PopoverContent(
+  {
+    container,
+    size = 'default',
+    side = 'bottom',
+    align = 'start',
+    sideOffset = 6,
+    alignOffset,
+    className,
+    ...props
+  },
+  ref,
+) {
   const inherited = useContext(PortalContext);
   return (
     <BasePopover.Portal container={container ?? inherited}>
@@ -261,13 +271,15 @@ export function PopoverContent({
       >
         <BasePopover.Popup
           {...props}
+          ref={ref}
           data-slot="workbench-popover-content"
+          data-size={size}
           className={classes(styles.popup + ' ' + styles.popover, className)}
         />
       </BasePopover.Positioner>
     </BasePopover.Portal>
   );
-}
+});
 
 export const DropdownMenu = BaseMenu.Root;
 export const DropdownMenuTrigger = BaseMenu.Trigger;

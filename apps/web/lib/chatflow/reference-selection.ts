@@ -8,13 +8,45 @@ export class ReferenceSelectionUnavailableError extends Error {
   }
 }
 
+export type PanelAccessLoss = 'login' | 'workspace' | 'employee' | 'item';
+
+export function panelFailure(cause: unknown) {
+  // Unknown writes keep their original receipt contract. Inspect the nested
+  // HTTP failure for access loss without classifying the write as rejected.
+  const seen = new Set<unknown>();
+  while (cause && typeof cause === 'object' && !seen.has(cause)) {
+    if (cause instanceof DOMException && cause.name === 'AbortError') break;
+    seen.add(cause);
+    const {
+      status,
+      accessLoss,
+      cause: next,
+    } = cause as {
+      status?: number;
+      accessLoss?: PanelAccessLoss;
+      cause?: unknown;
+    };
+    if (status === 401 || accessLoss === 'login')
+      return { status: 401, accessLoss: 'login' as const };
+    if (
+      accessLoss === 'workspace' ||
+      accessLoss === 'employee' ||
+      accessLoss === 'item'
+    )
+      return { status: status === 404 ? 404 : 403, accessLoss };
+    if (typeof status === 'number') return { status, accessLoss: undefined };
+    cause = next;
+  }
+  return { status: undefined, accessLoss: undefined };
+}
+
 export function referenceReadDenied(cause: unknown) {
+  const { status } = panelFailure(cause);
   return (
     cause instanceof ReferenceSelectionUnavailableError ||
-    (typeof cause === 'object' &&
-      cause !== null &&
-      'status' in cause &&
-      (cause.status === 401 || cause.status === 403 || cause.status === 404))
+    status === 401 ||
+    status === 403 ||
+    status === 404
   );
 }
 

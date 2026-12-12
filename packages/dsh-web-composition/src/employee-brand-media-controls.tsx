@@ -18,6 +18,7 @@ import {
   observeComposition,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
+  forwardRef,
   useCallback,
   useEffect,
   useRef,
@@ -27,24 +28,24 @@ import {
 import { useEmployeeDialogLayer } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import css from './employee-brand-media.module.css';
 
-export function BrandMediaButton({
-  variant = 'outline',
-  size,
-  icon,
-  className,
-  style,
-  ...props
-}: Omit<ButtonProps, 'variant' | 'startIcon' | 'className' | 'ref'> & {
-  variant?: 'primary' | 'outline' | 'installed';
-  size?: 'sm';
-  icon?: ReactNode;
-  className?: string;
-}) {
+export const BrandMediaButton = forwardRef<
+  HTMLElement,
+  Omit<ButtonProps, 'variant' | 'startIcon' | 'className' | 'ref'> & {
+    variant?: 'primary' | 'outline' | 'installed';
+    size?: 'sm';
+    icon?: ReactNode;
+    className?: string;
+  }
+>(function BrandMediaButton(
+  { variant = 'outline', size, icon, className, style, ...props },
+  ref,
+) {
   // Sizing and appearance belong to the workbench control.
   void style;
   return (
     <Button
       {...props}
+      ref={ref}
       startIcon={icon}
       variant={variant === 'primary' ? 'default' : variant}
       className={[
@@ -56,7 +57,7 @@ export function BrandMediaButton({
         .join(' ')}
     />
   );
-}
+});
 
 export function useBrandMediaComposition() {
   const composition = useRef<ReturnType<typeof observeComposition>>(null);

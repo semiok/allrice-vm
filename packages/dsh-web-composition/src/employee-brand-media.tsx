@@ -8,10 +8,7 @@ import {
 import { useEmployeeCapabilitiesPluginLayer } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { useCapabilityEscape } from '../../../apps/web/app/chatflow/use-capability-escape';
 import { EmployeePluginSection } from '../../../apps/web/app/chatflow/employee-capability-presentation';
-import {
-  Button,
-  IconChevronRightOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import { IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
 import {
   EmployeePluginUnavailableError,
@@ -35,6 +32,8 @@ import {
   EmployeeBrandMediaWorkspace,
   type BrandMediaUploadRetry,
 } from './employee-brand-media-workspace';
+import { prefetchBrandMediaReads } from './employee-brand-media-reads';
+import { BrandMediaButton } from './employee-brand-media-controls';
 import { BrandMediaReadError } from './employee-brand-media-files';
 import css from './employee-brand-media.module.css';
 
@@ -168,6 +167,13 @@ export function bindEmployeeBrandMedia(ctx: Context) {
         },
         observeGrant: (target, signal, revoke) =>
           observeBrandMediaGrant({ ...target, loginSessionId }, signal, revoke),
+        prefetch: (target, queries, signal) =>
+          prefetchBrandMediaReads(
+            createEmployeeBrandMediaClient({ ...target, loginSessionId }),
+            target,
+            queries,
+            signal,
+          ),
       });
     });
   });
@@ -223,6 +229,7 @@ export function EmployeeBrandMediaLauncher({
             release: brandMediaRelease,
           })
         ) {
+          carrier()?.revokeGrant?.(moduleId);
           setGrant(null);
           return;
         }
@@ -230,6 +237,7 @@ export function EmployeeBrandMediaLauncher({
         const reconnect = () => {
           valid = false;
           if (current.aborted) return;
+          carrier()?.revokeGrant?.(moduleId);
           setGrant(null);
           void readEmployeePluginDirectory(scope, current)
             .then((modules) => {
@@ -253,6 +261,7 @@ export function EmployeeBrandMediaLauncher({
       })
       .catch((error: unknown) => {
         if (current.aborted) return;
+        carrier()?.revokeGrant?.(moduleId);
         setGrant(null);
         setDirectoryReady(false);
         if (!(error instanceof EmployeePluginUnavailableError))
@@ -269,10 +278,31 @@ export function EmployeeBrandMediaLauncher({
     employeeInstanceId,
     threadId,
   ]);
+  const prefetchTimer = useRef<number | undefined>(undefined);
+  const cancelPrefetch = () => {
+    if (prefetchTimer.current !== undefined) {
+      window.clearTimeout(prefetchTimer.current);
+      prefetchTimer.current = undefined;
+    }
+  };
+  useEffect(() => {
+    if (!grant || opening) cancelPrefetch();
+    return cancelPrefetch;
+  }, [grant, opening, active, signal]);
+  const schedulePrefetch = () => {
+    cancelPrefetch();
+    if (!grant || opening || active.aborted || signal.aborted) return;
+    prefetchTimer.current = window.setTimeout(() => {
+      prefetchTimer.current = undefined;
+      if (!grant || active.aborted || signal.aborted) return;
+      void carrier()?.prefetch?.(moduleId, grant, active);
+    }, 80);
+  };
   useLayoutEffect(() => {
     restoreLauncher(trigger.current, selection, grant);
   }, [selection, grant, opening]);
   async function open() {
+    cancelPrefetch();
     const pluginCarrier = carrier();
     if (!pluginCarrier || !grant || active.aborted || signal.aborted) return;
     setError('');
@@ -331,6 +361,8 @@ export function EmployeeBrandMediaLauncher({
                     description: '想选题、写文章、安排发布计划',
                     href: '#brand-media',
                     onOpen: () => void open(),
+                    onPrefetchStart: schedulePrefetch,
+                    onPrefetchCancel: cancelPrefetch,
                     openButtonRef: trigger,
                     opening,
                   },
@@ -341,16 +373,21 @@ export function EmployeeBrandMediaLauncher({
         />
       ) : (
         grant && (
-          <Button
+          <BrandMediaButton
             ref={trigger}
             variant="outline"
             aria-label={`打开 ${brandMediaModule.displayName}`}
             disabled={opening}
             icon={<IconChevronRightOutlineRegular size={16} />}
+            onPointerEnter={schedulePrefetch}
+            onPointerLeave={cancelPrefetch}
+            onFocus={schedulePrefetch}
+            onBlur={cancelPrefetch}
+            onPointerDown={cancelPrefetch}
             onClick={() => void open()}
           >
             {brandMediaModule.displayName}
-          </Button>
+          </BrandMediaButton>
         )
       )}
       {error && (

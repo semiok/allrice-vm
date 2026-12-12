@@ -10,13 +10,15 @@ export const Tabs = BaseTabs.Root;
 export function TabsList({
   className,
   activateOnFocus = false,
+  variant,
   ...props
-}: ComponentPropsWithRef<typeof BaseTabs.List>) {
+}: ComponentPropsWithRef<typeof BaseTabs.List> & { variant?: 'underline' }) {
   return (
     <BaseTabs.List
       {...props}
       activateOnFocus={activateOnFocus}
       data-slot="workbench-tabs-list"
+      data-variant={variant}
       className={classes(styles.tabsList, className)}
     />
   );

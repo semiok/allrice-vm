@@ -4048,8 +4048,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       ).toBe(0);
       expect(
         await directory
-          .getByRole('navigation', { name: '文件类型' })
-          .getByRole('button')
+          .getByRole('tablist', { name: '文件类型' })
+          .getByRole('tab')
           .allTextContents(),
       ).toEqual(['全部', '员工交付', '我的上传', '我的收藏']);
       expect(f.state.workbenchMutations).toEqual([]);
@@ -7733,7 +7733,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         });
         for (const category of ['全部', '员工交付', '我的上传']) {
           await directory
-            .getByRole('button', { name: category, exact: true })
+            .getByRole('tab', { name: category, exact: true })
             .click();
           await directory
             .getByText('还没有交付成果', { exact: true })
@@ -15288,6 +15288,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             `[data-file-id="${delivery.objectId}"]`,
           );
           await deliveryRow.waitFor();
+          await expect
+            .poll(async () => {
+              const box = await deliveryRow.boundingBox();
+              return box ? box.x + box.width : Infinity;
+            })
+            .toBeLessThanOrEqual(width);
           const delivered = await measure(deliveryRow);
           expect(delivered.subtitleTitle).toBe('今日 10:30');
           expect(delivered.subtitleText?.trim()).toBe('今日 10:30');
@@ -15614,7 +15620,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         .poll(() => f.materials.queries.at(-1)?.get('query'))
         .toBe('配色');
       expect(f.materials.queries.at(-1)?.has('cursor')).toBe(false);
-      await panel.getByRole('button', { name: '我的', exact: true }).click();
+      await panel.getByRole('tab', { name: '我的', exact: true }).click();
       await expect
         .poll(() => f.materials.queries.at(-1)?.get('category'))
         .toBe('mine');
@@ -16905,8 +16911,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             .waitFor();
           expect(
             await directory
-              .getByRole('navigation', { name: '文件类型' })
-              .getByRole('button')
+              .getByRole('tablist', { name: '文件类型' })
+              .getByRole('tab')
               .allTextContents(),
           ).toEqual(['全部', '员工交付', '我的上传', '我的收藏']);
           await employee.selectOption(id(17));
@@ -16945,11 +16951,11 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           expect(await f.panel.isVisible()).toBe(true);
           await capture('deliverables');
           await directory
-            .getByRole('button', { name: '员工交付', exact: true })
+            .getByRole('tab', { name: '员工交付', exact: true })
             .click();
           await expect.poll(() => directory.locator('article').count()).toBe(1);
           await directory
-            .getByRole('button', { name: '我的上传', exact: true })
+            .getByRole('tab', { name: '我的上传', exact: true })
             .click();
           await expect.poll(() => directory.locator('article').count()).toBe(2);
           await employee.selectOption('');
@@ -16957,7 +16963,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             .poll(() => f.state.deliverableRequests.at(-1)?.employeeInstanceId)
             .toBeUndefined();
           await directory
-            .getByRole('button', { name: '全部', exact: true })
+            .getByRole('tab', { name: '全部', exact: true })
             .click();
           const row = directory.locator(`[data-file-id="${upload.objectId}"]`);
           await row
@@ -16966,6 +16972,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               exact: true,
             })
             .click();
+          await f.page.getByRole('menu').waitFor();
           expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
             '下载',
             '收藏',
@@ -17009,7 +17016,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           f.state.favoriteIds.add(`${user}/${workspace}/${colleague.objectId}`);
           await employee.selectOption(id(7));
           await directory
-            .getByRole('button', { name: '我的收藏', exact: true })
+            .getByRole('tab', { name: '我的收藏', exact: true })
             .click();
           await expect.poll(() => directory.locator('article').count()).toBe(3);
           expect(await employee.isDisabled()).toBe(true);
@@ -17030,6 +17037,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               exact: true,
             })
             .click();
+          await f.page.getByRole('menu').waitFor();
           expect(await f.page.getByRole('menuitem').allTextContents()).toEqual([
             '下载',
             '取消收藏',
@@ -17040,7 +17048,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             .click();
           await expect.poll(() => directory.locator('article').count()).toBe(2);
           await directory
-            .getByRole('button', { name: '全部', exact: true })
+            .getByRole('tab', { name: '全部', exact: true })
             .click();
           expect(await employee.isEnabled()).toBe(true);
           expect(await employee.inputValue()).toBe(id(7));
@@ -17629,9 +17637,27 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
               expect(
                 await body.evaluate((n) => getComputedStyle(n).backgroundColor),
               ).toBe('rgb(255, 255, 255)');
+              // CSS Color 4 serializes a mixture as color(srgb ...). Require
+              // the exact original RGBA bytes in both themes, including alpha.
               expect(
-                await body.evaluate((n) => getComputedStyle(n).color),
-              ).toBe('rgb(32, 36, 43)');
+                await body.evaluate((n) => {
+                  const swatch = document
+                    .createElement('canvas')
+                    .getContext('2d')!;
+                  // Check rendered Markdown as well as its paper container.
+                  return [
+                    n,
+                    n.querySelector('h1')!,
+                    n.querySelector('p')!,
+                    n.querySelector('strong')!,
+                  ].map((element) => {
+                    swatch.clearRect(0, 0, 1, 1);
+                    swatch.fillStyle = getComputedStyle(element).color;
+                    swatch.fillRect(0, 0, 1, 1);
+                    return [...swatch.getImageData(0, 0, 1, 1).data];
+                  });
+                }),
+              ).toEqual(Array(4).fill([32, 36, 43, 255]));
             }
             if (kind === 'txt-long') {
               expect(contentBox.height).toBeGreaterThan(areaBox.height);
@@ -18396,7 +18422,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           exact: true,
         });
         await directory
-          .getByRole('button', { name: '员工交付', exact: true })
+          .getByRole('tab', { name: '员工交付', exact: true })
           .click();
         await directory
           .getByRole('searchbox', { name: '查找文件' })
@@ -18424,8 +18450,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         await entry.click();
         expect(
           await directory
-            .getByRole('button', { name: '员工交付', exact: true })
-            .getAttribute('aria-pressed'),
+            .getByRole('tab', { name: '员工交付', exact: true })
+            .getAttribute('aria-selected'),
         ).toBe('true');
         expect(
           await directory
@@ -19555,13 +19581,13 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       const roundTrips = [
         async () => {
           await directory
-            .getByRole('button', { name: '员工交付', exact: true })
+            .getByRole('tab', { name: '员工交付', exact: true })
             .click();
           await directory
             .getByText('还没有交付成果', { exact: true })
             .waitFor();
           await directory
-            .getByRole('button', { name: '全部', exact: true })
+            .getByRole('tab', { name: '全部', exact: true })
             .click();
         },
         async () => {

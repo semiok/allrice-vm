@@ -797,8 +797,20 @@ export async function exerciseAccountBrandMedia({
     name: '新建选题',
     exact: true,
   });
+  const workspacePath = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
+  const topicsRead = (url: URL) =>
+    url.pathname === workspacePath && url.searchParams.get('view') === 'topics';
+  let topicReads = 0;
+  const countTopics = (request: Request) => {
+    if (request.method() === 'GET' && topicsRead(new URL(request.url())))
+      topicReads++;
+  };
+  const started = await page.evaluate(() => Date.now());
+  await page.clock.setFixedTime(started);
+  page.on('request', countTopics);
   await topicsTab.click();
   await workspace.getByText('还没有选题', { exact: true }).waitFor();
+  expect(topicReads).toBe(1);
   expect(await workspace.getByText(/4\.0 会话接入/).count()).toBe(0);
   expect(await ai.count()).toBe(1);
   expect(await addTopic.count()).toBe(1);
@@ -806,7 +818,6 @@ export async function exerciseAccountBrandMedia({
   await workspace.getByRole('button', { name: '返回聊天' }).click();
   await workspace.waitFor({ state: 'hidden' });
 
-  const workspacePath = `/api/v1/d-entry/panels/${instanceId}/brand-media/workspace`;
   async function reopenTopics() {
     await openShelf();
     await detailTrigger.click();
@@ -815,8 +826,13 @@ export async function exerciseAccountBrandMedia({
   }
   const threadUrl = page.url();
   const sent = promptCount();
-  const topicsRead = (url: URL) =>
-    url.pathname === workspacePath && url.searchParams.get('view') === 'topics';
+  await page.clock.setFixedTime(started + 14_999);
+  await reopenTopics();
+  await workspace.getByText('还没有选题', { exact: true }).waitFor();
+  expect(topicReads).toBe(1);
+  await workspace.getByRole('button', { name: '返回聊天' }).click();
+  await workspace.waitFor({ state: 'hidden' });
+  await page.clock.setFixedTime(started + 15_001);
   const blockedList = {
     status: 409,
     json: {
@@ -835,10 +851,14 @@ export async function exerciseAccountBrandMedia({
   await workspace
     .getByText('选题的参考资料已撤回。', { exact: true })
     .waitFor();
+  expect(topicReads).toBe(2);
   expect(await ai.isEnabled()).toBe(true);
   expect(await addTopic.isEnabled()).toBe(true);
   await workspace.getByRole('button', { name: '重试', exact: true }).click();
   await workspace.getByText('还没有选题', { exact: true }).waitFor();
+  expect(topicReads).toBe(3);
+  page.off('request', countTopics);
+  await page.clock.setSystemTime(Date.now());
   await addTopic.last().click();
   const form = page.getByRole('dialog', { name: '新建选题', exact: true });
   const saveTopic = form.getByRole('button', { name: '保存选题', exact: true });

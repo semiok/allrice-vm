@@ -18,45 +18,6 @@ export type EmployeePanelsDataResolver = (
   snapshot: EmployeePanelsSnapshot,
 ) => EmployeePanelDataClient | null;
 
-function sharePendingFileList(
-  load: NonNullable<EmployeePanelDataHandlers['listDeliverables']>,
-  owner: AbortSignal,
-  assertCurrent: () => void,
-): NonNullable<EmployeePanelDataHandlers['listDeliverables']> {
-  const pending = new Map<string, Promise<unknown>>();
-  return async (input, caller) => {
-    if (input.objectId || input.cursor) return load(input, caller);
-    assertCurrent();
-    caller.throwIfAborted();
-    const key = JSON.stringify(input);
-    let request = pending.get(key);
-    if (!request) {
-      const stop = new AbortController();
-      const invalidate = () => {
-        if (pending.get(key) === request) pending.delete(key);
-        stop.abort();
-      };
-      if (typeof window !== 'undefined')
-        window.addEventListener('allrice:workbench-files-changed', invalidate);
-      request = load(input, AbortSignal.any([owner, stop.signal])).finally(
-        () => {
-          if (typeof window !== 'undefined')
-            window.removeEventListener(
-              'allrice:workbench-files-changed',
-              invalidate,
-            );
-          if (pending.get(key) === request) pending.delete(key);
-        },
-      );
-      pending.set(key, request);
-    }
-    const result = await request;
-    caller.throwIfAborted();
-    owner.throwIfAborted();
-    return result;
-  };
-}
-
 /** The authenticated owner supplies both ports. This adapter owns only UI
  * lifetimes. It neither creates an identity nor falls back to legacy HTTP. */
 export function createEmployeePanelsDataPort(
@@ -93,13 +54,57 @@ export function createEmployeePanelsDataPort(
     },
     { once: true },
   );
+  function refreshPresentation(id: SessionIdOf) {
+    const entry = snapshots.get(id);
+    const next = source.getSnapshot(id);
+    if (!entry || entry.original === next) return;
+    const before = entry.original;
+    if (
+      !next ||
+      !before.dataAuthority ||
+      before.dataAuthority.aborted ||
+      before.dataAuthority !== next.dataAuthority ||
+      before.scopeKey !== next.scopeKey ||
+      before.files.queryScope !== next.files.queryScope ||
+      before.materials.queryScope !== next.materials.queryScope ||
+      before.files.viewerId !== next.files.viewerId ||
+      before.files.workspaceId !== next.files.workspaceId ||
+      before.files.sessionId !== next.files.sessionId ||
+      before.materials.viewerId !== next.materials.viewerId ||
+      before.materials.workspaceId !== next.materials.workspaceId ||
+      before.materials.sessionId !== next.materials.sessionId
+    ) {
+      clear(id);
+      return;
+    }
+    entry.original = next;
+    entry.value = withClient(next, entry.client);
+    if (entry.referencing)
+      entry.referencing = withClient(next, entry.client, true);
+  }
+  function withClient(
+    snapshot: EmployeePanelsSnapshot,
+    client: EmployeePanelDataClient,
+    referencing = false,
+  ) {
+    const props = {
+      dataClient: client,
+      ...(referencing ? { readOnly: false } : {}),
+    };
+    return {
+      ...snapshot,
+      materials: { ...snapshot.materials, ...props },
+      files: { ...snapshot.files, ...props },
+    };
+  }
   const read = (id: SessionIdOf) => {
     if (signal.aborted) return null;
+    refreshPresentation(id);
     const original = source.getSnapshot(id);
     const prior = snapshots.get(id);
     if (prior?.original === original) return prior;
     clear(id);
-    if (!original) return null;
+    if (!original || original.dataAuthority?.aborted) return null;
     const controller = new AbortController();
     const resolved = resolve(id, original);
     const raw = resolved ?? unboundEmployeePanelDataClient;
@@ -108,7 +113,8 @@ export function createEmployeePanelsDataPort(
       if (
         signal.aborted ||
         controller.signal.aborted ||
-        source.getSnapshot(id) !== original
+        original.dataAuthority?.aborted ||
+        source.getSnapshot(id) !== entry.original
       )
         throw new EmployeePanelsUnavailableError();
     };
@@ -122,6 +128,7 @@ export function createEmployeePanelsDataPort(
             const combined = AbortSignal.any([
               signal,
               controller.signal,
+              ...(original.dataAuthority ? [original.dataAuthority] : []),
               caller,
             ]);
             combined.throwIfAborted();
@@ -133,31 +140,13 @@ export function createEmployeePanelsDataPort(
         ];
       }),
     ) as EmployeePanelDataHandlers;
-    // Fast tab switches may join an outstanding list in the same snapshot.
-    // Once settled, the next visit revalidates live authorization.
-    if (resolved && handlers.listDeliverables)
-      handlers.listDeliverables = sharePendingFileList(
-        handlers.listDeliverables,
-        AbortSignal.any([signal, controller.signal]),
-        current,
-      );
     const client = createEmployeePanelDataClient(handlers);
-    const value = {
-      ...original,
-      materials: { ...original.materials, dataClient: client },
-      files: { ...original.files, dataClient: client },
-    };
+    const value = withClient(original, client);
     const entry = {
       original,
       value,
       referencing:
-        resolved && references
-          ? {
-              ...value,
-              materials: { ...value.materials, readOnly: false },
-              files: { ...value.files, readOnly: false },
-            }
-          : undefined,
+        resolved && references ? withClient(original, client, true) : undefined,
       controller,
       client,
       unsubscribe: () => {},
@@ -169,8 +158,7 @@ export function createEmployeePanelsDataPort(
     let unsubscribe: () => void;
     try {
       unsubscribe = source.subscribe(id, () => {
-        if (snapshots.get(id) === entry && source.getSnapshot(id) !== original)
-          clear(id);
+        if (snapshots.get(id) === entry) refreshPresentation(id);
       });
     } catch (error) {
       if (snapshots.get(id) === entry) clear(id);
@@ -181,7 +169,7 @@ export function createEmployeePanelsDataPort(
       return null;
     }
     entry.unsubscribe = unsubscribe;
-    if (source.getSnapshot(id) !== original) {
+    if (source.getSnapshot(id) !== entry.original) {
       clear(id);
       return null;
     }
@@ -202,7 +190,7 @@ export function createEmployeePanelsDataPort(
     },
     subscribe(id, listener) {
       const unsubscribe = source.subscribe(id, () => {
-        if (snapshots.get(id)?.original !== source.getSnapshot(id)) clear(id);
+        refreshPresentation(id);
         listener();
       });
       const unwatch = references?.subscribe(listener);

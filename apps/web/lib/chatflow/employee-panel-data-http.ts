@@ -28,6 +28,8 @@ import { WorkbenchDeliverablesActionsCatalogSchema } from './workbench-file-acti
 import { parseArtifactPreview } from './workbench-model';
 import {
   checkReferenceSelectionFailure,
+  type PanelAccessLoss,
+  panelFailure,
   referenceReadDenied,
 } from './reference-selection';
 
@@ -36,6 +38,7 @@ export class EmployeePanelsHttpError extends Error {
     readonly status: number,
     message: string,
     readonly code?: string,
+    readonly accessLoss?: PanelAccessLoss,
   ) {
     super(message);
     this.name = 'EmployeePanelsHttpError';
@@ -50,10 +53,17 @@ async function panelError(response: Response) {
     await response.json().catch(() => null),
   );
   const error = parsed.success ? parsed.data.error : undefined;
+  const loss = response.headers.get('x-allrice-panel-access-loss');
   return new EmployeePanelsHttpError(
     response.status,
     error?.message ?? `文件服务请求失败 (${response.status})。`,
     error?.code,
+    loss === 'login' ||
+      loss === 'workspace' ||
+      loss === 'employee' ||
+      loss === 'item'
+      ? loss
+      : undefined,
   );
 }
 
@@ -84,6 +94,7 @@ export interface EmployeePanelsHttpOptions {
   fetch?: typeof globalThis.fetch;
   expectedViewerId?: string;
   expectedLoginSessionId?: string;
+  onAccessLoss?: (level: PanelAccessLoss) => void;
   lifetimeSignal?: AbortSignal;
   beginWrite?: BeginPageWrite;
   recordWrite?: (key: string) => void;
@@ -188,7 +199,7 @@ export function createEmployeePanelsHttpClient(
           ...(options.expectedViewerId
             ? { 'x-allrice-expected-viewer-id': options.expectedViewerId }
             : {}),
-          ...(path.startsWith('/materials') && options.expectedLoginSessionId
+          ...(options.expectedLoginSessionId
             ? {
                 'x-allrice-expected-session-id': options.expectedLoginSessionId,
               }
@@ -198,9 +209,15 @@ export function createEmployeePanelsHttpClient(
           ? {}
           : { body: JSON.stringify(config.body) }),
       });
-      await checkReferenceSelectionFailure(response, config.revisions ?? []);
+      if (
+        !response.headers.has('x-allrice-panel-access-loss') ||
+        response.headers.get('x-allrice-panel-access-loss') === 'item'
+      )
+        await checkReferenceSelectionFailure(response, config.revisions ?? []);
       if (!response.ok) {
         const error = await panelError(response);
+        const loss = panelFailure(error).accessLoss;
+        if (!active.aborted && loss) options.onAccessLoss?.(loss);
         if (
           config.operation === 'publish-upload' &&
           rejectedBeforeUpload(error)
@@ -226,8 +243,21 @@ export function createEmployeePanelsHttpClient(
         !active.aborted &&
         path.startsWith('/materials') &&
         referenceReadDenied(error)
-      )
-        clearMaterialReads(error, signal);
+      ) {
+        const { status, accessLoss } = panelFailure(error);
+        const wider = accessLoss && accessLoss !== 'item';
+        if (wider || path === '/materials') clearMaterialReads(error, signal);
+        else if (path !== '/materials/options') {
+          // Retire derived snapshots and preserve the triggering status for
+          // raw callers. This is cancellation, not a directory HTTP failure.
+          clearMaterialReads(
+            Object.assign(
+              new DOMException('Material directory invalidated', 'AbortError'),
+              { status },
+            ),
+          );
+        }
+      }
       // No automatic replay or new requestId. Caller can only read the original
       // receipt; an absent receipt still does not establish that nothing ran.
       if (error instanceof EmployeePanelsWriteRejectedError) throw error;
@@ -641,14 +671,21 @@ export async function readEmployeePanelsWriteReceipt(
       credentials: 'same-origin',
       cache: 'no-store',
       signal: active,
-      headers: options.expectedViewerId
-        ? { 'x-allrice-expected-viewer-id': options.expectedViewerId }
-        : {},
+      headers: {
+        ...(options.expectedViewerId
+          ? { 'x-allrice-expected-viewer-id': options.expectedViewerId }
+          : {}),
+        ...(options.expectedLoginSessionId
+          ? { 'x-allrice-expected-session-id': options.expectedLoginSessionId }
+          : {}),
+      },
     },
   );
   if (!response.ok) {
     const error = await panelError(response);
     active.throwIfAborted();
+    const loss = panelFailure(error).accessLoss;
+    if (loss) options.onAccessLoss?.(loss);
     throw error;
   }
   const result = PanelWriteReceiptSchema.parse(await response.json());
@@ -686,6 +723,7 @@ export function createEmployeePanelsHttpResolver<T>(
     selection: DEntrySelectionInput;
     viewerId: string;
     loginSessionId?: string;
+    onAccessLoss?: EmployeePanelsHttpOptions['onAccessLoss'];
     signal?: AbortSignal;
   } | null,
   lifetimeSignal: AbortSignal,
@@ -702,6 +740,7 @@ export function createEmployeePanelsHttpResolver<T>(
           ...options,
           expectedViewerId: UuidSchema.parse(value.viewerId),
           expectedLoginSessionId: value.loginSessionId,
+          onAccessLoss: value.onAccessLoss,
           lifetimeSignal: value.signal
             ? AbortSignal.any([lifetimeSignal, value.signal])
             : lifetimeSignal,

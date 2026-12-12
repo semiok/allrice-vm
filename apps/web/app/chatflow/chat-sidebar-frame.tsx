@@ -20,8 +20,7 @@ import archiveCss from './session-archive.module.css';
 import employeeSidebarCss from './employee-sidebar.module.css';
 import frameUi from './dsh-upstream/AppFrame.module.css';
 import sidebarUi from './dsh-upstream/SidebarRoot.module.css';
-import styles from './dsh-saas.module.css';
-import surfaceCss from './chat-sidebar-frame.module.css';
+import styles from './chat-sidebar-frame.module.css';
 
 export interface ChatSidebarFrameProps {
   archive?: ReturnType<typeof useSessionArchive>;
@@ -37,6 +36,7 @@ export interface ChatSidebarFrameProps {
   onOpenAutomations?: () => void;
   automationsActive?: boolean;
   onOpenVocationalSkills?: () => void;
+  onPrefetchVocationalSkills?: () => void;
   vocationalSkillsActive?: boolean;
   onOpenArchive?: () => void;
   employeeArchiveOpen?: boolean;
@@ -57,12 +57,29 @@ export function ChatSidebarFrame({
   onOpenAutomations,
   automationsActive = false,
   onOpenVocationalSkills,
+  onPrefetchVocationalSkills,
   vocationalSkillsActive = false,
   onOpenArchive,
   employeeArchiveOpen = false,
 }: ChatSidebarFrameProps) {
   const sidebar = useRef<HTMLElement>(null);
   const showingArchive = archive?.filter === 'only';
+  const skillsPrefetchTimer = useRef<number | undefined>(undefined);
+  const cancelSkillsPrefetch = () => {
+    if (skillsPrefetchTimer.current !== undefined) {
+      window.clearTimeout(skillsPrefetchTimer.current);
+      skillsPrefetchTimer.current = undefined;
+    }
+  };
+  const scheduleSkillsPrefetch = () => {
+    cancelSkillsPrefetch();
+    if (!onPrefetchVocationalSkills || vocationalSkillsActive) return;
+    skillsPrefetchTimer.current = window.setTimeout(() => {
+      skillsPrefetchTimer.current = undefined;
+      onPrefetchVocationalSkills();
+    }, 80);
+  };
+  useEffect(() => cancelSkillsPrefetch, [onPrefetchVocationalSkills]);
   useEffect(() => {
     if (!overlay || mobileHidden) return;
     const previous =
@@ -163,7 +180,7 @@ export function ChatSidebarFrame({
       aria-label={activeOverlay ? '任务与历史' : undefined}
       aria-modal={activeOverlay ? true : undefined}
       data-mobile-page={activeMobilePage ? '' : undefined}
-      className={`${frameUi.sidebarCol} ${surfaceCss.surface} ${activeOverlay ? styles.sidebarOverlay : ''}`}
+      className={`${frameUi.sidebarCol} ${styles.surface} ${activeOverlay ? styles.sidebarOverlay : ''}`}
       onKeyDown={(event) => {
         if (
           !activeOverlay ||
@@ -287,7 +304,15 @@ export function ChatSidebarFrame({
                     aria-label="职业技能"
                     title="职业技能"
                     aria-current={vocationalSkillsActive ? 'page' : undefined}
-                    onClick={onOpenVocationalSkills}
+                    onPointerEnter={scheduleSkillsPrefetch}
+                    onPointerLeave={cancelSkillsPrefetch}
+                    onFocus={scheduleSkillsPrefetch}
+                    onBlur={cancelSkillsPrefetch}
+                    onPointerDown={cancelSkillsPrefetch}
+                    onClick={() => {
+                      cancelSkillsPrefetch();
+                      onOpenVocationalSkills();
+                    }}
                   >
                     <IconSkillOutlineRegular size={18} />
                     <span>职业技能</span>
@@ -358,7 +383,7 @@ export function ChatSidebarFrame({
                 type="button"
                 aria-label="创建员工"
               >
-                <span aria-hidden="true">＋</span>
+                <IconPlusOutlineRegular size={16} aria-hidden="true" />
                 <span className={sidebarUi.newSessionLabel}>创建员工</span>
               </Button>
               {archive && !collapsed && (
@@ -382,7 +407,6 @@ export function ChatSidebarFrame({
             </div>
             {onOpenAutomations && (
               <Button
-                size="sm"
                 className={`${styles.automationNavigation} ${collapsed && onOpenVocationalSkills ? styles.catalogNavigationCollapsed : ''}`}
                 type="button"
                 aria-label="自动化任务"
@@ -396,13 +420,20 @@ export function ChatSidebarFrame({
             )}
             {onOpenVocationalSkills && (
               <Button
-                size="sm"
                 className={`${styles.automationNavigation} ${collapsed ? styles.catalogNavigationCollapsed : ''}`}
                 type="button"
                 aria-label="职业技能"
                 title="职业技能"
                 aria-current={vocationalSkillsActive ? 'page' : undefined}
-                onClick={onOpenVocationalSkills}
+                onPointerEnter={scheduleSkillsPrefetch}
+                onPointerLeave={cancelSkillsPrefetch}
+                onFocus={scheduleSkillsPrefetch}
+                onBlur={cancelSkillsPrefetch}
+                onPointerDown={cancelSkillsPrefetch}
+                onClick={() => {
+                  cancelSkillsPrefetch();
+                  onOpenVocationalSkills();
+                }}
               >
                 <IconSkillOutlineRegular size={18} />
                 <span className={sidebarUi.newSessionLabel}>职业技能</span>

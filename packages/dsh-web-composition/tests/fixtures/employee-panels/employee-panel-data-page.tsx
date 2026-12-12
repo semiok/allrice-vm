@@ -11,7 +11,16 @@ import { createRoot } from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import { Context } from '@deepseek-ai/cordis';
-import { bindEmployeePanels } from '../../../src/employee-panels';
+import { sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
+import {
+  createWorkbenchQueryDocument,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
+import {
+  bindEmployeePanels,
+  EmployeeNativeDelivery,
+  EmployeePanelContent,
+} from '../../../src/employee-panels';
 import type { EmployeePanelsPort } from '../../../src/employee-panels-port';
 import { syntheticPanelSnapshot } from './presentation';
 import type { ReferenceRevision } from '../../../../contracts/src/index';
@@ -21,10 +30,18 @@ import {
 } from '../../../../../apps/web/lib/chatflow/employee-panel-data';
 import { uploadPersonalDeliverable } from '../../../../../apps/web/lib/chatflow/employee-panel-upload';
 import {
+  createEmployeePanelsHttpClient,
   EmployeePanelsWriteRejectedError,
   EmployeePanelsWriteUnknownError,
 } from '../../../../../apps/web/lib/chatflow/employee-panel-data-http';
 import { EnterpriseMaterialsPanel } from '../../../../../apps/web/app/chatflow/enterprise-materials-panel';
+import {
+  getPendingDeliverableFavorites,
+  MATERIAL_PREVIEW_RESOURCE,
+  previewLruForScope,
+  setPendingDeliverableFavorite,
+  WORKBENCH_FILE_DETAIL_RESOURCE,
+} from '../../../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
 import legacyWorkbench from '../../../../../apps/web/app/chatflow/workbench.module.css';
 import { WorkbenchFilesPanel } from '../../../../../apps/web/app/chatflow/workbench-files-panel';
 import { WorkbenchDeliverablePreview } from '../../../../../apps/web/app/chatflow/workspace-file-preview';
@@ -164,6 +181,12 @@ const bound = createEmployeePanelDataClient({
   },
   async selectMaterial(input, signal) {
     await call('selectMaterial', input, signal);
+    if (new URLSearchParams(location.search).has('httpSelection'))
+      return createEmployeePanelsHttpClient({
+        workspaceId: panelsWorkspace,
+        employeeInstanceId: panelsEmployee,
+        threadId: uid(7),
+      }).selectMaterial(input, signal);
     return sample.selection(input.revisionId);
   },
   async listDeliverables(input, signal) {
@@ -377,6 +400,13 @@ function textPage(offset = 1) {
 }
 
 function Fixture() {
+  const publicationDocument = useRef<ReturnType<
+    typeof createWorkbenchQueryDocument
+  > | null>(null);
+  const [owner, setOwner] = useState<{
+    hosted: boolean;
+    queryScope: WorkbenchQueryScope;
+  }>();
   const [kind, setKind] = useState<'files' | 'materials'>('files');
   const [revision, setRevision] = useState(0);
   const [opened, setOpened] = useState<string | null>(null);
@@ -409,6 +439,7 @@ function Fixture() {
     window.dispatchEvent(new Event('allrice:workbench-files-changed'));
   };
   useEffect(() => {
+    let materialsScope: WorkbenchQueryScope;
     window.__panelDataFixture = {
       setState(value) {
         state = value;
@@ -456,6 +487,36 @@ function Fixture() {
         previewGate = undefined;
       },
       setLegacyPanel,
+      openPublicationScope(hosted) {
+        publicationDocument.current?.dispose();
+        const doc = createWorkbenchQueryDocument(
+          {
+            organizationId: uid(1),
+            personId: panelsViewer,
+            documentGeneration: crypto.randomUUID(),
+          },
+          unboundOwner.allriceEmployeePanels.signal,
+        );
+        publicationDocument.current = doc;
+        setKind('materials');
+        materialsScope = doc.openWorkspaceScope(
+          { workspaceId: panelsWorkspace, moduleId: 'enterprise-materials' },
+          doc.signal,
+        );
+        setOwner({ hosted, queryScope: materialsScope });
+      },
+      hasMaterialPreview() {
+        return previewLruForScope(materialsScope).has(
+          MATERIAL_PREVIEW_RESOURCE,
+          references[0]!.revisionId,
+          panelsWorkspace,
+        );
+      },
+      denyPublicationScope() {
+        publicationDocument.current!.denyScope('workspace', {
+          workspaceId: panelsWorkspace,
+        });
+      },
       holdPublication() {
         publicationGate = Promise.withResolvers<void>();
       },
@@ -484,6 +545,15 @@ function Fixture() {
       }),
     };
   }, []);
+  const hosted = owner?.hosted && {
+    ...unboundSnapshot,
+    publicationManagement: { organizationId: uid(1), ...scope },
+    materials: {
+      ...unboundSnapshot.materials,
+      dataClient: client,
+      queryScope: owner.queryScope,
+    },
+  };
   return (
     <>
       <nav aria-label="测试控制（合同替身）">
@@ -538,9 +608,26 @@ function Fixture() {
           background: 'var(--dsw-alias-bg-base)',
         }}
       >
-        {kind === 'materials' ? (
+        {hosted ? (
+          <EmployeePanelContent
+            ctx={unboundOwner}
+            binding={{
+              signal: unboundOwner.allriceEmployeePanels.signal,
+              port: {
+                getSnapshot: () => hosted,
+                subscribe: () => () => {},
+                useReference: () => true,
+              },
+            }}
+            sessionId={unboundSession}
+            signal={unboundOwner.allriceEmployeePanels.signal}
+            snapshot={hosted}
+            kind="materials"
+          />
+        ) : kind === 'materials' ? (
           <EnterpriseMaterialsPanel
             {...common}
+            queryScope={owner?.queryScope}
             key={common.ownerKey + kind}
             readOnly={referenceReadOnly}
             onUse={onUse}
@@ -574,6 +661,7 @@ function Fixture() {
       </main>
       {publication && (
         <ReferencePublicationDialog
+          queryScope={owner?.queryScope}
           workspaceId={panelsWorkspace}
           viewerId={receiptViewer}
           headers={headers}
@@ -594,6 +682,9 @@ const unboundOwner = new Context();
 const unboundSession = uid(7) as Parameters<
   EmployeePanelsPort['getSnapshot']
 >[0];
+unboundOwner.provide('sidebarRight', {
+  mounted: { getSnapshot: () => unboundSession },
+} as unknown as Context['sidebarRight']);
 const unboundSnapshot = syntheticPanelSnapshot(
   'default-unbound',
   'list',
@@ -618,4 +709,84 @@ applyTheme(
     ? 'dark'
     : 'light',
 );
-createRoot(document.getElementById('root')!).render(<Fixture />);
+const root = createRoot(document.getElementById('root')!);
+const delivery = new URLSearchParams(location.search).get('nativeDelivery');
+if (delivery) {
+  const signal = unboundOwner.allriceEmployeePanels.signal;
+  const doc = createWorkbenchQueryDocument(
+    {
+      organizationId: uid(1),
+      personId: panelsViewer,
+      documentGeneration: 'delivery',
+    },
+    signal,
+  );
+  const queryScope =
+    delivery === 'scoped'
+      ? doc.openWorkspaceScope(
+          { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+          signal,
+        )
+      : undefined;
+  if (queryScope) {
+    const file = files[0]!;
+    window.__nativeDeliveryCache = {
+      async warm() {
+        await queryScope.setData(
+          WORKBENCH_FILE_DETAIL_RESOURCE,
+          { file, quotable: true },
+          file.objectId,
+        );
+        setPendingDeliverableFavorite(queryScope, file.objectId, {
+          favorite: true,
+          file,
+        });
+      },
+      snapshot: () => ({
+        revision: queryScope.denialRevision,
+        pending: getPendingDeliverableFavorites(queryScope).has(file.objectId),
+        cached: !!queryScope.getData(
+          WORKBENCH_FILE_DETAIL_RESOURCE,
+          file.objectId,
+        ),
+        aborted: queryScope.signal.aborted,
+      }),
+    };
+  }
+  const dataClient = createEmployeePanelDataClient(
+    createEmployeePanelsHttpClient({
+      workspaceId: panelsWorkspace,
+      employeeInstanceId: panelsEmployee,
+      threadId: uid(7),
+    }),
+  );
+  const snapshot = {
+    ...unboundSnapshot,
+    files: { ...unboundSnapshot.files, dataClient, queryScope },
+  };
+  const binding: typeof unboundOwner.allriceEmployeePanels = {
+    signal,
+    port: { getSnapshot: () => snapshot, subscribe: () => () => {} },
+  };
+  // Keep the same mounted pane and owner as the native tab changes address.
+  function renderDelivery() {
+    const tab = {
+      signal,
+      visible: true,
+      navigation: { revision: 1 },
+      contentId: sessionFileAddress(
+        unboundSession,
+        '/work/' + location.hash.slice(1),
+      ),
+    };
+    const props = {
+      ctx: unboundOwner,
+      binding,
+      sessionId: unboundSession,
+      useTabInfo: () => ({ tab }),
+    } as Parameters<typeof EmployeeNativeDelivery>[0];
+    root.render(<EmployeeNativeDelivery {...props} />);
+  }
+  window.addEventListener('hashchange', renderDelivery);
+  renderDelivery();
+} else root.render(<Fixture />);

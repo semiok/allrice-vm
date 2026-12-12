@@ -62,4 +62,14 @@
 .body {
   height: 100%;
   min-height: 0;
+  position: relative;
+}
+
+.publicationNotice {
+  position: sticky;
+  bottom: var(--ar-space-3);
+  margin: var(--ar-space-2) var(--ar-space-5);
+  z-index: 2;
+  text-align: center;
+  box-shadow: var(--dsw-elevation-soft);
 }

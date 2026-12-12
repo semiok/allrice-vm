@@ -1,5 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
+import type { WorkbenchDeliverable } from '@allrice/contracts';
+import {
+  createDeniedWorkbenchQueryScope,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import {
   employeeChoice,
   employeeChoiceId,
@@ -36,9 +40,16 @@ export function bindEmployeeAccountPanels(
   selection: EmployeeAccountSelection,
 ) {
   const { signal, loginSessionId } = workbench;
+  let signedOut = false;
   const requireSignIn = () => {
+    if (signedOut || signal.aborted) return;
+    signedOut = true;
+    ctx.get?.('allriceWorkbenchQueries')?.document.denyScope('login');
     if (loginSessionId && !signal.aborted)
       workbench.confirmLogout?.(loginSessionId);
+  };
+  const onAuthStatus = (status: number) => {
+    if (status === 401) requireSignIn();
   };
   const listeners = new Set<() => void>();
   let selected: EmployeeAccountActiveRoot | null = null;
@@ -70,8 +81,53 @@ export function bindEmployeeAccountPanels(
   };
   const fileUnreadSource = { getSnapshot: () => fileUnread, subscribe };
 
-  function readFileCatalog(view: EmployeeAccountActiveRoot) {
-    const active = AbortSignal.any([signal, view.signal]);
+  function accessLost(
+    view: EmployeeAccountActiveRoot,
+    level: 'login' | 'workspace' | 'employee' | 'item',
+  ) {
+    if (signal.aborted || view.signal.aborted || level === 'item') return;
+    if (level === 'login') {
+      requireSignIn();
+      return;
+    }
+    const { workspaceId, employeeInstanceId } = view.root.target;
+    const document = ctx.get?.('allriceWorkbenchQueries')?.document;
+    document?.denyScope(level, { workspaceId, employeeInstanceId });
+    if (!snapshot || selected !== view) return;
+    fileReading = undefined;
+    fileKeys = undefined;
+    fileUnread = null;
+    // A new snapshot retires the bound HTTP port, including non-query writes.
+    const prior = snapshot;
+    snapshot = {
+      ...prior,
+      dataAuthority: undefined,
+      filePreview: undefined,
+      files: {
+        ...prior.files,
+        queryScope: createDeniedWorkbenchQueryScope(),
+      },
+      materials: {
+        ...prior.materials,
+        queryScope: createDeniedWorkbenchQueryScope(),
+      },
+    };
+    // Workspace loss already aborted both scopes. Employee loss must purge
+    // projections while keeping the workspace available to other employees.
+    if (level === 'employee') {
+      prior.files.queryScope?.evictAll();
+      prior.materials.queryScope?.evictAll();
+    }
+    notify();
+  }
+
+  function readFileCatalog(
+    view: EmployeeAccountActiveRoot,
+    scopeSignal?: AbortSignal,
+  ) {
+    const active = scopeSignal
+      ? AbortSignal.any([signal, view.signal, scopeSignal])
+      : AbortSignal.any([signal, view.signal]);
     const {
       organizationId,
       personId,
@@ -81,7 +137,12 @@ export function bindEmployeeAccountPanels(
     } = view.root.target;
     const client = createEmployeePanelsHttpClient(
       { workspaceId, employeeInstanceId, threadId },
-      { expectedViewerId: personId, lifetimeSignal: active },
+      {
+        expectedViewerId: personId,
+        expectedLoginSessionId: loginSessionId,
+        lifetimeSignal: active,
+        onAccessLoss: (level) => accessLost(view, level),
+      },
     );
     const storageKey = [
       'allrice:workbench-read:v1:',
@@ -106,7 +167,13 @@ export function bindEmployeeAccountPanels(
       }
     };
     function refresh(force = false) {
-      if (active.aborted) return;
+      if (
+        active.aborted ||
+        ctx
+          .get?.('allriceWorkbenchQueries')
+          ?.document.isDenied({ workspaceId, employeeInstanceId })
+      )
+        return;
       if (!force && (fileKeys || (fileReading && !fileReading.aborted))) return;
       const attempt = new AbortController();
       const attemptSignal = AbortSignal.any([active, attempt.signal]);
@@ -129,7 +196,14 @@ export function bindEmployeeAccountPanels(
               : 0;
           notify();
         })
-        .catch(() => {})
+        .catch((cause) => {
+          if (
+            !attemptSignal.aborted &&
+            (cause as { status?: unknown } | null | undefined)?.status === 401
+          ) {
+            onAuthStatus(401);
+          }
+        })
         .finally(() => {
           if (fileReading === attemptSignal) fileReading = undefined;
         });
@@ -138,8 +212,13 @@ export function bindEmployeeAccountPanels(
     if (typeof window !== 'undefined') {
       window.addEventListener(
         'allrice:workbench-files-changed',
-        () => {
+        (event) => {
           if (active.aborted) return;
+          if (
+            (event as CustomEvent<{ kind?: string }>).detail?.kind ===
+            'favorite'
+          )
+            return;
           fileKeys = undefined;
           fileRead = false;
           refresh(true);
@@ -287,6 +366,7 @@ export function bindEmployeeAccountPanels(
       sessionId: threadId,
       headers,
       readOnly: true as const,
+      onAuthStatus,
     };
     const memoryTarget = {
       scopeId: ownerKey,
@@ -419,23 +499,71 @@ export function bindEmployeeAccountPanels(
     active.addEventListener('abort', stopObserving, { once: true });
     observeTurn();
 
+    let filesQueryScope: WorkbenchQueryScope | undefined;
+    let materialsQueryScope: WorkbenchQueryScope | undefined;
+    if (signal.aborted) {
+      filesQueryScope = createDeniedWorkbenchQueryScope();
+      materialsQueryScope = createDeniedWorkbenchQueryScope();
+    } else if (workbenchQueries) {
+      if (
+        workbenchQueries.document.isDenied({ workspaceId, employeeInstanceId })
+      ) {
+        filesQueryScope = createDeniedWorkbenchQueryScope();
+        materialsQueryScope = createDeniedWorkbenchQueryScope();
+      } else {
+        try {
+          filesQueryScope = workbenchQueries.openWorkspaceScope(
+            workspaceId,
+            'workbench-files',
+          );
+        } catch {
+          filesQueryScope = createDeniedWorkbenchQueryScope();
+        }
+        try {
+          materialsQueryScope = workbenchQueries.openWorkspaceScope(
+            workspaceId,
+            'enterprise-materials',
+          );
+        } catch {
+          materialsQueryScope = createDeniedWorkbenchQueryScope();
+        }
+      }
+    }
+
     return {
       scopeKey,
+      dataAuthority: active,
       publicationManagement: { organizationId, employeeInstanceId, threadId },
       filesUnread: null,
       filesUnreadSource: fileUnreadSource,
-      materials: common,
+      materials: {
+        ...common,
+        queryScope: materialsQueryScope,
+      },
       files: {
         ...common,
+        queryScope: filesQueryScope,
         refreshKey: scopeKey,
         currentEmployee: { id: employeeInstanceId, name: employeeName },
-        onRead: readFileCatalog(view),
+        onRead: readFileCatalog(view, filesQueryScope?.signal),
         onOpen(file) {
-          if (active.aborted || snapshot?.scopeKey !== scopeKey) return;
+          if (
+            active.aborted ||
+            filesQueryScope?.signal.aborted ||
+            snapshot?.files.queryScope !== filesQueryScope ||
+            snapshot?.scopeKey !== scopeKey
+          )
+            return;
+          const initialDeliverable =
+            'origin' in file && 'sources' in file
+              ? (file as WorkbenchDeliverable)
+              : undefined;
           snapshot = {
             ...snapshot,
             filePreview: {
               objectId: file.objectId,
+              initialDeliverable,
+              initialDeliverableDenialRevision: filesQueryScope?.denialRevision,
               close() {
                 if (active.aborted || snapshot?.scopeKey !== scopeKey) return;
                 snapshot = { ...snapshot, filePreview: undefined };
@@ -485,13 +613,21 @@ export function bindEmployeeAccountPanels(
     },
     (nativeId) => {
       const view = current(nativeId);
-      if (!view) return null;
+      if (
+        !view ||
+        !snapshot?.dataAuthority ||
+        ctx
+          .get?.('allriceWorkbenchQueries')
+          ?.document.isDenied(view.root.target)
+      )
+        return null;
       const { workspaceId, employeeInstanceId, threadId, personId } =
         view.root.target;
       return {
         selection: { workspaceId, employeeInstanceId, threadId },
         viewerId: personId,
         loginSessionId,
+        onAccessLoss: (level) => accessLost(view, level),
         signal: view.signal,
       };
     },

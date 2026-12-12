@@ -8,7 +8,7 @@ import {
   Input,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
-import styles from './sidebar-settings.module.css';
+import styles from './account-password-settings.module.css';
 
 // The server may have changed the password and ended this session before the
 // reply was lost; never claim it was not changed.

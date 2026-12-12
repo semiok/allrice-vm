@@ -1,5 +1,7 @@
 'use client';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
+import { isWorkbenchReadDeniedStatus } from './use-workbench-panel-query-scope';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import { savePanelDownload } from '../../lib/chatflow/employee-panel-data';
 import { legacyEmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data-legacy';
@@ -24,36 +26,58 @@ export function useEmployeePanelDownload(
   client: EmployeePanelDataClient,
   scope: string,
   active: boolean,
+  options?: {
+    queryScope?: WorkbenchQueryScope;
+    onDenied?: (cause: unknown) => void;
+  },
 ) {
-  const current = useRef({ client, scope, active });
-  current.current = { client, scope, active };
+  const current = useRef({ client, scope, active, options });
+  current.current = { client, scope, active, options };
   const operation = useRef<AbortController | null>(null);
   const [error, setError] = useState('');
   useEffect(() => {
     setError('');
     return () => operation.current?.abort();
-  }, [client, scope, active]);
+  }, [client, scope, active, options?.queryScope]);
   return {
     error,
     async download(
       read: (signal: AbortSignal) => Promise<Blob>,
       fileName: string,
+      downloadOptions?: {
+        onDenied?: (cause: unknown) => void;
+      },
     ) {
-      if (!active) return;
+      if (!active || options?.queryScope?.signal.aborted) return;
       operation.current?.abort();
       const controller = new AbortController();
       operation.current = controller;
-      const live = () =>
-        !controller.signal.aborted &&
+      const owner = options?.queryScope;
+      const revision = owner?.denialRevision;
+      const scopeSignal = owner?.signal;
+      const requestSignal = scopeSignal
+        ? AbortSignal.any([controller.signal, scopeSignal])
+        : controller.signal;
+      const currentRequest = () =>
+        !requestSignal.aborted &&
+        current.current.options?.queryScope === owner &&
         current.current.active &&
         current.current.client === client &&
         current.current.scope === scope;
+      const live = () => currentRequest() && owner?.denialRevision === revision;
       setError('');
       try {
-        const bytes = await read(controller.signal);
+        const bytes = await read(requestSignal);
         if (live()) savePanelDownload(bytes, fileName);
       } catch (cause) {
-        if (live())
+        // Broadcasting this rejection can itself advance the denial revision.
+        const wasLive = live();
+        if (!requestSignal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+          (downloadOptions?.onDenied ?? current.current.options?.onDenied)?.(
+            cause,
+          );
+        }
+        if (wasLive && currentRequest())
           setError(
             cause instanceof Error ? cause.message : '文件下载失败，请重试。',
           );

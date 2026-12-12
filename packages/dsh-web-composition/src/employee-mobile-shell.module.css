@@ -4,12 +4,38 @@
 .workbenchShell:global(body:has(#app)),
 .workbenchShell :global(#app) {
   height: 100%;
-  height: 100dvh;
-  max-height: 100dvh;
+  height: var(--ar-viewport-height, 100dvh);
+  max-height: var(--ar-viewport-height, 100dvh);
   width: 100%;
   max-width: 100%;
   overflow: hidden;
   overscroll-behavior: none;
+}
+
+.workbenchShell:global(html[data-ar-viewport-shrunk]),
+.workbenchShell:global(html[data-ar-viewport-shrunk] body),
+.workbenchShell:global(html[data-ar-viewport-shrunk])
+  :global(:is(#app, #root)) {
+  height: var(--ar-viewport-height, 100dvh);
+  max-height: var(--ar-viewport-height, 100dvh);
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+
+.workbenchShell :global([data-conversation-content]) {
+  position: relative;
+  min-height: 0;
+}
+
+.workbenchShell:global(html[data-ar-viewport-shrunk])
+  :global(:is(#app, #root)) {
+  /* The keyboard can pan the visual viewport within the layout viewport.
+     Position the app in the latter without clipping the panned bottom edge. */
+  position: fixed;
+  left: 0;
+  top: var(--ar-viewport-top);
 }
 
 /* Keep every conversation phase inside its flex column so only the message scroller scrolls. */
@@ -104,6 +130,27 @@
 
 .panelMenuBar {
   display: none;
+}
+
+.workbenchShell :global(button[data-ar-tail-proxied]) {
+  display: none;
+}
+
+.scrollToBottomAnchor {
+  position: fixed;
+  z-index: 25;
+  transform: translateX(-50%);
+}
+
+.scrollToBottomAnchor[hidden] {
+  display: none;
+}
+
+.scrollToBottomIcon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: none;
 }
 
 @media (width < 768px) {

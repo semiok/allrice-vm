@@ -24,7 +24,11 @@ import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
-import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
+import { WorkbenchToastNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
+import {
+  WorkbenchFilesPanel,
+  prefetchEmployeeFiles,
+} from '../../../apps/web/app/chatflow/workbench-files-panel';
 import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
 import { EmployeeMemoryManager } from '../../../apps/web/app/chatflow/employee-memory-manager';
 import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
@@ -34,6 +38,21 @@ import {
   WorkbenchStart,
   moduleLabels,
 } from '../../../apps/web/app/chatflow/workbench-modules';
+import {
+  clearDeliverablesScopeOnDenial,
+  clearMaterialsScopeOnDenial,
+  ENTERPRISE_MATERIALS_RESOURCE,
+  isWorkbenchReadDeniedStatus,
+  getWorkbenchErrorStatus,
+  materialsQueryParams,
+  WORKBENCH_LIST_GC_MS,
+  WORKBENCH_LIST_STALE_MS,
+} from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
+import {
+  ReferencePublicationQuerySchema,
+  type ReferenceSearchCursorSchema,
+} from '@allrice/contracts';
+import type { z } from 'zod';
 import {
   assertEmployeePanelsCurrent,
   assertEmployeePanelSession,
@@ -53,7 +72,6 @@ import type {
 import { WorkbenchDeliverablePreview } from '../../../apps/web/app/chatflow/workspace-file-preview';
 import type { ReferencePublicationTarget } from '../../../apps/web/app/chatflow/reference-publication-dialog';
 import type { ReferencePublicationOptions } from '../../../apps/web/app/chatflow/use-reference-publication-options';
-import publicationCss from '../../../apps/web/app/chatflow/enterprise-materials-panel.module.css';
 import '@allrice/ui/tokens.css';
 import css from './employee-panels.module.css';
 import {
@@ -185,8 +203,11 @@ function EmployeePublicationPanel({
 }) {
   const { binding, kind, signal, snapshot } = props;
   const isActive = props.active !== false;
-  const { workspaceId, headers, dataClient } = snapshot[kind];
+  const { workspaceId, headers, dataClient, queryScope, onAuthStatus } =
+    snapshot[kind];
+  const authority = queryScope?.signal;
   const [publication, setPublication] = useState<{
+    authority?: AbortSignal;
     target: ReferencePublicationTarget;
     options?: ReferencePublicationOptions;
   } | null>(null);
@@ -195,17 +216,30 @@ function EmployeePublicationPanel({
     sourceId: string;
     revisionId: string;
   }>();
+  const sameAuthority = publication?.authority === authority;
+  useEffect(() => {
+    if (!publication) return;
+    const discard = () => setPublication(null);
+    if (!sameAuthority || authority?.aborted) {
+      discard();
+      return;
+    }
+    authority?.addEventListener('abort', discard, { once: true });
+    return () => authority?.removeEventListener('abort', discard);
+  }, [authority, sameAuthority, publication]);
   return (
     <>
-      {dataClient && snapshot.publicationManagement && (
+      {isActive && dataClient && snapshot.publicationManagement && (
         <Suspense fallback={null}>
           <ReferencePublicationPending
+            queryScope={queryScope}
+            onAuthStatus={onAuthStatus}
             workspaceId={workspaceId}
             viewerId={viewerId}
             receiptScope={snapshot.publicationManagement}
             dataClient={dataClient}
             panel={kind}
-            dialogOpen={isActive && publication !== null}
+            dialogOpen={publication !== null}
             signal={signal}
           />
         </Suspense>
@@ -213,14 +247,17 @@ function EmployeePublicationPanel({
       {employeePanelView(props, {
         createdMaterial,
         edit(target, options) {
-          if (!isActive) return;
+          if (!isActive || authority?.aborted) return;
           setNotice('');
-          setPublication({ target, options });
+          setPublication({ authority, target, options });
         },
       })}
-      {isActive && publication && (
+      {publication && sameAuthority && !authority?.aborted && (
         <Suspense fallback={null}>
           <ReferencePublicationDialog
+            active={isActive}
+            queryScope={queryScope}
+            onAuthStatus={onAuthStatus}
             workspaceId={workspaceId}
             viewerId={viewerId}
             headers={headers}
@@ -230,7 +267,12 @@ function EmployeePublicationPanel({
             options={publication.options}
             onClose={() => setPublication(null)}
             onSaved={(saved) => {
-              if (signal.aborted || binding.signal.aborted) return;
+              if (
+                signal.aborted ||
+                binding.signal.aborted ||
+                queryScope?.signal.aborted
+              )
+                return;
               if (publication.target.kind === 'upload' && saved.revisionId)
                 setCreatedMaterial({
                   sourceId: saved.sourceId,
@@ -246,9 +288,9 @@ function EmployeePublicationPanel({
         </Suspense>
       )}
       {isActive && notice && (
-        <div className={publicationCss.toast} role="status">
+        <WorkbenchToastNotice className={css.publicationNotice}>
           {notice}
-        </div>
+        </WorkbenchToastNotice>
       )}
     </>
   );
@@ -301,6 +343,7 @@ function employeePanelView(
       return (
         <EnterpriseMaterialsPanel
           {...props}
+          onAuthStatus={snapshot.materials.onAuthStatus}
           active={isActive}
           readOnly={snapshot.materials.readOnly || !binding.port.useReference}
           initialReference={
@@ -338,9 +381,15 @@ function employeePanelView(
             scope={snapshot.scopeKey}
             viewerId={props.viewerId}
             objectId={snapshot.filePreview.objectId}
+            initialDeliverable={snapshot.filePreview.initialDeliverable}
+            initialDeliverableDenialRevision={
+              snapshot.filePreview.initialDeliverableDenialRevision
+            }
             workspaceId={props.workspaceId}
             tenantHeaders={props.headers}
             dataClient={props.dataClient}
+            queryScope={props.queryScope}
+            onAuthStatus={snapshot.files.onAuthStatus}
             active={isActive}
             onBack={() => {
               current();
@@ -357,6 +406,7 @@ function employeePanelView(
       return (
         <WorkbenchFilesPanel
           {...props}
+          onAuthStatus={snapshot.files.onAuthStatus}
           active={isActive}
           onRead={guardedOnRead}
           readOnly={readOnly}
@@ -641,6 +691,76 @@ export function EmployeePanelsEntries({
         assertEmployeePanelsCurrent(binding, sessionId, snapshot);
         ctx.sidebarRight.openTab(employeePanelKinds[kind]);
       }}
+      onPrefetch={(kind) => {
+        if (binding.signal.aborted) return;
+        if (kind === 'experience') {
+          if (snapshot.experience && 'management' in snapshot.experience) {
+            void snapshot.experience.management.listSource
+              ?.ensure()
+              ?.catch(() => {});
+          }
+          return;
+        }
+        if (kind === 'files') {
+          prefetchEmployeeFiles(snapshot.files);
+          return;
+        }
+        if (kind === 'materials') {
+          const { queryScope, dataClient, workspaceId, viewerId } =
+            snapshot.materials;
+          if (
+            !queryScope ||
+            queryScope.signal.aborted ||
+            !dataClient ||
+            !viewerId
+          )
+            return;
+          const params = materialsQueryParams('all', '', undefined);
+          void queryScope
+            .prefetchInfinite<
+              Awaited<ReturnType<typeof dataClient.queryMaterials>>,
+              z.infer<typeof ReferenceSearchCursorSchema> | null
+            >({
+              resource: ENTERPRISE_MATERIALS_RESOURCE,
+              params,
+              initialPageParam: null,
+              getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
+              staleTime: WORKBENCH_LIST_STALE_MS,
+              gcTime: WORKBENCH_LIST_GC_MS,
+              async read(pageParam, signal) {
+                const input = ReferencePublicationQuerySchema.parse({
+                  query: '',
+                  category: 'all',
+                  limit: 20,
+                  ...(pageParam ? { cursor: pageParam } : {}),
+                });
+                try {
+                  const value = await dataClient.queryMaterials(
+                    { workspaceId, query: input },
+                    signal,
+                  );
+                  if (
+                    value.viewerId !== viewerId ||
+                    value.options.workspaceId !== workspaceId
+                  ) {
+                    throw Error('资料加载失败');
+                  }
+                  return value;
+                } catch (cause) {
+                  if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+                    clearMaterialsScopeOnDenial(queryScope, {
+                      cause,
+                      onAuthStatus: snapshot.materials.onAuthStatus,
+                      excludeListParams: params,
+                    });
+                  }
+                  throw cause;
+                }
+              },
+            })
+            .catch(() => {});
+        }
+      }}
     />
   );
 }
@@ -835,7 +955,7 @@ async function deliveryDigest(value: readonly (string | number)[]) {
   );
 }
 
-function EmployeeNativeDelivery({
+export function EmployeeNativeDelivery({
   ctx,
   binding,
   sessionId,
@@ -855,6 +975,8 @@ function EmployeeNativeDelivery({
       tab.contentId,
       tab.visible,
       snapshot?.scopeKey,
+      snapshot?.files.queryScope,
+      snapshot?.files.dataClient,
       visit,
     ],
   );
@@ -864,11 +986,20 @@ function EmployeeNativeDelivery({
     [binding.signal, tab.signal, lifetime.signal],
   );
   const data = snapshot?.files.dataClient;
+  const filesScope = snapshot?.files.queryScope;
+  const scopeDenied = useSyncExternalStore(
+    filesScope?.subscribe ?? noUnreadSubscription,
+    () => filesScope?.signal.aborted ?? false,
+    () => filesScope?.signal.aborted ?? false,
+  );
+  const onAuthStatus = useRef(snapshot?.files.onAuthStatus);
+  onAuthStatus.current = snapshot?.files.onAuthStatus;
   const workspaceId = snapshot?.files.workspaceId;
   const scopeKey = snapshot?.scopeKey;
   const [resolution, setResolution] = useState<{
     signal: AbortSignal;
     objectId: string | null;
+    denied?: boolean;
   }>();
   useEffect(() => {
     const address = nativeDeliveryAddress(ctx, tab.contentId);
@@ -883,10 +1014,18 @@ function EmployeeNativeDelivery({
     )
       return;
     const pending = new AbortController();
-    const active = AbortSignal.any([signal, pending.signal]);
+    const active = AbortSignal.any([
+      signal,
+      pending.signal,
+      ...(filesScope ? [filesScope.signal] : []),
+    ]);
+    const revision = filesScope?.denialRevision;
+    if (active.aborted) return;
     const assertCurrent = () => {
       assertEmployeePanelSession(ctx, sessionId);
       assertEmployeePanelsCurrent(binding, sessionId, { scopeKey }, active);
+      if (revision !== filesScope?.denialRevision)
+        throw Error('DELIVERY_VERSION_UNAVAILABLE');
     };
     const load = async () => {
       assertCurrent();
@@ -964,17 +1103,32 @@ function EmployeeNativeDelivery({
         { workspaceId, coordinate, occurrence },
         active,
       );
-      active.throwIfAborted();
+      assertCurrent();
       setResolution({ signal, objectId });
     };
-    void load().catch(() => {
-      if (!active.aborted) setResolution({ signal, objectId: null });
+    void load().catch((cause) => {
+      if (active.aborted) return;
+      const status = getWorkbenchErrorStatus(cause);
+      const denied = status === 401 || status === 403;
+      // A missing native coordinate is an unarchived file, not a denial of
+      // the workspace's unrelated deliverables.
+      if (denied) {
+        if (filesScope)
+          clearDeliverablesScopeOnDenial(filesScope, {
+            status,
+            onAuthStatus: onAuthStatus.current,
+          });
+        else if (status === 401) onAuthStatus.current?.(401);
+      }
+      if (!signal.aborted && !pending.signal.aborted)
+        setResolution({ signal, objectId: null, denied });
     });
     return () => pending.abort();
   }, [
     ctx,
     binding,
     data,
+    filesScope,
     workspaceId,
     scopeKey,
     sessionId,
@@ -984,6 +1138,7 @@ function EmployeeNativeDelivery({
   ]);
   if (!snapshot || !tab.visible || signal.aborted) return null;
   const current = resolution?.signal === signal ? resolution : undefined;
+  if (scopeDenied || current?.denied) return <p role="status">无权访问</p>;
   return (
     <div className={`${css.surface} ${css.body}`}>
       {current?.objectId ? (

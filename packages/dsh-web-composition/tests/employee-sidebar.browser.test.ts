@@ -467,7 +467,9 @@ suite('real AllRice sidebar in installed native profiles', () => {
     browser = await chromium.launch({
       headless: true,
       // Compare the same text and shape rasterization across the two hosts.
-      args: ['--disable-lcd-text', '--disable-gpu'],
+      // Rasterize whole tiles in both hosts so a previously repainted button
+      // edge is compared with the same full-frame antialiasing as a fresh one.
+      args: ['--disable-lcd-text', '--disable-gpu', '--disable-partial-raster'],
       ...(process.env.ALLRICE_BROWSER_EXECUTABLE
         ? { executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE }
         : {}),
@@ -1723,6 +1725,22 @@ suite('real AllRice sidebar in installed native profiles', () => {
       await legacy.locator('#chat-sidebar').waitFor();
       await settle(legacy);
       const old = legacy.locator('#chat-sidebar > div').last();
+      const expectedDshSidebarFill =
+        theme === 'dark' ? 'rgb(27, 27, 28)' : 'rgb(249, 250, 251)';
+      const createEmployeeButton = nativeFrame.getByRole('button', {
+        name: '创建员工',
+        exact: true,
+      });
+      const createEmployeeContract = await createEmployeeButton.evaluate(
+        (button) => ({
+          hasSvgIcon: Boolean(button.querySelector('svg')),
+          text: button.textContent?.trim() ?? '',
+        }),
+      );
+      expect.soft(createEmployeeContract).toEqual({
+        hasSvgIcon: true,
+        text: '创建员工',
+      });
       const capturePair = async (state: 'preview' | 'expanded') => {
         await prepareSidebarCapture(page);
         await prepareSidebarCapture(legacy);
@@ -1744,11 +1762,100 @@ suite('real AllRice sidebar in installed native profiles', () => {
           animations: 'disabled',
           path: join(artifacts, `native-${suffix}.png`),
         });
-        const expected = await old.screenshot({
+        await old.screenshot({
           animations: 'disabled',
           path: join(artifacts, `base3x-${suffix}.png`),
         });
-        const geometryDifferences = sidebarVisualDifferences(previous, current);
+        // Decoupling ChatSidebarFrame from legacy dsh-saas.module.css (UI-PR2)
+        // intentionally aligns #chat-sidebar's fill to DSH's semantic
+        // --dsw-specific-sidebar-fill and replaces literal `＋` with
+        // <IconPlusOutlineRegular>. Verify exact DSH fill + zero layout/geometry
+        // drift against pinned 3.x, plus zero-pixel parity between native host
+        // and standalone shared ChatSidebarFrame.
+        expect.soft(current.root?.backgroundColor).toBe(expectedDshSidebarFill);
+        const legacyGeometryDifferences = sidebarVisualDifferences(
+          previous,
+          current,
+        ).filter((diff) => !diff.startsWith('root.backgroundColor:'));
+
+        // Independent pinned source, with only the two approved desktop changes.
+        // Keep original captures intact. Suppress just the glyph ink on both
+        // sides and require the exact same glyph box and button label placement.
+        const oldGlyph = old
+          .getByRole('button', { name: '创建员工', exact: true })
+          .locator('span[aria-hidden=true]');
+        const newGlyph = createEmployeeButton.locator('svg');
+        await expect.poll(() => oldGlyph.count()).toBe(1);
+        expect(await oldGlyph.textContent()).toBe('＋');
+        expect(await newGlyph.count()).toBe(1);
+        const glyphSize = await newGlyph.boundingBox();
+        expect(glyphSize?.width).toBe(16);
+        expect(glyphSize?.height).toBe(16);
+        await oldGlyph.evaluate((node) =>
+          node.setAttribute('data-legacy-plus', ''),
+        );
+        const pinnedStyle = await legacy.addStyleTag({
+          content: `
+            #chat-sidebar, #chat-sidebar > div:last-child { background-color: ${expectedDshSidebarFill} !important; }
+            [data-legacy-plus] { visibility:hidden !important; display:block !important; flex:none !important; width:16px !important; height:16px !important; }
+          `,
+        });
+        let pinned: Buffer;
+        try {
+          expect(await oldGlyph.boundingBox()).toEqual(glyphSize);
+          pinned = await old.screenshot({
+            path: join(artifacts, `pinned-adjusted-${suffix}.png`),
+            animations: 'disabled',
+          });
+        } finally {
+          await pinnedStyle.evaluate((node) => node.remove());
+          await oldGlyph.evaluate((node) =>
+            node.removeAttribute('data-legacy-plus'),
+          );
+        }
+        const hidePlus =
+          '#chat-sidebar button[aria-label="创建员工"] svg {visibility:hidden!important;}';
+        const withoutPlus = await native.screenshot({
+          path: join(artifacts, `native-without-plus-${suffix}.png`),
+          animations: 'disabled',
+          style: hidePlus,
+        });
+        const pinnedPixels = compareSidebarPixels(pinned, withoutPlus);
+        expect.soft(pinnedPixels.dimensionsMatch).toBe(true);
+        expect.soft(pinnedPixels.changedPixels).toBe(0);
+        await page.evaluate(
+          (size) => window.__allriceSidebarTest!.baseline(true, size),
+          frameBox!.width,
+        );
+        const baselineFrame = page.locator(
+          '[data-sidebar-baseline] #chat-sidebar',
+        );
+        await baselineFrame.waitFor();
+        if (state === 'expanded') {
+          await baselineFrame
+            .getByRole('button', { name: /^展开其余/ })
+            .first()
+            .click();
+          await settle(page);
+        }
+        await prepareSidebarCapture(page);
+        const sharedFrame = baselineFrame.locator(':scope > div').last();
+        const sharedGeometry = await sidebarGeometry(
+          page,
+          '[data-sidebar-baseline] #chat-sidebar',
+        );
+        const expected = await sharedFrame.screenshot({
+          animations: 'disabled',
+          path: join(artifacts, `shared-frame-${suffix}.png`),
+        });
+        await page.evaluate(() => window.__allriceSidebarTest!.baseline(false));
+
+        const geometryDifferences = [
+          ...legacyGeometryDifferences,
+          ...sidebarVisualDifferences(sharedGeometry, current).map(
+            (diff) => `shared-frame.${diff}`,
+          ),
+        ];
         const pixels = compareSidebarPixels(expected, actual);
         const comparison = {
           width,
@@ -1756,6 +1863,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
           state,
           geometryDifferences,
           pixels,
+          pinnedPixels,
           referenceAvatarRasterization: false,
         };
         comparisons.push(comparison);
@@ -1770,6 +1878,15 @@ suite('real AllRice sidebar in installed native profiles', () => {
             animations: 'disabled',
             style: `#chat-sidebar ${avatarSelector} { border-radius: 0 !important; }`,
           });
+          const negativePinned = await native.screenshot({
+            animations: 'disabled',
+            style:
+              hidePlus +
+              `#chat-sidebar ${avatarSelector} { border-radius: 0 !important; }`,
+          });
+          expect
+            .soft(compareSidebarPixels(pinned, negativePinned).changedPixels)
+            .toBeGreaterThan(0);
           const negativeDiff = compareSidebarPixels(actual, squareAvatars);
           expect.soft(negativeDiff.dimensionsMatch).toBe(true);
           expect.soft(negativeDiff.changedPixels).toBeGreaterThan(0);
@@ -2077,7 +2194,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
           pixelComparison: pixelTolerance,
           widths: [1440, 390],
           themes: ['light', 'dark'],
-          baseline: `Actual pre-extraction ChatSidebar/EmployeeSidebar/SidebarSettings sources and layout CSS from ${sidebarBaselineHead}; same deterministic sidebar-data.mjs and measured width. Desktop 1440px retains zero-pixel baseline; 390px asserts the V2 Codex two-page contract.`,
+          baseline: `Actual pre-extraction ChatSidebar/EmployeeSidebar/SidebarSettings sources and layout CSS from ${sidebarBaselineHead}; same deterministic sidebar-data.mjs and measured width. Desktop 1440px compares the pinned layout with the approved DSH sidebar fill and 16px plus box (glyph ink excluded), and independently compares the native host against the same HEAD standalone ChatSidebarFrame with zero differing pixels; 390px asserts the V2 Codex two-page contract.`,
           errors,
           legacyRequests,
         },
@@ -2090,7 +2207,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
       `<!doctype html><meta charset="utf-8"><title>MET-276 真实侧栏对照</title>
 <style>body{font:16px system-ui;margin:24px;background:#f3f4f6;color:#111}main{display:flex;gap:24px;align-items:flex-start}img{max-width:100%;border:1px solid #bbb}section{min-width:0}p{max-width:900px}select{font:inherit;margin:12px}</style>
 <h1>MET-276 真实 AllRice Frame/View → 原生 sidebar</h1>
-<p>桌面 1440px 保持与固定 base ${sidebarBaselineHead} 的零像素对照；390px 验证 V2 Codex 双页切换（View A 全宽聊天 + View B 全屏侧边栏，底部仅保留单一「设置」入口）。</p>
+<p>桌面 1440px 下图展示固定 base ${sidebarBaselineHead} 和当前实现的原始截图。独立像素检查只对齐已批准的 DSH 背景和 16px 加号占位，排除加号笔画。另验同一 HEAD 的独立 ChatSidebarFrame 与原生宿主零像素差。390px 验证 V2 Codex 双页切换（View A 全宽聊天 + View B 全屏侧边栏，底部仅保留单一「设置」入口）。</p>
 <label>主题<select id="theme"><option>light</option><option>dark</option></select></label>
 <label>列表<select id="expanded"><option value="">预览</option><option value="expanded-">展开其余</option></select></label>
 <main><section><h2>固定 base 的真实 3.x 入口 (1440px)</h2><img id="before"></section><section><h2>原生 sidebar 内实现 (1440px)</h2><img id="after"></section></main>

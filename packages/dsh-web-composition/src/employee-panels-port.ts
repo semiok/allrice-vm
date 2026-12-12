@@ -1,4 +1,5 @@
 import type { ComponentProps } from 'react';
+import type { WorkbenchDeliverable } from '@allrice/contracts';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import type { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
@@ -35,6 +36,8 @@ export interface EmployeePanelsSnapshot {
   /** Changes when the authenticated UI target or authority revision changes.
    * This is a lifecycle key, never an authorization assertion. */
   readonly scopeKey: string;
+  /** Stable across presentation-only snapshots of this admitted root. */
+  readonly dataAuthority?: AbortSignal;
   /** Existing files-unread semantics. null means unknown, not successful zero. */
   readonly filesUnread: number | null;
   /** Presentation updates may arrive while the authenticated data owner is held. */
@@ -45,7 +48,12 @@ export interface EmployeePanelsSnapshot {
   readonly publicationManagement?: ReferencePublicationScope;
   readonly materials: Omit<Materials, 'active' | 'onUse'>;
   readonly files: Omit<Files, 'active' | 'onUse'>;
-  readonly filePreview?: { readonly objectId: string; close(): void };
+  readonly filePreview?: {
+    readonly objectId: string;
+    readonly initialDeliverable?: WorkbenchDeliverable;
+    readonly initialDeliverableDenialRevision?: number;
+    close(): void;
+  };
   readonly experience?:
     | Omit<Memory, 'active'>
     | {

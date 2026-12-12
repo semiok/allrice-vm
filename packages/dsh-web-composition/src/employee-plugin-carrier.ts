@@ -37,10 +37,29 @@ import {
   type BrandMediaMonth,
   type BrandMediaOpeningSeed,
 } from './employee-brand-media-reads';
+import {
+  employeePluginDirectoryChanged,
+  employeePluginGrantChanged,
+} from './employee-plugin-carrier-http';
 import css from './employee-brand-media.module.css';
 
 const brandMediaBack = Symbol('Return from BrandMedia opening');
 const shelfDialogHandoffs = new WeakSet<Element>();
+
+// A hover may already own the handshake. Cancel only this navigation's wait.
+async function waitForGrant<T>(ready: Promise<T>, opening: AbortSignal) {
+  let cancel!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(new EmployeePluginUnavailableError());
+  });
+  if (opening.aborted) cancel();
+  else opening.addEventListener('abort', cancel, { once: true });
+  try {
+    return await Promise.race([ready, cancelled]);
+  } finally {
+    opening.removeEventListener('abort', cancel);
+  }
+}
 
 export function isBrandMediaShelfHandoff(launcher: HTMLElement | null) {
   const dialog = launcher?.closest('[role="dialog"]');
@@ -100,6 +119,11 @@ export interface EmployeePluginRegistration {
     opening: AbortSignal,
     revoke: () => void,
   ): Promise<void>;
+  prefetch?(
+    target: EmployeePluginWriteTarget,
+    queries: EmployeeAccountQueryBinding['scope'],
+    signal: AbortSignal,
+  ): Promise<void>;
 }
 
 export interface BrandMediaOpening {
@@ -117,6 +141,12 @@ export interface EmployeePluginCarrier {
     dismissSource?: () => HTMLElement | void,
   ): BrandMediaOpening;
   register(registration: EmployeePluginRegistration): () => void;
+  prefetch?(
+    moduleId: string,
+    grant: EmployeePluginGrant,
+    caller?: AbortSignal,
+  ): Promise<void>;
+  revokeGrant?(moduleId: string): void;
   open(
     moduleId: string,
     restoreFocus?: () => void,
@@ -146,10 +176,99 @@ export function bindEmployeePluginCarrier(
       type Registration = {
         revision: number;
         observeGrant?: EmployeePluginRegistration['observeGrant'];
+        prefetch?: EmployeePluginRegistration['prefetch'];
         Opening?: EmployeePluginRegistration['Opening'];
         readOpeningMonth?: EmployeePluginRegistration['readOpeningMonth'];
       };
       const registrations = new Map<string, Registration>();
+      type GrantLease = {
+        selection: EmployeePluginSelection;
+        grant: EmployeePluginGrant;
+        ready: Promise<void>;
+        abort: AbortController;
+        cleanup(): void;
+      };
+      const grantLeases = new Map<string, GrantLease>();
+      const revokeGrantLease = (moduleId: string) => {
+        const lease = grantLeases.get(moduleId);
+        if (!lease) return;
+        grantLeases.delete(moduleId);
+        lease.cleanup();
+        lease.abort.abort();
+      };
+      const ensureGrantLease = (
+        moduleId: string,
+        observe: NonNullable<Registration['observeGrant']>,
+        selection: EmployeePluginSelection,
+        grant: EmployeePluginGrant,
+        opening?: AbortSignal,
+      ) => {
+        const existing = grantLeases.get(moduleId);
+        if (
+          existing &&
+          !existing.abort.signal.aborted &&
+          existing.selection.signal === selection.signal &&
+          sameEmployeePluginScope(existing.selection.scope, selection.scope) &&
+          sameEmployeePluginGrant(existing.grant, grant)
+        ) {
+          return existing;
+        }
+        revokeGrantLease(moduleId);
+        const leaseAbort = new AbortController();
+        const brandAuthority =
+          moduleId === brandMediaModule.id
+            ? owner.brandMediaReadAuthority?.()
+            : undefined;
+        if (
+          ownerSignal.aborted ||
+          selection.signal.aborted ||
+          brandAuthority?.aborted
+        ) {
+          leaseAbort.abort();
+        }
+        const revoke = () => {
+          if (grantLeases.get(moduleId)?.abort === leaseAbort)
+            revokeGrantLease(moduleId);
+        };
+        const grantEvent = employeePluginGrantChanged(selection.scope);
+        ownerSignal.addEventListener('abort', revoke, { once: true });
+        selection.signal.addEventListener('abort', revoke, { once: true });
+        brandAuthority?.addEventListener('abort', revoke, { once: true });
+        if (typeof window !== 'undefined') {
+          window.addEventListener(employeePluginDirectoryChanged, revoke);
+          window.addEventListener(grantEvent, revoke);
+        }
+        const cleanup = () => {
+          ownerSignal.removeEventListener('abort', revoke);
+          selection.signal.removeEventListener('abort', revoke);
+          brandAuthority?.removeEventListener('abort', revoke);
+          if (typeof window !== 'undefined') {
+            window.removeEventListener(employeePluginDirectoryChanged, revoke);
+            window.removeEventListener(grantEvent, revoke);
+          }
+        };
+        // Only the handshake belongs to the opening navigation. The stream
+        // follows the cached grant through hover, open and return to chat.
+        const signal = leaseAbort.signal;
+        const ready = Promise.resolve().then(() => {
+          signal.throwIfAborted();
+          return observe(
+            { scope: selection.scope, grant, signal },
+            opening ? AbortSignal.any([signal, opening]) : signal,
+            revoke,
+          );
+        });
+        const lease: GrantLease = {
+          selection,
+          grant,
+          ready,
+          abort: leaseAbort,
+          cleanup,
+        };
+        grantLeases.set(moduleId, lease);
+        void ready.catch(revoke);
+        return lease;
+      };
       const lifetime = new AbortController();
       const ownerSignal = AbortSignal.any([owner.signal, lifetime.signal]);
       const sessionSelection = trackEmployeePluginSelection(native);
@@ -566,6 +685,7 @@ export function bindEmployeePluginCarrier(
           const registration = {
             revision: 0,
             observeGrant: definition.observeGrant,
+            prefetch: definition.prefetch,
             Opening: definition.Opening,
             readOpeningMonth: definition.readOpeningMonth,
           };
@@ -601,12 +721,14 @@ export function bindEmployeePluginCarrier(
           registrations.set(moduleId, registration);
           const offAccess = definition.subscribeRevoked?.(() => {
             registration.revision++;
+            revokeGrantLease(moduleId);
             if (pending?.registration === registration) pending.abort.abort();
             if (active?.registration === registration) exit(active, true);
           });
           const dispose = () => {
             if (registrations.get(moduleId) !== registration) return;
             registrations.delete(moduleId);
+            revokeGrantLease(moduleId);
             if (moduleId === brandMediaModule.id) brandOpening?.close();
             checkOwner();
             offAccess?.();
@@ -616,6 +738,70 @@ export function bindEmployeePluginCarrier(
           ownerSignal.addEventListener('abort', dispose, { once: true });
           if (ownerSignal.aborted) dispose();
           return dispose;
+        },
+        revokeGrant(moduleId) {
+          revokeGrantLease(moduleId);
+        },
+        async prefetch(moduleId, grant, caller) {
+          if (ownerSignal.aborted || caller?.aborted) return;
+          const registration = registrations.get(moduleId);
+          const selection = getScope();
+          if (
+            !registration?.prefetch ||
+            !registration.observeGrant ||
+            !selection ||
+            selection.signal.aborted
+          )
+            return;
+          const brandAuthority =
+            moduleId === brandMediaModule.id
+              ? owner.brandMediaReadAuthority?.()
+              : undefined;
+          if (brandAuthority?.aborted) {
+            revokeGrantLease(moduleId);
+            return;
+          }
+          const frozenGrant = Object.freeze({
+            revision: grant.revision,
+            release: Object.freeze({ ...grant.release }),
+            ...(grant.employee && {
+              employee: Object.freeze({ ...grant.employee }),
+            }),
+          });
+          const lease = ensureGrantLease(
+            moduleId,
+            registration.observeGrant,
+            selection,
+            frozenGrant,
+          );
+          try {
+            await lease.ready;
+          } catch {
+            return;
+          }
+          if (lease.abort.signal.aborted || caller?.aborted) return;
+          const queries = owner.openQueries?.(
+            selection,
+            frozenGrant,
+            lease.abort.signal,
+          );
+          if (!queries || queries.scope.signal.aborted) return;
+          const prefetchSignal = caller
+            ? AbortSignal.any([lease.abort.signal, caller])
+            : lease.abort.signal;
+          try {
+            await registration.prefetch(
+              {
+                scope: selection.scope,
+                grant: frozenGrant,
+                signal: prefetchSignal,
+              },
+              queries.scope,
+              prefetchSignal,
+            );
+          } catch {
+            // Prefetch failures are non-fatal; explicit open handles errors.
+          }
         },
         async open(moduleId, restoreFocus, caller, options) {
           const registration = registrations.get(moduleId);
@@ -753,6 +939,7 @@ export function bindEmployeePluginCarrier(
             );
             assertOpening();
             if (!grantSnapshot || grantSnapshot.release.moduleId !== moduleId) {
+              revokeGrantLease(moduleId);
               if (active?.registration === registration) exit(active, true);
               throw new EmployeePluginUnavailableError();
             }
@@ -765,14 +952,35 @@ export function bindEmployeePluginCarrier(
             });
             if (active?.registration === registration && active.current()) {
               if (sameEmployeePluginGrant(active.grant, grant)) return;
+              revokeGrantLease(moduleId);
               exit(active, true);
               throw new EmployeePluginUnavailableError();
             }
             const target = Object.freeze({ scope, grant, signal });
-            const [brandMediaBootstrap] = await Promise.all([
+            const queryLease =
+              registration.observeGrant && owner.openQueries
+                ? ensureGrantLease(
+                    moduleId,
+                    registration.observeGrant,
+                    selection,
+                    grant,
+                    openSignal,
+                  )
+                : undefined;
+            queryLease?.abort.signal.throwIfAborted();
+            queryLease?.abort.signal.addEventListener('abort', interrupt, {
+              once: true,
+              signal,
+            });
+            const ready = Promise.all([
               bootstrap,
-              registration.observeGrant?.(target, openSignal, interrupt),
+              queryLease
+                ? queryLease.ready
+                : registration.observeGrant?.(target, openSignal, interrupt),
             ]);
+            const [brandMediaBootstrap] = await (queryLease
+              ? waitForGrant(ready, openSignal)
+              : ready);
             assertOpening();
             let brandMediaOpeningMonth: BrandMediaMonth | undefined;
             if (brandMediaBootstrap) {
@@ -793,10 +1001,8 @@ export function bindEmployeePluginCarrier(
                 assertOpening();
               }
             }
-            // A directory read authorizes the open. Scoped caching also
-            // needs the module's live withdrawal observer.
-            const queries = registration.observeGrant
-              ? owner.openQueries?.(selection, grant, signal)
+            const queries = queryLease
+              ? owner.openQueries?.(selection, grant, queryLease.abort.signal)
               : undefined;
             queries?.scope.signal.throwIfAborted();
             queries?.scope.signal.addEventListener('abort', interrupt, {
@@ -866,8 +1072,10 @@ export function bindEmployeePluginCarrier(
                       !current() ||
                       (error instanceof Error &&
                         error.name === 'EmployeePluginUnavailableError')
-                    )
+                    ) {
+                      revokeGrantLease(moduleId);
                       exit(use, true);
+                    }
                     throw error;
                   }
                 },

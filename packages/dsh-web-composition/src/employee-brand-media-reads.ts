@@ -32,6 +32,9 @@ export type BrandMediaMonth = Omit<
   'complete'
 >;
 export type BrandMediaReadGroup = 'context' | View['view'];
+export const brandMediaListStaleTimeMs = 15_000;
+
+export const deniedArticleGroups = ['article', 'articles', 'calendar'] as const;
 export const brandMediaReadGroups = [
   'context',
   'calendar',
@@ -104,6 +107,51 @@ function viewParams(input: View): ResourceParams {
   }
 }
 
+export function brandMediaAuthorityParams(
+  grant: EmployeePluginWriteTarget['grant'],
+): ResourceParams {
+  return [
+    grant.release.digest,
+    grant.employee?.versionId ?? null,
+    grant.employee?.revision ?? null,
+  ];
+}
+
+export async function prefetchBrandMediaReads(
+  client: Client,
+  target: EmployeePluginWriteTarget,
+  queries: WorkbenchQueryScope,
+  signal: AbortSignal,
+) {
+  const active = AbortSignal.any([target.signal, queries.signal, signal]);
+  if (active.aborted) return;
+  const authority = brandMediaAuthorityParams(target.grant);
+  const initialCalendar = brandMediaInitialCalendar();
+  await Promise.all([
+    queries
+      .prefetch({
+        resource: 'brand-media.context',
+        params: [...authority],
+        staleTime: Infinity,
+        read: (readSignal) => client.context(readSignal),
+      })
+      .catch(() => {}),
+    queries
+      .prefetch({
+        resource: 'brand-media.calendar',
+        params: [...authority, initialCalendar.month, initialCalendar.timezone],
+        staleTime: brandMediaListStaleTimeMs,
+        read: (readSignal) =>
+          client.read({ view: 'calendar', ...initialCalendar }, readSignal),
+      })
+      .catch(() => {}),
+  ]);
+}
+
+// The same opening can mount multiple readers. A cache hit or a write also
+// consumes its snapshot, even when TanStack never calls the query function.
+const consumedCalendars = new WeakSet<BrandMediaOpeningSeed>();
+
 export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
   const { grant, queries, brandMediaBootstrap } = panel;
   const calendar = brandMediaBootstrap?.calendar;
@@ -120,14 +168,9 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
     }
   >();
   const uncachedReads = new Map<string, AbortController>();
-  const authority = [
-    grant.release.digest,
-    grant.employee?.versionId ?? null,
-    grant.employee?.revision ?? null,
-  ];
+  const authority = brandMediaAuthorityParams(grant);
   let first: Promise<BrandMediaWorkspaceBootstrapResult> | undefined;
   let contextSeed = Boolean(brandMediaBootstrap);
-  let calendarSeed = Boolean(brandMediaBootstrap);
   signal.addEventListener(
     'abort',
     () => {
@@ -174,8 +217,15 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
     const value = await queries.fetch({
       resource: name,
       params,
-      // The module feed covers grants. Record reads also check live source ACLs.
-      staleTime: group === 'context' ? Infinity : 0,
+      // List views (calendar/topics/articles) use 15s SWR strictly bound to
+      // the live grant and brandMediaReadAuthority(); article detail rechecks
+      // per-record ACLs live.
+      staleTime:
+        group === 'context'
+          ? Infinity
+          : group === 'article'
+            ? 0
+            : brandMediaListStaleTimeMs,
       read,
     });
     active.throwIfAborted();
@@ -191,20 +241,34 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
       });
     },
     read(input: View, reader: AbortSignal) {
-      return fetch(input.view, viewParams(input), reader, async (active) => {
-        if (
-          calendarSeed &&
-          calendar &&
-          input.view === 'calendar' &&
-          input.month === calendar.month &&
-          input.timezone === calendar.timezone
-        ) {
-          calendarSeed = false;
+      const args = viewParams(input);
+      const opening =
+        brandMediaBootstrap &&
+        calendar &&
+        input.view === 'calendar' &&
+        input.month === calendar.month &&
+        input.timezone === calendar.timezone &&
+        !signal.aborted &&
+        !reader.aborted &&
+        !consumedCalendars.has(brandMediaBootstrap);
+      if (opening) {
+        consumedCalendars.add(brandMediaBootstrap);
+        // The full read after grant confirmation supersedes even an in-flight
+        // hover. Rotate just this key before fetching, with no async setData.
+        if (queries && panel.brandMediaOpeningMonth)
+          void queries.evict('brand-media.calendar', ...authority, ...args);
+      }
+      return fetch(input.view, args, reader, async (active) => {
+        if (opening) {
           if (panel.brandMediaOpeningMonth) return panel.brandMediaOpeningMonth;
-          const {
-            calendar: { complete, ...result },
-          } = await initial();
-          if (complete && !result.items.length) return result;
+          if (
+            !queries?.getData('brand-media.calendar', ...authority, ...args)
+          ) {
+            const {
+              calendar: { complete, ...result },
+            } = await initial();
+            if (complete && !result.items.length) return result;
+          }
         }
         return client.read(input, active);
       });
@@ -214,8 +278,24 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
       articleIds?: ReadonlySet<string>,
     ) {
       if (groups.includes('context')) contextSeed = false;
-      if (groups.includes('calendar')) calendarSeed = false;
       if (signal.aborted) return;
+      if (brandMediaBootstrap && groups.includes('calendar'))
+        consumedCalendars.add(brandMediaBootstrap);
+      // Prefetched months and lists from previous mounts need not be in
+      // this reader's local index. Retire all derived keys for this grant.
+      // AI completion may arrive on the calendar before this visit reads topics.
+      const derived = new Set<BrandMediaReadGroup>(
+        groups.filter(
+          (group) =>
+            group === 'calendar' || group === 'articles' || group === 'topics',
+        ),
+      );
+      if (queries)
+        for (const group of derived)
+          queries.evictResource('brand-media.' + group, {
+            predicate: (params) =>
+              authority.every((value, index) => params[index] === value),
+          });
       const retire: Promise<void>[] = [];
       for (const [key, { group, name, params, articleId }] of resourceKeys) {
         if (
@@ -224,8 +304,10 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
         )
           continue;
         resourceKeys.delete(key);
-        if (queries) retire.push(queries.invalidate(name, ...params));
-        else {
+        if (queries) {
+          if (!derived.has(group))
+            retire.push(queries.invalidate(name, ...params));
+        } else {
           uncachedReads.get(key)?.abort();
           uncachedReads.delete(key);
         }

@@ -1,9 +1,8 @@
 'use client';
 
 import type { DEntryTaskQueueAttachmentSummary } from '@allrice/contracts';
-import { Button as WorkbenchButton, StatusNotice } from '@allrice/ui/workbench';
+import { Button, IconButton, StatusNotice } from '@allrice/ui/workbench';
 import {
-  Button,
   FileTypeIcon,
   IconCheckOutlineRegular,
   IconChevronDownOutlineRegular,
@@ -223,7 +222,7 @@ export function NativeTaskQueueStatus({
     text: string;
   } | null>(null);
   const listId = useId();
-  const editButtons = useRef(new Map<string, HTMLButtonElement>());
+  const editButtons = useRef(new Map<string, HTMLElement>());
   const restoreFocusId = useRef<string | null>(null);
 
   const activeEdit =
@@ -338,14 +337,15 @@ export function NativeTaskQueueStatus({
               <span>
                 {queue.retrying ? '正在读取任务队列…' : '任务队列读取失败'}
               </span>
-              <WorkbenchButton
+              <Button
                 variant="ghost"
+                size="sm"
                 loading={queue.retrying}
                 disabled={writing}
                 onClick={() => void queue.retryRead()}
               >
                 重试
-              </WorkbenchButton>
+              </Button>
             </StatusNotice>
           )}
           {showError && queue.error && (
@@ -526,8 +526,8 @@ export function NativeTaskQueueStatus({
                                 side="bottom"
                                 delayMs={500}
                               >
-                                <Button
-                                  size="sm"
+                                <IconButton
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -540,7 +540,7 @@ export function NativeTaskQueueStatus({
                                   onClick={() => void saveEdit()}
                                 >
                                   <IconCheckOutlineRegular size={14} />
-                                </Button>
+                                </IconButton>
                               </Tooltip>
                               <Tooltip
                                 portal
@@ -548,8 +548,8 @@ export function NativeTaskQueueStatus({
                                 side="bottom"
                                 delayMs={500}
                               >
-                                <Button
-                                  size="sm"
+                                <IconButton
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -558,7 +558,7 @@ export function NativeTaskQueueStatus({
                                   onClick={() => cancelEdit(task.id)}
                                 >
                                   <IconCloseOutlineRegular size={14} />
-                                </Button>
+                                </IconButton>
                               </Tooltip>
                             </>
                           ) : isSchedule ? (
@@ -568,8 +568,8 @@ export function NativeTaskQueueStatus({
                               side="bottom"
                               delayMs={500}
                             >
-                              <Button
-                                size="sm"
+                              <IconButton
+                                size="xs"
                                 variant="ghost"
                                 type="button"
                                 className={styles.action}
@@ -579,12 +579,12 @@ export function NativeTaskQueueStatus({
                                 onClick={() => void queue.cancel(task.id)}
                               >
                                 <IconTrashOutlineRegular size={14} />
-                              </Button>
+                              </IconButton>
                             </Tooltip>
                           ) : isSteeringRow ? (
                             <>
-                              <Button
-                                size="sm"
+                              <IconButton
+                                size="xs"
                                 variant="ghost"
                                 type="button"
                                 className={styles.action}
@@ -593,9 +593,9 @@ export function NativeTaskQueueStatus({
                                 disabled
                               >
                                 <IconEditOutlineRegular size={14} />
-                              </Button>
-                              <Button
-                                size="sm"
+                              </IconButton>
+                              <IconButton
+                                size="xs"
                                 variant="ghost"
                                 type="button"
                                 className={styles.action}
@@ -604,9 +604,9 @@ export function NativeTaskQueueStatus({
                                 disabled
                               >
                                 <IconTrashOutlineRegular size={14} />
-                              </Button>
-                              <Button
-                                size="sm"
+                              </IconButton>
+                              <IconButton
+                                size="xs"
                                 variant="ghost"
                                 type="button"
                                 className={styles.action}
@@ -616,7 +616,7 @@ export function NativeTaskQueueStatus({
                                 disabled
                               >
                                 <IconSendOutlineRegular size={14} />
-                              </Button>
+                              </IconButton>
                             </>
                           ) : (
                             <>
@@ -627,13 +627,13 @@ export function NativeTaskQueueStatus({
                                 delayMs={500}
                                 disabled={editableText === undefined}
                               >
-                                <Button
+                                <IconButton
                                   ref={(node) => {
                                     if (node)
                                       editButtons.current.set(task.id, node);
                                     else editButtons.current.delete(task.id);
                                   }}
-                                  size="sm"
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -652,7 +652,7 @@ export function NativeTaskQueueStatus({
                                   }}
                                 >
                                   <IconEditOutlineRegular size={14} />
-                                </Button>
+                                </IconButton>
                               </Tooltip>
                               <Tooltip
                                 portal
@@ -660,8 +660,8 @@ export function NativeTaskQueueStatus({
                                 side="bottom"
                                 delayMs={500}
                               >
-                                <Button
-                                  size="sm"
+                                <IconButton
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -671,7 +671,7 @@ export function NativeTaskQueueStatus({
                                   onClick={() => void queue.cancel(task.id)}
                                 >
                                   <IconTrashOutlineRegular size={14} />
-                                </Button>
+                                </IconButton>
                               </Tooltip>
                               <Tooltip
                                 portal
@@ -680,8 +680,8 @@ export function NativeTaskQueueStatus({
                                 delayMs={500}
                                 disabled={!canSteerRow}
                               >
-                                <Button
-                                  size="sm"
+                                <IconButton
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -695,7 +695,7 @@ export function NativeTaskQueueStatus({
                                   onClick={() => void queue.steer(task.id)}
                                 >
                                   <IconSendOutlineRegular size={14} />
-                                </Button>
+                                </IconButton>
                               </Tooltip>
                             </>
                           )}
@@ -733,8 +733,8 @@ export function NativeTaskQueueStatus({
                     </span>
                     {queueMutable && (
                       <div className={styles.actions}>
-                        <Button
-                          size="sm"
+                        <IconButton
+                          size="xs"
                           variant="ghost"
                           type="button"
                           className={styles.action}
@@ -743,9 +743,9 @@ export function NativeTaskQueueStatus({
                           disabled
                         >
                           <IconEditOutlineRegular size={14} />
-                        </Button>
-                        <Button
-                          size="sm"
+                        </IconButton>
+                        <IconButton
+                          size="xs"
                           variant="ghost"
                           type="button"
                           className={styles.action}
@@ -754,9 +754,9 @@ export function NativeTaskQueueStatus({
                           disabled
                         >
                           <IconTrashOutlineRegular size={14} />
-                        </Button>
-                        <Button
-                          size="sm"
+                        </IconButton>
+                        <IconButton
+                          size="xs"
                           variant="ghost"
                           type="button"
                           className={styles.action}
@@ -765,7 +765,7 @@ export function NativeTaskQueueStatus({
                           disabled
                         >
                           <IconSendOutlineRegular size={14} />
-                        </Button>
+                        </IconButton>
                       </div>
                     )}
                   </li>

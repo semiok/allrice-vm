@@ -85,6 +85,7 @@ export interface EmployeeSidebarPort {
   createEmployee: (() => void) | PersonalCreation;
   openArchive?: () => void;
   vocationalSkillsPanel?: Parameters<Context['layout']['selectPanel']>[0];
+  prefetchVocationalSkills?: () => void;
   EmployeePlugins?: ComponentType<{
     workspaceId: string;
     employeeInstanceId: string;
@@ -249,6 +250,7 @@ export function EmployeeSidebar({
         }}
         automationsActive={panel.activePanelId === 'schedules'}
         onOpenVocationalSkills={openManagement}
+        onPrefetchVocationalSkills={port.prefetchVocationalSkills}
         vocationalSkillsActive={
           panel.activePanelId === port.vocationalSkillsPanel
         }

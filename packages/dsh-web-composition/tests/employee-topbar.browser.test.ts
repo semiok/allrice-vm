@@ -206,7 +206,7 @@ suite('installed employee topbar and native Start', () => {
       ),
     );
   }, 180_000);
-  beforeEach(async () => {
+  beforeEach(async ({ task }) => {
     context = await browser.newContext({
       viewport: { width: 1440, height: 1000 },
       deviceScaleFactor: 1,
@@ -232,6 +232,10 @@ suite('installed employee topbar and native Start', () => {
             : undefined,
       });
     }, panelsClock);
+    if (task.name.includes('pending native history'))
+      await context.addInitScript(() => {
+        window.__holdNativeHistory = true;
+      });
     page = await context.newPage();
     page.setDefaultTimeout(15_000);
     page.on('pageerror', (error) => runtimeErrors.push(error.message));
@@ -540,6 +544,543 @@ suite('installed employee topbar and native Start', () => {
         document.querySelector('[data-sticky-scroll-probe]')?.remove();
       });
     }
+  });
+
+  for (const theme of ['light', 'dark'] as const) {
+    it(`pins composer above shrunk iOS visualViewport without outer scroll at 390x844 ${theme}`, async () => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await command('setTheme', theme);
+      await settle(page);
+      await command('renameSession', shortTitle);
+
+      const metrics = await page.evaluate(async () => {
+        const vv = window.visualViewport;
+        if (!vv) return null;
+        const origHeight = Object.getOwnPropertyDescriptor(
+          Object.getPrototypeOf(vv),
+          'height',
+        );
+        const origOffsetTop = Object.getOwnPropertyDescriptor(
+          Object.getPrototypeOf(vv),
+          'offsetTop',
+        );
+        let mockHeight = 500;
+        let mockOffsetTop = 44;
+        Object.defineProperty(vv, 'height', {
+          configurable: true,
+          get: () => mockHeight,
+        });
+        Object.defineProperty(vv, 'offsetTop', {
+          configurable: true,
+          get: () => mockOffsetTop,
+        });
+        try {
+          const scroller = document.querySelector<HTMLElement>(
+            '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+          );
+          const seat = scroller?.querySelector<HTMLElement>(
+            '[data-composer-seat]',
+          );
+          const root = scroller?.closest<HTMLElement>('#app, #root');
+          if (!scroller || !seat || !root)
+            throw Error('Missing active DSH viewport');
+          const input = seat.querySelector<HTMLElement>(
+            'textarea, [contenteditable]:not([contenteditable="false"])',
+          );
+          if (!input) throw Error('Missing native composer');
+          input.focus();
+          const measure = async (height: number, offset: number) => {
+            mockHeight = height;
+            mockOffsetTop = offset;
+            vv.dispatchEvent(new Event('resize'));
+            vv.dispatchEvent(new Event('scroll'));
+            await new Promise<void>((r) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => r())),
+            );
+            const app = root.getBoundingClientRect();
+            const seatBox = seat.getBoundingClientRect();
+            const field = input.getBoundingClientRect();
+            return {
+              focused: document.activeElement === input,
+              width: field.width,
+              height: field.height,
+              seatHeight: seatBox.height,
+              appDelta: app.top - offset,
+              heightDelta: app.height - height,
+              bottomDelta: seatBox.bottom - (offset + height),
+              inputTop: field.top - offset,
+              inputBottom: field.bottom - offset - height,
+              scroll: window.scrollY,
+            };
+          };
+          vv.dispatchEvent(new Event('resize'));
+          vv.dispatchEvent(new Event('scroll'));
+          await new Promise<void>((r) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => r())),
+          );
+          const cssVar = document.documentElement.style.getPropertyValue(
+            '--ar-viewport-height',
+          );
+          const appRect = root.getBoundingClientRect();
+          const seatRect = seat.getBoundingClientRect();
+          const whileOpen = {
+            cssVar,
+            appHeight: Math.round(appRect.height),
+            seatTop: Math.round(seatRect.top),
+            seatBottom: Math.round(seatRect.bottom - vv.offsetTop),
+            windowScrollY: Math.round(window.scrollY),
+            scrollerOverflowY: getComputedStyle(scroller).overflowY,
+          };
+
+          const candidateBar = [
+            await measure(500, 44),
+            await measure(451.5, 62.25),
+            await measure(500, 44),
+          ];
+          await measure(500, window.innerHeight);
+          const overscrollTop =
+            document.documentElement.style.getPropertyValue(
+              '--ar-viewport-top',
+            );
+          // Pinch-zoom (scale > 1) must NOT clamp --ar-viewport-height or lock shrunk mode.
+          const origScale = Object.getOwnPropertyDescriptor(
+            Object.getPrototypeOf(vv),
+            'scale',
+          );
+          let mockScale = 1.5;
+          Object.defineProperty(vv, 'scale', {
+            configurable: true,
+            get: () => mockScale,
+          });
+          let whilePinchZoomed: { cssVar: string; shrunk: boolean };
+          try {
+            mockHeight = 500;
+            mockOffsetTop = 100;
+            vv.dispatchEvent(new Event('resize'));
+            await new Promise<void>((r) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => r())),
+            );
+            whilePinchZoomed = {
+              cssVar: document.documentElement.style.getPropertyValue(
+                '--ar-viewport-height',
+              ),
+              shrunk: 'arViewportShrunk' in document.documentElement.dataset,
+            };
+          } finally {
+            mockScale = 1;
+            if (origScale) Object.defineProperty(vv, 'scale', origScale);
+            else delete (vv as unknown as Record<string, unknown>).scale;
+          }
+
+          // Close keyboard -> viewport restores cleanly.
+          input.blur();
+          mockHeight = window.innerHeight;
+          mockOffsetTop = 0;
+          vv.dispatchEvent(new Event('resize'));
+          await new Promise<void>((r) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => r())),
+          );
+          const restoredVar = document.documentElement.style.getPropertyValue(
+            '--ar-viewport-height',
+          );
+          return {
+            whileOpen,
+            overscrollTop,
+            whilePinchZoomed,
+            restoredVar,
+            candidateBar,
+            closed: await measure(window.innerHeight, 0),
+            restoredTop:
+              document.documentElement.style.getPropertyValue(
+                '--ar-viewport-top',
+              ),
+          };
+        } finally {
+          if (origHeight) Object.defineProperty(vv, 'height', origHeight);
+          else delete (vv as unknown as Record<string, unknown>).height;
+          if (origOffsetTop)
+            Object.defineProperty(vv, 'offsetTop', origOffsetTop);
+          else delete (vv as unknown as Record<string, unknown>).offsetTop;
+          vv.dispatchEvent(new Event('resize'));
+        }
+      });
+
+      expect(metrics).not.toBeNull();
+      expect(metrics!.overscrollTop).toBe('344px');
+      expect(metrics!.whileOpen.cssVar).toBe('500px');
+      expect(metrics!.whileOpen.appHeight).toBe(500);
+      expect(metrics!.whileOpen.windowScrollY).toBe(0);
+      expect(metrics!.whileOpen.seatTop).toBeGreaterThanOrEqual(0);
+      expect(metrics!.whileOpen.seatBottom).toBeLessThanOrEqual(501);
+      expect(metrics!.whileOpen.scrollerOverflowY).toBe('auto');
+      expect(metrics!.whilePinchZoomed).toEqual({ cssVar: '', shrunk: false });
+      expect(metrics!.restoredVar).toBe('');
+      expect(metrics!.restoredTop).toBe('');
+      expect(metrics!.closed.focused).toBe(false);
+      const inputInset = metrics!.closed.inputBottom;
+      for (const sample of metrics!.candidateBar) {
+        expect(sample.focused).toBe(true);
+        // Keep the native composer's own padding, with no keyboard-sized gap.
+        expect(Math.abs(sample.inputBottom - inputInset)).toBeLessThanOrEqual(
+          0.5,
+        );
+      }
+      for (const sample of [...metrics!.candidateBar, metrics!.closed]) {
+        expect(sample.width).toBeGreaterThan(0);
+        expect(sample.height).toBeGreaterThan(0);
+        expect(sample.seatHeight).toBeGreaterThan(0);
+        expect(Math.abs(sample.appDelta)).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(sample.heightDelta)).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(sample.bottomDelta)).toBeLessThanOrEqual(0.5);
+        expect(sample.inputTop).toBeGreaterThanOrEqual(0);
+        expect(sample.inputBottom).toBeLessThanOrEqual(0);
+        expect(sample.scroll).toBe(0);
+      }
+      expect(runtimeErrors).toEqual([]);
+    });
+  }
+
+  for (const viewport of [
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+  ]) {
+    for (const theme of ['light', 'dark'] as const) {
+      it(`shows centered floating scroll-to-bottom button in active conversation and scrolls back to bottom ${viewport.width}x${viewport.height} ${theme}`, async () => {
+        await page.setViewportSize(viewport);
+        await command('setTheme', theme);
+        await settle(page);
+        await command('renameSession', shortTitle);
+
+        const scrollBtn = page.getByRole('button', {
+          name: '回到底部',
+          exact: true,
+        });
+        try {
+          // Ensure active conversation has long scrollable content and starts at bottom.
+          const setup = await page.evaluate(async () => {
+            const content = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"]',
+            );
+            const scroller = content?.querySelector<HTMLElement>(
+              ':scope > [data-conversation-scroll]',
+            );
+            if (!content || !scroller) return null;
+            const priorPhase = content.getAttribute('data-content-phase');
+            const flow = scroller.querySelector<HTMLElement>(
+              '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])',
+            );
+            if (!flow) throw Error('Missing DSH flow');
+            const spacer = document.createElement('div');
+            spacer.dataset.scrollBottomProbe = '';
+            spacer.style.height = '2400px';
+            spacer.style.flexShrink = '0';
+            flow.append(spacer);
+            scroller.scrollTop = scroller.scrollHeight;
+            scroller.dispatchEvent(new Event('scroll'));
+            await new Promise<void>((r) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => r())),
+            );
+            return { priorPhase };
+          });
+          expect(setup).toEqual({ priorPhase: 'active' });
+          // Hidden when at bottom.
+          await scrollBtn.waitFor({ state: 'hidden' });
+          expect(await scrollBtn.isVisible()).toBe(false);
+
+          // DSH has stopped following even at a short distance from the tail.
+          await page.evaluate(() => {
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-content-phase="active"] > [data-conversation-scroll]',
+            )!;
+            scroller.scrollTop =
+              scroller.scrollHeight - scroller.clientHeight - 50;
+          });
+          await page
+            .locator(
+              '[data-content-phase="active"] > [data-conversation-scroll] button[aria-label="回到底部"]',
+            )
+            .waitFor({ state: 'attached' });
+          await scrollBtn.waitFor({ state: 'visible' });
+          await scrollBtn.click();
+          await scrollBtn.waitFor({ state: 'hidden' });
+
+          // Scroll farther up and verify placement above the composer.
+          await page.evaluate(async () => {
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+            )!;
+            scroller.scrollTop = 400;
+            scroller.dispatchEvent(new Event('scroll'));
+            await new Promise<void>((r) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => r())),
+            );
+          });
+          await scrollBtn.waitFor({ state: 'visible' });
+
+          const geometry = await page.evaluate(() => {
+            const btn = document.querySelector<HTMLElement>(
+              '[data-scroll-to-bottom]',
+            )!;
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+            )!;
+            const seat = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"] [data-composer-seat]',
+            )!;
+            const btnRect = btn.getBoundingClientRect();
+            const scrollRect = scroller.getBoundingClientRect();
+            const seatRect = seat.getBoundingClientRect();
+            const style = getComputedStyle(btn);
+            return {
+              width: Math.round(btnRect.width),
+              height: Math.round(btnRect.height),
+              centerDeltaX: Math.abs(
+                btnRect.left +
+                  btnRect.width / 2 -
+                  (scrollRect.left + scrollRect.width / 2),
+              ),
+              gapAboveSeat: Math.round(seatRect.top - btnRect.bottom),
+              bg: style.backgroundColor,
+              color: style.color,
+              borderRadius: parseFloat(style.borderTopLeftRadius),
+            };
+          });
+          expect(geometry.width).toBe(36);
+          expect(geometry.height).toBe(36);
+          expect(geometry.borderRadius).toBeGreaterThanOrEqual(18);
+          expect(geometry.centerDeltaX).toBeLessThanOrEqual(2);
+          expect(geometry.gapAboveSeat).toBeGreaterThanOrEqual(10);
+          expect(geometry.gapAboveSeat).toBeLessThanOrEqual(14);
+          expect(geometry.bg).not.toBe('rgba(0, 0, 0, 0)');
+          expect(geometry.color).not.toBe(geometry.bg);
+
+          await shot(`return-to-tail-${viewport.width}-${theme}`);
+          const nativeFlow = page.locator(
+            '[data-content-phase="active"] > [data-conversation-scroll] [data-chat-following-tail] [data-chat-flow]:has(> [data-scroll-bottom-probe])',
+          );
+          expect(await nativeFlow.count()).toBe(0);
+          const nativeAction = page.locator(
+            '[data-content-phase="active"] > [data-conversation-scroll] button[aria-label="回到底部"]',
+          );
+          await nativeAction.waitFor({ state: 'attached' });
+          // DSH owns the actual click, history cancellation and followTail.
+          await scrollBtn.click();
+          await scrollBtn.waitFor({ state: 'hidden' });
+          expect(await scrollBtn.isVisible()).toBe(false);
+          const distanceAfter = await page.evaluate(() => {
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+            )!;
+            return (
+              scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+            );
+          });
+          expect(distanceAfter).toBeLessThanOrEqual(40);
+          await nativeFlow.waitFor();
+          for (const chunk of [210, 370]) {
+            const previous = await nativeFlow.evaluate((flow, chunk) => {
+              const scroller = flow.closest('[data-conversation-scroll]')!;
+              const height = scroller.scrollHeight;
+              const row = flow.querySelector<HTMLElement>(
+                '[data-scroll-bottom-probe]',
+              )!;
+              row.append(document.createTextNode('流式追加'));
+              row.style.height = row.offsetHeight + chunk + 'px';
+              return height;
+            }, chunk);
+            await expect
+              .poll(() =>
+                nativeFlow.evaluate((flow) => {
+                  const scroller = flow.closest('[data-conversation-scroll]')!;
+                  return [
+                    scroller.scrollHeight,
+                    Math.abs(
+                      scroller.scrollHeight -
+                        scroller.scrollTop -
+                        scroller.clientHeight,
+                    ),
+                  ];
+                }),
+              )
+              .toEqual([previous + chunk, expect.closeTo(0, 0)]);
+            expect(await scrollBtn.isVisible()).toBe(false);
+          }
+          expect(runtimeErrors).toEqual([]);
+        } finally {
+          await page.evaluate(() => {
+            document.querySelector('[data-scroll-bottom-probe]')?.remove();
+          });
+        }
+      });
+    }
+  }
+
+  const mainContent = () =>
+    page.locator(`[data-conversation-session="${session}"]`);
+  const mainScroll = () =>
+    mainContent().locator(':scope > [data-conversation-scroll]');
+  const proxy = () => page.locator('[data-scroll-to-bottom]');
+  const nativeTail = (scroll: Locator) =>
+    scroll.locator('button[aria-label="回到底部"]');
+  async function scrollAway(scroll: Locator) {
+    const flow = scroll.locator(
+      '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])',
+    );
+    await flow.evaluate((node) => {
+      const spacer = document.createElement('div');
+      spacer.style.cssText = 'height:2600px;flex:none';
+      node.append(spacer);
+    });
+    await settle(page);
+    await scroll.evaluate((node) => {
+      node.scrollTop = 300;
+      node.dispatchEvent(new Event('scroll'));
+    });
+    await nativeTail(scroll).waitFor({ state: 'attached' });
+  }
+
+  it('keeps the embedded native tail independent of the main chat and hero', async () => {
+    await catalog().click();
+    await page
+      .getByRole('tree', { name: '子智能体会话' })
+      .getByRole('button', { name: /在侧边栏打开/ })
+      .click();
+    const side = right().locator(
+      '[data-sidebar-chat] [data-conversation-scroll]',
+    );
+    await side.getByText('请独立核对三条销售记录。', { exact: true }).waitFor();
+    await scrollAway(side);
+    await scrollAway(mainScroll());
+    await proxy().waitFor();
+    expect(await nativeTail(mainScroll()).isVisible()).toBe(false);
+    await reachable(nativeTail(side), '侧栏原生回底');
+    await proxy().click();
+    await mainScroll().locator('[data-chat-following-tail]').waitFor();
+    await proxy().waitFor({ state: 'hidden' });
+    expect(await side.locator('[data-chat-following-tail]').count()).toBe(0);
+
+    // Isolate the phase transition without closing the live child tab.
+    await mainContent().evaluate((node) =>
+      node.setAttribute('data-content-phase', 'hero'),
+    );
+    await settle(page);
+    expect(await proxy().isVisible()).toBe(false);
+    await nativeTail(side).click();
+    await side.locator('[data-chat-following-tail]').waitFor();
+    expect(runtimeErrors).toEqual([]);
+  });
+
+  it('rebinds the main native tail after conversation.view replaces the chat frame', async () => {
+    await command('addAlternateView');
+    const tabs = page.locator('[data-conversation-tabs]');
+    const alternate = tabs.getByRole('tab', { name: '测试视图' });
+    await alternate.waitFor();
+    await scrollAway(mainScroll());
+    await proxy().waitFor();
+    const previous = await nativeTail(mainScroll()).elementHandle();
+    const outlet = await mainScroll()
+      .locator('[data-slot="conversation.view"]')
+      .elementHandle();
+    await alternate.click();
+    await mainScroll().getByText('另一页内容', { exact: true }).waitFor();
+    expect(
+      await outlet.evaluate((node) => node.isConnected && node.textContent),
+    ).toBe('另一页内容');
+    await proxy().waitFor({ state: 'hidden' });
+    expect(
+      await previous.evaluate(
+        (node) => node.isConnected || node.hasAttribute('data-ar-tail-proxied'),
+      ),
+    ).toBe(false);
+    await tabs.getByRole('tab', { name: '对话', exact: true }).click();
+    await scrollAway(mainScroll());
+    await proxy().waitFor();
+    expect(
+      await page.getByRole('button', { name: '回到底部', exact: true }).count(),
+    ).toBe(1);
+    await proxy().click();
+    await mainScroll().locator('[data-chat-following-tail]').waitFor();
+    expect(runtimeErrors).toEqual([]);
+  });
+
+  it('leaves nested actions and the native tail without a usable composer anchor visible', async () => {
+    const scroll = mainScroll();
+    await scroll
+      .locator('[data-chat-flow]')
+      .first()
+      .evaluate((flow) => {
+        const group = document.createElement('div');
+        group.innerHTML =
+          '<div><div><div data-chat-flow></div></div></div><div><button type="button" aria-label="分组操作">分组操作</button></div>';
+        flow.append(group);
+      });
+    const nested = scroll.getByRole('button', { name: '分组操作' });
+    await scrollAway(scroll);
+    await proxy().waitFor();
+    expect(await nested.isVisible()).toBe(true);
+    expect(await nativeTail(scroll).isVisible()).toBe(false);
+    const seat = scroll.locator(':scope > [data-composer-seat]');
+    await seat.evaluate((node) => {
+      node.style.display = 'none';
+    });
+    await proxy().waitFor({ state: 'hidden' });
+    await nativeTail(scroll).waitFor();
+    await seat.evaluate((node) => {
+      node.style.removeProperty('display');
+    });
+    await proxy().waitFor();
+    await proxy().click();
+    await scroll.locator('[data-chat-following-tail]').waitFor();
+    expect(await nested.isVisible()).toBe(true);
+    expect(runtimeErrors).toEqual([]);
+  });
+
+  it('cancels pending native history before loadThrough settles and resumes tail following', async () => {
+    await command('renameSession', shortTitle);
+    const active = page.locator(
+      '[data-content-phase="active"] > [data-conversation-scroll]',
+    );
+    const flow = active.locator(
+      '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])',
+    );
+    await flow.waitFor();
+    await flow.evaluate((node) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'height:2600px;flex:none';
+      node.append(row);
+    });
+    await settle(page);
+    await active.evaluate((node) => {
+      node.scrollTop = 300;
+      node.dispatchEvent(new Event('scroll'));
+    });
+    const jump = page.getByRole('button', {
+      name: '加载并跳转到第 81 轮',
+      exact: true,
+    });
+    await jump.click();
+    await expect.poll(() => jump.getAttribute('aria-busy')).toBe('true');
+    expect(await command('historyPending')).toBe(true);
+    expect(await active.locator('[data-chat-following-tail]').count()).toBe(0);
+    expect(
+      await active.evaluate(
+        (node) => node.scrollHeight - node.scrollTop - node.clientHeight,
+      ),
+    ).toBeGreaterThan(0);
+    await page.locator('[data-scroll-to-bottom]').click();
+    await expect.poll(() => jump.getAttribute('aria-busy')).toBeNull();
+    expect(await command('historyPending')).toBe(true);
+    await active.locator('[data-chat-following-tail]').waitFor();
+    await command('finishHistory');
+    await settle(page);
+    expect(await command('historyPending')).toBe(false);
+    expect(await active.locator('[data-chat-following-tail]').count()).toBe(1);
+    expect(
+      await active.evaluate((node) =>
+        Math.abs(node.scrollHeight - node.scrollTop - node.clientHeight),
+      ),
+    ).toBeLessThanOrEqual(1);
+    expect(runtimeErrors).toEqual([]);
   });
 
   it('preserves the native catalog trailing arrow and opens the same read-only right child', async () => {

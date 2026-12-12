@@ -14,7 +14,7 @@ import {
   FIT_WIDTH,
   type ZoomPreference,
 } from './dsh-upstream/document/zoom/types';
-import styles from './workbench.module.css';
+import styles from './document-canvas.module.css';
 import {
   ImageBody,
   imageMediaType,

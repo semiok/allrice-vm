@@ -1,6 +1,12 @@
 import { Context } from '@deepseek-ai/cordis';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { createElement, useEffect } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  clearDeliverablesScopeOnDenial,
+  deliverablesQueryParams,
+  WORKBENCH_FILES_RESOURCE,
+} from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
 import {
   createEmployeePanelDataClient,
   EmployeePanelDataUnavailableError,
@@ -504,6 +510,103 @@ describe('data owner bound to existing public sidebar props', () => {
       expect(binding.signal.aborted).toBe(true);
     } finally {
       await ctx.fiber.dispose();
+    }
+  });
+
+  it('does not rejoin a pre-eviction in-flight listDeliverables promise after denial eviction', async () => {
+    const owner = syntheticPanelsOwner();
+    const docAuthority = new AbortController();
+    const doc = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'doc-no-share-pending',
+        organizationId: uid(1),
+        personId: panelsViewer,
+      },
+      docAuthority.signal,
+    );
+    const scope = doc.openWorkspaceScope(
+      { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+      docAuthority.signal,
+    );
+    const requests: Array<{
+      signal: AbortSignal;
+      resolve: (value: unknown) => void;
+    }> = [];
+    const raw = createEmployeePanelDataClient({
+      listDeliverables: (_input, reqSignal) =>
+        new Promise((resolve) => {
+          requests.push({ signal: reqSignal, resolve });
+        }),
+    });
+    const port = createEmployeePanelsDataPort(
+      owner.port,
+      () => raw,
+      owner.lifetime.signal,
+    );
+    try {
+      const client = port.dataClient(owner.sessionId);
+      const artifactParams = deliverablesQueryParams('artifact', '', '');
+      const firstRead = scope
+        .fetch({
+          resource: WORKBENCH_FILES_RESOURCE,
+          params: artifactParams,
+          staleTime: 30_000,
+          read: (reqSignal) =>
+            client.listDeliverables(
+              { workspaceId: panelsWorkspace, category: 'artifact', query: '' },
+              reqSignal,
+            ),
+        })
+        .catch(() => 'aborted');
+
+      expect(requests).toHaveLength(1);
+      expect(requests[0]!.signal.aborted).toBe(false);
+
+      // A denial on 'all' evicts the in-flight sibling 'artifact' query.
+      clearDeliverablesScopeOnDenial(scope, {
+        excludeListParams: deliverablesQueryParams('all', '', ''),
+      });
+      expect(requests[0]!.signal.aborted).toBe(true);
+
+      // A new read for 'artifact' MUST issue a fresh HTTP request, never rejoining request #1.
+      const secondRead = scope.fetch({
+        resource: WORKBENCH_FILES_RESOURCE,
+        params: artifactParams,
+        staleTime: 30_000,
+        read: (reqSignal) =>
+          client.listDeliverables(
+            { workspaceId: panelsWorkspace, category: 'artifact', query: '' },
+            reqSignal,
+          ),
+      });
+      expect(requests).toHaveLength(2);
+      expect(requests[1]!.signal.aborted).toBe(false);
+
+      // Late resolution of the pre-eviction promise with old files must NOT populate the new cache key.
+      const oldData = createSyntheticPanelsData().files;
+      requests[0]!.resolve(oldData);
+      await expect(firstRead).resolves.toBe('aborted');
+      expect(
+        scope.getData(WORKBENCH_FILES_RESOURCE, ...artifactParams),
+      ).toBeUndefined();
+
+      // Fresh post-eviction response commits cleanly as empty list.
+      const emptyData = {
+        ...oldData,
+        files: [],
+        quotableFileIds: [],
+      };
+      requests[1]!.resolve(emptyData);
+      await expect(secondRead).resolves.toMatchObject({ files: [] });
+      expect(
+        scope.getData<{ files: unknown[] }>(
+          WORKBENCH_FILES_RESOURCE,
+          ...artifactParams,
+        )?.files,
+      ).toEqual([]);
+    } finally {
+      doc.dispose();
+      owner.lifetime.abort();
     }
   });
 });

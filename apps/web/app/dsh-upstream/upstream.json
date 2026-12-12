@@ -55,9 +55,9 @@
     },
     {
       "source": "packages/client/ui-sidebar-right/src/client/shell/SidebarRight.module.css",
-      "target": "apps/web/app/chatflow/workbench.module.css",
+      "target": "apps/web/app/chatflow/workbench.module.css; apps/web/app/chatflow/document-canvas.module.css",
       "reuse": "Unmodified native SidebarRight visibility and host structure, native duration and easing, official DockLayout tabs and floating panes.",
-      "productChanges": "Keep the inherited dock opening offset on the panel parent so tab visibility changes never replay the entrance. Only docked hosts inherit translation; floating panes stay independent. Reduced motion remains supported."
+      "productChanges": "Keep the inherited dock opening offset on the panel parent so tab visibility changes never replay the entrance. Only docked hosts inherit translation; floating panes stay independent. Reduced motion remains supported. Live 4.2 document preview canvas rules are decoupled into document-canvas.module.css."
     },
     {
       "source": "packages/client/ui-chat/src/client/chat/TurnNavigator.tsx",

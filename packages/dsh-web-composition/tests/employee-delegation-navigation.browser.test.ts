@@ -343,13 +343,117 @@ async function assertTeamSidebar(
   await expect
     .poll(() => menu.evaluate((node) => document.activeElement === node))
     .toBe(true);
-  await trigger.press('Escape');
+  // Base UI protects the active IME composition. A subsequent ordinary
+  // Escape must still close and return focus to the trigger.
+  await menu.evaluate((node) => {
+    node.dispatchEvent(
+      new CompositionEvent('compositionstart', { bubbles: true }),
+    );
+    node.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'Escape',
+        code: 'Escape',
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
+  );
+  expect(await menu.isVisible()).toBe(true);
+  expect(await menu.evaluate((node) => document.activeElement === node)).toBe(
+    true,
+  );
+  await menu.evaluate((node) =>
+    node.dispatchEvent(
+      new CompositionEvent('compositionend', { bubbles: true }),
+    ),
+  );
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+  await page.keyboard.press('Escape');
   await menu.waitFor({ state: 'hidden' });
+  expect(
+    await trigger.evaluate((node) => node === document.activeElement),
+  ).toBe(true);
+
+  // Forward Tab past the last popup control must exit and dismiss the dialog
+  // rather than cycling back through the trigger focus guards.
+  await trigger.press('Enter');
+  await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
+  await menu.locator('button:not([disabled])').last().focus();
+  await page.keyboard.press('Tab');
+  await menu.waitFor({ state: 'hidden' });
+  expect(
+    await trigger.evaluate(
+      (node) =>
+        document.activeElement !== null &&
+        document.activeElement !== document.body &&
+        document.activeElement !== node,
+    ),
+  ).toBe(true);
+
+  // Backward Shift+Tab returns to the trigger first, then exits the dialog.
+  await trigger.focus();
+  await trigger.press('Enter');
+  await menu.waitFor();
+  await expect
+    .poll(() => menu.evaluate((node) => document.activeElement === node))
+    .toBe(true);
+  await page.keyboard.press('Shift+Tab');
+  await expect
+    .poll(() => trigger.evaluate((node) => node === document.activeElement))
+    .toBe(true);
+  await page.keyboard.press('Shift+Tab');
+  await menu.waitFor({ state: 'hidden' });
+  expect(
+    await trigger.evaluate(
+      (node) =>
+        document.activeElement !== null &&
+        document.activeElement !== document.body &&
+        document.activeElement !== node,
+    ),
+  ).toBe(true);
+
+  // Outside pointerdown (including secondary button) dismisses immediately before
+  // release, matching stock rc.2 TeamAction, while press-less synthetic clicks do not.
+  await trigger.click();
+  await menu.waitFor();
+  await leadEditor.evaluate((node) => {
+    node.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+  expect(await menu.isVisible()).toBe(true);
+  const editorBox = await leadEditor.boundingBox();
+  expect(editorBox).not.toBeNull();
+  await page.mouse.move(
+    editorBox!.x + editorBox!.width / 2,
+    editorBox!.y + editorBox!.height / 2,
+  );
+  await page.mouse.down({ button: 'right' });
+  try {
+    await menu.waitFor({ state: 'hidden' });
+  } finally {
+    await page.mouse.up({ button: 'right' });
+  }
   // The stock hover gesture is available while the trigger label fits.
   // With the right panel open the native compact icon is click-only.
+  await leadEditor.focus();
   await trigger.hover();
   await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
+  expect(
+    await leadEditor.evaluate((node) => node === document.activeElement),
+  ).toBe(true);
   await trigger.click();
+  await expect
+    .poll(() => menu.evaluate((node) => document.activeElement === node))
+    .toBe(true);
   await trigger.click();
   expect(await menu.isVisible()).toBe(true);
   expect(await trigger.locator('svg').count()).toBe(1);
@@ -898,6 +1002,25 @@ async function assertTeamRestored(
       // A simultaneous menu open must join the same authorized roster read.
       await trigger.click();
       await menu.getByText('正在加载团队…', { exact: true }).waitFor();
+      // Async composer focus moving away from the trigger while the dialog is
+      // open emits Base UI's non-guard focus-out; it must not dismiss the menu.
+      await trigger.focus();
+      await expect
+        .poll(() => trigger.evaluate((node) => node === document.activeElement))
+        .toBe(true);
+      await editor.evaluate((node) => (node as HTMLElement).focus());
+      await expect
+        .poll(() => editor.evaluate((node) => node === document.activeElement))
+        .toBe(true);
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => resolve()),
+          ),
+      );
+      expect(
+        await menu.getByText('正在加载团队…', { exact: true }).isVisible(),
+      ).toBe(true);
     } catch (cause) {
       await capture('first-restore-failure-1440-' + mode);
       throw Error(

@@ -1,3 +1,4 @@
+import { createWorkbenchQueryDocument } from '../../../../ui/src/workbench/query';
 import { useEffect } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type {
@@ -73,6 +74,9 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
     state: PanelsState = 'list',
     available = true,
     unknownCount = false;
+  // Cold hover only, after the last files tab has closed. The installed entry
+  // calls the scope's public prefetch method. No cross-bundle provider or hooks.
+  let coldDocument: ReturnType<typeof createWorkbenchQueryDocument> | undefined;
   let rejectReference = false;
   let mainMode: 'registered' | 'missing' | 'held' = 'registered';
   let releaseMain: ((key: MainPanelId | null) => void) | undefined;
@@ -126,6 +130,15 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
         );
         snapshots.set(id, {
           ...value,
+          ...(coldDocument && {
+            files: {
+              ...value.files,
+              queryScope: coldDocument.openWorkspaceScope(
+                { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+                coldDocument.signal,
+              ),
+            },
+          }),
           filesUnread: unknownCount ? null : value.filesUnread,
           ...(formal && {
             publicationManagement: {
@@ -267,7 +280,28 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
       </section>
     )),
   );
+  let releaseHistory: (() => void) | undefined;
+  let restoreHistory: (() => void) | undefined;
   const test = {
+    addAlternateView() {
+      ctx.slots.inject('conversation.view', () =>
+        ctx.slots.register(
+          {
+            name: 'conversation.view',
+            id: 'fixture-alternate',
+            label: () => '测试视图',
+          },
+          () => <div>另一页内容</div>,
+        ),
+      );
+    },
+    historyPending: () => !!releaseHistory,
+    finishHistory() {
+      if (!releaseHistory)
+        throw Error('Expected an in-flight native session.loadThrough');
+      releaseHistory();
+      releaseHistory = undefined;
+    },
     evidence: () => ({
       businessOwner: 'synthetic fixture only; no authenticated BFF/MCP',
       sessionId: ctx.sidebarRight.mounted.getSnapshot() ?? null,
@@ -339,8 +373,30 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
       revision++;
       refresh();
     },
+    openFilesTab() {
+      ctx.sidebarRight.openTab('allrice-employee-panels.files');
+    },
     switchScope() {
       revision++;
+      refresh();
+    },
+    coldFilesPrefetch() {
+      coldDocument = createWorkbenchQueryDocument(
+        {
+          documentGeneration: 'hover',
+          organizationId: formalOrganization,
+          personId: panelsViewer,
+        },
+        new AbortController().signal,
+      );
+      refresh();
+    },
+    denyWorkspace() {
+      coldDocument!.denyScope('workspace', { workspaceId: panelsWorkspace });
+    },
+    finishFilesPrefetch() {
+      coldDocument?.dispose();
+      coldDocument = undefined;
       refresh();
     },
     unknownFiles(value: boolean) {
@@ -389,6 +445,36 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
           source: 'workspaceOperation',
         });
         references.set(id, reference);
+        if (id === panelSessionA && window.__holdNativeHistory) {
+          // Supply only the public session projection and the delayed transport
+          // boundary. ChatView, its turn rail, navigation and scroll stores are real.
+          const session = reference.binding.session;
+          const projections = session.projections;
+          const original = projections.faceOf;
+          const load = session.loadThrough;
+          const outline = [
+            { turn: 81, seq: 1, prompt: '历史首轮' },
+            { turn: 82, seq: 2, prompt: '历史次轮' },
+          ];
+          const face = {
+            getSnapshot: () => outline,
+            subscribe: () => () => {},
+          };
+          projections.faceOf = (key) =>
+            key === 'turnOutline' ? face : original.call(projections, key);
+          session.loadThrough = (seq) => {
+            if (Number(seq) !== 1 || releaseHistory)
+              throw Error('Unexpected native history target');
+            return new Promise<void>((done) => {
+              releaseHistory = done;
+            });
+          };
+          restoreHistory = () => {
+            projections.faceOf = original;
+            session.loadThrough = load;
+            releaseHistory?.();
+          };
+        }
         void reference.ready.then(
           (binding) => {
             if (!stopped) bindings.set(id, binding);
@@ -406,6 +492,8 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
     open();
     return () => {
       stopped = true;
+      coldDocument?.dispose();
+      restoreHistory?.();
       stopSessions();
       stopWorkspaces();
       for (const reference of references.values()) reference.release();
@@ -421,6 +509,7 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
 export type PanelsIntegration = ReturnType<typeof installSyntheticPanelsOwner>;
 declare global {
   interface Window {
+    __holdNativeHistory?: boolean;
     __allricePanelsIntegration?: PanelsIntegration;
   }
 }

@@ -10,6 +10,7 @@ import {
   BrandContentError,
   DataAccessError,
   EmployeeInstanceError,
+  EmployeeWorkspaceAccessLost,
   getDatabase,
   IdentityError,
   ReferenceLibraryError,
@@ -46,20 +47,32 @@ export class EmployeePanelAccessLost extends DataAccessError {
   }
 }
 
+// Preserve the existing 409 precondition contract while distinguishing identity
+// loss from business conflicts (e.g. an outdated publication revision).
+class PanelViewerChanged extends ReferenceLibraryError {
+  constructor() {
+    super('request_conflict');
+  }
+}
+
 export function withEmployeePanelAccessLoss(
   response: Response,
   error: unknown,
 ) {
   const scope =
-    error instanceof EmployeePanelAccessLost
-      ? error.scope
-      : error instanceof IdentityError &&
-          error.code === 'tenant_context_invalid'
-        ? 'workspace'
-        : error instanceof EmployeeInstanceError &&
-            error.code === 'instance_archived'
-          ? 'employee'
-          : undefined;
+    error instanceof PanelViewerChanged ||
+    (error instanceof DataAccessError &&
+      error.code === 'authentication_required')
+      ? 'login'
+      : error instanceof EmployeePanelAccessLost
+        ? error.scope
+        : error instanceof IdentityError &&
+            error.code === 'tenant_context_invalid'
+          ? 'workspace'
+          : error instanceof EmployeeInstanceError &&
+              error.code === 'instance_archived'
+            ? 'employee'
+            : undefined;
   if (scope) response.headers.set('x-allrice-panel-access-loss', scope);
   return response;
 }
@@ -95,6 +108,8 @@ export async function qualifyEmployeePanel<T>(
     return await read();
   } catch (error) {
     if (error instanceof EmployeePanelAccessLost) throw error;
+    if (error instanceof EmployeeWorkspaceAccessLost)
+      throw new EmployeePanelAccessLost('workspace');
     if (
       (error instanceof DataAccessError &&
         (error.code === 'authorization_denied' ||
@@ -160,6 +175,9 @@ export async function authenticateEmployeePanelRequest(
   const expectedLogin = request.headers.get('x-allrice-expected-session-id');
   if (expectedLogin !== null && expectedLogin !== authenticated.sessionId)
     throw new EmployeePanelAccessLost('login');
+  const expectedViewer = request.headers.get('x-allrice-expected-viewer-id');
+  if (expectedViewer !== null && expectedViewer !== authenticated.actor.id)
+    throw new PanelViewerChanged();
   const params = new URL(request.url).searchParams;
   const selection = DEntrySelectionInputSchema.parse({
     workspaceId: params.get('workspaceId') ?? authenticated.workspaceId,
@@ -196,9 +214,6 @@ export async function requireEmployeePanelsContext(
     () => dependencies.authorize(context, selection),
     context,
   );
-  const expected = request.headers.get('x-allrice-expected-viewer-id');
-  if (expected !== null && expected !== context.actor.id)
-    throw new ReferenceLibraryError('request_conflict');
   function assertPortalCredential() {
     request.signal.throwIfAborted();
     // Legacy portals require a signed Cookie in addition to the database
@@ -210,25 +225,26 @@ export async function requireEmployeePanelsContext(
     tx: NonNullable<Parameters<typeof readContentPrincipal>[1]>,
   ) {
     assertPortalCredential();
-    if (!(await readContentPrincipal(context, tx))?.writable)
-      throw new DataAccessError('authorization_denied');
+    const principal = await readContentPrincipal(context, tx);
+    if (!principal) throw new EmployeePanelAccessLost('workspace');
+    // A read-only member still has access to the workspace and its files.
+    if (!principal.writable) throw new DataAccessError('authorization_denied');
     assertPortalCredential();
   }
   async function current(candidate: RequestContext, signal: AbortSignal) {
     signal.throwIfAborted();
     const authenticated = await readPanelLogin(request, dependencies);
-    if (authenticated)
-      requirePanelWorkspace(authenticated, selection.workspaceId);
-    const fresh = authenticated && {
+    if (
+      !authenticated ||
+      authenticated.actor.id !== context.actor.id ||
+      authenticated.sessionId !== context.sessionId
+    )
+      throw new EmployeePanelAccessLost('login');
+    requirePanelWorkspace(authenticated, selection.workspaceId);
+    const fresh = {
       ...authenticated,
       workspaceId: authenticated.workspaceId ?? selection.workspaceId,
     };
-    if (!fresh) throw new EmployeePanelAccessLost('login');
-    if (
-      fresh.sessionId !== context.sessionId ||
-      fresh.actor.id !== context.actor.id
-    )
-      throw new EmployeePanelAccessLost('login');
     if (
       fresh.organizationId !== context.organizationId ||
       fresh.workspaceId !== context.workspaceId
@@ -261,13 +277,24 @@ export async function requireEmployeePanelsContext(
     if (transaction) {
       // At the storage finalizer, the qualification and its writers must
       // share the same database transaction and hold the same rows.
-      const next = await dependencies.authorize(
-        candidate,
-        selection,
-        transaction,
-      );
+      const next = await dependencies
+        .authorize(candidate, selection, transaction)
+        .catch((cause: unknown) => {
+          // The locked principal read already established the denial boundary.
+          // Do not acquire another connection or re-read it after a failure.
+          if (cause instanceof EmployeePanelAccessLost) throw cause;
+          if (cause instanceof EmployeeWorkspaceAccessLost)
+            throw new EmployeePanelAccessLost('workspace');
+          if (
+            cause instanceof DataAccessError &&
+            (cause.code === 'authorization_denied' ||
+              cause.code === 'not_found')
+          )
+            throw new EmployeePanelAccessLost('employee', cause.code);
+          throw cause;
+        });
       if (!sameDEntryIdentity(identity, next))
-        throw new DataAccessError('authorization_denied');
+        throw new EmployeePanelAccessLost('employee');
       signal.throwIfAborted();
       return;
     }

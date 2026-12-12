@@ -197,6 +197,164 @@ suite(
       if (server) await new Promise<void>((done) => server.close(() => done()));
     });
 
+    it.each(['scoped', 'standalone'])(
+      'distinguishes native delivery denial from unarchived files across tabs (%s)',
+      async (mode) => {
+        const page = await browser.newPage();
+        const statuses = [403, 404, 401];
+        const requests: string[] = [];
+        let releaseMissing!: () => void;
+        const missing = new Promise<void>((resolve) => {
+          releaseMissing = resolve;
+        });
+        const denied = page.getByText('无权访问', { exact: true });
+        const unarchived = page.getByText('文件尚未归档到交付成果。', {
+          exact: true,
+        });
+        try {
+          await page.route('**/deliverables/native?*', async (route) => {
+            const status = statuses[requests.length]!;
+            requests.push(route.request().method());
+            if (status === 404) await missing;
+            await route.fulfill({
+              status,
+              headers: {
+                'x-allrice-panel-access-loss':
+                  status === 401 ? 'login' : 'item',
+              },
+              json: {},
+            });
+          });
+          await page.goto(origin + '/?nativeDelivery=' + mode + '#private.md');
+          await denied.waitFor();
+          expect(await unarchived.count()).toBe(0);
+          const cache = () =>
+            page.evaluate(() => window.__nativeDeliveryCache.snapshot());
+          if (mode === 'scoped') {
+            expect((await cache()).revision).toBeGreaterThan(0);
+            await page.evaluate(() => window.__nativeDeliveryCache.warm());
+          }
+          const before = mode === 'scoped' ? await cache() : undefined;
+          if (before)
+            expect(before).toMatchObject({
+              pending: true,
+              cached: true,
+              aborted: false,
+            });
+          await page.evaluate(() => {
+            location.hash = 'missing.md';
+          });
+          await page
+            .getByRole('status', { name: '正在读取交付成果…' })
+            .waitFor();
+          expect(await denied.count()).toBe(0);
+          releaseMissing();
+          await unarchived.waitFor();
+          expect(await denied.count()).toBe(0);
+          if (before) expect(await cache()).toEqual(before);
+          await page.evaluate(() => {
+            location.hash = 'expired.md';
+          });
+          await denied.waitFor();
+          expect(await unarchived.count()).toBe(0);
+          if (before)
+            expect(await cache()).toMatchObject({
+              pending: false,
+              cached: false,
+              aborted: true,
+            });
+          expect(requests).toEqual(['GET', 'GET', 'GET']);
+        } finally {
+          releaseMissing();
+          await page.close();
+        }
+      },
+    );
+
+    it('retires only an unavailable material selection and keeps that revision disabled across remounts', async () => {
+      const page = await browser.newPage();
+      const panel = root(page);
+      const row = panel.locator('article').filter({ hasText: firstFile });
+      const open = row.getByRole('button', { name: firstFile, exact: true });
+      const quote = row.getByRole('button', { name: '引用到对话' });
+      const menu = row.getByRole('button', { name: '资料选项 ' + firstFile });
+      const preview = () =>
+        page.evaluate(() => window.__panelDataFixture.hasMaterialPreview());
+      const loads = async () =>
+        (await evidence(page)).calls.filter(
+          (c) => c.method === 'queryMaterials',
+        ).length;
+      let selections = 0;
+      try {
+        await page.route('**/materials/revisions/*/selection?*', (route) => {
+          const status = [409, 500, 409][selections++]!;
+          return route.fulfill({
+            status,
+            json:
+              selections === 3
+                ? {
+                    error: {
+                      code: 'REFERENCE_SELECTION_UNAVAILABLE',
+                      message: 'lost',
+                      requestId: uid(800),
+                      retryable: false,
+                      referenceRevisionIds: [uid(200)],
+                    },
+                  }
+                : {},
+          });
+        });
+        await page.goto(origin + '/?httpSelection');
+        await page.evaluate(() =>
+          window.__panelDataFixture.openPublicationScope(false),
+        );
+        await open.click();
+        await expect.poll(preview).toBe(true);
+        await panel
+          .getByRole('button', { name: '‹ 企业资料', exact: true })
+          .click();
+        for (const status of [409, 500]) {
+          await quote.click();
+          await panel
+            .getByRole('alert')
+            .filter({ hasText: '(' + status + ')' })
+            .waitFor();
+          expect(await loads()).toBe(1);
+          expect(await preview()).toBe(true);
+          expect(await quote.isEnabled()).toBe(true);
+        }
+        await quote.click();
+        await panel
+          .getByRole('alert')
+          .filter({ hasText: '引用失败，文件可能被调整权限或移除' })
+          .waitFor();
+        const checkDenied = async () => {
+          await open.waitFor();
+          expect(await open.isDisabled()).toBe(true);
+          expect(await quote.isDisabled()).toBe(true);
+          expect(await menu.isDisabled()).toBe(true);
+          expect(
+            await panel
+              .getByRole('button', { name: '客户周报模板.docx', exact: true })
+              .isEnabled(),
+          ).toBe(true);
+          expect(await preview()).toBe(false);
+          expect(await loads()).toBe(2);
+        };
+        await checkDenied();
+        await page.evaluate(() => window.__panelDataFixture.setKind('files'));
+        await panel.getByRole('region', { name: '交付成果' }).waitFor();
+        await page.evaluate(() =>
+          window.__panelDataFixture.setKind('materials'),
+        );
+        await checkDenied();
+        expect(selections).toBe(3);
+        expect((await evidence(page)).used).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    });
+
     it.each(environments)(
       '$width/$theme: shares native detail controls and centers a held preview',
       async ({ width, theme }) => {
@@ -412,6 +570,146 @@ suite(
                 (call.input as { objectId?: string }).objectId,
             ),
           ).toHaveLength(2);
+        } finally {
+          await page.close();
+        }
+      },
+    );
+
+    it('shows a 404 from the publication download and clears the shared catalog', async () => {
+      const page = await browser.newPage();
+      const downloads: string[] = [];
+      page.on('download', (download) =>
+        downloads.push(download.suggestedFilename()),
+      );
+      try {
+        await page.goto(origin);
+        await page.evaluate(() =>
+          window.__panelDataFixture.openPublicationScope(true),
+        );
+        const row = root(page).getByRole('button', {
+          name: '资料选项 客户周报模板.docx',
+        });
+        await row.click();
+        await page.getByRole('menuitem', { name: '删除资料' }).click();
+        const dialog = page.getByRole('dialog', { name: '删除这份企业资料？' });
+        await page.evaluate(() => {
+          window.__panelDataFixture.withdrawOnMaterialRead('downloadMaterial');
+          window.__panelDataFixture.holdPreview('queryMaterials');
+        });
+        await dialog.getByRole('button', { name: '先下载' }).click();
+        await dialog
+          .getByRole('alert')
+          .filter({ hasText: '此资料版本已不可用。' })
+          .waitFor();
+        await dialog.getByRole('button', { name: '取消' }).click();
+        await dialog.waitFor({ state: 'hidden' });
+        expect(await row.count()).toBe(0);
+        await page.evaluate(() => window.__panelDataFixture.finishPreview());
+        await root(page).getByText('还没有企业资料', { exact: true }).waitFor();
+        expect(downloads).toEqual([]);
+        expect(
+          (await evidence(page)).calls.filter(
+            ({ method }) => method === 'downloadMaterial',
+          ),
+        ).toHaveLength(1);
+      } finally {
+        await page.close();
+      }
+    });
+
+    it.each(['standalone', 'hosted', '401'] as const)(
+      'retires an in-flight publication on access loss (%s)',
+      async (mode) => {
+        const page = await browser.newPage();
+        try {
+          await page.goto(origin);
+          await page.evaluate((mode) => {
+            const fixture = window.__panelDataFixture;
+            fixture.openPublicationScope(mode === 'hosted');
+            if (mode === '401') fixture.rejectNextPublication(401);
+            else fixture.holdPublication();
+            window.addEventListener('allrice:workbench-files-changed', () => {
+              document.documentElement.dataset.published = 'true';
+            });
+          }, mode);
+          const upload = root(page).getByRole('button', {
+            name: '上传',
+            exact: true,
+          });
+          await upload.click();
+          const dialog = page.getByRole('dialog', { name: '上传企业资料' });
+          await dialog.getByLabel('选择文件', { exact: true }).setInputFiles({
+            name: '原授权.txt',
+            mimeType: 'text/plain',
+            buffer: Buffer.from('original'),
+          });
+          const close = dialog.getByRole('button', {
+            name: '关闭',
+            exact: true,
+          });
+          await dialog
+            .getByRole('button', { name: '发布', exact: true })
+            .click();
+          if (mode !== '401') {
+            await page.waitForFunction(() =>
+              window.__panelDataFixture
+                .evidence()
+                .calls.some(({ method }) => method === 'publishUpload'),
+            );
+            expect(await close.isDisabled()).toBe(true);
+            await page.evaluate(() =>
+              window.__panelDataFixture.denyPublicationScope(),
+            );
+          }
+          if (mode !== 'hosted') {
+            await dialog
+              .getByRole('alert')
+              .filter({ hasText: '无权访问' })
+              .waitFor();
+            expect(await close.isEnabled()).toBe(true);
+            expect(await dialog.locator('[aria-busy="true"]').count()).toBe(0);
+            expect(
+              await dialog
+                .getByRole('button', { name: '发布', exact: true })
+                .isDisabled(),
+            ).toBe(true);
+            await close.click();
+          }
+          await dialog.waitFor({ state: 'hidden' });
+          await root(page).getByText('无权访问', { exact: true }).waitFor();
+          const writes = async () =>
+            (await evidence(page)).calls.filter(
+              ({ method }) => method === 'publishUpload',
+            );
+          expect(await writes()).toEqual([
+            expect.objectContaining({ aborted: true }),
+          ]);
+          if (mode === 'hosted') {
+            // Same panel identity, fresh authority. The revoked upload must not reopen.
+            await page.evaluate(() =>
+              window.__panelDataFixture.openPublicationScope(true),
+            );
+            await upload.waitFor();
+            expect(await dialog.count()).toBe(0);
+          }
+          await page.evaluate(() =>
+            window.__panelDataFixture.finishPublication(),
+          );
+          await page.evaluate(
+            () =>
+              new Promise<void>((done) => requestAnimationFrame(() => done())),
+          );
+          expect(
+            await page.locator('html').getAttribute('data-published'),
+          ).toBeNull();
+          expect(await writes()).toHaveLength(1);
+          if (mode === 'hosted') {
+            await upload.click();
+            await dialog.waitFor();
+            expect(await dialog.getByText('已选：原授权.txt').count()).toBe(0);
+            await close.click();
+          }
         } finally {
           await page.close();
         }
@@ -1340,7 +1638,7 @@ suite(
           ).toBe(uid(3));
           await screenshot('files-list');
           await root(page)
-            .getByRole('button', { name: '我的收藏', exact: true })
+            .getByRole('tab', { name: '我的收藏', exact: true })
             .click();
           await root(page)
             .getByText('销售复盘与行动清单.md', { exact: true })
@@ -1358,7 +1656,7 @@ suite(
           await screenshot('files-favorites');
 
           await root(page)
-            .getByRole('button', { name: '全部', exact: true })
+            .getByRole('tab', { name: '全部', exact: true })
             .click();
           await root(page)
             .getByRole('combobox', { name: '按员工筛选' })
@@ -1624,5 +1922,536 @@ suite(
           await context.close();
         }
       }, 120_000);
+
+    it('enforces Section 4.2 cache-revocation convergence across mounted files, preview, deep-link, download, hidden materials, and denied scopes', async () => {
+      const require = createRequire(import.meta.url);
+      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const built = await build({
+        absWorkingDir: process.cwd(),
+        entryPoints: [
+          'packages/dsh-web-composition/tests/fixtures/employee-panels/cache-convergence-page.tsx',
+        ],
+        bundle: true,
+        format: 'esm',
+        splitting: true,
+        platform: 'browser',
+        write: false,
+        outdir: '/unused-cache-convergence',
+        jsx: 'automatic',
+        loader: {
+          '.woff2': 'dataurl',
+          '.woff': 'dataurl',
+          '.ttf': 'dataurl',
+          '.svg': 'dataurl',
+        },
+        define: { 'process.env.NODE_ENV': '"production"' },
+      });
+      const assets = new Map<string, Uint8Array>(
+        built.outputFiles.map(
+          (file: { path: string; contents: Uint8Array }) => [
+            file.path.slice(file.path.lastIndexOf('/')),
+            file.contents,
+          ],
+        ),
+      );
+      const convServer = createServer((req, res) => {
+        const pathname = new URL(req.url!, 'http://127.0.0.1').pathname;
+        const asset = assets.get(pathname);
+        if (asset) {
+          res.writeHead(200, {
+            'Content-Type': pathname.endsWith('.css')
+              ? 'text/css'
+              : 'application/javascript',
+          });
+          res.end(asset);
+        } else {
+          res.writeHead(200, { 'Content-Type': 'text/html' });
+          res.end(
+            '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="/cache-convergence-page.css"></head><body><div id="root"></div><script type="module" src="/cache-convergence-page.js"></script></body></html>',
+          );
+        }
+      });
+      await new Promise<void>((done) =>
+        convServer.listen(0, '127.0.0.1', done),
+      );
+      const convOrigin = `http://127.0.0.1:${(convServer.address() as { port: number }).port}`;
+      const page = await browser.newPage({
+        viewport: { width: 1440, height: 900 },
+      });
+      const harness = page.getByRole('main', { name: '缓存收敛夹具' });
+      let hoverStatus = 403,
+        requests = 0;
+      await page.route(
+        '**/api/v1/d-entry/panels/*/deliverables?*',
+        async (route) => {
+          requests++;
+          await route.fulfill({
+            status: hoverStatus,
+            json: {},
+            headers: {
+              'x-allrice-panel-access-loss':
+                hoverStatus === 401 ? 'login' : 'item',
+            },
+          });
+        },
+      );
+      async function denyByHover(status = 403) {
+        hoverStatus = status;
+        const before = requests;
+        const revision = await page.evaluate(() =>
+          window.__convergenceFixture.revision(),
+        );
+        await page.mouse.move(0, 0);
+        await harness
+          .getByRole('button', { name: '交付成果', exact: true })
+          .hover();
+        await expect.poll(() => requests).toBe(before + 1);
+        await page.waitForFunction(
+          ({ revision, status }) =>
+            status === 401
+              ? window.__convergenceFixture.loginLost()
+              : window.__convergenceFixture.revision() > revision,
+          { revision, status },
+        );
+        await page.mouse.move(0, 0);
+      }
+      const settle = () =>
+        page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              ),
+            ),
+        );
+      try {
+        await page.goto(convOrigin + '/');
+        await page.waitForFunction(() => !!window.__convergenceFixture);
+
+        // 1. Mounted WorkbenchFilesPanel on 'artifact': sibling hover-prefetch 403 MUST immediately erase old rows (no keepPreviousData leak).
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await harness
+          .getByRole('tab', { name: '员工交付', exact: true })
+          .click();
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.holdList(true);
+        });
+        await denyByHover();
+        await expect
+          .poll(() => harness.getByText(firstFile, { exact: true }).count())
+          .toBe(0);
+
+        // 2. Mounted WorkbenchDeliverablePreview: sibling catalog denial while active=false MUST NOT re-seed initialDeliverable onto rotated key.
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.resetDoc();
+          f.setMode('preview');
+        });
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.setActive(false);
+          f.holdDeepLink(true);
+        });
+        await page.locator('main[data-active="false"]').waitFor();
+        await denyByHover();
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.hasDeliverableDetailCache(),
+          ),
+        ).toBe(false);
+        expect(
+          await harness.getByText(firstFile, { exact: true }).count(),
+        ).toBe(0);
+        await page.evaluate(() => window.__convergenceFixture.setActive(true));
+        await page.locator('main[data-active="true"]').waitFor();
+        expect(
+          await harness.getByText(firstFile, { exact: true }).count(),
+        ).toBe(0);
+
+        // 3. Mounted WorkbenchFilesPanel row download 403 clears warm list + detail cache.
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.resetDoc();
+          f.setMode('files');
+        });
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await page.evaluate(async () => {
+          const f = window.__convergenceFixture;
+          await f.seedDeliverableDetail();
+          f.rejectDownloadStatus(403);
+          f.holdList(true);
+        });
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.hasDeliverableDetailCache(),
+          ),
+        ).toBe(true);
+        await harness
+          .getByRole('button', { name: `文件选项 ${firstFile}`, exact: true })
+          .click();
+        await page.getByRole('menuitem', { name: '下载', exact: true }).click();
+        await harness
+          .getByRole('alert')
+          .filter({ hasText: '无权访问' })
+          .waitFor();
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              window.__convergenceFixture.hasDeliverableDetailCache(),
+            ),
+          )
+          .toBe(false);
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.hasDeliverableListCache('all'),
+          ),
+        ).toBe(false);
+
+        // A sibling's real HTTP denial wins even when the original transport returns valid bytes afterwards.
+        await page.goto(convOrigin + '/');
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        const downloads: string[] = [];
+        page.on('download', (download) =>
+          downloads.push(download.suggestedFilename()),
+        );
+        await page.evaluate(() => {
+          document.addEventListener(
+            'click',
+            (event) => {
+              if (
+                event.target instanceof HTMLAnchorElement &&
+                event.target.download
+              )
+                document.documentElement.dataset.saved = 'true';
+            },
+            true,
+          );
+          window.__convergenceFixture.hold('download');
+        });
+        await harness
+          .getByRole('button', { name: `文件选项 ${firstFile}`, exact: true })
+          .click();
+        await page.getByRole('menuitem', { name: '下载', exact: true }).click();
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('download'),
+        );
+        await denyByHover();
+        await page.evaluate(() =>
+          window.__convergenceFixture.resolve('download'),
+        );
+        await settle();
+        expect(
+          await page.locator('html').getAttribute('data-saved'),
+        ).toBeNull();
+        expect(downloads).toEqual([]);
+
+        await page.goto(
+          `${convOrigin}/?mode=idle&file=${uid(300)}&workspaceId=${uid(2)}`,
+        );
+        await harness.waitFor();
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.holdDeepLink(true);
+          f.holdList(true);
+          f.setMode('files');
+        });
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('deep'),
+        );
+        await denyByHover();
+        await page.evaluate(() =>
+          window.__convergenceFixture.resolveHeldDeepLink(),
+        );
+        await settle();
+        expect(
+          await page.evaluate(() => [
+            window.__convergenceFixture.openedCount(),
+            window.__convergenceFixture.hasDeliverableDetailCache(),
+            window.__convergenceFixture.loginLost(),
+          ]),
+        ).toEqual([0, false, false]);
+
+        // 4a. Mounted ?file= deep-link 403 clears warm list + detail cache and shows "无权访问".
+        await page.goto(
+          `${convOrigin}/?mode=idle&file=${uid(300)}&workspaceId=${uid(2)}`,
+        );
+        await page.waitForFunction(() => !!window.__convergenceFixture);
+        await page.evaluate(async () => {
+          const f = window.__convergenceFixture;
+          await f.seedDeliverableList();
+          await f.seedDeliverableDetail();
+          f.holdList(true);
+          f.rejectDeepLinkStatus(403);
+          f.setMode('files');
+        });
+        await harness.getByText('无权访问', { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.hasDeliverableDetailCache(),
+          ),
+        ).toBe(false);
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.hasDeliverableListCache('all'),
+          ),
+        ).toBe(false);
+
+        // 4b. Mounted ?file= deep-link mid-flight scope abort suppresses onOpen(file) even if transport resolves.
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.resetDoc();
+          f.holdList(true);
+          f.holdDeepLink(true);
+          f.setMode('files');
+        });
+        await expect
+          .poll(() =>
+            page.evaluate(() => window.__convergenceFixture.clientCallCount()),
+          )
+          .toBeGreaterThanOrEqual(2);
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.denyWorkspace();
+          f.resolveHeldDeepLink();
+        });
+        await harness.getByText('无权访问', { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() => window.__convergenceFixture.openedCount()),
+        ).toBe(0);
+
+        // 5. Hidden keep-alive EnterpriseMaterialsPanel receiving preview 403 MUST still purge warm catalog & clear selection.
+        await page.goto(convOrigin + '/?mode=idle');
+        await page.waitForFunction(() => !!window.__convergenceFixture);
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.resetDoc();
+          f.setMode('materials');
+        });
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.hasMaterialsListCache(),
+          ),
+        ).toBe(true);
+        await page.evaluate(() =>
+          window.__convergenceFixture.holdMaterialPreview(true),
+        );
+        await harness.getByText(firstFile, { exact: true }).click();
+        await harness
+          .getByRole('button', { name: '‹ 企业资料', exact: true })
+          .waitFor();
+        // Hide the keep-alive materials panel while previewMaterial is still in flight.
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.setActive(false);
+          f.holdMaterialsList(true);
+        });
+        await page.locator('main[data-active="false"]').waitFor();
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('preview'),
+        );
+        await page.evaluate(() =>
+          window.__convergenceFixture.rejectHeldMaterialPreview(403),
+        );
+        await expect
+          .poll(() =>
+            page.evaluate(() =>
+              window.__convergenceFixture.hasMaterialsListCache(),
+            ),
+          )
+          .toBe(false);
+        // Re-activating materials panel must not show stale detail or stale rows.
+        await page.evaluate(() => window.__convergenceFixture.setActive(true));
+        await page.locator('main[data-active="true"]').waitFor();
+        expect(
+          await harness
+            .getByRole('button', { name: '‹ 企业资料', exact: true })
+            .count(),
+        ).toBe(0);
+        expect(
+          await harness.getByText(firstFile, { exact: true }).count(),
+        ).toBe(0);
+
+        // Keep the quote mounted and active until the sibling preview has denied this revision.
+        await page.goto(convOrigin + '/?mode=materials');
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.holdMaterialPreview(true);
+          f.hold('quote');
+        });
+        await harness.getByText(firstFile, { exact: true }).click();
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('preview'),
+        );
+        await harness
+          .locator('footer')
+          .getByRole('button', { name: '引用到对话', exact: true })
+          .click();
+        await page.waitForFunction(() =>
+          window.__convergenceFixture.pending('quote'),
+        );
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.holdMaterialsList(true);
+          f.rejectHeldMaterialPreview(404);
+        });
+        await page.waitForFunction(
+          () => !window.__convergenceFixture.hasMaterialsListCache(),
+        );
+        await page.evaluate(() => window.__convergenceFixture.resolve('quote'));
+        await settle();
+        expect(
+          await page.evaluate(() => window.__convergenceFixture.delivered()),
+        ).toBe(0);
+
+        for (const status of [500, 503, 0, 403, 404]) {
+          await page.goto(convOrigin + '/?mode=idle');
+          await harness.waitFor();
+          await page.evaluate((status) => {
+            const f = window.__convergenceFixture;
+            f.previewFailure(status);
+            f.setMode('snapshot');
+          }, status);
+          const denied = status === 403 || status === 404;
+          const notice = denied
+            ? harness.getByText('无权访问', { exact: true })
+            : harness
+                .getByRole('alert')
+                .filter({ hasText: /^预览加载失败\s*重新加载$/ });
+          await notice.waitFor();
+          await settle();
+          expect(
+            await page.evaluate(() =>
+              window.__convergenceFixture.clientCallCount(),
+            ),
+          ).toBe(1);
+          const retry = harness.getByRole('button', {
+            name: '重新加载',
+            exact: true,
+          });
+          expect(await retry.count()).toBe(denied ? 0 : 1);
+          if (!denied) {
+            await page.evaluate(() =>
+              window.__convergenceFixture.previewFailure(null),
+            );
+            await retry.click();
+            await notice.waitFor({ state: 'detached' });
+            expect(await retry.count()).toBe(0);
+            // DSH renders plain text as a numbered CodeBlock. Verify the
+            // complete visible code, independent of syntax highlighting spans.
+            const text = harness.locator('[data-code-block-content] code');
+            await text.waitFor({ state: 'visible' });
+            expect(await text.textContent()).toBe('资料预览正文');
+            expect(
+              await page.evaluate(() =>
+                window.__convergenceFixture.clientCallCount(),
+              ),
+            ).toBe(2);
+          }
+        }
+        await page.goto(convOrigin + '/');
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        await denyByHover(401);
+        await harness.getByText('无权访问', { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() => window.__convergenceFixture.authStatuses()),
+        ).toEqual([401]);
+
+        // A real dialog options read must clear both live directories and
+        // must remain terminal when the component re-renders.
+        await page.goto(convOrigin + '/?mode=materials');
+        await harness.getByText(firstFile, { exact: true }).waitFor();
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.hasMaterialsListCache(),
+          ),
+        ).toBe(true);
+        let optionsReads = 0;
+        let releaseOptionsResponse!: () => void;
+        const optionsResponse = new Promise<void>((resolve) => {
+          releaseOptionsResponse = resolve;
+        });
+        await page.route(
+          '**/api/v1/d-entry/panels/*/materials/options?*',
+          async (route) => {
+            optionsReads++;
+            await optionsResponse;
+            await route.fulfill({
+              status: 401,
+              json: {},
+              headers: { 'x-allrice-panel-access-loss': 'login' },
+            });
+          },
+        );
+        await page.evaluate(async () => {
+          const f = window.__convergenceFixture;
+          await f.seedDeliverableDetail();
+          f.setMode('publication');
+        });
+        const dialog = page.getByRole('dialog', {
+          name: '添加为企业资料',
+          exact: true,
+        });
+        try {
+          await dialog.waitFor();
+          await expect.poll(() => optionsReads).toBe(1);
+        } finally {
+          releaseOptionsResponse();
+        }
+        await dialog
+          .getByRole('alert')
+          .filter({ hasText: '无权访问' })
+          .waitFor();
+        await settle();
+        expect(
+          await page.evaluate(() => {
+            const f = window.__convergenceFixture;
+            return [
+              f.loginLost(),
+              f.authStatuses(),
+              f.hasMaterialsListCache(),
+              f.hasDeliverableDetailCache(),
+              f.delivered(),
+            ];
+          }),
+        ).toEqual([true, [401], false, false, 0]);
+        expect(optionsReads).toBe(1);
+        await dialog.getByRole('button', { name: '关闭', exact: true }).click();
+
+        // 6. Explicitly denied queryScope renders "无权访问" directly in both real mounted panels with 0 reads.
+        await page.evaluate(() => {
+          const f = window.__convergenceFixture;
+          f.resetDoc();
+          f.setMode('denied-both');
+        });
+        const deniedFiles = harness.getByTestId('denied-files');
+        const deniedMaterials = harness.getByTestId('denied-materials');
+        await deniedFiles.getByText('无权访问', { exact: true }).waitFor();
+        await deniedMaterials.getByText('无权访问', { exact: true }).waitFor();
+        expect(
+          await deniedFiles
+            .getByText('还没有交付成果', { exact: true })
+            .count(),
+        ).toBe(0);
+        expect(
+          await deniedMaterials
+            .getByText('正在读取企业资料', { exact: true })
+            .count(),
+        ).toBe(0);
+        expect(
+          await page.evaluate(() =>
+            window.__convergenceFixture.clientCallCount(),
+          ),
+        ).toBe(0);
+      } finally {
+        await page.close();
+        convServer.closeAllConnections();
+        await new Promise<void>((done) => convServer.close(() => done()));
+      }
+    }, 60_000);
   },
 );

@@ -195,3 +195,31 @@ export function EmployeeAccountUnavailable({
     />
   );
 }
+
+export function EmployeeFirstConversationPrompt({
+  creating,
+  failed,
+  onCreate,
+}: {
+  creating: boolean;
+  failed: boolean;
+  onCreate(): void;
+}) {
+  return (
+    <main className={styles.status}>
+      <section>
+        <h1>开始与员工对话</h1>
+        <Button
+          variant="default"
+          type="button"
+          className={styles.action}
+          disabled={creating}
+          onClick={onCreate}
+        >
+          {creating ? '正在创建会话' : '新建会话'}
+        </Button>
+        {failed && <p role="alert">暂时无法创建会话，请重试。</p>}
+      </section>
+    </main>
+  );
+}

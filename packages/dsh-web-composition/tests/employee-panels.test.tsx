@@ -1,12 +1,16 @@
 // Unit-only synthetic UI controllers; no browser, DB, model or VM.
 import { Context } from '@deepseek-ai/cordis';
+import {
+  createDeniedWorkbenchQueryScope,
+  createWorkbenchQueryDocument,
+} from '@allrice/ui/workbench';
 import { ReferenceSelectionSchema } from '@allrice/contracts';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {
   PropsRenderSlots,
   PropsRuntime,
 } from '@deepseek-ai/dsh-client-ui-slots';
-import { createElement, type ReactElement } from 'react';
+import { act, createElement, type ReactElement } from 'react';
 import { readFile } from 'node:fs/promises';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -31,9 +35,24 @@ import {
 import type { EmployeePanelsReference } from '../src/employee-panels-port';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
+import { WorkbenchDeliverablePreview } from '../../../apps/web/app/chatflow/workspace-file-preview';
+import { ReferenceSnapshotPreview } from '../../../apps/web/app/chatflow/workbench-reference-preview';
+import { useEmployeePanelDownload } from '../../../apps/web/app/chatflow/use-employee-panel-data';
 import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
 import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { WorkbenchEntries } from '../../../apps/web/app/chatflow/workbench-modules';
+import { createLauncherMount } from './fixtures/employee-settings/launcher-mount';
+import {
+  deliverablesQueryParams,
+  ENTERPRISE_MATERIALS_RESOURCE,
+  MATERIAL_PREVIEW_RESOURCE,
+  materialsQueryParams,
+  previewLruForScope,
+  WORKBENCH_FILE_DETAIL_RESOURCE,
+  WORKBENCH_FILE_PREVIEW_RESOURCE,
+  WORKBENCH_FILES_RESOURCE,
+} from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
+import { createEmployeePanelDataClient } from '../../../apps/web/lib/chatflow/employee-panel-data';
 import css from '../src/employee-panels.module.css';
 import { nativeClientModule } from './native-client-module.mjs';
 import {
@@ -728,5 +747,293 @@ describe('right-drawer keep-alive hidden-tab zero side effects & red-dot sync (C
     );
     expect(entries).toContain('3 项新增');
     expect(entries).toContain('记忆，有待确认记忆');
+  });
+
+  it('clears sibling lists, detail, and preview caches when hover prefetch observes 403 denial', async () => {
+    const { ctx } = setup();
+    const owner = syntheticPanelsOwner();
+    const authority = new AbortController();
+    const doc = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'doc-prefetch-deny',
+        organizationId: '00000000-0000-4000-8000-000000000001',
+        personId: '00000000-0000-4000-8000-000000000003',
+      },
+      authority.signal,
+    );
+    try {
+      const filesScope = doc.openWorkspaceScope(
+        {
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          moduleId: 'workbench-files',
+        },
+        authority.signal,
+      );
+      const materialsScope = doc.openWorkspaceScope(
+        {
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          moduleId: 'enterprise-materials',
+        },
+        authority.signal,
+      );
+      const empId = '00000000-0000-4000-8000-000000000004';
+      const objId = '00000000-0000-4000-8000-000000000101';
+      const revId = '00000000-0000-4000-8000-000000000201';
+      await filesScope.setData(
+        WORKBENCH_FILES_RESOURCE,
+        { pages: [{ files: [{ objectId: objId }] }], pageParams: [null] },
+        ...deliverablesQueryParams('artifact', empId, ''),
+      );
+      await filesScope.setData(
+        WORKBENCH_FILE_DETAIL_RESOURCE,
+        { file: { objectId: objId } },
+        objId,
+      );
+      await previewLruForScope(filesScope).fetch({
+        resource: WORKBENCH_FILE_PREVIEW_RESOURCE,
+        params: [objId, 'secret.md', 'workbench'],
+        staleTime: 60_000,
+        read: async () => ({ kind: 'text', text: 'secret' }),
+      });
+      await materialsScope.setData(
+        ENTERPRISE_MATERIALS_RESOURCE,
+        {
+          pages: [{ references: [{ revisionId: revId }] }],
+          pageParams: [null],
+        },
+        ...materialsQueryParams('company', '', undefined),
+      );
+      await previewLruForScope(materialsScope).fetch({
+        resource: MATERIAL_PREVIEW_RESOURCE,
+        params: [revId, '00000000-0000-4000-8000-000000000002'],
+        staleTime: 60_000,
+        read: async () => ({ kind: 'text', text: 'material' }),
+      });
+
+      const deniedError = Object.assign(Error('无权访问'), { status: 403 });
+      const dataClient = createEmployeePanelDataClient({
+        listDeliverables: async () => {
+          throw deniedError;
+        },
+        queryMaterials: async () => {
+          throw deniedError;
+        },
+      });
+      const base = owner.snapshot();
+      const snapshot = {
+        ...base,
+        files: {
+          ...base.files,
+          viewerId: '00000000-0000-4000-8000-000000000003',
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          currentEmployee: { id: empId, name: '数据分析' },
+          dataClient,
+          queryScope: filesScope,
+        },
+        materials: {
+          ...base.materials,
+          viewerId: '00000000-0000-4000-8000-000000000003',
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          dataClient,
+          queryScope: materialsScope,
+        },
+      };
+      const element = EmployeePanelsEntries({
+        ...headerProps(ctx, owner),
+        snapshot,
+        filesUnread: 0,
+        memoryPending: false,
+      }) as ReactElement<{ onPrefetch?: (kind: string) => void }>;
+
+      element.props.onPrefetch?.('files');
+      element.props.onPrefetch?.('materials');
+
+      await vi.waitFor(() => {
+        expect(
+          filesScope.getData(
+            WORKBENCH_FILES_RESOURCE,
+            ...deliverablesQueryParams('artifact', empId, ''),
+          ),
+        ).toBeUndefined();
+        expect(
+          filesScope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, objId),
+        ).toBeUndefined();
+        expect(previewLruForScope(filesScope).size()).toBe(0);
+        expect(
+          materialsScope.getData(
+            ENTERPRISE_MATERIALS_RESOURCE,
+            ...materialsQueryParams('company', '', undefined),
+          ),
+        ).toBeUndefined();
+        expect(previewLruForScope(materialsScope).size()).toBe(0);
+      });
+    } finally {
+      doc.dispose();
+    }
+  });
+
+  it('renders denied/unauthorized state directly in WorkbenchFilesPanel, EnterpriseMaterialsPanel, and previews when queryScope.signal is aborted', () => {
+    const deniedScope = createDeniedWorkbenchQueryScope();
+    const listDeliverables = vi.fn();
+    const queryMaterials = vi.fn();
+    const dataClient = createEmployeePanelDataClient({
+      listDeliverables,
+      queryMaterials,
+    });
+    const filesHtml = renderToStaticMarkup(
+      createElement(WorkbenchFilesPanel, {
+        ownerKey: 'denied-files',
+        workspaceId: '00000000-0000-4000-8000-000000000002',
+        viewerId: '00000000-0000-4000-8000-000000000003',
+        refreshKey: '1',
+        sessionId: null,
+        headers: {},
+        active: true,
+        dataClient,
+        queryScope: deniedScope,
+        onOpen: vi.fn(),
+        onUse: vi.fn(),
+      }),
+    );
+    expect(filesHtml).toContain('无权访问');
+    expect(filesHtml).not.toContain('还没有交付成果');
+
+    const materialsHtml = renderToStaticMarkup(
+      createElement(EnterpriseMaterialsPanel, {
+        ownerKey: 'denied-materials',
+        workspaceId: '00000000-0000-4000-8000-000000000002',
+        viewerId: '00000000-0000-4000-8000-000000000003',
+        sessionId: null,
+        headers: {},
+        active: true,
+        dataClient,
+        queryScope: deniedScope,
+        onUse: vi.fn(),
+      }),
+    );
+    expect(materialsHtml).toContain('无权访问');
+    expect(materialsHtml).not.toContain('正在读取企业资料');
+
+    const deliverablePreviewHtml = renderToStaticMarkup(
+      createElement(WorkbenchDeliverablePreview, {
+        scope: 'denied-preview',
+        objectId: '00000000-0000-4000-8000-000000000101',
+        workspaceId: '00000000-0000-4000-8000-000000000002',
+        viewerId: '00000000-0000-4000-8000-000000000003',
+        tenantHeaders: {},
+        active: true,
+        dataClient,
+        queryScope: deniedScope,
+        onBack: vi.fn(),
+      }),
+    );
+    expect(deliverablePreviewHtml).toContain('无权访问');
+
+    const materialPreviewHtml = renderToStaticMarkup(
+      createElement(ReferenceSnapshotPreview, {
+        revisionId: '00000000-0000-4000-8000-000000000201',
+        title: 'revoked.md',
+        workspaceId: '00000000-0000-4000-8000-000000000002',
+        headers: {},
+        active: true,
+        dataClient,
+        queryScope: deniedScope,
+      }),
+    );
+    expect(materialPreviewHtml).toContain('无权访问');
+    expect(listDeliverables).not.toHaveBeenCalled();
+    expect(queryMaterials).not.toHaveBeenCalled();
+  });
+
+  it('routes 401 from hover prefetch to whole-document login denial + onAuthStatus(401) and routes 401/403 in useEmployeePanelDownload', async () => {
+    const { ctx } = setup();
+    const owner = syntheticPanelsOwner();
+    const authority = new AbortController();
+    const doc = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'doc-prefetch-401',
+        organizationId: '00000000-0000-4000-8000-000000000001',
+        personId: '00000000-0000-4000-8000-000000000003',
+      },
+      authority.signal,
+    );
+    const mount = await createLauncherMount();
+    try {
+      const filesScope = doc.openWorkspaceScope(
+        {
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          moduleId: 'workbench-files',
+        },
+        authority.signal,
+      );
+      const materialsScope = doc.openWorkspaceScope(
+        {
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          moduleId: 'enterprise-materials',
+        },
+        authority.signal,
+      );
+      await materialsScope.setData(
+        ENTERPRISE_MATERIALS_RESOURCE,
+        { pages: [{ references: [] }], pageParams: [null] },
+        ...materialsQueryParams('all', '', undefined),
+      );
+
+      const onAuthStatus = vi.fn();
+      const dataClient = createEmployeePanelDataClient({
+        listDeliverables: async () => {
+          throw Object.assign(Error('登录已失效'), { status: 401 });
+        },
+      });
+      const base = owner.snapshot();
+      const element = EmployeePanelsEntries({
+        ...headerProps(ctx, owner),
+        snapshot: {
+          ...base,
+          files: {
+            ...base.files,
+            viewerId: '00000000-0000-4000-8000-000000000003',
+            workspaceId: '00000000-0000-4000-8000-000000000002',
+            dataClient,
+            queryScope: filesScope,
+            onAuthStatus,
+          },
+          materials: {
+            ...base.materials,
+            queryScope: materialsScope,
+            onAuthStatus,
+          },
+        },
+        filesUnread: 0,
+        memoryPending: false,
+      }) as ReactElement<{ onPrefetch?: (kind: string) => void }>;
+
+      element.props.onPrefetch?.('files');
+      await vi.waitFor(() => {
+        expect(doc.signal.aborted).toBe(true);
+        expect(materialsScope.signal.aborted).toBe(true);
+        expect(onAuthStatus).toHaveBeenCalledExactlyOnceWith(401);
+      });
+
+      // Verify useEmployeePanelDownload routes 403/401 to onDenied callback.
+      const onDenied = vi.fn();
+      let dl!: ReturnType<typeof useEmployeePanelDownload>;
+      function DownloadProbe() {
+        dl = useEmployeePanelDownload(dataClient, 'dl-scope', true, {
+          onDenied,
+        });
+        return null;
+      }
+      await mount.render(createElement(DownloadProbe));
+      await act(async () => {
+        await dl.download(async () => {
+          throw Object.assign(Error('Forbidden'), { status: 403 });
+        }, 'secret.pdf');
+      });
+      expect(onDenied).toHaveBeenCalledTimes(1);
+    } finally {
+      doc.dispose();
+      await mount.dispose();
+    }
   });
 });

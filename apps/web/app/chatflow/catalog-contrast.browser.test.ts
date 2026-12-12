@@ -348,10 +348,31 @@ suite('muted words stay readable in both themes', { timeout: 60_000 }, () => {
       page.getByRole('searchbox', { name: '查找文件' }),
       '::placeholder',
     );
+    const verifyFileTabs = async (selected: string) => {
+      for (const name of ['全部', '员工交付', '我的上传', '我的收藏']) {
+        const tab = page.getByRole('tab', { name, exact: true });
+        await tab.waitFor();
+        const tabId = await tab.getAttribute('id');
+        const controls = await tab.getAttribute('aria-controls');
+        expect(tabId).toBeTruthy();
+        expect(controls).toBeTruthy();
+        const panel = page.locator(`[role="tabpanel"][id="${controls}"]`);
+        expect(await panel.count()).toBe(1);
+        expect(await panel.getAttribute('aria-labelledby')).toBe(tabId);
+        expect(
+          await panel.evaluate((node) => node.hasAttribute('hidden')),
+        ).toBe(name !== selected);
+      }
+    };
+    await verifyFileTabs('全部');
+    await page.getByRole('tab', { name: '员工交付', exact: true }).click();
+    await verifyFileTabs('员工交付');
+    await page.getByRole('tab', { name: '全部', exact: true }).click();
+    await verifyFileTabs('全部');
     for (const tab of ['员工交付', '我的上传'])
       await readable(
         `L09 未选中分类 ${tab}`,
-        page.getByRole('button', { name: tab, exact: true }),
+        page.getByRole('tab', { name: tab, exact: true }),
       );
     await readable('L09 文件信息', row.locator('small'));
     await page

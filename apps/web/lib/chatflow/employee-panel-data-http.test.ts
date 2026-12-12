@@ -7,7 +7,10 @@ import {
   readEmployeePanelsWriteReceipt,
   EmployeePanelsWriteUnknownError,
 } from './employee-panel-data-http';
-import { ReferenceSelectionUnavailableError } from './reference-selection';
+import {
+  panelFailure,
+  ReferenceSelectionUnavailableError,
+} from './reference-selection';
 
 function fixture() {
   const selection = {
@@ -203,6 +206,46 @@ it('joins the same owner and normalized directory query until it settles', async
   ).toBe(loginSessionId);
 });
 
+it.each([403, 404])(
+  'keeps the directory joined across an item-level options %i',
+  async (status) => {
+    const f = fixture();
+    const held = heldResponse();
+    f.fetcher
+      .mockImplementationOnce(() => held.promise)
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status,
+          headers: { 'x-allrice-panel-access-loss': 'item' },
+        }),
+      );
+    const client = createEmployeePanelsHttpClient(f.selection, {
+      fetch: f.fetcher,
+      expectedViewerId: f.viewerId,
+      expectedLoginSessionId: loginSessionId,
+      lifetimeSignal: f.signal,
+    });
+    const query = { workspaceId: f.workspaceId, query: {} };
+    const pending = client.materialCandidates(query, f.signal);
+    await expect(
+      client.publicationOptions({ workspaceId: f.workspaceId }, f.signal),
+    ).rejects.toMatchObject({ status });
+    const joined = client.materialCandidates(query, f.signal);
+    const response = {
+      viewerId: f.viewerId,
+      workspaceId: f.workspaceId,
+      references: [],
+      nextCursor: null,
+    };
+    held.release(Response.json(response));
+    await expect(Promise.all([pending, joined])).resolves.toEqual([
+      response,
+      response,
+    ]);
+    expect(f.fetcher).toHaveBeenCalledTimes(2);
+  },
+);
+
 it.each([401, 403, 404])(
   'drops pending materials on %i and fences a prior owner',
   async (status) => {
@@ -219,6 +262,7 @@ it.each([401, 403, 404])(
     const input = { workspaceId: f.workspaceId, query: {} };
     const first = client.queryMaterials(input, f.signal);
     const rejected = expect(first).rejects.toMatchObject({ status });
+    const reason = first.catch((error: unknown) => error);
     f.fetcher.mockResolvedValueOnce(new Response(null, { status }));
     await expect(
       client.previewMaterial(
@@ -230,6 +274,10 @@ it.each([401, 403, 404])(
       ),
     ).rejects.toMatchObject({ status });
     await rejected;
+    if (status !== 401) {
+      expect(await reason).toMatchObject({ name: 'AbortError' });
+      expect(panelFailure(await reason).status).toBeUndefined();
+    }
     await expect(client.queryMaterials(input, f.signal)).resolves.toMatchObject(
       { viewerId: f.viewerId },
     );

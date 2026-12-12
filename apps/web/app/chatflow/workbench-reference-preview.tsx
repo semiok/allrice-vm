@@ -1,7 +1,19 @@
 'use client';
 import { documentPreviewPresentation } from './document-preview-presentation';
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
+import {
+  Button,
+  useWorkbenchQuery,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import {
   useEmployeePanelData,
@@ -22,6 +34,16 @@ import { DocumentPreviewLoading } from './document-preview-controls';
 import css from './document-reader.module.css';
 import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import detail from './workbench-files-panel.module.css';
+import {
+  clearMaterialsScopeOnDenial,
+  isWorkbenchReadDeniedStatus,
+  MATERIAL_PREVIEW_RESOURCE,
+  previewLruForScope,
+  useWorkbenchPanelQueryScope,
+  WORKBENCH_PREVIEW_GC_MS,
+  WORKBENCH_PREVIEW_STALE_MS,
+} from './use-workbench-panel-query-scope';
+
 export function ReferenceSnapshotPreview(props: {
   revisionId: string;
   title: string;
@@ -29,8 +51,10 @@ export function ReferenceSnapshotPreview(props: {
   headers: Record<string, string>;
   active: boolean;
   dataClient?: EmployeePanelDataClient;
+  queryScope?: WorkbenchQueryScope;
   scopedDownload?: boolean;
   onReadFailure?: (cause: unknown) => void;
+  onAuthStatus?: (status: number) => void;
   material?: {
     purpose: string;
     beforePreview?: ReactNode;
@@ -41,13 +65,66 @@ export function ReferenceSnapshotPreview(props: {
 }) {
   const data = useEmployeePanelData(props);
   const scope = `${props.workspaceId}/${props.revisionId}`;
-  const download = useEmployeePanelDownload(data, scope, props.active);
+  const queryScope = useWorkbenchPanelQueryScope({
+    queryScope: props.queryScope,
+    ownerKey: props.workspaceId,
+    workspaceId: props.workspaceId,
+    moduleId: 'enterprise-materials',
+    headers: props.headers,
+    dataClient: data,
+  });
+  const subscribeScope = useCallback(
+    (listener: () => void) => queryScope.subscribe(listener),
+    [queryScope],
+  );
+  const scopeAborted = useSyncExternalStore(
+    subscribeScope,
+    () => queryScope.signal.aborted,
+    () => queryScope.signal.aborted,
+  );
+  const onAuthStatusRef = useRef(props.onAuthStatus);
+  onAuthStatusRef.current = props.onAuthStatus;
+  const previewLru = useMemo(
+    () => previewLruForScope(queryScope),
+    [queryScope],
+  );
+  const previewParams = useMemo(
+    () => [props.revisionId, props.workspaceId] as const,
+    [props.revisionId, props.workspaceId],
+  );
+  const download = useEmployeePanelDownload(data, scope, props.active, {
+    queryScope,
+  });
   const useScopedDownload = !!props.dataClient || !!props.scopedDownload;
+  const [denial, setDenial] = useState<{
+    owner: WorkbenchQueryScope;
+    key: string;
+  }>();
+  const denied = denial?.owner === queryScope && denial.key === scope;
+  useEffect(() => {
+    setDenial((previous) =>
+      previous?.owner === queryScope && previous.key === scope
+        ? previous
+        : undefined,
+    );
+  }, [queryScope, scope]);
   const onReadFailure = useCallback(
     (cause: unknown, signal: AbortSignal) => {
-      if (!signal.aborted) props.onReadFailure?.(cause);
+      if (signal.aborted) return;
+      if (!isWorkbenchReadDeniedStatus(cause)) {
+        props.onReadFailure?.(cause);
+        return;
+      }
+      setDenial({ owner: queryScope, key: scope });
+      if (props.onReadFailure) props.onReadFailure(cause);
+      else
+        clearMaterialsScopeOnDenial(queryScope, {
+          cause,
+          onAuthStatus: onAuthStatusRef.current,
+          revisionId: props.revisionId,
+        });
     },
-    [props.onReadFailure],
+    [props.onReadFailure, props.revisionId, scope, queryScope],
   );
   const readPage = useCallback(
     (page: { source: true; offset?: number }, signal: AbortSignal) =>
@@ -66,52 +143,64 @@ export function ReferenceSnapshotPreview(props: {
         }),
     [data, props.workspaceId, props.revisionId, onReadFailure],
   );
-  const [preview, setPreview] = useState<ArtifactPreview | null>(null),
-    [error, setError] = useState(''),
-    [attempt, setAttempt] = useState(0),
-    [source, setSource] = useState(false);
+  const [source, setSource] = useState(false);
+  useEffect(() => {
+    setSource(false);
+  }, [props.revisionId, props.workspaceId]);
+
   const base = `/api/v1/references/revisions/${encodeURIComponent(props.revisionId)}`,
     query = '?workspaceId=' + encodeURIComponent(props.workspaceId);
+
+  const previewQuery = useWorkbenchQuery<ArtifactPreview>(
+    {
+      resource: MATERIAL_PREVIEW_RESOURCE,
+      params: previewParams,
+      staleTime: WORKBENCH_PREVIEW_STALE_MS,
+      gcTime: WORKBENCH_PREVIEW_GC_MS,
+      enabled: props.active && !denied,
+      async read(signal) {
+        try {
+          const raw = props.dataClient
+            ? await data.previewMaterial(
+                {
+                  workspaceId: props.workspaceId,
+                  revisionId: props.revisionId,
+                },
+                signal,
+              )
+            : await workbenchJson(base + '/preview' + query, props.headers, {
+                signal,
+              });
+          return parseArtifactPreview(raw);
+        } catch (cause) {
+          onReadFailure(cause, signal);
+          throw cause;
+        }
+      },
+    },
+    undefined,
+    queryScope,
+  );
+
   useEffect(() => {
-    if (!props.active) return;
-    const controller = new AbortController();
-    setPreview(null);
-    setError('');
-    setSource(false);
-    void (
-      props.dataClient
-        ? data.previewMaterial(
-            { workspaceId: props.workspaceId, revisionId: props.revisionId },
-            controller.signal,
-          )
-        : workbenchJson(base + '/preview' + query, props.headers, {
-            signal: controller.signal,
-          })
-    )
-      .then(parseArtifactPreview)
-      .then((value) => {
-        if (!controller.signal.aborted) setPreview(value);
-      })
-      .catch((error) => {
-        onReadFailure(error, controller.signal);
-        if (!controller.signal.aborted)
-          setError(
-            error instanceof Error ? error.message : '此资料版本暂不可用。',
-          );
-      });
-    return () => controller.abort();
-  }, [
-    base,
-    query,
-    props.headers,
-    attempt,
-    props.active,
-    data,
-    props.dataClient,
-    props.workspaceId,
-    props.revisionId,
-    onReadFailure,
-  ]);
+    if (previewQuery.data && !queryScope.signal.aborted) {
+      previewLru.touch(MATERIAL_PREVIEW_RESOURCE, ...previewParams);
+    }
+  }, [previewQuery.data, queryScope, previewLru, previewParams]);
+
+  const reloadPreview = useCallback(() => {
+    void previewQuery.refetch().catch(() => {});
+  }, [previewQuery.refetch]);
+
+  const preview = previewQuery.data ?? null;
+  const error = previewQuery.error
+    ? previewQuery.error instanceof Error
+      ? previewQuery.error.message
+      : '此资料版本暂不可用。'
+    : '';
+
+  if (scopeAborted || denied) return <p className={detail.empty}>无权访问</p>;
+
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter = !!props.material && preview?.kind === 'pdf' && !source;
   const content = (
@@ -179,7 +268,7 @@ export function ReferenceSnapshotPreview(props: {
             : []),
         ]}
         onAction={(id) => {
-          if (id === 'refresh') setAttempt((n) => n + 1);
+          if (id === 'refresh') reloadPreview();
           if (id === 'source') setSource((v) => !v);
         }}
       />
@@ -194,7 +283,7 @@ export function ReferenceSnapshotPreview(props: {
               type="button"
               variant="outline"
               size="sm"
-              onClick={() => setAttempt((n) => n + 1)}
+              onClick={reloadPreview}
             >
               重新加载
             </Button>
