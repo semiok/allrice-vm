@@ -148,23 +148,39 @@ export function adoptedMemoryMessage(events, original) {
   );
   let adopted,
     group,
+    accepting = false,
     seen = false;
   for (const { type, data, seq } of events.slice(start + 1)) {
+    // rc.2 appends step/start BEFORE the admitted user messages, then
+    // assistant/message before dispatching any tool. Never promote a steer
+    // merely because it is queued or a new step has opened.
     if (type === 'step/start') {
-      if (group) adopted = group;
-      group = undefined;
+      if (group) return;
+      accepting = true;
+      continue;
+    }
+    if (type === 'step/end') {
+      if (group) return;
+      accepting = false;
       continue;
     }
     if (type === 'tool/call' && !memoryName(data.name)) return;
-    if (
-      type === 'assistant/message' &&
-      data.message.content.some(
-        (b) => b.type === 'tool-call' && !memoryName(b.name),
+    if (type === 'assistant/message') {
+      if (
+        !accepting ||
+        data.message.content.some(
+          (b) => b.type === 'tool-call' && !memoryName(b.name),
+        )
       )
-    )
-      return;
+        return;
+      if (group) adopted = group;
+      group = undefined;
+      accepting = false;
+      continue;
+    }
     if (type !== 'user/message') continue;
     if (
+      !accepting ||
       data.source?.sensitive ||
       data.source?.allriceSessionReference ||
       data.content?.some(
@@ -193,7 +209,7 @@ export function adoptedMemoryMessage(events, original) {
       ...(inputId ? { inputId } : {}),
     };
   }
-  if (!group && (seen || adopted?.inputId)) return adopted;
+  if (!accepting && !group && (seen || adopted?.inputId)) return adopted;
 }
 
 export async function createAllRiceRuntime(
