@@ -11,12 +11,14 @@ import { createRoot } from 'react-dom/client';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import { Context } from '@deepseek-ai/cordis';
+import { sessionFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import {
   createWorkbenchQueryDocument,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
 import {
   bindEmployeePanels,
+  EmployeeNativeDelivery,
   EmployeePanelContent,
 } from '../../../src/employee-panels';
 import type { EmployeePanelsPort } from '../../../src/employee-panels-port';
@@ -28,6 +30,7 @@ import {
 } from '../../../../../apps/web/lib/chatflow/employee-panel-data';
 import { uploadPersonalDeliverable } from '../../../../../apps/web/lib/chatflow/employee-panel-upload';
 import {
+  createEmployeePanelsHttpClient,
   EmployeePanelsWriteRejectedError,
   EmployeePanelsWriteUnknownError,
 } from '../../../../../apps/web/lib/chatflow/employee-panel-data-http';
@@ -687,4 +690,59 @@ applyTheme(
     ? 'dark'
     : 'light',
 );
-createRoot(document.getElementById('root')!).render(<Fixture />);
+const root = createRoot(document.getElementById('root')!);
+const delivery = new URLSearchParams(location.search).get('nativeDelivery');
+if (delivery) {
+  const signal = unboundOwner.allriceEmployeePanels.signal;
+  const doc = createWorkbenchQueryDocument(
+    {
+      organizationId: uid(1),
+      personId: panelsViewer,
+      documentGeneration: 'delivery',
+    },
+    signal,
+  );
+  const queryScope =
+    delivery === 'scoped'
+      ? doc.openWorkspaceScope(
+          { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+          signal,
+        )
+      : undefined;
+  const dataClient = createEmployeePanelDataClient(
+    createEmployeePanelsHttpClient({
+      workspaceId: panelsWorkspace,
+      employeeInstanceId: panelsEmployee,
+      threadId: uid(7),
+    }),
+  );
+  const snapshot = {
+    ...unboundSnapshot,
+    files: { ...unboundSnapshot.files, dataClient, queryScope },
+  };
+  const binding: typeof unboundOwner.allriceEmployeePanels = {
+    signal,
+    port: { getSnapshot: () => snapshot, subscribe: () => () => {} },
+  };
+  // Keep the same mounted pane and owner as the native tab changes address.
+  function renderDelivery() {
+    const tab = {
+      signal,
+      visible: true,
+      navigation: { revision: 1 },
+      contentId: sessionFileAddress(
+        unboundSession,
+        '/work/' + location.hash.slice(1),
+      ),
+    };
+    const props = {
+      ctx: unboundOwner,
+      binding,
+      sessionId: unboundSession,
+      useTabInfo: () => ({ tab }),
+    } as Parameters<typeof EmployeeNativeDelivery>[0];
+    root.render(<EmployeeNativeDelivery {...props} />);
+  }
+  window.addEventListener('hashchange', renderDelivery);
+  renderDelivery();
+} else root.render(<Fixture />);

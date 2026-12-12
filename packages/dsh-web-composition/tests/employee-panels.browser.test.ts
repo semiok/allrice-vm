@@ -2308,6 +2308,21 @@ suite('installed native employee panels with synthetic business owner', () => {
         },
       }),
     );
+    expect((await evidence()).sessionId).toBe(sessions[0]);
+    // beforeEach assigns the native page ID from the map's insertion index.
+    const pageId = `native-${[...observations.keys()].indexOf(page)}`;
+    const firstSessionPage = () =>
+      network.requests.find(
+        (request) =>
+          request.page === pageId &&
+          request.method === 'POST' &&
+          new URL(request.url).pathname === '/api/session/page',
+      );
+    await expect
+      .poll(firstSessionPage)
+      .toMatchObject({ status: 200, finished: true });
+    expect(firstSessionPage()?.failure).toBeUndefined();
+    expect(firstSessionPage()?.canceled).not.toBe(true);
     await command('openSession', sessions[1]!);
     const card = page.locator('[data-presented-files-row]').first();
     expect(await page.locator('html').getAttribute('lang')).toBe(

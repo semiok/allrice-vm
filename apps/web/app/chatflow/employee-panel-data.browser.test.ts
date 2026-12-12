@@ -197,6 +197,60 @@ suite(
       if (server) await new Promise<void>((done) => server.close(() => done()));
     });
 
+    it.each(['scoped', 'standalone'])(
+      'distinguishes native delivery denial from unarchived files across tabs (%s)',
+      async (mode) => {
+        const page = await browser.newPage();
+        const statuses = [403, 404, 401];
+        const requests: string[] = [];
+        let releaseMissing!: () => void;
+        const missing = new Promise<void>((resolve) => {
+          releaseMissing = resolve;
+        });
+        const denied = page.getByText('无权访问', { exact: true });
+        const unarchived = page.getByText('文件尚未归档到交付成果。', {
+          exact: true,
+        });
+        try {
+          await page.route('**/deliverables/native?*', async (route) => {
+            const status = statuses[requests.length]!;
+            requests.push(route.request().method());
+            if (status === 404) await missing;
+            await route.fulfill({
+              status,
+              headers: {
+                'x-allrice-panel-access-loss':
+                  status === 401 ? 'login' : 'item',
+              },
+              json: {},
+            });
+          });
+          await page.goto(origin + '/?nativeDelivery=' + mode + '#private.md');
+          await denied.waitFor();
+          expect(await unarchived.count()).toBe(0);
+          await page.evaluate(() => {
+            location.hash = 'missing.md';
+          });
+          await page
+            .getByRole('status', { name: '正在读取交付成果…' })
+            .waitFor();
+          expect(await denied.count()).toBe(0);
+          releaseMissing();
+          await unarchived.waitFor();
+          expect(await denied.count()).toBe(0);
+          await page.evaluate(() => {
+            location.hash = 'expired.md';
+          });
+          await denied.waitFor();
+          expect(await unarchived.count()).toBe(0);
+          expect(requests).toEqual(['GET', 'GET', 'GET']);
+        } finally {
+          releaseMissing();
+          await page.close();
+        }
+      },
+    );
+
     it.each(environments)(
       '$width/$theme: shares native detail controls and centers a held preview',
       async ({ width, theme }) => {

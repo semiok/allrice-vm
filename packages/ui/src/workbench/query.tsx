@@ -498,13 +498,15 @@ function createResource(
         { revert: false },
       );
       if (authority.aborted || current.key !== targetKey) return;
+      // Old reads were cancelled above. Join any fresh GET already started
+      // by another listener for the same synchronous change.
       await client.invalidateQueries(
         {
           queryKey: targetKey,
           exact: true,
           refetchType: options?.refetchType ?? 'active',
         },
-        { cancelRefetch: true },
+        { cancelRefetch: false },
       );
     },
     clearData() {

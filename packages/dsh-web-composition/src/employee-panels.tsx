@@ -955,7 +955,7 @@ async function deliveryDigest(value: readonly (string | number)[]) {
   );
 }
 
-function EmployeeNativeDelivery({
+export function EmployeeNativeDelivery({
   ctx,
   binding,
   sessionId,
@@ -987,7 +987,7 @@ function EmployeeNativeDelivery({
   );
   const data = snapshot?.files.dataClient;
   const filesScope = snapshot?.files.queryScope;
-  const denied = useSyncExternalStore(
+  const scopeDenied = useSyncExternalStore(
     filesScope?.subscribe ?? noUnreadSubscription,
     () => filesScope?.signal.aborted ?? false,
     () => filesScope?.signal.aborted ?? false,
@@ -999,6 +999,7 @@ function EmployeeNativeDelivery({
   const [resolution, setResolution] = useState<{
     signal: AbortSignal;
     objectId: string | null;
+    denied?: boolean;
   }>();
   useEffect(() => {
     const address = nativeDeliveryAddress(ctx, tab.contentId);
@@ -1106,16 +1107,19 @@ function EmployeeNativeDelivery({
       setResolution({ signal, objectId });
     };
     void load().catch((cause) => {
-      if (!active.aborted && isWorkbenchReadDeniedStatus(cause)) {
+      if (active.aborted) return;
+      const status = getWorkbenchErrorStatus(cause);
+      const denied = status === 401 || status === 403;
+      if (denied || status === 404) {
         if (filesScope)
           clearDeliverablesScopeOnDenial(filesScope, {
-            cause,
+            status,
             onAuthStatus: onAuthStatus.current,
           });
-        else if (getWorkbenchErrorStatus(cause) === 401)
-          onAuthStatus.current?.(401);
+        else if (status === 401) onAuthStatus.current?.(401);
       }
-      if (!active.aborted) setResolution({ signal, objectId: null });
+      if (!signal.aborted && !pending.signal.aborted)
+        setResolution({ signal, objectId: null, denied });
     });
     return () => pending.abort();
   }, [
@@ -1131,8 +1135,8 @@ function EmployeeNativeDelivery({
     tab.visible,
   ]);
   if (!snapshot || !tab.visible || signal.aborted) return null;
-  if (denied) return <p role="status">无权访问</p>;
   const current = resolution?.signal === signal ? resolution : undefined;
+  if (scopeDenied || current?.denied) return <p role="status">无权访问</p>;
   return (
     <div className={`${css.surface} ${css.body}`}>
       {current?.objectId ? (

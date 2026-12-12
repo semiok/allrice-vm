@@ -46,6 +46,9 @@ export function WorkbenchFileToolbarActions(
   onAuthStatus.current = props.onAuthStatus;
   const reference = useWorkbenchFileReference({ ...props, queryScope });
   const file = catalog?.files.find((f) => f.objectId === props.objectId);
+  const legacyHeaders = props.dataClient
+    ? undefined
+    : JSON.stringify(props.headers);
   useEffect(() => {
     if (!props.active || queryScope.signal.aborted) return;
     const abort = new AbortController();
@@ -58,14 +61,18 @@ export function WorkbenchFileToolbarActions(
       query: props.fileName.slice(0, 200),
     });
     void (
-      props.dataClient
+      legacyHeaders === undefined
         ? data.listDeliverables(
             { workspaceId: props.workspaceId, objectId: props.objectId },
             signal,
           )
-        : workbenchJson('/api/v1/workbench/files?' + query, props.headers, {
-            signal,
-          }).then(WorkbenchFileActionsCatalogSchema.parse)
+        : workbenchJson(
+            '/api/v1/workbench/files?' + query,
+            JSON.parse(legacyHeaders),
+            {
+              signal,
+            },
+          ).then(WorkbenchFileActionsCatalogSchema.parse)
     )
       .then((data) => {
         if (!signal.aborted && revision === queryScope.denialRevision)
@@ -90,7 +97,7 @@ export function WorkbenchFileToolbarActions(
     props.active,
     revision,
     data,
-    props.dataClient,
+    legacyHeaders,
   ]);
   useEffect(() => {
     const changed = () => setRevision((n) => n + 1);

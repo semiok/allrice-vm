@@ -347,15 +347,9 @@ export function WorkbenchFilesPanel(props: {
     void pendingFavoritesVersion;
     const pages = deliverablesQuery.data?.pages;
     if (!pages?.length) return null;
-    const errorStatus = (
-      deliverablesQuery.error as { status?: number } | null | undefined
-    )?.status;
     if (
       deliverablesQuery.error &&
-      (props.dataClient ||
-        errorStatus === 401 ||
-        errorStatus === 403 ||
-        errorStatus === 404)
+      (props.dataClient || isWorkbenchReadDeniedStatus(deliverablesQuery.error))
     ) {
       return null;
     }

@@ -239,19 +239,10 @@ export function bindEmployeeVocationalSkills(
   window.addEventListener(employeePluginDirectoryChanged, clearBrandMedia);
   workbench.signal.addEventListener('abort', clearPrivateReads, { once: true });
   syncReadAuthority();
-  function Panel() {
-    const view = useSyncExternalStore(
-      selection.subscribe,
-      selection.getSnapshot,
-    );
-    const directory = useSyncExternalStore(
-      workbench.subscribeDirectory,
-      workbench.getDirectory,
-    );
-    const workspace = directory?.workspace;
-    const cacheRevision = useSyncExternalStore(cache.subscribe, cache.revision);
-    const readSignal = workbench.queryReadAuthority?.() ?? workbench.signal;
-    const back = () => ctx.layout.selectPanel(null);
+  function resolveTargetEmployee(
+    workspace: typeof priorWorkspace,
+    view: EmployeeAccountActiveRoot | null,
+  ) {
     const employees =
       workspace &&
       workspace.organizationId === workbench.principal.organizationId &&
@@ -282,6 +273,25 @@ export function bindEmployeeVocationalSkills(
       employees.some(({ id }) => id === workbench.initial.employeeInstanceId)
         ? workbench.initial.employeeInstanceId
         : employees[0]?.id);
+    return { employees, owned, employeeId };
+  }
+  function Panel() {
+    const view = useSyncExternalStore(
+      selection.subscribe,
+      selection.getSnapshot,
+    );
+    const directory = useSyncExternalStore(
+      workbench.subscribeDirectory,
+      workbench.getDirectory,
+    );
+    const workspace = directory?.workspace;
+    const cacheRevision = useSyncExternalStore(cache.subscribe, cache.revision);
+    const readSignal = workbench.queryReadAuthority?.() ?? workbench.signal;
+    const back = () => ctx.layout.selectPanel(null);
+    const { employees, owned, employeeId } = resolveTargetEmployee(
+      workspace,
+      view,
+    );
     const selectionScope = useMemo(
       () =>
         owned?.root.target ??
@@ -444,18 +454,11 @@ export function bindEmployeeVocationalSkills(
     )
       return;
     const workspace = workbench.getDirectory()?.workspace;
-    if (
-      !workspace ||
-      workspace.organizationId !== workbench.principal.organizationId ||
-      workspace.viewerId !== workbench.principal.personId
-    )
-      return;
-    const view = selection.getSnapshot();
-    const firstEmployeeId = employeeChoices(workspace)[0]?.instanceId;
-    const employeeInstanceId =
-      view?.root.target.workspaceId === workspace.workspaceId
-        ? view.root.target.employeeInstanceId
-        : firstEmployeeId;
+    if (!workspace) return;
+    const { owned, employeeId: employeeInstanceId } = resolveTargetEmployee(
+      workspace,
+      selection.getSnapshot(),
+    );
     if (!employeeInstanceId) return;
     const scope: VocationalSkillScope = {
       organizationId: workbench.principal.organizationId,
@@ -463,10 +466,7 @@ export function bindEmployeeVocationalSkills(
       loginSessionId: workbench.loginSessionId,
       workspaceId: workspace.workspaceId,
       employeeInstanceId,
-      ...(view?.root.target.workspaceId === workspace.workspaceId &&
-      view.root.target.employeeInstanceId === employeeInstanceId
-        ? { threadId: view.root.target.threadId }
-        : {}),
+      ...(owned && { threadId: owned.root.target.threadId }),
     };
     if (cache.blocked(scope)) return;
     void cache

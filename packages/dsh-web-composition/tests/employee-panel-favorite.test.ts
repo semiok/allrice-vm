@@ -873,7 +873,105 @@ function attachPanelWindow(href: string) {
     addEventListener: events.addEventListener.bind(events),
     removeEventListener: events.removeEventListener.bind(events),
   });
+  return events;
 }
+
+it('joins host and mounted files panel GETs per change and supersedes older reads', async () => {
+  const mount = await createLauncherMount();
+  const { scope, doc } = admitted();
+  const events = attachPanelWindow('https://test.invalid/');
+  const listen = vi.spyOn(window, 'addEventListener');
+  const params = deliverablesQueryParams('all', '', '');
+  const { files } = createSyntheticPanelsData();
+  const cached = () =>
+    scope.getData<{ pages: (typeof files)[] }>(
+      WORKBENCH_FILES_RESOURCE,
+      ...params,
+    )?.pages[0]?.files[0]?.fileName;
+  const response = (fileName: string) =>
+    Response.json({ ...files, files: [{ ...files.files[0], fileName }] });
+  const old = Promise.withResolvers<Response>();
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockReturnValueOnce(old.promise)
+    .mockImplementationOnce(async () => response('fresh.md'))
+    .mockImplementationOnce(async () => response('later.md'));
+  const dataClient = createEmployeePanelDataClient(
+    createEmployeePanelsHttpClient(
+      {
+        workspaceId: panelsWorkspace,
+        employeeInstanceId: panelsEmployee,
+        threadId: uid(7),
+      },
+      { fetch },
+    ),
+  );
+  const changed = 'allrice:workbench-files-changed';
+  // The account host listens on the same scope as the mounted panel.
+  let refresh!: Promise<void>;
+  events.addEventListener(changed, () => {
+    refresh = scope.revalidateResource(WORKBENCH_FILES_RESOURCE, {
+      refetchType: 'active',
+    });
+  });
+  function Probe() {
+    WorkbenchFilesPanel({
+      ...panelProps,
+      ownerKey: 'files',
+      sessionId: uid(7),
+      refreshKey: '1',
+      dataClient,
+      queryScope: scope,
+      onUse: vi.fn(),
+      onOpen: vi.fn(),
+    });
+    return null;
+  }
+  try {
+    await scope.setData(
+      WORKBENCH_FILES_RESOURCE,
+      { pages: [files], pageParams: [null] },
+      ...params,
+    );
+    await mount.render(createElement(Probe));
+    expect(listen).toHaveBeenCalledWith(changed, expect.any(Function));
+    expect(cached()).toBe(files.files[0]!.fileName);
+    expect(fetch).not.toHaveBeenCalled();
+    await act(async () => {
+      events.dispatchEvent(new Event(changed));
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    const prior = refresh;
+    const oldSignal = fetch.mock.calls[0]![1]!.signal!;
+    expect(oldSignal.aborted).toBe(false);
+    await act(async () => {
+      events.dispatchEvent(new Event(changed));
+      await refresh;
+    });
+    expect(oldSignal.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(cached()).toBe('fresh.md');
+    await act(async () => {
+      old.resolve(response('stale.md'));
+      await prior;
+    });
+    expect(cached()).toBe('fresh.md');
+    await act(async () => {
+      events.dispatchEvent(new Event(changed));
+      await refresh;
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(cached()).toBe('later.md');
+    for (const [url, init] of fetch.mock.calls) {
+      expect(String(url)).toContain('/deliverables?');
+      expect(init?.method).toBe('GET');
+    }
+  } finally {
+    listen.mockRestore();
+    await mount.dispose();
+    doc.dispose();
+  }
+});
 
 it('drops a successful deep link and Blob after a sibling HTTP 403 without aborting the document', async () => {
   const mount = await createLauncherMount();
