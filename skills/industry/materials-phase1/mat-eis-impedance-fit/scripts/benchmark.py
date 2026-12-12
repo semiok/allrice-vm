@@ -174,7 +174,6 @@ def main() -> None:
     fitted = {n: float(val) for n, val in zip(names, circuit.parameters_)}
     confs = {n: float(val) for n, val in zip(names, circuit.conf_)}
     dev_pcts = {k: abs(fitted[k] - v) / v * 100.0 for k, v in true_params.items()}
-    assert all(d < 2.0 for d in dev_pcts.values()) and hold_rel_err_pct < 2.0
 
     # Same filtered points, split, circuit and starting values. Keep the original
     # weighted fit as the benchmark, independently of the holdout scores.
@@ -191,9 +190,12 @@ def main() -> None:
         }
 
     comparison = {"equal": compare(equal), "inverseModulus": compare(circuit)}
-    assert all(np.isfinite(list(row["parameters"].values())).all()
-               and math.isfinite(row["holdoutRmseOhm"])
-               and math.isfinite(row["holdoutRelativePct"]) for row in comparison.values())
+    comparison_finite = all(
+        np.isfinite(list(row["parameters"].values())).all()
+        and math.isfinite(row["holdoutRmseOhm"])
+        and math.isfinite(row["holdoutRelativePct"])
+        for row in comparison.values()
+    )
 
     # 2. If sealed /opt/refdata/materials-eis-example/exampleData.csv is mounted, validate it too!
     sealed_example = None
@@ -294,18 +296,22 @@ def main() -> None:
         "packages": {"impedance": metrics["runtime"]["impedanceVersion"], "numpy": np.__version__},
         "refdataMounted": sealed_example is not None,
     }
+    checks = {
+        "linKKWithin2Pct": linkk_res["maxRelResidualPct"] < 2.0,
+        "holdoutResidualWithin2Pct": hold_rel_err_pct < 2.0,
+        "allParamsRecoveredWithin2Pct": all(d < 2.0 for d in dev_pcts.values()),
+        "weightingComparisonFinite": comparison_finite,
+    }
     receipt = {
-        "status": "pass",
+        "status": "pass" if all(checks.values()) else "fail",
         "dataSource": "sealed-refdata+synthetic-randles" if sealed_example else "synthetic-randles-64pt",
         "wallTimeSec": wall_s,
         "peakRssMiB": rss_mib,
-        "checks": {
-            "linKKWithin2Pct": linkk_res["maxRelResidualPct"] < 2.0,
-            "holdoutResidualWithin2Pct": hold_rel_err_pct < 2.0,
-            "allParamsRecoveredWithin2Pct": all(d < 2.0 for d in dev_pcts.values()),
-        },
+        "checks": checks,
     }
     write_bundle(out_dir, payload, env_lock, receipt)
+    if receipt["status"] != "pass":
+        raise SystemExit(f"EIS benchmark checks failed: {checks}")
     print(json.dumps(metrics, ensure_ascii=False))
 
 

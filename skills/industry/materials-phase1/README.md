@@ -4,7 +4,18 @@
 
 包 1.1.0 的所有绘图任务共用只读 `/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf`。通用计算和绘图用 crystal，EIS 用 electrochemical-impedance。diffraction 与 spectra 分别负责精修和光谱处理，传表回 crystal 绘图。表内仅另列学科数据盘。
 
-正式挂盘验收在隔离 Linux ARM64 中运行 `INSIDE_LINUX_ARM64=1 bash scripts/run-materials-phase1-arm64-benchmarks.sh "$OUTPUT"`。`$OUTPUT` 必须指向全新目录，已有路径拒绝写入。只使用本版正式路径，缺少必需输入直接失败，不回退旧测试目录、系统求解器或合成数据。ASE 和 pymatgen 使用解析晶体夹具，其余基准须同时验证正式输入。脚本用 crystal 将各求解器输出的单行标签转为 Noto 字形路径，EIS 直接导出字形路径。回读每包 `checks/receipt.json` 的 `chartFont` 字体摘要与 `manifest.json` 文件校验值。仅在明确允许跳过待挂载求解器时设置 `SKIP_UNMOUNTED_SOLVERS=1`，分列 PASS 与 SKIP。单独执行数值夹具不等同于整包中文图验收。
+### 隔离 ARM64 挂盘验收
+
+在本版干净仓库按项目工具链构建 contracts、database、person-vm 及其依赖。使用独立 `MSB_HOME`、隔离的 msb 配置、已拉取的 Linux ARM64 镜像（含 `@sha256:…`）、已审核挂载探针摘要和只读制品根。根目录按 `<artifactId>/<digest>/volume.ext4` 存放 17 个批准的封签卷，另有 `.mount-probe/<digest>/volume.ext4`。只用隔离副本，禁止传共享 Dev、正式账号目录或工作盘。`$OUTPUT` 必须为全新目录。
+
+```bash
+SKIP_UNMOUNTED_SOLVERS=1 node --experimental-strip-types scripts/person-vm-image/run-materials-benchmark.mjs \
+  "$MSB_ABSOLUTE" "$QA_ARTIFACT_ROOT" "$PROBE_SHA256" "$IMAGE_REF" "$OUTPUT"
+```
+
+仅在明确允许跳过本版待挂载求解器时设置上面的跳过变量。Host 复用正式卷解析器验裸盘和探针，创建独立断网测试 VM。运行前后核对相同启动身份、实际 msb 配置及 Guest 块设备、挂点与标志，取回并比对结果包摘要后才输出 `PASS`。保留 `launch.json`、两组 inspect、mounts 与 identity、`guest.log`、`results.tar.gz` 和 `receipt.json`，分列 7 项通过与 3 项 `SKIP`。目录含 Host 路径，仅限 QA 私存。只清理本次新建的 VM，保留首败。此步骤不证明生产账号切换或留存盘重建。
+
+Guest 的 `scripts/run-materials-phase1-arm64-benchmarks.sh` 只输出 `CHECKED` 和 `SKIP`，独立运行不能取得挂盘通过凭据。仅用本版正式路径，缺必需输入、错误字体、无效显式求解器或任一检查失败即拒绝。ASE 和 pymatgen 使用解析晶体夹具。XRD 仅覆盖 GSAS-II 核心导入、矿物实谱寻峰和 SciPy 合成谱拟合，未执行 MAT18 求解。真实精修须另备同一实测谱的仪器参数和相结构并回读 GSAS-II 工程、收敛与残差证据。EIS 保留同谱双权重对照，按实际检验方法记录残差。每份通过的 `checks/receipt.json` 记录 `chartFont`，回读 `manifest.json` 核对转换后的 SVG 字形与文件摘要。
 
 ## 技能矩阵（10 条覆盖高频材料科研闭环）
 

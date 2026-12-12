@@ -414,8 +414,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 13267,
-          "checksum": "sha256:31c2a893a2d5f7e3b532f919402bf8fca00370749c51ce1adadb47467a75d86c"
+          "bytes": 13411,
+          "checksum": "sha256:4bd7a3cd7d62528490749d4c54765b9e40c6c7f36bc1dd5c58ce8a50c3be204b"
         }
       ],
       "requirements": {
@@ -487,8 +487,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 13652,
-          "checksum": "sha256:99b538e329623fb314c734e04d3b5842dac0d0db73f5b15efb66523c41d3f23a"
+          "bytes": 13796,
+          "checksum": "sha256:d75cb945e55e7c95f6688f261035e1de0d45cfde90f553b441fb842f8bd695eb"
         }
       ],
       "requirements": {
@@ -664,8 +664,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 20570,
-          "checksum": "sha256:d868bc72eb3a0cfce99f03e2bbee5c360f3020f0d7f7c22b92db01f626ee8043"
+          "bytes": 21038,
+          "checksum": "sha256:efa3dd7fb676f4e8a6a7ea5c1eab5df7b900b4584b532939f8eb72c7c52d997b"
         }
       ],
       "requirements": {
@@ -1004,8 +1004,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 15599,
-          "checksum": "sha256:c68179d0240b3697e133881eefdc921bfe0d3e8fe7fa44b8a99eef6dfa35ad4d"
+          "bytes": 15741,
+          "checksum": "sha256:ba1d2bbbcdf626baaeeb4f8637988ff08a8cb8954f5eee77cc6a3459f840a223"
         }
       ],
       "requirements": {

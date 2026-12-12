@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Guest numerical checks only. The Host verifies mounts and issues the release receipt.
 # Reproducible Linux ARM64 benchmark runner for AllRice 4.2.5 materials-phase1 skills.
 # Invoke inside an isolated linux/arm64 VM or container with INSIDE_LINUX_ARM64=1
 # after mounting sealed read-only env (.ext4 -> /opt/science/<id>, ro,nosuid,nodev)
@@ -30,13 +31,16 @@ export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 export TORCH_NUM_THREADS="${TORCH_NUM_THREADS:-1}"
 export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD="${TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD:-1}"
+# Do not inherit local packages or disable numerical assertions in the sealed interpreters.
+unset PYTHONHOME PYTHONPATH PYTHONOPTIMIZE
+export PYTHONNOUSERSITE=1
 export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
 
 # The release suite requires the same font for every interpreter. Standalone
 # numerical fixtures can still be run directly without the industry volumes.
 font=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
 crystal=/opt/science/materials-crystal/crystal/bin/python
-if [[ ! -r "$font" || ! -x "$crystal" ]]; then
+if [[ ! -r "$font" || ! -f "$crystal" || ! -x "$crystal" ]]; then
   echo "ERROR: release benchmarks require $font and $crystal" >&2
   exit 1
 fi
@@ -54,9 +58,6 @@ finish_chart() {
 import hashlib, json, sys
 from pathlib import Path
 from xml.etree import ElementTree as ET
-from fontTools.pens.svgPathPen import SVGPathPen
-from fontTools.pens.transformPen import TransformPen
-from fontTools.ttLib import TTFont
 
 root, font_path = map(Path, sys.argv[1:])
 manifest_path = root / "manifest.json"
@@ -70,11 +71,27 @@ for path in (svg_path, receipt_path):
     if describe(path.read_bytes()) != manifest["files"][str(path.relative_to(root))]:
         raise ValueError("Stale benchmark manifest: " + path.name)
 
+receipt = json.loads(receipt_path.read_bytes())
+checks = receipt.get("checks")
+if not isinstance(checks, dict) or not checks or any(value is not True for value in checks.values()):
+    raise ValueError(f"Failed or missing benchmark checks for {root.name}: {checks}")
+if root.name == "mat-xrd-phase-rietveld" and checks.get("gsasIIImportCheck") is not True:
+    raise ValueError("Missing GSAS-II import proof")
+source = receipt["dataSource"]
+analytical = root.name in {"mat-ase-structures", "mat-pymatgen-analysis"}
+if receipt["status"] != "pass" or (
+    source != "standard-analytical-crystal" if analytical else source.split("+")[0] != "sealed-refdata"
+):
+    raise ValueError(f"Unexpected benchmark receipt for {root.name}: {source}")
+
 ns = "http://www.w3.org/2000/svg"
 ET.register_namespace("", ns)
 svg = ET.parse(svg_path)
 labels = svg.findall(f".//{{{ns}}}text")
 if labels:
+    from fontTools.pens.svgPathPen import SVGPathPen
+    from fontTools.pens.transformPen import TransformPen
+    from fontTools.ttLib import TTFont
     with TTFont(font_path) as font:
         glyphs, cmap = font.getGlyphSet(), font.getBestCmap()
         for label in labels:
@@ -99,13 +116,6 @@ elif b"NotoSansCJKsc-Regular" not in svg_path.read_bytes():
 def save(path, obj):
     path.write_text(json.dumps(obj, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
 
-receipt = json.loads(receipt_path.read_bytes())
-source = receipt["dataSource"]
-analytical = root.name in {"mat-ase-structures", "mat-pymatgen-analysis"}
-if receipt["status"] != "pass" or (
-    source != "standard-analytical-crystal" if analytical else source.split("+")[0] != "sealed-refdata"
-):
-    raise ValueError(f"Unexpected benchmark receipt for {root.name}: {source}")
 receipt["chartFont"] = {"file": font_path.name, **describe(font_path.read_bytes())}
 save(receipt_path, receipt)
 for path in (svg_path, receipt_path):
@@ -153,13 +163,13 @@ for skill in "${SKILLS[@]}"; do
   case "$skill" in
     mat-qe-dft-convergence)
       solver=/opt/science/chem-qe/bin/pw.x
-      [[ -x "$solver" ]] || pending+=(chem-qe)
+      [[ -f "$solver" && -x "$solver" ]] || pending+=(chem-qe)
       solver_args=(--solver "$solver")
       ;;
     mat-lammps-elastic-md)
       solver=/opt/science/chem-lammps/bin/lmp
-      if [[ ! -x "$solver" ]]; then solver=/opt/science/chem-lammps/bin/lammps; fi
-      [[ -x "$solver" ]] || pending+=(chem-lammps)
+      if [[ ! -e "$solver" ]]; then solver=/opt/science/chem-lammps/bin/lammps; fi
+      [[ -f "$solver" && -x "$solver" ]] || pending+=(chem-lammps)
       if [[ ! -f /opt/refdata/chem-eam/Al99.eam.alloy && ! -f /opt/refdata/chem-eam/Al_mm.eam.fs && ! -f /opt/refdata/chem-eam/Al_jnp.eam ]]; then
         pending+=(chem-eam)
       fi
@@ -167,9 +177,10 @@ for skill in "${SKILLS[@]}"; do
       ;;
     mat-mlip-mace-chgnet)
       py=/opt/science/chem-mlip-cpu/bin/python
-      [[ -x "$py" ]] || pending+=(chem-mlip-cpu)
+      [[ -f "$py" && -x "$py" ]] || pending+=(chem-mlip-cpu)
       ;;
     mat-xrd-phase-rietveld)
+      solver_args=(--require-gsas)
       py=/opt/science/materials-characterization-env/diffraction/bin/python ;;
     mat-pycalphad-phase-diagram)
       py=/opt/science/materials-phase-equilibrium/phase-equilibrium-portable/bin/python ;;
@@ -188,7 +199,7 @@ for skill in "${SKILLS[@]}"; do
     echo "ERROR: $skill requires ${pending[*]}" >&2
     exit 1
   fi
-  if [[ ! -x "$py" ]]; then
+  if [[ ! -f "$py" || ! -x "$py" ]]; then
     echo "ERROR: missing sealed interpreter $py" >&2
     exit 1
   fi
@@ -196,5 +207,5 @@ for skill in "${SKILLS[@]}"; do
   echo "--- Running $skill with $py ---"
   "$py" "$PACK_ROOT/$skill/scripts/benchmark.py" --output "$out" "${solver_args[@]}" > "$out/stdout.json"
   finish_chart "$out"
-  echo "PASS $skill"
+  echo "CHECKED $skill"
 done

@@ -35,7 +35,9 @@ def peak_rss_mib() -> float:
 
 
 def find_lammps(explicit: Path | None) -> Path:
-    if explicit and explicit.is_file():
+    if explicit is not None:
+        if not explicit.is_file() or not os.access(explicit, os.X_OK):
+            raise FileNotFoundError(f"Expected executable solver file: {explicit}")
         return explicit
     for c in (
         Path("/opt/science/chem-lammps/bin/lmp"),

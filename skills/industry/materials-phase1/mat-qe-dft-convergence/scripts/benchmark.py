@@ -55,7 +55,9 @@ def find_upf(refdata: Path) -> Path:
 
 
 def find_pwx(explicit: Path | None) -> Path:
-    if explicit and explicit.is_file():
+    if explicit is not None:
+        if not explicit.is_file() or not os.access(explicit, os.X_OK):
+            raise FileNotFoundError(f"Expected executable solver file: {explicit}")
         return explicit
     candidate = Path("/opt/science/chem-qe/bin/pw.x")
     if candidate.is_file():

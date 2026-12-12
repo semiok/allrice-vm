@@ -257,6 +257,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--refdata", type=Path, default=Path("/opt/refdata/materials-powder-xrd"))
+    parser.add_argument("--require-gsas", action="store_true", help="Require the GSAS-II import for environment acceptance")
     args = parser.parse_args()
     out_dir: Path = args.output
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -268,8 +269,8 @@ def main() -> None:
         with contextlib.redirect_stdout(sys.stderr):
             import GSASIIscriptable  # type: ignore  # noqa: F401
         gsas_available = True
-    except Exception:
-        gsas_available = False
+    except Exception as exc:
+        print(f"GSASIIscriptable import failed: {exc}", file=sys.stderr)
 
     # Optional real mineral powder scans from /opt/refdata/materials-powder-xrd
     real_minerals = {}
@@ -429,18 +430,25 @@ def main() -> None:
         "gsasIIAvailable": gsas_available,
         "refdataMounted": bool(real_minerals),
     }
+    checks = {
+        "dialecticalGatePassed": selected["unexplainedPositivePeaks"] == 0,
+        "siLatticeWithin01Pct": si_dev_pct < 0.1,
+        "naclLatticeWithin01Pct": nacl_dev_pct < 0.1,
+    }
+    if args.require_gsas:
+        checks["gsasIIImportCheck"] = gsas_available
     receipt = {
-        "status": "pass",
+        "status": "pass" if all(checks.values()) else "fail",
+        "gsasIIUsedForFit": False,
+        "engine": metrics["engine"],
         "dataSource": "sealed-refdata+synthetic-srm640f" if real_minerals else "synthetic-srm640f-nacl",
         "wallTimeSec": wall_s,
         "peakRssMiB": rss_mib,
-        "checks": {
-            "dialecticalGatePassed": selected["unexplainedPositivePeaks"] == 0,
-            "siLatticeWithin01Pct": si_dev_pct < 0.1,
-            "naclLatticeWithin01Pct": nacl_dev_pct < 0.1,
-        },
+        "checks": checks,
     }
     write_bundle(out_dir, payload, env_lock, receipt)
+    if receipt["status"] != "pass":
+        raise SystemExit(f"XRD benchmark checks failed: {checks}")
     print(json.dumps(metrics, ensure_ascii=False))
 
 
