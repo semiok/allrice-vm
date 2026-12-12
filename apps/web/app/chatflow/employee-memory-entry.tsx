@@ -296,6 +296,8 @@ function EmployeeMemoryManager(
   const pair = PersonalMemoryPairSchema.safeParse(
     draft && { summary: draft.summary, details: draft.details },
   );
+  // r1-exempt(own-text): 只比对本页固定的读取失败提示，决定是否展示重新读取按钮。
+  const canRetryRead = error === memoryReadFailed;
   async function checkReceipt() {
     if (saving || !reference.trim()) return;
     setSaving(true);
@@ -373,7 +375,7 @@ function EmployeeMemoryManager(
         {error && (
           <p role="alert">
             {error}{' '}
-            {error === memoryReadFailed && (
+            {canRetryRead && (
               <Button
                 variant="outline"
                 onClick={() => {
@@ -481,8 +483,9 @@ function EmployeeMemoryManager(
                 {[...page.active, ...page.pending].map((row) => (
                   <article key={row.id} className={css.item}>
                     <div className={css.row}>
-                      <button
+                      <Button
                         type="button"
+                        variant="ghost"
                         className={css.summary}
                         aria-expanded={expanded?.id === row.id}
                         disabled={locked}
@@ -506,7 +509,7 @@ function EmployeeMemoryManager(
                         ) : (
                           <IconChevronRightOutlineRegular size={16} />
                         )}
-                      </button>
+                      </Button>
                       <IconButton
                         aria-label={'编辑 ' + row.summary}
                         disabled={locked}

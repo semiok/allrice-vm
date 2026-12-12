@@ -49,8 +49,9 @@
 .item:last-child {
   border-bottom: 0;
 }
-.summary {
+.page .summary {
   flex: 1;
+  white-space: normal;
   justify-content: space-between;
   border: 0;
   background: transparent;
@@ -58,7 +59,6 @@
   cursor: pointer;
   font: inherit;
   color: inherit;
-  padding: 0;
   overflow-wrap: anywhere;
 }
 .summary span {
@@ -93,7 +93,7 @@
 }
 @media (forced-colors: active) {
   .page textarea:focus-visible {
-    outline: 2px solid Highlight;
+    outline: 2px solid var(--ar-focus-ring);
     outline-offset: 2px;
   }
 }
