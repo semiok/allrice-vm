@@ -545,11 +545,11 @@ export async function setupNativeWebFixture(
          ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
          ...(${isolated.accountSubagentControl === true} ? ['subagents'] : [])];
        export async function apply(ctx, config) {
-         if (${isolated.nativeMemoryEnabled === true}) {
+         if (${isolated.nativeMemoryEnabled === true || isolated.accountBrandMedia === 'synthetic'}) {
            const {appendFileSync} = await import('node:fs');
            ctx.on('session/event', (session,event) => {
              if (event.type === 'tool/result') appendFileSync(${JSON.stringify(join(root, 'tool-outcomes.jsonl'))},
-               JSON.stringify({sessionId:session.id,isError:event.data.message.isError,code:event.data.error?.code})+'\\n');
+               JSON.stringify({sessionId:session.id,callId:event.data.message.toolCallId,isError:event.data.message.isError,code:event.data.error?.code})+'\\n');
            },{global:true});
          }
          if (${isolated.onScheduleDiagnostic !== undefined}) {
