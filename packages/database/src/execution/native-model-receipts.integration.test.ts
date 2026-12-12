@@ -22,6 +22,7 @@ import {
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
+import { EmployeeAccessBusyError } from '../employees/employee-access-cancellation.ts';
 import { prepareRunMemoryContext } from '../run-memory-context.ts';
 import { freezeEmployeeMemoryIndexV2 } from '../employees/employee-documents.ts';
 import { ensureGeneralEmployeeInstance } from '../employees/employee-instances.ts';
@@ -164,6 +165,7 @@ suite('MET229 immutable native model facts — isolated PostgreSQL', () => {
           preparing = prepare();
           if (root) {
             // Keep the existing root NOWAIT denial; do not retry it into success.
+            expect(await preparing).toBeInstanceOf(EmployeeAccessBusyError);
             expect(await preparing).toMatchObject({
               message: 'employee_access_busy',
             });

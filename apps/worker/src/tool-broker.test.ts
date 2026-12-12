@@ -85,6 +85,8 @@ vi.mock('@allrice/database', async (original) => ({
   registerManagedBrowserEvidenceArtifact,
   EmployeeMemoryConflict: (await original<typeof Database>())
     .EmployeeMemoryConflict,
+  EmployeeAccessBusyError: (await original<typeof Database>())
+    .EmployeeAccessBusyError,
   MemoryContextError: (await original<typeof Database>()).MemoryContextError,
   searchToolBrokerSessions: vi.fn(),
   startManagedBrowserTask,
@@ -103,7 +105,7 @@ import {
   ArtifactPublicationRollbackError,
   ArtifactPublicationParentError,
 } from '@allrice/database';
-import type * as Database from '@allrice/database';
+import * as Database from '@allrice/database';
 import { HandlerError, isConfirmedToolFailure } from './errors.js';
 import * as marketData from './market-data.js';
 import * as nativeOffice from './office/native.js';
@@ -327,6 +329,24 @@ describe('Codex hosted search Tool Broker integration', () => {
       }),
     ).rejects.toMatchObject({ code: 'TOOL_INPUT_INVALID' });
     expect(rememberRunMemory).not.toHaveBeenCalled();
+  });
+  it('records an exhausted memory lock refusal as confirmed zero effect for that exact call', async () => {
+    const input = memoryInput();
+    rememberRunMemory.mockRejectedValueOnce(
+      new Database.EmployeeAccessBusyError(),
+    );
+    const busy = await executeRiceTool(input).catch((error) => error);
+    expect(busy).toMatchObject({
+      code: 'MEMORY_CONTEXT_UNAVAILABLE',
+      retryable: false,
+    });
+    expect(
+      isConfirmedToolFailure(busy, {
+        runId: input.context.runId,
+        callId: input.call.id,
+        toolName: input.call.name,
+      }),
+    ).toBe(true);
   });
   it('refuses missing authority, write capability and unbound calls, only confirming known zero effect for this invocation', async () => {
     const input = memoryInput(),

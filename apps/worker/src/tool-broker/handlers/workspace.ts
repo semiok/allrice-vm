@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   rememberRunMemory,
   runtimePolicyDigest,
+  EmployeeAccessBusyError,
   EmployeeMemoryConflict,
   DataAccessError,
   getToolBrokerFile,
@@ -528,6 +529,11 @@ export const rememberWorkspaceMemory: RiceToolHandler = async ({
       error instanceof MemoryTargetInvalidatedError
     )
       throw rejected(error.code, '请使用当前目录仍有效的编号。');
+    if (error instanceof EmployeeAccessBusyError)
+      throw rejected(
+        'MEMORY_CONTEXT_UNAVAILABLE',
+        '记忆暂时繁忙，本次未写入。请稍后再试。',
+      );
     if (error instanceof EmployeeMemoryConflict)
       throw rejected(
         'MEMORY_CONFLICT',

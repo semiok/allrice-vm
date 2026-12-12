@@ -25,6 +25,7 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
+import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
 import { lockEmployeeMemoryInstance } from './employees/employee-instances.ts';
 import {
   assertMemoryWorker,
@@ -130,6 +131,15 @@ async function withRun<T>(
     // Keep the public memory refusal contract when the memory-owned lease
     // guard rejects; callers need not know about the retired experience guard.
     if (error instanceof MemoryWorkerAuthorityError) return unavailable();
+    // The SQL-only transaction has rolled back on every attempt. Preserve
+    // the public NOWAIT refusal instead of leaking a driver error to callers.
+    if (
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      error.code === '55P03'
+    )
+      throw new EmployeeAccessBusyError();
     throw error;
   });
 }
