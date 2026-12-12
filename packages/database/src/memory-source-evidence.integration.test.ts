@@ -62,8 +62,14 @@ suite(
       text = '合成品牌月报入口在资料夹。',
       personal = false,
       withSkill = false,
+      v3 = false,
     ) {
-      const f = await createCompletedRunFixture(db, { authenticated: true });
+      // The published skill-only employee still uses the authorized source
+      // collector. Default Rice now has the V3 write tool and must skip it.
+      const f = await createCompletedRunFixture(db, {
+        authenticated: true,
+        published: !v3,
+      });
       await enableSyntheticMemorySourceCollection(db, f.org);
       const [assignment] =
         await db`select employee_assignment_id id from allrice_employee_runs where run_id=${f.run}`;
@@ -78,6 +84,7 @@ suite(
       const session = await createChatSession(f.owner, {
         workspaceId: f.workspace,
         title: 'Synthetic provenance',
+        employeeAssignmentId: assignment!.id,
         ...(instance ? { employeeInstanceId: instance.id } : {}),
       });
       if (withSkill) {
@@ -110,6 +117,11 @@ suite(
       expect(await startClaimedJob(workerId, job!.id, leaseToken)).toBeTruthy();
       const [run] =
         await db`select user_message_id,execution_snapshot from allrice_employee_runs where run_id=${sent.run.id}`;
+      expect(
+        run!.execution_snapshot.capabilitySnapshot.bindings.toolNames.includes(
+          'workspace.memory.remember',
+        ),
+      ).toBe(v3);
       return {
         ...f,
         session,
@@ -135,7 +147,23 @@ suite(
       return db`select * from allrice_memory_sources where capture_run_id=${runId}`;
     }
     it.each([false, true])(
-      'captures raw human text without a wordlist; Rice/personal=%s, hidden and not effective',
+      'does not schedule legacy capture for V3 Rice even with collection enabled, personal=%s',
+      async (personal) => {
+        const f = await setup(undefined, personal, false, true);
+        await f.finish();
+        const [run] =
+          await db`select status,memory_source_capture_state,memory_source_capture_reason from allrice_employee_runs where run_id=${f.runId}`;
+        expect(run).toEqual({
+          status: 'succeeded',
+          memory_source_capture_state: null,
+          memory_source_capture_reason: null,
+        });
+        await collect();
+        expect(await rows(f.runId)).toEqual([]);
+      },
+    );
+    it.each([false, true])(
+      'captures raw human text without a wordlist; skill-only employee personal=%s, hidden and not effective',
       async (personal) => {
         const text = '“仅本次”与 remember 是合成测试文字，不是代码的分类信号。';
         const f = await setup(text, personal);
