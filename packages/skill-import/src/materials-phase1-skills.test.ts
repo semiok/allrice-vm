@@ -219,8 +219,11 @@ describe('AllRice 4.2.5 materials-phase1 industry skill pack', () => {
       join(packRoot, 'mat-eis-impedance-fit/scripts/benchmark.py'),
       'utf8',
     );
+    expect(eis).toContain('"validityMethod": method');
+    expect(eis).toContain('"rcFallbackWithin2Pct"');
+    expect(eis).toContain('"linKKWithin2Pct"');
     expect(eis).toContain(
-      '"linKKWithin2Pct": linkk_res["maxRelResidualPct"] < 2.0',
+      'residual_check: linkk_res["maxRelResidualPct"] < 2.0',
     );
     expect(eis).toContain(
       '"status": "pass" if all(checks.values()) else "fail"',
@@ -275,11 +278,12 @@ from tempfile import TemporaryDirectory
 import hashlib, json, sys
 script = sys.stdin.read()
 with TemporaryDirectory() as tmp:
-    for skill, checks, expected in [
+    for index, (skill, checks, expected) in enumerate([
         ("mat-eis-impedance-fit", {"linKKWithin2Pct": False}, "Failed or missing benchmark checks"),
+        ("mat-eis-impedance-fit", {"rcFallbackWithin2Pct": False}, "Failed or missing benchmark checks"),
         ("mat-xrd-phase-rietveld", {"siLatticeWithin01Pct": True}, "Missing GSAS-II import proof"),
-    ]:
-        root = Path(tmp) / skill
+    ]):
+        root = Path(tmp) / str(index) / skill
         files = {
             "checks/receipt.json": json.dumps({"dataSource":"sealed-refdata", "status":"pass", "checks":checks}).encode(),
             "results/plot.svg": b"<svg/>",

@@ -267,12 +267,17 @@ def main() -> None:
     res_csv = ["freq_Hz,rel_res_real,rel_res_imag"] + [
         f"{freqs_f[i]:.6g},{rel_res_re[i]:.6e},{rel_res_im[i]:.6e}" for i in range(len(freqs_f))
     ]
+    method = linkk_res["method"]
+    method_label, residual_check = {
+        "impedance.validation.linKK": ("Lin-KK 检验", "linKKWithin2Pct"),
+        "measurement-model-rc-fallback": ("RC 测量模型替代检验（Lin-KK 未完成）", "rcFallbackWithin2Pct"),
+    }[method]
     report = (
         "# MAT26 电化学阻抗谱（EIS）等效电路拟合实测报告\n\n"
         f"- 运行环境：`{platform.system()} {platform.machine()}`，impedance.py `{metrics['runtime']['impedanceVersion']}`\n"
         f"- 耗时：`{wall_s} s` | 峰值 RSS：`{rss_mib} MiB`\n"
         f"- 虚部符号约定：容性半圆 $Z'' < 0$，Nyquist 纵轴绘制 $-Z''$；采用模量加权（`weight_by_modulus=True`）复数联合拟合\n"
-        f"- Lin-KK 检验（`{linkk_res['method']}`）：最大相对残差 `{linkk_res['maxRelResidualPct']}%`\n"
+        f"- {method_label}（`{linkk_res['method']}`）：最大相对残差 `{linkk_res['maxRelResidualPct']}%`\n"
         f"- 等效电路 `R0-p(R1,C1)` 拟合回读：`R0={fitted['R0']:.4f} Ω`（真值 `4.2`），`R1={fitted['R1']:.4f} Ω`（真值 `31.0`），"
         f"`C1={fitted['C1']*1e3:.4f} mF`（真值 `1.1 mF`）；最大参数相对偏差 `{metrics['referenceComparison']['maxParamDeviationRelPct']}%`；"
         f"留出频点复数相对残差 `{hold_rel_err_pct:.4f}%`\n"
@@ -297,7 +302,7 @@ def main() -> None:
         "refdataMounted": sealed_example is not None,
     }
     checks = {
-        "linKKWithin2Pct": linkk_res["maxRelResidualPct"] < 2.0,
+        residual_check: linkk_res["maxRelResidualPct"] < 2.0,
         "holdoutResidualWithin2Pct": hold_rel_err_pct < 2.0,
         "allParamsRecoveredWithin2Pct": all(d < 2.0 for d in dev_pcts.values()),
         "weightingComparisonFinite": comparison_finite,
@@ -307,6 +312,8 @@ def main() -> None:
         "dataSource": "sealed-refdata+synthetic-randles" if sealed_example else "synthetic-randles-64pt",
         "wallTimeSec": wall_s,
         "peakRssMiB": rss_mib,
+        "validityMethod": method,
+        "maxRelResidualPct": linkk_res["maxRelResidualPct"],
         "checks": checks,
     }
     write_bundle(out_dir, payload, env_lock, receipt)

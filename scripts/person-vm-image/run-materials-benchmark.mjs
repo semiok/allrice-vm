@@ -16,7 +16,13 @@ import {
   READONLY_GUEST_MOUNT_PROBE,
 } from '../../packages/person-vm/dist/readonly-artifact.js';
 
-const [msb, root, probeDigest, imageRef, output] = process.argv.slice(2);
+import {
+  benchmarkEnvironment,
+  benchmarkPlan,
+  runBenchmarkVm,
+} from './materials-benchmark-qa.mjs';
+const [msb, qaHome, root, probeDigest, imageRef, output] =
+  process.argv.slice(2);
 assert(
   msb &&
     isAbsolute(msb) &&
@@ -24,9 +30,11 @@ assert(
     probeDigest &&
     imageRef &&
     output &&
-    process.env.MSB_HOME,
-  'Set an isolated MSB_HOME and supply absolute msb, artifact root, probe SHA-256, pinned image and new evidence directory',
+    qaHome &&
+    isAbsolute(qaHome),
+  'Supply absolute msb, isolated QA home, artifact root, probe SHA-256, pinned image and new evidence directory',
 );
+const env = benchmarkEnvironment(qaHome);
 const repo = fileURLToPath(new URL('../../', import.meta.url));
 const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const manifestBytes = readFileSync(
@@ -46,8 +54,6 @@ assert.deepEqual(
     status: 'sealed',
   })),
 );
-const active = new Set(pack.volumes.map((v) => v.artifactId));
-const mounted = new Set(pack.volumes.map((v) => v.guestMount));
 const profile = {
   imageRef,
   imageDigest: imageRef.split('@')[1],
@@ -85,9 +91,17 @@ for (const disk of launch.readOnlyVolumes) {
   );
 }
 save('launch.json', launch);
+const { selected, skipped } = benchmarkPlan(
+  manifest,
+  launch,
+  process.env.SKIP_UNMOUNTED_SOLVERS === '1',
+);
+const checked = selected.map((skill) => skill.name);
+save('plan.json', { checked, skipped });
 const name = 'materials-qa-' + randomUUID();
 const cli = (...args) =>
   execFileSync(msb, args, {
+    env,
     encoding: 'utf8',
     maxBuffer: 8 * 1024 * 1024,
     stdio: ['ignore', 'pipe', 'inherit'],
@@ -142,114 +156,116 @@ const args = mounts.flatMap((m) => {
   ];
 });
 const memory = profile.memoryMiB + 'M';
-cli(
-  'create',
-  imageRef,
-  '--name',
-  name,
-  '--memory',
-  memory,
-  '--max-memory',
-  memory,
-  '--cpus',
-  '2',
-  '--max-cpus',
-  '2',
-  '--pull',
-  'never',
-  '--net-default',
-  'deny',
-  '--workdir',
-  '/',
-  ...args,
-);
-try {
-  const before = await attest('before');
-  const script = 'scripts/run-materials-phase1-arm64-benchmarks.sh';
-  guest('/bin/mkdir', '-p', '/tmp/scripts');
-  const runnerSha256 = stage(join(repo, script), '/tmp/' + script);
-  for (const skill of manifest.skills) {
-    const path = skill.directory + '/scripts';
-    guest('/bin/mkdir', '-p', '/tmp/' + path);
-    const resource = skill.resources.find(
-      (r) => r.path === 'scripts/benchmark.py',
-    );
-    stage(
-      join(repo, path, 'benchmark.py'),
-      '/tmp/' + path + '/benchmark.py',
-      resource.checksum,
-    );
-  }
-  const allowSkip = process.env.SKIP_UNMOUNTED_SOLVERS === '1';
-  const log = guest(
-    '/bin/bash',
-    '-c',
-    'INSIDE_LINUX_ARM64=1 SKIP_UNMOUNTED_SOLVERS="$1" /bin/bash "$2" /tmp/results > /tmp/checks.log 2>&1; rc=$?; cat /tmp/checks.log; exit "$rc"',
-    'bench',
-    allowSkip ? '1' : '0',
-    '/tmp/' + script,
-  );
-  save('guest.log', log);
-  const checked = [];
-  const skipped = [];
-  for (const skill of manifest.skills) {
-    if (
-      active.has(skill.requirements.envArtifactId) &&
-      skill.requirements.refdataMounts.every((path) => mounted.has(path))
-    ) {
-      assert(log.split('\n').includes('CHECKED ' + skill.name), skill.name);
-      checked.push(skill.name);
-    } else {
-      assert(
-        allowSkip && log.includes('SKIP ' + skill.name + ' (pending:'),
-        skill.name,
+const result = await runBenchmarkVm(
+  { name, imageRef, cli, save },
+  [
+    '--memory',
+    memory,
+    '--max-memory',
+    memory,
+    '--cpus',
+    '2',
+    '--max-cpus',
+    '2',
+    '--pull',
+    'never',
+    '--net-default',
+    'deny',
+    '--workdir',
+    '/',
+    ...args,
+  ],
+  async (createdAt) => {
+    try {
+      const before = await attest('before');
+      assert.equal(before.createdAt, createdAt);
+      const script = 'scripts/run-materials-phase1-arm64-benchmarks.sh';
+      guest('/bin/mkdir', '-p', '/tmp/scripts');
+      const runnerSha256 = stage(join(repo, script), '/tmp/' + script);
+      for (const skill of selected) {
+        const path = skill.directory + '/scripts';
+        guest('/bin/mkdir', '-p', '/tmp/' + path);
+        const resource = skill.resources.find(
+          (r) => r.path === 'scripts/benchmark.py',
+        );
+        stage(
+          join(repo, path, 'benchmark.py'),
+          '/tmp/' + path + '/benchmark.py',
+          resource.checksum,
+        );
+      }
+      const log = guest(
+        '/bin/bash',
+        '-c',
+        'INSIDE_LINUX_ARM64=1 /bin/bash "$@" > /tmp/checks.log 2>&1; rc=$?; cat /tmp/checks.log; exit "$rc"',
+        'bench',
+        '/tmp/' + script,
+        '/tmp/results',
+        ...checked,
       );
-      skipped.push(skill.name);
+      save('guest.log', log);
+      assert.deepEqual(
+        log.split('\n').filter((line) => line.startsWith('CHECKED ')),
+        checked.map((skill) => 'CHECKED ' + skill),
+      );
+      guest(
+        '/bin/tar',
+        'czf',
+        '/tmp/results.tar.gz',
+        '-C',
+        '/tmp/results',
+        '.',
+      );
+      cli('cp', name + ':/tmp/results.tar.gz', join(out, 'results.tar.gz'));
+      const resultsSha256 = sha(readFileSync(join(out, 'results.tar.gz')));
+      assert.equal(
+        guest('/usr/bin/sha256sum', '/tmp/results.tar.gz').split(' ')[0],
+        resultsSha256,
+      );
+      const after = await attest('after');
+      assert.equal(after.bootId, before.bootId);
+      assert.equal(after.createdAt, before.createdAt);
+      return {
+        before,
+        after,
+        releaseDigest: pack.releaseDigest,
+        manifestSha256: MATERIALS_SCIENCE_PACK_MANIFEST_SHA256,
+        probeDigest,
+        imageRef,
+        volumes: pack.volumes,
+        runnerSha256,
+        resultsSha256,
+        checked,
+        skipped,
+        xrd: 'GSAS-II import, real mineral peaks and synthetic SciPy profile fit only. No GSAS-II refinement.',
+      };
+    } catch (error) {
+      try {
+        if (error.stdout) save('failed.log', error.stdout);
+        guest(
+          '/bin/tar',
+          'czf',
+          '/tmp/failed.tar.gz',
+          '-C',
+          '/tmp/results',
+          '.',
+        );
+        cli('cp', name + ':/tmp/failed.tar.gz', join(out, 'failed.tar.gz'));
+      } catch {
+        /* A preflight failure may have no numerical outputs. */
+      }
+      throw error;
     }
-  }
-  guest('/bin/tar', 'czf', '/tmp/results.tar.gz', '-C', '/tmp/results', '.');
-  cli('cp', name + ':/tmp/results.tar.gz', join(out, 'results.tar.gz'));
-  const resultsSha256 = sha(readFileSync(join(out, 'results.tar.gz')));
-  assert.equal(
-    guest('/usr/bin/sha256sum', '/tmp/results.tar.gz').split(' ')[0],
-    resultsSha256,
+  },
+);
+save('receipt.json', result);
+
+for (const skill of checked)
+  console.log(
+    'PASS',
+    skill,
+    skill === 'mat-xrd-phase-rietveld'
+      ? '(GSAS-II import, real peaks, SciPy fixture only)'
+      : '',
   );
-  const after = await attest('after');
-  assert.equal(after.bootId, before.bootId);
-  assert.equal(after.createdAt, before.createdAt);
-  save('receipt.json', {
-    before,
-    after,
-    releaseDigest: pack.releaseDigest,
-    manifestSha256: MATERIALS_SCIENCE_PACK_MANIFEST_SHA256,
-    probeDigest,
-    imageRef,
-    volumes: pack.volumes,
-    runnerSha256,
-    resultsSha256,
-    checked,
-    skipped,
-    xrd: 'GSAS-II import, real mineral peaks and synthetic SciPy profile fit only. No GSAS-II refinement.',
-  });
-  for (const skill of checked)
-    console.log(
-      'PASS',
-      skill,
-      skill === 'mat-xrd-phase-rietveld'
-        ? '(GSAS-II import, real peaks, SciPy fixture only)'
-        : '',
-    );
-  for (const skill of skipped) console.log('SKIP', skill, '(pending)');
-} catch (error) {
-  if (error.stdout) save('failed.log', error.stdout);
-  try {
-    guest('/bin/tar', 'czf', '/tmp/failed.tar.gz', '-C', '/tmp/results', '.');
-    cli('cp', name + ':/tmp/failed.tar.gz', join(out, 'failed.tar.gz'));
-  } catch {
-    /* A preflight failure may have no numerical outputs. */
-  }
-  throw error;
-} finally {
-  cli('stop', name);
-  cli('rm', name);
-}
+for (const skill of skipped) console.log('SKIP', skill, '(pending)');

@@ -1,0 +1,179 @@
+import {
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it } from 'vitest';
+import {
+  benchmarkEnvironment,
+  benchmarkPlan,
+  runBenchmarkVm,
+} from './materials-benchmark-qa.mjs';
+
+it('pins the msb home, config and all writable paths to the chosen QA root', () => {
+  const home = mkdtempSync(join(realpathSync(tmpdir()), 'materials-qa-'));
+  try {
+    const config = join(home, 'msb-config.json');
+    const keys = [
+      'cache',
+      'sandboxes',
+      'volumes',
+      'snapshots',
+      'logs',
+      'secrets',
+    ];
+    const paths = Object.fromEntries(keys.map((key) => [key, join(home, key)]));
+    writeFileSync(config, JSON.stringify({ home, paths }));
+    expect(benchmarkEnvironment(home)).toEqual({
+      HOME: home,
+      MSB_HOME: home,
+      MSB_CONFIG_PATH: config,
+      PATH: '/usr/bin:/bin',
+      LANG: 'C.UTF-8',
+    });
+    symlinkSync(home, paths.logs);
+    expect(() => benchmarkEnvironment(home)).toThrow();
+    writeFileSync(
+      config,
+      JSON.stringify({ home, paths: { ...paths, cache: tmpdir() } }),
+    );
+    expect(() => benchmarkEnvironment(home)).toThrow(/cache/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it('plans from verified volumes and requirements before staging any solver', () => {
+  const manifest = JSON.parse(
+    readFileSync(
+      new URL(
+        '../../skills/industry/materials-phase1/pack-manifest.json',
+        import.meta.url,
+      ),
+      'utf8',
+    ),
+  );
+  const sealed = manifest.vm.readOnlyVolumes.filter(
+    (v) => v.status === 'sealed',
+  );
+  const launch = { readOnlyVolumes: sealed };
+  expect(() => benchmarkPlan(manifest, launch, false)).toThrow(/chem-qe/);
+  const plan = benchmarkPlan(manifest, launch, true);
+  expect(plan.selected).toHaveLength(7);
+  expect(plan.skipped).toEqual([
+    'mat-qe-dft-convergence',
+    'mat-lammps-elastic-md',
+    'mat-mlip-mace-chgnet',
+  ]);
+  const withLammps = [
+    ...sealed,
+    manifest.vm.readOnlyVolumes.find((v) => v.artifactId === 'chem-lammps'),
+  ];
+  expect(
+    benchmarkPlan(manifest, { readOnlyVolumes: withLammps }, true).skipped,
+  ).toEqual(plan.skipped);
+  for (const id of ['materials-oqmd', 'materials-crystal', 'materials-fonts'])
+    expect(() =>
+      benchmarkPlan(
+        manifest,
+        { readOnlyVolumes: sealed.filter((v) => v.artifactId !== id) },
+        true,
+      ),
+    ).toThrow(id);
+});
+
+function scenario(fault) {
+  const name = 'this-run',
+    imageRef = 'qa-image';
+  const own = { name, image: imageRef, created_at: 'now', status: 'Running' };
+  const rows = [{ ...own, name: 'other-run' }];
+  if (fault === 'occupied') rows.push(own);
+  const calls = [],
+    evidence = {};
+  function cli(op, arg) {
+    calls.push(op);
+    if (op === 'list') return JSON.stringify(rows);
+    if (op === 'create') {
+      rows.push(own);
+      if (fault === 'late-create') throw Error('registration failed');
+      return;
+    }
+    expect(arg).toBe(name);
+    if (op === 'stop') {
+      if (fault === 'stop') throw Error('still running');
+      own.status = 'Stopped';
+      if (fault === 'late-stop') throw Error('stop error');
+      if (fault === 'replaced') own.created_at = 'later';
+    } else if (op === 'rm') {
+      if (fault === 'rm') throw Error('rm error');
+      rows.pop();
+    }
+  }
+  const save = (key, value) => {
+    evidence[key] = value;
+  };
+  const result = runBenchmarkVm(
+    { name, imageRef, cli, save },
+    [],
+    async (createdAt) => {
+      expect(createdAt).toBe('now');
+      if (fault === 'late-stop') throw Error('numeric failure');
+      return 'checked';
+    },
+  );
+  return { result, calls, evidence, rows };
+}
+
+it('returns the checked result only after confirmed removal', async () => {
+  const { result, calls, evidence, rows } = scenario();
+  await expect(result).resolves.toBe('checked');
+  expect(calls.slice(-2)).toEqual(['rm', 'list']);
+  expect(rows.map((row) => row.name)).toEqual(['other-run']);
+  expect(evidence['cleanup.json']).toMatchObject({
+    state: 'absent',
+    primaryError: null,
+    cleanupErrors: [],
+  });
+});
+
+it('reclaims a partially created VM and keeps a failed run separate from a late stop error', async () => {
+  for (const [fault, primaryError, cleanupErrors] of [
+    ['late-create', 'registration failed', []],
+    ['late-stop', 'numeric failure', ['stop error']],
+  ]) {
+    const { result, evidence } = scenario(fault);
+    await expect(result).rejects.toMatchObject({
+      errors: [primaryError, ...cleanupErrors].map((message) =>
+        expect.objectContaining({ message }),
+      ),
+    });
+    expect(evidence['cleanup.json']).toMatchObject({
+      state: 'absent',
+      primaryError,
+      cleanupErrors,
+    });
+  }
+});
+
+it.each([
+  ['stop', 'Running'],
+  ['rm', 'Stopped'],
+  ['replaced', 'unconfirmed'],
+])('rejects incomplete cleanup on %s', async (fault, state) => {
+  const { result, calls, evidence } = scenario(fault);
+  await expect(result).rejects.toThrow(AggregateError);
+  if (fault !== 'rm') expect(calls).not.toContain('rm');
+  expect(evidence['cleanup.json'].state).toBe(state);
+  expect(evidence['cleanup.json'].cleanupErrors.length).toBeGreaterThan(0);
+});
+
+it('does not touch a pre-existing VM even if the image matches', async () => {
+  const { result, calls } = scenario('occupied');
+  await expect(result).rejects.toThrow();
+  expect(calls).toEqual(['list']);
+});

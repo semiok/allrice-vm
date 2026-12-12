@@ -8,8 +8,13 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PACK_ROOT="$REPO_ROOT/skills/industry/materials-phase1"
-EVIDENCE_DIR="${1:-${EVIDENCE_DIR:-$REPO_ROOT/.local/materials-phase1-evidence}}"
-SKIP_UNMOUNTED_SOLVERS="${SKIP_UNMOUNTED_SOLVERS:-0}"
+# The Host sends only the scripts and names approved for this launch.
+if (( $# < 2 )); then
+  echo "ERROR: missing output directory or verified skill selection" >&2
+  exit 1
+fi
+EVIDENCE_DIR="$1"
+shift
 
 echo "=== AllRice 4.2.5 Materials Phase 1 ARM64 Benchmark Runner ==="
 echo "PACK_ROOT=$PACK_ROOT"
@@ -142,42 +147,27 @@ for input in \
   fi
 done
 
-SKILLS=(
-  "mat-ase-structures"
-  "mat-pymatgen-analysis"
-  "mat-qe-dft-convergence"
-  "mat-lammps-elastic-md"
-  "mat-mlip-mace-chgnet"
-  "mat-xrd-phase-rietveld"
-  "mat-pycalphad-phase-diagram"
-  "mat-offline-refdb-verify"
-  "mat-raman-spectroscopy"
-  "mat-eis-impedance-fit"
-)
-
-for skill in "${SKILLS[@]}"; do
+for skill in "$@"; do
   out="$EVIDENCE_DIR/$skill"
   solver_args=()
   py="$crystal"
-  pending=()
   case "$skill" in
+    mat-ase-structures|mat-pymatgen-analysis) ;;
     mat-qe-dft-convergence)
       solver=/opt/science/chem-qe/bin/pw.x
-      [[ -f "$solver" && -x "$solver" ]] || pending+=(chem-qe)
       solver_args=(--solver "$solver")
       ;;
     mat-lammps-elastic-md)
       solver=/opt/science/chem-lammps/bin/lmp
       if [[ ! -e "$solver" ]]; then solver=/opt/science/chem-lammps/bin/lammps; fi
-      [[ -f "$solver" && -x "$solver" ]] || pending+=(chem-lammps)
       if [[ ! -f /opt/refdata/chem-eam/Al99.eam.alloy && ! -f /opt/refdata/chem-eam/Al_mm.eam.fs && ! -f /opt/refdata/chem-eam/Al_jnp.eam ]]; then
-        pending+=(chem-eam)
+        echo "ERROR: missing approved EAM potential" >&2
+        exit 1
       fi
       solver_args=(--solver "$solver")
       ;;
     mat-mlip-mace-chgnet)
       py=/opt/science/chem-mlip-cpu/bin/python
-      [[ -f "$py" && -x "$py" ]] || pending+=(chem-mlip-cpu)
       ;;
     mat-xrd-phase-rietveld)
       solver_args=(--require-gsas)
@@ -190,15 +180,8 @@ for skill in "${SKILLS[@]}"; do
       py=/opt/science/materials-characterization-env/spectra/bin/python ;;
     mat-eis-impedance-fit)
       py=/opt/science/materials-phase1-native/electrochemical-impedance/bin/python ;;
+    *) echo "ERROR: unknown benchmark $skill" >&2; exit 1 ;;
   esac
-  if (( ${#pending[@]} )); then
-    if [[ "$SKIP_UNMOUNTED_SOLVERS" == "1" ]]; then
-      echo "SKIP $skill (pending: ${pending[*]})"
-      continue
-    fi
-    echo "ERROR: $skill requires ${pending[*]}" >&2
-    exit 1
-  fi
   if [[ ! -f "$py" || ! -x "$py" ]]; then
     echo "ERROR: missing sealed interpreter $py" >&2
     exit 1

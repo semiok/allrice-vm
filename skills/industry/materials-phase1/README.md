@@ -6,16 +6,18 @@
 
 ### 隔离 ARM64 挂盘验收
 
-在本版干净仓库按项目工具链构建 contracts、database、person-vm 及其依赖。使用独立 `MSB_HOME`、隔离的 msb 配置、已拉取的 Linux ARM64 镜像（含 `@sha256:…`）、已审核挂载探针摘要和只读制品根。根目录按 `<artifactId>/<digest>/volume.ext4` 存放 17 个批准的封签卷，另有 `.mount-probe/<digest>/volume.ext4`。只用隔离副本，禁止传共享 Dev、正式账号目录或工作盘。`$OUTPUT` 必须为全新目录。
+在本版干净仓库按项目工具链构建 contracts、database、person-vm 及其依赖。使用独立的绝对路径 `QA_HOME` 和其下的 `msb-config.json`、已拉取的 Linux ARM64 镜像（含 `@sha256:…`）、已审核挂载探针摘要和只读制品根。根目录按 `<artifactId>/<digest>/volume.ext4` 存放 17 个批准的封签卷，另有 `.mount-probe/<digest>/volume.ext4`。只用隔离副本，禁止传共享 Dev、正式账号目录或工作盘。`$OUTPUT` 必须为全新目录。
 
 ```bash
 SKIP_UNMOUNTED_SOLVERS=1 node --experimental-strip-types scripts/person-vm-image/run-materials-benchmark.mjs \
-  "$MSB_ABSOLUTE" "$QA_ARTIFACT_ROOT" "$PROBE_SHA256" "$IMAGE_REF" "$OUTPUT"
+  "$MSB_ABSOLUTE" "$QA_HOME" "$QA_ARTIFACT_ROOT" "$PROBE_SHA256" "$IMAGE_REF" "$OUTPUT"
 ```
 
-仅在明确允许跳过本版待挂载求解器时设置上面的跳过变量。Host 复用正式卷解析器验裸盘和探针，创建独立断网测试 VM。运行前后核对相同启动身份、实际 msb 配置及 Guest 块设备、挂点与标志，取回并比对结果包摘要后才输出 `PASS`。保留 `launch.json`、两组 inspect、mounts 与 identity、`guest.log`、`results.tar.gz` 和 `receipt.json`，分列 7 项通过与 3 项 `SKIP`。目录含 Host 路径，仅限 QA 私存。只清理本次新建的 VM，保留首败。此步骤不证明生产账号切换或留存盘重建。
+`QA_HOME` 取实际目录路径。配置的 `home` 必须指向它，`cache`、`sandboxes`、`volumes`、`snapshots`、`logs`、`secrets` 分别指向其中同名的独立子目录。命令固定这套 QA 环境，不沿用父进程的 HOME、MSB_HOME 或 MSB_CONFIG_PATH。
 
-Guest 的 `scripts/run-materials-phase1-arm64-benchmarks.sh` 只输出 `CHECKED` 和 `SKIP`，独立运行不能取得挂盘通过凭据。仅用本版正式路径，缺必需输入、错误字体、无效显式求解器或任一检查失败即拒绝。ASE 和 pymatgen 使用解析晶体夹具。XRD 仅覆盖 GSAS-II 核心导入、矿物实谱寻峰和 SciPy 合成谱拟合，未执行 MAT18 求解。真实精修须另备同一实测谱的仪器参数和相结构并回读 GSAS-II 工程、收敛与残差证据。EIS 保留同谱双权重对照，按实际检验方法记录残差。每份通过的 `checks/receipt.json` 记录 `chartFont`，回读 `manifest.json` 核对转换后的 SVG 字形与文件摘要。
+仅在明确允许跳过本版待挂载求解器时设置上面的跳过变量。Host 先按封签卷和技能的环境、数据依赖决定本次清单。缺少已声明的 pending 依赖时，允许跳过才记入跳过清单，否则中止。未选中的脚本不传入 Guest。Host 复用正式卷解析器验裸盘和探针，创建独立断网测试 VM。运行前后核对相同启动身份、实际 msb 配置及 Guest 块设备、挂点与标志，取回并比对结果包摘要，确认本轮实例已释放后才签发总回执并输出 `PASS`。保留 `launch.json`、`plan.json`、`attempt.json`、`cleanup.json`、两组 inspect、mounts 与 identity、`guest.log`、`results.tar.gz` 和 `receipt.json`，分列 7 项通过与 3 项 `SKIP`。目录含 Host 路径，仅限 QA 私存。只清理本次新建的 VM，保留首败。若清理报错，核对该 QA 配置下本次实例名称、镜像与创建时间，确认状态后才能处理残留。不得依据名称前缀批量删除。此步骤不证明生产账号切换或留存盘重建。
+
+Guest 的 `scripts/run-materials-phase1-arm64-benchmarks.sh` 仅对 Host 指定的项目输出 `CHECKED`，独立运行不能取得挂盘通过凭据。仅用本版正式路径，缺必需输入、错误字体、无效显式求解器或任一检查失败即拒绝。ASE 和 pymatgen 使用解析晶体夹具。XRD 仅覆盖 GSAS-II 核心导入、矿物实谱寻峰和 SciPy 合成谱拟合，未执行 MAT18 求解。真实精修须另备同一实测谱的仪器参数和相结构并回读 GSAS-II 工程、收敛与残差证据。EIS 保留同谱双权重对照。回执用 `validityMethod` 区分 Lin-KK 与 RC 测量模型替代检验，对应 `linKKWithin2Pct` 或 `rcFallbackWithin2Pct`，两者均要求最大相对残差严格小于 2%。每份通过的 `checks/receipt.json` 记录 `chartFont`，回读 `manifest.json` 核对转换后的 SVG 字形与文件摘要。
 
 ## 技能矩阵（10 条覆盖高频材料科研闭环）
 

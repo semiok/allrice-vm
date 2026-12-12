@@ -1004,8 +1004,8 @@
         },
         {
           "path": "scripts/benchmark.py",
-          "bytes": 15741,
-          "checksum": "sha256:ba1d2bbbcdf626baaeeb4f8637988ff08a8cb8954f5eee77cc6a3459f840a223"
+          "bytes": 16114,
+          "checksum": "sha256:86144dbc611abc1ae49938691fb4b4404cd6d55dfb183f5a45733cf4d108bb9b"
         }
       ],
       "requirements": {
