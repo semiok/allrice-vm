@@ -25,7 +25,6 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
-import { employeeAccessTransaction } from './employees/employee-access-cancellation.ts';
 import { lockEmployeeMemoryInstance } from './employees/employee-instances.ts';
 import {
   assertMemoryWorker,
@@ -190,7 +189,7 @@ async function assertMemoryIndexCurrent(
   current: EmployeeMemoryScope,
   state: RunMemoryContextV2State,
   projection?: { document: string; capabilitySnapshot: unknown },
-  requested?: number,
+  requested: readonly number[] = [],
   check?: SourceCheck,
 ) {
   const disclosure = memoryIndexDisclosureOrdinals(projection?.document ?? '');
@@ -228,7 +227,9 @@ async function assertMemoryIndexCurrent(
         : Buffer.byteLength(renderMemoryDetailV2(pin.number, pair)) <=
           state.spentBytes - state.initial.bytes);
     if (
-      (retained || disclosure.has(pin.number) || requested === pin.number) &&
+      (retained ||
+        disclosure.has(pin.number) ||
+        requested.includes(pin.number)) &&
       !permitted(row)
     )
       return unavailable();
@@ -313,10 +314,9 @@ export async function rememberRunMemory(
     }
     const [run] =
       await tx`select er.prompt_snapshot->'employeeDocuments'->>'memory' document
-  from allrice_employee_runs er join allrice_chat_sessions s on er.session_id=s.id
+  from allrice_employee_runs er
   where er.run_id=${scope.runId} and er.user_message_id=${userMessageId} and not er.method_authoring
-  and s.archived_at is null and not exists(select 1 from allrice_message_attachments where message_id in (${userMessageId},${sourceId}))
-  for share of s`;
+  and not exists(select 1 from allrice_message_attachments where message_id in (${userMessageId},${sourceId}))`;
     if (!run) return unavailable();
     const state = parseState(raw);
     assertFrozenDocument(run.document, state);
@@ -333,6 +333,7 @@ export async function rememberRunMemory(
       state.pins.map((p) => p.id),
       undefined,
       'run:v3:' + sourceDigest,
+      { messageId: sourceId, sessionId: scope.sessionId },
     );
     await lockEmployeeMemoryOrder(tx, current);
     return applyMemoryAction(
@@ -355,7 +356,11 @@ export async function rememberRunMemory(
           current,
           state,
           { document: run.document, capabilitySnapshot },
-          undefined,
+          action.action === 'remember'
+            ? []
+            : 'keepNumber' in action
+              ? [action.number, action.keepNumber]
+              : [action.number],
           check,
         );
         return {
@@ -392,7 +397,7 @@ export async function readRunMemoryOrdinal(
         current,
         state,
         { document: documents.data.memory, capabilitySnapshot },
-        number,
+        [number],
       );
       const pin = state.pins[number - 1];
       if (!pin) throw new MemoryOrdinalOutsideIndexError();
@@ -431,7 +436,7 @@ export async function assertRunMemoryContextCurrent(
   scope: MemoryRunScope,
   expectedDocument?: string,
 ) {
-  await employeeAccessTransaction(
+  await withRetryableTransaction(
     getDatabase(),
     async (tx) => {
       await tx`set local lock_timeout = '2000ms'`;
@@ -453,6 +458,6 @@ export async function assertRunMemoryContextCurrent(
         capabilitySnapshot: run?.capability_snapshot,
       });
     },
-    { retryLockBusy: () => false },
+    { site: 'employee-memory-run-current', retryLockTimeout: false },
   );
 }

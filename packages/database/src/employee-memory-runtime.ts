@@ -369,7 +369,7 @@ async function caller<T>(
   }
 }
 function qualifier(bound: BoundMemory, signal: AbortSignal) {
-  return async (rows: MemoryOrigin[]) => {
+  return async (rows: MemoryOrigin[], roots: ReadonlyMap<string, unknown>) => {
     const stored = rows.flatMap((row) => {
       const x = nativeMemorySource(row.metadata);
       return x ? [x] : [];
@@ -381,7 +381,7 @@ function qualifier(bound: BoundMemory, signal: AbortSignal) {
         StoredHumanSourceSelectorProjectionSchema.strip().parse(x),
       ]),
     );
-    const current = await bound.reads.storedSources([...keys.values()]);
+    const current = await bound.reads.storedSources([...keys.values()], roots);
     const byRef = new Map(current.map((x) => [x.nativeCall.callRef, x]));
     for (const row of rows)
       await requireStoredNativeMemorySource(

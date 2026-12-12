@@ -395,25 +395,18 @@ export async function readLockedNativeMemoryExecutionEvidence(
   return { original, first, nativeRequestRef: nativeRef, call: persistedTool };
 }
 
-// Historical disclosure has no VM liveness requirement. Lock the sorted set
-// of source sessions first, then fetch both attempts and the original call
+// Historical disclosure has no VM liveness requirement. The caller has locked all
+// source sessions in one batch. Fetch both attempts and the original call
 // by their persisted keys. Never fetch chat text or replay an execution.
 export async function readStoredMemoryEvidenceBatch(
   tx: Sql | TransactionSql,
   identity: DEntryIdentity,
   selectors: { threadId: string; b: string; nativeCall: { callRef: string } }[],
+  roots: ReadonlyMap<string, unknown>,
 ) {
   if (!selectors.length) return [];
   const { organizationId, workspaceId, personId, employeeInstanceId } =
     identity;
-  const sessions = await tx<
-    { id: string; root: unknown }[]
-  >`select s.id,s.d_entry_native_root root from allrice_chat_sessions s
- where s.id=any(${[...new Set(selectors.map((x) => x.threadId))]}::uuid[]) and s.organization_id=${organizationId}
- and s.workspace_id=${workspaceId} and s.owner_id=${personId} and s.archived_at is null and s.execution_generation='4.0'
- and coalesce(s.employee_instance_id,s.employee_assignment_id)=${employeeInstanceId}
- order by s.id for share of s`;
-  const roots = new Map(sessions.map((r) => [r.id, r.root]));
   const rows = await tx<
     {
       ref: string;
