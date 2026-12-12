@@ -52,6 +52,8 @@ import type { PersonVmWebRoster } from './web-endpoints.ts';
 type GatewayPreparation = {
   binding: PersonVmBinding;
   request: AbortSignal;
+  /** Await all preparation here. Only the subsequent activation may
+   * start a provider or leave a live process behind. */
   prepare(signal: AbortSignal): Promise<void>;
   wake?(
     signal: AbortSignal,
@@ -1360,16 +1362,17 @@ export class PersonVmAdmissionHost
         report('released');
       } catch (error) {
         report('release_failed');
-        if (entry) {
+        // Only a confirmed join reaches this point. Idle/upgrade can
+        // retry this exact deletion even if its commit ACK was lost.
+        if (entry || (owned.gateway && !owned.activated))
           this.retainJoinedPermitRelease(
             permit.binding.personId,
             permit.permitId,
-            'entry',
+            permit.participant,
             owned.owner,
           );
-          if (owned.operationId !== NATIVE_ROSTER_PREPARATION_OPERATION)
-            throw new EntryPermitReleasePending(error);
-        }
+        if (entry && owned.operationId !== NATIVE_ROSTER_PREPARATION_OPERATION)
+          throw new EntryPermitReleasePending(error);
         throw error;
       }
     })());

@@ -3,6 +3,7 @@ import type { ModelCallBinding, ModelGatewayAdmission } from './contract.ts';
 import {
   createLinkedAbortSignal,
   PersonVmAdmissionHost,
+  PersonVmError,
   type LinkedAbortSignal,
   type PersonVmAdmissionPermit,
 } from '@allrice/person-vm';
@@ -15,6 +16,20 @@ type QueuedWork<T> = (
 ) => Promise<Outcome<T>>;
 type ActiveWork<T> = (signal: AbortSignal) => Promise<Outcome<T>>;
 type RetainUnfinished = (permit: PersonVmAdmissionPermit) => void;
+
+// Keep the original denial for the HTTP handler and its diagnostic allowlist.
+// In particular, the Worker reports a binding mismatch by its exact message.
+export function deniedByIdentityOrData(error: unknown): boolean {
+  return (
+    (error instanceof PersonVmError && error.code === 'AUTHORIZATION_DENIED') ||
+    (error instanceof Error &&
+      error.message === 'D_ENTRY_BUSINESS_ATTRIBUTION_DENIED') ||
+    (typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      error.code === 'authorization_denied')
+  );
+}
 
 /** Local Promise ownership only. Gate/permit/ACK/cursor authority stays in the
  * injected shared host. One activation owns the SAME real request, including
@@ -166,17 +181,20 @@ async function ownGatewayPermit<T>(
               try {
                 await boundary.prepareGatewayStream(permit, active);
               } catch (error) {
-                // An explicit refusal joins preparation without an open
-                // provider. Uncertain evidence writes retain the permit.
-                if (
-                  error instanceof ModelGatewayError &&
-                  (error.code === 'AUTHORIZATION_DENIED' ||
-                    error.code === 'ADMISSION_CLOSED' ||
-                    error.code === 'DUPLICATE_CALL' ||
-                    error.code === 'BINDING_INVALID')
-                )
-                  return { ok: false, error };
-                throw error;
+                // Preparation has settled before prepare() can claim a call,
+                // activate the permit or open a provider. Even a lost SQL ACK
+                // is not running VM work. Preserve the error without replaying
+                // the write. Rejections from real work below remain unsafe.
+                return {
+                  ok: false,
+                  error:
+                    error instanceof ModelGatewayError ||
+                    deniedByIdentityOrData(error)
+                      ? error
+                      : new ModelGatewayError('LEDGER_UNAVAILABLE', {
+                          cause: error,
+                        }),
+                };
               }
             }
             return prepare(active, activate);

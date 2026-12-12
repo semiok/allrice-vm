@@ -25,6 +25,7 @@ import {
 } from '@allrice/person-vm';
 import {
   getDatabase,
+  getDiagnosticsDatabase,
   withDatabaseShortRead,
   withDatabaseShortReadProjection,
 } from './core/client.ts';
@@ -816,6 +817,21 @@ async function recordJoinedGoalHost(
   from retired`;
 }
 
+// The worker's independent single-connection diagnostics pool observes a
+// waiting backend. A timed-out transaction itself can no longer query PG.
+// Match the transaction as well as the PID in case the pool reused it.
+async function sampleModelWriter(pid: number, started: string) {
+  const [wait] = await getDiagnosticsDatabase()`
+    select pid,pg_blocking_pids(pid) as blocking_pids from pg_stat_activity
+    where datname=current_database() and pid=${pid} and xact_start=${started}::text::timestamptz
+      and state='active' and wait_event_type='Lock'`;
+  if (wait)
+    console.warn('[DEntryModelIssue] lock wait', {
+      pid,
+      blockingPids: wait.blocking_pids,
+    });
+}
+
 export function createDEntryAccountHostStore(
   sql = getDatabase(),
   clock?: () => Date,
@@ -828,6 +844,13 @@ export function createDEntryAccountHostStore(
     if (clock) return clock();
     const [row] = await tx<{ now: Date }[]>`select clock_timestamp() as now`;
     return row!.now;
+  }
+
+  async function lockWriter(tx: TransactionSql, key: DEntryAccountHostKey) {
+    if (options.requireCutover)
+      await assertDEntryCutoverAdmission(tx, 'account');
+    await lockCurrentVm(tx, key);
+    return exact(tx, key, ['running']);
   }
 
   return {
@@ -1041,6 +1064,50 @@ export function createDEntryAccountHostStore(
       });
     },
 
+    /** Only the pre-dispatch SQL receipt can be replayed. Guest inspection
+     * precedes this call and model reservation/transport follow its commit.
+     * General withWriter callbacks have no such guarantee. */
+    async withModelIssueWriter<T>(
+      key: DEntryAccountHostKey,
+      write: (tx: TransactionSql) => Promise<T>,
+      signal: AbortSignal,
+    ): Promise<T> {
+      let sample: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await withRetryableTransaction(
+          sql,
+          async (tx) => {
+            const [backend] = await tx<{ pid: number; started: string }[]>`
+              select pg_backend_pid() as pid,transaction_timestamp()::text as started,
+                set_config('lock_timeout','500ms',true)`;
+            // Pool checkout is not a lock wait. Sample only this attempt's
+            // backend, asynchronously through the independent diagnostics pool.
+            sample = setTimeout(() => {
+              if (backend)
+                void sampleModelWriter(backend.pid, backend.started).catch(
+                  () => {},
+                );
+            }, 250);
+            sample.unref();
+            await lockWriter(tx, key);
+            signal.throwIfAborted();
+            const result = await write(tx);
+            signal.throwIfAborted();
+            return result;
+          },
+          {
+            site: 'd_entry_model_issue',
+            signal,
+            async beforeAttempt() {
+              clearTimeout(sample);
+            },
+          },
+        );
+      } finally {
+        clearTimeout(sample);
+      }
+    },
+
     /** Keep the transaction through the exact A4/A5 writer commit. Native I/O
      * occurs outside this callback, after its write-ahead marker is committed. */
     async withWriter<T>(
@@ -1049,10 +1116,7 @@ export function createDEntryAccountHostStore(
       assertCommit?: () => void,
     ): Promise<T> {
       const result = await sql.begin(async (tx) => {
-        if (options.requireCutover)
-          await assertDEntryCutoverAdmission(tx, 'account');
-        await lockCurrentVm(tx, key);
-        const host = await exact(tx, key, ['running']);
+        const host = await lockWriter(tx, key);
         let active = false;
         const value = await operation(
           executionWriter(tx, host, () => {

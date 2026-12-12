@@ -75,7 +75,7 @@ import {
   assertDEntryToolClaimWitness,
   type DEntryToolOperationClaim,
 } from './d-entry-tool-operation-claim.ts';
-import { withDEntryNativeToolCallAuthority } from './d-entry-tool-operation.ts';
+import { lockDEntryToolHost } from './d-entry-tool-operation.ts';
 import { prepareDEntryCloudProject } from './d-entry-cloud-project.ts';
 import { readOfficialSkillSources } from './platform-content/vocational-skill-sources.ts';
 import {
@@ -377,6 +377,7 @@ export async function createDEntryCloudOperation(
     throw new RuntimePolicyError('cloud_input_changed');
 
   return input.transaction.savepoint(async (tx) => {
+    const authorize = await lockDEntryToolHost(tx, claim);
     const [run] = await tx<{ execution_spec: unknown }[]>`
       select execution_spec from allrice_runs where id=${runId}
         and organization_id=${organizationId} and workspace_id=${workspaceId}
@@ -426,20 +427,15 @@ export async function createDEntryCloudOperation(
         if (!input.storage)
           throw new RuntimePolicyError('cloud_input_not_authorized');
         const storage = input.storage;
-        return withDEntryNativeToolCallAuthority(
-          tx,
-          task,
-          claim,
-          input.requestId,
-          () =>
-            prepareDEntryCloudProject(tx, {
-              arguments: input.arguments,
-              task,
-              profile,
-              claim,
-              storage,
-              pin: { operationId, callId: snapshotId },
-            }),
+        return authorize(task, input.requestId, () =>
+          prepareDEntryCloudProject(tx, {
+            arguments: input.arguments,
+            task,
+            profile,
+            claim,
+            storage,
+            pin: { operationId, callId: snapshotId },
+          }),
         );
       }
       const args = await resolveDEntryCloudCommandArguments({
@@ -451,16 +447,10 @@ export async function createDEntryCloudOperation(
         sources: skills,
         signal,
       });
-      await withDEntryNativeToolCallAuthority(
-        tx,
-        task,
-        claim,
-        input.requestId,
-        async () => {
-          for (const file of args.inputs)
-            await readDEntryRunInputFile(tx, runId, claim, file);
-        },
-      );
+      await authorize(task, input.requestId, async () => {
+        for (const file of args.inputs)
+          await readDEntryRunInputFile(tx, runId, claim, file);
+      });
       return CloudCommandSchema.parse({
         capability: 'cloud.process.execute',
         arguments: args,

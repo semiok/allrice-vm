@@ -18,6 +18,7 @@ import {
   getDatabase,
   withDatabaseShortRead,
   withDEntryBusinessAuthority,
+  withRetryableTransaction,
   type DEntryBusinessAccessRequest,
   type DEntryBusinessRequest,
   type DEntryBusinessScope,
@@ -183,7 +184,10 @@ export function createProductionDEntryBusiness(input: {
   ): Promise<void>;
   /** A8 supplies its existing account-generation writer for the atomic Run
    * receipt. The same connection carries the business locks and the ledger. */
-  withHostWriter?: DEntryBusinessTransaction;
+  withHostWriter?<T>(
+    write: (tx: BusinessTransaction) => Promise<T>,
+    signal: AbortSignal,
+  ): Promise<T>;
 }) {
   const host = Object.freeze({ ...input.host });
   const gate = createDEntryEmployeeSessionGate(input.session);
@@ -210,7 +214,7 @@ export function createProductionDEntryBusiness(input: {
       signal: AbortSignal,
     ) => Promise<T>,
     options: {
-      withTransaction?: DEntryBusinessTransaction;
+      withTransaction?: (active: AbortSignal) => DEntryBusinessTransaction;
       transaction?: BusinessTransaction;
       liveAttempt?: DEntryLiveModelAttempt;
       allowSucceededTerminal?: boolean;
@@ -299,7 +303,7 @@ export function createProductionDEntryBusiness(input: {
           if (!transaction) verifiedPresets.delete(tx);
         }
       },
-      transaction ? (use) => use(transaction) : withTransaction,
+      transaction ? (use) => use(transaction) : withTransaction?.(active),
       liveAttempt,
       allowSucceededTerminal,
     );
@@ -375,7 +379,15 @@ export function createProductionDEntryBusiness(input: {
         );
         return value;
       },
-      { withTransaction: input.withHostWriter },
+      {
+        withTransaction: (active) => (write) =>
+          input.withHostWriter
+            ? input.withHostWriter(write, active)
+            : withRetryableTransaction(getDatabase(), write, {
+                site: 'd_entry_model_issue',
+                signal: active,
+              }),
+      },
     );
   }
 

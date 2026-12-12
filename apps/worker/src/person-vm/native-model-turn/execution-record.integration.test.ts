@@ -102,7 +102,11 @@ suite(
       }
     }, 30_000);
 
-    async function account() {
+    async function account({
+      useHostWriter = false,
+      lifetime = signal,
+      writer = fixture.db,
+    } = {}) {
       const { db } = fixture;
       const f = await createRunAuthorityFixture(db, { configure: false });
       const login = await createSession(f.user);
@@ -185,10 +189,21 @@ suite(
         signal,
       );
       let onSource: (() => Promise<void>) | undefined;
+      const hostKey = { ...vm, generation: randomUUID() };
+      if (useHostWriter)
+        await db`insert into allrice_d_entry_account_hosts
+          (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+          values (${vm.personId},${vm.organizationId},${vm.vmId},${vm.instanceId},1,
+            ${hostKey.generation},'running',${randomUUID()},clock_timestamp())`;
+      const store = createDEntryAccountHostStore(writer);
       const business = createProductionDEntryBusiness({
         host: vm,
+        withHostWriter: useHostWriter
+          ? (write, active) =>
+              store.withModelIssueWriter(hostKey, write, active)
+          : undefined,
         session,
-        lifetime: signal,
+        lifetime,
         async assertHostCurrent(active) {
           active.throwIfAborted();
         },
@@ -1138,22 +1153,144 @@ suite(
       return running;
     }
 
+    it.each([true, false])(
+      'cancels model issue backoff on lifetime revocation (Host writer: %s)',
+      async (useHostWriter) => {
+        const lifetime = new AbortController();
+        const f = await account({ useHostWriter, lifetime: lifetime.signal });
+        const bound = await f.bind();
+        const reason = Error('Host revoked during backoff');
+        const begin = vi.spyOn(f.db, 'begin');
+        const warnings = vi
+          .spyOn(console, 'warn')
+          .mockImplementation((tag, event) => {
+            if (
+              tag ===
+                '[TransactionRetry] PostgreSQL rolled back a transaction' &&
+              event.site === 'd_entry_model_issue' &&
+              event.outcome === 'retrying'
+            ) {
+              begin.mockClear();
+              queueMicrotask(() => lifetime.abort(reason));
+            }
+          });
+        try {
+          await expect(
+            bound.persist(signal, async (tx) => {
+              await tx`do $$ begin raise exception 'retry' using errcode='55P03'; end $$`;
+            }),
+          ).rejects.toMatchObject({
+            cause: { name: 'AbortError', cause: reason },
+            errors: [
+              expect.any(Error),
+              expect.objectContaining({ code: '55P03' }),
+            ],
+          });
+          expect(lifetime.signal.aborted).toBe(true);
+          expect(signal.aborted).toBe(false);
+          expect(begin).not.toHaveBeenCalled();
+          expect(await f.ledger()).toHaveLength(0);
+        } finally {
+          warnings.mockRestore();
+          begin.mockRestore();
+        }
+      },
+    );
+
+    it('retries a rolled-back 500ms Host writer without replaying reservation or Guest proof', async ({
+      onTestFinished,
+    }) => {
+      const writer = createDedicatedPostgresClient(fixture.db.options, {
+        max: 1,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 1500,
+      });
+      onTestFinished(() => writer.end());
+      const f = await account({ useHostWriter: true, writer });
+      const { db } = f;
+      const first = await f.bind();
+      await f.persist(first);
+      const next = await f.bind({
+        ...f.proposed,
+        execution: { ...f.proposed.execution, executionId: randomUUID() },
+        native: {
+          ...f.proposed.native,
+          attemptId: randomUUID(),
+          callId: randomUUID(),
+          attemptCursor: 4,
+        },
+      });
+      const proof = vi.fn(async () => {});
+      f.pauseSource(proof);
+      const warnings = vi.spyOn(console, 'warn');
+      const observer = createDedicatedPostgresClient(db.options, {
+        max: 1,
+        lockTimeoutMs: 500,
+        statementTimeoutMs: 1500,
+      });
+      const diagnostics = vi
+        .spyOn(database, 'getDiagnosticsDatabase')
+        .mockReturnValue(observer);
+      let pending: ReturnType<typeof f.persist> | undefined;
+      try {
+        await db.begin(async (tx) => {
+          const [blocker] =
+            await tx`select pg_backend_pid() as pid from allrice_runs
+            where id=${next.call.execution.runId} for share`;
+          // Exhaust the writer pool past the sampling delay before allowing
+          // BEGIN. The subsequent Run wait must still identify this blocker.
+          const held = await writer.reserve();
+          const begin = vi.spyOn(writer, 'begin');
+          try {
+            pending = f.persist(next);
+            void pending.catch(() => {});
+            await expect.poll(() => begin.mock.calls.length).toBe(1);
+            await held`select pg_sleep(0.3)`;
+          } finally {
+            held.release();
+            begin.mockRestore();
+          }
+          await expect
+            .poll(() => warnings.mock.calls, { interval: 5, timeout: 3000 })
+            .toContainEqual([
+              '[TransactionRetry] PostgreSQL rolled back a transaction',
+              expect.objectContaining({
+                site: 'd_entry_model_issue',
+                sqlState: '55P03',
+                outcome: 'retrying',
+                attempt: 1,
+              }),
+            ]);
+          expect(warnings).toHaveBeenCalledWith(
+            '[DEntryModelIssue] lock wait',
+            {
+              pid: expect.any(Number),
+              blockingPids: [blocker!.pid],
+            },
+          );
+        });
+        await pending;
+        expect(proof).toHaveBeenCalledTimes(1);
+        expect(await f.ledger()).toHaveLength(0);
+        expect(
+          await db`select id from allrice_run_events where run_id=${next.call.execution.runId}
+          and event_type='step.started' order by sequence`,
+        ).toEqual([
+          { id: first.call.execution.executionId },
+          { id: next.call.execution.executionId },
+        ]);
+        await f.reserve(next);
+        expect(await f.ledger()).toHaveLength(1);
+      } finally {
+        if (pending) await Promise.allSettled([pending]);
+        warnings.mockRestore();
+        diagnostics.mockRestore();
+        await observer.end();
+      }
+    });
+
     it('handles concurrent persistExecution on the same runId without 23505 and enforces strict scope checks', async () => {
       const f = await account();
-      const withGateTimeout = (
-        bound: Awaited<ReturnType<typeof f.bind>>,
-      ): Awaited<ReturnType<typeof f.bind>> => ({
-        ...bound,
-        persist: (active, work) =>
-          bound.persist(active, async (tx, inner) => {
-            // Lift the 500ms lock timeout inside the persist callback only for
-            // the test write-gate barrier so slow CI runners never flake.
-            await tx`set local lock_timeout = '10s'`;
-            await tx`set local statement_timeout = '10s'`;
-            return work(tx, inner);
-          }),
-      });
-
       // 1. 4-way concurrent persistExecution for the same runId with distinct executionIds.
       for (let round = 0; round < 5; round++) {
         const sharedRunId = randomUUID();
@@ -1167,9 +1304,7 @@ suite(
             attemptCursor: 3 + index,
           },
         }));
-        const bindings = await Promise.all(
-          calls.map(async (call) => withGateTimeout(await f.bind(call))),
-        );
+        const bindings = await Promise.all(calls.map((call) => f.bind(call)));
 
         await runAtRunsWriteGate(f.db, 4, () =>
           Promise.all(bindings.map((bound) => f.persist(bound))),
@@ -1214,8 +1349,8 @@ suite(
           attemptCursor: 10,
         },
       };
-      const replayBoundA = withGateTimeout(await f.bind(replayCall));
-      const replayBoundB = withGateTimeout(await f.bind(replayCall));
+      const replayBoundA = await f.bind(replayCall);
+      const replayBoundB = await f.bind(replayCall);
       await runAtRunsWriteGate(f.db, 2, () =>
         Promise.all([f.persist(replayBoundA), f.persist(replayBoundB)]),
       );
