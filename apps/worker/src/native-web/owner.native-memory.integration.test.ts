@@ -1,4 +1,3 @@
-import { encodeEmployeeFileMention } from '@allrice/contracts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -17,6 +16,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import * as client from '../../../../packages/database/src/core/client.ts';
+import { traceMemory } from '../../../../packages/database/src/memory-performance.fixture.ts';
 import { readLockedDEntryNativeRootPin } from '../../../../packages/database/src/d-entry-native-root.ts';
 import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
 import { createNativeEmployeeMemoryHost } from '../../../../packages/database/src/employee-memory-runtime.ts';
@@ -32,12 +32,12 @@ import {
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
+import { checkMemoryReceipt } from '../../../../packages/database/src/employee-memory-receipt.ts';
 import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import { memoryPairDigest } from '../../../../packages/database/src/workspace/employee-memory-primitives.ts';
 import {
   correctManagedEmployeeMemory,
   createChatSession,
-  promoteManagedEmployeeMemory,
 } from '../../../../packages/database/src/workspace/service.ts';
 import {
   listen,
@@ -73,6 +73,7 @@ const recallCode = 'QA-MEMORY-WILLOW-61';
 const updatedRecallCode = 'QA-MEMORY-MAPLE-62';
 const casualPrompt = '今天 btc 大跌，我惨了';
 const candidate = {
+  action: 'remember',
   summary: 'Keep the isolated acceptance note',
   details: `Recall code: ${recallCode}\nThis is a confirmed acceptance note.`,
 };
@@ -146,6 +147,7 @@ it.skipIf(
       });
       if (!authenticated) throw Error('Isolated owner did not authenticate');
       const context = authenticated;
+      await db`insert into allrice_settings(scope_type,key,value) values('system',${dEntryReleasePolicyKey},${db.json({ revision: randomUUID(), defaultGeneration: '3.x', selections: [] })})`;
       // Create two independent employee records before opting the existing
       // member into 4.0, which restricts new employee creation.
       const employee = await createEmployeeInstance(context, {
@@ -199,7 +201,7 @@ it.skipIf(
           defaultGeneration: '3.x',
           selections: [{ organizationId: f.org, personId: f.user }],
         };
-        await tx`insert into allrice_settings(scope_type,key,value) values('system',${dEntryReleasePolicyKey},${tx.json(release)})`;
+        await tx`update allrice_settings set value=${tx.json(release)} where scope_type='system' and key=${dEntryReleasePolicyKey}`;
         await insertEmployeeMemoryPair(
           tx,
           context,
@@ -455,7 +457,12 @@ it.skipIf(
             signal,
           ),
         ).rejects.toMatchObject({ code: 'authorization_denied' });
-        const issued = await publication.root(context, rootInput, signal);
+        const trace = await traceMemory(db);
+        const issued = await trace
+          .measure('rc2-issue', 1, () =>
+            publication.root(context, input, signal),
+          )
+          .finally(() => trace.close());
         expect(firstStep).toBe(receipt.origin.originalExecutionId);
         indexDocument = issued.memoryIndexDocument;
         expect(indexDocument).toContain(
@@ -575,15 +582,8 @@ it.skipIf(
         });
       }
 
-      const fileMarker = encodeEmployeeFileMention({
-        threadId: primary.id,
-        label: 'Native transport fixture',
-        pin: {
-          kind: 'deliverable',
-          objectId: randomUUID(),
-          checksum: 'sha256:' + 'f'.repeat(64),
-        },
-      });
+      const humanText =
+        'Remember the isolated acceptance note. Recall code: ' + recallCode;
       const server = createServer((request, response) => {
         void (async () => {
           const chunks: Buffer[] = [];
@@ -651,7 +651,7 @@ it.skipIf(
               }) =>
                 value.role === 'user' &&
                 value.source?.kind === 'user' &&
-                value.content.some((block) => block.text?.includes(fileMarker)),
+                value.content.some((block) => block.text?.includes(humanText)),
             );
             const attempt = await owner.readNativeAttemptFor(
               context,
@@ -667,16 +667,15 @@ it.skipIf(
             const modelInput = Buffer.concat(chunks).toString('utf8');
             expect(modelInput).toContain(confirmed.details);
             expect(modelInput).toContain(
-              'Memory candidate outcome is unconfirmed. Do not retry.',
+              'Memory outcome is unknown. Do not retry.',
             );
           }
           if (!title && assistantCalls === 4) {
             const modelInput = Buffer.concat(chunks).toString('utf8');
             expect(modelInput).toContain(retryCallId);
             expect(
-              modelInput.match(
-                /Memory candidate outcome is unconfirmed\. Do not retry\./g,
-              )?.length,
+              modelInput.match(/Memory outcome is unknown\. Do not retry\./g)
+                ?.length,
             ).toBeGreaterThanOrEqual(2);
             results.resolve();
           }
@@ -822,7 +821,21 @@ it.skipIf(
                           throw Error('Candidate result was lost after commit');
                         },
                       }
-                    : host;
+                    : toolId === 'memory_remember'
+                      ? {
+                          ...host,
+                          async remember(
+                            ...request: Parameters<typeof host.remember>
+                          ) {
+                            const trace = await traceMemory(db);
+                            return trace
+                              .measure('rc2-write', 1, () =>
+                                host.remember(...request),
+                              )
+                              .finally(() => trace.close());
+                          },
+                        }
+                      : host;
                   const result = await executeProductionNativeMemoryTool(
                     toolActions,
                     toolId,
@@ -922,7 +935,7 @@ it.skipIf(
                   content: [
                     {
                       type: 'text',
-                      text: 'Run the isolated memory check.\n' + fileMarker,
+                      text: humanText,
                     },
                   ],
                   mode: 'queue',
@@ -955,11 +968,18 @@ it.skipIf(
       expect(callbackInputs.get(ref)?.callRef).toBe(rememberCallId);
       expect(callbackInputs.get(otherRef)?.callRef).toBe(rememberCallId);
       const receiptShape = {
-        summary: candidate.summary,
-        state: 'pending',
-        requiresConfirmation: true,
+        status: 'applied',
+        operationKey: expect.any(String),
+        current: true,
       };
       expect(remembered.value).toMatchObject(receiptShape);
+      await expect(
+        checkMemoryReceipt(
+          context,
+          { workspaceId: f.workspace, instanceId: employee.id, reference: ref },
+          signal,
+        ),
+      ).resolves.toEqual({ status: 'applied', current: true });
       expect(otherRemembered.value).toBeNull();
       expect(
         await host.remember(context, target(ref), candidate, signal),
@@ -1051,9 +1071,9 @@ it.skipIf(
       >`
         select id,revision,metadata#>>'{allriceEmployeeMemoryV4,nativeCall,callRef}' as call_ref
         from allrice_memories where summary=${candidate.summary}`;
-      expect(candidates).toHaveLength(2);
+      expect(candidates).toHaveLength(1);
       expect(new Set(candidates.map(({ call_ref }) => call_ref))).toEqual(
-        new Set([ref, otherRef]),
+        new Set([ref]),
       );
       const pending = candidates.find(({ call_ref }) => call_ref === ref);
       expect(pending?.call_ref).toBe(ref);
@@ -1064,13 +1084,13 @@ it.skipIf(
         pairDigest: memoryPairDigest(candidate),
         idempotencyKey: randomUUID(),
       };
-      const confirm = () =>
-        promoteManagedEmployeeMemory(
-          context,
-          f.workspace,
-          pending!.id,
-          mutation,
-        );
+      const correct = () =>
+        correctManagedEmployeeMemory(context, f.workspace, pending!.id, {
+          ...mutation,
+          summary: candidate.summary,
+          details: candidate.details,
+          reason: 'owner edit',
+        });
       const savedIndex = () => db`
         select state, document from allrice_employee_memory_contexts where budget_ref=${run.runId}`;
       const spent = await savedIndex();
@@ -1114,9 +1134,8 @@ it.skipIf(
           signal,
         );
       await expect(reconcile()).resolves.toMatchObject({
-        id: pending?.id,
         status: 'recorded',
-        state: 'pending',
+        effect: { status: 'applied' },
         originalReceiptCurrent: true,
       });
       await expect(
@@ -1126,9 +1145,8 @@ it.skipIf(
           signal,
         ),
       ).resolves.toMatchObject({
-        id: candidates.find(({ call_ref }) => call_ref === otherRef)?.id,
         status: 'recorded',
-        state: 'pending',
+        effect: { status: 'no_change' },
         originalReceiptCurrent: true,
       });
       await expect(
@@ -1142,12 +1160,11 @@ it.skipIf(
       await expect(reconcile()).rejects.toMatchObject({
         code: 'authorization_denied',
       });
-      await expect(confirm()).rejects.toMatchObject({
+      await expect(correct()).rejects.toMatchObject({
         code: 'authorization_denied',
       });
       await db`update allrice_chat_sessions set archived_at=null where id=${primary.id}`;
-      const promotedRecall = await confirm();
-      expect(promotedRecall).toMatchObject({ state: 'active' });
+      const promotedRecall = pending!;
       await db`update person_virtual_machines set phase='running' where vm_id=${owner.binding.vmId}`;
       const recallThread = await createChatSession(
         context,
@@ -1657,7 +1674,10 @@ it.skipIf(
           { ...target(otherRef), b: run.runId },
           signal,
         ),
-      ).resolves.toMatchObject({ status: 'recorded', state: 'pending' });
+      ).resolves.toMatchObject({
+        status: 'recorded',
+        effect: { status: 'no_change', current: false },
+      });
       await expect(
         changeEmployeeInstanceLifecycle(current, employee.id, {
           workspaceId: f.workspace,

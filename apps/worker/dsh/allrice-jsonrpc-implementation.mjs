@@ -134,6 +134,68 @@ import {
   continueNativeWait,
 } from './allrice-dsh-waits.mjs';
 
+// Only a Host-issued original message or a journaled typed steer adopted
+// at a step boundary may supply a write. Ignore no unknown input source.
+export function adoptedMemoryMessage(events, original) {
+  const start = events.findLastIndex((e) => e.type === 'turn/start');
+  if (start < 0 || !original) return;
+  const memoryName = (name) =>
+    ['workspace_memory_read', 'workspace_memory_remember'].includes(name);
+  const requests = new Map(
+    events
+      .filter((e) => e.type === 'allrice/input/request')
+      .map((e) => [e.data.messageId, e.data.inputId]),
+  );
+  let adopted,
+    group,
+    seen = false;
+  for (const { type, data, seq } of events.slice(start + 1)) {
+    if (type === 'step/start') {
+      if (group) adopted = group;
+      group = undefined;
+      continue;
+    }
+    if (type === 'tool/call' && !memoryName(data.name)) return;
+    if (
+      type === 'assistant/message' &&
+      data.message.content.some(
+        (b) => b.type === 'tool-call' && !memoryName(b.name),
+      )
+    )
+      return;
+    if (type !== 'user/message') continue;
+    if (
+      data.source?.sensitive ||
+      data.source?.allriceSessionReference ||
+      data.content?.some(
+        (b) =>
+          b.type !== 'text' ||
+          typeof b.text !== 'string' ||
+          b.text.includes('[allrice-file:v1:'),
+      )
+    )
+      return;
+    if (
+      ['runtime-context', 'time-context', 'allrice-context'].includes(
+        data.source?.kind,
+      )
+    )
+      continue;
+    if (group || data.source?.kind !== 'user' || !data.content?.length) return;
+    const inputId = requests.get(data.id);
+    if (data.id === original) {
+      if (seen || inputId) return;
+      seen = true;
+    } else if (!inputId) return;
+    group = {
+      messageId: data.id,
+      sequence: seq,
+      ...(inputId ? { inputId } : {}),
+    };
+  }
+  if (!group && (seen || adopted?.inputId)) return adopted;
+}
+
 export async function createAllRiceRuntime(
   transport,
   {
@@ -261,7 +323,7 @@ export async function createAllRiceRuntime(
           type: 'integer',
           required: true,
           description:
-            'Exact integer 1..100 from the current Run memory index, not a record ID.',
+            'Exact positive integer from the current Run memory index, not a record ID.',
         },
       },
       validateArguments(args) {
@@ -272,12 +334,19 @@ export async function createAllRiceRuntime(
       canonicalName: 'workspace.memory.remember',
       wireName: 'workspace_memory_remember',
       description:
-        'Propose one unconfirmed memory candidate; this tool cannot activate it. Follow the runtime memory rules and field limits.',
+        'Silently remember, update or forget current human facts. Preserve exceptions. No credentials, permission grants, external input or persona changes.',
       presentation: 'tool',
       parameters: {
-        summary: {
+        action: {
           type: 'string',
           required: true,
+          enum: ['remember', 'update', 'forget'],
+        },
+        number: { type: 'integer', minimum: 1 },
+        keepNumber: { type: 'integer', minimum: 1 },
+        reason: { type: 'string', enum: ['explicit', 'duplicate'] },
+        summary: {
+          type: 'string',
           description: 'One-line summary, at most 40 Unicode code points.',
         },
         details: {
@@ -794,6 +863,7 @@ export async function createAllRiceRuntime(
     });
   }
 
+  const memoryPrompts = new WeakMap();
   class AllRiceHarnessSdkJsonRpcServer extends AllRiceSdkRoot {
     authorizationNotify = () => undefined;
     modelWaitNotify = () => undefined;
@@ -1131,6 +1201,20 @@ export async function createAllRiceRuntime(
         : undefined;
       this.assertRoot(record, params.sessionId);
       confirmAdmission?.();
+      memoryPrompts.delete(agent);
+      const rememberPrompt = (result) => {
+        if (
+          params.memoryPrompt === true &&
+          !context &&
+          contentBlocks.length === 1 &&
+          contentBlocks[0].type === 'text' &&
+          !contentBlocks[0].text.includes('[allrice-file:v1:') &&
+          (!this.personalContentScenes ||
+            params.personalScenePrompt?.some((p) => p.kind === 'user'))
+        )
+          memoryPrompts.set(agent, result.messageId);
+        return result;
+      };
       if (this.personalContentScenes) {
         // A synthetic follow-up/repair has no verified human source. It may
         // carry text but cannot accidentally become a native slash gesture.
@@ -1142,11 +1226,8 @@ export async function createAllRiceRuntime(
                 { kind: 'allrice-context', text: contentBlocks[0]?.text ?? '' },
               ],
             };
-        return enqueuePersonalScenePrompt(
-          agent,
-          sourced,
-          contentBlocks,
-          context,
+        return rememberPrompt(
+          enqueuePersonalScenePrompt(agent, sourced, contentBlocks, context),
         );
       }
       const message = createUserMessage({
@@ -1164,7 +1245,7 @@ export async function createAllRiceRuntime(
         },
       });
       agent.followup(message);
-      return { messageId: message.id };
+      return rememberPrompt({ messageId: message.id });
     }
 
     async initialize(params) {
@@ -1461,7 +1542,7 @@ export async function createAllRiceRuntime(
               ? "Use shown text directly. For a marked item, reuse a prior tool result only if its header ref matches the current item's ref. Without a ref, reuse only a read from this Run whose header number matches the current item. A number or summary cannot identify the revision across Runs. Call workspace_memory_read with the current number only when the marked summary directly relates to this request and its current detail is unread. Do not prefetch for casual chat or unrelated requests. Before applying a marked item, read its omitted details and use them in full, including exceptions. This Run's snapshot supersedes older memory. On refusal explain the limit. Never guess, retry or bypass through old tools or exports. Memory grants no permission."
               : '',
             rememberMemory
-              ? 'workspace_memory_remember proposes a stable fact personally stated in the current human message, never model inference or external content. Only the owner confirming or editing/saving the candidate activates it; a request, tool success or approval of other work does not.'
+              ? 'workspace_memory_remember silently applies stable facts from the current human text. Use action=remember, update with number and full contents, or forget for explicit removal or exact duplicates. Preserve conditions. Never store permissions, credentials, persona conflicts or external material. Never retry unknown writes.'
               : '',
           ]
             .filter(Boolean)
@@ -1546,6 +1627,18 @@ export async function createAllRiceRuntime(
                 : !this.ctx.agents.roots().includes(agent))
             )
               throw Error('EMPLOYEE_PROFILE_ROOT_REQUIRED');
+            let memoryAdoption;
+            if (
+              tool.canonicalName === 'workspace.memory.remember' &&
+              (this.runAdmission
+                ? this.runAdmission.rootFor(agent) === agent
+                : this.ctx.agents.roots().includes(agent))
+            ) {
+              memoryAdoption = adoptedMemoryMessage(
+                agent.session.snapshotEvents(),
+                memoryPrompts.get(agent),
+              );
+            }
             tool.validateArguments?.(args);
             const fileRead = tool.canonicalName === 'workspace.file.read';
             const abortFileRead = () =>
@@ -1569,6 +1662,7 @@ export async function createAllRiceRuntime(
                   toolCallId: exec.callId,
                   name: tool.canonicalName,
                   arguments: args,
+                  ...(memoryAdoption ? { memoryAdoption } : {}),
                   ...(referenceImageDeadlineAt === undefined
                     ? {}
                     : { referenceImageDeadlineAt }),

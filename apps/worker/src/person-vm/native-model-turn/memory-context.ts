@@ -243,6 +243,7 @@ export function createTurnMemoryContext(dependencies: {
         !memory ||
         !receipt?.memoryExecutionRef ||
         !toolId ||
+        (toolId === 'memory_remember' && fact.executionParentRef !== null) ||
         fact.executionSessionRef !== prompt.sessionId ||
         fact.executionParentRef !== (prompt.parentSessionId ?? null) ||
         fact.dispatch.kind !== 'sealed-handler' ||

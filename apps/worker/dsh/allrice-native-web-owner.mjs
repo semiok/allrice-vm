@@ -578,7 +578,7 @@ const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
 const unknownMemoryCandidate = Object.freeze({
   outcome: 'unknown',
-  text: 'Memory candidate outcome is unconfirmed. Do not retry. Check Pending memories before taking further action.',
+  text: 'Memory outcome is unknown. Do not retry. Check the original operation in 员工记忆.',
 });
 const isUnknownMemoryResult = (result) =>
   result?.outcome !== 'result' && result?.outcome !== 'rejected';
@@ -866,6 +866,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     origin.prompts.map((prompt) => [prompt.messageId, prompt]),
   );
   let group = [];
+  let cleanMemoryTurn = true;
   let originalGroup;
   let latestGroup;
   for (const event of currentTurn) {
@@ -876,10 +877,33 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
         group = [];
       }
     }
+    if (
+      event.type === 'tool/call' &&
+      !['mcp__allrice__memory_read', 'mcp__allrice__memory_remember'].includes(
+        event.data.name,
+      )
+    )
+      cleanMemoryTurn = false;
+    if (
+      event.type === 'user/message' &&
+      (!['user', 'runtime-context', 'time-context'].includes(
+        event.data.source?.kind,
+      ) ||
+        event.data.source?.allriceSessionReference ||
+        event.data.source?.sensitive ||
+        event.data.content?.some(
+          (block) =>
+            block.type !== 'text' ||
+            typeof block.text !== 'string' ||
+            block.text.includes('[allrice-file:v1:'),
+        ))
+    )
+      cleanMemoryTurn = false;
     if (event.type !== 'user/message' || !nativeOriginInput(event.data.source))
       continue;
     const occurrence = occurrences.get(event.data.id);
     const input = occurrence && adoptedInput(event.data);
+    if (!input?.textOnly || group.length) cleanMemoryTurn = false;
     group.push(
       input
         ? {
@@ -903,6 +927,8 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   return {
     ...empty,
     human: latest?.proof ?? null,
+    memoryWriteEligible:
+      cleanMemoryTurn && !!latest?.textOnly && !!originalHuman,
     vocationalFiles,
     originalHuman: latest?.textOnly === false ? null : originalHuman,
     firstMemoryAttempt:
@@ -1214,6 +1240,17 @@ export function observeNativePrompts(scope, lifetime, capture) {
           event.data.step === attempt.step
         ) {
           attempt.assistant = event;
+          if (
+            event.data.message.content.some(
+              (block) =>
+                block.type === 'tool-call' &&
+                ![
+                  'mcp__allrice__memory_read',
+                  'mcp__allrice__memory_remember',
+                ].includes(block.name),
+            )
+          )
+            attempt.memoryWriteEligible = false;
         }
         if (event.type !== 'tool/call') return;
         const { turn, step, callId, name } = event.data;
@@ -1373,6 +1410,18 @@ export function observeNativePrompts(scope, lifetime, capture) {
           )
             return false;
           const remember = inHost && toolId === 'memory_remember';
+          if (
+            toolId === 'memory_remember' &&
+            (!attempt.memoryWriteEligible ||
+              session.header.origin === 'subagent')
+          )
+            return inHost
+              ? {
+                  outcome: 'rejected',
+                  code: 'MEMORY_SOURCE_DENIED',
+                  text: '仅可使用当前唯一已采用的真人纯文本，不得包含附件或外部工具内容。',
+                }
+              : false;
           if (remember && observer.rememberOutcomeUnknown)
             return unknownMemoryCandidate;
           return observer
@@ -1481,7 +1530,14 @@ export function observeNativePrompts(scope, lifetime, capture) {
       return result;
     });
   }
-  function attest(session, id, cursor, turn, human) {
+  function attest(
+    session,
+    id,
+    cursor,
+    turn,
+    human,
+    memoryWriteEligible = false,
+  ) {
     if (!human) return { human: null, proofState: 'no-unique-text' };
     const attempt = attempts.get(original(session));
     if (
@@ -1516,6 +1572,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
       return { human: null, proofState: 'no-matching-claim' };
     attempt.human = { ...human, kind: claims[0].humanKind };
     attempt.observer = claims[0];
+    attempt.memoryWriteEligible = memoryWriteEligible;
     return { human: attempt.human, proofState: 'adopted' };
   }
   const read = (value, request) => {
@@ -1635,7 +1692,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
                     text: vocational
                       ? '参数编码后过大。请缩短内容后再提交。'
                       : fact.name === 'mcp__allrice__memory_read'
-                        ? 'number 必须是本轮记忆索引里出现的 1–100 整数。'
+                        ? 'number 必须是本轮记忆索引里出现的 正整数。'
                         : '记忆参数编码后过大。请缩短 summary 或 details 后再提交。',
                   }
                 : null;
@@ -3946,6 +4003,7 @@ export function applyNativeWebOwner(
                         value.cursor,
                         value.turn,
                         origin.request.human,
+                        origin.request.memoryWriteEligible,
                       ),
                       firstMemoryAttempt:
                         origin.request.firstMemoryAttempt === true,
