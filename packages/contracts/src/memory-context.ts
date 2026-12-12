@@ -21,7 +21,9 @@ export function freezeMemoryIndexToolNames(
     toolNames.includes('workspace.memory.read');
   const names = toolNames.filter(
     (name) =>
-      ![...retiredMemoryToolNames, 'workspace.memory.read'].includes(name),
+      ![...retiredMemoryToolNames, 'workspace.memory.read'].includes(name) &&
+      (name !== 'workspace.memory.remember' ||
+        capabilities.includes('storage:write')),
   );
   const selected = [
     ...new Set([...names, ...(readable ? ['workspace.memory.read'] : [])]),

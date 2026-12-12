@@ -42,15 +42,6 @@ export const MemoryConflictDetailsSchema = z.discriminatedUnion('reason', [
   z
     .object({
       ...memoryDomain,
-      reason: z.literal('memory_limit_reached'),
-      counts: z
-        .object({ active: z.literal(100), maxActive: z.literal(100) })
-        .strict(),
-    })
-    .strict(),
-  z
-    .object({
-      ...memoryDomain,
       reason: z.literal('contract_changed'),
       requiredSchemaVersion: z.literal(2),
     })

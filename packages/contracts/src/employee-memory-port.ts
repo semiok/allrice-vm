@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { TimestampSchema, UuidSchema } from './common.ts';
 import {
   CorrectPersonalEmployeeMemoryInputSchema,
+  EmployeeMemoryPendingPageQuerySchema,
   EmployeeMemoryListQuerySchema,
   EmployeeMemoryMutationInputSchema,
 } from './personal-employee-memory.ts';
@@ -31,15 +32,22 @@ export const MemoryMutationCommandProjectionSchema = z
 /** A real administrator keeps their own context; these fields select a target. */
 export const MemoryAdminListQueryProjectionSchema = z
   .object({
+    ...EmployeeMemoryPendingPageQuerySchema.shape,
     organizationId: UuidSchema,
     ownerId: UuidSchema,
     instanceId: UuidSchema,
   })
   .strict();
 export const MemoryAdminDetailQueryProjectionSchema =
-  MemoryAdminListQueryProjectionSchema.extend({
-    memoryId: UuidSchema,
-  }).strict();
+  MemoryAdminListQueryProjectionSchema.pick({
+    organizationId: true,
+    ownerId: true,
+    instanceId: true,
+  })
+    .extend({
+      memoryId: UuidSchema,
+    })
+    .strict();
 export const MemoryAdminQueryProjectionSchema = z.union([
   MemoryAdminListQueryProjectionSchema,
   MemoryAdminDetailQueryProjectionSchema,
