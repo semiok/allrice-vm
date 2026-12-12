@@ -1,8 +1,11 @@
+import {
+  residentRows,
+  touchRecalled,
+} from './workspace/employee-memory-read.ts';
 /** Memory-owned native operations. Workflow's original dedicated caller owns
  * begin/commit/rollback/end; its private source binding owns G5 join/cleanup.
  * No SQL/tx/registry/factory is exported through the business port. Native
  * Worker installation remains explicit. */
-import { isDeepStrictEqual } from 'node:util';
 import {
   ActualNativeCallSelectorProjectionSchema,
   ActualNativeExecutionSelectorProjectionSchema,
@@ -12,9 +15,10 @@ import {
   BuiltinEmployeeModuleRequirementProjectionSchema,
   LogicalExecutionBindingProjectionSchema,
   OriginalExecutionSelectorProjectionSchema,
-  OrdinaryOriginClassificationProjectionSchema,
   PersonalMemoryPairSchema,
   RememberPersonalMemoryInputSchema,
+  MemoryClassSchema,
+  type MemoryIndexPin,
   RunMemoryContextV2StateSchema,
   StoredHumanSourceSelectorProjectionSchema,
   UuidSchema,
@@ -25,6 +29,8 @@ import {
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
+import { retrySqlTransaction } from './core/transaction-retries.ts';
+import { prepareMemoryOrigins } from './memory-pins.ts';
 import { getDatabase } from './core/client.ts';
 import {
   bindCallerSourceQueries,
@@ -36,6 +42,7 @@ import { DataAccessError } from './data.ts';
 import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
 import { renderNativeMemoryIndexV2 } from './memory-context-render.ts';
 import {
+  prepareMemoryContext,
   issueMemoryContextStorage,
   readMemoryContextStorageOrdinal,
   restoreMemoryContextStorage,
@@ -45,7 +52,6 @@ import {
   memoryBusinessScope,
   nativeMemoryMetadataKey,
   nativeMemorySource,
-  requireLegacyMemorySourceForDispatch,
   requireStoredNativeMemorySource,
   sameMemoryBusinessScope,
   sourceMetadata,
@@ -70,14 +76,16 @@ import {
   EmployeeMemoryContractChanged,
   employeeMemoryScope,
   memoryContentDigest,
-  memoryOperation,
   type EmployeeMemoryScope,
 } from './workspace/employee-memory.ts';
 import {
   memoryPairDigest,
   memoryScopePredicate,
 } from './workspace/employee-memory-primitives.ts';
-import { insertEmployeeMemoryPair } from './workspace/employee-memory-mutation.ts';
+import {
+  applyMemoryAction,
+  originalOperation,
+} from './workspace/memory-action.ts';
 
 /** Host selector only, never model input or transferable authority. Builtin
  * availability is application policy, not an independently released module.
@@ -114,7 +122,7 @@ const CandidateReceiptSchema = z
     revision: z.number().int().positive(),
     pairDigest: z.string(),
     summary: PersonalMemoryPairSchema.shape.summary,
-    memoryClass: RememberPersonalMemoryInputSchema.shape.memoryClass,
+    memoryClass: MemoryClassSchema,
     state: z.literal('pending'),
     requiresConfirmation: z.literal(true),
   })
@@ -297,13 +305,10 @@ async function caller<T>(
   const assembly = ownerAssembly ?? requireMemoryRuntimeAssembly();
   // No business SQL is started if the real external module/current producer
   // is unavailable. A DTO precheck is not used as the transaction's authority.
-  const preflight = requireCurrent(
-    context,
-    target,
-    await assembly.current(context, target, signal),
-  );
+  const preflight = await assembly.current(context, target, signal);
   signal.throwIfAborted();
   const db = getDatabase();
+  let deniedAudit: (() => Promise<void>) | undefined;
   async function bind(tx: Sql, active: AbortSignal) {
     if (operation === 'dispatch') {
       // An occupied pin must not hold a socket or the foreground memory
@@ -318,14 +323,21 @@ async function caller<T>(
       tx,
       scopeLock,
     );
-    const reads = await assembly.bind(tx, context, target, active, preflight);
+    const reads = await assembly.bind(
+      tx,
+      context,
+      target,
+      active,
+      preflight,
+      (record) => {
+        deniedAudit = record;
+      },
+    );
     const current = requireCurrent(context, target, await reads.current());
     if (!sameMemoryBusinessScope(current.scope, memoryBusinessScope(scope)))
       return denied();
     active.throwIfAborted();
-    // Preserve foreground scope -> memory order -> context/source -> receipt
-    // -> m/r order. All locks survive until Workflow's outer commit/rollback.
-    await lockEmployeeMemoryOrder(tx, scope);
+    // Execution evidence locks the current session and Run before memory order.
     const sources = bindCallerSourceQueries(tx, scope, active);
     let failure: { error: unknown } | null = null;
     try {
@@ -337,55 +349,51 @@ async function caller<T>(
       await closeCallerSourceQueries(sources, failure);
     }
   }
-  return operation === 'dispatch'
-    ? withDedicatedCallerWriter(db, signal, (tx, active) =>
-        bind(tx as unknown as Sql, active),
-      )
-    : withDedicatedCallerTransaction(db, (tx) => bind(tx, signal), signal);
+  try {
+    return await (operation === 'dispatch'
+      ? withDedicatedCallerWriter(db, signal, (tx, active) =>
+          bind(tx as unknown as Sql, active),
+        )
+      : retrySqlTransaction(
+          () =>
+            withDedicatedCallerTransaction(
+              db,
+              (tx) => bind(tx, signal),
+              signal,
+            ),
+          { site: 'native-employee-memory', signal, retryLockTimeout: false },
+        ));
+  } finally {
+    // The denial must survive rollback without borrowing a second socket while locked.
+    await deniedAudit?.();
+  }
 }
-async function isOrdinary(
-  bound: BoundMemory,
-  origin: { source_type: string; source_id: string | null },
-  signal: AbortSignal,
-) {
-  const fact = OrdinaryOriginClassificationProjectionSchema.parse(
-    await bound.sources.classifyMemoryOrigin({
-      sourceType: origin.source_type,
-      sourceId: origin.source_id,
-    }),
-  );
-  signal.throwIfAborted();
-  if (
-    fact.sourceCheck !==
-    (['message', 'checkpoint'].includes(origin.source_type)
-      ? 'checked'
-      : 'not-applicable')
-  )
-    return denied();
-  return !fact.excludedByMethodAuthoring;
-}
-function qualifier(
-  bound: BoundMemory,
-  signal: AbortSignal,
-  disclosureContext?: RequestContext,
-) {
-  return async (origin: MemoryOrigin) => {
-    if (!(await isOrdinary(bound, origin, signal))) return false;
-    const native = await requireStoredNativeMemorySource(
-      bound.reads,
-      bound.scope,
-      origin,
-      signal,
+function qualifier(bound: BoundMemory, signal: AbortSignal) {
+  return async (rows: MemoryOrigin[]) => {
+    const stored = rows.flatMap((row) => {
+      const x = nativeMemorySource(row.metadata);
+      return x ? [x] : [];
+    });
+    if (!stored.length) return;
+    const keys = new Map(
+      stored.map((x) => [
+        x.nativeCall.callRef,
+        StoredHumanSourceSelectorProjectionSchema.strip().parse(x),
+      ]),
     );
-    if (disclosureContext && !native)
-      await requireLegacyMemorySourceForDispatch(
-        bound.tx,
-        disclosureContext,
+    const current = await bound.reads.storedSources([...keys.values()]);
+    const byRef = new Map(current.map((x) => [x.nativeCall.callRef, x]));
+    for (const row of rows)
+      await requireStoredNativeMemorySource(
+        {
+          async storedSource(s) {
+            return byRef.get(s.nativeCall.callRef) ?? denied();
+          },
+        },
         bound.scope,
-        origin,
+        row,
+        signal,
       );
-    signal.throwIfAborted();
-    return true;
   };
 }
 async function executionFor(
@@ -450,25 +458,8 @@ async function draft(
   execution: MemoryRuntimeExecution,
   signal: AbortSignal,
 ): Promise<MemoryContextStorageDraft> {
-  const rows = await bound.tx<
-    {
-      id: string;
-      revision: number;
-      summary: string | null;
-      details: string | null;
-      source_type: string;
-      source_id: string | null;
-      metadata: unknown;
-    }[]
-  >`select m.id,m.revision,m.summary,m.details,m.source_type,m.source_id,m.metadata
-    from allrice_memories m where ${memoryScopePredicate(bound.tx, bound.scope)}
-      and m.archived_at is null and m.lifecycle_state='durable' and m.trust_level='user_confirmed'
-      and (m.expires_at is null or m.expires_at>clock_timestamp())
-    order by m.updated_at desc,m.id desc for share of m`;
-  const qualify = qualifier(bound, signal),
-    ordinary = [];
-  for (const row of rows) if (await qualify(row)) ordinary.push(row);
-  if (ordinary.length > 100) return unavailable();
+  const { rows: ordinary } = await residentRows(bound.tx, bound.scope, true);
+  signal.throwIfAborted();
   const pairs = ordinary.map((row) => {
     const pair = PersonalMemoryPairSchema.parse({
       summary: row.summary,
@@ -539,7 +530,7 @@ export async function issueNativeEmployeeMemoryContext(
         storageKey(bound, execution),
         () => draft(bound, execution, signal),
         signal,
-        qualifier(bound, signal, context),
+        qualifier(bound, signal),
       );
       requireOriginalContextOrigin(saved.origin, execution);
       return saved.document;
@@ -582,7 +573,7 @@ async function restoreNativeEmployeeMemoryContext(
         bound.tx,
         storageKey(bound, execution),
         bound.active,
-        qualifier(bound, bound.active, context),
+        qualifier(bound, bound.active),
       );
       requireOriginalContextOrigin(saved.origin, execution);
       if (dispatch) {
@@ -637,6 +628,7 @@ export async function readNativeEmployeeMemoryOrdinal(
   assembly?: MemoryRuntimeAssembly,
 ) {
   const target = NativeMemoryTargetSchema.parse(input);
+  let recalled: MemoryIndexPin | undefined;
   const text = await caller(
     context,
     currentTarget(target),
@@ -650,11 +642,14 @@ export async function readNativeEmployeeMemoryOrdinal(
         storageKey(bound, execution),
         ordinal,
         signal,
-        qualifier(bound, signal, context),
+        qualifier(bound, signal),
         {
           nativeOwnerRef: execution.nativeOwnerRef,
           nativeProfileRef: execution.nativeProfileRef,
           rootNativeSessionRef: execution.binding.rootSessionRef,
+        },
+        (pin) => {
+          recalled = pin;
         },
       );
     },
@@ -662,6 +657,7 @@ export async function readNativeEmployeeMemoryOrdinal(
     assembly,
   );
   signal.throwIfAborted();
+  await touchRecalled(recalled);
   return text;
 }
 export async function rememberNativeEmployeeMemory(
@@ -686,63 +682,48 @@ export async function rememberNativeEmployeeMemory(
       );
       signal.throwIfAborted();
       const metadata = sourceMetadata(source, execution);
-      // The pending source is this actual witnessed adoption. Historical
-      // qualification cannot authorize this new tool invocation or its retry.
-      async function qualify(origin: MemoryOrigin) {
-        return (
-          origin.source_type === 'message' &&
-          origin.source_id === null &&
-          isDeepStrictEqual(nativeMemorySource(origin.metadata), metadata) &&
-          (await isOrdinary(bound, origin, signal))
-        );
-      }
-      const origin = {
-        source_type: 'message',
-        source_id: null,
-        metadata: { [nativeMemoryMetadataKey]: metadata },
-      };
-      if (!(await qualify(origin))) return denied();
-      return memoryOperation(
+      if (
+        execution.parentSessionRef !== null ||
+        execution.nativeSessionRef !== execution.binding.rootSessionRef
+      )
+        return denied();
+      const qualify = qualifier(bound, signal);
+      const { check } = await prepareMemoryContext(
         bound.tx,
-        bound.scope,
-        'create',
-        nativeMemoryOperationKey(metadata),
-        {
-          version: 1,
-          canonicalTool: metadata.canonicalTool,
-          pair: { summary: pair.summary, details: pair.details },
-          memoryClass: pair.memoryClass,
-          source: metadata,
-        },
-        async () => {
-          const row = await insertEmployeeMemoryPair(
-            bound.tx,
-            context,
-            bound.scope,
-            pair,
-            {
-              sourceType: 'message',
-              sourceId: null,
-              sourceLabel: '模型提取候选',
-              trust: 'derived',
-              confidence: 0.8,
-              lifecycleState: 'candidate',
-              memoryClass: pair.memoryClass,
-              metadata: origin.metadata,
-            },
-          );
-          return CandidateReceiptSchema.parse({
-            id: row.id,
-            revision: row.revision,
-            pairDigest: memoryPairDigest(pair),
-            summary: pair.summary,
-            memoryClass: pair.memoryClass,
-            state: 'pending',
-            requiresConfirmation: true,
-          });
-        },
-        CandidateReceiptSchema,
+        storageKey(bound, execution),
         qualify,
+        undefined,
+        nativeMemoryOperationKey(metadata),
+      );
+      await lockEmployeeMemoryOrder(bound.tx, bound.scope);
+      return applyMemoryAction(
+        bound.tx,
+        context,
+        bound.scope,
+        nativeMemoryOperationKey(metadata),
+        pair,
+        {
+          sourceId: null,
+          metadata: { [nativeMemoryMetadataKey]: metadata },
+          sourceDigest: runtimePolicyDigest(metadata),
+          factSource: runtimePolicyDigest([source.threadId, source.sourceRef]),
+        },
+        check,
+        async () => {
+          const saved = await restoreMemoryContextStorage(
+            bound.tx,
+            storageKey(bound, execution),
+            signal,
+            qualify,
+            { check, orderHeld: true },
+          );
+          requireOriginalContextOrigin(saved.origin, execution);
+          return {
+            rootContextRef: 'native:' + saved.id,
+            pins: saved.state.pins,
+            invalid: saved.invalid,
+          };
+        },
       );
     },
     assembly ? 'read' : true,
@@ -985,7 +966,29 @@ async function recordedNativeMemory(
   const metadata = sourceMetadata(source, execution),
     key = nativeMemoryOperationKey(metadata),
     s = bound.scope;
-  await bound.tx`select pg_advisory_xact_lock(hashtextextended(${`employee-memory:${s.organizationId}:${s.workspaceId}:${s.ownerId}:${s.instanceId}:${key}`},0))`;
+  const check = await prepareMemoryOrigins(
+    bound.tx,
+    s,
+    [],
+    qualifier(bound, signal),
+    key,
+  );
+  await lockEmployeeMemoryOrder(bound.tx, s);
+  const result = await originalOperation(
+    bound.tx,
+    s,
+    key,
+    runtimePolicyDigest(metadata),
+    undefined,
+    check,
+    true,
+  );
+  if (result)
+    return {
+      status: 'recorded' as const,
+      originalReceiptCurrent: result.current,
+      effect: result,
+    };
   const [row] = await bound.tx<
     {
       id: string;
@@ -1014,7 +1017,7 @@ async function recordedNativeMemory(
   if (
     !stored ||
     JSON.stringify(stored) !== JSON.stringify(metadata) ||
-    !(await qualifier(bound, signal)(row))
+    !check({ ...row, native_source: true })
   )
     return denied();
   const receipt = CandidateReceiptSchema.safeParse(row.response);

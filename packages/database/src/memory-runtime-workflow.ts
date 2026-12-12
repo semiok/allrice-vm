@@ -4,15 +4,19 @@
 import { isDeepStrictEqual } from 'node:util';
 import {
   UuidSchema,
+  ApplicationBuiltinModulesProjectionSchema,
   type AdoptedHumanSourceProjection,
   type RequestContext,
   type StoredHumanSourceSelectorProjection,
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
-import { readEmployeeBusinessCurrentPreflight } from './business-runtime/current-preflight.ts';
+import { readApplicationBuiltinModules } from './builtin-modules.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
-import { readLockedNativeMemoryExecutionEvidence } from './d-entry-native-memory-evidence.ts';
+import {
+  readStoredMemoryEvidenceBatch,
+  readLockedNativeMemoryExecutionEvidence,
+} from './d-entry-native-memory-evidence.ts';
 import type {
   MemoryRuntimeAssembly,
   MemoryRuntimeExecution,
@@ -220,17 +224,25 @@ export function workflowMemoryRuntime(
 ): MemoryRuntimeAssembly {
   return {
     async current(context, target, signal) {
-      return (
-        await readEmployeeBusinessCurrentPreflight(
-          context,
-          target,
-          undefined,
-          signal,
-        )
-      ).projection;
+      // Only the external build verification precedes the
+      // transaction. The transaction rechecks the live login, writable role,
+      // instance, assignment, session, generation and rollout under locks.
+      if (!target.threadId || !context.sessionId) return deny();
+      const modules = ApplicationBuiltinModulesProjectionSchema.parse(
+        await readApplicationBuiltinModules('worker'),
+      );
+      signal.throwIfAborted();
+      if (
+        !modules.applicationBuild ||
+        modules.builtinModules['employee-memory'] !== true
+      )
+        return deny();
+      return modules;
     },
-    async bind(tx, context, target, signal, preflight) {
+    async bind(tx, context, target, signal, preflight, deferDenialAudit) {
+      if (!target.threadId || !deferDenialAudit) return deny();
       let locked: Authority | undefined;
+      let actual: Evidence | undefined;
       function authority() {
         if (!locked) return deny();
         return locked;
@@ -247,17 +259,14 @@ export function workflowMemoryRuntime(
         );
       return {
         async current() {
-          if (
-            preflight?.module.kind !== 'builtin' ||
-            !preflight.module.applicationModules.applicationBuild
-          )
-            return deny();
+          if (!preflight?.applicationBuild) return deny();
           locked = await readLockedNativeMemoryAuthority(
             tx,
             context,
             target,
-            preflight.module.applicationModules,
+            preflight,
             signal,
+            { deferDenialAudit },
           );
           return locked.current;
         },
@@ -305,9 +314,17 @@ export function workflowMemoryRuntime(
           });
           if (expected && 'call' in expected)
             checkCall(evidence, expected.call);
+          if (
+            evidence.call?.tool.name === 'mcp__allrice__memory_remember' &&
+            !authority().storageWrite
+          )
+            return deny();
+          actual = evidence;
           return project(evidence, authority());
         },
         async adopted(selector) {
+          if (actual?.nativeRequestRef === selector.nativeCall.callRef)
+            return source(actual, authority());
           return source(
             await read({
               mode: 'call',
@@ -326,6 +343,16 @@ export function workflowMemoryRuntime(
             execution: project(evidence, authority()),
             source: source(evidence, authority()),
           };
+        },
+        async storedSources(selectors) {
+          const selected = authority();
+          const records = await readStoredMemoryEvidenceBatch(
+            tx,
+            selected.identity,
+            selectors,
+          );
+          signal.throwIfAborted();
+          return records.map((r) => source(r, selected));
         },
         async storedSource(selector) {
           return readWorkflowStoredMemorySource(
@@ -356,9 +383,10 @@ export async function locateNativeMemoryTool(
       workspace_id: string;
       instance_ref: string | null;
       thread_ref: string | null;
+      run_id: string;
     }[]
   >`
-    select r.workspace_id,r.execution_spec->>'employeeInstanceId' as instance_ref,
+    select r.id run_id,r.workspace_id,r.execution_spec->>'employeeInstanceId' as instance_ref,
       r.execution_spec->>'threadId' as thread_ref
     from allrice_run_events e join allrice_runs r on r.id=e.run_id
       and r.organization_id=e.organization_id and r.workspace_id=e.workspace_id
@@ -372,6 +400,7 @@ export async function locateNativeMemoryTool(
   signal.throwIfAborted();
   if (!row) return deny();
   return {
+    b: UuidSchema.parse(row.run_id),
     workspaceId: UuidSchema.parse(row.workspace_id),
     employeeInstanceId: UuidSchema.parse(row.instance_ref),
     threadId: UuidSchema.parse(row.thread_ref),

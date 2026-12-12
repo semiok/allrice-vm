@@ -47,7 +47,7 @@ type OriginWithRootRow = OriginRow & {
   root_native_session_id: string | null;
 };
 
-function parseOriginRow(row: OriginRow) {
+export function parseOriginRow(row: OriginRow) {
   const binding = DEntryEmployeeSessionBindingSchema.parse({
     organizationId: row.organization_id,
     personId: row.person_id,

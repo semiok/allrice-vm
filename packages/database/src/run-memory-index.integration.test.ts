@@ -10,7 +10,9 @@ import {
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
 import * as client from './core/client.ts';
+import { traceMemory, seedIndex, sizes } from './memory-performance.fixture.ts';
 import { createStorageMetadata, markStorageReady } from './data.ts';
+import { checkMemoryReceipt } from './employee-memory-receipt.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
@@ -24,6 +26,7 @@ import {
   assertRunMemoryContextCurrent,
   prepareRunMemoryContext,
   readRunMemoryOrdinal,
+  rememberRunMemory,
 } from './run-memory-context.ts';
 import { executeRiceTool } from '../../../apps/worker/src/tool-broker.ts';
 import { createEmployeeAdministrationFixture } from './employee-administration.fixture.ts';
@@ -62,13 +65,17 @@ suite(
       pairs: Pair[] = [defaultPair],
       allowed = true,
       freezeDisclosure: boolean | 'historical' = allowed,
+      write = false,
+      seedTotal = 0,
     ) {
+      const tools = [
+        'workspace.memory.read',
+        ...(write ? ['workspace.memory.remember'] : []),
+      ];
       let projection: Awaited<ReturnType<typeof freezeEmployeeMemoryIndexV2>>;
       const f = await createRunAuthorityFixture(fixture.db, {
-        toolNames: allowed
-          ? ['workspace.memory.read']
-          : ['workspace.file.read'],
-        allowedTools: allowed ? ['workspace.memory.read'] : [],
+        toolNames: allowed ? tools : ['workspace.file.read'],
+        allowedTools: allowed ? tools : [],
         memoryContextStateV2: () => projection.memoryContextStateV2,
         preparePrompt: async (transaction, who) => {
           const tx = transaction as unknown as TransactionSql;
@@ -86,6 +93,18 @@ suite(
             values(${who.organizationId},${who.workspaceId},${id},1,${pair.summary},${pair.summary},${pair.details},
               'user_confirmed','durable','work_note',1,'synthetic owner confirmation',${who.userId})`;
           }
+          if (seedTotal)
+            await seedIndex(
+              tx,
+              {
+                organizationId: who.organizationId,
+                workspaceId: who.workspaceId,
+                ownerId: who.userId,
+                instanceId: who.employeeAssignmentId,
+                employeeId: assignment!.employee_id as string,
+              },
+              seedTotal,
+            );
           projection = await freezeEmployeeMemoryIndexV2(
             tx,
             {
@@ -177,6 +196,290 @@ suite(
       await fixture.db`update allrice_employee_runs set memory_context_state=${fixture.db.json(change(await state(runId)))} where run_id=${runId}`;
     }
 
+    it('measures bounded Run issuance, resume and write using real frozen pins', async () => {
+      for (const total of sizes) {
+        const f = await setup([], true, true, true, total);
+        const [row] =
+          await fixture.db`select er.user_message_id,er.employee_assignment_id,a.employee_id from allrice_employee_runs er join allrice_employee_assignments a on a.id=er.employee_assignment_id where er.run_id=${f.rootRunId}`;
+        const scope = {
+          ...f.auth.scope,
+          instanceId: String(row!.employee_assignment_id),
+          employeeId: String(row!.employee_id),
+        };
+        const context = (await authenticateSession(
+          (await createSession(f.user)).token,
+          { organizationId: f.org, workspaceId: f.workspace },
+        ))!;
+        const t = await traceMemory(fixture.db);
+        try {
+          const projection = await t.measure('run-issue', total, () =>
+            t.traced.begin((tx) =>
+              freezeEmployeeMemoryIndexV2(
+                tx,
+                scope,
+                {},
+                { inlineDetails: true },
+              ),
+            ),
+          );
+          const { employeeDocuments, memoryContextStateV2: state } = projection;
+          expect(state.initial.bytes).toBeLessThanOrEqual(18303);
+          expect(state).toEqual(f.projection.memoryContextStateV2);
+          await t.measure('run-resume', total, () =>
+            prepareRunMemoryContext(f.auth, employeeDocuments.memory),
+          );
+          if (total === 101)
+            expect(
+              await readRunMemoryOrdinal(f.auth, { number: 101 }),
+            ).toContain('事实101');
+          const result = await t.measure('run-write', total, () =>
+            rememberRunMemory(
+              f.auth,
+              context,
+              row!.user_message_id,
+              {
+                nativeSessionId: f.session,
+                callId: randomUUID(),
+                adoption: { messageId: 'prompt', sequence: 1 },
+              },
+              {
+                action: 'remember',
+                summary: '周报先列风险',
+                details: '财务除外',
+              },
+            ),
+          );
+          if (total === 2048) expect(result.budgetTight).toBe(true);
+        } finally {
+          await t.close();
+        }
+      }
+    }, 60000);
+    it('preserves a Run after correction and forgetting, rejects the old numbers without spend, and checks receipts before CAS', async () => {
+      const f = await setup(
+        [
+          defaultPair,
+          { summary: '周报风险', details: '财务周报除外' },
+          { summary: '旧项目', details: '周四发' },
+        ],
+        true,
+        true,
+        true,
+      );
+      const [run] =
+        await fixture.db`select user_message_id from allrice_employee_runs where run_id=${f.rootRunId}`;
+      const { pins } = f.projection.memoryContextStateV2;
+      const [a, b, keep] = pins;
+      // The archived item's author and the actual forgetting invocation
+      // are in separate sessions. Reconciliation must require both sources.
+      const priorThread = randomUUID(),
+        priorMessage = randomUUID();
+      await fixture.db`insert into allrice_chat_sessions(id,organization_id,workspace_id,project_id,owner_id,title,employee_assignment_id,employee_version_id)
+        select ${priorThread},organization_id,workspace_id,project_id,owner_id,'Earlier conversation',employee_assignment_id,employee_version_id
+        from allrice_chat_sessions where id=${f.session}`;
+      await fixture.db`insert into allrice_messages(id,organization_id,workspace_id,session_id,owner_id,role,content)
+        values(${priorMessage},${f.org},${f.workspace},${priorThread},${f.user},'user','{"text":"原周报约定","citations":[]}')`;
+      await fixture.db`update allrice_memories set source_type='message',source_id=${priorMessage},trust_level='derived',metadata='{"memoryWriteVersion":3}',last_verified_at=null where id=any(${[a!.id, b!.id]}::uuid[])`;
+      const context = (await authenticateSession(
+        (await createSession(f.user)).token,
+        { organizationId: f.org, workspaceId: f.workspace },
+      ))!;
+      const apply = (input: unknown, callId = randomUUID()) =>
+        rememberRunMemory(
+          f.auth,
+          context,
+          run!.user_message_id,
+          {
+            nativeSessionId: f.session,
+            callId,
+            adoption: { messageId: 'prompt', sequence: 1 },
+          },
+          input,
+        );
+      await readRunMemoryOrdinal(f.auth, { number: a!.number });
+      const before = await state(f.rootRunId);
+      const call = randomUUID();
+      const update = {
+        action: 'update',
+        number: a!.number,
+        summary: '周报先列进度',
+        details: '财务周报除外',
+        memoryClass: 'work_note',
+      };
+      // Hold the archival side of the origin lock. A continuation cannot
+      // take m/r before the blocked session lock, nor can a waiting write
+      // occupy the scope's memory-order lock.
+      const resume = () =>
+        assertRunMemoryContextCurrent(
+          f.auth.scope,
+          f.projection.employeeDocuments.memory,
+        );
+      for (const start of [resume, () => apply(update, call)]) {
+        let pending: Promise<unknown> | undefined;
+        try {
+          await fixture.db.begin(async (tx) => {
+            const [blocker] =
+              await tx`select pg_backend_pid() pid from allrice_chat_sessions where id=${priorThread} for update`;
+            pending = start();
+            void pending.catch(() => {});
+            await expect
+              .poll(
+                async () => {
+                  const [r] =
+                    await tx`select count(distinct pid)::int n from pg_locks where not granted and ${blocker!.pid}=any(pg_blocking_pids(pid))`;
+                  return r!.n;
+                },
+                { timeout: 1500, interval: 10 },
+              )
+              .toBe(1);
+            await tx`select id from allrice_memories where id=any(${[a!.id, b!.id]}::uuid[]) order by id for update nowait`;
+            const [order] =
+              await tx`select pg_try_advisory_xact_lock(hashtextextended(${'memory-order:' + f.org + ':' + f.user + ':' + f.assignment},0)) acquired`;
+            expect(order!.acquired).toBe(true);
+          });
+        } finally {
+          await pending;
+        }
+      }
+      const receipt = await apply(update, call);
+      expect(receipt.status).toBe('applied');
+      expect(await apply(update, call)).toEqual(receipt);
+      const forget = {
+        action: 'forget',
+        number: b!.number,
+        reason: 'explicit',
+      };
+      const forgotten = randomUUID();
+      const outcome = await apply(forget, forgotten);
+      expect(outcome.status).toBe('applied');
+      const reconcile = () =>
+        checkMemoryReceipt(
+          context,
+          {
+            workspaceId: f.workspace,
+            instanceId: f.assignment,
+            reference: outcome.operationKey,
+          },
+          new AbortController().signal,
+        );
+      expect(await reconcile()).toEqual({ status: 'applied', current: true });
+      const [effect] =
+        await fixture.db`select response->>'sourceMessageId' source from allrice_employee_memory_operations where operation_key=${outcome.operationKey}`;
+      expect(effect!.source).toBe(run!.user_message_id);
+      expect(await apply(forget, forgotten)).toEqual(outcome);
+      for (const pin of [a!, b!]) {
+        await expect(
+          readRunMemoryOrdinal(f.auth, { number: pin.number }),
+        ).rejects.toMatchObject({ code: 'MEMORY_TARGET_INVALIDATED' });
+        await expect(
+          apply({ ...forget, number: pin.number }),
+        ).rejects.toMatchObject({ code: 'MEMORY_TARGET_INVALIDATED' });
+      }
+      await assertRunMemoryContextCurrent(
+        f.auth.scope,
+        f.projection.employeeDocuments.memory,
+      );
+      expect(await state(f.rootRunId)).toEqual(before);
+      expect(
+        await readRunMemoryOrdinal(f.auth, { number: keep!.number }),
+      ).toBeTruthy();
+      const [successor] =
+        await fixture.db`select supersedes_memory_id,details,trust_level from allrice_memories where owner_id=${f.user} and summary=${update.summary}`;
+      expect(successor).toEqual({
+        supersedes_memory_id: a!.id,
+        details: update.details,
+        trust_level: 'derived',
+      });
+      await fixture.db`update allrice_chat_sessions set archived_at=now() where id=${priorThread}`;
+      await expect(reconcile()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await expect(resume()).rejects.toMatchObject({
+        code: 'MEMORY_CONTEXT_UNAVAILABLE',
+      });
+    });
+    it('binds write, replay and independent facts to one human Run and protects owner items', async () => {
+      const f = await setup([defaultPair], true, true, true);
+      const [run] =
+        await fixture.db`select user_message_id from allrice_employee_runs where run_id=${f.rootRunId}`;
+      const context = (await authenticateSession(
+        (await createSession(f.user)).token,
+        { organizationId: f.org, workspaceId: f.workspace },
+      ))!;
+      const apply = (
+        input: unknown,
+        callId = randomUUID(),
+        messageId = run!.user_message_id,
+      ) =>
+        rememberRunMemory(
+          f.auth,
+          context,
+          messageId,
+          {
+            nativeSessionId: f.session,
+            callId,
+            adoption: { messageId: 'adopted', sequence: 1 },
+          },
+          input,
+        );
+      const call = randomUUID();
+      await expect(
+        rememberRunMemory(
+          f.auth,
+          context,
+          run!.user_message_id,
+          {
+            nativeSessionId: f.session,
+            callId: call,
+            adoption: {
+              messageId: 'absent',
+              sequence: 2,
+              inputId: randomUUID(),
+            },
+          },
+          { action: 'remember', summary: '未采用' },
+        ),
+      ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
+      const first = {
+        action: 'remember',
+        summary: '周报先列风险',
+        details: '财务周报除外',
+      };
+      const result = await apply(first, call);
+      expect(result).toMatchObject({ status: 'applied', current: true });
+      expect(await apply(first, call)).toEqual(result);
+      const [profile] =
+        await fixture.db`select instance_id from allrice_memories where owner_id=${f.user} limit 1`;
+      expect(
+        await checkMemoryReceipt(
+          context,
+          {
+            workspaceId: f.workspace,
+            instanceId: profile!.instance_id,
+            reference: result.operationKey,
+          },
+          new AbortController().signal,
+        ),
+      ).toEqual({ status: 'applied', current: true });
+      const second = { ...first, summary: '月报先列进展' };
+      await expect(apply(second, call)).rejects.toThrow();
+      expect(await apply(second)).toMatchObject({ status: 'applied' });
+      await expect(
+        apply(first, randomUUID(), randomUUID()),
+      ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
+      await expect(
+        apply({ action: 'forget', number: 1, reason: 'explicit' }),
+      ).rejects.toThrow();
+      const ai =
+        await fixture.db`select trust_level,last_verified_at,metadata->>'memoryWriteVersion' version from allrice_memories where owner_id=${f.user} and source_id=${run!.user_message_id}`;
+      expect(ai).toEqual(
+        Array(2).fill({
+          trust_level: 'derived',
+          last_verified_at: null,
+          version: '3',
+        }),
+      );
+    });
     it('freezes a real owner chat at queue INSERT and preserves it on duplicate submission', async () => {
       const source = await createEmployeeAdministrationFixture(fixture.db);
       await savePlatformEmployeeDraft(source.employeeId, {
@@ -369,7 +672,7 @@ suite(
       }
     }, 120000);
 
-    it('uses exactly the management/quota ordinary set at100 and refuses a whole over-budget detail', async () => {
+    it('includes expired ordinary rows in clear totals but excludes them from the index at100 and refuses a whole over-budget detail', async () => {
       const pair = { summary: '🧑'.repeat(40), details: '🧑'.repeat(2000) };
       const f = await setup(Array.from({ length: 100 }, () => pair));
       expect(f.projection.memoryContextStateV2.pins).toHaveLength(100);
@@ -446,10 +749,10 @@ suite(
         employeeMemoryCounts(tx, scope),
       );
       const next = await freezeEmployeeMemoryIndexV2(fixture.db, scope, {});
-      expect(page.counts).toEqual({ active: 100, pending: 73, maxActive: 100 });
+      expect(page.counts).toEqual({ active: 101, pending: 73 });
       expect(quota).toEqual(page.counts);
       expect(page.active.map((row) => row.id)).toEqual(
-        next.memoryContextStateV2.pins.map((pin) => pin.id),
+        next.memoryContextStateV2.pins.slice(0, 20).map((pin) => pin.id),
       );
       expect(next.memoryContextStateV2).toEqual(
         f.projection.memoryContextStateV2,
@@ -464,7 +767,7 @@ suite(
       expect(await state(f.rootRunId)).toEqual(before);
     }, 120000);
 
-    it('freezes empty0, refuses101 and damaged pairs without truncation or repair', async () => {
+    it('freezes empty0, accepts101 and damaged pairs without truncation or repair', async () => {
       const empty = await setup([]);
       expect(empty.projection.employeeDocuments).toMatchObject({
         schemaVersion: 2,
@@ -477,10 +780,17 @@ suite(
       });
       await expect(
         readRunMemoryOrdinal(empty.auth, { number: 1 }),
-      ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
-      await expect(
-        setup(Array.from({ length: 101 }, () => defaultPair)),
-      ).rejects.toThrow();
+      ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_ORDINAL_OUTSIDE_INDEX' });
+      const many = await setup(
+        Array.from({ length: 101 }, () => ({
+          ...defaultPair,
+          details: '文'.repeat(401),
+        })),
+      );
+      expect(many.projection.memoryContextStateV2.pins).toHaveLength(101);
+      expect(await readRunMemoryOrdinal(many.auth, { number: 101 })).toContain(
+        '文'.repeat(401),
+      );
       const damaged = await setup();
       const pin = damaged.projection.memoryContextStateV2.pins[0]!;
       const pairState = async () =>
@@ -978,9 +1288,9 @@ suite(
         { ...f.auth.scope, instanceId: f.assignment, employeeId: f.employee },
         {},
       );
-      expect(next.memoryContextStateV2.pins.map((pin) => pin.id)).toEqual([
-        b!.id,
-      ]);
+      expect(
+        next.memoryContextStateV2.pins.slice(0, 20).map((pin) => pin.id),
+      ).toEqual([b!.id]);
       const [row] =
         await fixture.db`select archived_at,lifecycle_state from allrice_memories where id=${b!.id}`;
       expect(row).toMatchObject({

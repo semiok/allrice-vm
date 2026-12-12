@@ -542,7 +542,7 @@ suite('memory public management port: real transactions without a Run', () => {
       state: 'active',
       revision: 1,
     });
-    expect(saved.counts).toEqual({ active: 1, pending: 0, maxActive: 100 });
+    expect(saved.counts).toEqual({ active: 1, pending: 0 });
     expect(
       requireCurrentAccess.mock.calls.every(
         ([, target]) => JSON.stringify(target) === JSON.stringify(query(f)),
@@ -584,7 +584,6 @@ suite('memory public management port: real transactions without a Run', () => {
     expect((await port.list(f.context, query(f), signal())).counts).toEqual({
       active: 0,
       pending: 0,
-      maxActive: 100,
     });
     const [stored] = await fixture.db`select m.revision,m.archived_at,
       (select count(*)::int from allrice_memory_revisions r where r.memory_id=m.id) revisions,
@@ -677,7 +676,6 @@ suite('memory public management port: real transactions without a Run', () => {
     expect((await port.list(f.context, query(f), signal())).counts).toEqual({
       active: 99,
       pending: 2,
-      maxActive: 100,
     });
     const commands = pending.map((row) => command(f, row));
     const results = await Promise.allSettled(
@@ -685,12 +683,7 @@ suite('memory public management port: real transactions without a Run', () => {
     );
     expect(
       results.filter((result) => result.status === 'fulfilled'),
-    ).toHaveLength(1);
-    expect(
-      results.find((result) => result.status === 'rejected'),
-    ).toMatchObject({
-      reason: { details: { reason: 'memory_limit_reached' } },
-    });
+    ).toHaveLength(2);
     const winner = results.findIndex((result) => result.status === 'fulfilled');
     const replay = await port.confirm(f.context, commands[winner]!, signal());
     expect(replay.memory).toMatchObject({
@@ -699,9 +692,8 @@ suite('memory public management port: real transactions without a Run', () => {
       revision: 2,
     });
     expect((await port.list(f.context, query(f), signal())).counts).toEqual({
-      active: 100,
-      pending: 1,
-      maxActive: 100,
+      active: 101,
+      pending: 0,
     });
   });
 

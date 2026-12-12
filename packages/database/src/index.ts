@@ -105,7 +105,6 @@ export * from './workspace.ts';
 export {
   EmployeeMemoryConflict,
   EmployeeMemoryContractChanged,
-  EmployeeMemoryLimitReached,
   EmployeeMemoryCapacityError,
 } from './workspace/employee-memory.ts';
 export * from './workspace-readiness.ts';
@@ -355,6 +354,7 @@ export { runtimePolicyDigest } from './runtime-policy.ts';
 export {
   prepareRunMemoryContext,
   readRunMemoryOrdinal,
+  rememberRunMemory,
   assertRunMemoryContextCurrent,
   MemoryContextError,
   type RunMemoryAuthority,

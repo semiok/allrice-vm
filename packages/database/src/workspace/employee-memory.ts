@@ -8,8 +8,14 @@ import {
 import type { z } from 'zod';
 import { DataAccessError } from '../data.ts';
 import type { getDatabase } from '../core/client.ts';
-import { readContentPrincipal } from '../content-maintenance.ts';
-import { resolveEmployeeSessionInstance } from '../employees/employee-instances.ts';
+import {
+  readContentPrincipal,
+  type ContentIdentity,
+} from '../content-maintenance.ts';
+import {
+  lockEmployeeMemoryInstance,
+  resolveEmployeeSessionInstance,
+} from '../employees/employee-instances.ts';
 import type { ResourcePrincipal } from '../resource-principal.ts';
 import {
   memoryPairDigest,
@@ -55,16 +61,6 @@ export class EmployeeMemoryContractChanged extends EmployeeMemoryConflict {
   }
 }
 
-export class EmployeeMemoryLimitReached extends EmployeeMemoryConflict {
-  constructor() {
-    super({
-      domain: 'employee_memory',
-      reason: 'memory_limit_reached',
-      counts: { active: 100, maxActive: 100 },
-    });
-  }
-}
-
 export class EmployeeMemoryCapacityError extends Error {
   constructor(public readonly remainingBytes: number) {
     super('employee_memory_capacity');
@@ -90,6 +86,33 @@ export function assertMemoryPairRevision(
 /** The browser selects an instance, never an owner. Resolve current persisted
  * membership and the existing assignment/instance gate inside the transaction.
  * Read-only callers do not materialize legacy instances. */
+// Match readContentPrincipal's lock order with materialized dependencies.
+// A fresh statement then checks eligibility after any lock wait.
+export async function lockMemoryPrincipal(
+  who: ContentIdentity & { workspaceId: string },
+  tx: Sql,
+) {
+  if (who.actor.type !== 'user')
+    throw new DataAccessError('authentication_required');
+  const id = who.actor.id,
+    org = who.organizationId,
+    workspace = who.workspaceId;
+  await tx`with org as materialized (
+    select id from allrice_organizations where id=${org} for share
+  ), workspace as materialized (
+    select w.id from allrice_workspaces w join org on org.id=w.organization_id where w.id=${workspace} for share of w
+  ), person as materialized (
+    select u.id from allrice_users u where u.id=${id} and exists(select from workspace) for share of u
+  ), login as materialized (
+    select s.id from allrice_sessions s join person p on s.user_id=p.id where s.id=${who.sessionId ?? null} for share of s
+  ), memberships as materialized (
+    select m.id from allrice_memberships m join person p on p.id=m.user_id where m.organization_id=${org}
+      and m.active and (m.workspace_id is null or m.workspace_id=${workspace})
+      and (${who.sessionId ?? null}::uuid is null or exists(select from login)) order by m.id for share of m
+  ) select user_id from allrice_organization_people where organization_id=${org} and user_id=${id}
+    and (select count(*) from memberships)>0 for share`;
+  return readContentPrincipal(who, tx);
+}
 export async function employeeMemoryScope(
   context: EmployeeMemoryIdentity,
   workspaceId: string,
@@ -100,7 +123,9 @@ export async function employeeMemoryScope(
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   const who = { ...context, workspaceId: UuidSchema.parse(workspaceId) };
-  const principal = await readContentPrincipal(who, tx, lock !== false);
+  const principal = lock
+    ? await lockMemoryPrincipal(who, tx)
+    : await readContentPrincipal(who, tx);
   if (!principal || (lock && !principal.writable))
     throw new DataAccessError('authorization_denied');
   let [row] = await tx<{ assignment_id: string; employee_id: string }[]>`
@@ -117,13 +142,23 @@ export async function employeeMemoryScope(
       select id assignment_id,employee_id from allrice_employee_assignments where id=${instanceId}`;
   }
   if (!row) throw new DataAccessError('not_found');
-  await resolveEmployeeSessionInstance(
-    who,
-    row.assignment_id,
-    instanceId,
-    tx,
-    lock,
-  );
+  if (lock) {
+    const current = await lockEmployeeMemoryInstance(
+      who,
+      row.assignment_id,
+      instanceId,
+      tx,
+    );
+    if (current !== row.employee_id)
+      throw new DataAccessError('authorization_denied');
+  } else
+    await resolveEmployeeSessionInstance(
+      who,
+      row.assignment_id,
+      instanceId,
+      tx,
+      false,
+    );
   return {
     organizationId: context.organizationId,
     workspaceId: who.workspaceId,

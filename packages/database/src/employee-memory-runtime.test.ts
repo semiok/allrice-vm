@@ -141,7 +141,7 @@ describe('native memory business boundary, with no production assembly', () => {
         port.remember(
           context,
           target,
-          { summary: '完整候选', details: null },
+          { action: 'remember', summary: '完整候选', details: null },
           live(),
         ),
       () =>
