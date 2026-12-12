@@ -39,13 +39,11 @@ export function UnifiedWorkbenchControls(props: {
   const marks = useRef({
     files: files.markRead,
     materials: () => {},
-    experience: () => {},
     workflow: () => {},
   });
   marks.current = {
     files: files.markRead,
     materials: () => {},
-    experience: () => {},
     workflow: () => {},
   };
   useEffect(() => {
@@ -63,10 +61,8 @@ export function UnifiedWorkbenchControls(props: {
       counts={{
         files: files.count,
         materials: 0,
-        experience: 0,
         workflow: 0,
       }}
-      experience={!!props.instanceId}
       workflow={Boolean(props.viewerId && props.instanceId)}
       open={props.open}
       selected={props.selected}

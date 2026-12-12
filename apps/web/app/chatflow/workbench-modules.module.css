@@ -45,9 +45,6 @@
 .materials {
   color: light-dark(#b64e73, #e48aa7);
 }
-.experience {
-  color: light-dark(#8551ce, #b18aef);
-}
 .workflow,
 .iconButton.workflow {
   color: light-dark(#249552, #69cf8b);
@@ -91,14 +88,6 @@
   background: #e4e4e7;
   color: #52525b;
   border-color: #fff;
-}
-.pendingDot {
-  min-width: 0;
-  width: var(--dsw-radius-sm);
-  height: var(--dsw-radius-sm);
-  padding: 0;
-  border-radius: 50%;
-  background: var(--dsw-alias-state-error-primary);
 }
 .guide {
   height: 100%;
@@ -165,9 +154,6 @@
 }
 .tile.files {
   background: light-dark(#fff0cb, #b688272b);
-}
-.tile.experience {
-  background: light-dark(#eee4ff, #9d66e32b);
 }
 .tile.workflow {
   background: light-dark(#e5f6eb, #3cae622b);

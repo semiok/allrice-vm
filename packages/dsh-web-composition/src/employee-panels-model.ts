@@ -11,7 +11,6 @@ import type {
 export const employeePanelKinds = {
   files: 'allrice-employee-panels.files',
   materials: 'allrice-employee-panels.materials',
-  experience: 'allrice-employee-panels.experience',
   workflow: 'allrice-employee-panels.workflow',
 } as const;
 export type EmployeePanelKind = keyof typeof employeePanelKinds;

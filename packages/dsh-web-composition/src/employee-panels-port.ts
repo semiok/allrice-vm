@@ -4,15 +4,12 @@ import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import type { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import type { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
-import type { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
-import type { EmployeeMemoryManager } from '../../../apps/web/app/chatflow/employee-memory-manager';
 import type { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 
 import type { ReferencePublicationScope } from '../../../apps/web/app/chatflow/reference-publication-dialog';
 
 type Materials = ComponentProps<typeof EnterpriseMaterialsPanel>;
 type Files = ComponentProps<typeof WorkbenchFilesPanel>;
-type Memory = ComponentProps<typeof EmployeeMemorySidebar>;
 type Capabilities = ComponentProps<typeof EmployeeCapabilitiesPanel>;
 
 /** Existing server-authorized selection/revision; never a filesystem path. */
@@ -54,14 +51,6 @@ export interface EmployeePanelsSnapshot {
     readonly initialDeliverableDenialRevision?: number;
     close(): void;
   };
-  readonly experience?:
-    | Omit<Memory, 'active'>
-    | {
-        management: Omit<
-          ComponentProps<typeof EmployeeMemoryManager>,
-          'active' | 'lifetimeSignal' | 'assertCurrent'
-        >;
-      };
   /** Pure props composition. Existing controllers/providers remain in the
    * authenticated owner; do not create hooks or a second catalog here. */
   readonly workflow?: (

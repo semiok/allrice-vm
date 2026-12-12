@@ -964,3 +964,12 @@ R1 的员工 Host 在发布 local auth 前，用公开 `workspaceRegistry.create
 每个请求的`createColdHistorySource`使resource/binding/store及显式digest固定同一committed manifest，
 不读raw latest、不wake/prewarm/resume、不授execute。现有root/watch、下载每块和对象ACL门卫不变。
 原profile/config writer、实际Host安装/检查点、共享history factory接线、完整cold native profile/graph和真实附件ACL仍缺，default-off不代表生产已可用。
+
+## MET-246 员工记忆 V3 PR1（MET-225 新增/修改行）
+
+2026-12-12 的员工记忆 PR1 要求两把静默工具、按字节选择目录及员工详情唯一入口。删除旧卡片、审批侧栏、角标、预取、引导和相应测试夹具后，增删总量超过原估算两倍，按 §4 复核。
+
+- DSH 继续负责原生工具执行、Skill、会话、窗口与焦点。沿用公开 read / remember、原生执行记录、已采用输入证据和详情子页。撤掉记忆工作台注册与旧布局跳转。
+- 门卫核对本人、员工实例、来源、授权、冻结编号和 UTF-8 预算。原生工具无法判定 AllRice 租户、来源现权及本人保护。
+- 单向账本沿用操作回执、版本与审计，业务回执不带正文。存储后端沿用 PG，0284 只建三个部分索引，目录选择不归档数据。没有新增租约、状态表、调度或模型请求。
+- 70% 为试验提示值，仅给模型。80% 的云端整理留待组织脱机计量。升级前排空旧根，回退读者必须识别 V3。巡检关注写入拒绝、结果未明、目录失效与同域锁等待。

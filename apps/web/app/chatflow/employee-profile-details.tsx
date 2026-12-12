@@ -237,9 +237,9 @@ export function EmployeeProfileDetails({
           profile={profile}
           flat={flatPersona}
           view={view}
+          memoryEntry={view === 'personal' ? memoryEntry : undefined}
           editAction={editAction}
         />
-        {memoryEntry}
         {sceneContent}
       </div>
     );
@@ -253,9 +253,9 @@ export function EmployeeProfileDetails({
       <EmployeePersonaCard
         profile={profile}
         view={view}
+        memoryEntry={view === 'personal' ? memoryEntry : undefined}
         editAction={editAction}
       />
-      {view === 'personal' && memoryEntry}
       {view === 'personal' && profile.kind === 'custom' && workflowReadContent}
       {personal && workflowContent}
       <section className={css.workArea} aria-label="工作场景与内容">

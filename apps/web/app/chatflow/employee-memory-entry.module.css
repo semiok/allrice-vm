@@ -1,56 +1,99 @@
-.row {
+.page {
   display: flex;
-  align-items: center;
-  gap: var(--ar-space-3);
+  flex-direction: column;
+  gap: var(--ar-space-4);
   min-width: 0;
-  padding: var(--ar-space-3) var(--ar-space-4);
-  border: 1px solid var(--ar-border);
-  border-radius: var(--ar-radius-md);
-  background: var(--ar-surface);
   color: var(--ar-text);
   font: var(--ar-font-body);
-}
-
-.icon {
-  display: inline-flex;
-  flex: none;
-  color: var(--ar-text);
-}
-
-.label {
-  flex: none;
-  font-weight: var(--ar-font-weight-medium);
-}
-
-.summary {
-  flex: 1;
-  min-width: 0;
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
   overflow-wrap: anywhere;
 }
-
-.actions {
-  display: flex;
-  flex: none;
-  align-items: center;
+.page p,
+.page h3 {
+  margin: 0;
+}
+.page p,
+.page small {
+  color: var(--ar-text-secondary);
+}
+.page label,
+.page [role='alert'] {
+  display: grid;
   gap: var(--ar-space-2);
 }
-
-.link {
-  color: var(--ar-link);
+.page small {
+  display: block;
   font: var(--ar-font-caption);
-  font-weight: var(--ar-font-weight-medium);
-  white-space: nowrap;
+}
+.actions,
+.row,
+.summary {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: var(--ar-space-2);
+}
+.actions {
+  justify-content: flex-end;
+}
+.actions > :first-child:not(button) {
+  flex: 1;
+  min-width: 0;
+}
+.row {
+  gap: var(--ar-space-1);
+}
+.item {
+  padding: var(--ar-space-3) 0;
+  border-bottom: 1px solid var(--ar-border-subtle);
+}
+.item:last-child {
+  border-bottom: 0;
+}
+.summary {
+  flex: 1;
+  justify-content: space-between;
+  border: 0;
+  background: transparent;
+  text-align: start;
+  cursor: pointer;
+  font: inherit;
+  color: inherit;
+  padding: 0;
+  overflow-wrap: anywhere;
+}
+.summary span {
+  min-width: 0;
+}
+.summary svg {
+  flex: none;
+  color: var(--ar-text-secondary);
+}
+.summary small,
+.detail {
+  padding-top: var(--ar-space-1);
+}
+.detail {
+  white-space: pre-wrap;
+}
+.footer {
+  padding-top: var(--ar-space-4);
+  border-top: 1px solid var(--ar-border);
+}
+.empty {
+  text-align: center;
+  padding: var(--ar-space-6) 0;
+}
+.page .danger {
+  color: var(--dsw-alias-state-error-primary);
 }
 
-@media (max-width: 700px) {
-  .row {
-    gap: var(--ar-space-2);
-    padding: var(--ar-space-3);
-  }
-
-  .icon {
-    display: none;
+.page summary {
+  cursor: pointer;
+  color: var(--ar-text-secondary);
+}
+@media (forced-colors: active) {
+  .page textarea:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
   }
 }
