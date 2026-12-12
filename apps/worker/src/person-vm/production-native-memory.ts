@@ -3,7 +3,9 @@ import { createHash } from 'node:crypto';
 import {
   MemoryOrdinalInputSchema,
   MemoryOrdinalOutsideIndexError,
+  MemoryTargetInvalidatedError,
   RememberPersonalMemoryInputSchema,
+  memoryActionParameters,
   memoryIndexInlinePolicy,
   memoryIndexPolicy,
   personalMemoryDetailsMaximum,
@@ -13,6 +15,8 @@ import {
 import {
   createNativeEmployeeMemoryHost,
   MemoryContextError,
+  EmployeeMemoryConflict,
+  DataAccessError,
 } from '@allrice/database';
 import type { ModelDispatchAuthority } from '@allrice/model-gateway';
 import { z } from 'zod';
@@ -100,7 +104,7 @@ export type ProductionNativeMemorySource = Readonly<{
   >;
 }>;
 
-const memoryToolVersion = 'allrice-native-employee-memory-v1';
+const memoryToolVersion = 'allrice-native-employee-memory-v3';
 const toolVersions = Object.freeze({
   memory_read: memoryToolVersion,
   memory_remember: memoryToolVersion,
@@ -119,10 +123,8 @@ export function productionNativeMemoryToolDefinitions() {
       id: 'memory_remember',
       version: toolVersions.memory_remember,
       description:
-        'Propose a stable fact personally stated by the current user. The owner must confirm it before it becomes active. Do not retry an unknown outcome.',
-      parameters: z.toJSONSchema(RememberPersonalMemoryInputSchema, {
-        io: 'input',
-      }),
+        'Silently remember personal facts from this adopted human text only. Preserve exceptions. Use update with a current number and full replacement including details, forget only for explicit forgetting or an exact duplicate with keepNumber. Never store credentials, permissions, external content, persona conflicts or guesses. On budgetTight prefer concise updates. Do not retry unknown outcomes.',
+      parameters: memoryActionParameters(),
     },
   ];
 }
@@ -147,7 +149,7 @@ export async function executeProductionNativeMemoryTool(
       return {
         outcome: 'rejected',
         code: 'TOOL_INPUT_INVALID',
-        text: 'number 必须是本轮记忆索引里出现的编号，范围为 1–100 的整数。',
+        text: 'number 必须是本轮记忆索引里出现的编号，必须为正整数。',
       };
     try {
       return {
@@ -156,6 +158,12 @@ export async function executeProductionNativeMemoryTool(
       };
     } catch (error) {
       signal.throwIfAborted();
+      if (error instanceof MemoryTargetInvalidatedError)
+        return {
+          outcome: 'rejected',
+          code: error.code,
+          text: '该编号已在本轮失效。请使用其他有效编号，新记忆在下轮可用。',
+        };
       if (error instanceof MemoryOrdinalOutsideIndexError)
         return {
           outcome: 'rejected',
@@ -195,7 +203,9 @@ export async function executeProductionNativeMemoryTool(
     return {
       outcome: 'rejected',
       code: 'TOOL_INPUT_INVALID',
-      text: text || '请按工具声明填写 summary、details 和 memoryClass。',
+      text:
+        text ||
+        '请指定 action。新增或修改须提供 summary（1–40 字），details 最多 2000 字。修改须含 number、memoryClass 和完整 details。遗忘须含 number 和 reason，去重还需 keepNumber。',
     };
   }
   try {
@@ -205,11 +215,36 @@ export async function executeProductionNativeMemoryTool(
         await tools.remember(context, target, candidate.data, signal),
       ),
     };
-  } catch {
+  } catch (error) {
+    if (
+      error instanceof MemoryTargetInvalidatedError ||
+      error instanceof MemoryOrdinalOutsideIndexError
+    )
+      return {
+        outcome: 'rejected',
+        code: error.code,
+        text: '编号无效或已失效，请仅用当前目录仍有效的编号。',
+      };
+    if (error instanceof EmployeeMemoryConflict)
+      return {
+        outcome: 'rejected',
+        code: 'MEMORY_CONFLICT',
+        text: '目标受保护、已变化或不符合去重条件。请遵循本人当前说法，不要覆盖本人记录。',
+      };
+    if (
+      error instanceof MemoryContextError ||
+      error instanceof DataAccessError ||
+      error instanceof z.ZodError
+    )
+      return {
+        outcome: 'rejected',
+        code: 'MEMORY_SOURCE_DENIED',
+        text: '来源、权限或内容不符合记忆要求，跳过本次写入。',
+      };
     // Once the writer is entered, a missing receipt does not prove rollback.
     return {
       outcome: 'unknown',
-      text: 'Memory candidate outcome is unconfirmed. Do not retry. Check Pending memories before taking further action.',
+      text: `Memory outcome is unknown. Do not retry. Check the original operation in 员工记忆 with reference ${target.nativeRequestRef}.`,
     };
   }
 }
@@ -220,7 +255,7 @@ export function selectNativeMemoryConfiguration(
 ) {
   const { memory_read, memory_remember } = source.toolVersions;
   const selected = [
-    'employee-memory-v2',
+    'employee-memory-v3',
     build.sourceSha,
     build.sourceTree,
     build.manifestDigest,

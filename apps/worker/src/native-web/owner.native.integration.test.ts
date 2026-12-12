@@ -2209,8 +2209,17 @@ it.skipIf(!cli)(
     const attempts = new Map<string, number>();
     const capability = 'm'.repeat(43);
     const route = { provider: 'openai-codex', model: 'account-memory-fixture' };
-    const candidate = { summary: '周报先写结论', details: '按用户原话保存' };
-    const result = '候选记忆已记录，等待用户确认';
+    const candidate = {
+      action: 'remember',
+      memoryClass: 'work_note',
+      summary: '周报先写结论',
+      details: '按用户原话保存',
+    };
+    const result = JSON.stringify({
+      status: 'applied',
+      operationKey: randomUUID(),
+      current: true,
+    });
     let count = 0;
     const server = createServer((request, response) => {
       void (async () => {
@@ -2240,8 +2249,8 @@ it.skipIf(!cli)(
             expect(native?.observation).toMatchObject({
               proofState: 'adopted',
               memoryToolVersions: {
-                memory_read: 'allrice-native-employee-memory-v1',
-                memory_remember: 'allrice-native-employee-memory-v1',
+                memory_read: 'allrice-native-employee-memory-v3',
+                memory_remember: 'allrice-native-employee-memory-v3',
               },
             });
             expect(native?.recipient).toBe(body.recipient);
@@ -2289,7 +2298,7 @@ it.skipIf(!cli)(
           String(request.headers['x-allrice-model-call-reference']),
         );
         if (attempt === 2) {
-          expect(JSON.stringify(body)).toContain(result);
+          expect(JSON.stringify(body)).toContain(JSON.stringify(result));
           outcome.resolve();
         }
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });

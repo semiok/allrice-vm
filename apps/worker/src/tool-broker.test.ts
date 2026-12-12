@@ -14,7 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const {
   completeManagedBrowserTask,
   createToolBrokerExportObject,
-  createRememberedMemoryCandidate,
+  rememberRunMemory,
   assertEmployeeChatHumanSource,
   createDefaultManagedBrowserTask,
   dispatchBridgeCommand,
@@ -33,7 +33,7 @@ const {
 } = vi.hoisted(() => ({
   completeManagedBrowserTask: vi.fn(),
   createToolBrokerExportObject: vi.fn(),
-  createRememberedMemoryCandidate: vi.fn(),
+  rememberRunMemory: vi.fn(),
   assertEmployeeChatHumanSource: vi.fn(),
   createDefaultManagedBrowserTask: vi.fn(),
   dispatchBridgeCommand: vi.fn(),
@@ -52,6 +52,7 @@ const {
 }));
 
 vi.mock('@allrice/database', async (original) => ({
+  runtimePolicyDigest: (await original<typeof Database>()).runtimePolicyDigest,
   RuntimePolicyError: (await original<typeof Database>()).RuntimePolicyError,
   CompanyAssetError: (await original<typeof Database>()).CompanyAssetError,
   CompanyRunAssetError: (await original<typeof Database>())
@@ -67,7 +68,7 @@ vi.mock('@allrice/database', async (original) => ({
     .ArtifactPublicationParentError,
   completeManagedBrowserTask,
   createToolBrokerExportObject,
-  createRememberedMemoryCandidate,
+  rememberRunMemory,
   assertEmployeeChatHumanSource,
   createDefaultManagedBrowserTask,
   dispatchBridgeCommand,
@@ -82,6 +83,8 @@ vi.mock('@allrice/database', async (original) => ({
   publishWorkbenchChangesetProposal,
   workbenchEnabled,
   registerManagedBrowserEvidenceArtifact,
+  EmployeeMemoryConflict: (await original<typeof Database>())
+    .EmployeeMemoryConflict,
   MemoryContextError: (await original<typeof Database>()).MemoryContextError,
   searchToolBrokerSessions: vi.fn(),
   startManagedBrowserTask,
@@ -99,7 +102,6 @@ import {
 import {
   ArtifactPublicationRollbackError,
   ArtifactPublicationParentError,
-  DataAccessError,
 } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import { HandlerError, isConfirmedToolFailure } from './errors.js';
@@ -144,7 +146,7 @@ describe('Codex hosted search Tool Broker integration', () => {
     recordToolBrokerAudit.mockClear();
     completeManagedBrowserTask.mockReset();
     createToolBrokerExportObject.mockReset();
-    createRememberedMemoryCandidate.mockReset();
+    rememberRunMemory.mockReset();
     assertEmployeeChatHumanSource.mockReset().mockResolvedValue(undefined);
     createDefaultManagedBrowserTask.mockReset();
     registerToolBrokerExport.mockReset();
@@ -227,303 +229,139 @@ describe('Codex hosted search Tool Broker integration', () => {
     expect(riceToolRisk('workspace.memory.remember')).toBe('managed_write');
   });
 
-  it('uses the frozen docs2 pair contract without a read grant and rejects model identity/activation fields', async () => {
+  const memoryInput = () => {
     const context = executionContext(),
-      employeeId = randomUUID(),
-      userMessageId = randomUUID();
-    const documents = { schemaVersion: 2 as const, user: '', memory: '' };
-    const pair = { summary: '日报按财务模板', details: '月结前不得外发' };
-    const call = {
-      id: 'native-call-1',
-      nativeSessionId: 'native-root',
-      name: 'workspace.memory.remember',
-      arguments: pair,
+      sessionId = randomUUID();
+    const scope = {
+      sessionId,
+      organizationId: context.organizationId,
+      workspaceId: context.workspaceId!,
+      ownerId: context.policySnapshot.subjectId,
+      runId: context.runId,
     };
-    createRememberedMemoryCandidate.mockResolvedValue({
-      id: randomUUID(),
-      summary: pair.summary,
-      details: pair.details,
-      memoryClass: 'work_note',
-      lifecycleState: 'candidate',
-      trust: 'derived',
-    });
-    const input = {
+    return {
       context,
-      employeeId,
-      userMessageId,
-      employeeDocuments: documents,
+      sessionId,
       capabilities: ['storage:write'] as ['storage:write'],
       storageRoot: '.local/storage',
-      call,
-    };
-    const definitions = riceToolDefinitionsForCapabilities(
-      ['storage:write'],
-      ['workspace.memory.remember'],
-      [],
-      undefined,
-    );
-    expect(definitions).toHaveLength(1);
-    expect(definitions[0]!.inputSchema.properties).toHaveProperty('summary');
-    expect(definitions[0]!.inputSchema.properties).not.toHaveProperty(
-      'content',
-    );
-    expect(
-      JSON.parse((await executeRiceTool(input)).modelContent),
-    ).toMatchObject({
-      lifecycleState: 'candidate',
-      requiresConfirmation: true,
-    });
-    expect(createRememberedMemoryCandidate).toHaveBeenCalledWith(
-      expect.anything(),
-      {
-        ...pair,
-        memoryClass: 'work_note',
-        workspaceId: context.workspaceId,
-        employeeId,
-        sourceId: userMessageId,
+      employeeId: randomUUID(),
+      userMessageId: randomUUID(),
+      memoryReadAuthority: {
+        scope,
+        worker: {
+          workerId: randomUUID(),
+          jobId: context.jobId,
+          leaseToken: randomUUID(),
+          attempt: 1,
+        },
       },
-      context,
-      { nativeSessionId: call.nativeSessionId, callId: call.id },
-    );
-    for (const field of [
-      'ownerId',
-      'sourceId',
-      'operationKey',
-      'schemaVersion',
-      'lifecycleState',
-      'expiresAt',
-    ])
-      await expect(
-        executeRiceTool({
-          ...input,
-          call: { ...call, arguments: { ...pair, [field]: 'forged' } },
-        }),
-      ).rejects.toMatchObject({ code: 'TOOL_INPUT_INVALID' });
+      call: {
+        id: randomUUID(),
+        nativeSessionId: 'native-root',
+        memoryAdoption: { messageId: randomUUID(), sequence: 1 },
+        name: 'workspace.memory.remember',
+        arguments: {
+          action: 'remember',
+          summary: '日报先列风险',
+          details: '财务周报除外',
+        },
+      },
+    };
+  };
+  it.each([
+    { action: 'remember', summary: '日报先列风险', details: '财务除外' },
+    {
+      action: 'update',
+      number: 101,
+      summary: '先列进度',
+      details: null,
+      memoryClass: 'work_note',
+    },
+    { action: 'forget', number: 1, reason: 'explicit' },
+    { action: 'forget', number: 3, reason: 'duplicate', keepNumber: 2 },
+  ])(
+    'passes $action to the authenticated Run with a body-free result',
+    async (args) => {
+      const input = memoryInput();
+      const receipt = { status: 'applied', current: true, operationKey: 'op' };
+      rememberRunMemory.mockResolvedValue(receipt);
+      const result = await executeRiceTool({
+        ...input,
+        call: { ...input.call, arguments: args },
+      });
+      expect(rememberRunMemory).toHaveBeenCalledWith(
+        input.memoryReadAuthority,
+        expect.anything(),
+        input.userMessageId,
+        {
+          nativeSessionId: input.call.nativeSessionId,
+          callId: input.call.id,
+          adoption: input.call.memoryAdoption,
+        },
+        expect.objectContaining(args),
+      );
+      expect(result.modelContent).toBe(JSON.stringify(receipt));
+    },
+  );
+  it.each([
+    { action: undefined },
+    { summary: '' },
+    { summary: '🦊'.repeat(41) },
+    { details: 'a'.repeat(2001) },
+    { memoryClass: 'inference' },
+    { sourceId: randomUUID() },
+    { workspaceId: randomUUID() },
+    { trust: 'user_confirmed' },
+    { id: randomUUID() },
+    { action: 'update', number: 1, details: undefined },
+    { action: 'forget', number: 1, reason: 'explicit' },
+  ])('rejects invalid action %j before memory storage', async (patch) => {
+    const input = memoryInput();
     await expect(
       executeRiceTool({
         ...input,
-        call: { ...call, nativeSessionId: undefined },
-      }),
-    ).rejects.toMatchObject({ code: 'MEMORY_OPERATION_ID_REQUIRED' });
-    expect(createRememberedMemoryCandidate).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    ['explicit request', '请记住：看数据时先看表格再看文字说明'],
-    ['stable fact', '数据先放表格，再配文字说明，这样看起来更顺手。'],
-    ['ordinary request', '帮我查一下今天的新闻'],
-    ['declined proposal', '不要记住这件事'],
-    ['missing raw request', undefined],
-  ])(
-    'keeps %s as a V2 candidate with Worker-bound source and confirmation receipt',
-    async (_label, userRequest) => {
-      const context = executionContext();
-      const employeeId = randomUUID();
-      const userMessageId = randomUUID();
-      const pair = {
-        summary: '先表格再文字',
-        details: '保留原始编号与核对依据。',
-        memoryClass: 'user_preference',
-      };
-      const call = {
-        id: randomUUID(),
-        nativeSessionId: 'synthetic-native-root',
-        name: 'workspace.memory.remember',
-        arguments: pair,
-      };
-      createRememberedMemoryCandidate.mockResolvedValue({
-        id: randomUUID(),
-        ...pair,
-        lifecycleState: 'candidate',
-        sourceType: 'message',
-        sourceId: userMessageId,
-        sourceLabel: '模型提取候选',
-        trust: 'derived',
-        confidence: 0.8,
-      });
-      const result = await executeRiceTool({
-        context,
-        capabilities: ['storage:write'],
-        storageRoot: '.local/storage',
-        employeeId,
-        userMessageId,
-        userRequest,
-        call,
-      });
-      expect(createRememberedMemoryCandidate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          requestId: context.executionId,
-          actor: context.delegatedBy,
-          organizationId: context.organizationId,
-          workspaceId: context.workspaceId,
-        }),
-        {
-          ...pair,
-          workspaceId: context.workspaceId,
-          employeeId,
-          sourceId: userMessageId,
-        },
-        context,
-        { nativeSessionId: call.nativeSessionId, callId: call.id },
-      );
-      expect(JSON.parse(result.modelContent)).toMatchObject({
-        summary: pair.summary,
-        lifecycleState: 'candidate',
-        requiresConfirmation: true,
-        notice: '已记为候选，确认后才生效',
-        provenance: {
-          sourceType: 'message',
-          sourceId: userMessageId,
-          trust: 'derived',
-          confidence: 0.8,
-        },
-      });
-      expect(result.summary).toBe('已记为候选，确认后才生效');
-    },
-  );
-
-  it.each([
-    ['legacy content', { content: '旧全文' }],
-    ['legacy durable', { lifecycleState: 'durable' }],
-    ['legacy candidate', { lifecycleState: 'candidate' }],
-    ['legacy expiry', { expiresAt: null }],
-    ['unsupported class', { memoryClass: 'inference' }],
-    ['empty summary', { summary: ' ' }],
-    ['oversized summary', { summary: '🧑'.repeat(41) }],
-    ['oversized details', { details: 'x'.repeat(2001) }],
-  ])('rejects %s before memory storage', async (_label, invalid) => {
-    await expect(
-      executeRiceTool({
-        context: executionContext(),
-        capabilities: ['storage:write'],
-        storageRoot: '.local/storage',
-        employeeId: randomUUID(),
-        userMessageId: randomUUID(),
         call: {
-          id: randomUUID(),
-          nativeSessionId: 'synthetic-native-root',
-          name: 'workspace.memory.remember',
-          arguments: { summary: '看数据先看表格', details: null, ...invalid },
+          ...input.call,
+          arguments: { ...input.call.arguments, ...patch },
         },
       }),
     ).rejects.toMatchObject({ code: 'TOOL_INPUT_INVALID' });
-    expect(createRememberedMemoryCandidate).not.toHaveBeenCalled();
-    expect(assertEmployeeChatHumanSource).not.toHaveBeenCalled();
+    expect(rememberRunMemory).not.toHaveBeenCalled();
   });
-
-  it('confirms an internal-source refusal but leaves source database failures unconfirmed', async () => {
-    const context = executionContext();
-    const call = {
-      id: randomUUID(),
-      name: 'workspace.memory.remember',
-      nativeSessionId: 'synthetic-native-root',
-      arguments: { summary: '先表格再文字', details: null },
-    };
-    const input = {
-      context,
-      capabilities: ['storage:write'] as ['storage:write'],
-      storageRoot: '.local/storage',
-      employeeId: randomUUID(),
-      userMessageId: randomUUID(),
-      userRequest: '请记住：先表格再文字',
-      call,
-    };
-    const identity = {
-      runId: context.runId,
-      callId: call.id,
-      toolName: call.name,
-    };
-    assertEmployeeChatHumanSource.mockRejectedValueOnce(
-      new DataAccessError('authorization_denied'),
-    );
-    const denied = await executeRiceTool(input).catch((error) => error);
-    expect(denied).toMatchObject({ code: 'MEMORY_HUMAN_SOURCE_REQUIRED' });
-    expect(isConfirmedToolFailure(denied, identity)).toBe(true);
-    expect(assertEmployeeChatHumanSource).toHaveBeenCalledWith({
-      context,
-      userMessageId: input.userMessageId,
-    });
-    expect(createRememberedMemoryCandidate).not.toHaveBeenCalled();
-    const unavailable = new Error('source database connection lost');
-    assertEmployeeChatHumanSource.mockRejectedValueOnce(unavailable);
-    await expect(executeRiceTool(input)).rejects.toBe(unavailable);
-    expect(isConfirmedToolFailure(unavailable, identity)).toBe(false);
-    expect(createRememberedMemoryCandidate).not.toHaveBeenCalled();
-  });
-
-  it('requires memory write capability and the complete authoritative scope', async () => {
-    const context = executionContext();
-    const common = {
-      context,
-      capabilities: ['storage:write'] as ['storage:write'],
-      storageRoot: '.local/storage',
-      employeeId: randomUUID(),
-      userMessageId: randomUUID(),
-      call: {
-        id: randomUUID(),
-        name: 'workspace.memory.remember',
-        nativeSessionId: 'synthetic-native-root',
-        arguments: { summary: '先表格再文字', details: null },
-      },
-    };
-    await expect(
-      executeRiceTool({ ...common, capabilities: [] }),
-    ).rejects.toMatchObject({ code: 'TOOL_CAPABILITY_DENIED' });
-    await expect(
-      executeRiceTool({ ...common, employeeId: undefined }),
-    ).rejects.toMatchObject({ code: 'MEMORY_SOURCE_MESSAGE_REQUIRED' });
-    await expect(
-      executeRiceTool({
-        ...common,
-        context: { ...context, workspaceId: null },
-      }),
-    ).rejects.toMatchObject({ code: 'MEMORY_SOURCE_MESSAGE_REQUIRED' });
-    expect(createRememberedMemoryCandidate).not.toHaveBeenCalled();
-  });
-
-  it('confirms only pre-write memory refusals for the exact invocation', async () => {
-    const context = executionContext();
-    const call = {
-      id: randomUUID(),
-      name: 'workspace.memory.remember',
-      nativeSessionId: 'synthetic-native-root',
-      arguments: { summary: '观察名单 NVDA、COIN', details: null },
-    };
-    const common = {
-      context,
-      capabilities: ['storage:write'] as ['storage:write'],
-      storageRoot: '.local/storage',
-      employeeId: randomUUID(),
-      userMessageId: randomUUID(),
-      call,
-    };
-    const identity = {
-      runId: context.runId,
-      callId: call.id,
-      toolName: call.name,
-    };
+  it('refuses missing authority, write capability and unbound calls, only confirming known zero effect for this invocation', async () => {
+    const input = memoryInput(),
+      identity = {
+        runId: input.context.runId,
+        callId: input.call.id,
+        toolName: input.call.name,
+      };
+    for (const invalid of [
+      { memoryReadAuthority: undefined },
+      { sessionId: randomUUID() },
+      { capabilities: [] },
+      { userMessageId: undefined },
+      { call: { ...input.call, memoryAdoption: undefined } },
+    ])
+      await expect(executeRiceTool({ ...input, ...invalid })).rejects.toThrow();
     const denied = await executeRiceTool({
-      ...common,
+      ...input,
       userMessageId: undefined,
-      userRequest: '请记住我的观察名单。',
     }).catch((error) => error);
-    expect(denied).toMatchObject({
-      code: 'MEMORY_SOURCE_MESSAGE_REQUIRED',
-    });
     expect(isConfirmedToolFailure(denied, identity)).toBe(true);
     expect(
       isConfirmedToolFailure(denied, { ...identity, callId: randomUUID() }),
     ).toBe(false);
-    expect(createRememberedMemoryCandidate).not.toHaveBeenCalled();
-    const uncertain = new Error('commit acknowledgement lost');
-    createRememberedMemoryCandidate.mockRejectedValueOnce(uncertain);
-    await expect(
-      executeRiceTool({ ...common, userRequest: '请记住我的观察名单。' }),
-    ).rejects.toBe(uncertain);
-    expect(isConfirmedToolFailure(uncertain, identity)).toBe(false);
-    expect(createRememberedMemoryCandidate).toHaveBeenCalledOnce();
+    expect(rememberRunMemory).not.toHaveBeenCalled();
+    const uncertain = Error('commit acknowledgement lost');
+    rememberRunMemory.mockRejectedValueOnce(uncertain);
+    const lost = await executeRiceTool(input).catch((error) => error);
+    expect(lost).toMatchObject({
+      code: 'MEMORY_OUTCOME_UNKNOWN',
+      retryable: false,
+      message: expect.stringMatching(/run:v3:sha256:[a-f0-9]{64}/),
+    });
+    expect(isConfirmedToolFailure(lost, identity)).toBe(false);
   });
-
   it('dispatches only structured Bridge commands with governed risks', async () => {
     expect(
       riceToolDefinitionsForCapabilities(['storage:read']).map(

@@ -1,4 +1,7 @@
-import { isBoundedReferenceToolName } from '@allrice/contracts';
+import {
+  isBoundedReferenceToolName,
+  MemoryAdoptionSchema,
+} from '@allrice/contracts';
 import type { ReferenceImagePort } from '@allrice/database';
 import {
   allRiceToolManifest,
@@ -249,6 +252,13 @@ export function dshInboundToolHandler(
           id,
           name,
           arguments: args,
+          ...(name === 'workspace.memory.remember'
+            ? {
+                memoryAdoption: MemoryAdoptionSchema.safeParse(
+                  params.memoryAdoption,
+                ).data,
+              }
+            : {}),
           ...(typeof params.nativeSessionId === 'string'
             ? { nativeSessionId: params.nativeSessionId }
             : {}),

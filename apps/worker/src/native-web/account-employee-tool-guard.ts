@@ -206,7 +206,7 @@ function withoutHumanAccountTools(
 }
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v19';
+  'account-employee-tool-prompt-v20';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 export const accountScienceProxyProof = 'account-managed-science-proxy-v1';
 

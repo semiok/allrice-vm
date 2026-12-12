@@ -1,6 +1,8 @@
-import type { ReferenceReadImageResult } from '@allrice/contracts';
 import type {
-  createRememberedMemoryCandidate,
+  ReferenceReadImageResult,
+  MemoryAdoption,
+} from '@allrice/contracts';
+import type {
   isManagedBrowserTaskCancelRequested,
   TechnicalTaskLease,
   QualityLease,
@@ -30,6 +32,7 @@ export interface RiceToolCall {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  memoryAdoption?: MemoryAdoption;
   nativeSessionId?: string;
 }
 
@@ -101,7 +104,6 @@ export interface RiceToolExecutionInput {
   managedBrowserCancelPollIntervalMs?: number;
   managedBrowserJobAttempt?: number;
   managedBrowserJobLeaseToken?: string;
-  memoryCandidateCreate?: typeof createRememberedMemoryCandidate;
 }
 
 export interface RiceToolHandlerContext {

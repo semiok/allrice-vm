@@ -153,8 +153,9 @@ const extensionCases = [
   {
     name: 'memory_remember',
     method: 'memoryRemember',
-    input: { summary: '  human\npreference  ' },
+    input: { action: 'remember', summary: '  human\npreference  ' },
     expected: {
+      action: 'remember',
       summary: 'human preference',
       details: null,
       memoryClass: 'work_note',
@@ -596,12 +597,10 @@ describe('AllRice M2 six optional native SDK callbacks (protocol fixtures only)'
     const { client } = await connect(f);
     const result = await client.callTool({
       name: 'memory_remember',
-      arguments: { summary: 'human preference' },
+      arguments: { action: 'remember', summary: 'human preference' },
     });
     expect(result).toMatchObject({ isError: true });
-    expect(JSON.stringify(result)).toContain(
-      'Candidate may already be committed',
-    );
+    expect(JSON.stringify(result)).toContain('Memory may already be committed');
     expect(JSON.stringify(result)).not.toContain(
       'candidate fixture receipt withheld',
     );
@@ -930,14 +929,19 @@ describe('memory-only optional MCP callback over the native SDK (protocol fixtur
     expect(remember.annotations?.readOnlyHint).not.toBe(true);
     const result = await client.callTool({
       name: 'memory_remember',
-      arguments: { summary: '  human\npreference  ' },
+      arguments: { action: 'remember', summary: '  human\npreference  ' },
     });
     expect(CallToolResultSchema.parse(result)).toEqual({
       content: [{ type: 'text', text: 'candidate protocol fixture' }],
     });
     expect(f.services.memoryRemember).toHaveBeenCalledExactlyOnceWith(
       f.scope,
-      { summary: 'human preference', details: null, memoryClass: 'work_note' },
+      {
+        action: 'remember',
+        summary: 'human preference',
+        details: null,
+        memoryClass: 'work_note',
+      },
       expect.any(AbortSignal),
     );
     expect(f.services.deliverableCreate).not.toHaveBeenCalled();
@@ -961,7 +965,7 @@ describe('memory-only optional MCP callback over the native SDK (protocol fixtur
       expect(
         await client.callTool({
           name: 'memory_remember',
-          arguments: { summary: 'fact' },
+          arguments: { action: 'remember', summary: 'fact' },
         }),
       ).toMatchObject({ isError: true });
       expect(f.services.memoryRemember).not.toHaveBeenCalled();
@@ -1012,7 +1016,7 @@ describe('memory-only optional MCP callback over the native SDK (protocol fixtur
     expect(
       await client.callTool({
         name: 'memory_remember',
-        arguments: { summary: 'fact' },
+        arguments: { action: 'remember', summary: 'fact' },
       }),
     ).toMatchObject({
       isError: true,
@@ -1025,14 +1029,14 @@ describe('memory-only optional MCP callback over the native SDK (protocol fixtur
     });
     const withheld = await client.callTool({
       name: 'memory_remember',
-      arguments: { summary: 'fact' },
+      arguments: { action: 'remember', summary: 'fact' },
     });
     expect(withheld).toMatchObject({ isError: true });
     expect(JSON.stringify(withheld)).not.toContain(
       'original named memory refusal',
     );
     expect(JSON.stringify(withheld)).toContain(
-      'Candidate may already be committed',
+      'Memory may already be committed',
     );
     expect(f.services.memoryRemember).toHaveBeenCalledTimes(2);
   });
@@ -1085,11 +1089,11 @@ describe('memory-only optional MCP callback over the native SDK (protocol fixtur
       const { client } = await connect(f);
       const result = await client.callTool({
         name: 'memory_remember',
-        arguments: { summary: 'fact' },
+        arguments: { action: 'remember', summary: 'fact' },
       });
       expect(result).toMatchObject({ isError: true });
       expect(JSON.stringify(result)).toContain(
-        'Candidate may already be committed; reconcile the original call before retrying.',
+        'Memory may already be committed; reconcile the original call before retrying.',
       );
       expect(JSON.stringify(result)).not.toContain(
         'committed candidate fixture receipt',
@@ -1133,7 +1137,10 @@ describe('memory-only optional MCP callback over the native SDK (protocol fixtur
       const abort = new AbortController();
       const request = client
         .callTool(
-          { name: 'memory_remember', arguments: { summary: 'fact' } },
+          {
+            name: 'memory_remember',
+            arguments: { action: 'remember', summary: 'fact' },
+          },
           undefined,
           { signal: abort.signal },
         )

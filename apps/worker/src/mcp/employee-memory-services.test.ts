@@ -114,14 +114,9 @@ beforeEach(() => {
   fixtures.identity.mockResolvedValue({});
   fixtures.read.mockResolvedValue('complete already-metered detail');
   fixtures.remember.mockResolvedValue({
-    id: id(8),
-    revision: 1,
-    pairDigest: 'sha256:internal',
-    summary: '待确认候选',
-    memoryClass: 'work_note',
-    state: 'pending',
-    requiresConfirmation: true,
-    details: 'not disclosed',
+    operationKey: id(8),
+    status: 'applied',
+    current: true,
   });
 });
 describe('formal MCP memory callbacks with explicit contracts', () => {
@@ -145,6 +140,7 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
     const result = await client.callTool({
       name: 'memory_remember',
       arguments: {
+        action: 'remember',
         summary: '  stable\npreference  ',
         details: 'complete condition',
       },
@@ -153,11 +149,9 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
       {
         type: 'text',
         text: JSON.stringify({
-          id: id(8),
-          summary: '待确认候选',
-          memoryClass: 'work_note',
-          state: 'pending',
-          requiresConfirmation: true,
+          operationKey: id(8),
+          status: 'applied',
+          current: true,
         }),
       },
     ]);
@@ -181,6 +175,7 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
       scope.requestContext,
       target,
       {
+        action: 'remember',
         summary: 'stable preference',
         details: 'complete condition',
         memoryClass: 'work_note',
@@ -269,7 +264,10 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
       );
       for (const call of [
         { name: 'memory_read', arguments: { number: 1 } },
-        { name: 'memory_remember', arguments: { summary: 'fact' } },
+        {
+          name: 'memory_remember',
+          arguments: { action: 'remember', summary: 'fact' },
+        },
       ]) {
         expect(await client.callTool(call)).toEqual({
           isError: true,
@@ -316,7 +314,7 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
     );
     const result = await services.memoryRemember!(
       scope,
-      { summary: '候选' },
+      { action: 'remember', summary: '偏好' },
       signal,
     );
     expect(result).toEqual({
@@ -324,11 +322,9 @@ describe('formal MCP memory callbacks with explicit contracts', () => {
         {
           type: 'text',
           text: JSON.stringify({
-            id: id(8),
-            summary: '待确认候选',
-            memoryClass: 'work_note',
-            state: 'pending',
-            requiresConfirmation: true,
+            operationKey: id(8),
+            status: 'applied',
+            current: true,
           }),
         },
       ],

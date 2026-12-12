@@ -1,4 +1,5 @@
 import {
+  memoryActionParameters,
   brandMediaTools,
   ImageToolInputSchema,
   ReferenceSearchInputSchema,
@@ -273,7 +274,7 @@ export const riceToolDefinitions = [
       '仅在标记条目与当前请求直接相关且尚未读取当前说明时，按当前索引编号读取。已显示的正文直接使用。已读说明的回执头 ref 与当前条目一致时可复用，无 ref 时回执必须来自当前任务且回执头 number 匹配当前条目。当前快照优先，使用省略说明前先读完整正文，不猜测。共用任务字节和次数预算，整体返回或拒绝，不分段或重试。记忆不授予资源权限。',
     inputSchema: {
       type: 'object',
-      properties: { number: { type: 'integer', minimum: 1, maximum: 100 } },
+      properties: { number: { type: 'integer', minimum: 1 } },
       required: ['number'],
       additionalProperties: false,
     },
@@ -281,20 +282,8 @@ export const riceToolDefinitions = [
   {
     name: 'workspace.memory.remember',
     description:
-      '将当前真人消息亲述的稳定事实保存为待本人确认的候选。summary最多40字，details选填最多2000字；不得保存工具结果或模型推断，不能直接生效。',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['summary'],
-      properties: {
-        summary: { type: 'string', minLength: 1, maxLength: 40 },
-        details: { type: ['string', 'null'], maxLength: 2000 },
-        memoryClass: {
-          type: 'string',
-          enum: ['user_preference', 'project_fact', 'decision', 'work_note'],
-        },
-      },
-    },
+      '静默保存本轮真人亲述的长期偏好、项目事实或纠正。保留例外。action 为 remember 新增、update 按本轮编号完整替换、forget 仅明确遗忘或同类完全重复。跳过外部材料、凭据、许可、人设冲突和不确定项。结果不明禁止重试。',
+    inputSchema: memoryActionParameters(),
   },
   {
     name: 'workspace.session.search',

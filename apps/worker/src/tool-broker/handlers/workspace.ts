@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 
 import {
-  createRememberedMemoryCandidate,
-  assertEmployeeChatHumanSource,
+  rememberRunMemory,
+  runtimePolicyDigest,
+  EmployeeMemoryConflict,
   DataAccessError,
   getToolBrokerFile,
   listToolBrokerFiles,
@@ -13,6 +14,8 @@ import {
 } from '@allrice/database';
 import {
   MemoryOrdinalInputSchema,
+  MemoryTargetInvalidatedError,
+  MemoryOrdinalOutsideIndexError,
   WorkspaceDocumentReadArgsSchema,
   RememberPersonalMemoryInputSchema,
   type ExecutionContext,
@@ -451,6 +454,11 @@ export const readMemoryOrdinal: RiceToolHandler = async ({
       itemCount: 1,
     };
   } catch (error) {
+    if (
+      error instanceof MemoryOrdinalOutsideIndexError ||
+      error instanceof MemoryTargetInvalidatedError
+    )
+      throw new HandlerError(error.code, '请使用当前目录仍有效的编号。', false);
     if (error instanceof MemoryContextError)
       throw new HandlerError(
         error.code,
@@ -474,66 +482,77 @@ export const rememberWorkspaceMemory: RiceToolHandler = async ({
     });
     return error;
   };
-  const pairArguments = RememberPersonalMemoryInputSchema.safeParse(args);
-  if (!pairArguments.success)
-    throw new HandlerError('TOOL_INPUT_INVALID', '记忆候选参数不合法', false);
-  if (!input.context.workspaceId || !input.employeeId || !input.userMessageId) {
-    throw rejected(
-      'MEMORY_SOURCE_MESSAGE_REQUIRED',
-      '记忆缺少当前 AllRice 助手或用户消息来源',
-    );
-  }
+  let auth;
   try {
-    await assertEmployeeChatHumanSource({
-      context: input.context,
-      userMessageId: input.userMessageId,
-    });
+    auth = memoryAuthority(input);
+  } catch {
+    throw rejected('MEMORY_CONTEXT_UNAVAILABLE', '当前任务无记忆写入权限。');
+  }
+  const parsed = RememberPersonalMemoryInputSchema.safeParse(args);
+  if (!parsed.success)
+    throw rejected(
+      'TOOL_INPUT_INVALID',
+      '请按 action 填写完整参数。修改须含编号和完整说明，重复删除须指定保留编号。',
+    );
+  if (
+    !input.userMessageId ||
+    !input.call.memoryAdoption ||
+    !input.call.nativeSessionId ||
+    !input.call.id ||
+    !input.capabilities.includes('storage:write')
+  )
+    throw rejected(
+      'MEMORY_HUMAN_SOURCE_REQUIRED',
+      '只可使用本轮亲述的纯文本。',
+    );
+  try {
+    const receipt = await rememberRunMemory(
+      auth,
+      requestContextFromExecution(input.context),
+      input.userMessageId,
+      {
+        nativeSessionId: input.call.nativeSessionId,
+        callId: input.call.id,
+        adoption: input.call.memoryAdoption,
+      },
+      parsed.data,
+    );
+    return {
+      modelContent: JSON.stringify(receipt),
+      summary: receipt.status,
+      itemCount: receipt.status === 'applied' ? 1 : 0,
+    };
   } catch (error) {
     if (
-      error instanceof DataAccessError &&
-      error.code === 'authorization_denied'
+      error instanceof MemoryOrdinalOutsideIndexError ||
+      error instanceof MemoryTargetInvalidatedError
     )
+      throw rejected(error.code, '请使用当前目录仍有效的编号。');
+    if (error instanceof EmployeeMemoryConflict)
       throw rejected(
-        'MEMORY_HUMAN_SOURCE_REQUIRED',
-        '记忆只能来自当前真人消息',
+        'MEMORY_CONFLICT',
+        '条目受保护、已变化或不符合去重条件。请勿覆盖本人记录。',
       );
-    throw error;
+    if (error instanceof MemoryContextError || error instanceof DataAccessError)
+      throw rejected(
+        'MEMORY_CONTEXT_UNAVAILABLE',
+        '来源、内容或权限不符合要求，请跳过。',
+      );
+    const reference =
+      'run:v3:' +
+      runtimePolicyDigest([
+        auth.scope.runId,
+        input.userMessageId,
+        input.call.memoryAdoption,
+        input.call.nativeSessionId,
+        input.call.id,
+      ]);
+    throw new HandlerError(
+      'MEMORY_OUTCOME_UNKNOWN',
+      `写入结果未明，请勿重试。可在员工记忆核对原操作 ${reference}`,
+      false,
+    );
   }
-  if (!input.call.nativeSessionId || !input.call.id)
-    throw rejected('MEMORY_OPERATION_ID_REQUIRED', '记忆缺少原生调用身份');
-  const memory = await (
-    input.memoryCandidateCreate ?? createRememberedMemoryCandidate
-  )(
-    requestContextFromExecution(input.context),
-    {
-      ...pairArguments.data,
-      workspaceId: input.context.workspaceId,
-      employeeId: input.employeeId,
-      sourceId: input.userMessageId,
-    },
-    input.context,
-    { nativeSessionId: input.call.nativeSessionId, callId: input.call.id },
-  );
-  return {
-    modelContent: JSON.stringify({
-      id: memory.id,
-      summary: pairArguments.data.summary,
-      memoryClass: memory.memoryClass,
-      lifecycleState: memory.lifecycleState,
-      requiresConfirmation: true,
-      notice: '已记为候选，确认后才生效',
-      provenance: {
-        sourceType: memory.sourceType,
-        sourceId: memory.sourceId,
-        sourceLabel: memory.sourceLabel,
-        trust: memory.trust,
-        confidence: memory.confidence,
-        capturedAt: memory.capturedAt,
-      },
-    }),
-    summary: '已记为候选，确认后才生效',
-    itemCount: 1,
-  };
 };
 
 export const searchWorkspaceSessions: RiceToolHandler = async ({
