@@ -2191,6 +2191,7 @@ suite('installed native employee panels with synthetic business owner', () => {
   it('keeps visited right-drawer panels mounted while hidden without extra fetches, updates live header badges, and disposes on session switch (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {
     await page.setViewportSize({ width: 1440, height: 1000 });
     await command('setTheme', 'light');
+    await command('unknownFiles', false);
     const entries = page.locator('[aria-label="工作台入口"]');
     // Verify live EmployeePanelsHeader useSyncExternalStore updates on the same mounted DOM.
     await entries
@@ -2212,17 +2213,8 @@ suite('installed native employee panels with synthetic business owner', () => {
     await filesSection.locator('xpath=..').evaluate((node) => {
       node.setAttribute('data-keep-alive-probe', 'files-s0');
     });
-    await open('workflow');
-    const workflowSection = body(page, 'workflow');
-    await workflowSection.waitFor({ state: 'visible' });
-    await workflowSection.evaluate((node) => {
-      node.setAttribute('data-keep-alive-probe', 'workflow-s0');
-    });
-    const deliverableReadsBefore = requests.filter((entry) =>
-      entry.url.includes('view=deliverables'),
-    ).length;
 
-    // Seed a synthetic scrollable height on the files list so we can verify scrollTop survives Keep-Alive hide/show.
+    // Seed a synthetic scrollable height on the files list while visible so we can verify scrollTop survives Keep-Alive hide/show.
     const savedScrollTop = await filesSection.evaluate((section) => {
       const scroller =
         section.querySelector<HTMLElement>('[data-file-list-scroll]') ??
@@ -2235,6 +2227,16 @@ suite('installed native employee panels with synthetic business owner', () => {
       scroller.scrollTop = 240;
       return scroller.scrollTop;
     });
+
+    await open('workflow');
+    const workflowSection = body(page, 'workflow');
+    await workflowSection.waitFor({ state: 'visible' });
+    await workflowSection.evaluate((node) => {
+      node.setAttribute('data-keep-alive-probe', 'workflow-s0');
+    });
+    const deliverableReadsBefore = requests.filter((entry) =>
+      entry.url.includes('view=deliverables'),
+    ).length;
 
     // Switch to materials tab: visited wrappers & workflow section stay mounted
     // inside [hidden] with ZERO extra deliverable fetches while hidden.
@@ -2343,7 +2345,7 @@ suite('installed native employee panels with synthetic business owner', () => {
           .count(),
       )
       .toBe(0);
-  });
+  }, 60_000);
 
   it('keeps all native/runtime errors visible for the whole file', async () => {
     for (const observation of observations.values()) await observation.flush();

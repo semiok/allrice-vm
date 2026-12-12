@@ -101,7 +101,7 @@ export function NativePdfPreview({
     <div className={detail.previewError} role="alert">
       <span>{error}</span>
       <Button
-        size="sm"
+        size="xs"
         variant="outline"
         type="button"
         onClick={() => {

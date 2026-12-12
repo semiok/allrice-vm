@@ -54,6 +54,7 @@ import { useReferencePublicationOptions } from './use-reference-publication-opti
 import {
   deliverablesQueryParams,
   getPendingDeliverableFavorites,
+  previewLruForScope,
   useWorkbenchPanelQueryScope,
   WORKBENCH_FILE_DETAIL_RESOURCE,
   WORKBENCH_FILES_RESOURCE,
@@ -172,6 +173,8 @@ export function WorkbenchFilesPanel(props: {
     wasActive.current = props.active;
   }, [props.active]);
 
+  const [withdrawnCatalog, setWithdrawnCatalog] = useState(false);
+
   const deliverablesQuery = useWorkbenchInfiniteQuery<
     WorkbenchDeliverablesActionsCatalog,
     string | null
@@ -183,7 +186,7 @@ export function WorkbenchFilesPanel(props: {
       getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
       staleTime: WORKBENCH_LIST_STALE_MS,
       gcTime: WORKBENCH_LIST_GC_MS,
-      keepPreviousData: true,
+      keepPreviousData: !withdrawnCatalog,
       enabled: props.active,
       async read(pageParam, signal) {
         try {
@@ -204,13 +207,15 @@ export function WorkbenchFilesPanel(props: {
           ) {
             throw Error('文件加载失败，请重新加载。');
           }
+          setWithdrawnCatalog(false);
           return value;
         } catch (cause) {
           if (!signal.aborted && props.dataClient) {
             const status = (cause as { status?: number } | null | undefined)
               ?.status;
             if (status === 401 || status === 403 || status === 404) {
-              queryScope.evictResource(WORKBENCH_FILES_RESOURCE);
+              setWithdrawnCatalog(true);
+              previewLruForScope(queryScope).clear();
             }
           }
           throw cause;
@@ -221,6 +226,7 @@ export function WorkbenchFilesPanel(props: {
   );
 
   const catalog = useMemo<WorkbenchDeliverablesActionsCatalog | null>(() => {
+    if (withdrawnCatalog) return null;
     const pages = deliverablesQuery.data?.pages;
     if (!pages?.length) return null;
     if (deliverablesQuery.error && props.dataClient) return null;
@@ -266,6 +272,7 @@ export function WorkbenchFilesPanel(props: {
   }, [
     deliverablesQuery.data,
     deliverablesQuery.error,
+    withdrawnCatalog,
     props.dataClient,
     queryScope,
     category,

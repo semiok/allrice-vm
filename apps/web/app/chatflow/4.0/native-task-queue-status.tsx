@@ -527,7 +527,7 @@ export function NativeTaskQueueStatus({
                                 delayMs={500}
                               >
                                 <IconButton
-                                  size="sm"
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -549,7 +549,7 @@ export function NativeTaskQueueStatus({
                                 delayMs={500}
                               >
                                 <IconButton
-                                  size="sm"
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -569,7 +569,7 @@ export function NativeTaskQueueStatus({
                               delayMs={500}
                             >
                               <IconButton
-                                size="sm"
+                                size="xs"
                                 variant="ghost"
                                 type="button"
                                 className={styles.action}
@@ -584,7 +584,7 @@ export function NativeTaskQueueStatus({
                           ) : isSteeringRow ? (
                             <>
                               <IconButton
-                                size="sm"
+                                size="xs"
                                 variant="ghost"
                                 type="button"
                                 className={styles.action}
@@ -595,7 +595,7 @@ export function NativeTaskQueueStatus({
                                 <IconEditOutlineRegular size={14} />
                               </IconButton>
                               <IconButton
-                                size="sm"
+                                size="xs"
                                 variant="ghost"
                                 type="button"
                                 className={styles.action}
@@ -606,7 +606,7 @@ export function NativeTaskQueueStatus({
                                 <IconTrashOutlineRegular size={14} />
                               </IconButton>
                               <IconButton
-                                size="sm"
+                                size="xs"
                                 variant="ghost"
                                 type="button"
                                 className={styles.action}
@@ -633,7 +633,7 @@ export function NativeTaskQueueStatus({
                                       editButtons.current.set(task.id, node);
                                     else editButtons.current.delete(task.id);
                                   }}
-                                  size="sm"
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -661,7 +661,7 @@ export function NativeTaskQueueStatus({
                                 delayMs={500}
                               >
                                 <IconButton
-                                  size="sm"
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -681,7 +681,7 @@ export function NativeTaskQueueStatus({
                                 disabled={!canSteerRow}
                               >
                                 <IconButton
-                                  size="sm"
+                                  size="xs"
                                   variant="ghost"
                                   type="button"
                                   className={styles.action}
@@ -734,7 +734,7 @@ export function NativeTaskQueueStatus({
                     {queueMutable && (
                       <div className={styles.actions}>
                         <IconButton
-                          size="sm"
+                          size="xs"
                           variant="ghost"
                           type="button"
                           className={styles.action}
@@ -745,7 +745,7 @@ export function NativeTaskQueueStatus({
                           <IconEditOutlineRegular size={14} />
                         </IconButton>
                         <IconButton
-                          size="sm"
+                          size="xs"
                           variant="ghost"
                           type="button"
                           className={styles.action}
@@ -756,7 +756,7 @@ export function NativeTaskQueueStatus({
                           <IconTrashOutlineRegular size={14} />
                         </IconButton>
                         <IconButton
-                          size="sm"
+                          size="xs"
                           variant="ghost"
                           type="button"
                           className={styles.action}

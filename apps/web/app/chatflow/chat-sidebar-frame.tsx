@@ -407,7 +407,6 @@ export function ChatSidebarFrame({
             </div>
             {onOpenAutomations && (
               <Button
-                size="sm"
                 className={`${styles.automationNavigation} ${collapsed && onOpenVocationalSkills ? styles.catalogNavigationCollapsed : ''}`}
                 type="button"
                 aria-label="自动化任务"
@@ -421,7 +420,6 @@ export function ChatSidebarFrame({
             )}
             {onOpenVocationalSkills && (
               <Button
-                size="sm"
                 className={`${styles.automationNavigation} ${collapsed ? styles.catalogNavigationCollapsed : ''}`}
                 type="button"
                 aria-label="职业技能"

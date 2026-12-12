@@ -115,18 +115,19 @@ export function nativeStartCorner(
         }}
       />
     );
-    const corner =
+    if (
       typeof props.useSession !== 'function' ||
-      typeof props.useConversation !== 'function' ? (
-        native
-      ) : (
-        <BlankCornerEntries
-          ctx={ctx}
-          props={props}
-          native={native}
-          panels={panels}
-        />
-      );
+      typeof props.useConversation !== 'function'
+    )
+      return native;
+    const corner = (
+      <BlankCornerEntries
+        ctx={ctx}
+        props={props}
+        native={native}
+        panels={panels}
+      />
+    );
     if (!scrollStore) return corner;
     return (
       <>

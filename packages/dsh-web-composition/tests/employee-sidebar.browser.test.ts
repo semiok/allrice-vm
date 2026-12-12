@@ -1723,6 +1723,22 @@ suite('real AllRice sidebar in installed native profiles', () => {
       await legacy.locator('#chat-sidebar').waitFor();
       await settle(legacy);
       const old = legacy.locator('#chat-sidebar > div').last();
+      const expectedDshSidebarFill =
+        theme === 'dark' ? 'rgb(27, 27, 28)' : 'rgb(249, 250, 251)';
+      const createEmployeeButton = nativeFrame.getByRole('button', {
+        name: '创建员工',
+        exact: true,
+      });
+      const createEmployeeContract = await createEmployeeButton.evaluate(
+        (button) => ({
+          hasSvgIcon: Boolean(button.querySelector('svg')),
+          text: button.textContent?.trim() ?? '',
+        }),
+      );
+      expect.soft(createEmployeeContract).toEqual({
+        hasSvgIcon: true,
+        text: '创建员工',
+      });
       const capturePair = async (state: 'preview' | 'expanded') => {
         await prepareSidebarCapture(page);
         await prepareSidebarCapture(legacy);
@@ -1744,11 +1760,55 @@ suite('real AllRice sidebar in installed native profiles', () => {
           animations: 'disabled',
           path: join(artifacts, `native-${suffix}.png`),
         });
-        const expected = await old.screenshot({
+        await old.screenshot({
           animations: 'disabled',
           path: join(artifacts, `base3x-${suffix}.png`),
         });
-        const geometryDifferences = sidebarVisualDifferences(previous, current);
+        // Decoupling ChatSidebarFrame from legacy dsh-saas.module.css (UI-PR2)
+        // intentionally aligns #chat-sidebar's fill to DSH's semantic
+        // --dsw-specific-sidebar-fill and replaces literal `＋` with
+        // <IconPlusOutlineRegular>. Verify exact DSH fill + zero layout/geometry
+        // drift against pinned 3.x, plus zero-pixel parity between native host
+        // and standalone shared ChatSidebarFrame.
+        expect.soft(current.root?.backgroundColor).toBe(expectedDshSidebarFill);
+        const legacyGeometryDifferences = sidebarVisualDifferences(
+          previous,
+          current,
+        ).filter((diff) => !diff.startsWith('root.backgroundColor:'));
+
+        await page.evaluate(
+          (size) => window.__allriceSidebarTest!.baseline(true, size),
+          frameBox!.width,
+        );
+        const baselineFrame = page.locator(
+          '[data-sidebar-baseline] #chat-sidebar',
+        );
+        await baselineFrame.waitFor();
+        if (state === 'expanded') {
+          await baselineFrame
+            .getByRole('button', { name: /^展开其余/ })
+            .first()
+            .click();
+          await settle(page);
+        }
+        await prepareSidebarCapture(page);
+        const sharedFrame = baselineFrame.locator(':scope > div').last();
+        const sharedGeometry = await sidebarGeometry(
+          page,
+          '[data-sidebar-baseline] #chat-sidebar',
+        );
+        const expected = await sharedFrame.screenshot({
+          animations: 'disabled',
+          path: join(artifacts, `shared-frame-${suffix}.png`),
+        });
+        await page.evaluate(() => window.__allriceSidebarTest!.baseline(false));
+
+        const geometryDifferences = [
+          ...legacyGeometryDifferences,
+          ...sidebarVisualDifferences(sharedGeometry, current).map(
+            (diff) => `shared-frame.${diff}`,
+          ),
+        ];
         const pixels = compareSidebarPixels(expected, actual);
         const comparison = {
           width,

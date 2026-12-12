@@ -22,6 +22,10 @@
   cursor: pointer;
 }
 
+.button[data-slot='workbench-button'] {
+  padding-block: 0;
+}
+
 :is(.button, .selectTrigger, .tab)::before {
   position: absolute;
   z-index: -1;
@@ -151,13 +155,25 @@
   block-size: 36px;
   min-inline-size: 36px;
   min-block-size: 36px;
+  border: 1px solid var(--ar-workbench-edge);
   border-radius: var(--ar-radius-pill);
+  background: var(--ar-workbench-fill);
   box-shadow: var(--dsw-elevation-soft);
+  transition:
+    background-color 100ms ease-out,
+    scale 100ms ease-out;
 }
 
 .iconButton[data-shape='circle']::before {
-  inline-size: 36px;
-  block-size: 36px;
+  display: none;
+}
+
+.iconButton[data-shape='circle']:is(:hover, :active):not([data-disabled]) {
+  background: var(--ar-workbench-hover);
+}
+
+.iconButton[data-shape='circle']:active:not([data-disabled]) {
+  scale: 0.98;
 }
 
 .icon {

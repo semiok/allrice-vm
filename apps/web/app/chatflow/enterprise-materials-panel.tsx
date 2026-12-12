@@ -209,6 +209,8 @@ export function EnterpriseMaterialsPanel(props: {
     wasActive.current = props.active;
   }, [props.active]);
 
+  const [withdrawnCatalog, setWithdrawnCatalog] = useState(false);
+
   const materialsQuery = useWorkbenchInfiniteQuery<
     MaterialsCatalog,
     MaterialCursor | null
@@ -220,7 +222,7 @@ export function EnterpriseMaterialsPanel(props: {
       getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
       staleTime: WORKBENCH_LIST_STALE_MS,
       gcTime: WORKBENCH_LIST_GC_MS,
-      keepPreviousData: true,
+      keepPreviousData: !withdrawnCatalog,
       enabled: props.active && !!props.viewerId,
       async read(pageParam, signal) {
         const input = ReferencePublicationQuerySchema.parse({
@@ -241,13 +243,15 @@ export function EnterpriseMaterialsPanel(props: {
           ) {
             throw Error('资料加载失败');
           }
+          setWithdrawnCatalog(false);
           return value;
         } catch (cause) {
           if (!signal.aborted) {
             const status = (cause as { status?: number } | null | undefined)
               ?.status;
             if (status === 401 || status === 403 || status === 404) {
-              queryScope.evictResource(ENTERPRISE_MATERIALS_RESOURCE);
+              setWithdrawnCatalog(true);
+              previewLruForScope(queryScope).clear();
             }
           }
           throw cause;
@@ -280,6 +284,7 @@ export function EnterpriseMaterialsPanel(props: {
       )
         return;
       if (!queryScope.signal.aborted) {
+        setWithdrawnCatalog(true);
         queryScope.evictResource(ENTERPRISE_MATERIALS_RESOURCE);
         if (failedRevisionId) {
           previewLruForScope(queryScope).delete(
@@ -361,7 +366,7 @@ export function EnterpriseMaterialsPanel(props: {
   }, [props.readOnly, cancelQuote]);
 
   const catalog = useMemo<MaterialsCatalog | null>(() => {
-    if (materialsQuery.error) return null;
+    if (materialsQuery.error || withdrawnCatalog) return null;
     const pages = materialsQuery.data?.pages;
     if (!pages?.length) return null;
     const latest = pages[pages.length - 1]!;
@@ -380,7 +385,7 @@ export function EnterpriseMaterialsPanel(props: {
         ).values(),
       ],
     };
-  }, [materialsQuery.data, materialsQuery.error]);
+  }, [materialsQuery.data, materialsQuery.error, withdrawnCatalog]);
 
   const queryDenied = useMemo(() => {
     if (!locatedSourceId) return false;
@@ -849,7 +854,6 @@ export function EnterpriseMaterialsPanel(props: {
               <Button
                 type="button"
                 variant="outline"
-                size="sm"
                 className={css.uploadButton}
                 startIcon={<WorkbenchFileIcon kind="upload" />}
                 onClick={() => props.onUpload?.(catalog.options)}

@@ -3,8 +3,15 @@
   overflow: hidden;
 }
 .noticeBar {
-  flex: none;
-  margin: 8px 20px 0;
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 80;
+  pointer-events: none;
+  max-width: calc(100vw - 32px);
+  box-shadow: var(--dsw-shadow-lv2);
+  text-align: center;
 }
 .tools {
   composes: field from '../../components/search-field.module.css';
@@ -19,7 +26,7 @@
   border: 0;
   background: transparent;
 }
-.uploadButton {
+.uploadButton.uploadButton {
   flex: none;
   gap: 6px;
   margin-inline-start: auto;
@@ -30,10 +37,10 @@
   font: var(--dsw-font-xs-13);
   font-weight: 400;
 }
-.uploadButton::before {
+.uploadButton.uploadButton::before {
   display: none;
 }
-.uploadButton:hover:not([data-disabled]) {
+.uploadButton.uploadButton:hover:not([data-disabled]) {
   background: var(--dsw-alias-interactive-bg-hover-solid);
 }
 .tools input:not([type='search']) {

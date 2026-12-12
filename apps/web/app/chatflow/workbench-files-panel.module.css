@@ -241,6 +241,8 @@
 .error {
   flex: none;
   margin: 10px var(--ar-space-5, 20px);
+  border: 1px solid var(--dsw-alias-state-error-primary);
+  border-radius: var(--dsw-radius-sm);
 }
 @media (max-width: 600px) {
   .deliveryDetail > .error {

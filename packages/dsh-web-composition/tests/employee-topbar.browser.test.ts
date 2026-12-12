@@ -584,7 +584,7 @@ suite('installed employee topbar and native Start', () => {
             '--ar-viewport-height',
           );
           const appRect = document
-            .getElementById('app')
+            .querySelector<HTMLElement>('#app, #root')
             ?.getBoundingClientRect();
           const seatRect = document
             .querySelector<HTMLElement>('[data-composer-seat]')
@@ -677,7 +677,8 @@ suite('installed employee topbar and native Start', () => {
           });
           expect(setup).not.toBeNull();
           // Hidden when at bottom.
-          await expect(scrollBtn).toBeHidden();
+          await scrollBtn.waitFor({ state: 'hidden' });
+          expect(await scrollBtn.isVisible()).toBe(false);
 
           // Scroll up past 80px threshold -> button appears centered directly above composer.
           await page.evaluate(async () => {
@@ -731,7 +732,8 @@ suite('installed employee topbar and native Start', () => {
 
           // Click scrolls smoothly back to bottom and hides the button automatically.
           await scrollBtn.click();
-          await expect(scrollBtn).toBeHidden();
+          await scrollBtn.waitFor({ state: 'hidden' });
+          expect(await scrollBtn.isVisible()).toBe(false);
           const distanceAfter = await page.evaluate(() => {
             const scroller = document.querySelector<HTMLElement>(
               '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
