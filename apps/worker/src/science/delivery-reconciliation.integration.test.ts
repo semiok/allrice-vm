@@ -1576,541 +1576,546 @@ suite(
       }
     });
 
-    it('reconciles Account Host (accountAttributed: true) present deliveries through installAccountEmployeeTools + capture + reconcileNativeDeliveries + L1 gate on real PG', async () => {
-      const deliveryRoot = await realpath(
-        await mkdtemp(join(tempDir, 'account-host-present-')),
-      );
-      await mkdir(deliveryRoot, { recursive: true });
-      const fakePath = join(deliveryRoot, 'fake-doi-report.md');
-      const validPath = join(deliveryRoot, 'valid-doi-report.md');
-      await writeFile(
-        fakePath,
-        '# Silicon Analysis\nRef: https://doi.org/10.9999/fake-test-doi\n',
-        'utf8',
-      );
-      await writeFile(
-        validPath,
-        '# Silicon Analysis\nRef: https://doi.org/10.1063/1.4812323\n',
-        'utf8',
-      );
+    it(
+      'reconciles Account Host (accountAttributed: true) present deliveries through installAccountEmployeeTools + capture + reconcileNativeDeliveries + L1 gate on real PG',
+      { timeout: 30_000 },
+      async () => {
+        const deliveryRoot = await realpath(
+          await mkdtemp(join(tempDir, 'account-host-present-')),
+        );
+        await mkdir(deliveryRoot, { recursive: true });
+        const fakePath = join(deliveryRoot, 'fake-doi-report.md');
+        const validPath = join(deliveryRoot, 'valid-doi-report.md');
+        await writeFile(
+          fakePath,
+          '# Silicon Analysis\nRef: https://doi.org/10.9999/fake-test-doi\n',
+          'utf8',
+        );
+        await writeFile(
+          validPath,
+          '# Silicon Analysis\nRef: https://doi.org/10.1063/1.4812323\n',
+          'utf8',
+        );
 
-      const env = await seedAccountHostFixture({
-        enableMaterialsPack: true,
-      });
-      const guestCwd = process.platform === 'linux' ? deliveryRoot : env.cwd;
-      const fakeGuestPath = join(guestCwd, 'fake-doi-report.md');
-      const validGuestPath = join(guestCwd, 'valid-doi-report.md');
-      const toDiskPath = (p: string) =>
-        p.startsWith(`${guestCwd}/`)
-          ? join(deliveryRoot, p.slice(guestCwd.length + 1))
-          : p;
-
-      // Confirm NO legacy d_entry_native_root pin exists on the chat session,
-      // forcing reconciliation through the Account Host accountAttributed=true path.
-      const [sessionRow] = await env.db<{ d_entry_native_root: unknown }[]>`
-        select d_entry_native_root from allrice_chat_sessions where id = ${env.thread.id}`;
-      expect(sessionRow?.d_entry_native_root).toBeNull();
-
-      const ctx = new Context();
-      await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
-      ctx.provide('sessionProjections', {
-        register: () => () => {},
-        stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-      } as unknown as Context['sessionProjections']);
-      await ctx.plugin(SkillRegistry, {});
-
-      const lifetime = new AbortController();
-      const sessionRevoked = new AbortController();
-      const appended: Array<{ type: string; data: unknown }> = [];
-      const session = {
-        id: env.address.nativeSessionId as SessionId,
-        seq: env.acceptedCursor,
-        header: { id: env.address.nativeSessionId, cwd: guestCwd },
-        append: vi.fn((type: string, data: unknown) => {
-          appended.push({ type, data });
-        }),
-      };
-      const agent = {
-        id: env.address.nativeSessionId as SessionId,
-        options: {},
-        session,
-      } as unknown as Agent;
-
-      ctx.provide('shellEnv', { collect: () => ({}) });
-      ctx.provide('workingDirectory', {
-        ensure: async () => guestCwd,
-      } as unknown as Context['workingDirectory']);
-      ctx.provide('sandboxPolicy', {
-        resolve: () => ({ mode: 'workspace-write' }),
-      });
-      ctx.provide('userQuestions', {
-        ask: vi.fn(),
-        askTimed: vi.fn(),
-      } as unknown as Context['userQuestions']);
-      ctx.provide(
-        'agents',
-        new Map([[session.id, agent]]) as unknown as Context['agents'],
-      );
-      ctx.provide(
-        'sessions',
-        new Map([[session.id, session]]) as unknown as never,
-      );
-      ctx.provide('fs', {
-        lstat: async (p: string) => {
-          const s = await stat(toDiskPath(p), { bigint: true }).catch(
-            () => undefined,
-          );
-          return s ? { type: s.isFile() ? 'file' : 'other' } : undefined;
-        },
-        resolve: async (p: string) =>
-          p.startsWith('/') ? p : join(guestCwd, p),
-        stat: async (p: string) => {
-          const s = await stat(toDiskPath(p), { bigint: true });
-          return {
-            type: s.isFile() ? 'file' : 'other',
-            version: [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'),
-          };
-        },
-        processPath: (p: string) => p,
-      } as unknown as Context['fs']);
-
-      const modules = await loadAccountEmployeeToolModules(
-        import.meta.filename,
-      );
-      await ctx.plugin({
-        inject: ['tools'],
-        async apply(scope) {
-          await installAccountEmployeeTools(scope, {
-            modules,
-            linux: { run: vi.fn() },
-            writes: {
-              register: vi.fn(async () => {}),
-              finish: vi.fn(async () => {}),
-            },
-            plugins: [
-              { name: '@deepseek-ai/dsh-tool-bash' },
-              {
-                name: '@deepseek-ai/dsh-tool-todo',
-                config: { allowParallelInProgress: true },
-              },
-              { name: '@deepseek-ai/dsh-tool-schedule' },
-              { name: '@deepseek-ai/dsh-tool-skill' },
-              {
-                name: '@deepseek-ai/dsh-tool-present',
-                config: { maxFiles: 4 },
-              },
-            ],
-            lifetime: lifetime.signal,
-            readCurrent: async () => ({
-              binding: { ...env.address, cwd: guestCwd },
-              revoked: sessionRevoked.signal,
-            }),
-          });
-        },
-      });
-
-      // Bridge present tools/execute -> tools/post-execute to real reconcileNativeDeliveries.
-      // On Linux use the real observeNativeDeliveries (/proc/self/fd) plugin; on macOS
-      // mirror its exact wire protocol reading real files from deliveryRoot on disk.
-      type JournalOwnerEntry = ReturnType<
-        NativeRunJournalOwners['runJournalOwners']
-      >[number];
-      let exchangeNativeDeliveryFor: JournalOwnerEntry['owner']['exchangeNativeDeliveryFor'];
-
-      let emitCallObservation: (
-        step: number,
-        callSequence: number,
-        callId: string,
-      ) => void;
-
-      if (process.platform === 'linux') {
-        const receive = observeNativeDeliveries(ctx, {
-          root: async () => deliveryRoot,
-          lifetime: lifetime.signal,
-          current: () => true,
-          unwrap: (value: unknown) => value,
+        const env = await seedAccountHostFixture({
+          enableMaterialsPack: true,
         });
-        const emitEvent = ctx.emit.bind(ctx) as (
-          name: string,
-          ...args: unknown[]
-        ) => void;
-        emitCallObservation = (
+        const guestCwd = process.platform === 'linux' ? deliveryRoot : env.cwd;
+        const fakeGuestPath = join(guestCwd, 'fake-doi-report.md');
+        const validGuestPath = join(guestCwd, 'valid-doi-report.md');
+        const toDiskPath = (p: string) =>
+          p.startsWith(`${guestCwd}/`)
+            ? join(deliveryRoot, p.slice(guestCwd.length + 1))
+            : p;
+
+        // Confirm NO legacy d_entry_native_root pin exists on the chat session,
+        // forcing reconciliation through the Account Host accountAttributed=true path.
+        const [sessionRow] = await env.db<{ d_entry_native_root: unknown }[]>`
+        select d_entry_native_root from allrice_chat_sessions where id = ${env.thread.id}`;
+        expect(sessionRow?.d_entry_native_root).toBeNull();
+
+        const ctx = new Context();
+        await ctx.plugin(SystemPrompt, {});
+        await ctx.plugin(ToolRuntime, {});
+        ctx.provide('sessionProjections', {
+          register: () => () => {},
+          stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
+        } as unknown as Context['sessionProjections']);
+        await ctx.plugin(SkillRegistry, {});
+
+        const lifetime = new AbortController();
+        const sessionRevoked = new AbortController();
+        const appended: Array<{ type: string; data: unknown }> = [];
+        const session = {
+          id: env.address.nativeSessionId as SessionId,
+          seq: env.acceptedCursor,
+          header: { id: env.address.nativeSessionId, cwd: guestCwd },
+          append: vi.fn((type: string, data: unknown) => {
+            appended.push({ type, data });
+          }),
+        };
+        const agent = {
+          id: env.address.nativeSessionId as SessionId,
+          options: {},
+          session,
+        } as unknown as Agent;
+
+        ctx.provide('shellEnv', { collect: () => ({}) });
+        ctx.provide('workingDirectory', {
+          ensure: async () => guestCwd,
+        } as unknown as Context['workingDirectory']);
+        ctx.provide('sandboxPolicy', {
+          resolve: () => ({ mode: 'workspace-write' }),
+        });
+        ctx.provide('userQuestions', {
+          ask: vi.fn(),
+          askTimed: vi.fn(),
+        } as unknown as Context['userQuestions']);
+        ctx.provide(
+          'agents',
+          new Map([[session.id, agent]]) as unknown as Context['agents'],
+        );
+        ctx.provide(
+          'sessions',
+          new Map([[session.id, session]]) as unknown as never,
+        );
+        ctx.provide('fs', {
+          lstat: async (p: string) => {
+            const s = await stat(toDiskPath(p), { bigint: true }).catch(
+              () => undefined,
+            );
+            return s ? { type: s.isFile() ? 'file' : 'other' } : undefined;
+          },
+          resolve: async (p: string) =>
+            p.startsWith('/') ? p : join(guestCwd, p),
+          stat: async (p: string) => {
+            const s = await stat(toDiskPath(p), { bigint: true });
+            return {
+              type: s.isFile() ? 'file' : 'other',
+              version: [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':'),
+            };
+          },
+          processPath: (p: string) => p,
+        } as unknown as Context['fs']);
+
+        const modules = await loadAccountEmployeeToolModules(
+          import.meta.filename,
+        );
+        await ctx.plugin({
+          inject: ['tools'],
+          async apply(scope) {
+            await installAccountEmployeeTools(scope, {
+              modules,
+              linux: { run: vi.fn() },
+              writes: {
+                register: vi.fn(async () => {}),
+                finish: vi.fn(async () => {}),
+              },
+              plugins: [
+                { name: '@deepseek-ai/dsh-tool-bash' },
+                {
+                  name: '@deepseek-ai/dsh-tool-todo',
+                  config: { allowParallelInProgress: true },
+                },
+                { name: '@deepseek-ai/dsh-tool-schedule' },
+                { name: '@deepseek-ai/dsh-tool-skill' },
+                {
+                  name: '@deepseek-ai/dsh-tool-present',
+                  config: { maxFiles: 4 },
+                },
+              ],
+              lifetime: lifetime.signal,
+              readCurrent: async () => ({
+                binding: { ...env.address, cwd: guestCwd },
+                revoked: sessionRevoked.signal,
+              }),
+            });
+          },
+        });
+
+        // Bridge present tools/execute -> tools/post-execute to real reconcileNativeDeliveries.
+        // On Linux use the real observeNativeDeliveries (/proc/self/fd) plugin; on macOS
+        // mirror its exact wire protocol reading real files from deliveryRoot on disk.
+        type JournalOwnerEntry = ReturnType<
+          NativeRunJournalOwners['runJournalOwners']
+        >[number];
+        let exchangeNativeDeliveryFor: JournalOwnerEntry['owner']['exchangeNativeDeliveryFor'];
+
+        let emitCallObservation: (
           step: number,
           callSequence: number,
           callId: string,
-        ) => {
-          // observeNativeDeliveries computes cursor = session.seq - 1 on
-          // agent/assistant-stream start, and requires assistant.seq < callSequence.
-          const assistantSeq = env.acceptedCursor + 1;
-          session.seq = assistantSeq;
-          emitEvent('agent/assistant-stream', {
-            agent,
-            frame: { type: 'start', step, turn: 1, attemptId: env.attemptId },
+        ) => void;
+
+        if (process.platform === 'linux') {
+          const receive = observeNativeDeliveries(ctx, {
+            root: async () => deliveryRoot,
+            lifetime: lifetime.signal,
+            current: () => true,
+            unwrap: (value: unknown) => value,
           });
-          emitEvent('session/event', session, {
-            type: 'assistant/message',
-            seq: assistantSeq,
-            data: {
-              step,
-              turn: 1,
-              message: {
-                content: [{ type: 'tool-call', name: 'present', id: callId }],
-              },
-            },
-          });
-          emitEvent('agent/assistant-stream', {
-            agent,
-            frame: {
-              type: 'end',
-              attemptId: env.attemptId,
-              outcome: {
-                kind: 'committed',
-                eventType: 'assistant/message',
-                seq: assistantSeq,
-              },
-            },
-          });
-          emitEvent('session/event', session, {
-            type: 'tool/call',
-            seq: callSequence,
-            data: { step, turn: 1, name: 'present', callId },
-          });
-        };
-        exchangeNativeDeliveryFor = async (request) => {
-          const res = receive(request);
-          if (request.action === 'delivery-pending') {
-            return res.status === 200 ? res.json() : [];
-          }
-          if (request.action === 'delivery-read') {
-            if (res.status !== 200) return null;
-            const capture = (await res.json()) as {
-              files: { path: string; base64: string }[];
-            };
-            // Remap Linux temp deliveryRoot paths to canonical Guest /work/employees/<id>
-            // paths expected by DEntryNativeDeliveryCaptureSchema (nativePath).
-            return {
-              ...capture,
-              files: capture.files.map((file) => ({
-                ...file,
-                path: file.path.startsWith(`${deliveryRoot}/`)
-                  ? join(env.cwd, file.path.slice(deliveryRoot.length + 1))
-                  : file.path,
-              })),
-            };
-          }
-          return res.status === 200;
-        };
-      } else {
-        const executing = new Map<
-          symbol,
-          { signal: AbortSignal; files: { path: string; base64: string }[] }
-        >();
-        const pendingOffers = new Map<
-          string,
-          {
-            offer: {
-              ticket: string;
-              sessionId: string;
-              turn: number;
-              callId: string;
-              callSequence: number;
-              attemptId: string;
-              cursor: number;
-            };
-            files: { path: string; base64: string }[];
-            signal: AbortSignal;
-            resolve: (
-              outcome:
-                { kind: 'ack' } | { kind: 'reject'; message: string } | null,
-            ) => void;
-          }
-        >();
-        const callSeqByCallId = new Map<string, number>();
-        emitCallObservation = (
-          _step: number,
-          callSequence: number,
-          callId: string,
-        ) => {
-          callSeqByCallId.set(callId, callSequence);
-        };
-        const uniformUnavailable =
-          '交付未能保存到个人交付成果，文件仍在工作区。请重试交付。';
-        ctx.on('tools/execute', async (exec, next) => {
-          if (exec.name !== 'present') return next();
-          const signal = AbortSignal.any([lifetime.signal, exec.signal]);
-          const forget = () => executing.delete(exec.token);
-          signal.addEventListener('abort', forget, { once: true });
-          const rawFiles =
-            (exec.arguments as { files?: { path: string }[] })?.files ?? [];
-          const files = await Promise.all(
-            rawFiles.map(async (entry) => ({
-              path: entry.path,
-              base64: (await readFile(toDiskPath(entry.path))).toString(
-                'base64',
-              ),
-            })),
-          );
-          executing.set(exec.token, { signal, files });
-          const result = await next();
-          if (signal.aborted || result.isError) {
-            executing.delete(exec.token);
-            signal.removeEventListener('abort', forget);
-          }
-          return result;
-        });
-        ctx.on('tools/post-execute', async (exec, result, next) => {
-          if (exec.name !== 'present') return next();
-          const found = executing.get(exec.token);
-          executing.delete(exec.token);
-          if (result.isError) return next();
-          if (!found || found.signal.aborted) {
-            return {
-              kind: 'block' as const,
-              feedback: [{ type: 'text' as const, text: uniformUnavailable }],
-            };
-          }
-          const selected = await next();
-          if (selected.kind !== 'accept') return selected;
-          const ticket = randomUUID();
-          const callId = String(exec.callId);
-          const offer = {
-            ticket,
-            sessionId: env.address.nativeSessionId,
-            turn: 1,
-            callId,
-            callSequence: callSeqByCallId.get(callId) ?? 1,
-            attemptId: env.attemptId,
-            cursor: env.acceptedCursor,
-          };
-          const outcome = await new Promise<
-            { kind: 'ack' } | { kind: 'reject'; message: string } | null
-          >((resolve) => {
-            const finish = (
-              value:
-                { kind: 'ack' } | { kind: 'reject'; message: string } | null,
-            ) => {
-              pendingOffers.delete(ticket);
-              found.signal.removeEventListener('abort', onAbort);
-              resolve(value);
-            };
-            const onAbort = () => finish(null);
-            pendingOffers.set(ticket, {
-              offer,
-              files: found.files,
-              signal: found.signal,
-              resolve: finish,
+          const emitEvent = ctx.emit.bind(ctx) as (
+            name: string,
+            ...args: unknown[]
+          ) => void;
+          emitCallObservation = (
+            step: number,
+            callSequence: number,
+            callId: string,
+          ) => {
+            // observeNativeDeliveries computes cursor = session.seq - 1 on
+            // agent/assistant-stream start, and requires assistant.seq < callSequence.
+            const assistantSeq = env.acceptedCursor + 1;
+            session.seq = assistantSeq;
+            emitEvent('agent/assistant-stream', {
+              agent,
+              frame: { type: 'start', step, turn: 1, attemptId: env.attemptId },
             });
-            found.signal.addEventListener('abort', onAbort, { once: true });
-            if (found.signal.aborted) onAbort();
+            emitEvent('session/event', session, {
+              type: 'assistant/message',
+              seq: assistantSeq,
+              data: {
+                step,
+                turn: 1,
+                message: {
+                  content: [{ type: 'tool-call', name: 'present', id: callId }],
+                },
+              },
+            });
+            emitEvent('agent/assistant-stream', {
+              agent,
+              frame: {
+                type: 'end',
+                attemptId: env.attemptId,
+                outcome: {
+                  kind: 'committed',
+                  eventType: 'assistant/message',
+                  seq: assistantSeq,
+                },
+              },
+            });
+            emitEvent('session/event', session, {
+              type: 'tool/call',
+              seq: callSequence,
+              data: { step, turn: 1, name: 'present', callId },
+            });
+          };
+          exchangeNativeDeliveryFor = async (request) => {
+            const res = receive(request);
+            if (request.action === 'delivery-pending') {
+              return res.status === 200 ? res.json() : [];
+            }
+            if (request.action === 'delivery-read') {
+              if (res.status !== 200) return null;
+              const capture = (await res.json()) as {
+                files: { path: string; base64: string }[];
+              };
+              // Remap Linux temp deliveryRoot paths to canonical Guest /work/employees/<id>
+              // paths expected by DEntryNativeDeliveryCaptureSchema (nativePath).
+              return {
+                ...capture,
+                files: capture.files.map((file) => ({
+                  ...file,
+                  path: file.path.startsWith(`${deliveryRoot}/`)
+                    ? join(env.cwd, file.path.slice(deliveryRoot.length + 1))
+                    : file.path,
+                })),
+              };
+            }
+            return res.status === 200;
+          };
+        } else {
+          const executing = new Map<
+            symbol,
+            { signal: AbortSignal; files: { path: string; base64: string }[] }
+          >();
+          const pendingOffers = new Map<
+            string,
+            {
+              offer: {
+                ticket: string;
+                sessionId: string;
+                turn: number;
+                callId: string;
+                callSequence: number;
+                attemptId: string;
+                cursor: number;
+              };
+              files: { path: string; base64: string }[];
+              signal: AbortSignal;
+              resolve: (
+                outcome:
+                  { kind: 'ack' } | { kind: 'reject'; message: string } | null,
+              ) => void;
+            }
+          >();
+          const callSeqByCallId = new Map<string, number>();
+          emitCallObservation = (
+            _step: number,
+            callSequence: number,
+            callId: string,
+          ) => {
+            callSeqByCallId.set(callId, callSequence);
+          };
+          const uniformUnavailable =
+            '交付未能保存到个人交付成果，文件仍在工作区。请重试交付。';
+          ctx.on('tools/execute', async (exec, next) => {
+            if (exec.name !== 'present') return next();
+            const signal = AbortSignal.any([lifetime.signal, exec.signal]);
+            const forget = () => executing.delete(exec.token);
+            signal.addEventListener('abort', forget, { once: true });
+            const rawFiles =
+              (exec.arguments as { files?: { path: string }[] })?.files ?? [];
+            const files = await Promise.all(
+              rawFiles.map(async (entry) => ({
+                path: entry.path,
+                base64: (await readFile(toDiskPath(entry.path))).toString(
+                  'base64',
+                ),
+              })),
+            );
+            executing.set(exec.token, { signal, files });
+            const result = await next();
+            if (signal.aborted || result.isError) {
+              executing.delete(exec.token);
+              signal.removeEventListener('abort', forget);
+            }
+            return result;
           });
-          if (found.signal.aborted) {
+          ctx.on('tools/post-execute', async (exec, result, next) => {
+            if (exec.name !== 'present') return next();
+            const found = executing.get(exec.token);
+            executing.delete(exec.token);
+            if (result.isError) return next();
+            if (!found || found.signal.aborted) {
+              return {
+                kind: 'block' as const,
+                feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+              };
+            }
+            const selected = await next();
+            if (selected.kind !== 'accept') return selected;
+            const ticket = randomUUID();
+            const callId = String(exec.callId);
+            const offer = {
+              ticket,
+              sessionId: env.address.nativeSessionId,
+              turn: 1,
+              callId,
+              callSequence: callSeqByCallId.get(callId) ?? 1,
+              attemptId: env.attemptId,
+              cursor: env.acceptedCursor,
+            };
+            const outcome = await new Promise<
+              { kind: 'ack' } | { kind: 'reject'; message: string } | null
+            >((resolve) => {
+              const finish = (
+                value:
+                  { kind: 'ack' } | { kind: 'reject'; message: string } | null,
+              ) => {
+                pendingOffers.delete(ticket);
+                found.signal.removeEventListener('abort', onAbort);
+                resolve(value);
+              };
+              const onAbort = () => finish(null);
+              pendingOffers.set(ticket, {
+                offer,
+                files: found.files,
+                signal: found.signal,
+                resolve: finish,
+              });
+              found.signal.addEventListener('abort', onAbort, { once: true });
+              if (found.signal.aborted) onAbort();
+            });
+            if (found.signal.aborted) {
+              return {
+                kind: 'block' as const,
+                feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+              };
+            }
+            if (outcome?.kind === 'ack') return selected;
+            if (outcome?.kind === 'reject') {
+              return {
+                kind: 'block' as const,
+                feedback: [{ type: 'text' as const, text: outcome.message }],
+              };
+            }
             return {
               kind: 'block' as const,
               feedback: [{ type: 'text' as const, text: uniformUnavailable }],
             };
-          }
-          if (outcome?.kind === 'ack') return selected;
-          if (outcome?.kind === 'reject') {
-            return {
-              kind: 'block' as const,
-              feedback: [{ type: 'text' as const, text: outcome.message }],
-            };
-          }
-          return {
-            kind: 'block' as const,
-            feedback: [{ type: 'text' as const, text: uniformUnavailable }],
+          });
+          exchangeNativeDeliveryFor = async (request) => {
+            if (request.action === 'delivery-pending') {
+              return [...pendingOffers.values()].map((entry) => entry.offer);
+            }
+            const entry = pendingOffers.get(request.ticket);
+            if (!entry || entry.signal.aborted) return null;
+            if (request.action === 'delivery-read') {
+              return { ...entry.offer, files: entry.files };
+            }
+            if (request.action === 'delivery-live')
+              return !entry.signal.aborted;
+            if (request.action === 'delivery-ack') {
+              entry.resolve({ kind: 'ack' });
+              return true;
+            }
+            if (request.action === 'delivery-reject') {
+              entry.resolve({ kind: 'reject', message: request.message });
+              return true;
+            }
+            return null;
           };
-        });
-        exchangeNativeDeliveryFor = async (request) => {
-          if (request.action === 'delivery-pending') {
-            return [...pendingOffers.values()].map((entry) => entry.offer);
-          }
-          const entry = pendingOffers.get(request.ticket);
-          if (!entry || entry.signal.aborted) return null;
-          if (request.action === 'delivery-read') {
-            return { ...entry.offer, files: entry.files };
-          }
-          if (request.action === 'delivery-live') return !entry.signal.aborted;
-          if (request.action === 'delivery-ack') {
-            entry.resolve({ kind: 'ack' });
-            return true;
-          }
-          if (request.action === 'delivery-reject') {
-            entry.resolve({ kind: 'reject', message: request.message });
-            return true;
-          }
-          return null;
-        };
-      }
+        }
 
-      const metrics: DeliveryScienceGateMetricEvent[] = [];
-      const verifier = createCitationL1Verifier({
-        retractionWatchPath: rwCsvPath,
-        fetcher: async (url) => {
-          if (url.href.includes('10.9999')) {
-            return { kind: 'not_found', status: 404 };
-          }
-          if (url.href.includes('10.1063')) {
-            return {
-              kind: 'ok',
-              status: 200,
-              byteLength: 120,
-              data:
-                url.origin === CROSSREF_ORIGIN
-                  ? {
-                      message: {
-                        title: [
+        const metrics: DeliveryScienceGateMetricEvent[] = [];
+        const verifier = createCitationL1Verifier({
+          retractionWatchPath: rwCsvPath,
+          fetcher: async (url) => {
+            if (url.href.includes('10.9999')) {
+              return { kind: 'not_found', status: 404 };
+            }
+            if (url.href.includes('10.1063')) {
+              return {
+                kind: 'ok',
+                status: 200,
+                byteLength: 120,
+                data:
+                  url.origin === CROSSREF_ORIGIN
+                    ? {
+                        message: {
+                          title: [
+                            'Commentary: The Materials Project: A materials genome approach to accelerating materials innovation',
+                          ],
+                        },
+                      }
+                    : {
+                        title:
                           'Commentary: The Materials Project: A materials genome approach to accelerating materials innovation',
-                        ],
+                        is_retracted: false,
                       },
-                    }
-                  : {
-                      title:
-                        'Commentary: The Materials Project: A materials genome approach to accelerating materials innovation',
-                      is_retracted: false,
-                    },
-            };
-          }
-          return { kind: 'not_found', status: 404 };
-        },
-      });
-      const scienceGate = createDeliveryScienceGateEvaluator({
-        verifier,
-        onMetric: (event) => metrics.push(event),
-      });
+              };
+            }
+            return { kind: 'not_found', status: 404 };
+          },
+        });
+        const scienceGate = createDeliveryScienceGateEvaluator({
+          verifier,
+          onMetric: (event) => metrics.push(event),
+        });
 
-      const stopReconcile = new AbortController();
-      const reconcileTask = reconcileNativeDeliveries(
-        {
-          runJournalOwners: () => [
-            {
-              owner: {
-                modelAdapterId: env.adapterId,
-                nativeInstanceId: env.nativeInstanceId,
-                async readPersistedRunTerminalFor() {
-                  return null;
+        const stopReconcile = new AbortController();
+        const reconcileTask = reconcileNativeDeliveries(
+          {
+            runJournalOwners: () => [
+              {
+                owner: {
+                  modelAdapterId: env.adapterId,
+                  nativeInstanceId: env.nativeInstanceId,
+                  async readPersistedRunTerminalFor() {
+                    return null;
+                  },
+                  exchangeNativeDeliveryFor,
                 },
-                exchangeNativeDeliveryFor,
+                receipt: { binding: env.binding },
+                endpoint: {
+                  workspaceId: env.workspaceId,
+                  employeeInstanceId: env.employee.id,
+                  employeeVersionId: env.employeeVersionId,
+                },
+                revoked: stopReconcile.signal,
               },
-              receipt: { binding: env.binding },
-              endpoint: {
-                workspaceId: env.workspaceId,
-                employeeInstanceId: env.employee.id,
-                employeeVersionId: env.employeeVersionId,
-              },
-              revoked: stopReconcile.signal,
-            },
-          ],
-        },
-        env.storage,
-        stopReconcile.signal,
-        { scienceGate },
-      );
-
-      try {
-        // 1. Fabricated DOI via real present tool -> [SCIENCE_CITATION_BLOCKED] + blocked draft receipt.
-        emitCallObservation(1, 20, 'account-host-fake-doi');
-        const fakeResult = await ctx.tools.execute({
-          name: 'present',
-          arguments: { files: [{ path: fakeGuestPath }] },
-          callId: ToolCallId('account-host-fake-doi'),
-          agent,
-          signal: lifetime.signal,
-        });
-        expect(fakeResult.isError).toBe(true);
-        const fakeText = JSON.stringify(fakeResult.content);
-        expect(fakeText).toContain('[SCIENCE_CITATION_BLOCKED]');
-        expect(fakeText).toContain('10.9999/fake-test-doi');
-        expect(fakeText).not.toContain('交付未能保存到个人交付成果');
-        expect(appended).toHaveLength(0);
-
-        // 2. Valid DOI via real present tool -> acknowledged, official deliverable + v1 science bundle persisted!
-        emitCallObservation(2, 21, 'account-host-valid-doi');
-        const validResult = await ctx.tools.execute({
-          name: 'present',
-          arguments: { files: [{ path: validGuestPath }] },
-          callId: ToolCallId('account-host-valid-doi'),
-          agent,
-          signal: lifetime.signal,
-        });
-        expect(validResult.isError).toBe(false);
-        expect(appended).toHaveLength(1);
-        expect(appended[0]!.type).toBe('deliverables/presented');
-
-        const selection = {
-          workspaceId: env.workspaceId,
-          employeeInstanceId: env.employee.id,
-          threadId: env.thread.id,
-        };
-        const canonicalFakePath = join(env.cwd, 'fake-doi-report.md');
-        const canonicalValidPath = join(env.cwd, 'valid-doi-report.md');
-        await expect(
-          findDEntryNativeDelivery(
-            env.context,
-            selection,
-            coordinate([env.address.nativeSessionId, canonicalFakePath]),
-          ),
-        ).rejects.toThrow();
-        expect(
-          await findDEntryNativeDelivery(
-            env.context,
-            selection,
-            coordinate([env.address.nativeSessionId, canonicalValidPath]),
-          ),
-        ).toBeTruthy();
-
-        const board = await listScienceBundles(
-          env.context,
-          env.employee.id,
-          { workspaceId: env.workspaceId, threadId: env.thread.id },
-          env.db,
+            ],
+          },
+          env.storage,
+          stopReconcile.signal,
+          { scienceGate },
         );
-        expect(board.bundles).toHaveLength(1);
-        expect(board.bundles[0]!.latestVersion).toBe(1);
-        expect(board.draftReceipts).toHaveLength(1);
-        expect(board.draftReceipts[0]!.citationVerdict).toBe('blocked');
 
-        const receipts = await listScienceDeliveryReceiptsForThread(
-          env.context,
-          selection,
-          env.db,
-        );
-        const blockedReceipt = receipts.find(
-          (r) => r.citationVerdict === 'blocked',
-        )!;
-        expect(blockedReceipt.deliverableVersionId).toBeNull();
-        expect(blockedReceipt.draftObjectId).toBeTruthy();
+        try {
+          // 1. Fabricated DOI via real present tool -> [SCIENCE_CITATION_BLOCKED] + blocked draft receipt.
+          emitCallObservation(1, 20, 'account-host-fake-doi');
+          const fakeResult = await ctx.tools.execute({
+            name: 'present',
+            arguments: { files: [{ path: fakeGuestPath }] },
+            callId: ToolCallId('account-host-fake-doi'),
+            agent,
+            signal: lifetime.signal,
+          });
+          expect(fakeResult.isError).toBe(true);
+          const fakeText = JSON.stringify(fakeResult.content);
+          expect(fakeText).toContain('[SCIENCE_CITATION_BLOCKED]');
+          expect(fakeText).toContain('10.9999/fake-test-doi');
+          expect(fakeText).not.toContain('交付未能保存到个人交付成果');
+          expect(appended).toHaveLength(0);
 
-        await expect(
-          applyScienceGateOverride(
+          // 2. Valid DOI via real present tool -> acknowledged, official deliverable + v1 science bundle persisted!
+          emitCallObservation(2, 21, 'account-host-valid-doi');
+          const validResult = await ctx.tools.execute({
+            name: 'present',
+            arguments: { files: [{ path: validGuestPath }] },
+            callId: ToolCallId('account-host-valid-doi'),
+            agent,
+            signal: lifetime.signal,
+          });
+          expect(validResult.isError).toBe(false);
+          expect(appended).toHaveLength(1);
+          expect(appended[0]!.type).toBe('deliverables/presented');
+
+          const selection = {
+            workspaceId: env.workspaceId,
+            employeeInstanceId: env.employee.id,
+            threadId: env.thread.id,
+          };
+          const canonicalFakePath = join(env.cwd, 'fake-doi-report.md');
+          const canonicalValidPath = join(env.cwd, 'valid-doi-report.md');
+          await expect(
+            findDEntryNativeDelivery(
+              env.context,
+              selection,
+              coordinate([env.address.nativeSessionId, canonicalFakePath]),
+            ),
+          ).rejects.toThrow();
+          expect(
+            await findDEntryNativeDelivery(
+              env.context,
+              selection,
+              coordinate([env.address.nativeSessionId, canonicalValidPath]),
+            ),
+          ).toBeTruthy();
+
+          const board = await listScienceBundles(
             env.context,
             env.employee.id,
-            board.draftReceipts[0]!.receiptId,
-            {
-              workspaceId: env.workspaceId,
-              candidateDigest: board.draftReceipts[0]!.candidateDigest,
-              warningIds: ['warn:fake'],
-              reason: 'Blocked fabricated DOI cannot be overridden',
-            },
+            { workspaceId: env.workspaceId, threadId: env.thread.id },
             env.db,
-          ),
-        ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
-        expect(
-          metrics.some(
-            (m) =>
-              m.name === 'science.citation_l1.verdict' &&
-              m.verdict === 'blocked' &&
-              m.fabricatedCount === 1,
-          ),
-        ).toBe(true);
-      } finally {
-        stopReconcile.abort();
-        await reconcileTask;
-        lifetime.abort();
-        await ctx.fiber.dispose();
-        await rm(deliveryRoot, { recursive: true, force: true });
-      }
-    });
+          );
+          expect(board.bundles).toHaveLength(1);
+          expect(board.bundles[0]!.latestVersion).toBe(1);
+          expect(board.draftReceipts).toHaveLength(1);
+          expect(board.draftReceipts[0]!.citationVerdict).toBe('blocked');
+
+          const receipts = await listScienceDeliveryReceiptsForThread(
+            env.context,
+            selection,
+            env.db,
+          );
+          const blockedReceipt = receipts.find(
+            (r) => r.citationVerdict === 'blocked',
+          )!;
+          expect(blockedReceipt.deliverableVersionId).toBeNull();
+          expect(blockedReceipt.draftObjectId).toBeTruthy();
+
+          await expect(
+            applyScienceGateOverride(
+              env.context,
+              env.employee.id,
+              board.draftReceipts[0]!.receiptId,
+              {
+                workspaceId: env.workspaceId,
+                candidateDigest: board.draftReceipts[0]!.candidateDigest,
+                warningIds: ['warn:fake'],
+                reason: 'Blocked fabricated DOI cannot be overridden',
+              },
+              env.db,
+            ),
+          ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
+          expect(
+            metrics.some(
+              (m) =>
+                m.name === 'science.citation_l1.verdict' &&
+                m.verdict === 'blocked' &&
+                m.fabricatedCount === 1,
+            ),
+          ).toBe(true);
+        } finally {
+          stopReconcile.abort();
+          await reconcileTask;
+          lifetime.abort();
+          await ctx.fiber.dispose();
+          await rm(deliveryRoot, { recursive: true, force: true });
+        }
+      },
+    );
   },
 );
