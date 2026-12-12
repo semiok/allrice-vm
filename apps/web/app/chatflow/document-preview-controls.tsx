@@ -32,7 +32,7 @@ type PdfAnchor = {
   scroll: HTMLElement;
   top: number;
   height: number;
-  clipped?: Element[];
+  clipped?: { alert: Element; bottom: number };
 };
 
 type ReadingSlots = {
@@ -64,9 +64,15 @@ export class DocumentReadingArea extends Component<
     const area = this.area.current;
     if (!area || !action || !this.footerHost?.contains(action)) return;
     const rect = action.getBoundingClientRect();
-    const view = area.getBoundingClientRect();
-    if (rect.top >= view.bottom || rect.bottom <= view.top)
-      this.offscreenAction = action;
+    // The module loader can scroll independently inside the reading area.
+    for (const port of [area, this.state.pending]) {
+      if (!port) continue;
+      const top = port.getBoundingClientRect().top + port.clientTop;
+      if (rect.top >= top + port.clientHeight || rect.bottom <= top) {
+        this.offscreenAction = action;
+        break;
+      }
+    }
   };
   private readonly area = createRef<HTMLDivElement>();
   private readonly host =
@@ -104,13 +110,15 @@ export class DocumentReadingArea extends Component<
     const top = scroll.scrollTop;
     if (!height) return null;
     if (top < height) {
-      // A clipped download error can coexist with a fully visible retry.
-      // Only compensate for a disappearing alert if its own top was clipped.
+      // Track the last alert crossing the top edge. A second alert can
+      // appear above it or disappear below it without replacing this node.
       const edge = scroll.getBoundingClientRect().top;
-      const clipped = Array.from(
+      const alert = Array.from(
         this.host?.querySelectorAll(':scope > [role="alert"]') ?? [],
-      ).filter((alert) => alert.getBoundingClientRect().top < edge);
-      return clipped.length ? { scroll, top, height, clipped } : null;
+      ).findLast((node) => node.getBoundingClientRect().top < edge);
+      if (!alert) return null;
+      const clipped = { alert, bottom: alert.getBoundingClientRect().bottom };
+      return { scroll, top, height, clipped };
     }
     return { scroll, top, height };
   }
@@ -178,7 +186,12 @@ export class DocumentReadingArea extends Component<
     if (host.parentElement === parent) {
       // Use the pre-update geometry even when a new alert makes the heading taller.
       if (before && slot && before.scroll.contains(slot)) {
-        if (before.clipped?.every((alert) => slot.contains(alert))) return;
+        const { clipped } = before;
+        if (clipped && slot.contains(clipped.alert)) {
+          before.scroll.scrollTop +=
+            clipped.alert.getBoundingClientRect().bottom - clipped.bottom;
+          return;
+        }
         const height = slot.getBoundingClientRect().height;
         if (height && height !== before.height)
           before.scroll.scrollTop = before.top + height - before.height;
@@ -201,7 +214,12 @@ export class DocumentReadingArea extends Component<
     const anchor = image?.querySelector('[data-image-preview]') ?? host;
     const top = scroll ? anchor.getBoundingClientRect().top : 0;
     parent.prepend(host);
-    if (scroll) scroll.scrollTop += anchor.getBoundingClientRect().top - top;
+    if (scroll) {
+      // Moving the footer next will collapse the loader's scroll range. Take
+      // its final origin now so the PDF inherits the whole reading offset.
+      if (slot && this.state.pending) this.state.pending.scrollTop = 0;
+      scroll.scrollTop += anchor.getBoundingClientRect().top - top;
+    }
     this.restore(host, focused);
   }
 
