@@ -1,3 +1,4 @@
+import type { BusinessTransaction } from './production-dentry-business.js';
 import {
   sameDEntryAccountVm,
   sameDEntryIdentity,
@@ -169,15 +170,137 @@ export function createProductionAccountWorkbench(input: {
       },
     },
   );
+  type OpenAttemptMode =
+    'create' | 'restore-retained' | 'replace-purged' | 'start';
+  type VmRow = Awaited<ReturnType<PersonVmStore['read']>>;
+  type OpenAttemptFence = {
+    deletionFence: string | null;
+    initialLeaseEpoch: number;
+    initialVmId: string | null;
+    initialDiskRetained: boolean | null;
+    mode: OpenAttemptMode;
+    createdVmId: string | null;
+  };
+  const openFences = new WeakMap<object, OpenAttemptFence>();
+
+  function captureOpenAttemptFence(row: VmRow): OpenAttemptFence {
+    const mode: OpenAttemptMode =
+      !row || isUnfinishedPersonVmCreate(row)
+        ? 'create'
+        : row.phase === 'deleted'
+          ? row.diskRetained
+            ? 'restore-retained'
+            : 'replace-purged'
+          : 'start';
+    return {
+      deletionFence: row?.prewarmDeletionFence ?? null,
+      initialLeaseEpoch: row?.leaseEpoch ?? 0,
+      initialVmId: row?.vmId ?? null,
+      initialDiskRetained: row ? row.diskRetained : null,
+      mode,
+      createdVmId: null,
+    };
+  }
+
+  function assertOpenAttemptFence(row: VmRow, fence: OpenAttemptFence) {
+    const currentFence = row?.prewarmDeletionFence ?? null;
+    const currentEpoch = row?.leaseEpoch ?? 0;
+    if (
+      currentFence !== fence.deletionFence ||
+      currentEpoch !== fence.initialLeaseEpoch
+    )
+      throw new PersonVmError('LEASE_LOST');
+    if (fence.createdVmId !== null) {
+      if (
+        !row ||
+        row.vmId !== fence.createdVmId ||
+        row.phase === 'deleted' ||
+        !row.diskRetained
+      )
+        throw new PersonVmError('LEASE_LOST');
+      return;
+    }
+    const currentVmId = row?.vmId ?? null;
+    const currentDiskRetained = row ? row.diskRetained : null;
+    if (
+      currentVmId !== fence.initialVmId ||
+      currentDiskRetained !== fence.initialDiskRetained
+    )
+      throw new PersonVmError('LEASE_LOST');
+    if (
+      (fence.mode === 'replace-purged' &&
+        (row?.phase !== 'deleted' || row.diskRetained)) ||
+      (fence.mode === 'restore-retained' &&
+        (row?.phase !== 'deleted' || !row.diskRetained)) ||
+      (fence.mode === 'create' &&
+        row !== null &&
+        !isUnfinishedPersonVmCreate(row)) ||
+      (fence.mode === 'start' &&
+        (!row || row.phase === 'deleted' || isUnfinishedPersonVmCreate(row)))
+    )
+      throw new PersonVmError('LEASE_LOST');
+  }
+
+  function needsUpgradeStop(row: NonNullable<VmRow>) {
+    if (
+      !row.instanceId ||
+      !row.egressReceipt?.binding ||
+      !input.vm.ownsEgressReceipt ||
+      !input.vm.withPreviousGatewayFenced
+    )
+      return false;
+    return !input.vm.ownsEgressReceipt(row.egressReceipt);
+  }
+
+  async function settleDeletedPredecessorHost(
+    row: Pick<
+      PersonVmBinding,
+      'personId' | 'organizationId' | 'vmId' | 'leaseEpoch'
+    >,
+    signal: AbortSignal,
+  ) {
+    const host = await input.store.read(row.personId);
+    if (
+      !host ||
+      host.key.personId !== row.personId ||
+      host.key.organizationId !== row.organizationId ||
+      host.key.leaseEpoch > row.leaseEpoch
+    )
+      return;
+    const proof = await readPhysicalStop(host.key, signal, input.store);
+    if (!proof) {
+      if (
+        host.phase !== 'stopped' ||
+        (await input.store.hasUnfinishedWrites?.(host.key))
+      )
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      return;
+    }
+    await input.control.retireAfterPhysicalStop(proof.host, signal);
+    if (!(await input.store.confirmStopped(proof)))
+      throw new PersonVmError('LEASE_LOST');
+  }
+
   async function startRuntime(
     context: RequestContext,
     signal: AbortSignal,
-    assertAuthority: (signal: AbortSignal) => Promise<void>,
+    assertAuthority: (
+      signal: AbortSignal,
+      transaction?: BusinessTransaction,
+    ) => Promise<void>,
     retainedOnly?: true,
+    attempt?: object,
   ) {
     const row = await input.vm.store.read(context.actor.id, signal);
     if (row && row.organizationId !== context.organizationId)
       throw new PersonVmError('AUTHORIZATION_DENIED');
+    let fence = attempt ? openFences.get(attempt) : undefined;
+    if (fence) {
+      assertOpenAttemptFence(row, fence);
+    } else if (!retainedOnly) {
+      fence = captureOpenAttemptFence(row);
+      if (attempt) openFences.set(attempt, fence);
+    }
     const restoreEgress = input.restoreEgress;
     if (row?.phase === 'running' && row.instanceId && restoreEgress) {
       const binding = { ...row, instanceId: row.instanceId };
@@ -239,44 +362,139 @@ export function createProductionAccountWorkbench(input: {
       }
     }
     if (retainedOnly) return false;
-    if (!row || isUnfinishedPersonVmCreate(row)) {
+    const activeFence = fence!;
+    let startVmId: string | null = activeFence.createdVmId ?? row?.vmId ?? null;
+    let startInstanceId: string | null = null;
+    let startLeaseEpoch = activeFence.initialLeaseEpoch + 1;
+    if (activeFence.createdVmId === null && activeFence.mode !== 'start') {
       signal.throwIfAborted();
-      await runtime.service.create(context, signal, {
-        vmId: row?.vmId ?? null,
+      const deleted =
+        activeFence.mode === 'replace-purged' ||
+        activeFence.mode === 'restore-retained';
+      const purged = activeFence.mode === 'replace-purged';
+      if (deleted && row) {
+        await settleDeletedPredecessorHost(
+          {
+            personId: row.personId ?? context.actor.id,
+            organizationId: row.organizationId,
+            vmId: row.vmId,
+            leaseEpoch: row.leaseEpoch,
+          },
+          signal,
+        );
+      }
+      const created = await runtime.service.create(context, signal, {
+        vmId: purged ? null : activeFence.initialVmId,
         instanceId: null,
-        leaseEpoch: (row?.leaseEpoch ?? 0) + 1,
-        deletionFence: row?.prewarmDeletionFence ?? null,
+        leaseEpoch: activeFence.initialLeaseEpoch + 1,
+        ...(purged && activeFence.initialVmId
+          ? { replacesVmId: activeFence.initialVmId }
+          : {}),
+        ...(activeFence.mode === 'restore-retained'
+          ? { restoreRetained: true as const }
+          : {}),
+        deletionFence: activeFence.deletionFence,
         assertAuthority,
       });
+      startVmId = created?.vmId ?? null;
+      activeFence.createdVmId = startVmId;
+    } else if (
+      activeFence.createdVmId === null &&
+      row?.phase === 'running' &&
+      !needsUpgradeStop(row)
+    ) {
+      startInstanceId = row.instanceId;
+      startLeaseEpoch = activeFence.initialLeaseEpoch;
     }
-    return runtime.service.start(context, signal);
+    return runtime.service.start(context, signal, {
+      vmId: startVmId,
+      instanceId: startInstanceId,
+      leaseEpoch: startLeaseEpoch,
+      deletionFence: activeFence.deletionFence,
+      assertAuthority,
+    });
   }
   function startFirstAccount(
     context: RequestContext,
     signal: AbortSignal,
     retainedOnly?: true,
+    attempt?: object,
   ) {
     const workspaceId = context.workspaceId;
     if (!workspaceId) throw new PersonVmError('AUTHORIZATION_DENIED');
-    const assertFirst = async (active: AbortSignal) => {
-      if (!(await isDEntryFirstEmployee(context, workspaceId, active)))
+    const assertFirst = async (
+      active: AbortSignal,
+      transaction?: BusinessTransaction,
+    ) => {
+      if (
+        !(await isDEntryFirstEmployee(
+          context,
+          workspaceId,
+          active,
+          transaction,
+          transaction ? { lock: false } : undefined,
+        ))
+      )
         throw new PersonVmError('AUTHORIZATION_DENIED');
     };
     return input.authority.withFirstAccount(context, signal, () =>
-      startRuntime(context, signal, assertFirst, retainedOnly),
+      startRuntime(context, signal, assertFirst, retainedOnly, attempt),
     );
   }
   function assertAccountSelection(
     context: RequestContext,
     identity: DEntryIdentity,
   ) {
-    return async (active: AbortSignal) => {
-      await assertDEntryCutoverOpen('account');
-      const current = await requireDEntryNativeIdentity(context, {
-        workspaceId: identity.workspaceId,
-        employeeInstanceId: identity.employeeInstanceId,
-        threadId: identity.threadId,
-      });
+    return async (active: AbortSignal, transaction?: BusinessTransaction) => {
+      if (transaction)
+        await assertDEntryCutoverAdmission(transaction, 'account', active);
+      else await assertDEntryCutoverOpen('account', active);
+      const fallbackAudits: (() => Promise<void>)[] = [];
+      let current: DEntryIdentity;
+      try {
+        current = await requireDEntryNativeIdentity(
+          context,
+          {
+            workspaceId: identity.workspaceId,
+            employeeInstanceId: identity.employeeInstanceId,
+            threadId: identity.threadId,
+          },
+          transaction
+            ? {
+                tx: transaction,
+                deferDenialAudit: (record: () => Promise<void>) => {
+                  if (
+                    !PostgresPersonVmStore.deferAfterActiveLease(
+                      context.actor.id,
+                      record,
+                    )
+                  )
+                    fallbackAudits.push(record);
+                },
+              }
+            : undefined,
+        );
+      } finally {
+        if (fallbackAudits.length) {
+          const settled = await Promise.allSettled(
+            fallbackAudits.map((record) => Promise.resolve().then(record)),
+          );
+          for (const outcome of settled) {
+            if (outcome.status === 'rejected') {
+              const reason: unknown = outcome.reason;
+              console.error('[person-vm] deferred denial audit write failed', {
+                personId: context.actor.id,
+                errorName:
+                  reason instanceof Error ? reason.name : typeof reason,
+                errorCode:
+                  reason && typeof reason === 'object' && 'code' in reason
+                    ? String(reason.code)
+                    : undefined,
+              });
+            }
+          }
+        }
+      }
       if (!sameDEntryIdentity(current, identity))
         throw new PersonVmError('AUTHORIZATION_DENIED');
       active.throwIfAborted();
@@ -289,11 +507,20 @@ export function createProductionAccountWorkbench(input: {
     reconnectGraceMs: input.idle.idleMs,
     waitForStartupMemory: input.waitForStartupMemory,
     trackBrowserPresence: idle.trackBrowserPresence,
-    startFirstVm: startFirstAccount,
-    async resumeRunningVm(context, signal, identity) {
+    async admitAttempt(context, signal, attempt) {
+      const row = await input.vm.store.read(context.actor.id, signal);
+      if (row && row.organizationId !== context.organizationId)
+        throw new PersonVmError('AUTHORIZATION_DENIED');
+      openFences.set(attempt, captureOpenAttemptFence(row));
+    },
+    startFirstVm: (context, signal, attempt) =>
+      startFirstAccount(context, signal, undefined, attempt),
+    async resumeRunningVm(context, signal, identity, attempt) {
       if (!input.restoreEgress) return false;
       if (!identity)
-        return (await startFirstAccount(context, signal, true)) === true;
+        return (
+          (await startFirstAccount(context, signal, true, attempt)) === true
+        );
       try {
         return (
           (await input.authority.withCurrentSelection(
@@ -306,6 +533,7 @@ export function createProductionAccountWorkbench(input: {
                 signal,
                 assertAccountSelection(context, identity),
                 true,
+                attempt,
               ),
           )) === true
         );
@@ -319,14 +547,21 @@ export function createProductionAccountWorkbench(input: {
         throw error;
       }
     },
-    async startVm(context, identity, signal) {
+    async startVm(context, identity, signal, attempt) {
       const assertCurrentAccount = assertAccountSelection(context, identity);
       try {
         return await input.authority.withCurrentSelection(
           context,
           identity,
           signal,
-          () => startRuntime(context, signal, assertCurrentAccount),
+          () =>
+            startRuntime(
+              context,
+              signal,
+              assertCurrentAccount,
+              undefined,
+              attempt,
+            ),
         );
       } catch (error) {
         if (
@@ -338,9 +573,16 @@ export function createProductionAccountWorkbench(input: {
       const predecessor = await PostgresPersonVmStore.withDedicatedReads(() =>
         input.vm.store.read(identity.personId, signal),
       );
+      const attemptFence = attempt ? openFences.get(attempt) : undefined;
       const host = await input.store.read(identity.personId);
       if (
         !predecessor?.instanceId ||
+        (attemptFence &&
+          ((predecessor.prewarmDeletionFence ?? null) !==
+            attemptFence.deletionFence ||
+            predecessor.leaseEpoch !== attemptFence.initialLeaseEpoch ||
+            predecessor.vmId !== attemptFence.initialVmId ||
+            predecessor.diskRetained !== attemptFence.initialDiskRetained)) ||
         !host ||
         !sameDEntryAccountVm(host.key, {
           ...predecessor,
@@ -358,7 +600,7 @@ export function createProductionAccountWorkbench(input: {
         current: input.authority,
       })(
         context,
-        { ...identity, threadId: null },
+        identity,
         {
           trigger: 'open',
           target: {
@@ -410,9 +652,21 @@ export function createProductionAccountWorkbench(input: {
       idle.forget(binding.personId);
       const confirm = async (store: DEntryAccountHostStore) => {
         const row = await store.read(binding.personId);
-        if (!row || !sameDEntryAccountVm(row.key, binding)) return;
+        if (
+          !row ||
+          (!sameDEntryAccountVm(row.key, binding) &&
+            !(
+              row.key.personId === binding.personId &&
+              row.key.organizationId === binding.organizationId &&
+              row.key.vmId === binding.vmId &&
+              row.key.leaseEpoch < binding.leaseEpoch
+            ))
+        )
+          return;
         const proof = await readPhysicalStop(row.key, signal, store);
-        if (proof && !(await store.confirmStopped(proof)))
+        if (!proof) return;
+        await input.control.retireAfterPhysicalStop(proof.host, signal);
+        if (!(await store.confirmStopped(proof)))
           throw Error('D_ENTRY_ACCOUNT_PHYSICAL_STOP_CHANGED');
       };
       if (isAccountUpgradeStop())

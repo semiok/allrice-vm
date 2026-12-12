@@ -6,7 +6,13 @@ import {
   PersonVmError,
 } from '@allrice/person-vm';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
-import { requireDEntryNativeIdentity } from '@allrice/database';
+import {
+  assertDEntryCutoverAdmission,
+  assertDEntryCutoverOpen,
+  DataAccessError,
+  isDEntryFirstEmployee,
+  requireDEntryNativeIdentity,
+} from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as workbenchHttp from '../d-entry/account-workbench-http.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
@@ -15,11 +21,17 @@ const fixture = vi.hoisted(() => ({
   read: vi.fn(),
   create: vi.fn(),
   start: vi.fn(),
+  prewarm: vi.fn(),
   owner: vi.fn(),
   readHost: vi.fn(),
+  readPhysicalStop: vi.fn(),
+  confirmStopped: vi.fn(),
+  hasUnfinishedWrites: vi.fn(),
+  retireAfterPhysicalStop: vi.fn(),
   activate: vi.fn(),
   assertCurrentBinding: vi.fn(),
   withCurrentSelection: vi.fn(),
+  withFirstAccount: vi.fn(),
 }));
 
 vi.mock('../native-web/account-runtime.js', () => ({
@@ -29,6 +41,7 @@ vi.mock('../native-web/account-runtime.js', () => ({
     service: {
       create: fixture.create,
       start: fixture.start,
+      prewarm: fixture.prewarm,
       assertCurrentBinding: fixture.assertCurrentBinding,
     },
   }),
@@ -42,7 +55,9 @@ vi.mock('../d-entry/business-schedule-retirement.js', () => ({
 
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<Record<string, unknown>>()),
+  assertDEntryCutoverAdmission: vi.fn(),
   assertDEntryCutoverOpen: vi.fn(),
+  isDEntryFirstEmployee: vi.fn(),
   requireDEntryNativeIdentity: vi.fn(),
 }));
 
@@ -69,11 +84,21 @@ function workbench(
     providers: { native: { requireAccountLaunchProfile: vi.fn() }, disk: {} },
     vm: { store: { read: fixture.read }, diskPool },
     upgradeVmReader: { read: fixture.read },
-    control: {},
+    control: {
+      retireAfterPhysicalStop: fixture.retireAfterPhysicalStop,
+    },
     idle: { idleMs, sampleIntervalMs: 60_000, enabled: () => false },
     restoreEgress,
-    store: { read: fixture.readHost },
-    authority: { withCurrentSelection: fixture.withCurrentSelection },
+    store: {
+      read: fixture.readHost,
+      readPhysicalStop: fixture.readPhysicalStop,
+      confirmStopped: fixture.confirmStopped,
+      hasUnfinishedWrites: fixture.hasUnfinishedWrites,
+    },
+    authority: {
+      withCurrentSelection: fixture.withCurrentSelection,
+      withFirstAccount: fixture.withFirstAccount,
+    },
     lifetime,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
 }
@@ -88,10 +113,10 @@ function startVm(
   const lifetime = new AbortController();
   workbench(lifetime.signal, diskPool, restoreEgress);
   const { startVm: start, resumeRunningVm } = fixture.owner.mock.calls[0]![0];
-  return (signal = lifetime.signal) =>
+  return (signal = lifetime.signal, attempt?: object) =>
     retainedOnly
       ? resumeRunningVm(context, signal, identity)
-      : start(context, identity, signal);
+      : start(context, identity, signal, attempt);
 }
 
 describe('production account workbench physical startup', () => {
@@ -99,6 +124,9 @@ describe('production account workbench physical startup', () => {
     vi.resetAllMocks();
     fixture.withCurrentSelection.mockImplementation(
       (_context, _identity, _signal, work: () => Promise<unknown>) => work(),
+    );
+    fixture.withFirstAccount.mockImplementation(
+      (_context, _signal, work: () => Promise<unknown>) => work(),
     );
   });
 
@@ -145,10 +173,13 @@ describe('production account workbench physical startup', () => {
   it('reserves a missing account disk before starting the first VM', async () => {
     const signal = new AbortController().signal;
     fixture.read.mockResolvedValue(null);
-    fixture.create.mockResolvedValue({ phase: 'stopped' });
-    fixture.start.mockResolvedValue({ phase: 'running' });
+    fixture.create.mockResolvedValue({ vmId: 'created-vm', phase: 'stopped' });
+    fixture.start.mockResolvedValue({ vmId: 'created-vm', phase: 'running' });
 
-    await expect(startVm()(signal)).resolves.toEqual({ phase: 'running' });
+    await expect(startVm()(signal)).resolves.toEqual({
+      vmId: 'created-vm',
+      phase: 'running',
+    });
 
     expect(fixture.withCurrentSelection).toHaveBeenCalledExactlyOnceWith(
       context,
@@ -175,12 +206,22 @@ describe('production account workbench physical startup', () => {
     expect(fixture.start).toHaveBeenCalledExactlyOnceWith(
       context,
       expect.any(AbortSignal),
+      {
+        vmId: 'created-vm',
+        instanceId: null,
+        leaseEpoch: 1,
+        deletionFence: null,
+        assertAuthority: expect.any(Function),
+      },
     );
   });
 
   it('starts a retained VM without provisioning a replacement', async () => {
     fixture.read.mockResolvedValue({
       organizationId: context.organizationId,
+      vmId: 'retained-vm',
+      leaseEpoch: 2,
+      prewarmDeletionFence: 'retain-fence',
       phase: 'stopped',
       diskRetained: true,
     });
@@ -188,7 +229,17 @@ describe('production account workbench physical startup', () => {
     await startVm()();
 
     expect(fixture.create).not.toHaveBeenCalled();
-    expect(fixture.start).toHaveBeenCalledTimes(1);
+    expect(fixture.start).toHaveBeenCalledExactlyOnceWith(
+      context,
+      expect.any(AbortSignal),
+      {
+        vmId: 'retained-vm',
+        instanceId: null,
+        leaseEpoch: 3,
+        deletionFence: 'retain-fence',
+        assertAuthority: expect.any(Function),
+      },
+    );
   });
 
   it.each([
@@ -458,4 +509,723 @@ describe('production account workbench physical startup', () => {
       expect(fixture.owner).not.toHaveBeenCalled();
     },
   );
+
+  it('recreates a purged account VM with replacesVmId and deletionFence before starting', async () => {
+    const signal = new AbortController().signal;
+    fixture.read.mockResolvedValue({
+      organizationId: context.organizationId,
+      vmId: 'purged-vm',
+      leaseEpoch: 2,
+      prewarmDeletionFence: 'purge-fence',
+      phase: 'deleted',
+      instanceId: null,
+      nativeCreated: false,
+      diskRetained: false,
+    });
+    fixture.create.mockResolvedValue({ vmId: 'fresh-vm', phase: 'stopped' });
+    fixture.start.mockResolvedValue({ vmId: 'fresh-vm', phase: 'running' });
+
+    await expect(startVm()(signal)).resolves.toEqual({
+      vmId: 'fresh-vm',
+      phase: 'running',
+    });
+
+    expect(fixture.create).toHaveBeenCalledExactlyOnceWith(
+      context,
+      expect.any(AbortSignal),
+      {
+        vmId: null,
+        instanceId: null,
+        leaseEpoch: 3,
+        replacesVmId: 'purged-vm',
+        deletionFence: 'purge-fence',
+        assertAuthority: expect.any(Function),
+      },
+    );
+    expect(fixture.create.mock.calls[0]![2]).not.toHaveProperty(
+      'restoreRetained',
+    );
+    expect(fixture.create).toHaveBeenCalledBefore(fixture.start);
+    expect(fixture.start).toHaveBeenCalledExactlyOnceWith(
+      context,
+      expect.any(AbortSignal),
+      {
+        vmId: 'fresh-vm',
+        instanceId: null,
+        leaseEpoch: 3,
+        deletionFence: 'purge-fence',
+        assertAuthority: expect.any(Function),
+      },
+    );
+  });
+
+  it('restores a retained-disk deleted account VM with restoreRetained and deletionFence before starting', async () => {
+    const signal = new AbortController().signal;
+    fixture.read.mockResolvedValue({
+      organizationId: context.organizationId,
+      vmId: 'retained-vm',
+      leaseEpoch: 4,
+      prewarmDeletionFence: 'retain-fence',
+      phase: 'deleted',
+      instanceId: 'prior-instance',
+      nativeCreated: true,
+      diskRetained: true,
+    });
+    fixture.create.mockResolvedValue({ vmId: 'retained-vm', phase: 'stopped' });
+    fixture.start.mockResolvedValue({ vmId: 'retained-vm', phase: 'running' });
+
+    await expect(startVm()(signal)).resolves.toEqual({
+      vmId: 'retained-vm',
+      phase: 'running',
+    });
+
+    expect(fixture.create).toHaveBeenCalledExactlyOnceWith(
+      context,
+      expect.any(AbortSignal),
+      {
+        vmId: 'retained-vm',
+        instanceId: null,
+        leaseEpoch: 5,
+        restoreRetained: true,
+        deletionFence: 'retain-fence',
+        assertAuthority: expect.any(Function),
+      },
+    );
+    expect(fixture.create.mock.calls[0]![2]).not.toHaveProperty('replacesVmId');
+    expect(fixture.create).toHaveBeenCalledBefore(fixture.start);
+    expect(fixture.start).toHaveBeenCalledExactlyOnceWith(
+      context,
+      expect.any(AbortSignal),
+      {
+        vmId: 'retained-vm',
+        instanceId: null,
+        leaseEpoch: 5,
+        deletionFence: 'retain-fence',
+        assertAuthority: expect.any(Function),
+      },
+    );
+  });
+
+  it('retains the initial deletionFence across LEASE_CONFLICT retries in the same open attempt', async () => {
+    const signal = new AbortController().signal;
+    const attempt = {};
+    const open = startVm();
+    fixture.read
+      .mockResolvedValueOnce({
+        organizationId: context.organizationId,
+        vmId: 'vm-1',
+        leaseEpoch: 2,
+        prewarmDeletionFence: 'fence-before-delete',
+        phase: 'stopped',
+        diskRetained: true,
+      })
+      .mockResolvedValueOnce({
+        organizationId: context.organizationId,
+        vmId: 'vm-1',
+        leaseEpoch: 2,
+        prewarmDeletionFence: 'fence-after-delete',
+        phase: 'deleted',
+        diskRetained: false,
+      });
+    fixture.start.mockRejectedValueOnce(new PersonVmError('LEASE_CONFLICT'));
+
+    await expect(open(signal, attempt)).rejects.toMatchObject({
+      code: 'LEASE_CONFLICT',
+    });
+    await expect(open(signal, attempt)).rejects.toMatchObject({
+      code: 'LEASE_LOST',
+    });
+    expect(fixture.create).not.toHaveBeenCalled();
+    expect(fixture.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles a pre-existing stale host and retires its local controller before replacing a purged VM', async () => {
+    const signal = new AbortController().signal;
+    const staleKey = {
+      personId: 'person',
+      organizationId: context.organizationId,
+      vmId: 'purged-vm',
+      instanceId: 'stale-instance',
+      leaseEpoch: 2,
+      generation: 'stale-gen',
+    };
+    const proof = {
+      kind: 'vm-stopped',
+      host: staleKey,
+      receiptId: 'purge-audit-1',
+    };
+    fixture.read.mockResolvedValue({
+      personId: 'person',
+      organizationId: context.organizationId,
+      vmId: 'purged-vm',
+      leaseEpoch: 2,
+      prewarmDeletionFence: 'purge-fence',
+      phase: 'deleted',
+      instanceId: null,
+      nativeCreated: false,
+      diskRetained: false,
+    });
+    fixture.readHost.mockResolvedValue({ key: staleKey, phase: 'running' });
+    fixture.readPhysicalStop.mockResolvedValue(proof);
+    fixture.confirmStopped.mockResolvedValue(true);
+    fixture.create.mockResolvedValue({ vmId: 'fresh-vm', phase: 'stopped' });
+    fixture.start.mockResolvedValue({ vmId: 'fresh-vm', phase: 'running' });
+
+    await expect(startVm()(signal)).resolves.toEqual({
+      vmId: 'fresh-vm',
+      phase: 'running',
+    });
+
+    expect(fixture.readPhysicalStop).toHaveBeenCalledExactlyOnceWith(staleKey);
+    expect(fixture.retireAfterPhysicalStop).toHaveBeenCalledExactlyOnceWith(
+      staleKey,
+      signal,
+    );
+    expect(fixture.confirmStopped).toHaveBeenCalledExactlyOnceWith(proof);
+    expect(fixture.retireAfterPhysicalStop).toHaveBeenCalledBefore(
+      fixture.confirmStopped,
+    );
+    expect(fixture.confirmStopped).toHaveBeenCalledBefore(fixture.create);
+  });
+
+  it.each(['LEASE_LOST', 'CLEANUP_INCOMPLETE'] as const)(
+    'does not call start when recreating a deleted VM rejects with %s',
+    async (code) => {
+      fixture.read.mockResolvedValue({
+        organizationId: context.organizationId,
+        vmId: 'deleted-vm',
+        leaseEpoch: 1,
+        prewarmDeletionFence: 'fence-1',
+        phase: 'deleted',
+        instanceId: null,
+        nativeCreated: false,
+        diskRetained: code === 'CLEANUP_INCOMPLETE',
+      });
+      fixture.create.mockRejectedValueOnce(new PersonVmError(code));
+
+      await expect(startVm()()).rejects.toMatchObject({ code });
+      expect(fixture.start).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    {
+      label: 'purge-disk',
+      diskRetained: false,
+      expectedTarget: {
+        vmId: null,
+        instanceId: null,
+        leaseEpoch: 2,
+        replacesVmId: 'deleted-first-vm',
+        deletionFence: 'first-fence',
+      },
+    },
+    {
+      label: 'retain-disk',
+      diskRetained: true,
+      expectedTarget: {
+        vmId: 'deleted-first-vm',
+        instanceId: null,
+        leaseEpoch: 2,
+        restoreRetained: true,
+        deletionFence: 'first-fence',
+      },
+    },
+  ])(
+    'recreates a deleted VM through firstEntry ($label) and never creates on resumeRunningVm',
+    async ({ diskRetained, expectedTarget }) => {
+      const lifetime = new AbortController();
+      const restore = vi.fn(async () => {});
+      workbench(lifetime.signal, undefined, restore);
+      const { startFirstVm, resumeRunningVm } = fixture.owner.mock.calls[0]![0];
+      const firstContext = { ...context, workspaceId: identity.workspaceId };
+      fixture.read.mockResolvedValue({
+        organizationId: context.organizationId,
+        vmId: 'deleted-first-vm',
+        leaseEpoch: 1,
+        prewarmDeletionFence: 'first-fence',
+        phase: 'deleted',
+        instanceId: null,
+        nativeCreated: false,
+        diskRetained,
+      });
+      fixture.create.mockResolvedValue({
+        vmId: diskRetained ? 'deleted-first-vm' : 'fresh-first-vm',
+        phase: 'stopped',
+      });
+      fixture.start.mockResolvedValue({ phase: 'running' });
+
+      await expect(
+        resumeRunningVm(firstContext, lifetime.signal),
+      ).resolves.toBe(false);
+      expect(fixture.create).not.toHaveBeenCalled();
+      expect(fixture.start).not.toHaveBeenCalled();
+
+      await expect(
+        startFirstVm(firstContext, lifetime.signal),
+      ).resolves.toEqual({ phase: 'running' });
+      expect(fixture.withFirstAccount).toHaveBeenCalledTimes(2);
+      expect(fixture.create).toHaveBeenCalledExactlyOnceWith(
+        firstContext,
+        expect.any(AbortSignal),
+        {
+          ...expectedTarget,
+          assertAuthority: expect.any(Function),
+        },
+      );
+      expect(fixture.start).toHaveBeenCalledExactlyOnceWith(
+        firstContext,
+        expect.any(AbortSignal),
+        {
+          vmId: diskRetained ? 'deleted-first-vm' : 'fresh-first-vm',
+          instanceId: null,
+          leaseEpoch: 2,
+          deletionFence: 'first-fence',
+          assertAuthority: expect.any(Function),
+        },
+      );
+    },
+  );
+
+  it.each([
+    {
+      scenario: 'exact binding',
+      host: {
+        vmId: 'vm-1',
+        instanceId: 'inst-2',
+        leaseEpoch: 2,
+        phase: 'running',
+      },
+      shouldConfirm: true,
+    },
+    {
+      scenario: 'lagging prior-epoch host on same VM',
+      host: {
+        vmId: 'vm-1',
+        instanceId: 'inst-1',
+        leaseEpoch: 1,
+        phase: 'running',
+      },
+      shouldConfirm: true,
+    },
+    {
+      scenario:
+        'already stopped prior-epoch host (for idempotent A2 write settlement)',
+      host: {
+        vmId: 'vm-1',
+        instanceId: 'inst-1',
+        leaseEpoch: 1,
+        phase: 'stopped',
+      },
+      shouldConfirm: true,
+    },
+    {
+      scenario: 'different VM id',
+      host: {
+        vmId: 'vm-0',
+        instanceId: 'inst-1',
+        leaseEpoch: 1,
+        phase: 'running',
+      },
+      shouldConfirm: false,
+    },
+    {
+      scenario: 'newer epoch host',
+      host: {
+        vmId: 'vm-1',
+        instanceId: 'inst-3',
+        leaseEpoch: 3,
+        phase: 'running',
+      },
+      shouldConfirm: false,
+    },
+  ])(
+    'confirmPhysicalStop handles $scenario',
+    async ({ host, shouldConfirm }) => {
+      const lifetime = new AbortController();
+      fixture.owner.mockReturnValueOnce({ close: async () => {} });
+      const mounted = workbench(lifetime.signal);
+      try {
+        const key = {
+          personId: 'person',
+          organizationId: context.organizationId,
+          vmId: host.vmId,
+          instanceId: host.instanceId,
+          leaseEpoch: host.leaseEpoch,
+          generation: 'gen-1',
+        };
+        const proof = { kind: 'vm-stopped', host: key, receiptId: 'stop-1' };
+        fixture.readHost.mockResolvedValue({ key, phase: host.phase });
+        fixture.readPhysicalStop.mockResolvedValue(proof);
+        fixture.confirmStopped.mockResolvedValue(true);
+
+        await mounted.confirmPhysicalStop(
+          {
+            personId: 'person',
+            organizationId: context.organizationId,
+            vmId: 'vm-1',
+            instanceId: 'inst-2',
+            leaseEpoch: 2,
+          },
+          lifetime.signal,
+        );
+
+        expect(fixture.readPhysicalStop).toHaveBeenCalledTimes(
+          shouldConfirm ? 1 : 0,
+        );
+        expect(fixture.retireAfterPhysicalStop).toHaveBeenCalledTimes(
+          shouldConfirm ? 1 : 0,
+        );
+        expect(fixture.confirmStopped).toHaveBeenCalledTimes(
+          shouldConfirm ? 1 : 0,
+        );
+        if (shouldConfirm) {
+          expect(fixture.retireAfterPhysicalStop).toHaveBeenCalledWith(
+            key,
+            lifetime.signal,
+          );
+          expect(fixture.retireAfterPhysicalStop).toHaveBeenCalledBefore(
+            fixture.confirmStopped,
+          );
+          expect(fixture.confirmStopped).toHaveBeenCalledWith(proof);
+        }
+      } finally {
+        await mounted.close();
+      }
+    },
+  );
+
+  it('rejects switching from restore-retained (erasing checkpoint) to replace-purged on LEASE_CONFLICT retry with the same fence', async () => {
+    const signal = new AbortController().signal;
+    const attempt = {};
+    const lifetime = new AbortController();
+    fixture.owner.mockReturnValueOnce({ close: async () => {} });
+    workbench(lifetime.signal);
+    const ownerInput = fixture.owner.mock.calls.at(-1)?.[0] as {
+      admitAttempt: (
+        ctx: RequestContext,
+        sig: AbortSignal,
+        attemptToken: object,
+      ) => Promise<void>;
+      startVm: (
+        ctx: RequestContext,
+        id: typeof identity,
+        sig: AbortSignal,
+        attemptToken?: object,
+      ) => Promise<unknown>;
+    };
+    fixture.read
+      .mockResolvedValueOnce({
+        personId: 'person',
+        organizationId: context.organizationId,
+        vmId: 'vm-erasing',
+        leaseEpoch: 3,
+        prewarmDeletionFence: 'erasing-fence',
+        phase: 'deleted',
+        instanceId: null,
+        nativeCreated: false,
+        diskRetained: true,
+      })
+      .mockResolvedValueOnce({
+        personId: 'person',
+        organizationId: context.organizationId,
+        vmId: 'vm-erasing',
+        leaseEpoch: 3,
+        prewarmDeletionFence: 'erasing-fence',
+        phase: 'deleted',
+        instanceId: null,
+        nativeCreated: false,
+        diskRetained: true,
+      })
+      .mockResolvedValueOnce({
+        personId: 'person',
+        organizationId: context.organizationId,
+        vmId: 'vm-erasing',
+        leaseEpoch: 3,
+        prewarmDeletionFence: 'erasing-fence',
+        phase: 'deleted',
+        instanceId: null,
+        nativeCreated: false,
+        diskRetained: false,
+      });
+    fixture.create.mockRejectedValueOnce(new PersonVmError('LEASE_CONFLICT'));
+
+    await ownerInput.admitAttempt(
+      context as unknown as RequestContext,
+      signal,
+      attempt,
+    );
+    await expect(
+      ownerInput.startVm(
+        context as unknown as RequestContext,
+        identity,
+        signal,
+        attempt,
+      ),
+    ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
+    await expect(
+      ownerInput.startVm(
+        context as unknown as RequestContext,
+        identity,
+        signal,
+        attempt,
+      ),
+    ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+    expect(fixture.create).toHaveBeenCalledTimes(1);
+    expect(fixture.start).not.toHaveBeenCalled();
+  });
+
+  it('enforces the admitted deletionFence in resumeRunningVm and passes lease tx through assertAuthority without opening a second pool tx', async () => {
+    const signal = new AbortController().signal;
+    const attempt = {};
+    const lifetime = new AbortController();
+    const restoreEgress = vi.fn(async () => {});
+    fixture.owner.mockReturnValueOnce({ close: async () => {} });
+    workbench(lifetime.signal, undefined, restoreEgress);
+    const ownerInput = fixture.owner.mock.calls.at(-1)?.[0] as {
+      admitAttempt: (
+        ctx: RequestContext,
+        sig: AbortSignal,
+        attemptToken: object,
+      ) => Promise<void>;
+      resumeRunningVm: (
+        ctx: RequestContext,
+        sig: AbortSignal,
+        id?: typeof identity,
+        attemptToken?: object,
+      ) => Promise<boolean>;
+      startVm: (
+        ctx: RequestContext,
+        id: typeof identity,
+        sig: AbortSignal,
+        attemptToken?: object,
+      ) => Promise<unknown>;
+      startFirstVm: (
+        ctx: RequestContext,
+        sig: AbortSignal,
+        attemptToken?: object,
+      ) => Promise<unknown>;
+    };
+
+    // 1. Admitted on stopped vm-1; admin deletes before resumeRunningVm wakes -> LEASE_LOST, no restoreEgress.
+    fixture.read
+      .mockResolvedValueOnce({
+        personId: 'person',
+        organizationId: context.organizationId,
+        vmId: 'vm-1',
+        leaseEpoch: 1,
+        prewarmDeletionFence: 'fence-1',
+        phase: 'stopped',
+        diskRetained: true,
+      })
+      .mockResolvedValueOnce({
+        personId: 'person',
+        organizationId: context.organizationId,
+        vmId: 'vm-1',
+        leaseEpoch: 1,
+        prewarmDeletionFence: 'fence-2',
+        phase: 'deleted',
+        diskRetained: false,
+      });
+    await ownerInput.admitAttempt(
+      context as unknown as RequestContext,
+      signal,
+      attempt,
+    );
+    await expect(
+      ownerInput.resumeRunningVm(
+        context as unknown as RequestContext,
+        signal,
+        identity,
+        attempt,
+      ),
+    ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+    expect(restoreEgress).not.toHaveBeenCalled();
+
+    // 2. When PersonVmService supplies a lease TransactionSql, create() and start() assertAuthority
+    //    use it directly (zero getDatabase() pool borrows).
+    const fakeTx = { __leaseTx: true } as unknown as Parameters<
+      typeof assertDEntryCutoverAdmission
+    >[0];
+    vi.mocked(assertDEntryCutoverAdmission).mockResolvedValue(
+      undefined as never,
+    );
+    vi.mocked(assertDEntryCutoverOpen).mockClear();
+    vi.mocked(requireDEntryNativeIdentity).mockResolvedValue(identity);
+    vi.mocked(isDEntryFirstEmployee).mockResolvedValue(true);
+    fixture.read.mockResolvedValue({
+      personId: 'person',
+      organizationId: context.organizationId,
+      vmId: 'vm-1',
+      leaseEpoch: 1,
+      prewarmDeletionFence: null,
+      phase: 'deleted',
+      diskRetained: false,
+      nativeCreated: false,
+      instanceId: null,
+    });
+    fixture.create.mockImplementation(
+      async (
+        _ctx: unknown,
+        sig: AbortSignal,
+        target?: {
+          assertAuthority: (s: AbortSignal, tx?: unknown) => Promise<void>;
+        },
+      ) => {
+        await target?.assertAuthority(sig, fakeTx);
+        return { vmId: 'vm-2', phase: 'stopped' };
+      },
+    );
+    fixture.start.mockImplementation(
+      async (
+        _ctx: unknown,
+        sig: AbortSignal,
+        target?: {
+          assertAuthority: (s: AbortSignal, tx?: unknown) => Promise<void>;
+        },
+      ) => {
+        await target?.assertAuthority(sig, fakeTx);
+        return { phase: 'running' };
+      },
+    );
+    await ownerInput.startVm(
+      context as unknown as RequestContext,
+      identity,
+      signal,
+    );
+    expect(assertDEntryCutoverAdmission).toHaveBeenCalledWith(
+      fakeTx,
+      'account',
+      signal,
+    );
+    expect(assertDEntryCutoverOpen).not.toHaveBeenCalled();
+    // P1-2: FULL requireDEntryNativeIdentity runs on BOTH create AND start on fakeTx.
+    expect(requireDEntryNativeIdentity).toHaveBeenCalledTimes(2);
+    expect(requireDEntryNativeIdentity).toHaveBeenCalledWith(
+      context,
+      {
+        workspaceId: identity.workspaceId,
+        employeeInstanceId: identity.employeeInstanceId,
+        threadId: identity.threadId,
+      },
+      expect.objectContaining({
+        tx: fakeTx,
+        deferDenialAudit: expect.any(Function),
+      }),
+    );
+
+    // P2-1: deferDenialAudit callbacks are collected and executed even when denied throws.
+    const auditWrite = vi.fn(async () => {});
+    vi.mocked(requireDEntryNativeIdentity).mockImplementationOnce(
+      async (_ctx, _sel, opts) => {
+        opts?.deferDenialAudit?.(auditWrite);
+        throw new DataAccessError('authorization_denied');
+      },
+    );
+    await expect(
+      ownerInput.startVm(
+        context as unknown as RequestContext,
+        identity,
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(auditWrite).toHaveBeenCalledOnce();
+
+    // P1-2: UPGRADE_OPEN_REQUIRED fallback preserves identity.threadId instead of nulling it.
+    fixture.read.mockResolvedValue({
+      personId: 'person',
+      organizationId: context.organizationId,
+      vmId: 'vm-1',
+      leaseEpoch: 1,
+      prewarmDeletionFence: null,
+      phase: 'running',
+      diskRetained: true,
+      nativeCreated: true,
+      instanceId: 'inst-1',
+    });
+    fixture.readHost.mockResolvedValue({
+      key: {
+        personId: 'person',
+        organizationId: context.organizationId,
+        vmId: 'vm-1',
+        instanceId: 'inst-1',
+        leaseEpoch: 1,
+        generation: 'gen-1',
+      },
+      phase: 'running',
+      jobId: 'job-1',
+    });
+    fixture.start.mockRejectedValueOnce(
+      new PersonVmError('UPGRADE_OPEN_REQUIRED'),
+    );
+    fixture.prewarm.mockResolvedValueOnce({ phase: 'running', vmId: 'vm-1' });
+    fixture.withCurrentSelection.mockClear();
+    await ownerInput.startVm(
+      context as unknown as RequestContext,
+      identity,
+      signal,
+    );
+    expect(fixture.withCurrentSelection).toHaveBeenLastCalledWith(
+      context,
+      expect.objectContaining({ threadId: identity.threadId }),
+      signal,
+      expect.any(Function),
+    );
+    expect(fixture.prewarm).toHaveBeenCalledWith(
+      context,
+      expect.objectContaining({
+        trigger: 'open',
+        editorThreadId: identity.threadId,
+      }),
+      signal,
+    );
+
+    // P1-4: stopped predecessor Host with unfinished A2 writes and no physical stop proof rejects CLEANUP_INCOMPLETE.
+    fixture.read.mockResolvedValue({
+      personId: 'person',
+      organizationId: context.organizationId,
+      vmId: 'vm-1',
+      leaseEpoch: 1,
+      prewarmDeletionFence: null,
+      phase: 'deleted',
+      diskRetained: false,
+      nativeCreated: false,
+      instanceId: null,
+    });
+    fixture.readHost.mockResolvedValueOnce({
+      key: {
+        personId: 'person',
+        organizationId: context.organizationId,
+        vmId: 'vm-1',
+        instanceId: 'inst-1',
+        leaseEpoch: 1,
+        generation: 'gen-1',
+      },
+      phase: 'stopped',
+      jobId: null,
+    });
+    fixture.readPhysicalStop.mockResolvedValueOnce(null);
+    fixture.hasUnfinishedWrites.mockResolvedValueOnce(true);
+    await expect(
+      ownerInput.startVm(
+        context as unknown as RequestContext,
+        identity,
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    fixture.readHost.mockResolvedValue(null);
+
+    const firstContext = { ...context, workspaceId: 'workspace' };
+    await ownerInput.startFirstVm(
+      firstContext as unknown as RequestContext,
+      signal,
+    );
+    expect(isDEntryFirstEmployee).toHaveBeenCalledWith(
+      firstContext,
+      'workspace',
+      signal,
+      fakeTx,
+      { lock: false },
+    );
+  });
 });

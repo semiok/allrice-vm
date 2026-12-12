@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import {
   DEntryAccountWorkbenchRootSchema,
   DEntryIdentitySchema,
@@ -10,6 +11,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
+import { z } from 'zod';
 import { DataAccessError } from './data.ts';
 import {
   authorizeSessionHistoryOwner,
@@ -422,8 +424,43 @@ type DirectoryOptions = {
   documentOnly?: boolean;
   accountVmId?: string;
   accountWorkspaceOnly?: boolean;
+  nativeSessionIds?: readonly string[];
+  anchorThreadId?: string | null;
   transaction?: TransactionSql;
+  cursor?: string;
+  limit?: number;
 };
+
+const accountDirectoryCursorSchema = z.object({
+  updatedAt: z.string().datetime(),
+  id: UuidSchema,
+  pinned: z.boolean().default(false),
+});
+
+function decodeAccountDirectoryCursor(cursor: string | undefined) {
+  if (!cursor) return null;
+  try {
+    return accountDirectoryCursorSchema.parse(
+      JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')),
+    );
+  } catch {
+    throw new DataAccessError('not_found');
+  }
+}
+
+function encodeAccountDirectoryCursor(row: {
+  pinned_at: Date | null;
+  cursor_updated_at: string;
+  id: string;
+}) {
+  return Buffer.from(
+    JSON.stringify({
+      updatedAt: row.cursor_updated_at,
+      id: row.id,
+      pinned: row.pinned_at !== null,
+    }),
+  ).toString('base64url');
+}
 
 type DirectoryIdentity = Pick<
   DEntryIdentity,
@@ -485,62 +522,152 @@ async function readAccountDirectorySessions(
   { organizationId, workspaceId, personId, threadId }: DirectoryIdentity,
   vmId: string,
   employeeIds: string[],
+  options: {
+    cursor?: string;
+    limit?: number;
+    nativeSessionIds?: readonly string[];
+    anchorThreadId?: string | null;
+  } = {},
 ) {
-  // The account protocol publishes the complete visible set for native
-  // routing. Select its exact business/native intersection in PG, including
-  // the activity projection and the same ordering as the cursor API.
-  const rows = await sql<
-    {
-      id: string;
-      employee_assignment_id: string;
-      employee_instance_id: string;
-      employee_version_id: string;
-      employee_name: string;
-      native_workspace_id: string;
-      native_session_id: string;
-      team_session: boolean;
-      title: string;
-      created_at: Date;
-      updated_at: Date;
-      pinned_at: Date | null;
-      active_run_ids: string[];
-      pending_approval: boolean;
-      pending_question: boolean;
-    }[]
-  >`
-    select s.id,s.employee_assignment_id,s.employee_instance_id,s.employee_version_id,
-      s.title,s.created_at,s.updated_at,s.pinned_at,n.native_workspace_id,n.native_session_id,
-      coalesce(case when ${personalInstanceNameSql(sql)} then i.profile->>'name' end,v.name) employee_name,
-      ${accountDelegationPrepared(sql)} team_session,
-      array(select er.run_id from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
-        and r.organization_id=er.organization_id and r.workspace_id=er.workspace_id and r.owner_id=er.owner_id
-        where er.session_id=s.id and er.organization_id=s.organization_id and er.workspace_id=s.workspace_id
-          and r.state in ('queued','running') order by er.run_id) active_run_ids,
-      exists(select 1 from allrice_employee_runs er
-        join allrice_approval_requests a on a.run_id=er.run_id
-          and a.organization_id=er.organization_id and a.workspace_id=er.workspace_id
-        join allrice_runtime_operations op on op.id=a.resource_id
-          and op.organization_id=a.organization_id and op.workspace_id=a.workspace_id
-        where er.session_id=s.id and er.owner_id=${personId}
-          and a.runtime_request->>'respondentId'=${personId}
-          and a.status='pending' and a.runtime_response is null and a.runtime_revoked_at is null
-          and a.runtime_expires_at>now() and op.snapshot->>'status'='waiting_user') pending_approval,
-      exists(select 1 from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
-        join allrice_task_questions q on q.run_id=er.run_id and q.pending
-        where er.session_id=s.id and er.owner_id=${personId} and r.state in ('queued','running')) pending_question
-    from allrice_chat_sessions s
-    join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${vmId}
-      and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
-      and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
-      and n.parent_native_session_id is null
-    join allrice_employee_instances i on i.id=s.employee_instance_id
-    join allrice_employee_versions v on v.id=s.employee_version_id
-    where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
-      and s.employee_instance_id=any(${employeeIds}::uuid[])
-      and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
-      ${threadId ? sql`and s.id=${threadId}` : sql``}
-      and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
-    order by (s.pinned_at is not null) desc,s.updated_at desc,s.id desc`;
+  // Native calls identify candidates, never grants. Intersect the entire
+  // request with the same release, ownership and publication predicates.
+  const candidates = options.nativeSessionIds && [
+    ...new Set(options.nativeSessionIds),
+  ];
+  const cursor = decodeAccountDirectoryCursor(options.cursor);
+  const limit = Math.min(Math.max(options.limit ?? 200, 1), 200);
+  type DirectorySessionRow = {
+    id: string;
+    employee_assignment_id: string;
+    employee_instance_id: string;
+    employee_version_id: string;
+    employee_name: string;
+    native_workspace_id: string | null;
+    native_session_id: string | null;
+    team_session: boolean;
+    title: string;
+    created_at: Date;
+    updated_at: Date;
+    cursor_updated_at: string;
+    pinned_at: Date | null;
+    active_run_ids: string[];
+    pending_approval: boolean;
+    pending_question: boolean;
+  };
+  const queryRows = (
+    filterThreadId: string | null,
+    pageCursor: ReturnType<typeof decodeAccountDirectoryCursor>,
+    pageLimit: number,
+  ) =>
+    sql<DirectorySessionRow[]>`
+      select s.id,s.employee_assignment_id,s.employee_instance_id,s.employee_version_id,
+        s.title,s.created_at,s.updated_at,
+        to_char(s.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_updated_at,
+        s.pinned_at,n.native_workspace_id,n.native_session_id,
+        coalesce(case when ${personalInstanceNameSql(sql)} then i.profile->>'name' end,v.name) employee_name,
+        ${accountDelegationPrepared(sql)} team_session,
+        array(select er.run_id from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
+          and r.organization_id=er.organization_id and r.workspace_id=er.workspace_id and r.owner_id=er.owner_id
+          where er.session_id=s.id and er.organization_id=s.organization_id and er.workspace_id=s.workspace_id
+            and r.state in ('queued','running') order by er.run_id) active_run_ids,
+        exists(select 1 from allrice_employee_runs er
+          join allrice_approval_requests a on a.run_id=er.run_id
+            and a.organization_id=er.organization_id and a.workspace_id=er.workspace_id
+          join allrice_runtime_operations op on op.id=a.resource_id
+            and op.organization_id=a.organization_id and op.workspace_id=a.workspace_id
+          where er.session_id=s.id and er.owner_id=${personId}
+            and a.runtime_request->>'respondentId'=${personId}
+            and a.status='pending' and a.runtime_response is null and a.runtime_revoked_at is null
+            and a.runtime_expires_at>now() and op.snapshot->>'status'='waiting_user') pending_approval,
+        exists(select 1 from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
+          join allrice_task_questions q on q.run_id=er.run_id and q.pending
+          where er.session_id=s.id and er.owner_id=${personId} and r.state in ('queued','running')) pending_question
+      from allrice_chat_sessions s
+      left join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${vmId}
+        and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
+        and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
+        and n.parent_native_session_id is null
+      join allrice_employee_instances i on i.id=s.employee_instance_id
+      join allrice_employee_versions v on v.id=s.employee_version_id
+      where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
+        and s.employee_instance_id=any(${employeeIds}::uuid[])
+        and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+        ${candidates ? sql`and n.native_session_id=any(${candidates}::text[])` : sql``}
+        ${filterThreadId ? sql`and s.id=${filterThreadId}` : sql``}
+        and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
+        and (
+          n.native_session_id is not null
+          or (
+            exists (
+              select 1 from person_virtual_machines vm
+              where vm.person_id=s.owner_id and vm.organization_id=s.organization_id
+                and vm.vm_id=${vmId} and vm.disk_retained and vm.phase<>'deleted'
+            )
+            and exists (
+              select 1 from allrice_d_entry_employee_sessions prev
+              where prev.thread_id=s.id and prev.vm_id<>${vmId}
+                and prev.organization_id=s.organization_id and prev.workspace_id=s.workspace_id
+                and prev.person_id=s.owner_id and prev.employee_instance_id=s.employee_instance_id
+                and prev.parent_native_session_id is null
+            )
+            and not exists (
+              select 1 from (
+                select prev.vm_id from allrice_d_entry_employee_root_claims prev
+                where prev.thread_id=s.id and prev.vm_id<>${vmId}
+                union
+                select prev.vm_id from allrice_d_entry_employee_sessions prev
+                where prev.thread_id=s.id and prev.vm_id<>${vmId}
+              ) prior
+              where not exists (
+                select 1 from allrice_audit_events e
+                where e.resource_type='person_vm'
+                  and e.action='person_vm.platform.purge-disk.succeeded'
+                  and e.organization_id=s.organization_id
+                  and e.resource_id=prior.vm_id
+                  and e.metadata @> jsonb_build_object('personId', s.owner_id::text)
+                union all
+                select 1 from person_vm_audit a
+                where a.vm_id=prior.vm_id
+                  and a.person_id=s.owner_id
+                  and a.organization_id=s.organization_id
+                  and a.action='delete-disk'
+                  and a.result='succeeded'
+              )
+            )
+          )
+        )
+        and (
+          ${pageCursor?.updatedAt ?? null}::text::timestamptz is null
+          or ((s.pinned_at is not null and s.archived_at is null), s.updated_at, s.id)
+            < (${pageCursor?.pinned ?? false}, ${pageCursor?.updatedAt ?? null}::text::timestamptz, ${pageCursor?.id ?? null}::uuid)
+        )
+      order by (s.pinned_at is not null and s.archived_at is null) desc,s.updated_at desc,s.id desc
+      limit ${pageLimit}`;
+  // Keyset-paginated projection in PG (AGENTS.md D2): bounded page fetch with
+  // exact ordering; when page 1 omits an older selected anchor thread, fetch
+  // that single anchor row directly rather than scanning the entire table.
+  const fetched = await queryRows(
+    threadId,
+    cursor,
+    candidates?.length ?? limit + 1,
+  );
+  const page = candidates ? fetched : fetched.slice(0, limit);
+  const last = page.at(-1);
+  const nextCursor =
+    !candidates && fetched.length > limit && last
+      ? encodeAccountDirectoryCursor(last)
+      : null;
+  if (
+    !candidates &&
+    !cursor &&
+    !threadId &&
+    options.anchorThreadId &&
+    !page.some((row) => row.id === options.anchorThreadId)
+  ) {
+    const [anchor] = await queryRows(options.anchorThreadId, null, 1);
+    if (anchor) page.push(anchor);
+  }
+  const rows = page;
   return {
     sessions: rows.map((row) => ({
       id: row.id,
@@ -566,18 +693,23 @@ async function readAccountDirectorySessions(
           : undefined,
       ...(row.team_session && { teamSession: true }),
     })),
-    roots: rows.map((row) =>
-      DEntryAccountWorkbenchRootSchema.parse({
-        vmId,
-        organizationId,
-        workspaceId,
-        personId,
-        threadId: row.id,
-        employeeInstanceId: row.employee_instance_id,
-        nativeWorkspaceId: row.native_workspace_id,
-        nativeSessionId: row.native_session_id,
-      }),
+    roots: rows.flatMap((row) =>
+      row.native_session_id && row.native_workspace_id
+        ? [
+            DEntryAccountWorkbenchRootSchema.parse({
+              vmId,
+              organizationId,
+              workspaceId,
+              personId,
+              threadId: row.id,
+              employeeInstanceId: row.employee_instance_id,
+              nativeWorkspaceId: row.native_workspace_id,
+              nativeSessionId: row.native_session_id,
+            }),
+          ]
+        : [],
     ),
+    nextCursor,
   };
 }
 
@@ -702,6 +834,15 @@ export async function readDEntryEmployeeDirectoryProjection(
           { ...identity, threadId },
           UuidSchema.parse(options.accountVmId),
           employeeIds,
+          {
+            nativeSessionIds: options.nativeSessionIds,
+            cursor: options.cursor,
+            limit: options.limit,
+            anchorThreadId:
+              options.cursor === undefined && options.limit === undefined
+                ? (options.anchorThreadId ?? identity.threadId)
+                : null,
+          },
         )
       : undefined;
     const sessions =
@@ -715,18 +856,28 @@ export async function readDEntryEmployeeDirectoryProjection(
       ));
     if (
       identity.threadId &&
-      !sessions.some(
+      options.nativeSessionIds === undefined &&
+      options.cursor === undefined &&
+      options.limit === undefined &&
+      (!sessions.some(
         (thread) =>
           thread.id === identity.threadId &&
           (thread.employeeInstanceId ?? thread.employeeAssignmentId) ===
             identity.employeeInstanceId,
-      )
+      ) ||
+        (account &&
+          !account.roots.some(
+            (root) =>
+              root.threadId === identity.threadId &&
+              root.employeeInstanceId === identity.employeeInstanceId,
+          )))
     )
       throw new DataAccessError('not_found');
     return {
       employees,
       sessions,
       roots: account?.roots ?? [],
+      nextCursor: account?.nextCursor ?? null,
       revision: policy.revision,
     };
   };
@@ -759,5 +910,10 @@ export async function readDEntryEmployeeDirectoryProjection(
       }),
     },
     roots: result.roots,
+    ...(options.cursor !== undefined ||
+    options.limit !== undefined ||
+    result.nextCursor !== null
+      ? { nextCursor: result.nextCursor }
+      : {}),
   };
 }

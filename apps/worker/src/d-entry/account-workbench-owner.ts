@@ -92,7 +92,10 @@ type NativeCarrier = Pick<
       selection: DEntryAccountWorkbenchRoot,
       directoryRevision?: number,
     ): void;
-    didPublishDirectory?(directory: DEntryAccountDirectory): void;
+    didPublishDirectory?(
+      directory: DEntryAccountDirectory,
+      cursor?: string,
+    ): void;
     task: Pick<ReturnType<typeof createAccountTaskRuntime>, 'prompt'> &
       Partial<Pick<ReturnType<typeof createAccountTaskRuntime>, 'steerQueued'>>;
     close(): Promise<void>;
@@ -201,19 +204,28 @@ export function createStageAAccountWorkbenchOwner(input: {
   runtime: Omit<WorkbenchRuntime, 'checkWorkbenchRoute'> &
     Partial<Pick<WorkbenchRuntime, 'checkWorkbenchRoute'>>;
   openCarrier: OpenAccountNativeCarrier;
+  admitAttempt?: (
+    context: RequestContext,
+    signal: AbortSignal,
+    attempt: object,
+    identity?: DEntryIdentity,
+  ) => Promise<void>;
   startVm?: (
     context: RequestContext,
     identity: DEntryIdentity,
     signal: AbortSignal,
+    attempt?: object,
   ) => Promise<unknown>;
   startFirstVm?: (
     context: RequestContext,
     signal: AbortSignal,
+    attempt?: object,
   ) => Promise<unknown>;
   resumeRunningVm?: (
     context: RequestContext,
     signal: AbortSignal,
     identity?: DEntryIdentity,
+    attempt?: object,
   ) => Promise<boolean>;
   lifetime: AbortSignal;
   reconnectGraceMs?: number;
@@ -293,6 +305,7 @@ export function createStageAAccountWorkbenchOwner(input: {
     signal: AbortSignal,
     current: () => Promise<T>,
     identity?: DEntryIdentity,
+    openAttempt?: object,
   ) {
     try {
       return await current();
@@ -306,7 +319,15 @@ export function createStageAAccountWorkbenchOwner(input: {
         [signal],
         async (attempt) => {
           try {
-            if (!(await resume.call(input, context, attempt, identity)))
+            if (
+              !(await resume.call(
+                input,
+                context,
+                attempt,
+                identity,
+                openAttempt,
+              ))
+            )
               throw error;
           } finally {
             attempt.throwIfAborted();
@@ -492,21 +513,13 @@ export function createStageAAccountWorkbenchOwner(input: {
       }
       if (currentPrior && currentPrior.expires > Date.now()) {
         if (currentPrior.ready) {
-          const current = fields.retry
-            ? await firstHost(context, caller).catch(() => null)
-            : currentPrior.ready;
-          const physical = current
-            ? null
-            : await runtime.service.read(context, caller).catch(() => null);
+          const current = await firstHost(context, caller).catch(() => null);
           caller.throwIfAborted();
           if (setups.get(key) !== currentPrior) return { state: 'preparing' };
           if (
-            current
-              ? sameDEntryAccountHost(current.host, currentPrior.ready.host) &&
-                current.jobId === currentPrior.ready.jobId
-              : !physical ||
-                physical.phase === 'running' ||
-                physical.phase === 'starting'
+            current &&
+            sameDEntryAccountHost(current.host, currentPrior.ready.host) &&
+            current.jobId === currentPrior.ready.jobId
           ) {
             currentPrior.logins.add(login);
             return { state: 'ready', proofId: currentPrior.proofId };
@@ -534,6 +547,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         wait: waitSignal.wait,
       };
       const { settle } = waitSignal;
+      if (input.admitAttempt) {
+        await input.admitAttempt(context, caller, attempt);
+        caller.throwIfAborted();
+        if (setups.get(key)?.state === 'preparing')
+          return { state: 'preparing' };
+      }
       setups.set(key, attempt);
       const task = (async () => {
         let timingScope:
@@ -551,8 +570,12 @@ export function createStageAAccountWorkbenchOwner(input: {
             const { host, jobId } = await timingScope.run(() =>
               startWhenAdmitted(
                 (active) =>
-                  readyOrResume(context, active, () =>
-                    firstHost(context, active),
+                  readyOrResume(
+                    context,
+                    active,
+                    () => firstHost(context, active),
+                    undefined,
+                    attempt,
                   ),
                 async (boot) => {
                   failedPhase = 'start';
@@ -562,7 +585,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                       PERSON_VM_DISJOINT_START_PHASES,
                     );
                   try {
-                    await start(context, boot);
+                    await start(context, boot, attempt);
                   } finally {
                     const disjointDelta =
                       readActivePersonVmStartupTimingTotal(
@@ -661,6 +684,8 @@ export function createStageAAccountWorkbenchOwner(input: {
             await readIdentity();
             caller.throwIfAborted();
           }
+          if (preparations.get(key)?.state === 'failed')
+            preparations.delete(key);
           return { state: 'ready' };
         } catch (error) {
           caller.throwIfAborted();
@@ -704,6 +729,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         wait: waitSignal.wait,
       };
       const { settle } = waitSignal;
+      if (input.admitAttempt) {
+        await input.admitAttempt(context, caller, attempt, identity);
+        caller.throwIfAborted();
+        if (preparations.get(key)?.state === 'preparing')
+          return { state: 'preparing' };
+      }
       preparations.set(key, attempt);
       const start = input.startVm;
       // The admitted tenant and login travel to the Worker owner. The HTTP
@@ -729,12 +760,13 @@ export function createStageAAccountWorkbenchOwner(input: {
                     active,
                     () => readyHost(context, active),
                     identity,
+                    attempt,
                   );
                 },
                 (boot) => {
                   failedPhase = 'start';
                   return start
-                    ? start(context, identity, boot)
+                    ? start(context, identity, boot, attempt)
                     : runtime.service.start(context, boot);
                 },
                 timing,
@@ -1031,8 +1063,13 @@ export function createStageAAccountWorkbenchOwner(input: {
       let selectionOrder = 0;
       let activeSelection: DEntrySelectionInput = initial;
       let activeRoot = root;
-      async function directory(next: RequestContext, signal: AbortSignal) {
-        const mark = ++revision;
+      async function directory(
+        next: RequestContext,
+        signal: AbortSignal,
+        query?: { cursor?: string; nativeSessionIds?: readonly string[] },
+      ) {
+        // Only a fresh first page supersedes a directory / selection.
+        const mark = query ? revision : ++revision;
         if (runtime.checkWorkbenchRoute) {
           let result:
             Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
@@ -1042,7 +1079,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               activeSelection,
               binding.vmId,
               active,
-              { allowArchivedAnchor: true, transaction: tx },
+              { ...query, allowArchivedAnchor: true, transaction: tx },
             );
           });
           if (!result) throw denied();
@@ -1054,7 +1091,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           activeSelection,
           binding.vmId,
           signal,
-          { allowArchivedAnchor: true },
+          { ...query, allowArchivedAnchor: true },
         );
         await assertCurrent(next, signal);
         return { revision: mark, ...result };
@@ -1226,10 +1263,12 @@ export function createStageAAccountWorkbenchOwner(input: {
           }),
           retire,
           assertCurrent,
-          async directory(next, signal) {
-            const snapshot = await directory(next, signal);
+          async directory(next, signal, query) {
+            const snapshot = await directory(next, signal, query);
             signal.throwIfAborted();
-            carrier.didPublishDirectory?.(snapshot);
+            if (!query) carrier.didPublishDirectory?.(snapshot);
+            else if (query.cursor)
+              carrier.didPublishDirectory?.(snapshot, query.cursor);
             return snapshot;
           },
           async select(

@@ -40,7 +40,8 @@ export function createAccountDirectory(
   let roots: LiveRoot[] = [];
   let revision = -1;
 
-  function publish(directory: AccountDirectory) {
+  let nextCursor: string | null | undefined;
+  function publish(directory: AccountDirectory, cursor?: string) {
     signal.throwIfAborted();
     if (
       directory.workspace.organizationId !== organizationId ||
@@ -55,27 +56,52 @@ export function createAccountDirectory(
       )
     )
       throw Error('Account directory authority changed');
-    if (directory.revision < revision) return false;
-    if (directory.revision === revision) return true;
     const workspace: AccountWorkbenchDirectory['workspace'] = {
       ...directory.workspace,
       canAdminister: false,
       employeeProfiles: [],
       sessionModels: [],
     };
-    const next = directory.roots.map((target) => {
-      const existing = roots.find((prior) =>
-        sameAccountWorkbenchRoot(prior.target, target),
+    let targets = directory.roots;
+    if (cursor) {
+      // A page extends only the exact active snapshot. A later WS refresh
+      // revokes the old cursor even when it happens to have the same value.
+      if (directory.revision !== revision || cursor !== nextCursor || !snapshot)
+        return false;
+      const sessions = new Map(
+        snapshot.workspace.sessions.map((row) => [row.id, row]),
       );
-      if (existing) return existing;
+      const combined = new Map(
+        roots.map((root) => [root.target.threadId, root.target]),
+      );
+      for (const row of directory.workspace.sessions) {
+        // The selected anchor may already have been delivered with page one.
+        sessions.delete(row.id);
+        sessions.set(row.id, row);
+        combined.delete(row.id);
+      }
+      for (const root of directory.roots) combined.set(root.threadId, root);
+      workspace.sessions = [...sessions.values()];
+      targets = [...combined.values()];
+    } else {
+      if (directory.revision < revision) return false;
+      if (directory.revision === revision) return true;
+    }
+    const byThread = new Map(roots.map((root) => [root.target.threadId, root]));
+    const next = targets.map((target) => {
+      const existing = byThread.get(target.threadId);
+      if (existing && sameAccountWorkbenchRoot(existing.target, target)) {
+        byThread.delete(target.threadId);
+        return existing;
+      }
       const controller = new AbortController();
       return { target, controller, signal: controller.signal };
     });
-    const removed = roots.filter((prior) => !next.includes(prior));
     revision = directory.revision;
+    nextCursor = directory.nextCursor;
     roots = next;
     snapshot = { workspace, roots };
-    for (const root of removed) root.controller.abort();
+    for (const root of byThread.values()) root.controller.abort();
     listeners.forEach((listener) => listener());
     return true;
   }
@@ -99,6 +125,7 @@ export function createAccountDirectory(
       return selection.workspaceId === workspaceId;
     },
     getDirectory: () => snapshot,
+    getCursor: () => snapshot && nextCursor,
     subscribeDirectory(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);

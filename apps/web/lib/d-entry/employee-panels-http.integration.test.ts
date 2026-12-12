@@ -2041,12 +2041,18 @@ suite(
           );
           await f.db.begin(async (tx) => {
             const pinned = { ...session, ...native };
+            await tx`insert into person_virtual_machines
+              (person_id,organization_id,vm_id,instance_id,lease_epoch,phase,disk_tier,disk_retained,native_created,egress_receipt,verified_web_slot_capacity)
+              values (${pinned.personId},${pinned.organizationId},${pinned.vmId},${randomUUID()},1,'running','warm',true,true,'{}'::jsonb,20)
+              on conflict (person_id) do nothing`;
             const claimed = await claimDEntryEmployeeSessionRoot(tx, pinned, {
               ...pinned.preset,
               instructions: 'Isolated authored Skill history fixture',
             });
             expect(claimed).not.toBeNull();
             await pinDEntryEmployeeSession(tx, pinned);
+            await tx`delete from person_virtual_machines
+              where person_id=${pinned.personId} and vm_id=${pinned.vmId}`;
           });
           const editor = (page: Page) =>
             page.locator(

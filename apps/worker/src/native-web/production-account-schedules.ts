@@ -102,7 +102,10 @@ export async function readProductionAccountSchedule(
     host: DEntryAccountHostKey;
     owner: Pick<NativeWebOwner, 'runSchedule'>;
     context: RequestContext;
-    directory(signal: AbortSignal): Promise<Directory>;
+    directory(
+      signal: AbortSignal,
+      nativeSessionIds: readonly string[],
+    ): Promise<Directory>;
     assertCurrent(signal: AbortSignal): Promise<void>;
   },
   endpoint: NativeScheduleAction,
@@ -122,7 +125,13 @@ export async function readProductionAccountSchedule(
       signal,
     );
     if (!result.ok) return { result };
-    const visible = await directory(signal);
+    const catalog = TYPERT_REMOTE.methods[endpoint].result
+      .create()
+      .parse(result.value);
+    const visible = await directory(
+      signal,
+      catalog.map(({ sessionId }) => sessionId),
+    );
     const { workspace } = visible;
     const known = new Map(
       visible.roots.map((root) => [root.nativeSessionId, root]),
@@ -130,9 +139,6 @@ export async function readProductionAccountSchedule(
     const titles = new Map(
       workspace.sessions.map(({ id, title }) => [id, title]),
     );
-    const catalog = TYPERT_REMOTE.methods[endpoint].result
-      .create()
-      .parse(result.value);
     const filtered = catalog.filter(({ sessionId }) => known.has(sessionId));
     await assertCurrent(signal);
     return {

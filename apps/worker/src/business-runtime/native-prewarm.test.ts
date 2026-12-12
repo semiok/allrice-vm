@@ -2669,3 +2669,39 @@ it('plans the next epoch before asking an old running binding for editor proof',
     await assembly.close();
   }
 });
+
+it('forwards lease transaction from assertAuthority to readCoordination without borrowing another connection', async () => {
+  const f = fixture(true);
+  const { context, identity } = f.base;
+  const active = signal();
+  const fakeTx = { leaseTx: true } as unknown as Parameters<
+    NonNullable<
+      NonNullable<
+        Parameters<typeof f.prewarmCurrent>[2]['target']
+      >['assertAuthority']
+    >
+  >[1];
+  const origWithLease = f.h.store.withLease.bind(f.h.store);
+  vi.spyOn(f.h.store, 'withLease').mockImplementation((personId, opts, work) =>
+    origWithLease(personId, opts, (lease) =>
+      work({
+        ...lease,
+        withTransaction: (fn) => fn(fakeTx as never),
+      }),
+    ),
+  );
+  const plan = await f.assembly.port.prepare!(context, identity, active);
+  await f.assembly.port.prewarm(
+    context,
+    identity,
+    'page',
+    active,
+    active,
+    plan,
+  );
+  expect(f.readCoordination).toHaveBeenCalledWith(
+    identity,
+    context.sessionId,
+    fakeTx,
+  );
+});

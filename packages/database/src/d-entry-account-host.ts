@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import { stageDEntryTaskWake } from './d-entry-task-queue/wakeups.ts';
+import {
+  dEntryTaskWakeChannel,
+  stageDEntryTaskWake,
+} from './d-entry-task-queue/wakeups.ts';
 import {
   PlatformPersonVmPolicySchema,
   sameDEntryAccountHost,
@@ -27,6 +30,7 @@ import {
 } from './core/client.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
 import {
+  hasUnfinishedDEntryA2Writes,
   recordLockedDEntryA2ScheduleWrite,
   settleDEntryA2WritesAfterVmStop,
 } from './d-entry-a2-write-revocation.ts';
@@ -172,8 +176,27 @@ function terminalVmStopAudit(sql: ISql, key: DEntryAccountHostKey) {
   return sql`select request_id from person_vm_audit
     where vm_id=${key.vmId} and person_id=${key.personId} and organization_id=${key.organizationId}
       and lease_epoch=${key.leaseEpoch} and result='succeeded'
-      and action in ('stop','stop.upgrade','stop.owner-joined','capacity.release')
+      and action in ('stop','stop.upgrade','stop.owner-joined','capacity.release','delete')
     order by id desc limit 1`;
+}
+
+function completedVmPurgeAudit(sql: ISql, key: DEntryAccountHostKey) {
+  return sql`coalesce(
+    (select coalesce(e.request_id,e.id)
+      from allrice_audit_events e
+      where e.resource_type='person_vm'
+        and e.action='person_vm.platform.purge-disk.succeeded'
+        and e.organization_id=${key.organizationId}
+        and e.resource_id=${key.vmId}
+        and e.metadata @> ${sql.json({ personId: key.personId })}
+      order by e.occurred_at desc,e.id desc limit 1),
+    (select a.request_id
+      from person_vm_audit a
+      where a.vm_id=${key.vmId} and a.person_id=${key.personId}
+        and a.organization_id=${key.organizationId}
+        and a.action='delete-disk' and a.result='succeeded'
+      order by a.id desc limit 1)
+  )`;
 }
 
 function predecessorRecovery(sql: ISql, key: DEntryAccountHostKey) {
@@ -767,22 +790,30 @@ async function recordJoinedGoalHost(
   receiptId: string,
 ) {
   const { generation, vmId, instanceId, leaseEpoch } = key;
-  const retired = await tx<{ id: string }[]>`update allrice_d_entry_task_queue
-    set input=input || ${tx.json({ retired: { generation, vmId, instanceId, leaseEpoch, kind, jobId, receiptId } })},
-      updated_at=clock_timestamp()
+  await tx`with locked as (
+    select id from allrice_d_entry_task_queue
     where person_id=${key.personId} and organization_id=${key.organizationId}
       and vm_id=${vmId} and claim_generation=${generation}
       and claim_instance_id=${instanceId} and claim_epoch=${leaseEpoch}
       and source='goal' and state in ('reserved','dispatching','running','recovering','uncertain')
       and (not (input ? 'retired') or
         input->'retired'=${tx.json({ generation, vmId, instanceId, leaseEpoch, receiptId })})
-    returning id`;
-  for (const { id } of retired)
-    await stageDEntryTaskWake(tx, {
-      personId: key.personId,
-      kind: 'goal',
-      taskId: id,
-    });
+    order by position, id
+    for update
+  ),
+  retired as (
+    update allrice_d_entry_task_queue q
+    set input=q.input || ${tx.json({ retired: { generation, vmId, instanceId, leaseEpoch, kind, jobId, receiptId } })},
+      updated_at=clock_timestamp()
+    from locked
+    where q.id=locked.id
+    returning q.id
+  )
+  select pg_notify(
+    ${dEntryTaskWakeChannel},
+    json_build_object('personId', ${key.personId}::text, 'kind', 'goal', 'taskId', id::text)::text
+  )
+  from retired`;
 }
 
 export function createDEntryAccountHostStore(
@@ -818,6 +849,9 @@ export function createDEntryAccountHostStore(
           : read(sql));
       return row ? hostRecord(row) : null;
     },
+    hasUnfinishedWrites(vm: DEntryAccountVm, transaction?: TransactionSql) {
+      return hasUnfinishedDEntryA2Writes(vm, transaction ?? sql);
+    },
     async reserve(vm: DEntryAccountVm) {
       const key = { ...vm, generation: randomUUID() };
       return sql.begin(async (tx) => {
@@ -836,6 +870,23 @@ export function createDEntryAccountHostStore(
             generation=excluded.generation,phase='starting',job_id=null,
             last_activity_at=excluded.last_activity_at,stop_reason=null,stop_id=null,stop_freeze_owner=null,stop_dispatched=false,stop_receipt=null
           where allrice_d_entry_account_hosts.phase='stopped'
+            and (
+              (
+                allrice_d_entry_account_hosts.organization_id=excluded.organization_id
+                and allrice_d_entry_account_hosts.vm_id=excluded.vm_id
+                and allrice_d_entry_account_hosts.instance_id=excluded.instance_id
+                and allrice_d_entry_account_hosts.lease_epoch=excluded.lease_epoch
+              )
+              or not exists (
+                select 1 from allrice_d_entry_a2_write_operations w
+                where w.organization_id=allrice_d_entry_account_hosts.organization_id
+                  and w.person_id=allrice_d_entry_account_hosts.person_id
+                  and w.vm_id=allrice_d_entry_account_hosts.vm_id
+                  and w.instance_id=allrice_d_entry_account_hosts.instance_id
+                  and w.lease_epoch=allrice_d_entry_account_hosts.lease_epoch
+                  and w.finished_at is null
+              )
+            )
           returning *`;
         if (row) return { kind: 'launch', record: hostRecord(row) } as const;
         const current = await lockHost(tx, vm.personId);
@@ -1192,19 +1243,35 @@ export function createDEntryAccountHostStore(
     async readPhysicalStop(key: DEntryAccountHostKey) {
       const [row] = await sql<{ receipt_id: string | null }[]>`
         select case
-          when vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}
+          when vm.vm_id=${key.vmId} and vm.instance_id=${key.instanceId}
+            and vm.lease_epoch=${key.leaseEpoch}
             and vm.phase in ('stopped','cold') and vm.stopped_at is not null
             and vm.egress_receipt is null
           then coalesce(host.stop_id,host.generation)
-          when vm.lease_epoch>${key.leaseEpoch}
+          when vm.vm_id<>${key.vmId} and vm.lease_epoch>=${key.leaseEpoch}
+          then ${completedVmPurgeAudit(sql, key)}
+          when vm.vm_id=${key.vmId} and vm.phase='deleted'
+            and vm.egress_receipt is null and not vm.disk_retained
+            and vm.lease_epoch>=${key.leaseEpoch}
+            and (
+              (vm.instance_id is null and not vm.native_created)
+              or (vm.instance_id=${key.instanceId} and vm.stopped_at is not null)
+            )
+          then coalesce((${terminalVmStopAudit(sql, key)}), ${completedVmPurgeAudit(sql, key)})
+          when vm.vm_id=${key.vmId} and vm.lease_epoch>${key.leaseEpoch}
             and vm.instance_id is distinct from ${key.instanceId}::uuid
+          then (${terminalVmStopAudit(sql, key)})
+          when vm.vm_id=${key.vmId} and vm.phase='deleted'
+            and vm.egress_receipt is null and vm.disk_retained
+            and vm.lease_epoch=${key.leaseEpoch}
+            and vm.instance_id=${key.instanceId} and vm.stopped_at is not null
           then (${terminalVmStopAudit(sql, key)})
           else null
         end as receipt_id
         from person_virtual_machines vm
-        join allrice_d_entry_account_hosts host using (person_id,organization_id,vm_id)
+        join allrice_d_entry_account_hosts host using (person_id,organization_id)
         where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
-          and vm.vm_id=${key.vmId} and host.generation=${key.generation}
+          and host.vm_id=${key.vmId} and host.generation=${key.generation}
           and host.instance_id=${key.instanceId} and host.lease_epoch=${key.leaseEpoch}`;
       return row?.receipt_id
         ? ({
@@ -1283,20 +1350,40 @@ export function createDEntryAccountHostStore(
                 exact: boolean;
                 terminal: boolean;
                 advanced: boolean;
+                purged: boolean;
+                retained_deleted: boolean;
+                replaced: boolean;
               }
             | undefined;
           if (proof.kind === 'vm-stopped') {
             [physical] = await tx<NonNullable<typeof physical>[]>`select
-                (vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}) as exact,
+                (vm.vm_id=${key.vmId} and vm.instance_id=${key.instanceId} and vm.lease_epoch=${key.leaseEpoch}) as exact,
                 (vm.phase in ('stopped','cold') and vm.stopped_at is not null
                   and vm.egress_receipt is null) as terminal,
-                (vm.lease_epoch>${key.leaseEpoch} and vm.instance_id is distinct from ${key.instanceId}::uuid) as advanced
+                (vm.vm_id=${key.vmId} and vm.lease_epoch>${key.leaseEpoch}
+                  and vm.instance_id is distinct from ${key.instanceId}::uuid) as advanced,
+                (vm.vm_id=${key.vmId} and vm.phase='deleted' and vm.egress_receipt is null
+                  and not vm.disk_retained and vm.lease_epoch>=${key.leaseEpoch}
+                  and (
+                    (vm.instance_id is null and not vm.native_created)
+                    or (vm.instance_id=${key.instanceId} and vm.stopped_at is not null)
+                  )) as purged,
+                (vm.vm_id=${key.vmId} and vm.phase='deleted' and vm.egress_receipt is null
+                  and vm.disk_retained and vm.lease_epoch=${key.leaseEpoch}
+                  and vm.instance_id=${key.instanceId} and vm.stopped_at is not null) as retained_deleted,
+                (vm.vm_id<>${key.vmId} and vm.lease_epoch>=${key.leaseEpoch}) as replaced
               from person_virtual_machines vm
               where vm.person_id=${key.personId} and vm.organization_id=${key.organizationId}
-                and vm.vm_id=${key.vmId} for share of vm`;
+              for share of vm`;
             if (
               !physical ||
-              !((physical.exact && physical.terminal) || physical.advanced)
+              !(
+                (physical.exact && physical.terminal) ||
+                physical.advanced ||
+                physical.purged ||
+                physical.retained_deleted ||
+                physical.replaced
+              )
             )
               return false;
           }
@@ -1310,22 +1397,30 @@ export function createDEntryAccountHostStore(
             (row.stopReason === 'idle' && proof.kind !== 'vm-stopped')
           )
             return false;
-          if (
-            proof.kind === 'vm-stopped' &&
-            physical &&
-            ((physical.exact && physical.terminal) || physical.advanced)
-          ) {
-            // Starting another native instance advances the epoch. The exact old
-            // A3 key binds its instance, while the append-only terminal audit
-            // preserves the old cleanup commit after the physical row advances.
-            const [audit] = await tx<{ request_id: string }[]>`
-              ${terminalVmStopAudit(tx, key)}`;
-            if (physical.advanced && audit?.request_id !== proof.receiptId)
+          if (proof.kind === 'vm-stopped' && physical) {
+            // Starting another native instance advances the epoch, and a
+            // completed platform purge permanently destroys the prior VM. The
+            // exact old A3 key binds its instance, while append-only terminal
+            // audits preserve the old cleanup commit after the physical row moves.
+            const [audit] = physical.replaced
+              ? await tx<{ request_id: string | null }[]>`
+                  select ${completedVmPurgeAudit(tx, key)} as request_id`
+              : physical.purged
+                ? await tx<{ request_id: string | null }[]>`
+                    select coalesce((${terminalVmStopAudit(tx, key)}), ${completedVmPurgeAudit(tx, key)}) as request_id`
+                : await tx<{ request_id: string | null }[]>`
+                    ${terminalVmStopAudit(tx, key)}`;
+            const auditReceipt = audit?.request_id ?? null;
+            if (
+              !(physical.exact && physical.terminal) &&
+              auditReceipt !== proof.receiptId
+            )
               return false;
-            if (audit) {
-              const receiptId = physical.exact
-                ? proof.receiptId
-                : audit.request_id;
+            if (auditReceipt) {
+              const receiptId =
+                physical.exact && physical.terminal
+                  ? proof.receiptId
+                  : auditReceipt;
               await settleDEntryA2WritesAfterVmStop(tx, key, receiptId);
               await recordJoinedGoalHost(
                 tx,

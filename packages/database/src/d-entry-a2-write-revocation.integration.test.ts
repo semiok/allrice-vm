@@ -18,6 +18,10 @@ import {
 import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
 import {
+  dEntryTaskWakeChannel,
+  type DEntryTaskWake,
+} from './d-entry-task-queue/wakeups.ts';
+import {
   DEntryAccountModelPolicyBusy,
   readDEntryAccountModelPool,
 } from './d-entry-account-model-selection.ts';
@@ -46,7 +50,10 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
-    fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    fixture = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+      ownDatabase: true,
+    });
     vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
   }, 120_000);
 
@@ -1037,4 +1044,276 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       { job_id: jobId, completion_kind: 'vm-stopped', stop_receipt: receiptId },
     ]);
   }, 30_000);
+
+  it('settles open A2 writes and retires 0/1/5 Goals with O(1) wire SQL, legacy delete-disk proof, and deterministic Goal lock order', async () => {
+    const wireCounts: number[] = [];
+    for (const goalCount of [0, 1, 5] as const) {
+      const { db, f, host, jobId, login, employeeSession } = await setup();
+      const a = await employeeSession(`Goal O(1) ${goalCount}`);
+      const opId = randomUUID();
+      await a.start(opId);
+
+      // Seed active Goals claimed by this Host generation (distinct sessions per Goal).
+      await db`insert into allrice_d_entry_task_quotas (person_id, active_limit, next_position)
+        values (${host.personId}, 8, ${goalCount})
+        on conflict (person_id) do update set next_position=excluded.next_position`;
+      const goalIds: string[] = [];
+      for (let i = 0; i < goalCount; i++) {
+        const goalSession =
+          i === 0 ? a : await employeeSession(`Goal O(1) ${goalCount}-${i}`);
+        const goalId = randomUUID();
+        goalIds.push(goalId);
+        await db`insert into allrice_d_entry_task_queue
+          (id,position,dispatch_position,person_id,organization_id,workspace_id,
+           employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,
+           login_session_id,input,state,claim_id,claim_instance_id,claim_epoch,claim_generation)
+          values (${goalId},${i + 1},${i + 1},${host.personId},${f.org},${f.workspace},
+            ${goalSession.binding.employeeInstanceId},${goalSession.binding.threadId},${host.vmId},${goalSession.binding.nativeSessionId},'goal',${randomUUID()},
+            ${login.id},${db.json({ prompt: `goal-${i}` })},'reserved',${randomUUID()},
+            ${host.instanceId},${host.leaseEpoch},${host.generation})`;
+      }
+
+      const received: DEntryTaskWake[] = [];
+      const listener = await db.listen(dEntryTaskWakeChannel, (payload) => {
+        const parsed = JSON.parse(payload) as DEntryTaskWake;
+        if (parsed.personId === host.personId && parsed.kind === 'goal')
+          received.push(parsed);
+      });
+      const measuredDb = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 5_000,
+        statementTimeoutMs: 10_000,
+      });
+      let wireStatements = 0;
+      const connections = new Set<number>();
+      measuredDb.options.debug = (connection) => {
+        wireStatements += 1;
+        connections.add(connection);
+      };
+      try {
+        const store = createDEntryAccountHostStore(measuredDb);
+        // Count wire-level PG statements across the FULL job-joined -> purge -> readPhysicalStop -> confirmStopped path.
+        expect(
+          await store.confirmStopped({
+            kind: 'job-joined',
+            host,
+            jobId,
+            receiptId: randomUUID(),
+          }),
+        ).toBe(true);
+        expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+        // P1-4: Even though Host is now 'stopped', a replacement physical VM CANNOT overwrite
+        // the old Host generation in reserve() while unfinished A2 writes remain open.
+        const replacementVm = {
+          organizationId: host.organizationId,
+          personId: host.personId,
+          vmId: randomUUID(),
+          instanceId: randomUUID(),
+          leaseEpoch: host.leaseEpoch + 1,
+        };
+        await db`update person_virtual_machines
+          set vm_id=${replacementVm.vmId}, instance_id=${replacementVm.instanceId},
+            lease_epoch=${replacementVm.leaseEpoch}, phase='running', disk_retained=true,
+            native_created=true, egress_receipt='{}'::jsonb, stopped_at=null
+          where person_id=${host.personId}`;
+        const blockedReserve =
+          await createDEntryAccountHostStore(db).reserve(replacementVm);
+        expect(blockedReserve.kind).toBe('existing');
+        expect(blockedReserve.record.key).toEqual(host);
+        expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+        // Restore deleted predecessor VM + purge-disk audit so confirmStopped settles open A2 writes.
+        await db`update person_virtual_machines
+          set vm_id=${host.vmId}, lease_epoch=${host.leaseEpoch},
+            phase='deleted', disk_retained=false, native_created=false,
+            instance_id=null, egress_receipt=null, stopped_at=clock_timestamp()
+          where person_id=${host.personId}`;
+        const purgeRequestId = randomUUID();
+        await db`insert into allrice_audit_events
+          (organization_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+          values (${f.org},${f.user},'person_vm.platform.purge-disk.succeeded','person_vm',${host.vmId},
+            'recorded','explicit_platform_vm_deletion',${purgeRequestId},
+            ${db.json({ personId: f.user, vmId: host.vmId, organizationId: f.org })})`;
+        const proof = await store.readPhysicalStop(host);
+        expect(proof).toEqual({
+          kind: 'vm-stopped',
+          host,
+          receiptId: purgeRequestId,
+        });
+        expect(await store.confirmStopped(proof!)).toBe(true);
+        wireCounts.push(wireStatements);
+        expect(connections.size).toBe(1);
+        expect(wireStatements).toBeLessThanOrEqual(24);
+        expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
+        if (goalCount > 0) {
+          await expect
+            .poll(() => received.map((w) => w.taskId).sort(), {
+              timeout: 5_000,
+            })
+            .toEqual([...goalIds].sort());
+        } else {
+          expect(received).toEqual([]);
+        }
+        // After physical stop settles A2 writes, reserve() on the replacement physical VM succeeds.
+        await db`update person_virtual_machines
+          set vm_id=${replacementVm.vmId}, instance_id=${replacementVm.instanceId},
+            lease_epoch=${replacementVm.leaseEpoch}, phase='running', disk_retained=true,
+            native_created=true, egress_receipt='{}'::jsonb, stopped_at=null
+          where person_id=${host.personId}`;
+        const allowedReserve =
+          await createDEntryAccountHostStore(db).reserve(replacementVm);
+        expect(allowedReserve.kind).toBe('launch');
+        expect(allowedReserve.record.key.vmId).toBe(replacementVm.vmId);
+        expect(allowedReserve.record.key.generation).not.toBe(host.generation);
+      } finally {
+        await listener.unlisten();
+        await measuredDb.end({ timeout: 2 });
+      }
+    }
+    // O(1) wire PG statement count regardless of Goal count (0, 1, 5).
+    expect(wireCounts[0]).toBe(wireCounts[1]);
+    expect(wireCounts[1]).toBe(wireCounts[2]);
+
+    // P2-7: Legacy person_vm_audit(action='delete-disk', result='succeeded')-ONLY proof
+    // (no allrice_audit_events row) settles open A2 writes for both tombstone and replaced VM.
+    for (const replaced of [false, true] as const) {
+      const { db, f, host, jobId, employeeSession } = await setup();
+      const a = await employeeSession(`Legacy delete-disk ${replaced}`);
+      await a.start(randomUUID());
+      const store = createDEntryAccountHostStore(db);
+      await store.confirmStopped({
+        kind: 'job-joined',
+        host,
+        jobId,
+        receiptId: randomUUID(),
+      });
+      expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(true);
+      const legacyReqId = randomUUID();
+      await db`insert into person_vm_audit
+        (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+        values (${host.vmId},${host.personId},${f.org},${legacyReqId},'delete-disk','succeeded',${host.leaseEpoch})`;
+      if (replaced) {
+        await db`update person_virtual_machines
+          set vm_id=${randomUUID()}, instance_id=${randomUUID()}, lease_epoch=${host.leaseEpoch + 1},
+            phase='running', disk_retained=true, native_created=true, egress_receipt='{}', lease_owner=null
+          where person_id=${host.personId}`;
+      } else {
+        await db`update person_virtual_machines
+          set phase='deleted', disk_retained=false, egress_receipt=null, stopped_at=clock_timestamp()
+          where person_id=${host.personId}`;
+      }
+      const proof = await store.readPhysicalStop(host);
+      expect(proof).toEqual({
+        kind: 'vm-stopped',
+        host,
+        receiptId: legacyReqId,
+      });
+      expect(await store.confirmStopped(proof!)).toBe(true);
+      expect(await hasUnfinishedDEntryA2Writes(host, db)).toBe(false);
+    }
+
+    // P2-8 / D4.1: Deterministic 2-connection interleaving with 3 Goals proving
+    // recordJoinedGoalHost locks rows strictly in ORDER BY position, id FOR UPDATE.
+    {
+      const { db, f, host, login, employeeSession } = await setup();
+      await db`insert into allrice_d_entry_task_quotas (person_id, active_limit, next_position)
+        values (${host.personId}, 8, 3)
+        on conflict (person_id) do update set next_position=excluded.next_position`;
+      const goalIds: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        const s = await employeeSession(`LockOrder Goal ${i}`);
+        const id = randomUUID();
+        goalIds.push(id);
+        await db`insert into allrice_d_entry_task_queue
+          (id,position,dispatch_position,person_id,organization_id,workspace_id,
+           employee_instance_id,thread_id,vm_id,native_session_id,source,request_id,
+           login_session_id,input,state,claim_id,claim_instance_id,claim_epoch,claim_generation)
+          values (${id},${i + 1},${i + 1},${host.personId},${f.org},${f.workspace},
+            ${s.binding.employeeInstanceId},${s.binding.threadId},${host.vmId},${s.binding.nativeSessionId},'goal',${randomUUID()},
+            ${login.id},${db.json({ prompt: `lock-order-${i}` })},'reserved',${randomUUID()},
+            ${host.instanceId},${host.leaseEpoch},${host.generation})`;
+      }
+      const purgeReqId = randomUUID();
+      await db`update person_virtual_machines
+        set phase='deleted', disk_retained=false, native_created=false,
+          instance_id=null, egress_receipt=null, stopped_at=clock_timestamp()
+        where person_id=${host.personId}`;
+      await db`insert into allrice_audit_events
+        (organization_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+        values (${f.org},${f.user},'person_vm.platform.purge-disk.succeeded','person_vm',${host.vmId},
+          'recorded','explicit_platform_vm_deletion',${purgeReqId},
+          ${db.json({ personId: f.user, vmId: host.vmId, organizationId: f.org })})`;
+
+      const holderDb = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 5_000,
+        statementTimeoutMs: 10_000,
+      });
+      const confirmDb = database.createDedicatedDatabase(db, {
+        max: 1,
+        lockTimeoutMs: 5_000,
+        statementTimeoutMs: 10_000,
+      });
+      let releaseHolder!: () => void;
+      const holderGate = new Promise<void>((resolve) => {
+        releaseHolder = resolve;
+      });
+      let firstLocked!: () => void;
+      const firstReady = new Promise<void>((resolve) => {
+        firstLocked = resolve;
+      });
+      try {
+        const holder = holderDb.begin(async (tx) => {
+          // Lock Goal #1 (position 1) first.
+          await tx`select id from allrice_d_entry_task_queue where id=${goalIds[0]!} for update`;
+          firstLocked();
+          await holderGate;
+          // While confirmStopped waits on Goal #1, lock Goals #2 and #3 NOWAIT:
+          // succeeds ONLY if recordJoinedGoalHost has NOT locked #2/#3 out of order!
+          const rest = await tx<{ id: string }[]>`
+            select id from allrice_d_entry_task_queue
+            where id in (${goalIds[1]!}, ${goalIds[2]!})
+            order by position, id for update nowait`;
+          expect(rest.map((r) => r.id)).toEqual([goalIds[1]!, goalIds[2]!]);
+        });
+        await firstReady;
+        const [confirmPidRow] = await confirmDb<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid`;
+        const confirmPid = confirmPidRow!.pid;
+        let confirmDone = false;
+        const confirmStore = createDEntryAccountHostStore(confirmDb);
+        const proof = await confirmStore.readPhysicalStop(host);
+        const confirming = confirmStore.confirmStopped(proof!).finally(() => {
+          confirmDone = true;
+        });
+        await expect
+          .poll(
+            async () => {
+              const [waiting] = await db`select 1 from pg_stat_activity
+                where pid = ${confirmPid} and wait_event_type = 'Lock'`;
+              return Boolean(waiting);
+            },
+            { timeout: 3_000, interval: 10 },
+          )
+          .toBe(true);
+        expect(confirmDone).toBe(false);
+        releaseHolder();
+        await holder;
+        expect(await confirming).toBe(true);
+        const updated = await db<{ id: string; has_retired: boolean }[]>`
+          select id, (input ? 'retired') as has_retired
+          from allrice_d_entry_task_queue
+          where id = any(${db.array(goalIds)}::uuid[]) order by position`;
+        expect(updated).toEqual(
+          goalIds.map((id) => ({ id, has_retired: true })),
+        );
+      } finally {
+        releaseHolder();
+        await Promise.allSettled([
+          holderDb.end({ timeout: 2 }),
+          confirmDb.end({ timeout: 2 }),
+        ]);
+      }
+    }
+  }, 45_000);
 });

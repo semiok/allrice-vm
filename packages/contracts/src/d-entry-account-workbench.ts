@@ -88,6 +88,7 @@ export const accountDirectorySchema = z.strictObject({
     ),
   }),
   roots: z.array(DEntryAccountWorkbenchRootSchema),
+  nextCursor: z.string().min(1).nullable().optional(),
 });
 
 export const accountBootstrapSchema = z.strictObject({
@@ -236,9 +237,11 @@ export const accountRpcSchema = z
     );
   });
 
-export const accountStatusSchema = accountSocketQuerySchema.omit({
-  organizationId: true,
-});
+export const accountStatusSchema = accountSocketQuerySchema
+  .omit({
+    organizationId: true,
+  })
+  .extend({ cursor: z.string().min(1).optional() });
 
 export const accountSessionChangeSchema =
   DEntrySessionChangeRequestSchema.extend({

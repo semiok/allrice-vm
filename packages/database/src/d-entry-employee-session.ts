@@ -86,9 +86,9 @@ export async function readDEntryEmployeeSessionOrigin(
 }
 
 /** Trusted Host lookup that resolves both the session origin and its immutable
- * thread root in one O(1) indexed query. Migration 0262 enforces immutability,
- * single-root-per-thread (one_root unique index), and composite self-FK equality
- * on (vm_id, thread_id, native_workspace_id, preset_id). */
+ * thread root in one O(1) indexed query. Migrations 0262/0283 enforce
+ * immutability, single-root-per-(thread,vm) (one_root unique index), and
+ * composite self-FK equality on (vm_id, thread_id, native_workspace_id, preset_id). */
 export async function readDEntryEmployeeSessionOriginWithRoot(
   address: DEntryEmployeeSessionAddress,
   sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
@@ -328,13 +328,80 @@ async function claimEmployeeSessionRoot(
       and employee_version_id=${employeeVersionId}
       and instructions=${instructions}`;
   if (!material) return deny();
+  // The 0283 BEFORE INSERT guard takes the thread SHARE lock, then
+  // the advisory lock, after this VM lock (also for direct SQL writers).
   const operationId = delegatedOperationId ?? randomUUID();
-  const [claim] = await tx`insert into allrice_d_entry_employee_root_claims
-    (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
-    values (${target.threadId},${operationId},${target.vmId},${target.nativeWorkspaceId},${agentPreset})
-    on conflict (thread_id) do nothing returning thread_id`;
+  const [claim] = await tx`
+    with vm_lock as materialized (
+      select vm.vm_id, vm.phase, vm.disk_retained
+      from person_virtual_machines vm
+      where vm.person_id=${target.personId}
+        and vm.organization_id=${target.organizationId}
+      for share of vm
+    ),
+    guard as materialized (
+      select coalesce(bool_or(
+          vm_lock.vm_id=${target.vmId}
+            and vm_lock.disk_retained
+            and vm_lock.phase<>'deleted'
+        ), false) as vm_active
+      from vm_lock
+    ),
+    prior as materialized (
+      select prev.vm_id from guard
+      join allrice_d_entry_employee_root_claims prev
+        on prev.thread_id=${target.threadId} and prev.vm_id<>${target.vmId}
+      union
+      select prev.vm_id from guard
+      join allrice_d_entry_employee_sessions prev
+        on prev.thread_id=${target.threadId} and prev.vm_id<>${target.vmId}
+    )
+    insert into allrice_d_entry_employee_root_claims
+      (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+    select ${target.threadId},${operationId},${target.vmId},${target.nativeWorkspaceId},${agentPreset}
+    from guard
+    where guard.vm_active
+      and not exists (
+        select 1 from allrice_audit_events e
+        where e.resource_type='person_vm'
+          and e.action='person_vm.platform.purge-disk.succeeded'
+          and e.organization_id=${target.organizationId}
+          and e.resource_id=${target.vmId}
+          and e.metadata @> ${tx.json({ personId: target.personId })}
+        union all
+        select 1 from person_vm_audit a
+        where a.vm_id=${target.vmId}
+          and a.person_id=${target.personId}
+          and a.organization_id=${target.organizationId}
+          and a.action='delete-disk'
+          and a.result='succeeded'
+      ) and (
+        not exists (select 1 from prior)
+        or not exists (
+          select 1 from prior p
+          where not exists (
+            select 1 from allrice_audit_events e
+            where e.resource_type='person_vm'
+              and e.action='person_vm.platform.purge-disk.succeeded'
+              and e.organization_id=${target.organizationId}
+              and e.resource_id=p.vm_id
+              and e.metadata @> ${tx.json({ personId: target.personId })}
+            union all
+            select 1 from person_vm_audit a
+            where a.vm_id=p.vm_id
+              and a.person_id=${target.personId}
+              and a.organization_id=${target.organizationId}
+              and a.action='delete-disk'
+              and a.result='succeeded'
+          )
+        )
+      )
+    on conflict do nothing returning thread_id`;
   if (claim) return { operationId, fresh: true, snapshot };
   if (!delegatedOperationId) return null;
+  // Delegated opens reuse only an unpinned claim whose operation_id matches
+  // the delegated threadId on the same active non-purged VM. Ordinary claims
+  // (including pre-0283 rows) never auto-retry and fail closed without deletion.
   const [original] = await tx<
     {
       id: string;
@@ -350,6 +417,29 @@ async function claimEmployeeSessionRoot(
       and c.vm_id=${target.vmId} and c.native_workspace_id=${target.nativeWorkspaceId}
       and p.organization_id=${target.organizationId} and p.workspace_id=${target.workspaceId}
       and p.person_id=${target.personId} and p.employee_instance_id=${target.employeeInstanceId}
+      and exists (
+        select 1 from person_virtual_machines vm
+        where vm.person_id=${target.personId}
+          and vm.organization_id=${target.organizationId}
+          and vm.vm_id=${target.vmId}
+          and vm.disk_retained
+          and vm.phase<>'deleted'
+      )
+      and not exists (
+        select 1 from allrice_audit_events e
+        where e.resource_type='person_vm'
+          and e.action='person_vm.platform.purge-disk.succeeded'
+          and e.organization_id=${target.organizationId}
+          and e.resource_id=${target.vmId}
+          and e.metadata @> ${tx.json({ personId: target.personId })}
+        union all
+        select 1 from person_vm_audit a
+        where a.vm_id=${target.vmId}
+          and a.person_id=${target.personId}
+          and a.organization_id=${target.organizationId}
+          and a.action='delete-disk'
+          and a.result='succeeded'
+      )
     for share of c,p`;
   if (!original) return null;
   return {
@@ -375,7 +465,10 @@ export async function releaseUnsentDEntryEmployeeSessionRoot(
   await sql`delete from allrice_d_entry_employee_root_claims c
     where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
       and c.native_workspace_id=${target.nativeWorkspaceId} and c.operation_id=${operationId}
-      and not exists (select 1 from allrice_d_entry_employee_sessions s where s.thread_id=c.thread_id)`;
+      and not exists (
+        select 1 from allrice_d_entry_employee_sessions s
+        where s.thread_id=c.thread_id and s.vm_id=c.vm_id
+      )`;
 }
 
 /** Persist only a verified native receipt while the trusted owner is current.
@@ -387,15 +480,91 @@ export async function pinDEntryEmployeeSession(
   const pin = DEntryEmployeeSessionBindingSchema.parse(proposed);
   const { preset } = pin;
   // Targetless ON CONFLICT DO NOTHING lets PostgreSQL arbitrate pkey(vm_id, native_session_id),
-  // the composite superkey, and the partial one_root(thread_id) unique index during concurrent pins.
-  // The full-column readback below denies any mismatched or competing-root conflict.
-  await tx`insert into allrice_d_entry_employee_sessions
-    (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
-      native_workspace_id,cwd,preset_id,parent_native_session_id)
-    values (${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
-      ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
-      ${pin.parentNativeSessionId})
-    on conflict do nothing`;
+  // the composite superkey, and the partial one_root(thread_id, vm_id) unique index during concurrent pins.
+  // For root pins, guard against delayed pins to a purged VM (while letting already-pinned
+  // historical rows fall through cleanly to the exact full-column idempotent readback below).
+  if (pin.parentNativeSessionId === null) {
+    await tx`
+      with vm_lock as materialized (
+        select vm.vm_id, vm.phase, vm.disk_retained
+        from person_virtual_machines vm
+        where vm.person_id=${pin.personId}
+          and vm.organization_id=${pin.organizationId}
+        for share of vm
+      ),
+      guard as materialized (
+        select coalesce(bool_or(
+            vm_lock.vm_id=${pin.vmId}
+              and vm_lock.disk_retained
+              and vm_lock.phase<>'deleted'
+          ), false) as vm_active
+        from vm_lock
+      ),
+      prior as materialized (
+        select prev.vm_id from guard
+        join allrice_d_entry_employee_root_claims prev
+          on prev.thread_id=${pin.threadId} and prev.vm_id<>${pin.vmId}
+        union
+        select prev.vm_id from guard
+        join allrice_d_entry_employee_sessions prev
+          on prev.thread_id=${pin.threadId} and prev.vm_id<>${pin.vmId}
+      )
+      insert into allrice_d_entry_employee_sessions
+        (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+          native_workspace_id,cwd,preset_id,parent_native_session_id)
+      select ${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
+        ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
+        ${pin.parentNativeSessionId}
+      from guard
+      where not exists (
+        select 1 from allrice_d_entry_employee_sessions existing
+        where existing.vm_id=${pin.vmId} and existing.native_session_id=${pin.nativeSessionId}
+      ) and guard.vm_active
+      and not exists (
+        select 1 from allrice_audit_events e
+        where e.resource_type='person_vm'
+          and e.action='person_vm.platform.purge-disk.succeeded'
+          and e.organization_id=${pin.organizationId}
+          and e.resource_id=${pin.vmId}
+          and e.metadata @> ${tx.json({ personId: pin.personId })}
+        union all
+        select 1 from person_vm_audit a
+        where a.vm_id=${pin.vmId}
+          and a.person_id=${pin.personId}
+          and a.organization_id=${pin.organizationId}
+          and a.action='delete-disk'
+          and a.result='succeeded'
+      ) and (
+        not exists (select 1 from prior)
+        or not exists (
+          select 1 from prior p
+          where not exists (
+            select 1 from allrice_audit_events e
+            where e.resource_type='person_vm'
+              and e.action='person_vm.platform.purge-disk.succeeded'
+              and e.organization_id=${pin.organizationId}
+              and e.resource_id=p.vm_id
+              and e.metadata @> ${tx.json({ personId: pin.personId })}
+            union all
+            select 1 from person_vm_audit a
+            where a.vm_id=p.vm_id
+              and a.person_id=${pin.personId}
+              and a.organization_id=${pin.organizationId}
+              and a.action='delete-disk'
+              and a.result='succeeded'
+          )
+        )
+      )
+      on conflict do nothing`;
+  } else {
+    await tx`insert into allrice_d_entry_employee_sessions
+      (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
+        native_workspace_id,cwd,preset_id,parent_native_session_id)
+      values (${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
+        ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
+        ${pin.parentNativeSessionId})
+      on conflict do nothing`;
+  }
 
   const stored = await readDEntryEmployeeSessionOrigin(pin, tx);
   if (

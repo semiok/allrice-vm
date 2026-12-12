@@ -781,6 +781,10 @@ describe('account browser directory', () => {
       args: [childId, true],
     };
     const settledStatus = { ...ownedStatus, args: [childId, false] };
+    const background = {
+      ...ownedStatus,
+      args: [colleague.nativeSessionId, true],
+    };
     const foreignStatus = { ...ownedStatus, args: [foreignId, true] };
     const added = {
       type: 'emit',
@@ -816,6 +820,7 @@ describe('account browser directory', () => {
       childRegistered = true;
       for (const value of [
         foreignStatus,
+        background,
         ownedStatus,
         added,
         settledStatus,
@@ -891,10 +896,15 @@ describe('account browser directory', () => {
     const readDirectory = vi
       .spyOn(database, 'readDEntryAccountDirectory')
       .mockImplementation(
-        async () =>
-          ({ roots }) as Awaited<
-            ReturnType<typeof database.readDEntryAccountDirectory>
-          >,
+        async (_context, _selection, _vm, _signal, options) =>
+          // The unselected colleague is outside the first directory page.
+          ({
+            roots: roots.filter(({ nativeSessionId }) =>
+              options?.nativeSessionIds
+                ? options.nativeSessionIds.includes(nativeSessionId)
+                : nativeSessionId === root.nativeSessionId,
+            ),
+          }) as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>,
       );
     const resolveOriginWithRoot = async ({
       nativeSessionId,
@@ -1043,6 +1053,14 @@ describe('account browser directory', () => {
         eventItem({ ...added, args: [child] }),
         eventItem(settledStatus),
       ]);
+      expect(received).toContainEqual(eventItem(background));
+      expect(
+        readDirectory.mock.calls.some(
+          (call) =>
+            call[4]?.nativeSessionIds?.length === 1 &&
+            call[4].nativeSessionIds[0] === colleague.nativeSessionId,
+        ),
+      ).toBe(true);
       expect(received).toContainEqual(eventItem(reminderChanged));
       expect(received).not.toContainEqual(eventItem(foreignStatus));
       expect(observations.size).toBe(0);
@@ -1091,6 +1109,10 @@ describe('account browser directory', () => {
         ok: true,
         value: { items: [session, idleChild] },
       });
+      // The parent isn't a catalog item. Both lookup and delivery must prove
+      // it by id, even if it isn't on the displayed directory page.
+      for (const call of readDirectory.mock.calls.slice(-2))
+        expect(call[4]?.nativeSessionIds).toContain(root.nativeSessionId);
       // session/list takes one scope admission, independent of child count.
       expect(pin).toHaveBeenCalledTimes(3);
       expect(scheduleNotices()).toBe(2);

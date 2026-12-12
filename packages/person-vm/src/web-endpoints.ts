@@ -3,6 +3,7 @@ import { constants } from 'node:fs';
 import { open, rename, rm } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
+import type postgres from 'postgres';
 import {
   MAX_PERSON_VM_EMPLOYEE_PORT_SLOTS,
   readPlatformPersonVmConfiguration,
@@ -83,6 +84,9 @@ export interface PersonVmWebRosterPort {
   prepare(
     context: RequestContext,
     signal: AbortSignal,
+    transaction?: postgres.TransactionSql,
+    /** Recheck this start attempt in the writing transaction. Omitted for reads. */
+    admitMaterialization?: () => Promise<void>,
   ): Promise<PersonVmWebRoster>;
 }
 const filename = 'allrice-native-web-endpoints.json';

@@ -4,7 +4,8 @@ import { z } from 'zod';
 import { getDatabase, registerDatabaseCloseHook } from '../core/client.ts';
 import { openPostgresNotifications } from '../core/notification-client.ts';
 
-const channel = 'allrice_d_entry_task_ready';
+export const dEntryTaskWakeChannel = 'allrice_d_entry_task_ready';
+const channel = dEntryTaskWakeChannel;
 const runChannel = 'allrice_run_events';
 const maxTerminalLookups = 512;
 const runEventSchema = z.object({ runId: UuidSchema });

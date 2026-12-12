@@ -835,4 +835,282 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       expect(pinned).toEqual([]);
     },
   );
+
+  it(
+    'enforces single-root claim isolation across two authorities, preserves pre-0283 claims fail-closed, blocks Guest create after revocation, and recovers delegated roots after purge-disk',
+    { timeout: 30_000 },
+    async () => {
+      const { db } = fixture;
+      const f = await createRunAuthorityFixture(db, { configure: false });
+      const login = await createSession(f.user);
+      const context = await authenticateSession(login.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      });
+      if (!context) throw Error('fixture_login');
+      await db`delete from allrice_settings
+        where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}`;
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system',${dEntryReleasePolicyKey},${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: f.org, personId: f.user }],
+        })})`;
+      const host = {
+        organizationId: f.org,
+        personId: f.user,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+      };
+      const emp = await createEmployeeInstance(context, {
+        expectedOwnerId: f.user,
+        workspaceId: f.workspace,
+        requestId: randomUUID(),
+        profile: { name: 'Lost ACK Recovery Employee' },
+      });
+      await db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt,verified_web_slot_capacity)
+        values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}',20)`;
+      const signal = new AbortController().signal;
+      const n = nativeFixture();
+      const allocate = n.create.getMockImplementation()!;
+      const makeThread = async (title: string) => {
+        const root = await createChatSession(
+          context,
+          {
+            workspaceId: f.workspace,
+            employeeInstanceId: emp.id,
+            title,
+          },
+          { executionGeneration: '4.0' },
+        );
+        const wsId = randomUUID();
+        const target = {
+          organizationId: f.org,
+          personId: f.user,
+          vmId: host.vmId,
+          workspaceId: f.workspace,
+          employeeInstanceId: emp.id,
+          threadId: root.id,
+          nativeWorkspaceId: wsId,
+          cwd: '/work/employees/' + emp.id,
+        };
+        n.paths.set(wsId, target.cwd);
+        return target;
+      };
+
+      // Case 1 (P1-1): Two SEPARATE authority instances (as in openWorkbenchRoot) race BEFORE
+      // the first Guest create dispatch! Gate request 1 in ensurePreset before native.create runs,
+      // launch request 2 concurrently on authority2 -> request 2 is immediately rejected by PG's
+      // unique (thread_id, vm_id) claim without invoking Guest create; request 1 finishes ->
+      // total native creates === 1 and total PG root pins === 1!
+      const racedThread = await makeThread('Two-authority pre-dispatch race');
+      const req1BeforeDispatch = gate();
+      const releaseReq1 = gate();
+      let racedCreates = 0;
+      const sharedGuestPort: DEntryEmployeeSessionNativePort = {
+        ...n.port,
+        ensurePreset: vi.fn(async (snap, active) => {
+          await n.port.ensurePreset(snap, active);
+        }),
+        create: vi.fn(async (req) => {
+          racedCreates += 1;
+          return allocate(req);
+        }),
+      };
+      const port1: DEntryEmployeeSessionNativePort = {
+        ...sharedGuestPort,
+        ensurePreset: async (snap, active) => {
+          await sharedGuestPort.ensurePreset(snap, active);
+          req1BeforeDispatch.resolve();
+          await releaseReq1.promise;
+        },
+      };
+      const authority1 = createEmployeeSessionAuthority(port1);
+      const authority2 = createEmployeeSessionAuthority(sharedGuestPort);
+      const p1 = authority1.open(context, host, racedThread, signal);
+      let res1: Awaited<typeof p1>;
+      try {
+        await req1BeforeDispatch.promise;
+        // Request 2 arrives via a SEPARATE authority instance BEFORE Request 1 dispatches create!
+        await expect(
+          authority2.open(context, host, racedThread, signal),
+        ).rejects.toThrow('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+        expect(racedCreates).toBe(0);
+      } finally {
+        releaseReq1.resolve();
+        res1 = await p1;
+      }
+      expect(racedCreates).toBe(1);
+      const pinnedRaced = await db<{ native_session_id: string }[]>`
+        select native_session_id from allrice_d_entry_employee_sessions
+        where thread_id=${racedThread.threadId} and vm_id=${host.vmId}
+          and parent_native_session_id is null`;
+      expect(pinnedRaced).toEqual([
+        { native_session_id: res1.nativeSessionId },
+      ]);
+
+      // Case 2 (P1-2): Pre-0283 unpinned ordinary claim (random UUID operation_id) where old
+      // Guest may already have created a session and ACK was lost -> new code MUST fail closed,
+      // preserve the original claim row untouched, and create ZERO new Guest sessions!
+      const legacyThread = await makeThread('Pre-0283 unpinned legacy claim');
+      const legacyRandomOpId = randomUUID();
+      const legacyPresetId = (
+        await db<
+          { id: string }[]
+        >`select id from allrice_d_entry_employee_presets
+          where employee_instance_id=${emp.id} order by id limit 1`
+      )[0]!.id;
+      await db`insert into allrice_d_entry_employee_root_claims
+        (thread_id, operation_id, vm_id, native_workspace_id, preset_id)
+        values (${legacyThread.threadId}, ${legacyRandomOpId}, ${host.vmId}, ${legacyThread.nativeWorkspaceId}, ${legacyPresetId})`;
+      const createsBeforeLegacy = n.create.mock.calls.length;
+      await expect(
+        n.authority.open(context, host, legacyThread, signal),
+      ).rejects.toThrow('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      expect(n.create.mock.calls.length).toBe(createsBeforeLegacy);
+      const preservedLegacyClaim = await db<{ operation_id: string }[]>`
+        select operation_id from allrice_d_entry_employee_root_claims
+        where thread_id=${legacyThread.threadId} and vm_id=${host.vmId}`;
+      expect(preservedLegacyClaim).toEqual([
+        { operation_id: legacyRandomOpId },
+      ]);
+
+      // Case 3 (P1-3): Revoking login AFTER initial admission & ensurePreset and BEFORE Guest
+      // create/attach must stop all Guest mutation (attachSpy NOT called) AND leave PG unpinned!
+      const revokedThread = await makeThread('Revoked before Guest create');
+      const secondLogin = await createSession(f.user);
+      const revocableCtx = (await authenticateSession(secondLogin.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      }))!;
+      const workspaceSessionIds: string[] = [];
+      const attachSpy = vi.fn(async (id: string) => {
+        workspaceSessionIds.push(id);
+      });
+      const revokedPort: DEntryEmployeeSessionNativePort = {
+        ...n.port,
+        ensurePreset: async (snap, active) => {
+          await n.port.ensurePreset(snap, active);
+          // Revoke the caller's login right AFTER initial admission & ensurePreset,
+          // right BEFORE gate.create calls assertCurrent / native.create!
+          await revokeSession(secondLogin.token);
+        },
+        create: vi.fn(async ({ sessionId, agentPreset }) => {
+          const id = sessionId ?? randomUUID();
+          await attachSpy(id);
+          return { sessionId: id, agentPreset };
+        }),
+      };
+      const revokedAuthority = createEmployeeSessionAuthority(revokedPort);
+      await expect(
+        revokedAuthority.open(revocableCtx, host, revokedThread, signal),
+      ).rejects.toThrow();
+      expect(attachSpy).not.toHaveBeenCalled();
+      expect(workspaceSessionIds).toEqual([]);
+      const revokedPins = await db<{ native_session_id: string }[]>`
+        select native_session_id from allrice_d_entry_employee_sessions
+        where thread_id=${revokedThread.threadId} and vm_id=${host.vmId}`;
+      expect(revokedPins).toEqual([]);
+      const revokedClaims = await db<{ operation_id: string }[]>`
+        select operation_id from allrice_d_entry_employee_root_claims
+        where thread_id=${revokedThread.threadId} and vm_id=${host.vmId}`;
+      expect(revokedClaims).toEqual([]);
+
+      // Case 4 (Post-purge V2 delegated lost-ACK recovery): After purge-disk proof on V1,
+      // reopening an existing thread on V2 with delegatedOperationId recovers cleanly across
+      // a lost create ACK using the exact threadId with 1 native session on V2 while preserving V1!
+      const delegatedThread = await makeThread('Post-purge delegated root');
+      const v1Delegated = await n.authority.open(
+        context,
+        host,
+        delegatedThread,
+        signal,
+        undefined,
+        delegatedThread.threadId,
+      );
+      expect(v1Delegated.nativeSessionId).toBe(delegatedThread.threadId);
+      const v2VmId = randomUUID();
+      const v2InstanceId = randomUUID();
+      await db`insert into allrice_audit_events
+        (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason, metadata)
+        values (${f.org}, ${f.workspace}, ${f.user}, 'person_vm.platform.purge-disk.succeeded',
+          'person_vm', ${host.vmId}, 'allowed', 'purge_disk_complete', ${db.json({ personId: f.user })})`;
+      await db`update person_virtual_machines
+        set vm_id=${v2VmId}, instance_id=${v2InstanceId}, lease_epoch=lease_epoch+1,
+          phase='running', disk_retained=true, native_created=true, egress_receipt='{}', lease_owner=null
+        where person_id=${f.user} and organization_id=${f.org}`;
+      const v2Host = {
+        ...host,
+        vmId: v2VmId,
+        instanceId: v2InstanceId,
+        leaseEpoch: host.leaseEpoch + 1,
+      };
+      const v2Target = { ...delegatedThread, vmId: v2VmId };
+      let v2Creates = 0;
+      const v2Sessions = new Map<
+        string,
+        { nativeSessionId: string; agentPreset: string }
+      >();
+      const v2Port: DEntryEmployeeSessionNativePort = {
+        ...n.port,
+        create: vi.fn(async (req) => {
+          const id = req.sessionId!;
+          if (v2Sessions.has(id)) {
+            const existing = v2Sessions.get(id)!;
+            return {
+              sessionId: existing.nativeSessionId,
+              agentPreset: existing.agentPreset,
+            };
+          }
+          v2Creates += 1;
+          v2Sessions.set(id, {
+            nativeSessionId: id,
+            agentPreset: req.agentPreset,
+          });
+          n.sessions.set(id, {
+            nativeSessionId: id,
+            parentNativeSessionId: null,
+            cwd: v2Target.cwd,
+            nativeWorkspaceId: v2Target.nativeWorkspaceId,
+            agentPreset: req.agentPreset,
+            liveAgentPreset: req.agentPreset,
+            started: false,
+            subagent: false,
+          });
+          throw Error('v2 delegated create ACK lost after Guest persisted');
+        }),
+      };
+      const v2Authority = createEmployeeSessionAuthority(v2Port);
+      await expect(
+        v2Authority.open(
+          context,
+          v2Host,
+          v2Target,
+          signal,
+          undefined,
+          v2Target.threadId,
+        ),
+      ).rejects.toThrow('v2 delegated create ACK lost after Guest persisted');
+      expect(v2Creates).toBe(1);
+      const v2Recovered = await v2Authority.open(
+        context,
+        v2Host,
+        v2Target,
+        signal,
+        undefined,
+        v2Target.threadId,
+      );
+      expect(v2Recovered.vmId).toBe(v2VmId);
+      expect(v2Recovered.nativeSessionId).toBe(v2Target.threadId);
+      expect(v2Creates).toBe(1);
+      expect(
+        (await readDEntryEmployeeSessionOrigin(v1Delegated))?.binding,
+      ).toEqual(v1Delegated);
+      expect(
+        (await readDEntryEmployeeSessionOrigin(v2Recovered))?.binding,
+      ).toEqual(v2Recovered);
+    },
+  );
 });

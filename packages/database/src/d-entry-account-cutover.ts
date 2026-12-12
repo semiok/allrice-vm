@@ -1,12 +1,12 @@
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { UuidSchema, type DEntryAccountVm } from '@allrice/contracts';
-import { createLinkedAbortSignal } from '@allrice/person-vm';
-import { getDatabase } from './core/client.ts';
 import {
-  joinCallerSave,
-  withDedicatedCallerTransaction,
-} from './business-runtime/caller-transaction.ts';
+  createLinkedAbortSignal,
+  PostgresPersonVmStore,
+} from '@allrice/person-vm';
+import { createDedicatedDatabase, getDatabase } from './core/client.ts';
+import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import { DataAccessError } from './data.ts';
 import { observeAccountRead } from './d-entry-account-observation.ts';
 
@@ -125,6 +125,36 @@ export function runDEntryCutoverWrite<T>(
   );
 }
 
+const activeWorkDiskProvisions = new Set<string>();
+
+async function verifyWorkDiskInTransaction(
+  tx: TransactionSql,
+  binding: DEntryAccountVm,
+  provision: boolean,
+  active: AbortSignal,
+  expectedRowVersion?: string,
+) {
+  active.throwIfAborted();
+  await assertDEntryCutoverAdmission(tx, 'account', active);
+  const [row] = await tx<{ vm_id: string; row_version: string }[]>`
+    select vm_id, xmin::text as row_version from person_virtual_machines
+    where person_id=${binding.personId}
+      and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
+      and instance_id=${binding.instanceId} and lease_epoch=${binding.leaseEpoch}
+      and disk_retained and ((lease_owner is not null and
+        lease_expires_at>clock_timestamp() and phase in ('starting','running','stopped','cold','failed'))
+        or (phase='running' and lease_owner is null and native_created))
+      and (${!provision} or (
+        phase='starting' and lease_owner is not null and not native_created))`;
+  if (
+    !row ||
+    (expectedRowVersion !== undefined && row.row_version !== expectedRowVersion)
+  )
+    return deny();
+  active.throwIfAborted();
+  return row.row_version;
+}
+
 /** Preserve custody of the exact attached account disk while its verified
  * block device is prepared or passed to the native provider. */
 export async function withDEntryAccountWorkDisk<T>(
@@ -137,51 +167,88 @@ export async function withDEntryAccountWorkDisk<T>(
     assertCurrent: () => Promise<void>,
   ) => Promise<T>,
 ) {
-  const transactionEnded = new AbortController();
-  using link = createLinkedAbortSignal([signal, transactionEnded.signal]);
-  const active = link.signal;
-  let joined: Promise<T> | undefined;
-  async function withLocks(tx: TransactionSql) {
-    active.throwIfAborted();
-    await tx`set local lock_timeout='500ms'`;
-    await tx`set local statement_timeout='1500ms'`;
-    await assertDEntryCutoverAdmission(tx, 'account');
+  const activeLease = PostgresPersonVmStore.activeLeaseFor(binding.personId);
+  if (activeLease?.withTransaction) {
+    // Inside an owned physical VM lease the session already holds the exclusive
+    // per-person advisory lock. Verify cutover and VM row version in short
+    // transactions on that lease session so disk I/O never borrows a pool
+    // connection or holds row locks (AGENTS.md D3).
+    using link = createLinkedAbortSignal([signal, activeLease.signal]);
+    const active = link.signal;
+    const leaseTx = activeLease.withTransaction;
     if (provision) {
-      const [lock] = await tx<{ locked: boolean }[]>`
-        select pg_try_advisory_xact_lock(hashtextextended(
-          ${'d-entry-account-work-disk:' + binding.vmId},0)) as locked`;
+      if (activeWorkDiskProvisions.has(binding.vmId)) return deny();
+      activeWorkDiskProvisions.add(binding.vmId);
+    }
+    try {
+      const rowVersion = await leaseTx((tx) =>
+        verifyWorkDiskInTransaction(tx, binding, provision, active),
+      );
+      const assertCurrent = async () => {
+        await leaseTx((tx) =>
+          verifyWorkDiskInTransaction(
+            tx,
+            binding,
+            provision,
+            active,
+            rowVersion,
+          ),
+        );
+      };
+      const result = await operation(active, assertCurrent);
+      await assertCurrent();
+      return result;
+    } finally {
+      if (provision) activeWorkDiskProvisions.delete(binding.vmId);
+    }
+  }
+  // Standalone operations need session ownership too. A single dedicated
+  // backend keeps the cutover and physical locks across short SQL checks.
+  // Closing it releases all advisory locks, including on partial acquisition.
+  signal.throwIfAborted();
+  const session = createDedicatedDatabase(db, {
+    max: 1,
+    lockTimeoutMs: 500,
+    statementTimeoutMs: 1500,
+  });
+  const lost = new AbortController();
+  session.options.onclose = () =>
+    lost.abort(new DataAccessError('authorization_denied'));
+  using link = createLinkedAbortSignal([signal, lost.signal]);
+  const active = link.signal;
+  try {
+    const [gate] =
+      await session`select pg_try_advisory_lock_shared(${lockClass}::int,${lockObject}::int) locked`;
+    if (!gate?.locked) return deny();
+    active.throwIfAborted();
+    const key = 'person-vm:' + binding.personId;
+    const [owner] = provision
+      ? await session`select pg_try_advisory_lock(hashtextextended(${key},0)) locked`
+      : await session`select pg_try_advisory_lock_shared(hashtextextended(${key},0)) locked`;
+    if (!owner?.locked) return deny();
+    if (provision) {
+      const [lock] = await session`select pg_try_advisory_lock(hashtextextended(
+        ${'d-entry-account-work-disk:' + binding.vmId},0)) locked`;
       if (!lock?.locked) return deny();
     }
-    const [row] = await tx`select vm_id from person_virtual_machines
-      where person_id=${binding.personId}
-        and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
-        and instance_id=${binding.instanceId} and lease_epoch=${binding.leaseEpoch}
-        and disk_retained and ((lease_owner is not null and
-          lease_expires_at>clock_timestamp() and phase in ('starting','running','stopped','cold','failed'))
-          or (phase='running' and lease_owner is null and native_created))
-        and (${!provision} or (
-          phase='starting' and lease_owner is not null and not native_created))
-      for share`;
-    if (!row) return deny();
-    async function assertCurrent() {
+    const verify = (version?: string) => {
       active.throwIfAborted();
-      await tx`select 1`;
+      return session.begin((tx) =>
+        verifyWorkDiskInTransaction(tx, binding, provision, active, version),
+      );
+    };
+    const version = await verify();
+    const assertCurrent = async () => {
+      await verify(version);
       active.throwIfAborted();
-    }
-    await assertCurrent();
+    };
+    active.throwIfAborted();
     const result = await operation(active, assertCurrent);
     await assertCurrent();
     return result;
+  } finally {
+    await session.end({ timeout: 2 });
   }
-  active.throwIfAborted();
-  const transaction = db
-    .begin(async (tx) => ({ value: await (joined = withLocks(tx)) }))
-    .then(({ value }) => value)
-    .catch((error: unknown) => {
-      transactionEnded.abort(error);
-      throw error;
-    });
-  return await joinCallerSave(transaction, () => joined);
 }
 
 /** Private release-control port used by the A8 cutover coordinator. It has

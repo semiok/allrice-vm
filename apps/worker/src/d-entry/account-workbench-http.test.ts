@@ -2413,6 +2413,12 @@ it('publishes batched mux frames through one publishAccount transaction and reje
   });
   await once(ws, 'open');
   await vi.waitFor(() => expect(capturedSocket?.sendBatch).toBeDefined());
+  // The Worker can enter mux before the client receives its directory.
+  // Account for that frame before measuring the transaction and batch.
+  await vi.waitFor(() => expect(received).toHaveLength(1));
+  expect(JSON.parse(received[0]!).frame.startsWith(accountFramePrefix)).toBe(
+    true,
+  );
   publishSpy.mockClear();
   const initialCount = received.length;
 

@@ -22,7 +22,9 @@ import {
 } from '@allrice/person-vm';
 import {
   preparePersonNativeWebRoster,
+  preparePersonNativeWebRosterInTransaction,
   readPersonNativeWebRoster,
+  readPersonNativeWebRosterInTransaction,
   type confirmDEntryEmployeeArchive,
   type subscribeDEntryEmployeeArchive,
 } from '@allrice/database';
@@ -44,6 +46,7 @@ import {
   type NativeWebModelAdapter,
 } from './launch.js';
 import { openNativeWebOwner, type NativeWebOwner } from './owner.js';
+import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 
 type Endpoint = PersonVmWebEndpointReceipt['endpoints'][number];
 type EmployeeProfile = Omit<DEntryIdentity, 'threadId'>;
@@ -94,9 +97,22 @@ export type AssignedNativeWebCatalog = Readonly<{
 }>;
 /** Bind the real database producer; cancellation still joins its SQL operation. */
 export const personNativeWebRoster: PersonVmWebRosterPort = {
-  async prepare(context, signal) {
+  async prepare(context, signal, transaction, admitMaterialization) {
     signal.throwIfAborted();
-    const roster = await preparePersonNativeWebRoster(context);
+    const roster = transaction
+      ? admitMaterialization
+        ? await preparePersonNativeWebRosterInTransaction(
+            context,
+            transaction as BusinessTransaction,
+            signal,
+            admitMaterialization,
+          )
+        : await readPersonNativeWebRosterInTransaction(
+            context,
+            transaction as BusinessTransaction,
+            signal,
+          )
+      : await preparePersonNativeWebRoster(context);
     signal.throwIfAborted();
     return roster;
   },

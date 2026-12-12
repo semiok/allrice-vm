@@ -64,6 +64,7 @@ export interface PersonVmAuthority {
     action: PersonVmAction,
     signal: AbortSignal,
     transaction?: TransactionSql,
+    write?: 'materialize-roster',
   ): Promise<{
     /** Globally stable allrice_users identity, normally context.actor.id. */
     personId: string;
@@ -257,7 +258,10 @@ export type PersonVmPrewarmObserver = {
 
 export type PersonVmPrewarmFence = PersonVmPrewarmTarget &
   PersonVmPrewarmObserver & {
-    assertAuthority(signal: AbortSignal): Promise<void>;
+    assertAuthority(
+      signal: AbortSignal,
+      transaction?: TransactionSql,
+    ): Promise<void>;
     dispatchUpgradeStop?(
       binding: PersonVmBinding,
       signal: AbortSignal,

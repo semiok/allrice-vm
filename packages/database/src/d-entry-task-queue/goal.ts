@@ -670,7 +670,7 @@ export function createGoalMethods(
         const rows = await tx<Row[]>`
           select q.* ${goalCandidates(tx, host)}
             and ${retiredGoalEvidence(tx)}
-          order by q.position for update`;
+          order by q.position, q.id for update`;
         let released = 0;
         for (const row of rows) {
           signal.throwIfAborted();

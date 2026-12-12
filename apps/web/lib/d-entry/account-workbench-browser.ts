@@ -784,12 +784,12 @@ export function createAccountWorkbenchBrowser(
     return !!root && hostRoot === root;
   }
 
-  function publishDirectory(snapshot: AccountDirectory) {
+  function publishDirectory(snapshot: AccountDirectory, cursor?: string) {
     const previous = directoryRevision;
     const before = directory.getDirectory();
-    directoryRevision = Math.max(previous, snapshot.revision);
+    if (!cursor) directoryRevision = Math.max(previous, snapshot.revision);
     try {
-      const published = directory.publish(snapshot);
+      const published = directory.publish(snapshot, cursor);
       if (
         published &&
         (directoryMateriallyChanged(before, snapshot) ||
@@ -926,8 +926,9 @@ export function createAccountWorkbenchBrowser(
     return reply;
   }
 
-  async function readDirectory(caller?: AbortSignal) {
-    const reply = await request('status', { workspaceId }, caller);
+  async function readDirectory(caller?: AbortSignal, cursor?: string) {
+    const before = directory.getDirectory();
+    const reply = await request('status', { workspaceId, cursor }, caller);
     signal.throwIfAborted();
     caller?.throwIfAborted();
     if (reply.status === 403) return cancel('denied');
@@ -941,7 +942,20 @@ export function createAccountWorkbenchBrowser(
       current.workspace.organizationId !== organizationId
     )
       return cancel('sign-in');
-    return publishDirectory(current);
+    if (cursor && before !== directory.getDirectory()) return false;
+    return publishDirectory(current, cursor);
+  }
+
+  let loadingPage = false;
+  async function loadMore() {
+    const cursor = directory.getCursor();
+    if (!cursor || loadingPage || signal.aborted) return;
+    loadingPage = true;
+    try {
+      await readDirectory(signal, cursor);
+    } finally {
+      loadingPage = false;
+    }
   }
 
   async function revalidate() {
@@ -1939,6 +1953,13 @@ export function createAccountWorkbenchBrowser(
       },
       management: {
         scopeId: accountId,
+        directoryPages: {
+          hasMore: () => Boolean(directory.getCursor()),
+          loadMore: () =>
+            void loadMore().catch(() => {
+              // A transient failure leaves the current page and retry cursor intact.
+            }),
+        },
         headers: {
           ...headers,
           'x-allrice-account-id': accountId,

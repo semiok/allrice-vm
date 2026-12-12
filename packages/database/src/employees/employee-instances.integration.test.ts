@@ -1658,14 +1658,14 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
           preset,
         };
         await db.begin(async (tx) => {
+          await tx`insert into person_virtual_machines
+            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+            values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
           await claimDEntryEmployeeSessionRoot(tx, binding, {
             ...preset,
             instructions: 'Synthetic revocation fixture',
           });
           await pinDEntryEmployeeSession(tx, binding);
-          await tx`insert into person_virtual_machines
-            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-            values (${host.personId},${host.vmId},${host.organizationId},'running','warm',true,${host.instanceId},1,'{}')`;
           await tx`insert into allrice_d_entry_account_hosts
             (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
             values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},1,${host.generation},'running',${jobId},clock_timestamp())`;

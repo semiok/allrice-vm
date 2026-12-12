@@ -2701,6 +2701,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             workspace: workspaceId,
           } = tenant;
           const vmId = randomUUID();
+          const vmInstanceId = randomUUID();
           const login = await createSession(viewerId);
           const context = await authenticateSession(login.token, {
             organizationId,
@@ -2713,6 +2714,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             defaultGeneration: '3.x',
             selections: [{ organizationId, personId: viewerId }],
           })})`;
+          await db`insert into person_virtual_machines
+            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt,verified_web_slot_capacity)
+            values (${viewerId},${vmId},${organizationId},'running','warm',true,${vmInstanceId},1,'{}',20)`;
           const directory = {
             revision: 1,
             workspace: {
@@ -2869,13 +2873,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             organizationId,
             personId: viewerId,
             vmId,
-            instanceId: randomUUID(),
+            instanceId: vmInstanceId,
             leaseEpoch: 1,
             generation: randomUUID(),
           };
-          await db`insert into person_virtual_machines
-            (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
-            values (${viewerId},${vmId},${organizationId},'running','warm',true,${hostKey.instanceId},1,'{}')`;
           await db`insert into allrice_d_entry_account_hosts
             (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
             values (${viewerId},${organizationId},${vmId},${hostKey.instanceId},1,${hostKey.generation},'running',${jobId},clock_timestamp())`;
@@ -3601,7 +3602,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 return benchmarkDocument.assertCurrent(next, signal, observe);
               signal.throwIfAborted();
             },
-            directory: async () => browserDirectory(),
+            directory: async (login, signal, query) =>
+              query
+                ? {
+                    revision: directory.revision,
+                    ...(await readDEntryAccountDirectory(
+                      login,
+                      mentionScope,
+                      vmId,
+                      signal,
+                      {
+                        allowArchivedAnchor: true,
+                        ...query,
+                      },
+                    )),
+                  }
+                : browserDirectory(),
             async select(next, request, signal, publish) {
               if (benchmarkDocument) {
                 return benchmarkDocument.select(
@@ -6963,6 +6979,73 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await pluginShelf
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
+          phase = 'directory-continuation';
+          // Leave the real rc.2 analyst session below 200 newer PG roots.
+          // The planner remains selected. Only the continuation can reveal B.
+          const fill = await db.begin(async (tx) => {
+            const rows = await tx<
+              { id: string }[]
+            >`insert into allrice_chat_sessions
+              (id,organization_id,workspace_id,owner_id,title,visibility,employee_assignment_id,
+               employee_version_id,employee_instance_id,execution_generation,updated_at)
+              select gen_random_uuid(),organization_id,workspace_id,owner_id,'分页工作 '||g,'private',
+                employee_assignment_id,employee_version_id,employee_instance_id,'4.0',clock_timestamp()+interval '1 day'
+              from allrice_chat_sessions cross join generate_series(1,200) g where id=${pendingB.threadId}
+              returning id`;
+            const ids = rows.map((row) => row.id);
+            await tx`insert into allrice_d_entry_employee_root_claims
+              (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+              select id,gen_random_uuid(),vm_id,native_workspace_id,preset_id
+              from unnest(${ids}::uuid[]) id cross join allrice_d_entry_employee_sessions
+              where vm_id=${vmId} and native_session_id=${pendingB.nativeSessionId} order by id`;
+            await tx`insert into allrice_d_entry_employee_sessions
+              (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,
+               thread_id,native_workspace_id,cwd,preset_id)
+              select p.vm_id,c.operation_id::text,p.organization_id,p.workspace_id,p.person_id,p.employee_instance_id,
+                c.thread_id,p.native_workspace_id,p.cwd,p.preset_id
+              from allrice_d_entry_employee_sessions p join allrice_d_entry_employee_root_claims c
+                on c.vm_id=p.vm_id and c.thread_id=any(${ids}::uuid[])
+              where p.vm_id=${vmId} and p.native_session_id=${pendingB.nativeSessionId}
+              order by c.thread_id`;
+            return ids;
+          });
+          expect(fill).toHaveLength(200);
+          try {
+            const front = await readMentionDirectory();
+            expect(front.nextCursor).toBeTruthy();
+            expect(
+              front.roots.some((root) => root.threadId === pendingB.threadId),
+            ).toBe(false);
+            await publishFixtureDirectory!({
+              ...front,
+              revision: ++directory.revision,
+            });
+            const group = employeeHeader(/数据分析.*200 个工作/);
+            await group.waitFor();
+            const more = sidebar
+              .getByRole('group', { name: '数据分析的会话' })
+              .getByRole('button', { name: /展开其余|展开更多会话/ });
+            if (!(await more.isVisible())) await group.click();
+            const response = page.waitForResponse(
+              (reply) =>
+                reply.url().endsWith('/account/status') &&
+                reply.request().postDataJSON()?.cursor === front.nextCursor,
+            );
+            void response.catch(() => {});
+            await more.click();
+            expect((await response).status()).toBe(200);
+            await sessionRow(pendingB.threadId).click();
+            await waitForThreadAddress(pendingB.threadId);
+            await editor(roots[1]!).waitFor();
+            expect(fixtureHostThread).toBe(pendingB.threadId);
+          } finally {
+            await db`update allrice_chat_sessions set archived_at=now() where id=any(${fill}::uuid[])`;
+            directory.revision++;
+            await publishFixtureDirectory!(browserDirectory());
+          }
+          await clickSidebarSession(/产品策划.*个工作/, threadId);
+          await waitForThreadAddress(threadId);
+          await editor(roots[0]!).waitFor();
           phase = 'switch';
           const otherHeader = employeeHeader(/数据分析.*个工作/);
           const otherThread = sessionRow(pendingB.threadId);
@@ -10219,7 +10302,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await closeDetails('数据分析');
           expect(
             await db`select
-              count(*) filter (where marker.resource_id is null)::int as visible,
+              count(*) filter (where marker.resource_id is null and s.thread_id<>all(${fill}::uuid[]))::int as visible,
+              count(*) filter (where marker.resource_id is null and s.thread_id=any(${fill}::uuid[]))::int as archived_fixture,
               count(*) filter (where marker.resource_id is not null)::int as brand_media
               from allrice_d_entry_employee_sessions s
               left join lateral (
@@ -10229,7 +10313,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   and a.resource_type='chat_session' and a.action='session.brand_media.prepare'
                 limit 1
               ) marker on true where s.person_id=${viewerId}`,
-          ).toEqual([{ visible: 2, brand_media: 5 }]);
+          ).toEqual([{ visible: 2, archived_fixture: 200, brand_media: 5 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
           const employeeA = await requireEmployeePanelsAccess(
             context,

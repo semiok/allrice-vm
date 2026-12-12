@@ -108,6 +108,15 @@ export interface VmLease {
   readPlatformErasingDisk?(): Promise<PlatformVmErasingDisk | undefined>;
   confirmRetainedDeletion?(): Promise<boolean>;
   claimDeletionCleanup?(): Promise<void>;
+  /** Execute short authority checks and roster preparation on the lease's existing SQL
+   * session so callers never borrow a second pool connection while holding
+   * the physical advisory lock (AGENTS.md D3). */
+  withTransaction?<T>(
+    work: (tx: postgres.TransactionSql) => Promise<T>,
+  ): Promise<T>;
+  /** Queue a side-effect callback (such as a denial audit write) to execute
+   * once after the physical advisory lock is unlocked and the lease session ends. */
+  deferAfterLease?(callback: () => Promise<void>): void;
 }
 type VmLeaseOptions = {
   now: () => Date;
@@ -306,6 +315,12 @@ type ProofReadScope = {
 const proofRead = new AsyncLocalStorage<
   ProofReadScope | { owners: readonly { active: boolean }[] }
 >();
+type ActiveLeaseScope = {
+  readonly personId: string;
+  readonly lease: VmLease;
+  active: boolean;
+};
+const activeLeaseStorage = new AsyncLocalStorage<ActiveLeaseScope>();
 
 /** Return a NEW, unopened, exclusive max:1 client on every call. The store owns
  * end(). A separately owned short-read port may be carried by this client. */
@@ -665,6 +680,27 @@ export class PostgresPersonVmStore implements PersonVmStore {
     return scope && 'personId' in scope && scope.personId === personId
       ? scope.signal
       : undefined;
+  }
+
+  /** Returns the currently held physical lease for `personId` in this async
+   * context so nested checks reuse its connection without pool borrowing. */
+  static activeLeaseFor(personId: string): VmLease | undefined {
+    const scope = activeLeaseStorage.getStore();
+    return scope?.active && scope.personId === personId.toLowerCase()
+      ? scope.lease
+      : undefined;
+  }
+
+  /** Queue an audit side effect to execute once after the active physical
+   * lease unlocks and releases its SQL session (even when the lease throws). */
+  static deferAfterActiveLease(
+    personId: string,
+    callback: () => Promise<void>,
+  ): boolean {
+    const lease = PostgresPersonVmStore.activeLeaseFor(personId);
+    if (!lease?.deferAfterLease) return false;
+    lease.deferAfterLease(callback);
+    return true;
   }
 
   /** Owns a fresh connection for a projection that cannot borrow the pool. */
@@ -1182,6 +1218,7 @@ export class PostgresPersonVmStore implements PersonVmStore {
     const session = new VmSqlSession(this.openSql());
     const sql = session.client;
     const physical = 'person-vm:' + personId;
+    const deferredAfterLease: (() => Promise<void>)[] = [];
     const marker =
       preparation &&
       `person-vm:offline-preparation:${personId}:${preparation.organizationId}`;
@@ -1535,6 +1572,18 @@ export class PostgresPersonVmStore implements PersonVmStore {
           assertAdmissionOpen(session, personId, change),
         guard: (expected) => guard(true, expected),
         assertPhysicalOwner: () => guard(false),
+        deferAfterLease: (callback) => {
+          deferredAfterLease.push(callback);
+        },
+        withTransaction: async (work) => {
+          const { value } = await session.query(() =>
+            sql.begin('isolation level read committed', async (tx) => {
+              await tx`select set_config('lock_timeout', '400ms', true), set_config('statement_timeout', '1200ms', true)`;
+              return { value: await work(tx) };
+            }),
+          );
+          return value;
+        },
         ...(this.capacity === undefined
           ? {}
           : {
@@ -1762,9 +1811,18 @@ export class PostgresPersonVmStore implements PersonVmStore {
           return clean?.ok === true;
         },
       };
-      result = await PostgresPersonVmStore.withDedicatedReads(() =>
-        work(lease),
-      );
+      const activeLeaseScope: ActiveLeaseScope = {
+        personId,
+        lease,
+        active: true,
+      };
+      try {
+        result = await activeLeaseStorage.run(activeLeaseScope, () =>
+          PostgresPersonVmStore.withDedicatedReads(() => work(lease)),
+        );
+      } finally {
+        activeLeaseScope.active = false;
+      }
     } catch (error) {
       bodyError = error;
     } finally {
@@ -1811,6 +1869,25 @@ export class PostgresPersonVmStore implements PersonVmStore {
           if (unlocked && !session.signal.aborted)
             observeRelease('unconfirmed');
           endFailure = { error };
+        }
+      }
+    }
+    if (deferredAfterLease.length) {
+      const pendingCallbacks = deferredAfterLease.splice(0);
+      const settled = await Promise.allSettled(
+        pendingCallbacks.map((callback) => Promise.resolve().then(callback)),
+      );
+      for (const outcome of settled) {
+        if (outcome.status === 'rejected') {
+          const reason: unknown = outcome.reason;
+          console.error('[person-vm] deferred post-lease callback failed', {
+            personId,
+            errorName: reason instanceof Error ? reason.name : typeof reason,
+            errorCode:
+              reason && typeof reason === 'object' && 'code' in reason
+                ? String(reason.code)
+                : undefined,
+          });
         }
       }
     }
