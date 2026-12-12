@@ -64,7 +64,10 @@ describe('memory v2 browser contracts', () => {
       schemaVersion: 2,
       workspaceId: id,
       instanceId: id,
-      counts: { active: 1, pending: 0, maxActive: 100 },
+      counts: { active: 1, pending: 0 },
+      pageVersion: row.pairDigest,
+      collectionVersion: row.pairDigest,
+      nextActiveCursor: null,
       active: [row],
       pending: [],
     };
@@ -84,12 +87,11 @@ describe('memory v2 browser contracts', () => {
     expect(
       EmployeeMemoryCountsSchema.safeParse({ ...page.counts, active: 101 })
         .success,
-    ).toBe(false);
+    ).toBe(true);
     expect(
       EmployeeMemoryCountsSchema.parse({
         active: 100,
         pending: 10000,
-        maxActive: 100,
       }).pending,
     ).toBe(10000);
     for (const extra of [
@@ -135,11 +137,7 @@ describe('strict memory conflicts inside the existing API error envelope', () =>
   const details = [
     { domain: 'employee_memory', reason: 'cas_conflict' },
     { domain: 'employee_memory', reason: 'idempotency_conflict' },
-    {
-      domain: 'employee_memory',
-      reason: 'memory_limit_reached',
-      counts: { active: 100, maxActive: 100 },
-    },
+
     {
       domain: 'employee_memory',
       reason: 'contract_changed',

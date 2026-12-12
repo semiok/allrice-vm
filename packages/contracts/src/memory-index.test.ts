@@ -4,6 +4,8 @@ import {
   MemoryOrdinalInputSchema,
   RunMemoryContextV2StateSchema,
   hasMemoryIndexReadTool,
+  memoryResidentPrefix,
+  memoryIndexSoftThresholdBytes,
   memoryIndexInlinePolicy,
   memoryIndexPolicy,
   renderMemoryDetailV2,
@@ -25,11 +27,27 @@ describe('v2 complete memory text and immutable version contracts', () => {
       text.split('\n').filter((line) => line.startsWith('[')),
     ).toHaveLength(100);
     expect(renderMemoryIndexV2([])).toBe('');
-    expect(() =>
-      renderMemoryIndexV2(
-        Array.from({ length: 101 }, () => ({ summary, hasDetails: false })),
-      ),
-    ).toThrow();
+    for (const tool of [
+      'workspace_memory_read',
+      'mcp__allrice__memory_read',
+    ] as const) {
+      const rows = Array.from({ length: 500 }, () => ({
+        summary,
+        hasDetails: false,
+      }));
+      const prefix = memoryResidentPrefix(rows, tool);
+      expect(prefix.length).toBeGreaterThan(100);
+      expect(
+        Buffer.byteLength(renderMemoryIndexV2(prefix, tool)),
+      ).toBeLessThanOrEqual(18303);
+      expect(() =>
+        renderMemoryIndexV2(rows.slice(0, prefix.length + 1), tool),
+      ).toThrow();
+    }
+    expect(memoryIndexSoftThresholdBytes).toBe(12813);
+    expect(MemoryOrdinalInputSchema.parse({ number: 101 })).toEqual({
+      number: 101,
+    });
     expect(
       EmployeeDocumentsSchema.parse({
         schemaVersion: 2,
@@ -215,7 +233,7 @@ describe('v2 complete memory text and immutable version contracts', () => {
       expect(RunMemoryContextV2StateSchema.safeParse(bad).success).toBe(false);
     for (const input of [
       { number: 0 },
-      { number: 101 },
+      { number: 1.1 },
       { number: '1' },
       { number: 1.5 },
       { number: 1, id: pin.id },
