@@ -40,8 +40,13 @@ export function assertCausalSampling(value: PanelsCausalSnapshot) {
       'border-image-source',
     ].every((key) => node.styles[key] === 'none') &&
     node.styles['outline-style'] === 'none' &&
-    ['none', 'normal'].includes(node.before.content!) &&
-    ['none', 'normal'].includes(node.after.content!);
+    // A generated string with display:none has no CSS box. Workbench
+    // capability rows explicitly remove the primitive's background this way.
+    [node.before, node.after].every(
+      (pseudo) =>
+        pseudo.display === 'none' ||
+        ['none', 'normal'].includes(pseudo.content!),
+    );
   for (const hit of [
     ...raw,
     ...sampling.interiorHits,
@@ -236,7 +241,21 @@ export function assertCausalSampling(value: PanelsCausalSnapshot) {
         !isRoundCorner(subjectNode!.styles['corner-shape']) ||
         !noExtraPaint(subjectNode!)
       )
-        fail('ancestor subject hit is not a standard round cutout');
+        fail(
+          'ancestor subject hit is not a standard round cutout ' +
+            JSON.stringify({
+              tag: subjectNode!.tag,
+              rect: subjectNode!.rect,
+              shape: subjectNode!.styles['corner-shape'],
+              shadow: subjectNode!.styles['box-shadow'],
+              outline: subjectNode!.styles['outline-style'],
+              before: [
+                subjectNode!.before.display,
+                subjectNode!.before.content,
+              ],
+              after: [subjectNode!.after.display, subjectNode!.after.content],
+            }),
+        );
       // Only unscaled, axis-aligned CSS boxes support this border-radius test.
       for (
         let node = subjectNode;

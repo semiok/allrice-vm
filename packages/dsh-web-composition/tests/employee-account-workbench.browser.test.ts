@@ -7225,7 +7225,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ).rejects.toMatchObject({ code: 'ENOENT' });
           expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
           expect(await page.locator('iframe').count()).toBe(0);
-          for (const name of ['企业资料', '交付成果', '记忆']) {
+          expect(
+            await page
+              .getByRole('button', { name: /^(?:员工)?记忆(?:，|$)/ })
+              .count(),
+          ).toBe(0);
+          for (const name of ['企业资料', '交付成果']) {
             await page
               .getByRole('button', { name: new RegExp(name) })
               .waitFor()

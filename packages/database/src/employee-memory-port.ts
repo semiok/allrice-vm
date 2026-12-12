@@ -1,4 +1,6 @@
 import {
+  ClearEmployeeMemorySchema,
+  MemoryReceiptQuerySchema,
   CreatePersonalEmployeeMemoryInputSchema,
   EmployeeMemoryDetailResponseSchema,
   EmployeeMemoryListSchema,
@@ -21,6 +23,8 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import type { z } from 'zod';
+import { checkMemoryReceipt } from './employee-memory-receipt.ts';
+import { clearEmployeeMemory } from './employee-memory-clear.ts';
 import { DataAccessError } from './data.ts';
 import {
   EmployeeMemoryWriteOutcomeUnknown,
@@ -95,6 +99,17 @@ export interface EmployeeMemoryPort {
     input: unknown,
     signal: AbortSignal,
   ): ReturnType<typeof rememberNativeEmployeeMemory>;
+  checkReceipt(
+    context: RequestContext,
+    input: unknown,
+    signal: AbortSignal,
+  ): ReturnType<typeof checkMemoryReceipt>;
+  clear(
+    context: RequestContext,
+    input: unknown,
+    signal: AbortSignal,
+    checkOnly?: boolean,
+  ): ReturnType<typeof clearEmployeeMemory>;
   reconcileRemember: typeof reconcileNativeEmployeeMemory;
   source(
     context: RequestContext,
@@ -245,6 +260,38 @@ export function createEmployeeMemoryPort(
         throw new EmployeeMemoryWriteOutcomeUnknown(cause);
       }
     },
+    checkReceipt(context, input, signal) {
+      const query = MemoryReceiptQuerySchema.parse(input);
+      return employee(context, query, signal, async () => {
+        try {
+          return await checkMemoryReceipt(
+            { ...context, workspaceId: query.workspaceId },
+            query,
+            signal,
+          );
+        } catch (error) {
+          // Never reveal whether an inaccessible reference exists. Return
+          // through employee() so a concurrent revocation still wins.
+          if (
+            error instanceof DataAccessError &&
+            (error.code === 'authorization_denied' ||
+              error.code === 'not_found')
+          )
+            return { status: 'unknown' as const };
+          throw error;
+        }
+      });
+    },
+    clear(context, input, signal, checkOnly = false) {
+      const command = ClearEmployeeMemorySchema.parse(input);
+      return write(
+        context,
+        command,
+        signal,
+        () => clearEmployeeMemory(context, command, checkOnly),
+        (value) => value,
+      );
+    },
     reconcileRemember: reconcileNativeEmployeeMemory,
     async source(context, input, signal) {
       const query = MemorySourceQueryProjectionSchema.parse(input);
@@ -362,15 +409,17 @@ export function createEmployeeMemoryPort(
       );
     },
     async listAdmin(context, input, signal) {
-      const query = MemoryAdminListQueryProjectionSchema.parse(input);
+      const { organizationId, ownerId, instanceId, ...page } =
+        MemoryAdminListQueryProjectionSchema.parse(input);
       // Employee module qualification is separate from real admin inspection.
       return joinOwner(signal, async () =>
         EmployeeMemoryListSchema.parse(
           await listAdminEmployeeMemories(
             context,
-            query.organizationId,
-            query.ownerId,
-            query.instanceId,
+            organizationId,
+            ownerId,
+            instanceId,
+            page,
           ),
         ),
       );

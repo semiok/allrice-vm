@@ -30,6 +30,7 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import * as client from './core/client.ts';
+import { traceMemory, seedIndex, sizes } from './memory-performance.fixture.ts';
 import { contextCheckpointChecksum } from './conversation/conversation-checkpoint.ts';
 import {
   createStorageMetadata,
@@ -367,10 +368,12 @@ suite(
         target: EmployeeBusinessTargetProjection,
         signal: AbortSignal,
       ) {
-        return this.projection(
+        const { module } = this.projection(
           target,
           await this.row(database.db, false, signal),
         );
+        if (module.kind !== 'builtin') throw Error('expected builtin');
+        return module.applicationModules;
       }
       source(
         call: ActualNativeCallSelectorProjection,
@@ -421,8 +424,7 @@ suite(
         this.pids.push(identity!.pid);
         const read = () => this.row(tx, true, signal);
         // Distinct current/module and human-source owners preserve the declared
-        // lock order. Source authority is acquired AFTER memory-order by native
-        // and existing management transitions alike; no reverse lock upgrade.
+        // lock order. Source sessions are acquired before memory-order.
         const readSource = async () => {
           const row = await this.row(tx, false, signal);
           const [source] = await tx<
@@ -488,6 +490,10 @@ suite(
               throw Error('fixture_actual_execution_denied');
             return this.source(selector, row);
           },
+          storedSources: async (selectors) => {
+            const row = await readSource();
+            return selectors.map((selector) => this.source(selector, row));
+          },
           storedSource: async (selector) => {
             // Deliberately independent of execution_live. Current source and
             // original call association still have to be present and match.
@@ -531,17 +537,21 @@ suite(
           signal,
         );
       }
-      remember(
+      async remember(
         input: unknown = { summary: '原始候选', details: '原始完整说明' },
         signal = live(),
         request = this.rememberRequest,
       ) {
-        return this.port.remember(
+        const result = await this.port.remember(
           this.context,
           this.target(request),
-          input,
+          { action: 'remember', ...(input as object) },
           signal,
         );
+        expect(result).not.toHaveProperty('summary');
+        const [row] =
+          await database.db`select memory_id from allrice_employee_memory_operations where owner_id=${this.scope.ownerId} and operation_key=${result.operationKey}`;
+        return { ...result, id: row!.memory_id as string };
       }
       async reconcile(request = this.rememberRequest) {
         const row = await this.row(database.db, false, live()),
@@ -688,6 +698,40 @@ suite(
           });
       });
       return f;
+    }
+    it('measures native issue, continuation and write costs without per-pin reads', async () => {
+      for (const total of sizes) {
+        const f = await setup();
+        await database.db.begin((tx) => seedIndex(tx, f.scope, total));
+        const t = await traceMemory(database.db);
+        try {
+          const document = await t.measure('native-issue', total, () =>
+            f.issue(),
+          );
+          expect(Buffer.byteLength(document)).toBeLessThanOrEqual(18303);
+          expect(
+            await t.measure('native-restore', total, () => f.restore()),
+          ).toEqual(document);
+          if (total === 101) expect(await f.read(101)).toContain('事实101');
+          const result = await t.measure('native-write', total, () =>
+            f.remember({ summary: '周报风险', details: '财务除外' }),
+          );
+          if (total === 2048) expect(result.budgetTight).toBe(true);
+        } finally {
+          await t.close();
+        }
+      }
+    }, 60000);
+    async function writing(pairs: PersonalMemoryPair[] = [], custom = false) {
+      const f = await setup(pairs, custom);
+      await f.issue();
+      f.pids.length = 0;
+      return f;
+    }
+    async function newIndex(f: MissingProducerOwnerContractFixture) {
+      // The fixture has a single synthetic B. Remove only its setup snapshot to model a fresh issuance.
+      await database.db`delete from allrice_employee_memory_contexts where id=${(await f.state())!.id}`;
+      return f.issue();
     }
     async function effects(f: MissingProducerOwnerContractFixture) {
       const [row] = await database.db<
@@ -878,7 +922,7 @@ suite(
     it.each(['archive', 'assignment withdrawal'] as const)(
       'commits the admitted candidate before real employee %s without a foreign-key lock inversion',
       async (operation) => {
-        const f = await setup([], true);
+        const f = await writing([], true);
         const entered = gate();
         const release = gate();
         releases.push(() => release.resolve());
@@ -947,8 +991,7 @@ suite(
             {
               status: 'fulfilled',
               value: expect.objectContaining({
-                state: 'pending',
-                requiresConfirmation: true,
+                status: 'applied',
               }),
             },
             { status: 'fulfilled', value: undefined },
@@ -1026,13 +1069,6 @@ suite(
             details: i % 2 ? null : '完整说明',
           })),
         );
-        if (count > 100) {
-          await expect(f.issue()).rejects.toMatchObject({
-            code: 'MEMORY_CONTEXT_UNAVAILABLE',
-          });
-          expect(await f.state()).toBeNull();
-          return;
-        }
         const text = await f.issue(),
           saved = (await f.state())!;
         expect(saved.state.pins).toHaveLength(count);
@@ -1048,8 +1084,89 @@ suite(
       },
     );
 
-    it('persists one pending pair/revision/audit/receipt for concurrent same-call retries, and conflicts on changed payload', async () => {
-      const f = await setup(
+    it('updates, forgets, reopens its exact frozen document and invalidates only its own archived numbers until clear', async () => {
+      const f = await writing([{ summary: '保留本人的条目', details: null }]);
+      const initial = await f.remember({
+        summary: '周报先列风险',
+        details: '财务周报除外',
+      });
+      const doc = await newIndex(f);
+      const pins = (await f.state())!.state.pins;
+      const target = pins.find((p) => p.id === initial.id)!;
+      await f.read(target.number);
+      const before = await f.state();
+      const update = {
+        action: 'update',
+        number: target.number,
+        summary: '周报先列进度',
+        details: '财务周报除外',
+        memoryClass: 'user_preference',
+      };
+      const call = await f.secondCall();
+      const result = await f.remember(update, live(), call);
+      expect(result.status).toBe('applied');
+      expect(await f.restore()).toBe(doc);
+      await expect(f.read(target.number)).rejects.toMatchObject({
+        code: 'MEMORY_TARGET_INVALIDATED',
+      });
+      expect(await f.state()).toEqual(before);
+      expect(await f.remember(update, live(), call)).toEqual(result);
+      const other = pins.find((p) => p.id !== initial.id)!;
+      await expect(
+        f.remember(
+          { ...update, number: other.number },
+          live(),
+          await f.secondCall(),
+        ),
+      ).rejects.toMatchObject({ details: { reason: 'cas_conflict' } });
+      expect(await f.read(other.number)).toContain('保留本人的条目');
+      const fresh = await newIndex(f);
+      expect(fresh).toContain('周报先列进度');
+      expect(fresh).not.toContain('周报先列风险');
+      const n = (await f.state())!.state.pins.find(
+        (p) => p.id === result.id,
+      )!.number;
+      const forgetCall = await f.secondCall();
+      await f.remember(
+        { action: 'forget', reason: 'explicit', number: n },
+        live(),
+        forgetCall,
+      );
+      await expect(f.read(n)).rejects.toMatchObject({
+        code: 'MEMORY_TARGET_INVALIDATED',
+      });
+      expect(await f.reconcile(forgetCall)).toMatchObject({
+        originalReceiptCurrent: true,
+      });
+      const query = {
+        workspaceId: f.scope.workspaceId,
+        instanceId: f.scope.instanceId,
+      };
+      const list = await f.port.list(f.context, query, live());
+      const clear = {
+        ...query,
+        collectionVersion: list.collectionVersion,
+        idempotencyKey: randomUUID(),
+      };
+      expect(await f.port.clear(f.context, clear, live())).toMatchObject({
+        status: 'applied',
+      });
+      await expect(f.restore()).rejects.toMatchObject({
+        code: 'MEMORY_CONTEXT_UNAVAILABLE',
+      });
+      await f.port.create(
+        f.context,
+        { ...query, idempotencyKey: randomUUID(), summary: '后来记住' },
+        live(),
+      );
+      await f.port.clear(f.context, clear, live(), true);
+      await f.port.clear(f.context, clear, live());
+      expect((await f.port.list(f.context, query, live())).counts.active).toBe(
+        1,
+      );
+    });
+    it('persists one active pair/revision/audit/receipt for concurrent same-call retries, and conflicts on changed payload', async () => {
+      const f = await writing(
         Array.from({ length: 100 }, (_, i) => ({
           summary: `active${i}`,
           details: null,
@@ -1069,9 +1186,7 @@ suite(
       expect(results[1]).toEqual(results[0]);
       expect(results[2]).toEqual(results[0]);
       expect(results[0]).toMatchObject({
-        summary: '同一 候选',
-        state: 'pending',
-        requiresConfirmation: true,
+        status: 'applied',
       });
       await f.change({ config_ref: 'fixture-config-2' });
       expect(await f.remember(input)).toEqual(results[0]);
@@ -1089,7 +1204,7 @@ suite(
         { workspaceId: f.scope.workspaceId, instanceId: f.scope.instanceId },
         live(),
       );
-      expect(list.counts).toEqual({ active: 100, pending: 1, maxActive: 100 });
+      expect(list.counts).toEqual({ active: 101, pending: 0 });
       const [row] = await database.db<
         { source_type: string; source_id: string | null; metadata: unknown }[]
       >`
@@ -1103,15 +1218,15 @@ suite(
       expect(metadata).not.toHaveProperty('accessRevisionRef');
       expect(await f.reconcile()).toMatchObject({
         status: 'recorded',
-        id: results[0]!.id,
+        effect: { operationKey: results[0]!.operationKey },
         originalReceiptCurrent: true,
       });
     });
 
-    it.each(['confirm', 'correct', 'withdraw'] as const)(
+    it.each(['correct', 'withdraw'] as const)(
       'uses original %s semantics, keeps native metadata and invalidates the old candidate receipt',
       async (action) => {
-        const f = await setup(),
+        const f = await writing(),
           receipt = await f.remember();
         const expected = await mutation(f, receipt.id);
         await f.change({ execution_live: false });
@@ -1132,16 +1247,12 @@ suite(
         else await f.port[action](f.context, expected, live());
         const current = await f.reconcile();
         expect(current).toMatchObject({
-          id: receipt.id,
-          revision: receipt.revision + 1,
-          state: action === 'withdraw' ? 'withdrawn' : 'active',
+          effect: { operationKey: receipt.operationKey, current: false },
           originalReceiptCurrent: false,
         });
         expect(current).not.toHaveProperty('summary');
         await f.change({ execution_live: true });
-        await expect(f.remember()).rejects.toMatchObject({
-          details: { reason: 'idempotency_conflict' },
-        });
+        await expect(f.remember()).resolves.toMatchObject({ current: false });
         const [row] = await database.db<
           { metadata: unknown }[]
         >`select metadata from allrice_memories where id=${receipt.id}`;
@@ -1150,7 +1261,7 @@ suite(
     );
 
     it('requires real current source for pending transitions, while message/null without controlled native metadata stays denied', async () => {
-      const f = await setup(),
+      const f = await writing(),
         receipt = await f.remember(),
         expected = await mutation(f, receipt.id);
       await f.change({ execution_live: false, source_allowed: false });
@@ -1206,14 +1317,14 @@ suite(
             live(),
           )
         ).memory.state,
-      ).toBe('pending');
+      ).toBe('active');
       // No original execution is required for the actual stored-source branch.
       await f.port.confirm(f.context, expected, live());
-      expect((await f.reconcile()).state).toBe('active');
+      expect(await f.reconcile()).toMatchObject({ status: 'recorded' });
     });
 
     it('rechecks ALL issued pins: withdrawing one source prevents disclosing the other ordinal without spending budget', async () => {
-      const f = await setup(),
+      const f = await writing(),
         a = await f.remember(),
         otherRequest = await f.secondCall(),
         b = await f.remember(
@@ -1221,9 +1332,8 @@ suite(
           live(),
           otherRequest,
         );
-      await f.port.confirm(f.context, await mutation(f, a.id), live());
-      await f.port.confirm(f.context, await mutation(f, b.id), live());
-      await f.issue();
+
+      await newIndex(f);
       const before = (await f.state())!,
         aPin = before.state.pins.find((pin) => pin.id === a.id)!,
         bPin = before.state.pins.find((pin) => pin.id === b.id)!;
@@ -1334,10 +1444,10 @@ suite(
     );
 
     it('rechecks pinned source authority at dispatch after a concurrent revoke, without the original VM', async () => {
-      const f = await setup();
+      const f = await writing();
       const candidate = await f.remember();
       await f.port.confirm(f.context, await mutation(f, candidate.id), live());
-      const document = await f.issue();
+      const document = await newIndex(f);
       await f.read(1);
       await f.change({ execution_live: false, first_allowed: false });
       const before = await f.state();
@@ -1443,11 +1553,11 @@ suite(
           archived: true,
         });
         await expect(f.restore()).rejects.toMatchObject({
-          code: 'authorization_denied',
+          code: 'MEMORY_CONTEXT_UNAVAILABLE',
         });
         await f.change({ execution_live: true });
         await expect(f.read(1)).rejects.toMatchObject({
-          code: 'authorization_denied',
+          code: 'MEMORY_CONTEXT_UNAVAILABLE',
         });
         expect(await f.state()).toEqual(before);
       },
@@ -1502,17 +1612,17 @@ suite(
         if (phase === 'issue') {
           expect(before).toBeNull();
           await expect(f.issue()).rejects.toMatchObject({
-            code: 'authorization_denied',
+            code: 'MEMORY_CONTEXT_UNAVAILABLE',
           });
           expect(await f.state()).toBeNull();
           return;
         }
         await expect(f.restore()).rejects.toMatchObject({
-          code: 'authorization_denied',
+          code: 'MEMORY_CONTEXT_UNAVAILABLE',
         });
         await f.change({ execution_live: true });
         await expect(f.read(1)).rejects.toMatchObject({
-          code: 'authorization_denied',
+          code: 'MEMORY_CONTEXT_UNAVAILABLE',
         });
         expect(await f.state()).toEqual(before);
       },
@@ -1544,7 +1654,7 @@ suite(
     });
 
     it('rolls back the actual pair/revision/audit when original receipt insertion fails, preserving the SQL diagnosis', async () => {
-      const f = await setup(),
+      const f = await writing(),
         before = await effects(f);
       await f.change({ reject_receipt: true });
       await expect(f.remember()).rejects.toMatchObject({
@@ -1557,7 +1667,9 @@ suite(
       });
       await f.change({ reject_receipt: false });
       const original = await f.remember();
-      expect((await f.reconcile()).id).toBe(original.id);
+      expect(await f.reconcile()).toMatchObject({
+        effect: { operationKey: original.operationKey },
+      });
       expect(await effects(f)).toMatchObject({
         memories: 1,
         revisions: 1,
@@ -1567,7 +1679,7 @@ suite(
     });
 
     it('serializes original-call reconciliation behind the real in-flight memory transaction, rather than reporting temporary absence as zero effect', async () => {
-      const f = await setup(),
+      const f = await writing(),
         key = `fixture-native-receipt-gate:${randomUUID()}`;
       await f.change({ receipt_gate: key });
       const fixtureLock = await hold(
@@ -1583,18 +1695,18 @@ suite(
       await fixtureLock.done;
       const receipt = await remembering;
       expect(await reconciling).toMatchObject({
-        id: receipt.id,
+        effect: { operationKey: receipt.operationKey },
         originalReceiptCurrent: true,
       });
       expect(await f.reconcile()).toMatchObject({
-        id: receipt.id,
+        effect: { operationKey: receipt.operationKey },
         originalReceiptCurrent: true,
       });
       expect((await effects(f))!.memories).toBe(1);
     });
 
     it('joins actual blocked SQL/rollback on abort and returns the original cancellation only after no candidate effect remains', async () => {
-      const f = await setup(),
+      const f = await writing(),
         controller = new AbortController(),
         reason = new Error('original native cancel');
       const barrier = await hold(
@@ -1623,7 +1735,7 @@ suite(
     });
 
     it('suppresses delivery after cancellation DURING actual PG commit, retains the committed receipt and reconciles the original call', async () => {
-      const f = await setup(),
+      const f = await writing(),
         key = `fixture-real-commit:${randomUUID()}`;
       await f.change({ commit_gate: key });
       const barrier = await hold(
@@ -1673,7 +1785,7 @@ suite(
     });
 
     it('retains a lost real-commit ACK diagnosis without replay and finds the persisted original-call effect', async () => {
-      const f = await setup(),
+      const f = await writing(),
         ackLost = new Error('fixture lost ACK after actual PG commit');
       const createDedicated = client.createDedicatedDatabase;
       // Test-only fault at the transport-result boundary AFTER real PG commit.
@@ -1754,10 +1866,10 @@ suite(
     });
 
     it('holds the separate current HUMAN SOURCE fence after all-pin validation through the actual spend commit', async () => {
-      const f = await setup(),
+      const f = await writing(),
         receipt = await f.remember();
       await f.port.confirm(f.context, await mutation(f, receipt.id), live());
-      await f.issue();
+      await newIndex(f);
       const key = `fixture-context-spend:${randomUUID()}`;
       await f.change({ context_gate: key });
       const barrier = await hold(

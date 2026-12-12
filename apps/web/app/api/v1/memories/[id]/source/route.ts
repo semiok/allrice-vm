@@ -1,3 +1,4 @@
+import { DataAccessError } from '@allrice/database';
 import {
   EmployeeMemoryListQuerySchema,
   MemoryDetailQueryProjectionSchema,
@@ -16,6 +17,13 @@ export async function GET(
 ) {
   try {
     const context = await requireRequestContext(request);
+    const expected = request.headers.get('x-allrice-expected-session-id');
+    const viewer = request.headers.get('x-allrice-expected-viewer-id');
+    if (
+      (expected && expected !== context.sessionId) ||
+      (viewer && viewer !== context.actor.id)
+    )
+      throw new DataAccessError('authentication_required');
     const { id } = await route.params;
     const params = new URL(request.url).searchParams;
     const query = EmployeeMemoryListQuerySchema.parse(

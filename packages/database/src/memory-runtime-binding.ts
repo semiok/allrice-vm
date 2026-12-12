@@ -13,6 +13,7 @@ import {
   type ActualNativeExecutionSelectorProjection,
   type AdoptedHumanSourceProjection,
   type CurrentEmployeeBusinessProjection,
+  type ApplicationBuiltinModulesProjection,
   type EmployeeBusinessTargetProjection,
   type LogicalExecutionBindingProjection,
   type OriginalExecutionSelectorProjection,
@@ -63,11 +64,15 @@ export interface MemoryRuntimeOwnerReads {
   stored(
     input: OriginalExecutionSelectorProjection,
   ): Promise<MemoryRuntimeExecution>;
-  /** Human-source authority follows memory-order, consistently with original
+  /** Human-source authority precedes memory-order, consistently with original
    * pending-management transitions. Do not reverse the current/source locks. */
   adopted(
     input: ActualNativeCallSelectorProjection,
   ): Promise<AdoptedHumanSourceProjection>;
+  storedSources(
+    selectors: StoredHumanSourceSelectorProjection[],
+    roots: ReadonlyMap<string, unknown>,
+  ): Promise<AdoptedHumanSourceProjection[]>;
   storedSource(
     input: StoredHumanSourceSelectorProjection,
   ): Promise<AdoptedHumanSourceProjection>;
@@ -88,7 +93,7 @@ export interface MemoryRuntimeAssembly {
     context: RequestContext,
     target: EmployeeBusinessTargetProjection,
     signal: AbortSignal,
-  ): Promise<CurrentEmployeeBusinessProjection>;
+  ): Promise<ApplicationBuiltinModulesProjection>;
   /** Package-private session parameter, not a frozen public assembly signature.
    * The returned named readers retain owner authority locks until outer commit;
    * neither the SQL handle nor any generic participation token is returned. */
@@ -97,7 +102,8 @@ export interface MemoryRuntimeAssembly {
     context: RequestContext,
     target: EmployeeBusinessTargetProjection,
     signal: AbortSignal,
-    preflight?: CurrentEmployeeBusinessProjection,
+    preflight?: ApplicationBuiltinModulesProjection,
+    deferDenialAudit?: (record: () => Promise<void>) => void,
   ): Promise<MemoryRuntimeOwnerReads>;
 }
 

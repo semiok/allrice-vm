@@ -2194,23 +2194,32 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli)(
-  'runs the sealed account memory tool after the prompt ACK and fences it to the exact native occurrence',
+it.skipIf(!cli).each([false, true])(
+  'runs the sealed account memory tool after the prompt ACK and fences it to the exact native occurrence (file reference: %s)',
   { tags: [tag], timeout: 45000 },
-  async () => {
+  async (fileReference) => {
     const signal = AbortSignal.timeout(35000);
     const source = deferred<{
       f: Awaited<ReturnType<typeof setup>>;
       sessionId: string;
     }>();
     const ack = deferred();
-    const used = deferred();
+    let writes = 0;
     const outcome = deferred();
     const attempts = new Map<string, number>();
     const capability = 'm'.repeat(43);
     const route = { provider: 'openai-codex', model: 'account-memory-fixture' };
-    const candidate = { summary: '周报先写结论', details: '按用户原话保存' };
-    const result = '候选记忆已记录，等待用户确认';
+    const candidate = {
+      action: 'remember',
+      memoryClass: 'work_note',
+      summary: '周报先写结论',
+      details: '按用户原话保存',
+    };
+    const result = JSON.stringify({
+      status: 'applied',
+      operationKey: randomUUID(),
+      current: true,
+    });
     let count = 0;
     const server = createServer((request, response) => {
       void (async () => {
@@ -2240,8 +2249,8 @@ it.skipIf(!cli)(
             expect(native?.observation).toMatchObject({
               proofState: 'adopted',
               memoryToolVersions: {
-                memory_read: 'allrice-native-employee-memory-v1',
-                memory_remember: 'allrice-native-employee-memory-v1',
+                memory_read: 'allrice-native-employee-memory-v3',
+                memory_remember: 'allrice-native-employee-memory-v3',
               },
             });
             expect(native?.recipient).toBe(body.recipient);
@@ -2273,7 +2282,7 @@ it.skipIf(!cli)(
                   expect(fact.name).toBe('mcp__allrice__memory_remember');
                   expect(fact.human.occurrence).toEqual(occurrence);
                   expect(argumentsFromTool?.value).toMatchObject(candidate);
-                  used.resolve();
+                  writes++;
                   return { outcome: 'result', text: result };
                 },
               );
@@ -2289,7 +2298,11 @@ it.skipIf(!cli)(
           String(request.headers['x-allrice-model-call-reference']),
         );
         if (attempt === 2) {
-          expect(JSON.stringify(body)).toContain(result);
+          expect(JSON.stringify(body)).toContain(
+            fileReference
+              ? '仅可使用当前唯一已采用的真人纯文本'
+              : JSON.stringify(result),
+          );
           outcome.resolve();
         }
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
@@ -2361,11 +2374,7 @@ it.skipIf(!cli)(
       true,
     );
     await observer.ready;
-    const completed = Promise.all([
-      used.promise,
-      outcome.promise,
-      observer.settled,
-    ]);
+    const completed = Promise.all([outcome.promise, observer.settled]);
     void completed.catch(() => {});
     expect(
       await scope.invoke(
@@ -2380,7 +2389,14 @@ it.skipIf(!cli)(
                 sessionId,
                 requestId,
                 mode: 'queue',
-                content: [{ type: 'text', text: '记住，以后周报先写结论。' }],
+                content: [
+                  {
+                    type: 'text',
+                    text: fileReference
+                      ? '记住，[allrice-file:v1:file]'
+                      : '记住，以后周报先写结论。',
+                  },
+                ],
               },
             }),
         },
@@ -2392,8 +2408,15 @@ it.skipIf(!cli)(
     ack.resolve();
     await expect(waitForPromptFact(completed, signal)).resolves.toEqual([
       undefined,
-      undefined,
       'ended',
+    ]);
+    expect(writes).toBe(fileReference ? 0 : 1);
+    expect(await f.toolOutcomes()).toEqual([
+      {
+        sessionId,
+        isError: fileReference,
+        ...(fileReference && { code: 'MEMORY_SOURCE_DENIED' }),
+      },
     ]);
   },
 );

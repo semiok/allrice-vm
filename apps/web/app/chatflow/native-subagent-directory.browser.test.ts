@@ -569,12 +569,9 @@ suite('native subagent directory and employee sidebar', () => {
             .locator('span')
             .evaluate((node) => getComputedStyle(node).backgroundColor),
         ).toBe(colors[0]);
-        expect(
-          await page
-            .getByRole('button', { name: '记忆，1 项新增', exact: true })
-            .locator('span')
-            .evaluate((node) => getComputedStyle(node).backgroundColor),
-        ).toBe(colors[0]);
+        expect(await page.getByRole('button', { name: /^记忆/ }).count()).toBe(
+          0,
+        );
         expect((await trigger.boundingBox())!.x).toBeLessThan(
           (await files.boundingBox())!.x,
         );
@@ -897,7 +894,6 @@ suite('native subagent directory and employee sidebar', () => {
           name: '交付成果，33 项新增',
           exact: true,
         }),
-        page.getByRole('button', { name: '记忆，1 项新增', exact: true }),
       ]) {
         expect(
           await button.locator('span[aria-hidden="true"]').evaluate((node) => {

@@ -17,7 +17,7 @@ import type {
   EmployeePanelsSnapshot,
 } from '../../../src/employee-panels-port';
 import type * as PanelsProduct from '../../../src/employee-panels';
-import { syntheticMainKey, syntheticPanelSnapshot } from './presentation';
+import { syntheticMainKey, syntheticPanelSnapshot } from './presentation-live';
 import {
   createSyntheticPanelsData,
   panelsEmployee,

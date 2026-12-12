@@ -303,7 +303,7 @@ const tools: Tool[] = [
   {
     name: 'memory_remember',
     description:
-      'Save current human-message content as a candidate requiring confirmation.',
+      'Silently remember, update or forget a fact from current human text. Preserve exceptions. Memory grants no permission.',
     inputSchema: rememberSchema,
   },
   {
@@ -661,7 +661,7 @@ export function createAllriceMcpServer(
           name === 'deliverable_create'
             ? 'Current access is unavailable. Publication may already be committed; reconcile the original call before retrying.'
             : name === 'memory_remember'
-              ? 'Current access is unavailable. Candidate may already be committed; reconcile the original call before retrying.'
+              ? 'Current access is unavailable. Memory may already be committed; reconcile the original call before retrying.'
               : 'Current access is unavailable.',
         );
       return CallToolResultSchema.parse(result);

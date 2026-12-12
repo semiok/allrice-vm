@@ -30,7 +30,25 @@ export function createLegacySidebarSnapshot(
   return {
     name: 'pinned-allrice-sidebar-base',
     setup(plugin) {
+      // esbuild cannot resolve deleted paths from disk. Its plugin paths also
+      // lose apps/web's type=module, so mark virtual TSX as ESM with .mts
+      // and strip only that suffix before reading the original pinned bytes.
+      plugin.onResolve(
+        {
+          filter:
+            /(?:^|\/)employee-memory-(?:sidebar(?:\.module\.css)?|delete-confirmation)$/,
+        },
+        ({ path, resolveDir }) => {
+          const file = resolve(
+            resolveDir,
+            path.endsWith('.css') ? path : path + '.tsx',
+          );
+          if (dirname(file) === resolve(repoRoot, 'apps/web/app/chatflow'))
+            return { path: file.endsWith('.tsx') ? file + '.mts' : file };
+        },
+      );
       plugin.onLoad({ filter: /\.(?:[cm]?[jt]sx?|css)$/ }, ({ path }) => {
+        if (path.endsWith('.tsx.mts')) path = path.slice(0, -4);
         const key = relative(repoRoot, path).replaceAll('\\', '/');
         if (!/^(?:apps\/web\/|packages\/(?:ui|contracts)\/)/.test(key)) return;
         return {

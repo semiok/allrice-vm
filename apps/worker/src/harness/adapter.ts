@@ -1,5 +1,8 @@
 import type { ReferenceImagePort } from '@allrice/database';
-import type { ReferenceReadImageResult } from '@allrice/contracts';
+import type {
+  ReferenceReadImageResult,
+  MemoryAdoption,
+} from '@allrice/contracts';
 import type { createRunDeliveryPort } from '../final-delivery/run-delivery.js';
 import type { NativeSubagentFollowInput } from './native-subagent-follow.js';
 import type { PersonalScenePromptSource } from './personal-scene-prompt.js';
@@ -35,6 +38,7 @@ export interface HarnessToolCall {
   id: string;
   name: string;
   arguments: Record<string, unknown>;
+  memoryAdoption?: MemoryAdoption;
   nativeSessionId?: string;
 }
 

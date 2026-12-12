@@ -73,7 +73,7 @@ interface EmployeeDetailsDialogProps {
   onProfileUpdated?: (instance: EmployeeInstance) => void;
   onAuthenticationRequired?: () => void;
   onProfileAuthenticationRequired?: () => void;
-  onOpenMemory?: (instanceId: string) => void;
+
   onArchive?: (profile: EmployeeDetailsProfile) => void;
   organizationView?: { organizationId: string; userId: string };
   sceneCatalog?: EmployeeSceneCatalogController;
@@ -97,7 +97,12 @@ export function EmployeeDetailsDialog(props: EmployeeDetailsDialogProps) {
   // even for the frame before an effect or an aborted request settles.
   return (
     <EmployeeDetailsReader
-      key={`${props.scopeId}/${props.workspaceId}/${props.instanceId ?? 'missing'}`}
+      key={JSON.stringify([
+        props.scopeId,
+        props.workspaceId,
+        props.instanceId,
+        props.headers['x-allrice-expected-session-id'],
+      ])}
       {...props}
       fileWrites={fileWrites.current}
     />
@@ -110,6 +115,10 @@ function EmployeeDetailsReader(
   },
 ) {
   const queryScope = useOptionalWorkbenchQueryScope();
+  const evictDetails = useCallback(() => {
+    if (queryScope && !queryScope.signal.aborted)
+      void queryScope.evict('employee-details').catch(() => {});
+  }, [queryScope]);
   const skills = useEmployeeSkillsHostView();
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<
@@ -729,14 +738,19 @@ function EmployeeDetailsReader(
                       ) : undefined))
                 }
                 memoryEntry={
+                  data.profile.canManageMemory === true &&
                   !props.organizationView &&
-                  props.onOpenMemory && (
+                  !props.scopeDenied &&
+                  !queryScope?.signal.aborted &&
+                  props.headers['x-allrice-expected-session-id'] && (
                     <EmployeeMemoryEntry
                       scopeId={props.scopeId}
                       workspaceId={props.workspaceId}
                       instanceId={data.profile.instanceId}
                       headers={props.headers}
-                      onOpen={props.onOpenMemory}
+                      name={data.profile.name}
+                      signal={queryScope?.signal}
+                      onAccessLost={evictDetails}
                       onAuthenticationRequired={props.onAuthenticationRequired}
                     />
                   )

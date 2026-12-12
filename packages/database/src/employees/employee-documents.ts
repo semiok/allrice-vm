@@ -22,13 +22,12 @@ import {
   RuntimePolicyError,
   runtimePolicyDigest,
 } from '../runtime-policy-digest.ts';
-import { personalMemoryIndexReadPredicate } from '../workspace/employee-memory-read.ts';
-import { renderPinnedMemoryIndexV2 } from '../memory-context-render.ts';
 import {
-  canDiscloseLegacyRunMemory,
-  nativeMemoryMetadataKey,
-  type LegacyMemoryDisclosureOrigin,
-} from '../memory-native-source.ts';
+  residentRows,
+  type personalMemoryIndexReadPredicate,
+} from '../workspace/employee-memory-read.ts';
+import { renderPinnedMemoryIndexV2 } from '../memory-context-render.ts';
+import { lockOrigins } from '../memory-pins.ts';
 import { memoryPairDigest } from '../workspace/employee-memory-primitives.ts';
 import {
   getEmployeeInstance,
@@ -396,17 +395,7 @@ export async function freezeEmployeeMemoryIndexV2(
         personaInput.employeeId,
       )
     : undefined;
-  const rows = await sql<
-    (LegacyMemoryDisclosureOrigin & {
-      id: string;
-      revision: number;
-      summary: string | null;
-      details: string | null;
-    })[]
-  >`select m.id,m.revision,m.summary,m.details,m.source_type,m.source_id,
-    m.metadata ? ${nativeMemoryMetadataKey} native_source from allrice_memories m
-    where ${personalMemoryIndexReadPredicate(sql, scope)}
-    order by m.updated_at desc,m.id desc`;
+  const { rows } = await residentRows(sql, scope, false);
   const entries = rows.map((row, i) => {
     const pair = PersonalMemoryPairSchema.parse({
       summary: row.summary,
@@ -428,12 +417,11 @@ export async function freezeEmployeeMemoryIndexV2(
   const pins = entries.map(({ pin }) => pin);
   const disclosureOrdinals = new Set<number>();
   if (inlineDetails) {
-    for (const [i, row] of rows.entries())
-      if (
-        row.details !== null &&
-        (await canDiscloseLegacyRunMemory(sql, scope, row))
-      )
+    const allowed = await lockOrigins(sql, scope, rows);
+    rows.forEach((row, i) => {
+      if (row.details !== null && !row.native_source && allowed(row))
         disclosureOrdinals.add(i + 1);
+    });
   }
   const memory = renderPinnedMemoryIndexV2(
     entries.map(({ pair }) => pair),

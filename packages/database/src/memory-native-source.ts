@@ -149,17 +149,20 @@ export async function preparePendingNativeMemorySource(
     },
     signal,
   );
+  const selector =
+    StoredHumanSourceSelectorProjectionSchema.strip().parse(stored);
+  const current = await readWorkflowStoredMemorySource(
+    tx,
+    context,
+    authority,
+    selector,
+    signal,
+  );
   return {
-    async storedSource(selector) {
-      if (selector.threadId !== stored.threadId)
+    async storedSource(input) {
+      if (JSON.stringify(input) !== JSON.stringify(selector))
         throw new DataAccessError('authorization_denied');
-      return readWorkflowStoredMemorySource(
-        tx,
-        context,
-        authority,
-        selector,
-        signal,
-      );
+      return current;
     },
   };
 }

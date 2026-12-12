@@ -6,11 +6,17 @@ import {
   type ApplicationBuiltinModulesProjection,
   type EmployeeBusinessTargetProjection,
   type RequestContext,
+  type Visibility,
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
 import { DataAccessError } from './data.ts';
 import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
-import { resolveEmployeeSessionInstance } from './employees/employee-instances.ts';
+import { employeeMemoryScope } from './workspace/employee-memory.ts';
+import {
+  hasWorkspaceAccess,
+  requireSessionRead,
+} from './workspace/session-policy.ts';
+type LockedCaller = { deferDenialAudit(record: () => Promise<void>): void };
 
 /** Same owner, assigned employee, active thread and rollout, held until commit.
  * This verifies no VM liveness or original execution facts. */
@@ -22,6 +28,7 @@ export async function readLockedNativeMemoryScopeAuthority(
     'workspaceId' | 'employeeInstanceId' | 'threadId'
   >,
   signal: AbortSignal,
+  lockedCaller?: LockedCaller,
 ) {
   signal.throwIfAborted();
   if (
@@ -32,45 +39,65 @@ export async function readLockedNativeMemoryScopeAuthority(
   )
     throw new DataAccessError('authorization_denied');
 
-  const [selection] = await tx<{ employee_assignment_id: string }[]>`
-    select employee_assignment_id from allrice_chat_sessions
-    where id=${target.threadId} and organization_id=${context.organizationId}
-      and workspace_id=${target.workspaceId} and owner_id=${context.actor.id}
-      and coalesce(employee_instance_id,employee_assignment_id)=${target.employeeInstanceId}
-      and execution_generation='4.0' and archived_at is null
-  `;
-  signal.throwIfAborted();
-  if (!selection?.employee_assignment_id)
+  if (lockedCaller && !hasWorkspaceAccess(context, target.workspaceId))
     throw new DataAccessError('authorization_denied');
-
-  // D-entry locks principal → assignment → instance → Session → release.
-  // Passing an explicit existing instance excludes legacy materialization.
-  const employee = await resolveEmployeeSessionInstance(
-    { ...context, workspaceId: target.workspaceId },
-    selection.employee_assignment_id,
-    target.employeeInstanceId,
-    tx,
-  );
+  if (!lockedCaller)
+    await employeeMemoryScope(
+      context,
+      target.workspaceId,
+      target.employeeInstanceId,
+      tx,
+      'read',
+    );
+  const [thread] = await tx<
+    {
+      id: string;
+      organization_id: string;
+      workspace_id: string;
+      owner_id: string;
+      visibility: Visibility;
+      archived_at: Date | null;
+      execution_generation: string;
+      employee_id: string | null;
+      revision: number | null;
+      employee_version_id: string | null;
+      storage_write: boolean | null;
+    }[]
+  >`
+    select t.id,t.organization_id,t.workspace_id,t.owner_id,t.visibility,t.archived_at,t.execution_generation,
+      a.employee_id,i.revision,v.id employee_version_id,
+      (v.manifest->'capabilities' ? 'storage:write' and not (v.manifest#>'{securityPolicy,deniedCapabilities}' ? 'storage:write')) storage_write
+    from allrice_chat_sessions t
+    left join allrice_employee_assignments a on a.id=t.employee_assignment_id
+      and a.organization_id=t.organization_id and a.workspace_id=t.workspace_id and a.user_id=t.owner_id and a.active
+    left join allrice_employee_instances i on i.id=coalesce(t.employee_instance_id,t.employee_assignment_id)
+      and i.assignment_id=a.id and i.organization_id=t.organization_id and i.workspace_id=t.workspace_id
+      and i.id=${target.employeeInstanceId} and i.owner_id=t.owner_id and i.archived_at is null
+    left join allrice_employee_versions v on v.id=a.employee_version_id and v.employee_id=a.employee_id
+    where t.id=${target.threadId} and t.organization_id=${context.organizationId}
+      and t.workspace_id=${target.workspaceId}
+    for share of t`;
   signal.throwIfAborted();
-  const [thread] = await tx<{ employee_id: string }[]>`
-    select a.employee_id from allrice_chat_sessions t
-    join allrice_employee_assignments a on a.id=t.employee_assignment_id
-      and a.organization_id=t.organization_id and a.workspace_id=t.workspace_id
-      and a.user_id=t.owner_id
-    where t.id=${target.threadId} and t.organization_id=${employee.organizationId}
-      and t.workspace_id=${employee.workspaceId} and t.owner_id=${employee.ownerId}
-      and t.employee_assignment_id=${employee.assignmentId}
-      and coalesce(t.employee_instance_id,t.employee_assignment_id)=${employee.id}
-      and t.execution_generation='4.0' and t.archived_at is null
-    for share of t
-  `;
-  signal.throwIfAborted();
-  if (!thread) throw new DataAccessError('authorization_denied');
+  if (!thread)
+    throw new DataAccessError(
+      lockedCaller ? 'not_found' : 'authorization_denied',
+    );
+  if (lockedCaller)
+    await requireSessionRead(context, thread, lockedCaller.deferDenialAudit);
+  if (
+    thread.owner_id !== context.actor.id ||
+    thread.execution_generation !== '4.0' ||
+    thread.archived_at ||
+    !thread.employee_id ||
+    thread.revision === null ||
+    !thread.employee_version_id
+  )
+    throw new DataAccessError('authorization_denied');
   const { policy: currentPolicy, released } =
     await readDEntryOrganizationRelease(
       {
-        organizationId: employee.organizationId,
-        personId: employee.ownerId,
+        organizationId: context.organizationId,
+        personId: context.actor.id,
       },
       tx,
       true,
@@ -79,22 +106,27 @@ export async function readLockedNativeMemoryScopeAuthority(
   if (!released) throw new DataAccessError('authorization_denied');
 
   const identity = DEntryIdentitySchema.parse({
-    organizationId: employee.organizationId,
-    workspaceId: employee.workspaceId,
-    personId: employee.ownerId,
-    employeeInstanceId: employee.id,
-    employeeRevision: employee.revision,
-    employeeVersionId: employee.source.employeeVersionId,
+    organizationId: context.organizationId,
+    workspaceId: target.workspaceId,
+    personId: context.actor.id,
+    employeeInstanceId: target.employeeInstanceId,
+    employeeRevision: thread.revision,
+    employeeVersionId: thread.employee_version_id,
     threadId: target.threadId,
   });
   const scope = EmployeeBusinessScopeProjectionSchema.parse({
-    organizationId: employee.organizationId,
-    workspaceId: employee.workspaceId,
-    ownerId: employee.ownerId,
-    employeeInstanceId: employee.id,
+    organizationId: context.organizationId,
+    workspaceId: target.workspaceId,
+    ownerId: context.actor.id,
+    employeeInstanceId: target.employeeInstanceId,
     employeeId: thread.employee_id,
   });
-  return { identity, scope, releaseRevision: currentPolicy.revision };
+  return {
+    identity,
+    scope,
+    releaseRevision: currentPolicy.revision,
+    storageWrite: thread.storage_write === true,
+  };
 }
 
 /** The verified application build is read before opening the transaction. */
@@ -104,6 +136,7 @@ export async function readLockedNativeMemoryAuthority(
   input: EmployeeBusinessTargetProjection,
   applicationModules: ApplicationBuiltinModulesProjection,
   signal: AbortSignal,
+  lockedCaller?: LockedCaller,
 ) {
   const target = EmployeeBusinessTargetProjectionSchema.parse(input);
   if (
@@ -118,6 +151,7 @@ export async function readLockedNativeMemoryAuthority(
     context,
     target,
     signal,
+    lockedCaller,
   );
   const current = CurrentEmployeeBusinessProjectionSchema.parse({
     scope: authority.scope,

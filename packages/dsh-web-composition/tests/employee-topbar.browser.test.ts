@@ -40,14 +40,14 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
-const labels = ['交付成果', '企业资料', '记忆', '能力'];
+const labels = ['交付成果', '企业资料', '能力'];
 const descriptions = [
   '员工交付的文件和你在对话中上传的文件',
   '公司、部门和你自己可用的参考资料',
-  '员工记住的你的偏好和工作习惯',
+
   '打开这位员工的业务工作台',
 ];
-const kinds = ['files', 'materials', 'experience', 'workflow'];
+const kinds = ['files', 'materials', 'workflow'];
 const session = 'session-00000000-0000-4000-8000-000000000036';
 const shortTitle = '销售复盘';
 const longTitle =
@@ -126,7 +126,18 @@ suite('installed employee topbar and native Start', () => {
       `${label} must remain pointer-reachable`,
     ).toBe(true);
   };
-  const fourVisible = async () => {
+  const threeVisible = async () => {
+    expect(await entries().getByRole('button', { name: /记忆/ }).count()).toBe(
+      0,
+    );
+    expect(
+      await page.evaluate(
+        () =>
+          performance
+            .getEntriesByType('resource')
+            .filter((e) => e.name.includes('/api/v1/memories')).length,
+      ),
+    ).toBe(0);
     for (const label of labels)
       await reachable(
         entries().getByRole('button', {
@@ -371,9 +382,9 @@ suite('installed employee topbar and native Start', () => {
         expect(await page.getByText('标准模式', { exact: true }).count()).toBe(
           0,
         );
-        await fourVisible();
+        await threeVisible();
         const launchers = entries().getByRole('button');
-        expect((await launchers.all()).length).toBe(4);
+        expect((await launchers.all()).length).toBe(3);
         expect(
           (
             await launchers.evaluateAll((nodes) =>
@@ -452,7 +463,7 @@ suite('installed employee topbar and native Start', () => {
             .count(),
         ).toBe(1);
         if (!mobile) {
-          await fourVisible();
+          await threeVisible();
           for (const [index, kind] of kinds.entries()) {
             await entries()
               .getByRole('button', {
@@ -465,24 +476,24 @@ suite('installed employee topbar and native Start', () => {
                 `allrice-employee-panels.${kind}`,
               kind,
             );
-            await fourVisible();
+            await threeVisible();
           }
         }
         await collapse();
-        await fourVisible();
+        await threeVisible();
         await nativeHeader(shortTitle, width);
         if (mobile) {
-          // Clicking any of the four topbar entries directly on mobile opens its pane.
+          // Clicking any of the three topbar entries directly on mobile opens its pane.
           await entries()
-            .getByRole('button', { name: /^记忆(?:，|$)/ })
+            .getByRole('button', { name: /^企业资料(?:，|$)/ })
             .click();
           await page.waitForFunction(
             () =>
               window.__allricePanelsIntegration!.evidence().activeKind ===
-              'allrice-employee-panels.experience',
+              'allrice-employee-panels.materials',
           );
           await collapse();
-          await fourVisible();
+          await threeVisible();
         }
         await openStart(); // Reopening after a selected business tab must be Start.
         await collapse();
@@ -500,7 +511,7 @@ suite('installed employee topbar and native Start', () => {
     await command('setTheme', 'light');
     await settle(page);
     await command('renameSession', shortTitle);
-    await fourVisible();
+    await threeVisible();
     try {
       // Inject a tall spacer inside the message scroller so scrollTop > 400 exercises real scroll lock.
       const scrolled = await page.evaluate(() => {
@@ -535,7 +546,7 @@ suite('installed employee topbar and native Start', () => {
         headerTop: 0,
         headerBorderBottom: '1px',
       });
-      await fourVisible();
+      await threeVisible();
       await reachable(corner(), '原生侧栏总开关');
       await shot('topbar-sticky-scrolled-390-light');
       expect(runtimeErrors).toEqual([]);

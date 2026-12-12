@@ -18,14 +18,13 @@ import {
 import { z } from 'zod';
 import { workbenchJson } from '../../lib/chatflow/workbench-model';
 import css from './workbench-modules.module.css';
-/** `experience` is the persisted dock kind for current V2 employee memory. */
-export type WorkbenchModule = 'files' | 'materials' | 'experience' | 'workflow';
+export type WorkbenchModule = 'files' | 'materials' | 'workflow';
 export const moduleLabels = {
   files: '交付成果',
   materials: '企业资料',
-  experience: '记忆',
   workflow: '能力',
 };
+export const desktopEmptyPane = `打开${moduleLabels.files}、${moduleLabels.materials}或${moduleLabels.workflow}`;
 export function WorkbenchIcon({
   kind,
   size = 20,
@@ -34,6 +33,7 @@ export function WorkbenchIcon({
 }: {
   kind:
     | WorkbenchModule
+    | 'experience'
     | 'panel'
     | 'fullscreen'
     | 'restore'
@@ -116,8 +116,6 @@ export function WorkbenchIcon({
 export function WorkbenchEntries(props: {
   counts: Record<WorkbenchModule, number>;
   workflow: boolean;
-  experience: boolean;
-  memoryPending?: boolean;
   open: boolean;
   selected?: WorkbenchModule | 'schedule' | null;
   schedule?: boolean;
@@ -153,11 +151,9 @@ export function WorkbenchEntries(props: {
         [
           'files',
           'materials',
-          ...(props.experience ? ['experience'] : []),
           ...(props.workflow ? ['workflow'] : []),
         ] as WorkbenchModule[]
       ).map((kind) => {
-        const memoryPending = kind === 'experience' && props.memoryPending;
         return (
           <Tooltip key={kind} label={moduleLabels[kind]} side="bottom" portal>
             <Button
@@ -166,7 +162,7 @@ export function WorkbenchEntries(props: {
               type="button"
               className={`${css.entry} ${css[kind]}`}
               aria-pressed={props.open && props.selected === kind}
-              aria-label={`${moduleLabels[kind]}${memoryPending ? '，有待确认记忆' : props.counts[kind] ? `，${props.counts[kind]} 项新增` : ''}`}
+              aria-label={`${moduleLabels[kind]}${props.counts[kind] ? `，${props.counts[kind]} 项新增` : ''}`}
               onPointerEnter={() => schedulePrefetch(kind)}
               onPointerLeave={cancelPrefetch}
               onFocus={() => schedulePrefetch(kind)}
@@ -178,20 +174,13 @@ export function WorkbenchEntries(props: {
               }}
             >
               <WorkbenchIcon kind={kind} />
-              {memoryPending ? (
+              {props.counts[kind] > 0 && (
                 <span
-                  className={`${css.badge} ${css.pendingDot}`}
+                  className={`${css.badge} ${css.neutralBadge}`}
                   aria-hidden="true"
-                />
-              ) : (
-                props.counts[kind] > 0 && (
-                  <span
-                    className={`${css.badge} ${css.neutralBadge}`}
-                    aria-hidden="true"
-                  >
-                    {props.counts[kind] > 99 ? '99+' : props.counts[kind]}
-                  </span>
-                )
+                >
+                  {props.counts[kind] > 99 ? '99+' : props.counts[kind]}
+                </span>
               )}
             </Button>
           </Tooltip>
@@ -231,7 +220,6 @@ export function WorkbenchEntries(props: {
   );
 }
 export function WorkbenchStart(props: {
-  experience: boolean;
   workflow: boolean;
   onOpen: (kind: WorkbenchModule) => void;
   terminal?: ReactNode;
@@ -246,7 +234,6 @@ export function WorkbenchStart(props: {
           [
             'files',
             'materials',
-            ...(props.experience ? ['experience'] : []),
             ...(props.workflow ? ['workflow'] : []),
           ] as WorkbenchModule[]
         ).map((kind) => (
@@ -268,9 +255,7 @@ export function WorkbenchStart(props: {
                   ? '公司、部门和你自己可用的参考资料'
                   : kind === 'files'
                     ? '员工交付的文件和你在对话中上传的文件'
-                    : kind === 'experience'
-                      ? '员工记住的你的偏好和工作习惯'
-                      : '打开这位员工的业务工作台'}
+                    : '打开这位员工的业务工作台'}
               </small>
             </span>
             <span className={css.chevron} aria-hidden="true">

@@ -1,4 +1,3 @@
-import { encodeEmployeeFileMention } from '@allrice/contracts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -17,6 +16,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import * as client from '../../../../packages/database/src/core/client.ts';
+import { traceMemory } from '../../../../packages/database/src/memory-performance.fixture.ts';
 import { readLockedDEntryNativeRootPin } from '../../../../packages/database/src/d-entry-native-root.ts';
 import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
 import { createNativeEmployeeMemoryHost } from '../../../../packages/database/src/employee-memory-runtime.ts';
@@ -32,12 +32,13 @@ import {
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
+import { lockEmployeeMemoryOrder } from '../../../../packages/database/src/employee-memory-management.ts';
+import { checkMemoryReceipt } from '../../../../packages/database/src/employee-memory-receipt.ts';
 import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import { memoryPairDigest } from '../../../../packages/database/src/workspace/employee-memory-primitives.ts';
 import {
   correctManagedEmployeeMemory,
   createChatSession,
-  promoteManagedEmployeeMemory,
 } from '../../../../packages/database/src/workspace/service.ts';
 import {
   listen,
@@ -73,6 +74,7 @@ const recallCode = 'QA-MEMORY-WILLOW-61';
 const updatedRecallCode = 'QA-MEMORY-MAPLE-62';
 const casualPrompt = '今天 btc 大跌，我惨了';
 const candidate = {
+  action: 'remember',
   summary: 'Keep the isolated acceptance note',
   details: `Recall code: ${recallCode}\nThis is a confirmed acceptance note.`,
 };
@@ -97,21 +99,21 @@ const build = {
   webBuildId: 'isolated-memory-build',
 };
 
-it.skipIf(
+const nativeMemory = it.skipIf(
   !cli ||
     process.env.NATIVE_MEMORY_POSTGRES !== '1' ||
     process.env.ALLRICE_RUN_DB_INTEGRATION !== '1',
-)(
-  'commits both sealed rc.2 tool occurrences before native memory execution and denies revoked or mismatched evidence',
+);
+nativeMemory.each(['host unknown', 'lost reply'] as const)(
+  'commits both sealed rc.2 tool occurrences, fences retries after %s and denies revoked or mismatched evidence',
   { tags: ['manual:NATIVE_MEMORY_POSTGRES'], timeout: 45_000 },
-  async () => {
+  async (delivery) => {
     const { db, close } = await createRuntimeFixtureDatabase({
       ownSchemaOnly: true,
     });
     const database = vi.spyOn(client, 'getDatabase').mockReturnValue(db);
-    const seal = vi
-      .spyOn(buildIdentity, 'readServiceBuildIdentity')
-      .mockResolvedValue({
+    const sealWorker = () =>
+      vi.spyOn(buildIdentity, 'readServiceBuildIdentity').mockResolvedValue({
         ...build,
         schemaVersion: 1,
         environment: 'dev',
@@ -131,6 +133,7 @@ it.skipIf(
           releaseAdmission: 'disabled',
         },
       });
+    let seal = sealWorker();
     const roots: string[] = [];
     const cleanup: (() => Promise<void>)[] = [];
     const failures: unknown[] = [];
@@ -146,6 +149,7 @@ it.skipIf(
       });
       if (!authenticated) throw Error('Isolated owner did not authenticate');
       const context = authenticated;
+      await db`insert into allrice_settings(scope_type,key,value) values('system',${dEntryReleasePolicyKey},${db.json({ revision: randomUUID(), defaultGeneration: '3.x', selections: [] })})`;
       // Create two independent employee records before opting the existing
       // member into 4.0, which restricts new employee creation.
       const employee = await createEmployeeInstance(context, {
@@ -199,7 +203,7 @@ it.skipIf(
           defaultGeneration: '3.x',
           selections: [{ organizationId: f.org, personId: f.user }],
         };
-        await tx`insert into allrice_settings(scope_type,key,value) values('system',${dEntryReleasePolicyKey},${tx.json(release)})`;
+        await tx`update allrice_settings set value=${tx.json(release)} where scope_type='system' and key=${dEntryReleasePolicyKey}`;
         await insertEmployeeMemoryPair(
           tx,
           context,
@@ -223,7 +227,90 @@ it.skipIf(
         );
       });
       const signal = AbortSignal.timeout(35_000);
+      // Next.js imports belong to the Web project's bundler typecheck.
+      const fixture = '../../../web/test/native-memory-receipt-http.fixture.ts';
+      const {
+        startReceiptServer,
+      }: {
+        startReceiptServer(): Promise<{
+          check(
+            session: typeof login,
+            organizationId: string,
+            workspaceId: string,
+            instanceId: string,
+            reference: string,
+          ): Promise<{ status: number; body: unknown }>;
+          close(): Promise<void>;
+        }>;
+      } = await import(fixture);
+      const http = await startReceiptServer();
+      cleanup.push(http.close);
+      async function webReceipt(
+        reference: string,
+        instanceId = employee.id,
+        session = login,
+      ) {
+        seal.mockRestore();
+        try {
+          return await http.check(
+            session,
+            f.org,
+            f.workspace,
+            instanceId,
+            reference,
+          );
+        } finally {
+          seal = sealWorker();
+        }
+      }
+      const unknown = { status: 200, body: { status: 'unknown' } };
       const host = createNativeEmployeeMemoryHost();
+      // Queue a real writer followed by the Web reader on the same serial
+      // point. Both have already preflighted the absent operation. No sleeps
+      // or synthetic event/operation rows determine the outcome.
+      async function raceReceipt(
+        ref: string,
+        ...request: Parameters<typeof host.remember>
+      ) {
+        let writing: ReturnType<typeof host.remember> | undefined;
+        let reading: ReturnType<typeof webReceipt> | undefined;
+        try {
+          await db.begin(async (tx) => {
+            await lockEmployeeMemoryOrder(tx, {
+              organizationId: f.org,
+              workspaceId: f.workspace,
+              ownerId: f.user,
+              instanceId: employee.id,
+              employeeId: f.employee,
+            });
+            const waiting = (n: number) =>
+              vi.waitFor(
+                async () => {
+                  const [row] = await tx<{ count: number }[]>`
+                select count(*)::int as count from pg_locks blocker join pg_locks waiter
+                  using (locktype, database, classid, objid, objsubid)
+                where blocker.pid=pg_backend_pid() and blocker.locktype='advisory'
+                  and blocker.granted and not waiter.granted`;
+                  expect(row?.count).toBe(n);
+                },
+                { timeout: 2500, interval: 20 },
+              );
+            writing = host.remember(...request);
+            void writing.catch(() => {});
+            await waiting(1);
+            reading = webReceipt(ref);
+            void reading.catch(() => {});
+            await waiting(2);
+          });
+          expect(await reading).toEqual({
+            status: 200,
+            body: { status: 'applied', current: true },
+          });
+          return await writing!;
+        } finally {
+          await Promise.allSettled([writing, reading]);
+        }
+      }
       const publication: MemoryHostPublication = host;
       const selected = selectNativeMemoryConfiguration(
         createProductionNativeMemorySource(),
@@ -245,6 +332,7 @@ it.skipIf(
       const delivered = new Map<string, { id: string; value: unknown }>();
       const rememberCallId = randomUUID();
       const retryCallId = randomUUID();
+      const modelReferences: (string | undefined)[][] = [];
       const callbackInputs = new Map<
         string,
         Parameters<MemoryHostPublication['call']>[1]
@@ -455,7 +543,12 @@ it.skipIf(
             signal,
           ),
         ).rejects.toMatchObject({ code: 'authorization_denied' });
-        const issued = await publication.root(context, rootInput, signal);
+        const trace = await traceMemory(db);
+        const issued = await trace
+          .measure('rc2-issue', 1, () =>
+            publication.root(context, input, signal),
+          )
+          .finally(() => trace.close());
         expect(firstStep).toBe(receipt.origin.originalExecutionId);
         indexDocument = issued.memoryIndexDocument;
         expect(indexDocument).toContain(
@@ -532,9 +625,10 @@ it.skipIf(
         expect(typeof dispatch.mock.calls[0]?.[1]).toBe('function');
       }
 
+      const canceled = Error('Canceled after the real candidate commit');
+      let postCommitFailure: unknown;
       async function commitWithoutDelivery(ref: string, input: unknown) {
         const abort = new AbortController();
-        const canceled = Error('Canceled after the real candidate commit');
         const createDedicated = client.createDedicatedDatabase;
         vi.spyOn(client, 'createDedicatedDatabase').mockImplementationOnce(
           (db) => {
@@ -567,23 +661,16 @@ it.skipIf(
             });
           },
         );
-        await expect(
-          host.remember(context, target(ref), input, abort.signal),
-        ).rejects.toMatchObject({
-          name: 'EmployeeMemoryWriteOutcomeUnknown',
-          cause: canceled,
-        });
+        try {
+          return await host.remember(context, target(ref), input, abort.signal);
+        } catch (cause) {
+          postCommitFailure = cause;
+          throw cause;
+        }
       }
 
-      const fileMarker = encodeEmployeeFileMention({
-        threadId: primary.id,
-        label: 'Native transport fixture',
-        pin: {
-          kind: 'deliverable',
-          objectId: randomUUID(),
-          checksum: 'sha256:' + 'f'.repeat(64),
-        },
-      });
+      const humanText =
+        'Remember the isolated acceptance note. Recall code: ' + recallCode;
       const server = createServer((request, response) => {
         void (async () => {
           const chunks: Buffer[] = [];
@@ -651,7 +738,7 @@ it.skipIf(
               }) =>
                 value.role === 'user' &&
                 value.source?.kind === 'user' &&
-                value.content.some((block) => block.text?.includes(fileMarker)),
+                value.content.some((block) => block.text?.includes(humanText)),
             );
             const attempt = await owner.readNativeAttemptFor(
               context,
@@ -663,22 +750,22 @@ it.skipIf(
             ).toContain(message?.id);
           }
 
-          if (!title && assistantCalls === 3) {
+          if (!title && (assistantCalls === 3 || assistantCalls === 4)) {
             const modelInput = Buffer.concat(chunks).toString('utf8');
-            expect(modelInput).toContain(confirmed.details);
-            expect(modelInput).toContain(
-              'Memory candidate outcome is unconfirmed. Do not retry.',
+            modelReferences.push(
+              Array.from(
+                modelInput.matchAll(
+                  /Memory outcome is unknown\. Do not retry\. Check the original operation in 员工记忆(?: with reference ([0-9a-f-]+))?\./g,
+                ),
+                (match) => match[1],
+              ),
             );
-          }
-          if (!title && assistantCalls === 4) {
-            const modelInput = Buffer.concat(chunks).toString('utf8');
-            expect(modelInput).toContain(retryCallId);
-            expect(
-              modelInput.match(
-                /Memory candidate outcome is unconfirmed\. Do not retry\./g,
-              )?.length,
-            ).toBeGreaterThanOrEqual(2);
-            results.resolve();
+            if (assistantCalls === 3)
+              expect(modelInput).toContain(confirmed.details);
+            else {
+              expect(modelInput).toContain(retryCallId);
+              results.resolve();
+            }
           }
           const called =
             title || assistantCalls > 3
@@ -814,15 +901,47 @@ it.skipIf(
                     );
                   const unknownWrite =
                     toolId === 'memory_remember' && attempts.size === 2;
+                  if (
+                    delivery === 'host unknown' &&
+                    toolId === 'memory_remember' &&
+                    !unknownWrite
+                  ) {
+                    // The real tool event is durable but there is no operation yet.
+                    await expect(
+                      checkMemoryReceipt(
+                        context,
+                        {
+                          workspaceId: f.workspace,
+                          instanceId: employee.id,
+                          reference: ref,
+                        },
+                        signal,
+                      ),
+                    ).resolves.toEqual({ status: 'unknown' });
+                    expect(await webReceipt(ref)).toEqual(unknown);
+                  }
                   const toolActions = unknownWrite
                     ? {
                         ...host,
-                        async remember() {
-                          await commitWithoutDelivery(ref, args.value);
-                          throw Error('Candidate result was lost after commit');
-                        },
+                        remember: () => commitWithoutDelivery(ref, args.value),
                       }
-                    : host;
+                    : toolId === 'memory_remember'
+                      ? {
+                          ...host,
+                          async remember(
+                            ...request: Parameters<typeof host.remember>
+                          ) {
+                            if (delivery === 'host unknown')
+                              return raceReceipt(ref, ...request);
+                            const trace = await traceMemory(db);
+                            return trace
+                              .measure('rc2-write', 1, () =>
+                                host.remember(...request),
+                              )
+                              .finally(() => trace.close());
+                          },
+                        }
+                      : host;
                   const result = await executeProductionNativeMemoryTool(
                     toolActions,
                     toolId,
@@ -840,10 +959,16 @@ it.skipIf(
                         : JSON.parse(result.text),
                   });
                   if (unknownWrite) {
+                    expect(postCommitFailure).toMatchObject({
+                      name: 'EmployeeMemoryWriteOutcomeUnknown',
+                      cause: canceled,
+                    });
                     expect(result.outcome).toBe('unknown');
-                    // The database commit happened, but the private response
-                    // carries no authoritative result to the waiting tool.
-                    return null;
+                    expect(result.text).toContain(
+                      `with reference ${nativeRequestRef}.`,
+                    );
+                    // Only the transport-loss case drops the Host's actual reply.
+                    if (delivery === 'lost reply') return null;
                   }
                   return result;
                 } catch (cause) {
@@ -922,7 +1047,7 @@ it.skipIf(
                   content: [
                     {
                       type: 'text',
-                      text: 'Run the isolated memory check.\n' + fileMarker,
+                      text: humanText,
                     },
                   ],
                   mode: 'queue',
@@ -955,12 +1080,59 @@ it.skipIf(
       expect(callbackInputs.get(ref)?.callRef).toBe(rememberCallId);
       expect(callbackInputs.get(otherRef)?.callRef).toBe(rememberCallId);
       const receiptShape = {
-        summary: candidate.summary,
-        state: 'pending',
-        requiresConfirmation: true,
+        status: 'applied',
+        operationKey: expect.any(String),
+        current: true,
       };
       expect(remembered.value).toMatchObject(receiptShape);
+      await expect(
+        checkMemoryReceipt(
+          context,
+          { workspaceId: f.workspace, instanceId: employee.id, reference: ref },
+          signal,
+        ),
+      ).resolves.toEqual({ status: 'applied', current: true });
       expect(otherRemembered.value).toBeNull();
+      if (delivery === 'host unknown') {
+        expect(await webReceipt(ref)).toEqual({
+          status: 200,
+          body: { status: 'applied', current: true },
+        });
+        expect(await webReceipt(otherRef)).toEqual({
+          status: 200,
+          body: { status: 'no_change', current: true },
+        });
+        expect(await webReceipt(readRef)).toEqual(unknown);
+        expect(await webReceipt(ref, peer.assignment)).toEqual(unknown);
+        expect(await webReceipt(randomUUID())).toEqual(unknown);
+        seal.mockRestore();
+        try {
+          await expect(
+            host.reconcileRemember(
+              context,
+              { ...target(ref), b: run.runId },
+              signal,
+            ),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+        } finally {
+          seal = sealWorker();
+        }
+      }
+      // The second dispatch is a committed no_change. Even when the model
+      // retries with a new call ID the Guest must not dispatch a third write.
+      const expected = delivery === 'host unknown' ? otherRef : undefined;
+      expect(modelReferences).toEqual([[expected], [expected, expected]]);
+      if (delivery === 'host unknown') {
+        const reference = z.string().uuid().parse(modelReferences[1]![1]);
+        expect(reference).not.toBe(ref);
+        await expect(
+          checkMemoryReceipt(
+            context,
+            { workspaceId: f.workspace, instanceId: employee.id, reference },
+            signal,
+          ),
+        ).resolves.toEqual({ status: 'no_change', current: true });
+      }
       expect(
         await host.remember(context, target(ref), candidate, signal),
       ).toEqual(remembered.value);
@@ -1051,9 +1223,9 @@ it.skipIf(
       >`
         select id,revision,metadata#>>'{allriceEmployeeMemoryV4,nativeCall,callRef}' as call_ref
         from allrice_memories where summary=${candidate.summary}`;
-      expect(candidates).toHaveLength(2);
+      expect(candidates).toHaveLength(1);
       expect(new Set(candidates.map(({ call_ref }) => call_ref))).toEqual(
-        new Set([ref, otherRef]),
+        new Set([ref]),
       );
       const pending = candidates.find(({ call_ref }) => call_ref === ref);
       expect(pending?.call_ref).toBe(ref);
@@ -1064,13 +1236,13 @@ it.skipIf(
         pairDigest: memoryPairDigest(candidate),
         idempotencyKey: randomUUID(),
       };
-      const confirm = () =>
-        promoteManagedEmployeeMemory(
-          context,
-          f.workspace,
-          pending!.id,
-          mutation,
-        );
+      const correct = () =>
+        correctManagedEmployeeMemory(context, f.workspace, pending!.id, {
+          ...mutation,
+          summary: candidate.summary,
+          details: candidate.details,
+          reason: 'owner edit',
+        });
       const savedIndex = () => db`
         select state, document from allrice_employee_memory_contexts where budget_ref=${run.runId}`;
       const spent = await savedIndex();
@@ -1114,9 +1286,8 @@ it.skipIf(
           signal,
         );
       await expect(reconcile()).resolves.toMatchObject({
-        id: pending?.id,
         status: 'recorded',
-        state: 'pending',
+        effect: { status: 'applied' },
         originalReceiptCurrent: true,
       });
       await expect(
@@ -1126,9 +1297,8 @@ it.skipIf(
           signal,
         ),
       ).resolves.toMatchObject({
-        id: candidates.find(({ call_ref }) => call_ref === otherRef)?.id,
         status: 'recorded',
-        state: 'pending',
+        effect: { status: 'no_change' },
         originalReceiptCurrent: true,
       });
       await expect(
@@ -1142,12 +1312,11 @@ it.skipIf(
       await expect(reconcile()).rejects.toMatchObject({
         code: 'authorization_denied',
       });
-      await expect(confirm()).rejects.toMatchObject({
+      await expect(correct()).rejects.toMatchObject({
         code: 'authorization_denied',
       });
       await db`update allrice_chat_sessions set archived_at=null where id=${primary.id}`;
-      const promotedRecall = await confirm();
-      expect(promotedRecall).toMatchObject({ state: 'active' });
+      const promotedRecall = pending!;
       await db`update person_virtual_machines set phase='running' where vm_id=${owner.binding.vmId}`;
       const recallThread = await createChatSession(
         context,
@@ -1657,7 +1826,26 @@ it.skipIf(
           { ...target(otherRef), b: run.runId },
           signal,
         ),
-      ).resolves.toMatchObject({ status: 'recorded', state: 'pending' });
+      ).resolves.toMatchObject({
+        status: 'recorded',
+        effect: { status: 'no_change', current: false },
+      });
+      if (delivery === 'host unknown') {
+        expect((await webReceipt(ref)).status).toBe(401);
+        expect(await webReceipt(otherRef, employee.id, newLogin)).toEqual({
+          status: 200,
+          body: { status: 'no_change', current: false },
+        });
+        await db`update allrice_memories set expires_at=clock_timestamp() where id=${pending!.id}`;
+        expect(await webReceipt(ref, employee.id, newLogin)).toEqual(unknown);
+        await db`update allrice_memories set expires_at=null where id=${pending!.id}`;
+        expect(await webReceipt(ref, employee.id, newLogin)).toEqual({
+          status: 200,
+          body: { status: 'applied', current: false },
+        });
+        await db`update allrice_chat_sessions set archived_at=now() where id=${primary.id}`;
+        expect(await webReceipt(ref, employee.id, newLogin)).toEqual(unknown);
+      }
       await expect(
         changeEmployeeInstanceLifecycle(current, employee.id, {
           workspaceId: f.workspace,
@@ -1682,6 +1870,8 @@ it.skipIf(
         ),
       ).rejects.toMatchObject({ code: 'instance_archived' });
       expect(await savedIndex()).toEqual(spent);
+      if (delivery === 'host unknown')
+        expect((await webReceipt(ref, employee.id, newLogin)).status).toBe(403);
     } catch (cause) {
       failures.push(cause);
     } finally {

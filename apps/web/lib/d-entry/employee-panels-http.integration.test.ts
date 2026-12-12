@@ -129,9 +129,16 @@ import {
 import { ReferenceSelectionUnavailableError } from '../chatflow/reference-selection';
 import { GET as listSessions } from '../../app/api/v1/sessions/route';
 import { GET as manageMemory } from '../../app/api/v1/memories/manage/route';
-import { GET as readMemory } from '../../app/api/v1/memories/[id]/route';
+import { GET as readDetails } from '../../app/api/v1/employee-instances/[id]/content/route';
+import { POST as checkMemory } from '../../app/api/v1/memories/check/route';
+import { POST as clearMemories } from '../../app/api/v1/memories/clear/route';
+import { POST as addMemory } from '../../app/api/v1/memories/route';
+import {
+  GET as readMemory,
+  PATCH as editMemory,
+  DELETE as deleteMemory,
+} from '../../app/api/v1/memories/[id]/route';
 import { GET as readMemorySource } from '../../app/api/v1/memories/[id]/source/route';
-import { POST as confirmMemory } from '../../app/api/v1/memories/[id]/promote/route';
 import { seedPersonalMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-pair.fixture.ts';
 import {
   addEmployeeInstanceModule,
@@ -311,19 +318,38 @@ suite(
               outgoing.end(fixtureDocument);
               return;
             }
-            if (url.pathname.startsWith('/api/v1/memories/')) {
+            const content =
+              /^\/api\/v1\/employee-instances\/([^/]+)\/content$/.exec(
+                url.pathname,
+              );
+            if (
+              content ||
+              url.pathname === '/api/v1/memories' ||
+              url.pathname.startsWith('/api/v1/memories/')
+            ) {
               const [, , , , id, operation] = url.pathname.split('/');
               const target = { params: Promise.resolve({ id: id! }) };
-              const response =
-                request.method === 'GET' && id === 'manage'
-                  ? await manageMemory(request)
-                  : request.method === 'GET' && operation === 'source'
-                    ? await readMemorySource(request, target)
-                    : request.method === 'GET' && !operation
-                      ? await readMemory(request, target)
-                      : request.method === 'POST' && operation === 'promote'
-                        ? await confirmMemory(request, target)
-                        : new Response(null, { status: 405 });
+              const response = content
+                ? await readDetails(request, {
+                    params: Promise.resolve({ id: content[1]! }),
+                  })
+                : request.method === 'POST' && !id
+                  ? await addMemory(request)
+                  : request.method === 'POST' && id === 'clear'
+                    ? await clearMemories(request)
+                    : request.method === 'POST' && id === 'check'
+                      ? await checkMemory(request)
+                      : request.method === 'PATCH'
+                        ? await editMemory(request, target)
+                        : request.method === 'DELETE'
+                          ? await deleteMemory(request, target)
+                          : request.method === 'GET' && id === 'manage'
+                            ? await manageMemory(request)
+                            : request.method === 'GET' && operation === 'source'
+                              ? await readMemorySource(request, target)
+                              : request.method === 'GET' && !operation
+                                ? await readMemory(request, target)
+                                : new Response(null, { status: 405 });
               outgoing.writeHead(
                 response.status,
                 Object.fromEntries(response.headers),
@@ -2481,7 +2507,13 @@ suite(
             '/fixture/assets/' + item.path.split('/').at(-1),
             item.contents,
           );
-        fixtureDocument = `<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/fixture/assets/employee-panel-live-page.css"><div id="app" data-organization-id="${p.context.organizationId}" data-viewer-id="${p.context.actor.id}" data-workspace-id="${p.selection.workspaceId}" data-employee-instance-id="${p.selection.employeeInstanceId}" data-thread-id="${session.id}" data-scope-id="${randomUUID()}" data-native-session-id="test-dock"></div><script id="allrice-employee-directory" type="application/json">${JSON.stringify(directory).replaceAll('<', '\\u003c')}</script><script type="module" src="/fixture/assets/employee-panel-live-page.js"></script>`;
+        const colleague = await createEmployeeInstance(p.context, {
+          workspaceId: p.selection.workspaceId,
+          expectedOwnerId: p.context.actor.id,
+          requestId: randomUUID(),
+          profile: { name: '周报同事' },
+        });
+        fixtureDocument = `<!doctype html><meta charset="utf-8"><link rel="stylesheet" href="/fixture/assets/employee-panel-live-page.css"><div id="app" data-detail-id="${colleague.id}" data-login-id="${p.context.sessionId}" data-organization-id="${p.context.organizationId}" data-viewer-id="${p.context.actor.id}" data-workspace-id="${p.selection.workspaceId}" data-employee-instance-id="${p.selection.employeeInstanceId}" data-thread-id="${session.id}" data-scope-id="${randomUUID()}" data-native-session-id="test-dock"></div><script id="allrice-employee-directory" type="application/json">${JSON.stringify(directory).replaceAll('<', '\\u003c')}</script><script type="module" src="/fixture/assets/employee-panel-live-page.js"></script>`;
         let browser: Browser | undefined;
         let restoreStoragePut: (() => void) | undefined;
         try {
@@ -2590,9 +2622,22 @@ suite(
               }),
             });
           });
+          const own = await seedPersonalMemoryPair(f.db, p.context, {
+            ...p.selection,
+            instanceId: p.selection.employeeInstanceId,
+            summary: '当前聊天员工保留',
+            details: null,
+          });
+          const seed = (summary: string) =>
+            seedPersonalMemoryPair(f.db, p.context, {
+              workspaceId: p.selection.workspaceId,
+              instanceId: colleague.id,
+              summary,
+              details: null,
+            });
           const memory = await seedPersonalMemoryPair(f.db, p.context, {
             workspaceId: p.selection.workspaceId,
-            instanceId: p.selection.employeeInstanceId,
+            instanceId: colleague.id,
             summary: '发布前先复核摘要',
             details: '这是仅本人可见的记忆正文',
           });
@@ -2607,15 +2652,33 @@ suite(
           await page.goto(base + '/fixture/panels');
           const draft = page.getByRole('textbox', { name: '对话草稿' });
           await draft.fill('未发送的原对话草稿');
-          const openMemory = page.getByRole('button', {
-            name: '记忆',
-            exact: true,
-          });
-          await openMemory.click();
-          const memoryPane = page.getByRole('region', { name: '个人记忆' });
-          const pending = memoryPane.getByRole('region', { name: '待确认' });
-          await pending.getByText(memory.summary, { exact: true }).click();
-          const memoryDialog = page.getByRole('dialog');
+          const button = (name: string) =>
+            page.getByRole('button', { name, exact: true });
+          expect(await page.getByRole('button', { name: /记忆/ }).count()).toBe(
+            0,
+          );
+          await button('查看另一员工详情').click();
+          await button('员工记忆').click();
+          const memoryDialog = page.getByRole('dialog', { name: '员工记忆' });
+          const checkReceipt = async () => {
+            await memoryDialog
+              .getByText('核对记忆操作', { exact: true })
+              .click();
+            await memoryDialog.getByLabel('操作标识').fill(randomUUID());
+            const receipt = page.waitForResponse(
+              (r) => new URL(r.url()).pathname === '/api/v1/memories/check',
+            );
+            await button('核对结果').click();
+            return receipt;
+          };
+          const missing = await checkReceipt();
+          expect(missing.status()).toBe(200);
+          expect(await missing.json()).toEqual({ status: 'unknown' });
+          await memoryDialog.getByText('暂时无法确认操作结果。').waitFor();
+          await memoryDialog
+            .getByRole('button', { name: /^发布前先复核摘要/ })
+            .click();
+          expect(await memoryDialog.getByText(own.summary).count()).toBe(0);
           await memoryDialog
             .getByText(memory.details!, { exact: true })
             .waitFor();
@@ -2640,54 +2703,65 @@ suite(
             .locator('time')
             .waitFor();
           expect(sourceReads).toBe(1);
-          await memoryDialog
-            .getByRole('button', { name: '关闭', exact: true })
-            .click();
-          const confirmation = `**/api/v1/memories/${memory.id}/promote?*`;
-          let releaseConfirmation!: () => void;
-          const heldConfirmation = new Promise<void>((done) => {
-            releaseConfirmation = done;
-          });
+          await button('编辑 ' + memory.summary).click();
+          await page
+            .getByLabel('一句话', { exact: true })
+            .fill('仅为周报复核摘要');
+          await button('保存').click();
+          await button('删除 仅为周报复核摘要').click();
+          await page.getByText('删除这条记忆？删除后无法恢复。').waitFor();
+          await button('确认删除').click();
+          await page.getByText('还没有员工记忆').waitFor();
+          await button('添加').click();
+          await page.getByLabel('一句话', { exact: true }).fill('周报先列风险');
+          await button('保存').click();
+          await button('编辑 周报先列风险').waitFor();
+          await button('清空员工记忆').click();
+          const later = await seed('清空确认后并发新增');
+          const conflict = page.waitForResponse(
+            (r) => new URL(r.url()).pathname === '/api/v1/memories/clear',
+          );
+          await button('确认清空').click();
+          expect((await conflict).status()).toBe(409);
+          await button('编辑 ' + later.summary).waitFor();
+          await button('清空员工记忆').click();
+          await page.getByText(/清空周报同事的全部 2 条员工记忆/).waitFor();
+          let committed = 0;
           await page.route(
-            confirmation,
+            '**/api/v1/memories/clear',
             async (route) => {
-              await heldConfirmation;
-              await route.continue();
+              const response = await route.fetch();
+              committed = response.status();
+              await route.abort('failed');
             },
             { times: 1 },
           );
-          try {
-            await Promise.all([
-              page.waitForRequest((request) =>
-                new URL(request.url()).pathname.endsWith(
-                  `/${memory.id}/promote`,
-                ),
-              ),
-              pending
-                .getByRole('button', { name: '确认', exact: true })
-                .click(),
-            ]);
-            await page
-              .getByRole('button', { name: '关闭记忆', exact: true })
-              .click();
-            await memoryPane.waitFor({ state: 'detached' });
-            expect(await draft.inputValue()).toBe('未发送的原对话草稿');
-            await openMemory.click();
-            await pending.getByText(memory.summary, { exact: true }).waitFor();
-            releaseConfirmation();
-            await memoryPane
-              .getByRole('region', { name: '生效中' })
-              .getByText(memory.summary, { exact: true })
-              .waitFor();
-            // A receipt from the closed tab invalidates the new tab's list.
-            expect(
-              await pending.getByText(memory.summary, { exact: true }).count(),
-            ).toBe(0);
-            expect(await draft.inputValue()).toBe('未发送的原对话草稿');
-          } finally {
-            releaseConfirmation();
-            await page.unroute(confirmation);
-          }
+          await button('确认清空').click();
+          await button('核对清空结果').waitFor();
+          expect(committed).toBe(200);
+          const after = await seed('丢回执后新写');
+          await button('核对清空结果').click();
+          await button('编辑 ' + after.summary).waitFor();
+          expect(await button('编辑 ' + later.summary).count()).toBe(0);
+          expect(await button('编辑 周报先列风险').count()).toBe(0);
+          await button('返回员工详情').click();
+          await button('员工记忆').click();
+          await button('编辑 ' + after.summary).waitFor();
+          await f.db`update allrice_employee_instances set archived_at=now() where id=${colleague.id}`;
+          expect((await checkReceipt()).status()).toBe(403);
+          await memoryDialog.waitFor({ state: 'detached' });
+          expect(await button('员工记忆').count()).toBe(0);
+          expect(await page.getByText(after.summary).count()).toBe(0);
+          await page
+            .getByRole('dialog')
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          expect(await draft.inputValue()).toBe('未发送的原对话草稿');
+          const remaining =
+            await f.db`select id from allrice_memories where id=any(${[own.id, after.id, memory.id, later.id]}::uuid[]) and archived_at is null`;
+          expect(remaining.map((r) => r.id).sort()).toEqual(
+            [own.id, after.id].sort(),
+          );
           await page
             .getByRole('button', { name: '交付成果', exact: true })
             .click();

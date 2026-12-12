@@ -214,9 +214,10 @@ function evaluateFileAccess(
  * directory page or its published copies. The caller owns the read snapshot.
  */
 export async function readWorkbenchFilePolicies(
-  tx: TransactionSql,
+  tx: FilePolicyDatabase,
   principal: ContentPrincipal,
   objectIds: readonly string[],
+  lock = false,
 ) {
   if (!objectIds.length)
     return new Map<string, ReturnType<typeof evaluateFileAccess>>();
@@ -230,8 +231,8 @@ export async function readWorkbenchFilePolicies(
   >`
     select requested.id, to_jsonb(p) as policy, s.status as publication_status,
       coalesce(departments.items, '[]'::jsonb) as departments
-    from unnest(${[...objectIds]}::uuid[]) as requested(id)
-    join lateral (${selectFilePolicy(tx, tx`requested.id`)}) p on true
+    from unnest(${[...objectIds].sort()}::uuid[]) as requested(id)
+    join lateral (${selectFilePolicy(tx, tx`requested.id`, lock ? 'share' : false)}) p on true
     left join allrice_knowledge_sources s on s.id=p.reference_source_id
       and s.organization_id=p.organization_id and s.publication_kind is not null
     left join lateral (

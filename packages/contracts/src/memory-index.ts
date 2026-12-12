@@ -23,8 +23,22 @@ export const memoryIndexInlinePolicy = {
   maximumTotalDetailBytes: 2_400,
 } as const;
 
+// Shortest possible line is "[1] x" plus one separator.
+export const memoryIndexSoftThresholdBytes = Math.ceil(
+  memoryIndexPolicy.maximumInitialBytes * 0.7,
+);
+export const memoryIndexMaxPins = Math.floor(
+  memoryIndexPolicy.maximumInitialBytes / 6,
+);
+export class MemoryTargetInvalidatedError extends Error {
+  readonly code = 'MEMORY_TARGET_INVALIDATED';
+  constructor() {
+    super('MEMORY_TARGET_INVALIDATED');
+  }
+}
+
 export const MemoryOrdinalInputSchema = z
-  .object({ number: z.number().int().min(1).max(100) })
+  .object({ number: z.number().int().positive() })
   .strict();
 
 /** Issued only after the current snapshot and its source were authorized. */
@@ -75,7 +89,7 @@ export const RunMemoryContextV2StateSchema = z
       .strict(),
     pins: z
       .array(MemoryIndexPinSchema)
-      .max(100)
+      .max(memoryIndexMaxPins)
       .refine(
         (pins) =>
           new Set(pins.map((pin) => pin.id)).size === pins.length &&
@@ -132,6 +146,29 @@ function canInlineDetail(details: string) {
   return !containsMarker && !startsWithLabel;
 }
 
+const indexStart = (tool: MemoryIndexReadTool) =>
+  'MEMORY_INDEX_V2\n' + indexPolicyText(tool);
+const indexEnd = '\nEND_MEMORY_INDEX_V2';
+const summaryLine = (i: number, summary: string) =>
+  `[${i + 1}] ${PersonalMemorySummarySchema.parse(summary)}`;
+export function memoryResidentPrefix<
+  T extends { summary: string; hasDetails: boolean },
+>(rows: readonly T[], tool: MemoryIndexReadTool) {
+  let bytes = utf8Bytes(indexStart(tool) + indexEnd);
+  let count = 0;
+  for (const row of rows) {
+    bytes +=
+      (count ? 1 : 0) +
+      utf8Bytes(
+        summaryLine(count, row.summary) +
+          (row.hasDetails ? omittedDetailMarker : ''),
+      );
+    if (bytes > memoryIndexPolicy.maximumInitialBytes) break;
+    count++;
+  }
+  return rows.slice(0, count);
+}
+
 export function renderMemoryIndexV2(
   items: readonly (
     | (PersonalMemoryPair & { detailRef?: string })
@@ -139,10 +176,11 @@ export function renderMemoryIndexV2(
   )[],
   tool: MemoryIndexReadTool = 'workspace_memory_read',
 ) {
-  if (items.length > 100) throw Error('MEMORY_CONTEXT_UNAVAILABLE');
+  if (items.length > memoryIndexMaxPins)
+    throw Error('MEMORY_CONTEXT_UNAVAILABLE');
   if (!items.length) return '';
   const entries = items.map((item, i) => {
-    const summary = `[${i + 1}] ${PersonalMemorySummarySchema.parse(item.summary)}`;
+    const summary = summaryLine(i, item.summary);
     // Preserve the summary-only contract for callers that provide hasDetails,
     // including stored records that also happen to carry a details field.
     const summaryOnly = 'hasDetails' in item;
@@ -155,8 +193,8 @@ export function renderMemoryIndexV2(
       line: summary + (hasDetails ? omittedDetailMarker : ''),
     };
   });
-  const start = 'MEMORY_INDEX_V2\n' + indexPolicyText(tool);
-  const end = '\nEND_MEMORY_INDEX_V2';
+  const start = indexStart(tool);
+  const end = indexEnd;
   // Reserve every summary and omission marker before spending any inline bytes.
   let bytes = utf8Bytes(
     start + entries.map(({ line }) => line).join('\n') + end,

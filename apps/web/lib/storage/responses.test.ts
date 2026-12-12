@@ -5,7 +5,6 @@ import {
   LegacyScheduleRetiredError,
   EmployeeMemoryContractChanged,
   EmployeeMemoryConflict,
-  EmployeeMemoryLimitReached,
 } from '@allrice/database';
 import { ApiErrorSchema } from '@allrice/contracts';
 import type * as DatabaseModule from '@allrice/database';
@@ -103,14 +102,6 @@ it.each([
     }),
     { domain: 'employee_memory', reason: 'idempotency_conflict' },
   ],
-  [
-    new EmployeeMemoryLimitReached(),
-    {
-      domain: 'employee_memory',
-      reason: 'memory_limit_reached',
-      counts: { active: 100, maxActive: 100 },
-    },
-  ],
 ])('returns a private canonical 409 for %j', async (error, details) => {
   const response = storageErrorResponse(error);
   expect(response.status).toBe(409);
@@ -124,3 +115,14 @@ it.each([
     details,
   });
 });
+
+it.each(['40001', '40P01', '55P03', '23505'])(
+  'sanitizes wrapped SQLSTATE %s',
+  async (code) => {
+    const response = storageErrorResponse(
+      new Error('wrapper', { cause: { code } }),
+    );
+    expect(response.status).toBe(code === '23505' ? 409 : 503);
+    expect((await response.json()).error.retryable).toBe(code !== '23505');
+  },
+);

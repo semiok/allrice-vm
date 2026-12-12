@@ -38,7 +38,6 @@ import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-fi
 import { WorkbenchDeliverablePreview } from '../../../apps/web/app/chatflow/workspace-file-preview';
 import { ReferenceSnapshotPreview } from '../../../apps/web/app/chatflow/workbench-reference-preview';
 import { useEmployeePanelDownload } from '../../../apps/web/app/chatflow/use-employee-panel-data';
-import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
 import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { WorkbenchEntries } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createLauncherMount } from './fixtures/employee-settings/launcher-mount';
@@ -151,7 +150,7 @@ const headerProps = (
   }) as Parameters<typeof EmployeePanelsHeader>[0];
 
 describe('public registration and owner lifetime', () => {
-  it('registers nothing without an owner, then four page types and one header, restoring cleanly on unload', async () => {
+  it('registers nothing without an owner, then three page types and one header, restoring cleanly on unload', async () => {
     const { ctx, definitions } = setup();
     const contribution = ctx.plugin({ apply });
     await contribution;
@@ -229,14 +228,9 @@ describe('public registration and owner lifetime', () => {
     const owner = syntheticPanelsOwner();
     const snapshot = owner.snapshot();
     const file = content(ctx, owner, 'files');
-    const memory = content(ctx, owner, 'experience');
     owner.publish({ ...snapshot, scopeKey: 'new-authority' });
     expect(() => file.props.onOpen({})).toThrow(EmployeePanelsUnavailableError);
-    expect(() => memory.props.onConfirm({})).toThrow(
-      EmployeePanelsUnavailableError,
-    );
     expect(owner.onOpen).not.toHaveBeenCalled();
-    expect(owner.onConfirm).not.toHaveBeenCalled();
     owner.publish(null);
     expect(() =>
       assertEmployeePanelsCurrent(owner.binding, owner.sessionId, snapshot),
@@ -282,7 +276,7 @@ describe('real components and original header behavior', () => {
     const pane = renderToStaticMarkup(
       createElement(EmployeePanelBody, {
         ...headerProps(ctx, owner),
-        kind: 'experience',
+        kind: 'materials',
         useTabInfo: () =>
           ({
             tab: { visible: true, signal: owner.lifetime.signal },
@@ -294,7 +288,7 @@ describe('real components and original header behavior', () => {
     expect(pane.startsWith(`<div class="${css.surface} ${css.body}">`)).toBe(
       true,
     );
-    expect(pane).toContain('aria-label="Rice · 记忆"');
+    expect(pane).toContain('aria-label="企业资料"');
     const [surface, tokens, base] = await Promise.all([
       readFile(
         new URL('../src/employee-panels.module.css', import.meta.url),
@@ -337,7 +331,6 @@ describe('real components and original header behavior', () => {
     const expected = {
       materials: EnterpriseMaterialsPanel,
       files: WorkbenchFilesPanel,
-      experience: EmployeeMemorySidebar,
       workflow: EmployeeCapabilitiesPanel,
     };
     for (const kind of Object.keys(expected) as Array<keyof typeof expected>) {
@@ -361,16 +354,14 @@ describe('real components and original header behavior', () => {
     );
     expect(html[0]).toContain('交付成果');
     expect(html[1]).toContain('企业资料');
-    expect(html[2]).toContain('Rice');
-    expect(html[3]).toContain('Rice · 能力');
+    expect(html[2]).toContain('Rice · 能力');
     expect(fetch).not.toHaveBeenCalled();
   });
 
   it('retains the legacy Dock toggle by default and hides only the explicitly disabled toggle', () => {
     const props = {
-      counts: { files: 2, materials: 0, experience: 0, workflow: 0 },
+      counts: { files: 2, materials: 0, workflow: 0 },
       workflow: true,
-      experience: true,
       open: false,
       onOpen: vi.fn(),
       onToggle: vi.fn(),
@@ -388,7 +379,7 @@ describe('real components and original header behavior', () => {
       createElement(WorkbenchEntries, { ...props, showToggle: false }),
     );
     expect(native).not.toContain('展开工作台');
-    expect((native.match(/type="button"/g) ?? []).length).toBe(4);
+    expect((native.match(/type="button"/g) ?? []).length).toBe(3);
     expect(native).toContain('2 项新增');
   });
 
@@ -406,17 +397,17 @@ describe('real components and original header behavior', () => {
     expect(unknownUnread).toContain('aria-label="交付成果"');
     expect(unknownUnread).toContain('aria-label="企业资料"');
     expect(unknownUnread).not.toContain('项新增');
-    expect((unknownUnread.match(/type="button"/g) ?? []).length).toBe(4);
+    expect((unknownUnread.match(/type="button"/g) ?? []).length).toBe(3);
     owner.publish(null);
     expect(render()).toBe('');
     owner.publish({ ...snapshot, filesUnread: 0 });
     expect(render()).not.toContain('项新增');
-    expect((render().match(/type="button"/g) ?? []).length).toBe(4);
+    expect((render().match(/type="button"/g) ?? []).length).toBe(3);
     owner.lifetime.abort();
     expect(render()).toBe('');
   });
 
-  it('opens all four native kinds and refuses an old Session or authority callback', () => {
+  it('opens all three native kinds and refuses an old Session or authority callback', () => {
     const { ctx, right, selectSession } = setup();
     const owner = syntheticPanelsOwner();
     const entries = EmployeePanelsEntries({
@@ -439,7 +430,7 @@ describe('real components and original header behavior', () => {
     expect(() => entries.props.onOpen('files')).toThrow(
       EmployeePanelsUnavailableError,
     );
-    expect(right.openTab).toHaveBeenCalledTimes(4);
+    expect(right.openTab).toHaveBeenCalledTimes(3);
   });
 
   it('does not render a hidden or already-closed native pane', () => {
@@ -448,7 +439,7 @@ describe('real components and original header behavior', () => {
     const tab = new AbortController();
     const props = {
       ...headerProps(ctx, owner),
-      kind: 'experience',
+      kind: 'materials',
       useTabInfo: () => ({ tab: { visible: false, signal: tab.signal } }),
     } as unknown as Parameters<typeof EmployeePanelBody>[0];
     expect(renderToStaticMarkup(createElement(EmployeePanelBody, props))).toBe(
@@ -666,13 +657,11 @@ describe('right-drawer keep-alive hidden-tab zero side effects & red-dot sync (C
     expect(onRead).toHaveBeenCalledOnce();
   });
 
-  it('lights up EmployeePanelsHeader pending memory red dot and unread files count from live sources', () => {
+  it('lights up EmployeePanelsHeader unread files count from live sources', () => {
     const { ctx } = setup();
     const owner = syntheticPanelsOwner();
     let unread = 0;
     const unreadListeners = new Set<() => void>();
-    let pendingCount = 0;
-    const memListeners = new Set<() => void>();
     const base = owner.snapshot();
     owner.publish({
       ...base,
@@ -684,33 +673,6 @@ describe('right-drawer keep-alive hidden-tab zero side effects & red-dot sync (C
           return () => unreadListeners.delete(fn);
         },
       },
-      experience: {
-        management: {
-          listSource: {
-            getSnapshot: () => ({
-              page: {
-                schemaVersion: 2,
-                workspaceId: 'ws',
-                instanceId: 'emp',
-                counts: { active: 0, pending: pendingCount, maxActive: 100 },
-                active: [],
-                pending: [],
-              },
-              loading: false,
-              revalidating: false,
-              recheckingAccess: false,
-              loadingMore: false,
-              moreFailed: false,
-              error: '',
-              accessRevision: 0,
-            }),
-            subscribe: (fn: () => void) => {
-              memListeners.add(fn);
-              return () => memListeners.delete(fn);
-            },
-          },
-        },
-      } as unknown as typeof base.experience,
     });
 
     const renderHeader = () =>
@@ -723,30 +685,15 @@ describe('right-drawer keep-alive hidden-tab zero side effects & red-dot sync (C
     unread = 3;
     expect(renderHeader()).toContain('3 项新增');
 
-    // Pending memory red dot renders aria-label="记忆，有待确认记忆" when memoryPending > 0.
-    pendingCount = 2;
     const entries = renderToStaticMarkup(
       createElement(EmployeePanelsEntries, {
         ...headerProps(ctx, owner),
         snapshot: owner.snapshot(),
         filesUnread: unread,
-        memoryPending:
-          (owner.snapshot().experience &&
-          'management' in owner.snapshot().experience!
-            ? ((
-                owner.snapshot().experience as {
-                  management: {
-                    listSource: {
-                      getSnapshot(): { page?: { counts: { pending: number } } };
-                    };
-                  };
-                }
-              ).management.listSource.getSnapshot().page?.counts.pending ?? 0)
-            : 0) > 0,
       }),
     );
     expect(entries).toContain('3 项新增');
-    expect(entries).toContain('记忆，有待确认记忆');
+    expect(entries).not.toContain('记忆');
   });
 
   it('clears sibling lists, detail, and preview caches when hover prefetch observes 403 denial', async () => {
@@ -842,7 +789,6 @@ describe('right-drawer keep-alive hidden-tab zero side effects & red-dot sync (C
         ...headerProps(ctx, owner),
         snapshot,
         filesUnread: 0,
-        memoryPending: false,
       }) as ReactElement<{ onPrefetch?: (kind: string) => void }>;
 
       element.props.onPrefetch?.('files');
@@ -1005,7 +951,6 @@ describe('right-drawer keep-alive hidden-tab zero side effects & red-dot sync (C
           },
         },
         filesUnread: 0,
-        memoryPending: false,
       }) as ReactElement<{ onPrefetch?: (kind: string) => void }>;
 
       element.props.onPrefetch?.('files');

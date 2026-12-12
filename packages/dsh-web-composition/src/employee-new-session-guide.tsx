@@ -89,13 +89,6 @@ const guide = [
     example: '请根据我引用的企业资料整理要点，并标明每条信息来自哪里。',
   },
   {
-    id: 'experience',
-    title: '记忆',
-    action: '打开记忆',
-    description: '查看员工在工作中积累的知识和偏好。',
-    example: '请先看看已有记忆里关于周报格式的偏好，再列出这次周报的提纲。',
-  },
-  {
     id: 'skills',
     title: '职业能力',
     action: '打开职业技能',

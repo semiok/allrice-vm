@@ -380,9 +380,8 @@ function ConvergenceHarness() {
   return (
     <main aria-label="缓存收敛夹具" key={session.key} data-active={active}>
       <WorkbenchEntries
-        counts={{ files: 0, materials: 0, experience: 0, workflow: 0 }}
+        counts={{ files: 0, materials: 0, workflow: 0 }}
         workflow={false}
-        experience={false}
         open={false}
         onOpen={() => {}}
         onToggle={() => {}}

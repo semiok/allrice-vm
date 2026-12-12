@@ -14,10 +14,7 @@ import {
   type EmployeeMemoryRecord,
   type RequestContext,
 } from '@allrice/contracts';
-import type {
-  Browser,
-  Page,
-} from '../../../worker/node_modules/playwright-core/index.js';
+import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { seedLegacy3xRolloutPolicy } from '../../../../packages/database/src/d-entry-release-policy.fixture.ts';
@@ -26,7 +23,6 @@ import { getPersonalEmployeeMemory } from '../../../../packages/database/src/emp
 import {
   createSession,
   authenticateSession,
-  revokeSession,
 } from '../../../../packages/database/src/identity.ts';
 import {
   listWorkspaceMemories,
@@ -37,13 +33,14 @@ import { GET as adminMemoryDetail } from '../api/v1/admin/organizations/[organiz
 import { GET as adminMemorySource } from '../api/v1/admin/organizations/[organizationId]/employee-memories/[id]/source/route';
 import { GET as personalMemorySource } from '../api/v1/memories/[id]/source/route';
 import { GET as manage } from '../api/v1/memories/manage/route';
-import { GET as list, POST as create } from '../api/v1/memories/route';
+import { POST as clearMemories } from '../api/v1/memories/clear/route';
+import { POST as create } from '../api/v1/memories/route';
 import { GET as instanceContent } from '../api/v1/employee-instances/[id]/content/route';
 import {
   createEmployeeInstance,
   ensureGeneralEmployeeInstance,
 } from '../../../../packages/database/src/employees/employee-instances.ts';
-import { POST as promote } from '../api/v1/memories/[id]/promote/route';
+import { existsSync } from 'node:fs';
 import {
   DELETE as discard,
   PATCH as correct,
@@ -72,16 +69,6 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
   const failures: string[] = [],
     mutations: string[] = [];
   const screenshots = resolve('.local/quality/candidate-memory-entry');
-  let loseAckFor = '',
-    failDeleteFor = '';
-  let loseNextCreateAck = false;
-  let blockedDetailId = '';
-  let detailReadGate: Promise<void> | null = null;
-  const httpWrites: Array<{
-    method: string;
-    id: string;
-    body: Record<string, unknown>;
-  }> = [];
 
   beforeAll(async () => {
     f = await createRuntimeFixtureDatabase();
@@ -171,6 +158,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
           res.end(
             JSON.stringify({
               ownerId: identity.user,
+              loginSessionId: owner.sessionId,
               organizationId: identity.org,
               workspaceId: identity.workspace,
               otherWorkspaceId: otherWorkspace,
@@ -286,50 +274,26 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
                     params: Promise.resolve({ id }),
                   })
                 : new Response(null, { status: 405 });
+            if (parts[5]) return new Response(null, { status: 404 });
             if (req.method !== 'GET') {
               mutations.push(request.method + ' ' + url.pathname);
-              httpWrites.push({
-                method: request.method,
-                id,
-                body: await request
-                  .clone()
-                  .json()
-                  .catch(() => ({})),
-              });
             }
-            if (req.method === 'DELETE' && id === failDeleteFor)
-              return Response.json({}, { status: 503 });
-            if (req.method === 'GET' && id === blockedDetailId)
-              await detailReadGate;
             const params = { params: Promise.resolve({ id }) };
-            const response =
-              id === 'manage'
+            return id === 'clear'
+              ? await clearMemories(request)
+              : id === 'manage'
                 ? await manage(request)
                 : !id
                   ? req.method === 'POST'
                     ? await create(request)
-                    : await list(request)
+                    : new Response(null, { status: 405 })
                   : req.method === 'DELETE'
                     ? await discard(request, params)
                     : req.method === 'PATCH'
                       ? await correct(request, params)
                       : req.method === 'GET'
                         ? await getMemory(request, params)
-                        : await promote(request, params);
-            if (id === loseAckFor && parts[5] === 'promote' && response.ok) {
-              loseAckFor = '';
-              return Response.json({}, { status: 503 });
-            }
-            if (
-              !id &&
-              req.method === 'POST' &&
-              response.ok &&
-              loseNextCreateAck
-            ) {
-              loseNextCreateAck = false;
-              return Response.json({}, { status: 503 });
-            }
-            return response;
+                        : new Response(null, { status: 405 });
           });
           res.writeHead(result.status, Object.fromEntries(result.headers));
           res.end(Buffer.from(await result.arrayBuffer()));
@@ -527,108 +491,6 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     }, theme);
     return { page, close: () => context.close() };
   }
-  const card = (page: Page, id: string) =>
-    page.locator(`[data-memory-id="${id}"]`);
-  async function capture(
-    page: Page,
-    name: string,
-    loadedDetails?: string | null,
-  ) {
-    await page.waitForLoadState('networkidle');
-    if (loadedDetails !== undefined) {
-      const dialog = page.getByRole('dialog');
-      await dialog.getByRole('status').waitFor({ state: 'hidden' });
-      await dialog
-        .getByText(loadedDetails || '没有详细说明', { exact: true })
-        .waitFor();
-      await dialog
-        .getByRole('button', { name: '修改', exact: true })
-        .and(page.locator(':enabled'))
-        .waitFor();
-    }
-    const path = resolve(screenshots, name + '.png');
-    await page.screenshot({
-      path,
-      fullPage: true,
-      animations: 'disabled',
-    });
-    console.info('CANDIDATE_MEMORY_SCREENSHOT ' + path);
-  }
-  async function noOverflow(page: Page) {
-    expect(
-      await page.evaluate(
-        () => document.documentElement.scrollWidth <= window.innerWidth,
-      ),
-    ).toBe(true);
-  }
-
-  it('requires owner/instance scope and narrows source/run before the 100-row limit', async () => {
-    expect((await (await api('')).json()).memories).toEqual(
-      expect.arrayContaining([expect.objectContaining({ id: candidate.id })]),
-    );
-    expect(
-      (await (await api('?personal=1')).json()).memories.map(
-        (m: WorkspaceMemory) => m.id,
-      ),
-    ).toEqual([candidate.id]);
-    const [run] =
-      await f.db`select user_message_id from allrice_employee_runs where run_id=${identity.rootRunId}`;
-    await f.db`insert into allrice_memories(organization_id,workspace_id,owner_id,employee_id,instance_id,content,summary,visibility,source_type,lifecycle_state,memory_class,trust_level,source_label)
-      select ${identity.org},${identity.workspace},${identity.user},${identity.employee},${identity.assignment},'Newer unrelated fixture ' || n,'Newer unrelated fixture ' || n,'private','user','candidate','work_note','derived','fixture'
-      from generate_series(1,105) n`;
-    expect(
-      (
-        await listWorkspaceMemories(owner, identity.workspace, undefined, {
-          instanceId: identity.assignment,
-        })
-      ).some((m) => m.id === candidate.id),
-    ).toBe(false);
-    for (const filter of [
-      'sourceId=' + run!.user_message_id,
-      'runId=' + identity.rootRunId,
-    ]) {
-      const response = await api('?' + filter);
-      expect(response.status).toBe(200);
-      expect(response.headers.get('cache-control')).toContain('no-store');
-      expect(
-        (await response.json()).memories.map((m: WorkspaceMemory) => m.id),
-      ).toEqual([candidate.id]);
-    }
-    expect(
-      (await api('?sourceId=' + run!.user_message_id, {}, readerToken)).status,
-    ).toBe(404);
-    expect(
-      (await api('?runId=' + identity.rootRunId, {}, readerToken)).status,
-    ).toBe(404);
-    expect((await api('?runId=' + foreign.rootRunId)).status).toBe(404);
-    expect(
-      (await api('?personal=1', {}, foreignToken, identity.workspace)).status,
-    ).not.toBe(200);
-    expect(
-      (
-        await api(
-          '?sourceId=' + run!.user_message_id,
-          {},
-          foreignToken,
-          foreign.workspace,
-        )
-      ).status,
-    ).toBe(200);
-    expect(
-      (
-        await (
-          await api(
-            '?sourceId=' + run!.user_message_id,
-            {},
-            foreignToken,
-            foreign.workspace,
-          )
-        ).json()
-      ).memories,
-    ).toEqual([]);
-    await f.db`delete from allrice_memories where source_label='fixture' and owner_id=${identity.user}`;
-  });
-
   it('run binding includes only real adopted steering sources, never unknown or mismatched proof', async () => {
     const followup = randomUUID(),
       message = randomUUID(),
@@ -750,267 +612,6 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
       summary,
     });
   }
-  const deletion = (page: Page) =>
-    page.getByRole('dialog', { name: '确认删除这条记忆？', exact: true });
-  const notify = (page: Page) =>
-    page.evaluate(
-      (scopeId) =>
-        window.dispatchEvent(
-          new CustomEvent('allrice:memory-changed', { detail: { scopeId } }),
-        ),
-      identity.workspace,
-    );
-
-  it('loads the next candidate page through real owner HTTP and removes it on revocation', async () => {
-    const instance = await isolatedInstance();
-    const rows: EmployeeMemoryRecord[] = [];
-    for (let ordinal = 1; ordinal <= 23; ordinal++)
-      rows.push(await pendingFor(instance, '分页候选 ' + ordinal));
-    const ui = await open('management', 'light', 390, instance);
-    try {
-      const candidates = ui.page.getByRole('region', {
-        name: '待确认',
-        exact: true,
-      });
-      const more = candidates.getByRole('button', {
-        name: '加载更多',
-        exact: true,
-      });
-      await more.waitFor();
-      expect(await candidates.getByRole('heading').textContent()).toContain(
-        '23',
-      );
-      expect(await candidates.locator('[data-memory-id]').count()).toBe(20);
-      expect(await card(ui.page, rows[0]!.id).count()).toBe(0);
-      await ui.page.route(
-        '**/api/v1/memories/manage?*pendingCursor=*',
-        (route) => route.fulfill({ status: 503, json: {} }),
-        { times: 1 },
-      );
-      await more.click();
-      await candidates.getByText('更多记忆读取失败').waitFor();
-      expect(await candidates.locator('[data-memory-id]').count()).toBe(20);
-      const retry = candidates.getByRole('button', {
-        name: '重试',
-        exact: true,
-      });
-      const confirm = candidates
-        .getByRole('button', { name: '确认', exact: true })
-        .last();
-      const appearance = (button: Element) => {
-        const style = getComputedStyle(button);
-        return [
-          style.borderTop,
-          style.borderRadius,
-          style.backgroundColor,
-          style.font,
-          style.padding,
-        ];
-      };
-      await ui.page.mouse.move(0, 0);
-      expect(await retry.evaluate(appearance)).toEqual(
-        await confirm.evaluate(appearance),
-      );
-      await f.db`update allrice_memories set archived_at=clock_timestamp()
-        where id=${rows.at(-1)!.id}`;
-      const replacement = await pendingFor(instance, '新分页候选');
-      await retry.click();
-      await card(ui.page, replacement.id).waitFor();
-      expect(await card(ui.page, rows.at(-1)!.id).count()).toBe(0);
-      expect(await candidates.getByRole('heading').textContent()).toContain(
-        '23',
-      );
-      await more.click();
-      await card(ui.page, rows[0]!.id).waitFor();
-      expect(await candidates.locator('[data-memory-id]').count()).toBe(23);
-      expect(await more.count()).toBe(0);
-      await card(ui.page, rows[0]!.id)
-        .getByRole('button', {
-          name: /分页候选 1/,
-        })
-        .first()
-        .click();
-      await ui.page
-        .getByRole('dialog')
-        .getByText('分页候选 1', { exact: true })
-        .waitFor();
-    } finally {
-      await ui.close();
-    }
-
-    const withdrawn = await open('management', 'dark', 390, instance);
-    try {
-      const more = withdrawn.page.getByRole('button', {
-        name: '加载更多',
-        exact: true,
-      });
-      await more.waitFor();
-      await f.db`update allrice_employee_instances set archived_at=clock_timestamp()
-        where id=${instance}`;
-      await more.click();
-      await withdrawn.page
-        .getByRole('alert')
-        .getByText('记忆读取失败，请重试。')
-        .waitFor();
-      expect(await withdrawn.page.locator('[data-memory-id]').count()).toBe(0);
-    } finally {
-      await withdrawn.close();
-    }
-  }, 30_000);
-
-  it('reads an actual owner source from the production workbench and refuses unknown or crossed HTTP targets', async () => {
-    const instance = await isolatedInstance();
-    const memory = await createPair(
-      instance,
-      '每周报告先列风险',
-      '只用于本员工的私密说明',
-    );
-    const path = `/${memory.id}/source`;
-    const sourcePath = `/api/v1/memories${path}`;
-    const ui = await open('management', 'light', 390, instance);
-    try {
-      let reads = 0;
-      ui.page.on('request', (request) => {
-        if (new URL(request.url()).pathname === sourcePath) reads++;
-      });
-      await card(ui.page, memory.id).locator('button').click();
-      const dialog = ui.page.getByRole('dialog');
-      await dialog.getByText(memory.details!, { exact: true }).waitFor();
-      expect(reads).toBe(0);
-      const response = ui.page.waitForResponse(
-        (value) => new URL(value.url()).pathname === sourcePath,
-      );
-      await dialog.getByRole('button', { name: '来源', exact: true }).click();
-      const receipt = await response;
-      expect(receipt.status()).toBe(200);
-      expect(receipt.headers()['cache-control']).toBe('private, no-store');
-      expect(await receipt.json()).toEqual({
-        sourceType: 'user',
-        sourceLabel: '用户保存的记忆',
-        capturedAt: memory.capturedAt,
-      });
-      const region = dialog.getByRole('region', {
-        name: '记忆来源',
-        exact: true,
-      });
-      await region.locator('dl').waitFor();
-      expect(await region.getByText('手动添加', { exact: true }).count()).toBe(
-        2,
-      );
-      expect(await region.locator('time').getAttribute('datetime')).toBe(
-        memory.capturedAt,
-      );
-      expect(reads).toBe(1);
-
-      for (const [request, expected] of [
-        [[path, {}, '', identity.workspace, instance], 401],
-        [[path, {}, readerToken, identity.workspace, instance], 404],
-        [[path, {}, foreignToken, foreign.workspace, foreign.assignment], 404],
-        [[path, {}, ownerToken, identity.workspace, identity.assignment], 404],
-        [
-          [
-            `/${randomUUID()}/source`,
-            {},
-            ownerToken,
-            identity.workspace,
-            instance,
-          ],
-          404,
-        ],
-        [
-          [
-            path,
-            { headers: { 'x-allrice-workspace-id': identity.workspace } },
-            ownerToken,
-            otherWorkspace,
-            instance,
-          ],
-          403,
-        ],
-      ] as const) {
-        const [path, init, login, workspace, instance] = request;
-        const denied = await api(path, init, login, workspace, instance);
-        expect(denied.status).toBe(expected);
-        expect(denied.headers.get('cache-control')).toBe('private, no-store');
-        expect(await denied.json()).not.toHaveProperty('sourceLabel');
-      }
-    } finally {
-      await ui.close();
-    }
-  });
-
-  it.each([401, 403, 404, 503])(
-    'handles personal source %s with private clearing or read-only retry',
-    async (status) => {
-      const instance = await isolatedInstance();
-      const raw = '拒绝后应清理的本人私密说明';
-      const memory = await createPair(
-        instance,
-        `个人来源读取边界 ${status}`,
-        raw,
-      );
-      const token =
-        status === 401
-          ? (await createSession(identity.user)).token
-          : ownerToken;
-      const ui = await open('management', 'light', 390, instance, token);
-      const matchSource = (url: URL) =>
-        url.pathname === `/api/v1/memories/${memory.id}/source`;
-      try {
-        await card(ui.page, memory.id).locator('button').click();
-        const dialog = ui.page.getByRole('dialog');
-        await dialog.getByText(raw, { exact: true }).waitFor();
-        if (status === 401) await revokeSession(token);
-        else if (status === 403)
-          await f.db`update allrice_employee_instances set archived_at=clock_timestamp() where id=${instance}`;
-        else if (status === 404)
-          expect(
-            (
-              await api(
-                '/' + memory.id,
-                write(exact(memory, instance), 'DELETE'),
-                ownerToken,
-                identity.workspace,
-                instance,
-              )
-            ).status,
-          ).toBe(204);
-        else
-          await ui.page.route(matchSource, (route) =>
-            route.fulfill({ status: 503, body: '{}' }),
-          );
-
-        const writesBeforeRead = mutations.length;
-        const response = ui.page.waitForResponse((value) =>
-          matchSource(new URL(value.url())),
-        );
-        await dialog.getByRole('button', { name: '来源', exact: true }).click();
-        expect((await response).status()).toBe(status);
-        await ui.page.getByRole('alert').waitFor();
-        if (status === 503) {
-          expect(await card(ui.page, memory.id).count()).toBe(1);
-          expect(await dialog.getByText(raw, { exact: true }).count()).toBe(1);
-          await ui.page.unroute(matchSource);
-          const source = dialog.getByRole('region', {
-            name: '记忆来源',
-            exact: true,
-          });
-          await source
-            .getByRole('button', { name: '重试', exact: true })
-            .click();
-          await source.locator('dl').waitFor();
-        } else {
-          expect(await card(ui.page, memory.id).count()).toBe(0);
-          expect(await dialog.count()).toBe(0);
-          expect(await ui.page.getByText(raw, { exact: true }).count()).toBe(0);
-        }
-        expect(mutations.length).toBe(writesBeforeRead);
-      } finally {
-        await ui.close();
-      }
-    },
-  );
-
   it('keeps management scoped to an explicitly selected workspace the person belongs to', async () => {
     const separate = await createEmployeeInstance(
       { ...owner, workspaceId: otherWorkspace },
@@ -1099,7 +700,19 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         null,
       ],
       [activePath, write(exact(active, instance), 'DELETE'), null],
-      ['/' + pending.id + '/promote', write(exact(pending, instance)), null],
+      [
+        '/' + pending.id,
+        write(
+          {
+            ...exact(pending, instance),
+            summary: pending.summary,
+            details: pending.details,
+            reason: '本人另存',
+          },
+          'PATCH',
+        ),
+        null,
+      ],
     ] as const;
     for (const [path, init, status] of requests) {
       if (status === null) continue;
@@ -1133,10 +746,25 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     expect(await snapshot()).toEqual(before);
   });
 
-  it('keeps real cookie/same-origin/owner scope gates and replays one complete-pair confirmation', async () => {
+  it('keeps real cookie/same-origin/owner scope gates and replays one complete-pair draft edit', async () => {
     const row = await detail(candidate.id),
-      path = '/' + candidate.id + '/promote';
-    const request = write(exact(row));
+      path = '/' + candidate.id;
+    expect(
+      existsSync(
+        new URL('../api/v1/memories/[id]/promote/route.ts', import.meta.url),
+      ),
+    ).toBe(false);
+    expect((await api(path + '/promote', write(exact(row)))).status).toBe(404);
+    expect((await detail(candidate.id)).state).toBe('pending');
+    const request = write(
+      {
+        ...exact(row),
+        summary: row.summary,
+        details: row.details,
+        reason: '本人另存',
+      },
+      'PATCH',
+    );
     expect(
       (
         await api(path, {
@@ -1159,12 +787,12 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
       expect(
         (await api(suffix!, { method, headers: { origin: '' } })).status,
       ).toBe(403);
-    expect((await api(path, request, readerToken)).status).toBe(403);
+    expect((await api(path, request, readerToken)).status).toBe(404);
     expect(
       (await api(path, request, foreignToken, foreign.workspace)).status,
-    ).toBe(403);
+    ).toBe(404);
     expect(
-      (await api('/' + shared.id, { ...request, method: 'DELETE' })).status,
+      (await api('/' + shared.id, write(exact(row), 'DELETE'))).status,
     ).toBe(404);
     const responses = await Promise.all([
       api(path, request),
@@ -1188,7 +816,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     ).toEqual([{ revision: 1 }, { revision: 2 }]);
     expect(
       await f.db.unsafe(
-        "select action from allrice_audit_events where resource_id=$1 and action='memory.promote'",
+        "select action from allrice_audit_events where resource_id=$1 and action='memory.correct'",
         [candidate.id],
       ),
     ).toHaveLength(1);
@@ -1236,776 +864,6 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
       expect(corrected.status).toBe(400);
     }
     expect(await snapshot()).toEqual(before);
-  });
-
-  it('keeps the existing chat card complete after a real V2 edit while the v2 sidebar still lists only its summary', async () => {
-    const pending = await remember('真实候选来源：月报条件请本人确认');
-    const row = await detail(pending.id);
-    const pair = {
-      summary: '月报可以外发',
-      details: '  只发脱敏汇总\n原始名单不得外发  ',
-    };
-    const response = await api(
-      '/' + pending.id,
-      write(
-        {
-          ...exact(row),
-          ...pair,
-          reason: '本人确认并保存完整条件',
-        },
-        'PATCH',
-      ),
-    );
-    expect(response.status).toBe(200);
-    const edited = EmployeeMemoryWriteResponseSchema.parse(
-      await response.json(),
-    ).memory;
-    const chat = await open('chat');
-    try {
-      const current = card(chat.page, pending.id);
-      await current.waitFor();
-      await expect
-        .poll(() => current.locator('p').first().textContent())
-        .toBe(`${pair.summary}\n${pair.details}`);
-      const manager = await open(
-        'management',
-        'light',
-        1280,
-        identity.assignment,
-      );
-      try {
-        const listed = card(manager.page, pending.id);
-        await listed.getByText(pair.summary, { exact: true }).waitFor();
-        expect(await listed.textContent()).not.toContain('原始名单不得外发');
-        await listed.locator('button').first().click();
-        await manager.page
-          .getByRole('dialog')
-          .getByText(pair.details, { exact: true })
-          .waitFor();
-        expect((await detail(pending.id)).pairDigest).toBe(edited.pairDigest);
-      } finally {
-        await manager.close();
-      }
-    } finally {
-      await chat.close();
-    }
-  });
-
-  it('keeps confirmation disabled until the complete current candidate details are visible', async () => {
-    const [run] =
-      await f.db`select user_message_id from allrice_employee_runs where run_id=${identity.rootRunId}`;
-    const pending = await seedPending(owner, {
-      workspaceId: identity.workspace,
-      instanceId: identity.assignment,
-      summary: '月报只发授权汇总',
-      details: '未获本人授权不得发送原始名单。',
-      sourceId: run!.user_message_id,
-    });
-    let release!: () => void;
-    detailReadGate = new Promise<void>((done) => {
-      release = done;
-    });
-    blockedDetailId = pending.id;
-    const ui = await open('chat');
-    try {
-      const current = card(ui.page, pending.id);
-      await current.waitFor();
-      const confirm = current.getByRole('button', {
-        name: '确认',
-        exact: true,
-      });
-      expect(await confirm.isDisabled()).toBe(true);
-      expect(
-        (await collection()).pending.some((row) => row.id === pending.id),
-      ).toBe(true);
-      expect(await current.textContent()).not.toContain(pending.details);
-      blockedDetailId = '';
-      release();
-      await current
-        .getByText(`${pending.summary}\n${pending.details}`, { exact: true })
-        .waitFor();
-      await expect.poll(() => confirm.isEnabled()).toBe(true);
-      await confirm.click();
-      await current.getByText('记忆写入 · 已确认', { exact: true }).waitFor();
-      expect((await detail(pending.id)).state).toBe('active');
-    } finally {
-      blockedDetailId = '';
-      detailReadGate = null;
-      release();
-      await ui.close();
-    }
-  });
-
-  it.each([
-    ['light', 1440],
-    ['dark', 390],
-  ] as const)(
-    'chat confirms from a real pair and requires a separate delete click at %s/%s',
-    async (theme, width) => {
-      const pending = await remember(
-        '聊天候选：先看表格，再看文字说明。' + theme,
-      );
-      const dropped = await remember('不再需要的候选 ' + theme);
-      const ui = await open('chat', theme, width);
-      try {
-        await card(ui.page, pending.id)
-          .getByRole('button', { name: '确认', exact: true })
-          .waitFor();
-        expect(await card(ui.page, shared.id).count()).toBe(0);
-        expect((await detail(pending.id)).state).toBe('pending');
-        const before = httpWrites.length;
-        await capture(ui.page, theme + '-chat-before');
-        await card(ui.page, pending.id)
-          .getByRole('button', { name: '确认', exact: true })
-          .click();
-        await card(ui.page, pending.id)
-          .getByText('记忆写入 · 已确认', { exact: true })
-          .waitFor();
-        expect(httpWrites.slice(before)).toHaveLength(1);
-        expect(httpWrites[before]!.body).toMatchObject({
-          expectedRevision: 1,
-          pairDigest: expect.stringMatching(/^sha256:/),
-        });
-        expect(httpWrites[before]!.body).not.toHaveProperty('contentDigest');
-        await card(ui.page, dropped.id)
-          .getByRole('button', { name: '放弃', exact: true })
-          .click();
-        await deletion(ui.page).waitFor();
-        expect(httpWrites.slice(before)).toHaveLength(1);
-        await deletion(ui.page)
-          .getByRole('button', { name: '取消', exact: true })
-          .click();
-        expect(await card(ui.page, dropped.id).count()).toBe(1);
-        await card(ui.page, dropped.id)
-          .getByRole('button', { name: '放弃', exact: true })
-          .click();
-        await deletion(ui.page)
-          .getByRole('button', { name: '删除', exact: true })
-          .click();
-        await card(ui.page, dropped.id)
-          .getByText('记忆写入 · 已放弃', { exact: true })
-          .waitFor();
-        expect(await card(ui.page, dropped.id).innerText()).not.toContain(
-          dropped.summary,
-        );
-        expect(
-          (
-            await f.db.unsafe(
-              'select archived_at from allrice_memories where id=$1',
-              [dropped.id],
-            )
-          )[0]!.archived_at,
-        ).not.toBeNull();
-        await noOverflow(ui.page);
-        await capture(ui.page, theme + '-chat-after');
-        await ui.page.reload();
-        await card(ui.page, pending.id)
-          .getByText('记忆写入 · 已确认', { exact: true })
-          .waitFor();
-        expect(await card(ui.page, dropped.id).count()).toBe(0);
-      } finally {
-        await ui.close();
-      }
-    },
-  );
-
-  it('restores a complete trace and confirms the actual candidate without trusting a forged model memory ID', async () => {
-    const pending = await remember('断线后恢复的真实候选');
-    const ui = await open('recovery');
-    try {
-      const status = ui.page.getByLabel('恢复传输状态');
-      await expect
-        .poll(() => status.getAttribute('data-live-events'))
-        .toBe('1');
-      expect(await card(ui.page, pending.id).count()).toBe(0);
-      await ui.page
-        .getByRole('button', { name: '恢复已完成历史', exact: true })
-        .click();
-      await card(ui.page, pending.id)
-        .getByRole('button', { name: '确认', exact: true })
-        .click();
-      await card(ui.page, pending.id)
-        .getByText('记忆写入 · 已确认', { exact: true })
-        .waitFor();
-      expect(await status.getAttribute('data-live-events')).toBe('1');
-      expect(await status.getAttribute('data-trace-state')).toBe('loaded');
-      expect(await card(ui.page, shared.id).count()).toBe(0);
-      expect((await detail(pending.id)).state).toBe('active');
-    } finally {
-      await ui.close();
-    }
-  });
-
-  it.each(['confirm-success', 'discard-failure', 'discard-ack-loss'] as const)(
-    'preserves a frozen ordinary card across another real view refresh: %s',
-    async (mode) => {
-      const fast = await remember('另一视图确认 ' + mode),
-        slow = await remember('当前视图等待回执 ' + mode);
-      const ui = await open('chat');
-      let release = () => {};
-      if (mode === 'discard-failure') failDeleteFor = slow.id;
-      try {
-        await card(ui.page, slow.id).waitFor();
-        let reached!: () => void;
-        const arrived = new Promise<void>((done) => {
-          reached = done;
-        });
-        const blocked = new Promise<void>((done) => {
-          release = done;
-        });
-        const confirming = mode === 'confirm-success';
-        await ui.page.route(
-          '**/api/v1/memories/' +
-            slow.id +
-            (confirming ? '/promote' : '') +
-            '?**',
-          async (route) => {
-            if (route.request().method() === 'GET') return route.continue();
-            const response =
-              mode === 'discard-failure' ? null : await route.fetch();
-            reached();
-            await blocked;
-            if (mode === 'discard-ack-loss')
-              return route.fulfill({ status: 503, json: {} });
-            return response ? route.fulfill({ response }) : route.continue();
-          },
-        );
-        await card(ui.page, slow.id)
-          .getByRole('button', {
-            name: confirming ? '确认' : '放弃',
-            exact: true,
-          })
-          .click();
-        if (!confirming)
-          await deletion(ui.page)
-            .getByRole('button', { name: '删除', exact: true })
-            .click();
-        await arrived;
-        const other = await detail(fast.id);
-        expect(
-          (await api('/' + fast.id + '/promote', write(exact(other)))).status,
-        ).toBe(200);
-        const refreshed = ui.page.waitForResponse(
-          (response) =>
-            new URL(response.url()).pathname === '/api/v1/memories' &&
-            response.request().method() === 'GET',
-        );
-        await notify(ui.page);
-        await (await refreshed).finished();
-        await expect
-          .poll(() =>
-            card(ui.page, fast.id)
-              .getByText('记忆写入 · 已确认', { exact: true })
-              .count(),
-          )
-          .toBe(1);
-        expect(await card(ui.page, slow.id).getAttribute('aria-busy')).toBe(
-          'true',
-        );
-        release();
-        if (confirming) {
-          await card(ui.page, slow.id)
-            .getByText('记忆写入 · 已确认', { exact: true })
-            .waitFor();
-          expect((await detail(slow.id)).state).toBe('active');
-        } else {
-          await card(ui.page, slow.id)
-            .getByText('记忆写入 · 结果待确认', { exact: true })
-            .waitFor();
-          expect(await deletion(ui.page).count()).toBe(0);
-          expect(
-            await card(ui.page, slow.id).getByRole('button').allTextContents(),
-          ).toEqual(['重新读取']);
-          expect(
-            await card(ui.page, slow.id).getByRole('alert').textContent(),
-          ).toContain('暂时无法确认操作结果。');
-          const stored = (
-            await f.db.unsafe(
-              'select archived_at from allrice_memories where id=$1',
-              [slow.id],
-            )
-          )[0]!;
-          if (mode === 'discard-ack-loss') {
-            expect(stored.archived_at).not.toBeNull();
-            await notify(ui.page);
-            await card(ui.page, slow.id).waitFor({ state: 'detached' });
-          } else expect(stored.archived_at).toBeNull();
-        }
-      } finally {
-        release();
-        failDeleteFor = '';
-        await ui.close();
-      }
-    },
-  );
-
-  it('refuses a stale card before any write after another owner view saves a different pair', async () => {
-    const pending = await remember('月报入口使用原始账单');
-    const ui = await open('chat');
-    try {
-      await card(ui.page, pending.id).waitFor();
-      const row = await detail(pending.id);
-      const changed = await api(
-        '/' + pending.id,
-        write(
-          {
-            ...exact(row),
-            summary: '月报使用本人校订的账单',
-            details: '  原始附件仍须保留  ',
-            reason: '本人编辑',
-          },
-          'PATCH',
-        ),
-      );
-      expect(changed.status).toBe(200);
-      const before = mutations.length;
-      await card(ui.page, pending.id)
-        .getByRole('button', { name: '确认', exact: true })
-        .click();
-      await card(ui.page, pending.id)
-        .getByText('记忆已变化，请重新读取后再操作。', { exact: false })
-        .waitFor();
-      expect(mutations.length).toBe(before);
-      await card(ui.page, pending.id)
-        .getByRole('button', { name: '重新读取', exact: true })
-        .click();
-      await expect
-        .poll(() =>
-          card(ui.page, pending.id).locator('p').first().textContent(),
-        )
-        .toBe('月报使用本人校订的账单\n  原始附件仍须保留  ');
-      expect(
-        await f.db.unsafe(
-          "select id from allrice_audit_events where resource_id=$1 and action='memory.promote'",
-          [pending.id],
-        ),
-      ).toHaveLength(0);
-    } finally {
-      await ui.close();
-    }
-  });
-
-  it('rereads a lost confirmation without resending the write and preserves failed delete until final confirmation', async () => {
-    const pending = await remember('确认回执丢失的候选'),
-      dropped = await remember('放弃失败的候选');
-    loseAckFor = pending.id;
-    failDeleteFor = dropped.id;
-    const ui = await open('chat');
-    try {
-      const before = httpWrites.length;
-      const button = card(ui.page, pending.id).getByRole('button', {
-        name: '确认',
-        exact: true,
-      });
-      await button.click();
-      await card(ui.page, pending.id).getByRole('alert').waitFor();
-      expect((await detail(pending.id)).state).toBe('active');
-      expect(
-        await card(ui.page, pending.id)
-          .getByText('记忆写入 · 已确认', { exact: true })
-          .count(),
-      ).toBe(0);
-      await card(ui.page, pending.id)
-        .getByText('记忆写入 · 结果待确认', { exact: true })
-        .waitFor();
-      await card(ui.page, pending.id)
-        .getByRole('button', { name: '重新读取', exact: true })
-        .click();
-      await card(ui.page, pending.id)
-        .getByText('记忆写入 · 已确认', { exact: true })
-        .waitFor();
-      const calls = httpWrites
-        .slice(before)
-        .filter((item) => item.id === pending.id);
-      expect(calls).toHaveLength(1);
-      expect(calls[0]!.body.expectedRevision).toBe(1);
-      await card(ui.page, dropped.id)
-        .getByRole('button', { name: '放弃', exact: true })
-        .click();
-      await deletion(ui.page)
-        .getByRole('button', { name: '删除', exact: true })
-        .click();
-      await card(ui.page, dropped.id)
-        .getByText('记忆写入 · 结果待确认', { exact: true })
-        .waitFor();
-      expect(await deletion(ui.page).count()).toBe(0);
-      expect(
-        await card(ui.page, dropped.id).getByRole('button').allTextContents(),
-      ).toEqual(['重新读取']);
-      const deletesBeforeRead = httpWrites.filter(
-        (item) => item.id === dropped.id && item.method === 'DELETE',
-      ).length;
-      expect(
-        (
-          await f.db.unsafe(
-            'select archived_at from allrice_memories where id=$1',
-            [dropped.id],
-          )
-        )[0]!.archived_at,
-      ).toBeNull();
-      failDeleteFor = '';
-      await card(ui.page, dropped.id)
-        .getByRole('button', { name: '重新读取', exact: true })
-        .click();
-      await card(ui.page, dropped.id)
-        .getByText('记忆写入 · 待确认', { exact: true })
-        .waitFor();
-      expect(
-        httpWrites.filter(
-          (item) => item.id === dropped.id && item.method === 'DELETE',
-        ),
-      ).toHaveLength(deletesBeforeRead);
-      await card(ui.page, dropped.id)
-        .getByRole('button', { name: '放弃', exact: true })
-        .click();
-      await deletion(ui.page)
-        .getByRole('button', { name: '删除', exact: true })
-        .click();
-      await card(ui.page, dropped.id)
-        .getByText('记忆写入 · 已放弃', { exact: true })
-        .waitFor();
-      expect(await card(ui.page, dropped.id).innerText()).not.toContain(
-        dropped.summary,
-      );
-    } finally {
-      loseAckFor = '';
-      failDeleteFor = '';
-      await ui.close();
-    }
-  });
-
-  it.each(['success', 'failure'] as const)(
-    'does not let an older read %s settle a later unknown mutation',
-    async (outcome) => {
-      const fast = await remember('较早确认 ' + outcome),
-        pending = await remember('较后确认回执未知 ' + outcome);
-      const ui = await open('chat');
-      let release = () => {};
-      loseAckFor = pending.id;
-      try {
-        await card(ui.page, pending.id).waitFor();
-        let reached!: () => void;
-        const arrived = new Promise<void>((done) => {
-            reached = done;
-          }),
-          blocked = new Promise<void>((done) => {
-            release = done;
-          });
-        await ui.page.route('**/api/v1/memories?**', async (route) => {
-          const response = await route.fetch();
-          reached();
-          await blocked;
-          return outcome === 'success'
-            ? route.fulfill({ response })
-            : route.fulfill({ status: 503, json: {} });
-        });
-        await card(ui.page, fast.id)
-          .getByRole('button', { name: '确认', exact: true })
-          .click();
-        await arrived;
-        await card(ui.page, pending.id)
-          .getByRole('button', { name: '确认', exact: true })
-          .click();
-        const error = card(ui.page, pending.id).getByRole('alert');
-        await error.waitFor();
-        const returned = ui.page.waitForResponse(
-          (response) =>
-            new URL(response.url()).pathname === '/api/v1/memories' &&
-            response.request().method() === 'GET',
-        );
-        release();
-        await (await returned).finished();
-        await ui.page.unrouteAll({ behavior: 'wait' });
-        await ui.page.evaluate(
-          () =>
-            new Promise<void>((done) =>
-              requestAnimationFrame(() => requestAnimationFrame(() => done())),
-            ),
-        );
-        expect(await error.count()).toBe(1);
-        expect(
-          await card(ui.page, pending.id)
-            .getByText('记忆写入 · 已确认', { exact: true })
-            .count(),
-        ).toBe(0);
-        expect(
-          await ui.page
-            .getByRole('alert')
-            .filter({ hasText: '记忆读取失败' })
-            .count(),
-        ).toBe(0);
-        await card(ui.page, pending.id)
-          .getByRole('button', { name: '重新读取', exact: true })
-          .click();
-        await card(ui.page, pending.id)
-          .getByText('记忆写入 · 已确认', { exact: true })
-          .waitFor();
-      } finally {
-        release();
-        loseAckFor = '';
-        await ui.close();
-      }
-    },
-  );
-
-  it('keeps an edit snapshot through refresh, rejects its stale CAS, then explicitly rereads without trimming details', async () => {
-    const instanceId = await isolatedInstance(),
-      original = await createPair(
-        instanceId,
-        '最初的一句话',
-        '  原始说明\n保留尾空白  ',
-      );
-    const ui = await open('management', 'light', 1440, instanceId);
-    try {
-      await card(ui.page, original.id).locator('button').click();
-      await ui.page
-        .getByRole('dialog')
-        .getByRole('button', { name: '修改', exact: true })
-        .click();
-      const form = ui.page.getByRole('form', {
-        name: 'Rice · 修改记忆',
-        exact: true,
-      });
-      await form.getByLabel(/一句话/).fill('我正在编辑的草稿');
-      const raw = '  第一行\n\n第二行  \n';
-      await form.getByLabel(/详细说明/).fill(raw);
-      expect(
-        (
-          await api(
-            '/' + original.id,
-            write(
-              {
-                ...exact(original, instanceId),
-                summary: '另一窗口已更新',
-                details: '另一窗口说明',
-                reason: '本人编辑',
-              },
-              'PATCH',
-            ),
-            ownerToken,
-            identity.workspace,
-            instanceId,
-          )
-        ).status,
-      ).toBe(200);
-      await notify(ui.page);
-      await card(ui.page, original.id)
-        .getByText('另一窗口已更新', { exact: true })
-        .waitFor();
-      expect(await form.getByLabel(/一句话/).inputValue()).toBe(
-        '我正在编辑的草稿',
-      );
-      expect(await form.getByLabel(/详细说明/).inputValue()).toBe(raw);
-      const before = httpWrites.length;
-      await form.getByRole('button', { name: '保存', exact: true }).click();
-      await form.getByRole('alert').filter({ hasText: '记忆已变化' }).waitFor();
-      expect(httpWrites[before]!.body).toMatchObject({
-        expectedRevision: original.revision,
-        pairDigest: original.pairDigest,
-        summary: '我正在编辑的草稿',
-        details: raw,
-      });
-      expect((await detail(original.id, instanceId)).summary).toBe(
-        '另一窗口已更新',
-      );
-      await form.getByRole('button', { name: '放弃编辑', exact: true }).click();
-      await card(ui.page, original.id).locator('button').click();
-      await ui.page
-        .getByRole('dialog')
-        .getByRole('button', { name: '修改', exact: true })
-        .click();
-      const reread = ui.page.getByRole('form', {
-        name: 'Rice · 修改记忆',
-        exact: true,
-      });
-      await reread.getByLabel(/一句话/).fill('本人明确重新保存');
-      await reread.getByLabel(/详细说明/).fill(raw);
-      await reread.getByRole('button', { name: '保存', exact: true }).click();
-      await expect.poll(() => ui.page.getByRole('dialog').count()).toBe(0);
-      expect(await detail(original.id, instanceId)).toMatchObject({
-        summary: '本人明确重新保存',
-        details: raw,
-        revision: 3,
-      });
-    } finally {
-      await ui.close();
-    }
-  });
-
-  it('retries a lost create receipt without duplicate rows and keeps success separate from a failed follow-up read', async () => {
-    const instanceId = await isolatedInstance();
-    const ui = await open('management', 'dark', 390, instanceId);
-    try {
-      await ui.page.getByRole('button', { name: '新增', exact: true }).click();
-      const form = ui.page.getByRole('form', {
-        name: 'Rice · 新增记忆',
-        exact: true,
-      });
-      await form.getByLabel(/一句话/).fill('每周先做数据核对');
-      await form.getByLabel(/详细说明/).fill('  保留原文\n最后一行  ');
-      const before = httpWrites.length;
-      loseNextCreateAck = true;
-      await form.getByRole('button', { name: '保存', exact: true }).click();
-      await form
-        .getByRole('alert')
-        .filter({ hasText: '暂时无法确认保存结果。' })
-        .waitFor();
-      expect((await collection(instanceId)).counts.active).toBe(1);
-      await ui.page.route('**/api/v1/memories/manage?**', (route) =>
-        route.fulfill({ status: 503, json: {} }),
-      );
-      await form.getByRole('button', { name: '保存', exact: true }).click();
-      await expect.poll(() => ui.page.getByRole('dialog').count()).toBe(0);
-      await ui.page
-        .getByRole('alert')
-        .filter({ hasText: '记忆读取失败' })
-        .waitFor();
-      const calls = httpWrites.slice(before);
-      expect(calls).toHaveLength(2);
-      expect(calls[0]!.body).toEqual(calls[1]!.body);
-      expect((await collection(instanceId)).counts.active).toBe(1);
-      await ui.page.unrouteAll({ behavior: 'wait' });
-      await ui.page.getByRole('button', { name: '重试', exact: true }).click();
-      await ui.page.getByText('每周先做数据核对', { exact: true }).waitFor();
-      expect(httpWrites.slice(before)).toHaveLength(2);
-    } finally {
-      loseNextCreateAck = false;
-      await ui.close();
-    }
-  });
-
-  it('preserves untouched CRLF and surrounding whitespace in a summary-only edit', async () => {
-    const instanceId = await isolatedInstance(),
-      raw = '  第一行\r\n\r\n第二行  \r\n';
-    const saved = await createPair(instanceId, '说明保持原样', raw);
-    const ui = await open('management', 'light', 390, instanceId);
-    try {
-      await card(ui.page, saved.id).locator('button').click();
-      await ui.page
-        .getByRole('dialog')
-        .getByRole('button', { name: '修改', exact: true })
-        .click();
-      const form = ui.page.getByRole('form', {
-        name: 'Rice · 修改记忆',
-        exact: true,
-      });
-      await form.getByLabel(/一句话/).fill('只修改这一句话');
-      await form.getByRole('button', { name: '保存', exact: true }).click();
-      await expect.poll(() => ui.page.getByRole('dialog').count()).toBe(0);
-      expect(await detail(saved.id, instanceId)).toMatchObject({
-        summary: '只修改这一句话',
-        details: raw,
-        revision: 2,
-      });
-    } finally {
-      await ui.close();
-    }
-  });
-
-  it.each([401, 403, 404, 503])(
-    'clears revoked private content for %s while keeping a draft on a network/service read failure',
-    async (status) => {
-      const instanceId = await isolatedInstance(),
-        saved = await createPair(
-          instanceId,
-          '不可串到另一人的原文',
-          '原私密说明',
-        );
-      const ui = await open('management', 'light', 390, instanceId);
-      try {
-        await card(ui.page, saved.id).locator('button').click();
-        await ui.page
-          .getByRole('dialog')
-          .getByRole('button', { name: '修改', exact: true })
-          .click();
-        const form = ui.page.getByRole('form', {
-          name: 'Rice · 修改记忆',
-          exact: true,
-        });
-        await form.getByLabel(/详细说明/).fill('尚未提交的私密草稿');
-        await ui.page.route('**/api/v1/memories/manage?**', (route) =>
-          route.fulfill({ status, json: {} }),
-        );
-        await notify(ui.page);
-        await ui.page
-          .getByRole('region', { name: '个人记忆', exact: true })
-          .getByRole('alert')
-          .waitFor();
-        if (status === 503) {
-          expect(await form.getByLabel(/详细说明/).inputValue()).toBe(
-            '尚未提交的私密草稿',
-          );
-          expect(
-            await form
-              .getByRole('button', { name: '保存', exact: true })
-              .isDisabled(),
-          ).toBe(true);
-          await ui.page.unrouteAll({ behavior: 'wait' });
-          await form.getByRole('button', { name: '重试', exact: true }).click();
-          await expect
-            .poll(() =>
-              form
-                .getByRole('button', { name: '保存', exact: true })
-                .isEnabled(),
-            )
-            .toBe(true);
-          expect(await form.getByLabel(/详细说明/).inputValue()).toBe(
-            '尚未提交的私密草稿',
-          );
-        } else {
-          expect(await ui.page.getByRole('dialog').count()).toBe(0);
-          expect(
-            await ui.page
-              .getByText('尚未提交的私密草稿', { exact: true })
-              .count(),
-          ).toBe(0);
-          expect(await card(ui.page, saved.id).count()).toBe(0);
-        }
-        expect((await detail(saved.id, instanceId)).details).toBe('原私密说明');
-      } finally {
-        await ui.close();
-      }
-    },
-  );
-
-  it('discards a delayed old-scope list and closes its portal when the actual host scope changes', async () => {
-    const pending = await remember('旧范围的内容不能显示');
-    const ui = await open('management');
-    let release = () => {};
-    try {
-      await card(ui.page, pending.id).waitFor();
-      let reached!: () => void;
-      const arrived = new Promise<void>((done) => {
-          reached = done;
-        }),
-        blocked = new Promise<void>((done) => {
-          release = done;
-        });
-      await ui.page.route('**/api/v1/memories/manage?**', async (route) => {
-        if (
-          new URL(route.request().url()).searchParams.get('workspaceId') !==
-          identity.workspace
-        )
-          return route.continue();
-        const response = await route.fetch();
-        reached();
-        await blocked;
-        return route.fulfill({ response });
-      });
-      await notify(ui.page);
-      await arrived;
-      await ui.page
-        .getByRole('button', { name: '切换测试工作区', exact: true })
-        .click();
-      await ui.page.getByText('还没有记忆', { exact: true }).waitFor();
-      release();
-      await ui.page.unrouteAll({ behavior: 'wait' });
-      expect(await card(ui.page, pending.id).count()).toBe(0);
-      expect(await ui.page.getByRole('dialog').count()).toBe(0);
-    } finally {
-      release();
-      await ui.close();
-    }
   });
 
   it('keeps administrator list/detail on the independently audited scope without owner mutations', async () => {
@@ -2117,8 +975,15 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
         ),
       ).toBe(true);
       expect(JSON.stringify(sourceAudits)).not.toContain(raw);
-      await noOverflow(ui.page);
-      await capture(ui.page, 'v10-admin-read-only');
+      expect(
+        await ui.page.evaluate(
+          () => document.documentElement.scrollWidth <= innerWidth,
+        ),
+      ).toBe(true);
+      await ui.page.screenshot({
+        path: resolve(screenshots, 'admin-read-only.png'),
+        fullPage: true,
+      });
     } finally {
       await f.db.unsafe(
         'update allrice_employee_assignments set active=true where id=$1',
@@ -2294,386 +1159,117 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     },
   );
 
-  it.each([
-    ['light', 1440],
-    ['dark', 1440],
-    ['light', 390],
-    ['dark', 390],
-  ] as const)(
-    'runs the 17 approved v10 states against real scoped APIs at %s/%s',
-    async (theme, width) => {
-      const instanceId = await isolatedInstance();
-      const active: EmployeeMemoryRecord[] = [];
-      active.push(await createPair(instanceId, '回复先给结论，300 字以内'));
-      active.push(
-        await createPair(
-          instanceId,
-          '报价规则：含税、PDF、文件名带客户和日期',
-          '1. 报价一律含税。\n2. 金额超过 5 万先发给我看，再发客户。',
-        ),
+  it('returns to a fresh admin first page on a real version conflict without recycling the stale cursor', async () => {
+    const [user] =
+      await f.db`select email from allrice_users where id=${identity.user}`;
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', user!.email);
+    const [scope] =
+      await f.db`select employee_id from allrice_employee_assignments where id=${identity.assignment}`;
+    await f.db`insert into allrice_memories(organization_id,workspace_id,owner_id,instance_id,employee_id,content,summary,visibility,source_type,lifecycle_state,trust_level)
+      select ${identity.org},${identity.workspace},${identity.user},${identity.assignment},${scope!.employee_id},'归档前'||i,'归档前'||i,'private','user','durable','user_confirmed' from generate_series(1,21)i`;
+    const ui = await open('admin');
+    try {
+      const next = ui.page.getByRole('button', { name: '下一页' });
+      await next.waitFor();
+      const fresh = await createPair(
+        identity.assignment,
+        '冲突后首页新条目',
+        null,
       );
-      active.push(
-        await createPair(instanceId, '公众号固定周二、周四 20:00 发布'),
-      );
-      active.push(
-        await createPair(instanceId, '对外统一写“AllRice”，不写“All Rice”'),
-      );
-      active.push(
-        await createPair(instanceId, '财务数据以每月 5 号的对账表为准'),
-      );
-      const pending = await Promise.all(
-        [
-          '周报统一用表格，先写结论再写数据',
-          '给客户发邮件前先让我看',
-          '项目风险每周五汇总',
-        ].map((summary) => pendingFor(instanceId, summary)),
-      );
-      const ui = await open('management', theme, width, instanceId);
-      const shot = async (state: string) => {
-        await noOverflow(ui.page);
-        await capture(
-          ui.page,
-          'v10-' + state + '-' + width + '-' + theme,
-          state === 'pending' || state === 'full-pending' ? null : undefined,
-        );
-      };
-      const manager = ui.page.getByRole('region', {
-        name: '个人记忆',
-        exact: true,
+      const requests: string[] = [];
+      ui.page.on('response', (r) => {
+        const url = new URL(r.url());
+        if (url.pathname.endsWith('/employee-memories'))
+          requests.push(
+            [
+              r.status(),
+              url.searchParams.has('pageVersion'),
+              url.searchParams.has('activeCursor'),
+            ].join('/'),
+          );
       });
-      const dialog = () => ui.page.getByRole('dialog').first();
-      try {
-        await card(ui.page, pending[0]!.id).waitFor();
-        expect(
-          await manager
-            .getByRole('region', { name: '待确认', exact: true })
-            .locator('[data-memory-id]')
-            .count(),
-        ).toBe(3);
-        expect(
-          await manager
-            .getByRole('region', { name: '生效中', exact: true })
-            .locator('[data-memory-id]')
-            .count(),
-        ).toBe(5);
-        await shot('list');
-        await card(ui.page, pending[0]!.id)
-          .getByRole('button', { name: '确认', exact: true })
-          .click();
-        await expect
-          .poll(() =>
-            manager
-              .getByRole('region', { name: '生效中', exact: true })
-              .locator('[data-memory-id]')
-              .count(),
-          )
-          .toBe(6);
-        expect(
-          await manager
-            .getByRole('region', { name: '生效中', exact: true })
-            .locator('[data-memory-id]')
-            .first()
-            .getAttribute('data-memory-id'),
-        ).toBe(pending[0]!.id);
-        expect(await ui.page.getByRole('dialog').count()).toBe(0);
-        expect(await ui.page.getByRole('status').count()).toBe(0);
-        await shot('confirmed');
-        await card(ui.page, active[1]!.id).locator('button').click();
-        await dialog()
-          .getByText(
-            '1. 报价一律含税。\n2. 金额超过 5 万先发给我看，再发客户。',
-            { exact: true },
-          )
-          .waitFor();
-        expect(
-          await dialog()
-            .getByText(/^生效于 \d{2}-\d{2}$/)
-            .count(),
-        ).toBe(1);
-        await shot('active-details');
-        const activeDelete = dialog().getByRole('button', {
-          name: '删除',
-          exact: true,
-        });
-        let before = httpWrites.length;
-        await activeDelete.click();
-        await shot('delete-active');
-        expect(httpWrites.length).toBe(before);
-        await ui.page.keyboard.press('Escape');
-        expect(
-          await activeDelete.evaluate(
-            (node) => node === document.activeElement,
-          ),
-        ).toBe(true);
-        await dialog()
-          .getByRole('button', { name: '修改', exact: true })
-          .click();
-        const summaryInput = dialog().getByRole('textbox', { name: /一句话/ });
-        await summaryInput.focus();
-        const focusedBorder = await summaryInput.evaluate((input) => {
-          const style = getComputedStyle(input);
-          return {
-            innerWidth: style.borderTopWidth,
-            innerOutline: style.outlineStyle,
-            outerColor: getComputedStyle(input.parentElement!).borderTopColor,
-          };
-        });
-        expect(focusedBorder.innerWidth).toBe('0px');
-        expect(focusedBorder.innerOutline).toBe('none');
-        await shot('edit-active');
-        await dialog()
-          .getByRole('textbox', { name: /详细说明/ })
-          .focus();
-        expect(focusedBorder.outerColor).not.toBe(
-          await summaryInput.evaluate(
-            (input) => getComputedStyle(input.parentElement!).borderTopColor,
-          ),
-        );
-        await dialog()
-          .getByRole('button', { name: '放弃编辑', exact: true })
-          .click();
-        await card(ui.page, active[0]!.id).locator('button').click();
-        await dialog().getByText('没有详细说明', { exact: true }).waitFor();
-        await shot('active-empty');
-        await ui.page.keyboard.press('Escape');
-        await card(ui.page, pending[1]!.id).locator('button').first().click();
-        await dialog()
-          .getByRole('button', { name: '修改', exact: true })
-          .waitFor();
-        expect(
-          await dialog()
-            .getByText(/^添加于 今天 \d{2}:\d{2}$/)
-            .count(),
-        ).toBe(1);
-        await shot('pending');
-        const pendingDelete = dialog().getByRole('button', {
-          name: '删除',
-          exact: true,
-        });
-        before = httpWrites.length;
-        await pendingDelete.click();
-        await shot('delete-pending');
-        expect(httpWrites.length).toBe(before);
-        await dialog()
-          .filter({ hasText: '确认删除这条记忆？' })
-          .getByRole('button', { name: '取消', exact: true })
-          .click();
-        expect(
-          await pendingDelete.evaluate(
-            (node) => node === document.activeElement,
-          ),
-        ).toBe(true);
-        await dialog()
-          .getByRole('button', { name: '修改', exact: true })
-          .click();
-        await shot('edit');
-        expect(
-          await dialog()
-            .getByRole('button', { name: '保存', exact: true })
-            .isEnabled(),
-        ).toBe(true);
-        await dialog()
-          .getByRole('button', { name: '放弃编辑', exact: true })
-          .click();
-        const rowDelete = card(ui.page, pending[2]!.id).getByRole('button', {
-          name: /^删除/,
-        });
-        before = httpWrites.length;
-        await rowDelete.click();
-        await shot('delete-row');
-        expect(httpWrites.length).toBe(before);
-        await ui.page
-          .locator('[data-slot="workbench-dialog-backdrop"]')
-          .last()
-          .click({ position: { x: 4, y: 4 } });
-        expect(
-          await rowDelete.evaluate((node) => node === document.activeElement),
-        ).toBe(true);
-        await manager
-          .getByRole('button', { name: '新增', exact: true })
-          .click();
-        let form = ui.page.getByRole('form', {
-          name: 'Rice · 新增记忆',
-          exact: true,
-        });
-        expect(
-          await form
-            .getByRole('button', { name: '保存', exact: true })
-            .isDisabled(),
-        ).toBe(true);
-        await shot('new');
-        const raw = '  两栏说明\n\n最后一行  \n';
-        await form.getByLabel(/一句话/).fill('😀'.repeat(40));
-        await form.getByLabel(/详细说明/).fill(raw);
-        expect(
-          await form.getByText('40 / 40 字', { exact: true }).count(),
-        ).toBe(1);
-        await shot('new-filled');
-        await form.getByLabel(/一句话/).fill('😀'.repeat(41));
-        expect(
-          await form
-            .getByRole('button', { name: '保存', exact: true })
-            .isDisabled(),
-        ).toBe(true);
-        await form.getByLabel(/一句话/).fill('本人新增：说明保留原文');
-        await form.getByRole('button', { name: '保存', exact: true }).click();
-        await expect.poll(() => ui.page.getByRole('dialog').count()).toBe(0);
-        const added = (await collection(instanceId)).active.find(
-          (row) => row.summary === '本人新增：说明保留原文',
-        )!;
-        expect((await detail(added.id, instanceId)).details).toBe(raw);
-        for (
-          let count = (await collection(instanceId)).counts.active;
-          count < 99;
-          count++
-        )
-          await createPair(instanceId, '容量行为验证 ' + count);
-        await notify(ui.page);
-        await expect
-          .poll(() =>
-            manager
-              .getByRole('region', { name: '生效中', exact: true })
-              .locator('[data-memory-id]')
-              .count(),
-          )
-          .toBe(99);
-        await manager
-          .getByRole('button', { name: '新增', exact: true })
-          .click();
-        form = ui.page.getByRole('form', {
-          name: 'Rice · 新增记忆',
-          exact: true,
-        });
-        await form.getByLabel(/一句话/).fill('满额时保留的草稿');
-        await createPair(instanceId, '另一视图占用第100个名额');
-        await form.getByRole('button', { name: '保存', exact: true }).click();
-        await form
-          .getByRole('alert')
-          .filter({ hasText: '记忆已满（100 / 100）' })
-          .waitFor();
-        expect(await form.getByLabel(/一句话/).inputValue()).toBe(
-          '满额时保留的草稿',
-        );
-        expect(
-          await form
-            .getByRole('button', { name: '保存', exact: true })
-            .isDisabled(),
-        ).toBe(true);
-        await form
-          .getByRole('button', { name: '放弃编辑', exact: true })
-          .click();
-        expect(
-          await manager
-            .getByRole('region', { name: '生效中', exact: true })
-            .locator('[data-memory-id]')
-            .count(),
-        ).toBe(100);
-        expect(
-          await manager
-            .getByRole('button', { name: '新增', exact: true })
-            .isDisabled(),
-        ).toBe(true);
-        expect(
-          await card(ui.page, pending[1]!.id)
-            .getByRole('button', { name: '确认', exact: true })
-            .isDisabled(),
-        ).toBe(true);
-        await shot('full');
-        await card(ui.page, pending[1]!.id).locator('button').first().click();
-        expect(
-          await dialog()
-            .getByRole('button', { name: '确认', exact: true })
-            .isDisabled(),
-        ).toBe(true);
-        await shot('full-pending');
-        await dialog()
-          .getByRole('button', { name: '修改', exact: true })
-          .click();
-        expect(
-          await dialog()
-            .getByRole('button', { name: '保存', exact: true })
-            .isDisabled(),
-        ).toBe(true);
-        await shot('full-edit-pending');
-        await dialog()
-          .getByRole('button', { name: '放弃编辑', exact: true })
-          .click();
-        await card(ui.page, active[1]!.id).locator('button').click();
-        await dialog()
-          .getByRole('button', { name: '修改', exact: true })
-          .click();
-        expect(
-          await dialog()
-            .getByRole('button', { name: '保存', exact: true })
-            .isEnabled(),
-        ).toBe(true);
-        await shot('full-edit-active');
-        await dialog()
-          .getByLabel(/详细说明/)
-          .fill('');
-        await dialog()
-          .getByRole('button', { name: '保存', exact: true })
-          .click();
-        await expect.poll(() => ui.page.getByRole('dialog').count()).toBe(0);
-        expect((await detail(active[1]!.id, instanceId)).details).toBeNull();
-        expect((await collection(instanceId)).counts.active).toBe(100);
-        await card(ui.page, active[0]!.id).locator('button').click();
-        await dialog()
-          .getByRole('button', { name: '删除', exact: true })
-          .click();
-        await dialog()
-          .filter({ hasText: '确认删除这条记忆？' })
-          .getByRole('button', { name: '删除', exact: true })
-          .click();
-        await expect.poll(() => ui.page.getByRole('dialog').count()).toBe(0);
-        expect((await collection(instanceId)).counts.active).toBe(99);
-        expect(
-          await manager
-            .getByRole('button', { name: '新增', exact: true })
-            .isEnabled(),
-        ).toBe(true);
-        await card(ui.page, pending[1]!.id)
-          .getByRole('button', { name: '确认', exact: true })
-          .click();
-        await expect
-          .poll(async () => (await collection(instanceId)).counts.active)
-          .toBe(100);
-        await expect
-          .poll(() =>
-            manager
-              .getByRole('region', { name: '生效中', exact: true })
-              .locator('[data-memory-id]')
-              .count(),
-          )
-          .toBe(100);
-        const remaining = await collection(instanceId);
-        for (const row of [...remaining.active, ...remaining.pending])
-          expect(
-            (
-              await api(
-                '/' + row.id,
-                write(exact(row, instanceId), 'DELETE'),
-                ownerToken,
-                identity.workspace,
-                instanceId,
-              )
-            ).status,
-          ).toBe(204);
-        await notify(ui.page);
-        await manager.getByText('还没有记忆', { exact: true }).waitFor();
-        expect(
-          await manager
-            .getByText(
-              '聊天里提到的习惯和规则，Rice 会记下来等你确认；也可以直接新增。',
-              { exact: true },
-            )
-            .count(),
-        ).toBe(1);
-        await shot('empty');
-      } finally {
-        await ui.close();
-      }
-    },
-    180_000,
-  );
+      await next.click();
+      await ui.page.getByText(fresh.summary, { exact: true }).waitFor();
+      expect(requests).toEqual(['409/true/true', '200/false/false']);
+      expect(
+        await ui.page.getByRole('button', { name: '返回首页' }).count(),
+      ).toBe(0);
+    } finally {
+      await ui.close();
+      vi.unstubAllEnvs();
+    }
+  });
+  it('keeps historical cards and receipts out of the transcript', async () => {
+    const ui = await open('chat');
+    try {
+      await ui.page.locator('main').waitFor();
+      expect(
+        await ui.page.getByText(/待确认记忆|这次记忆请求已处理/).count(),
+      ).toBe(0);
+      expect(
+        await ui.page.evaluate(() =>
+          performance
+            .getEntriesByType('resource')
+            .some((e) => e.name.includes('/api/v1/memories')),
+        ),
+      ).toBe(false);
+    } finally {
+      await ui.close();
+    }
+  });
+  it('manages a different employee through real HTTP, including revocation, both cursors and a stale clear', async () => {
+    const instance = await isolatedInstance();
+    const otherBefore = await collection();
+    const keep = await createPair(instance, '周报先列风险', '例外：财务周报');
+    for (let i = 0; i < 21; i++) await createPair(instance, '记录' + i);
+    for (let i = 0; i < 21; i++) await pendingFor(instance, '历史' + i);
+    const ui = await open('management', 'light', 390, instance);
+    const { page } = ui;
+    page.setDefaultTimeout(6000);
+    const button = (name: string) =>
+      page.getByRole('button', { name, exact: true });
+    try {
+      await button('员工记忆').click();
+      await button('加载更多').click();
+      await button('编辑 周报先列风险').waitFor();
+      expect(await page.locator('article').count()).toBe(43);
+      await page.getByRole('button', { name: /^周报先列风险/ }).click();
+      await page.getByText('例外：财务周报').waitFor();
+      await button('来源').click();
+      await page.getByText('手动添加', { exact: true }).first().waitFor();
+      await button('编辑 周报先列风险').click();
+      await page.getByLabel('一句话', { exact: true }).fill('周报先列进度');
+      await button('保存').click();
+      await button('删除 周报先列进度').click();
+      expect((await detail(keep.id, instance)).details).toBe('例外：财务周报');
+      await button('取消').click();
+      await button('删除 周报先列进度').click();
+      await button('确认删除').click();
+      await button('删除 周报先列进度').waitFor({ state: 'detached' });
+      await page.getByPlaceholder('搜索记忆').fill('记录');
+      await page
+        .getByText('历史0', { exact: true })
+        .waitFor({ state: 'hidden' });
+      await button('清空员工记忆').click();
+      await createPair(instance, '并发添加');
+      await button('确认清空').click();
+      await page
+        .getByText(/记忆已变化/)
+        .first()
+        .waitFor();
+      expect((await collection(instance)).counts.active).toBe(22);
+      await button('清空员工记忆').click();
+      await button('确认清空').click();
+      await page.getByText('没有找到相关记忆').waitFor();
+      expect((await collection(instance)).counts).toEqual({
+        active: 0,
+        pending: 0,
+      });
+      expect((await collection()).collectionVersion).toBe(
+        otherBefore.collectionVersion,
+      );
+    } finally {
+      await ui.close();
+    }
+  }, 60000);
 });

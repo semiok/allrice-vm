@@ -15,7 +15,7 @@ import {
 import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
 import { createEmployeePanelsDataPort } from '../src/employee-panels-data';
 import type { EmployeePanelsSnapshot } from '../src/employee-panels-port';
-import { syntheticPanelSnapshot } from './fixtures/employee-panels/presentation';
+import { syntheticPanelSnapshot } from './fixtures/employee-panels/presentation-live';
 import {
   createSyntheticPanelsData,
   panelsEmployee,

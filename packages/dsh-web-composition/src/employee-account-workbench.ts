@@ -542,33 +542,6 @@ export function bindEmployeeAccountWorkbench(
       // long-lived SWR caches stay fresh without full-page invalidation.
       if (typeof window !== 'undefined') {
         window.addEventListener(
-          'allrice:memory-changed',
-          (event) => {
-            if (active.aborted) return;
-            const detail = (event as CustomEvent).detail as
-              { workspaceId?: string; instanceId?: string } | undefined;
-            if (detail?.workspaceId && detail.instanceId) {
-              const scope = queryHub.peekEmployeeScope(
-                detail.workspaceId,
-                detail.instanceId,
-                'employee',
-              );
-              if (scope) void scope.revalidate('memory-list').catch(() => {});
-            } else {
-              for (const [key, scope] of activeEmployeeScopes) {
-                const [, , moduleId] = JSON.parse(key) as [
-                  string,
-                  string,
-                  string,
-                ];
-                if (moduleId === 'employee' && !scope.signal.aborted)
-                  void scope.revalidate('memory-list').catch(() => {});
-              }
-            }
-          },
-          { signal: active },
-        );
-        window.addEventListener(
           'allrice:workbench-files-changed',
           (event) => {
             if (active.aborted) return;

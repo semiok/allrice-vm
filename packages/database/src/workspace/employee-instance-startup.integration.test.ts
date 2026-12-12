@@ -1,5 +1,7 @@
+import { initialMemoryTrust } from './employee-memory-primitives.ts';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { traceMemory } from '../memory-performance.fixture.ts';
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
@@ -31,6 +33,11 @@ suite('employee instance workspace startup', () => {
     await fixture?.close();
   });
 
+  it('never infers owner confirmation from a durable message or checkpoint', () => {
+    expect(initialMemoryTrust('message')).toBe('derived');
+    expect(initialMemoryTrust('checkpoint')).toBe('derived');
+    expect(initialMemoryTrust('user')).toBe('user_confirmed');
+  });
   it('keeps workspace startup available after a general instance is archived without reviving it', async () => {
     const f = await createRunAuthorityFixture(fixture.db);
     const context = (await authenticateSession(
@@ -45,6 +52,19 @@ suite('employee instance workspace startup', () => {
       summary: 'Personal source',
       details: 'Owner-authored current pair',
     });
+    const t = await traceMemory(fixture.db);
+    try {
+      const live = await getEmployeeWorkspace(context, f.workspace);
+      expect(live).not.toHaveProperty('memories');
+      for (const employee of live.employees)
+        expect(employee).not.toHaveProperty('memoryCount');
+      expect(JSON.stringify(live)).not.toContain('Owner-authored current pair');
+      expect(t.queries().filter((q) => q.includes('allrice_memories'))).toEqual(
+        [],
+      );
+    } finally {
+      await t.close();
+    }
     await changeEmployeeInstanceLifecycle(context, f.assignment, {
       workspaceId: f.workspace,
       requestId: randomUUID(),
@@ -53,7 +73,7 @@ suite('employee instance workspace startup', () => {
     });
 
     const workspace = await getEmployeeWorkspace(context, f.workspace);
-    expect(workspace.memories).toEqual([]);
+    expect(workspace).not.toHaveProperty('memories');
     const instances = await fixture.db<{ archived_at: Date | null }[]>`
       select archived_at from allrice_employee_instances where id=${f.assignment}`;
     expect(instances).toHaveLength(1);

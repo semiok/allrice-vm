@@ -1,3 +1,5 @@
+import { residentPrefix } from './workspace/employee-memory-read.ts';
+import { ownArchives, lastClear } from './workspace/memory-action.ts';
 import { randomUUID } from 'node:crypto';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -75,8 +77,6 @@ suite(
         '../../../apps/web/app/api/v1/memories/manage/route.ts';
       const createPath = '../../../apps/web/app/api/v1/memories/route.ts';
       const recordPath = '../../../apps/web/app/api/v1/memories/[id]/route.ts';
-      const promotePath =
-        '../../../apps/web/app/api/v1/memories/[id]/promote/route.ts';
       const adminListPath =
         '../../../apps/web/app/api/v1/admin/organizations/[organizationId]/employee-memories/route.ts';
       const adminDetailPath =
@@ -95,9 +95,37 @@ suite(
         PATCH: MemoryHandler;
         DELETE: MemoryHandler;
       });
-      ({ POST: promote } = (await import(promotePath)) as {
-        POST: MemoryHandler;
-      });
+      // Legacy receipt and source tests still exercise the internal port.
+      // No public POST /promote route is registered in V3.
+      const portPath =
+        '../../../apps/web/lib/memory/employee-memory-personal-source.ts';
+      const errorsPath = '../../../apps/web/lib/storage/responses.ts';
+      const { personalEmployeeMemory } = await import(portPath);
+      const { storageErrorResponse } = await import(errorsPath);
+      promote = async (request, route) => {
+        try {
+          return Response.json(
+            await personalEmployeeMemory.confirm(
+              await ports.context(request),
+              {
+                target: {
+                  workspaceId: new URL(request.url).searchParams.get(
+                    'workspaceId',
+                  ),
+                  memoryId: (await route.params).id,
+                },
+                body: await request.json(),
+              },
+              request.signal,
+            ),
+            { headers: { 'cache-control': 'private, no-store' } },
+          );
+        } catch (error) {
+          const response = storageErrorResponse(error);
+          response.headers.set('cache-control', 'private, no-store');
+          return response;
+        }
+      };
       ({ GET: adminList } = (await import(adminListPath)) as {
         GET: typeof adminList;
       });
@@ -509,14 +537,18 @@ suite(
         schemaVersion: 2,
         workspaceId: f.workspace,
         instanceId: f.assignment,
-        counts: { active: 0, pending: 0, maxActive: 100 },
+        counts: { active: 0, pending: 0 },
+        nextActiveCursor: null,
+        nextPendingCursor: null,
+        pageVersion: expect.stringMatching(/^sha256:/),
+        collectionVersion: expect.stringMatching(/^sha256:/),
         active: [],
         pending: [],
       });
       const summary = '🧑'.repeat(40),
         details = '\t"\\\n' + '🧑'.repeat(1996);
       const result = await add(f, { summary, details });
-      expect(result.counts).toEqual({ active: 1, pending: 0, maxActive: 100 });
+      expect(result.counts).toEqual({ active: 1, pending: 0 });
       expect(result.memory).toMatchObject({
         summary,
         details,
@@ -546,11 +578,13 @@ suite(
       const current = await read(f, result.memory.id);
       expect(current.capturedAt).toBe('2024-02-03T00:00:00.000Z');
       const listed = await page(f);
-      expect(listed.active[0]).toEqual(
-        Object.fromEntries(
+      expect(listed.active[0]).toEqual({
+        resident: true,
+        sourceLabel: '我添加',
+        ...Object.fromEntries(
           Object.entries(current).filter(([key]) => key !== 'details'),
         ),
-      );
+      });
       expect(Object.keys(current).sort()).toEqual(
         [
           'id',
@@ -586,7 +620,7 @@ suite(
       expect(forbidden.status).toBe(400);
     });
 
-    it('returns all active rows and pages candidates across timestamp and UUID ties without exposing details', async () => {
+    it('pages active rows and pages candidates across timestamp and UUID ties without exposing details', async () => {
       const f = await setup();
       await seed(f, 100);
       const pendingIds = await seed(f, 73, 'pending');
@@ -594,13 +628,12 @@ suite(
       expect(result.counts).toEqual({
         active: 100,
         pending: 73,
-        maxActive: 100,
       });
-      expect(result.active).toHaveLength(100);
+      expect(result.active).toHaveLength(20);
       expect(result.pending).toHaveLength(employeeMemoryPendingPageSize);
       expect(result.nextPendingCursor).toBeTruthy();
       expect(result.active.map((row) => row.summary)).toEqual(
-        Array.from({ length: 100 }, (_, n) => '条目' + (100 - n)),
+        Array.from({ length: 20 }, (_, n) => '条目' + (100 - n)),
       );
       expect(result.pending.map((row) => row.summary)).toEqual(
         Array.from(
@@ -619,8 +652,12 @@ suite(
         order by captured_at desc,id desc`;
       const received: string[] = [];
       let cursor: string | null | undefined;
+      const { pageVersion } = await page(f);
       for (const size of [20, 20, 20, 13]) {
-        const next = await page(f, cursor ? { pendingCursor: cursor } : {});
+        const next = await page(
+          f,
+          cursor ? { pendingCursor: cursor, pageVersion } : {},
+        );
         expect(next.pending).toHaveLength(size);
         expect(next.counts).toEqual(result.counts);
         received.push(...next.pending.map(({ id }) => id));
@@ -634,6 +671,8 @@ suite(
           [
             'id',
             'summary',
+            'resident',
+            'sourceLabel',
             'hasDetails',
             'state',
             'revision',
@@ -647,7 +686,7 @@ suite(
       const retiredQueries: Record<string, string>[] = [
         { state: 'archived' },
         { after: result.active[0]!.id },
-        { search: '条目' },
+
         { pin: 'true' },
         { preview: '1' },
         { pendingCursor: 'bad cursor' },
@@ -736,13 +775,14 @@ suite(
           request: Request,
         ): () => Promise<RequestContext | null>;
       }>(sessionPath);
+      let pageVersion = '';
       const requestPage = async (pendingCursor?: string) => {
         const req = request(
           owner,
           'GET',
           '/api/v1/memories/manage',
           undefined,
-          pendingCursor ? { pendingCursor } : {},
+          pendingCursor ? { pendingCursor, pageVersion } : {},
         );
         req.headers.set('host', 'allrice.bplabs.xyz');
         req.headers.set('cookie', 'allrice_session=' + owner.token);
@@ -764,7 +804,7 @@ suite(
         await seed(other, 2048, 'pending');
         expect((await requestPage()).status).toBe(200); // Exclude initial driver setup.
         let continuation: string | undefined;
-        for (const total of [0, 1, 8, 50, 2048]) {
+        for (const total of [0, 1, 8, 50, 101, 2048]) {
           await seed(owner, total - previous, 'pending');
           previous = total;
           reads.length = 0;
@@ -787,6 +827,7 @@ suite(
           expect(result.pending).toHaveLength(
             Math.min(total, employeeMemoryPendingPageSize),
           );
+          pageVersion = result.pageVersion;
           continuation = result.nextPendingCursor ?? undefined;
           console.info(
             'MEMORY_MANAGE_PAGE',
@@ -818,6 +859,55 @@ suite(
           'allrice_employee_memory_pending_catalog',
         );
         console.info('MEMORY_MANAGE_SEEK_EXPLAIN', JSON.stringify(plan));
+        const scope = {
+          organizationId: owner.org,
+          ownerId: owner.user,
+          workspaceId: owner.workspace,
+          employeeId: owner.employee,
+          instanceId: owner.assignment,
+        };
+        const ids = await seed(owner, 4096);
+        await fixture.db`insert into allrice_employee_memory_operations(organization_id,workspace_id,owner_id,instance_id,operation_key,operation,request_digest,memory_id,response)
+ select organization_id,workspace_id,owner_id,instance_id,id::text,'archive','sha256:'||repeat('0',64),id,
+ case when row_number() over(order by id)%100=0 then '{"kind":"clear"}'::jsonb else jsonb_build_object('rootContextRef',id::text,'archivedMemoryId',id::text) end from allrice_memories where id=any(${ids}::uuid[]) order by allrice_memories.id`;
+        await fixture.db`analyze allrice_memories`;
+        await fixture.db`analyze allrice_employee_memory_operations`;
+        reads.length = 0;
+        await residentPrefix(traced, scope);
+        const [latest] = await lastClear(traced, scope);
+        const root = 'run:' + randomUUID();
+        const target = [...ids].sort()[0]!;
+        await ownArchives(traced, scope, root, [
+          {
+            id: target,
+            number: 1,
+            revision: 1,
+            pairDigest: 'sha256:' + '0'.repeat(64),
+            hasDetails: false,
+          },
+        ]);
+        // Exercise a positive lookup with the production parameters. Seed
+        // only after tracing so synthetic rows never act as real receipts.
+        await fixture.db`update allrice_employee_memory_operations set response=response ||
+           jsonb_build_object('rootContextRef',${root}::text,'clearKey',${latest!.operation_key}::text)
+           where operation_key=${target} and memory_id=${target}`;
+        await fixture.db`analyze allrice_employee_memory_operations`;
+        for (const [index, key] of [
+          'allrice_memory_resident_recent',
+          'allrice_memory_latest_clear',
+          'allrice_memory_root_archive',
+        ].entries()) {
+          const q = reads[index]!;
+          const result = await fixture.db.unsafe(
+            'explain (analyze,buffers,format json) ' + q.query,
+            q.parameters,
+          );
+          console.info('MEMORY_V3_EXPLAIN', key, JSON.stringify(result));
+          expect(JSON.stringify(result)).toContain(key);
+          expect(
+            result[0]!['QUERY PLAN'][0].Plan['Actual Rows'],
+          ).toBeGreaterThan(0);
+        }
       } finally {
         vi.mocked(client.getDatabase).mockReturnValue(fixture.db);
         await traced.end();
@@ -968,7 +1058,7 @@ suite(
         summary: input.summary,
         details: input.details,
       });
-      expect(saved.counts).toEqual({ active: 1, pending: 0, maxActive: 100 });
+      expect(saved.counts).toEqual({ active: 1, pending: 0 });
       expect((await snapshot(a.id)).memory).toMatchObject({
         expires_at: null,
         lifecycle_state: 'durable',
@@ -1010,7 +1100,6 @@ suite(
       expect((await page(f)).counts).toEqual({
         active: 2,
         pending: 0,
-        maxActive: 100,
       });
     });
 
@@ -1018,80 +1107,62 @@ suite(
       ['create', 'promote'],
       ['promote', 'patch'],
       ['create', 'patch'],
-    ] as const)(
-      'admits exactly one %s/%s at 99 active',
-      async (first, second) => {
-        const f = await setup();
-        await seed(f, 99);
-        const a = await pending(f, '待确认甲'),
-          b = await pending(f, '待确认乙');
-        async function increment(action: string, row: EmployeeMemoryRecord) {
-          if (action === 'create')
-            return create(
-              request(f, 'POST', undefined, {
-                workspaceId: f.workspace,
-                instanceId: f.assignment,
-                summary: '第100个名额',
-                details: null,
-                idempotencyKey: randomUUID(),
-              }),
-            );
-          if (action === 'promote')
-            return promote(
-              request(f, 'POST', undefined, cas(f, row)),
-              params(row.id),
-            );
-          return edit(
-            request(f, 'PATCH', undefined, {
-              ...cas(f, row),
-              summary: row.summary,
-              details: row.details,
-              reason: '本人保存候选',
+    ] as const)('admits both %s/%s at 99 active', async (first, second) => {
+      const f = await setup();
+      await seed(f, 99);
+      const a = await pending(f, '待确认甲'),
+        b = await pending(f, '待确认乙');
+      async function increment(action: string, row: EmployeeMemoryRecord) {
+        if (action === 'create')
+          return create(
+            request(f, 'POST', undefined, {
+              workspaceId: f.workspace,
+              instanceId: f.assignment,
+              summary: '第100个名额',
+              details: null,
+              idempotencyKey: randomUUID(),
             }),
+          );
+        if (action === 'promote')
+          return promote(
+            request(f, 'POST', undefined, cas(f, row)),
             params(row.id),
           );
-        }
-        const results = await Promise.all([
-          increment(first, a),
-          increment(second, b),
-        ]);
-        expect(
-          results.filter((r) => r.status === 200 || r.status === 201),
-        ).toHaveLength(1);
-        const denied = results.find((r) => r.status === 409)!;
-        expect(await conflict(denied, 'memory_limit_reached')).toEqual({
-          domain: 'employee_memory',
-          reason: 'memory_limit_reached',
-          counts: { active: 100, maxActive: 100 },
-        });
-        expect((await page(f)).counts.active).toBe(100);
-      },
-    );
+        return edit(
+          request(f, 'PATCH', undefined, {
+            ...cas(f, row),
+            summary: row.summary,
+            details: row.details,
+            reason: '本人保存候选',
+          }),
+          params(row.id),
+        );
+      }
+      const results = await Promise.all([
+        increment(first, a),
+        increment(second, b),
+      ]);
+      expect(
+        results.filter((r) => r.status === 200 || r.status === 201),
+      ).toHaveLength(2);
+      expect((await page(f)).counts.active).toBe(101);
+    });
 
-    it('rejects full-capacity pending save/promote with zero writes while allowing active edit and exact replay', async () => {
+    it('accepts draft save beyond 100 while allowing active edit and exact replay', async () => {
       const f = await setup();
       const ids = await seed(f, 100);
       const candidate = await pending(f);
+      const saved = await edit(
+        request(f, 'PATCH', undefined, {
+          ...cas(f, candidate),
+          summary: '本人保存',
+          details: '完整说明',
+          reason: '本人编辑',
+        }),
+        params(candidate.id),
+      );
+      expect(saved.status).toBe(200);
       const before = await snapshot(candidate.id);
-      await conflict(
-        await edit(
-          request(f, 'PATCH', undefined, {
-            ...cas(f, candidate),
-            summary: '不能半保存',
-            details: '不能半确认',
-            reason: '本人编辑',
-          }),
-          params(candidate.id),
-        ),
-        'memory_limit_reached',
-      );
-      await conflict(
-        await promote(
-          request(f, 'POST', undefined, cas(f, candidate)),
-          params(candidate.id),
-        ),
-        'memory_limit_reached',
-      );
       const legacyKey = randomUUID();
       const legacy = await create(
         request(f, 'POST', undefined, {
@@ -1126,9 +1197,8 @@ suite(
         await response.json(),
       );
       expect(result.counts).toEqual({
-        active: 100,
-        pending: 1,
-        maxActive: 100,
+        active: 101,
+        pending: 0,
       });
       const confirmation = await promote(
         request(f, 'POST', undefined, cas(f, result.memory)),
@@ -1327,7 +1397,7 @@ suite(
         acquired();
         await held;
       });
-      let timeout: ReturnType<typeof setTimeout> | undefined;
+
       let candidateWrite:
         ReturnType<typeof createRememberedMemoryCandidate> | undefined;
       try {
@@ -1354,23 +1424,16 @@ suite(
           },
           { nativeSessionId: f.session, callId: randomUUID() },
         );
-        const candidate = await Promise.race([
-          candidateWrite,
-          new Promise<never>((_resolve, reject) => {
-            timeout = setTimeout(
-              () =>
-                reject(
-                  new Error(
-                    'Candidate production waited for the foreground quota lock',
-                  ),
-                ),
-              5000,
-            );
-          }),
-        ]);
-        expect(candidate.lifecycleState).toBe('candidate');
+        await expect
+          .poll(async () => {
+            const [row] =
+              await fixture.db`select count(*)::int n from pg_locks where locktype='advisory' and not granted and database=(select oid from pg_database where datname=current_database())`;
+            return row?.n;
+          })
+          .toBeGreaterThan(0);
+        release();
+        expect((await candidateWrite).lifecycleState).toBe('candidate');
       } finally {
-        clearTimeout(timeout);
         release();
         await blocker;
         await candidateWrite?.catch(() => undefined);
@@ -1378,7 +1441,6 @@ suite(
       expect((await page(f)).counts).toEqual({
         active: 100,
         pending: 1,
-        maxActive: 100,
       });
     });
 
@@ -1422,7 +1484,6 @@ suite(
         expect(afterDeletion.counts).toEqual({
           active: 0,
           pending: 1,
-          maxActive: 100,
         });
         expect(afterDeletion.pending.map((row) => row.id)).toContain(b.id);
         const confirmation = await promote(
@@ -1935,7 +1996,6 @@ suite(
       expect((await page(f)).counts).toEqual({
         active: 0,
         pending: 1,
-        maxActive: 100,
       });
     });
   },

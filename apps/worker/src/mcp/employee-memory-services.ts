@@ -108,13 +108,7 @@ export function bindEmployeeMemoryMcpServices(
       content: [
         {
           type: 'text',
-          text: JSON.stringify({
-            id: receipt.id,
-            summary: receipt.summary,
-            memoryClass: receipt.memoryClass,
-            state: receipt.state,
-            requiresConfirmation: receipt.requiresConfirmation,
-          }),
+          text: JSON.stringify(receipt),
         },
       ],
     };

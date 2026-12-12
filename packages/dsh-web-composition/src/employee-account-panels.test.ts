@@ -17,7 +17,6 @@ import { createSyntheticPanelsData } from '../tests/fixtures/employee-panels/dat
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterEach, expect, it, vi } from 'vitest';
-import { employeeMemoryClient } from '../../../apps/web/lib/memory/employee-memory-client';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import type {
   EmployeeAccountActiveRoot,
@@ -75,25 +74,9 @@ function fixture(options?: { withQueryHub?: boolean }) {
   let view: EmployeeAccountActiveRoot | null = null;
   let scope = new AbortController();
   let employees = [firstEmployee, secondEmployee];
-  let memoryStatus = 500;
   const memoryReads = vi.fn<
     (input: string, init?: RequestInit) => Promise<Response>
-  >(async (input) => {
-    if (!String(input).startsWith('/api/v1/memories/manage?'))
-      return new Response(null, { status: 500 });
-    const query = new URL(input, 'http://example.test').searchParams;
-    const current = query.get('instanceId');
-    return memoryStatus === 200
-      ? Response.json({
-          schemaVersion: 2,
-          workspaceId,
-          instanceId: current,
-          counts: { active: 0, pending: 0, maxActive: 100 },
-          active: [],
-          pending: [],
-        })
-      : new Response(null, { status: memoryStatus });
-  });
+  >(async () => new Response(null, { status: 500 }));
   vi.stubGlobal('window', new EventTarget());
   vi.stubGlobal('fetch', memoryReads);
   const ctx = {
@@ -165,29 +148,17 @@ function fixture(options?: { withQueryHub?: boolean }) {
         },
       };
       selected.forEach((listener) => listener());
-      const experience = port.getSnapshot(
+      return port.getSnapshot(
         threadId as Parameters<typeof port.getSnapshot>[0],
-      )?.experience;
-      if (!experience || !('management' in experience))
-        throw Error('Missing account memory pane');
-      return experience.management;
+      );
     },
     setEmployees(current: string[]) {
       employees = current;
       directory.forEach((listener) => listener());
     },
-    serveMemory(status: number) {
-      memoryStatus = status;
-    },
     memoryReads: () =>
       memoryReads.mock.calls.filter(([path]) =>
-        path.startsWith('/api/v1/memories/manage?'),
-      ),
-    createKeys: () =>
-      memoryReads.mock.calls.flatMap(([path, options]) =>
-        path === '/api/v1/memories' && typeof options?.body === 'string'
-          ? [JSON.parse(options.body).idempotencyKey as string]
-          : [],
+        path.startsWith('/api/v1/memories'),
       ),
     queryDocument,
     confirmLogout,
@@ -200,127 +171,21 @@ function fixture(options?: { withQueryHub?: boolean }) {
   };
 }
 
-it('retains only the same employee draft across conversation focus and clears a withdrawn employee even while away', () => {
+it('opens and switches conversations without registering or fetching employee memory', () => {
   const f = fixture();
   try {
-    const first = f.open(firstEmployee, id(11)).drafts!;
-    const draft = { row: null, summary: '原员工私有草稿', details: '正文' };
-    first.writeDraft(draft);
-    const other = f.open(secondEmployee, id(12)).drafts!;
-    expect(other.readDraft()).toBeNull();
-    other.writeDraft({ ...draft, summary: '另一员工草稿' });
-    expect(f.open(firstEmployee, id(13)).drafts?.readDraft()).toBe(draft);
-    f.open(secondEmployee, id(12));
-    f.setEmployees([secondEmployee]);
-    expect(first.readDraft()).toBeNull();
-    expect(other.readDraft()?.summary).toBe('另一员工草稿');
-    f.setEmployees([firstEmployee, secondEmployee]);
-    expect(f.open(firstEmployee, id(14)).drafts?.readDraft()).toBeNull();
-    f.close();
-    expect(other.readDraft()).toBeNull();
+    for (const [employee, thread] of [
+      [firstEmployee, id(11)],
+      [secondEmployee, id(12)],
+      [firstEmployee, id(13)],
+    ] as const) {
+      expect(f.open(employee, thread)).not.toHaveProperty('experience');
+    }
+    expect(f.memoryReads()).toHaveLength(0);
   } finally {
     f.close();
   }
 });
-
-it('purges employee drafts on a real denied list response through the account panel reader', async () => {
-  const f = fixture();
-  try {
-    const memory = f.open(firstEmployee, id(11));
-    memory.drafts?.writeDraft({ row: null, summary: '私有草稿', details: '' });
-    f.serveMemory(403);
-    await memory.listSource?.refresh();
-    expect(memory.listSource?.getSnapshot().accessRevision).toBe(1);
-    expect(memory.drafts?.readDraft()).toBeNull();
-  } finally {
-    f.close();
-  }
-});
-
-it('retains an unknown creation receipt across a resource denial within the same login', async () => {
-  const f = fixture();
-  try {
-    const memory = f.open(firstEmployee, id(11));
-    const writes = memory.writes!;
-    const client = employeeMemoryClient(memory, writes);
-    const pair = { summary: '等待原回执', details: null };
-    await expect(client.save(pair, null)).rejects.toThrow();
-    expect(f.createKeys()).toHaveLength(1);
-
-    f.serveMemory(403);
-    await memory.listSource?.refresh();
-    expect(writes.size).toBe(1);
-    f.serveMemory(200);
-    await memory.listSource?.refresh();
-    await expect(client.save(pair, null)).rejects.toThrow();
-    expect(f.createKeys()).toEqual([f.createKeys()[0], f.createKeys()[0]]);
-
-    f.close();
-    expect(writes.size).toBe(0);
-  } finally {
-    f.close();
-  }
-});
-
-it('reuses one authorized memory request across roots and never shares another employee page', async () => {
-  const f = fixture();
-  try {
-    f.serveMemory(200);
-    const first = f.open(firstEmployee, id(11)).listSource!;
-    const firstAgain = f.open(firstEmployee, id(12)).listSource!;
-    expect(firstAgain).toBe(first);
-    await firstAgain.ensure();
-    expect(f.memoryReads()).toHaveLength(1);
-    expect(
-      new Headers(f.memoryReads()[0]?.[1]?.headers).get(
-        'x-allrice-expected-session-id',
-      ),
-    ).toBe(id(19));
-    const other = f.open(secondEmployee, id(14)).listSource!;
-    await other.ensure();
-    expect(other).not.toBe(first);
-    expect(other.getSnapshot().page?.instanceId).toBe(secondEmployee);
-    expect(
-      f.open(firstEmployee, id(13)).listSource?.getSnapshot().page?.instanceId,
-    ).toBe(firstEmployee);
-    expect(f.memoryReads()).toHaveLength(2);
-    f.serveMemory(403);
-    await first.refresh();
-    expect(first.getSnapshot().page).toBeNull();
-    expect(other.getSnapshot().page?.instanceId).toBe(secondEmployee);
-    f.serveMemory(401);
-    await other.refresh();
-    expect(other.getSnapshot().page).toBeNull();
-  } finally {
-    f.close();
-  }
-});
-
-it('clears the current employee after a retired conversation confirms sign-in is required', () => {
-  const f = fixture();
-  try {
-    const previous = f.open(firstEmployee, id(11));
-    previous.drafts?.writeDraft({
-      row: null,
-      summary: '旧员工草稿',
-      details: '',
-    });
-    const current = f.open(secondEmployee, id(12));
-    current.drafts?.writeDraft({
-      row: null,
-      summary: '当前员工草稿',
-      details: '',
-    });
-    previous.onSignInRequired?.();
-    expect(current.ownerSignal?.aborted).toBe(true);
-    expect(previous.drafts?.readDraft()).toBeNull();
-    expect(current.drafts?.readDraft()).toBeNull();
-    expect(current.listSource?.getSnapshot().page).toBeNull();
-  } finally {
-    f.close();
-  }
-});
-
 it('increments filesUnread on allrice:workbench-files-changed after prior read and clears only when onRead is called (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {
   const storage = new Map<string, string>();
   vi.stubGlobal('localStorage', {
@@ -373,40 +238,15 @@ it('increments filesUnread on allrice:workbench-files-changed after prior read a
 it('never re-fetches memories when openEmployeeScope is denied for an active or unopened employee (P1-A)', async () => {
   const f = fixture({ withQueryHub: true });
   try {
-    f.serveMemory(200);
-    const first = f.open(firstEmployee, id(11));
-    await first.listSource?.ensure();
-    expect(f.memoryReads()).toHaveLength(1);
-    expect(first.listSource?.getSnapshot().page?.instanceId).toBe(
-      firstEmployee,
-    );
-
-    // Deny the active employee through QueryDocument (e.g. from another module).
-    f.queryDocument!.denyScope('employee', {
-      workspaceId,
-      employeeInstanceId: firstEmployee,
-    });
-    expect(first.listSource?.getSnapshot().page).toBeNull();
-    expect(first.listSource?.signal?.aborted).toBe(true);
-
-    // Switching conversations or re-opening the denied employee must NOT fall back to un-scoped fetches.
-    const firstReopened = f.open(firstEmployee, id(12));
-    await firstReopened.listSource?.ensure();
-    await firstReopened.listSource?.refresh();
-    expect(firstReopened.listSource?.signal?.aborted).toBe(true);
-    expect(firstReopened.listSource?.getSnapshot().page).toBeNull();
-    expect(f.memoryReads()).toHaveLength(1);
-
-    // Deny a second employee BEFORE its memory state is ever created -> still ZERO fetches on first open.
-    f.queryDocument!.denyScope('employee', {
-      workspaceId,
-      employeeInstanceId: secondEmployee,
-    });
-    const secondDenied = f.open(secondEmployee, id(13));
-    await secondDenied.listSource?.ensure();
-    expect(secondDenied.listSource?.signal?.aborted).toBe(true);
-    expect(secondDenied.listSource?.getSnapshot().page).toBeNull();
-    expect(f.memoryReads()).toHaveLength(1);
+    f.open(firstEmployee, id(11));
+    for (const employeeInstanceId of [firstEmployee, secondEmployee]) {
+      f.queryDocument!.denyScope('employee', {
+        workspaceId,
+        employeeInstanceId,
+      });
+      f.open(employeeInstanceId, id(12));
+    }
+    expect(f.memoryReads()).toHaveLength(0);
   } finally {
     f.close();
   }

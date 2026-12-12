@@ -37,3 +37,11 @@ export const memoryPairDigest = (pair: PersonalMemoryPair) =>
 /** Complete body projection for the shared content and enterprise asset contract. */
 export const memoryPairContent = (pair: PersonalMemoryPair) =>
   pair.details === null ? pair.summary : `${pair.summary}\n${pair.details}`;
+
+/** Initial trust follows authorship. Only an explicit owner action can later
+ * verify a derived record, irrespective of its retention lifecycle. */
+export function initialMemoryTrust(
+  sourceType: 'user' | 'message' | 'checkpoint',
+) {
+  return sourceType === 'user' ? 'user_confirmed' : 'derived';
+}

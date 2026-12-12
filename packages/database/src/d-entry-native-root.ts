@@ -97,7 +97,7 @@ const deny = (): never => {
 };
 type Sql = ReturnType<typeof getDatabase>;
 
-function projectPin(raw: unknown, identity: DEntryIdentity) {
+export function projectPin(raw: unknown, identity: DEntryIdentity) {
   const pin = pinSchema.parse(raw);
   const birth = pin.identity;
   // Revision/version/release/instance/epoch at birth remain provenance. Current

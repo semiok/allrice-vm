@@ -51,14 +51,25 @@ function retryableSqlState(error: unknown): string | null {
 export async function withRetryableTransaction<T>(
   sql: Pick<Sql, 'begin'>,
   operation: (tx: TransactionSql) => Promise<T>,
-  options: {
-    site: string;
-    maxAttempts?: number;
-    baseDelayMs?: number;
-    signal?: AbortSignal;
-    retryLockTimeout?: boolean;
-    beforeAttempt?: () => Promise<void>;
-  },
+  options: RetryOptions,
+): Promise<T> {
+  return retrySqlTransaction(
+    async () => (await sql.begin(operation)) as T,
+    options,
+  );
+}
+type RetryOptions = {
+  site: string;
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  signal?: AbortSignal;
+  retryLockTimeout?: boolean;
+  beforeAttempt?: () => Promise<void>;
+};
+/** The caller owns begin, rollback and release. The operation must be SQL-only. */
+export async function retrySqlTransaction<T>(
+  run: () => Promise<T>,
+  options: RetryOptions,
 ): Promise<T> {
   const maxAttempts = options.maxAttempts ?? 3;
   const baseDelayMs = options.baseDelayMs ?? 25;
@@ -70,7 +81,7 @@ export async function withRetryableTransaction<T>(
       options.signal?.throwIfAborted();
     }
     try {
-      return (await sql.begin(operation)) as T;
+      return await run();
     } catch (error) {
       const sqlState = retryableSqlState(error);
       if (
