@@ -80,9 +80,7 @@ import {
   ENTERPRISE_MATERIALS_RESOURCE,
   getWorkbenchErrorStatus,
   isWorkbenchReadDeniedStatus,
-  MATERIAL_PREVIEW_RESOURCE,
   materialsQueryParams,
-  previewLruForScope,
   useWorkbenchPanelQueryScope,
   WORKBENCH_LIST_GC_MS,
   WORKBENCH_LIST_STALE_MS,
@@ -104,6 +102,13 @@ const categories = {
   mine: '我的',
 } as const;
 type MaterialCategory = keyof typeof categories;
+
+// A directory response can still list an unavailable immutable revision.
+// Keep the refusal with the admitted workspace across filters and remounts.
+const unavailableRevisions = new WeakMap<
+  WorkbenchQueryScope,
+  ReadonlySet<string>
+>();
 
 export function EnterpriseMaterialsPanel(props: {
   ownerKey: string;
@@ -141,10 +146,12 @@ export function EnterpriseMaterialsPanel(props: {
     (listener: () => void) => queryScope.subscribe(listener),
     [queryScope],
   );
-  const scopeAborted = useSyncExternalStore(
+  const getDeniedRevisions = () =>
+    queryScope.signal.aborted ? null : unavailableRevisions.get(queryScope);
+  const deniedRevisions = useSyncExternalStore(
     subscribeScope,
-    () => queryScope.signal.aborted,
-    () => queryScope.signal.aborted,
+    getDeniedRevisions,
+    getDeniedRevisions,
   );
   const onAuthStatusRef = useRef(props.onAuthStatus);
   onAuthStatusRef.current = props.onAuthStatus;
@@ -182,7 +189,6 @@ export function EnterpriseMaterialsPanel(props: {
     error: '',
     notice: '',
   });
-  const [deniedRevisions, setDeniedRevisions] = useState<string[]>([]);
   const operation = useRef<AbortController | null>(null);
   const quoteOperation = useRef<AbortController | null>(null);
   const retryRequests = useRef(new Map<string, string>());
@@ -313,7 +319,6 @@ export function EnterpriseMaterialsPanel(props: {
           onAuthStatus: onAuthStatusRef.current,
         });
         setSelected(null);
-        setDeniedRevisions([]);
         return;
       }
       if (current.current !== identity || currentClient.current !== data)
@@ -325,7 +330,6 @@ export function EnterpriseMaterialsPanel(props: {
         revisionId: failedRevisionId,
       });
       setSelected(null);
-      setDeniedRevisions([]);
       if (!active.current || queryScope.signal.aborted) return;
       setAction((prior) => ({
         ...prior,
@@ -412,6 +416,7 @@ export function EnterpriseMaterialsPanel(props: {
 
   const queryDenied = useMemo(() => {
     if (!locatedSourceId) return false;
+    if (revisionId && deniedRevisions?.has(revisionId)) return true;
     if (materialsQuery.error) {
       return isWorkbenchReadDeniedStatus(materialsQuery.error);
     }
@@ -421,7 +426,13 @@ export function EnterpriseMaterialsPanel(props: {
       );
     }
     return false;
-  }, [locatedSourceId, revisionId, materialsQuery.error, catalog]);
+  }, [
+    locatedSourceId,
+    revisionId,
+    deniedRevisions,
+    materialsQuery.error,
+    catalog,
+  ]);
 
   const queryError = materialsQuery.error && !queryDenied ? '资料加载失败' : '';
   const loading =
@@ -435,6 +446,7 @@ export function EnterpriseMaterialsPanel(props: {
         (r) =>
           r.sourceId === selected.sourceId &&
           r.revisionId === selected.revisionId &&
+          !deniedRevisions?.has(r.revisionId) &&
           r.publication,
       )
     : undefined;
@@ -462,6 +474,7 @@ export function EnterpriseMaterialsPanel(props: {
   const quoteDisabled = (r: ReferenceRevision) =>
     !!props.readOnly ||
     !!activeAction?.busy ||
+    !!getDeniedRevisions()?.has(r.revisionId) ||
     r.status !== 'active' ||
     r.processing !== 'ready';
 
@@ -517,25 +530,28 @@ export function EnterpriseMaterialsPanel(props: {
       )
         return;
       onUse.current({ ...value.selection, publication: r.publication });
-      setDeniedRevisions((ids) => ids.filter((id) => id !== r.revisionId));
       setAction({ key: identity, busy: '', error: '', notice: '' });
     } catch (cause) {
       if (
-        controller.signal.aborted ||
+        signal.aborted ||
+        currentScope.current !== queryScope ||
+        currentClient.current !== data ||
         current.current !== identity ||
         !inputAllowed.current
       )
         return;
       if (cause instanceof ReferenceSelectionUnavailableError) {
-        if (!queryScope.signal.aborted) {
-          previewLruForScope(queryScope).delete(
-            MATERIAL_PREVIEW_RESOURCE,
-            r.revisionId,
-            props.workspaceId,
+        if (cause.referenceRevisionIds.includes(r.revisionId)) {
+          unavailableRevisions.set(
+            queryScope,
+            new Set(unavailableRevisions.get(queryScope)).add(r.revisionId),
           );
+          clearMaterialsScopeOnDenial(queryScope, {
+            cause,
+            revisionId: r.revisionId,
+          });
+          setSelected(null);
         }
-        setDeniedRevisions((ids) => [...new Set([...ids, r.revisionId])]);
-        setSelected(null);
       } else onResourceFailure(cause, r.revisionId);
       setAction({
         key: identity,
@@ -717,7 +733,7 @@ export function EnterpriseMaterialsPanel(props: {
       </section>
     ) : null;
 
-  if (scopeAborted || queryDenied)
+  if (deniedRevisions === null || queryDenied)
     return (
       <section
         className={files.empty}
@@ -1013,7 +1029,7 @@ export function EnterpriseMaterialsPanel(props: {
                               key={r.revisionId}
                               fileId={r.revisionId}
                               fileName={r.fileName}
-                              disabled={deniedRevisions.includes(r.revisionId)}
+                              disabled={deniedRevisions?.has(r.revisionId)}
                               onOpen={() =>
                                 setSelected({
                                   sourceId: r.sourceId,
@@ -1064,6 +1080,9 @@ export function EnterpriseMaterialsPanel(props: {
                                   )}
                                   <MaterialMenu
                                     active={props.active}
+                                    disabled={deniedRevisions?.has(
+                                      r.revisionId,
+                                    )}
                                     reference={r}
                                     downloadUrl={downloadUrl(r)}
                                     onDownload={
@@ -1127,6 +1146,7 @@ function MarkedExcerpt({ content, query }: { content: string; query: string }) {
 
 function MaterialMenu(props: {
   active: boolean;
+  disabled?: boolean;
   reference: ReferenceRevision;
   downloadUrl: string;
   onDownload?: () => void;
@@ -1142,10 +1162,14 @@ function MaterialMenu(props: {
   const withdrawal =
     props.reference.publication!.origin === 'file' ? 'revoke' : 'delete';
   return (
-    <DropdownMenu open={props.active && open} onOpenChange={setOpen}>
+    <DropdownMenu
+      open={props.active && !props.disabled && open}
+      onOpenChange={setOpen}
+    >
       <Tooltip label="更多操作" side="bottom" disabled={open} portal>
         <span>
           <DropdownMenuTrigger
+            disabled={props.disabled}
             render={
               <IconButton
                 variant="ghost"

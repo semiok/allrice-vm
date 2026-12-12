@@ -228,6 +228,19 @@ suite(
           await page.goto(origin + '/?nativeDelivery=' + mode + '#private.md');
           await denied.waitFor();
           expect(await unarchived.count()).toBe(0);
+          const cache = () =>
+            page.evaluate(() => window.__nativeDeliveryCache.snapshot());
+          if (mode === 'scoped') {
+            expect((await cache()).revision).toBeGreaterThan(0);
+            await page.evaluate(() => window.__nativeDeliveryCache.warm());
+          }
+          const before = mode === 'scoped' ? await cache() : undefined;
+          if (before)
+            expect(before).toMatchObject({
+              pending: true,
+              cached: true,
+              aborted: false,
+            });
           await page.evaluate(() => {
             location.hash = 'missing.md';
           });
@@ -238,11 +251,18 @@ suite(
           releaseMissing();
           await unarchived.waitFor();
           expect(await denied.count()).toBe(0);
+          if (before) expect(await cache()).toEqual(before);
           await page.evaluate(() => {
             location.hash = 'expired.md';
           });
           await denied.waitFor();
           expect(await unarchived.count()).toBe(0);
+          if (before)
+            expect(await cache()).toMatchObject({
+              pending: false,
+              cached: false,
+              aborted: true,
+            });
           expect(requests).toEqual(['GET', 'GET', 'GET']);
         } finally {
           releaseMissing();
@@ -250,6 +270,90 @@ suite(
         }
       },
     );
+
+    it('retires only an unavailable material selection and keeps that revision disabled across remounts', async () => {
+      const page = await browser.newPage();
+      const panel = root(page);
+      const row = panel.locator('article').filter({ hasText: firstFile });
+      const open = row.getByRole('button', { name: firstFile, exact: true });
+      const quote = row.getByRole('button', { name: '引用到对话' });
+      const menu = row.getByRole('button', { name: '资料选项 ' + firstFile });
+      const preview = () =>
+        page.evaluate(() => window.__panelDataFixture.hasMaterialPreview());
+      const loads = async () =>
+        (await evidence(page)).calls.filter(
+          (c) => c.method === 'queryMaterials',
+        ).length;
+      let selections = 0;
+      try {
+        await page.route('**/materials/revisions/*/selection?*', (route) => {
+          const status = [409, 500, 409][selections++]!;
+          return route.fulfill({
+            status,
+            json:
+              selections === 3
+                ? {
+                    error: {
+                      code: 'REFERENCE_SELECTION_UNAVAILABLE',
+                      message: 'lost',
+                      requestId: uid(800),
+                      retryable: false,
+                      referenceRevisionIds: [uid(200)],
+                    },
+                  }
+                : {},
+          });
+        });
+        await page.goto(origin + '/?httpSelection');
+        await page.evaluate(() =>
+          window.__panelDataFixture.openPublicationScope(false),
+        );
+        await open.click();
+        await expect.poll(preview).toBe(true);
+        await panel
+          .getByRole('button', { name: '‹ 企业资料', exact: true })
+          .click();
+        for (const status of [409, 500]) {
+          await quote.click();
+          await panel
+            .getByRole('alert')
+            .filter({ hasText: '(' + status + ')' })
+            .waitFor();
+          expect(await loads()).toBe(1);
+          expect(await preview()).toBe(true);
+          expect(await quote.isEnabled()).toBe(true);
+        }
+        await quote.click();
+        await panel
+          .getByRole('alert')
+          .filter({ hasText: '引用失败，文件可能被调整权限或移除' })
+          .waitFor();
+        const checkDenied = async () => {
+          await open.waitFor();
+          expect(await open.isDisabled()).toBe(true);
+          expect(await quote.isDisabled()).toBe(true);
+          expect(await menu.isDisabled()).toBe(true);
+          expect(
+            await panel
+              .getByRole('button', { name: '客户周报模板.docx', exact: true })
+              .isEnabled(),
+          ).toBe(true);
+          expect(await preview()).toBe(false);
+          expect(await loads()).toBe(2);
+        };
+        await checkDenied();
+        await page.evaluate(() => window.__panelDataFixture.setKind('files'));
+        await panel.getByRole('region', { name: '交付成果' }).waitFor();
+        await page.evaluate(() =>
+          window.__panelDataFixture.setKind('materials'),
+        );
+        await checkDenied();
+        expect(selections).toBe(3);
+        expect((await evidence(page)).used).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    });
 
     it.each(environments)(
       '$width/$theme: shares native detail controls and centers a held preview',

@@ -7,8 +7,10 @@ import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createEmployeeBrandMediaClient } from './employee-brand-media-client';
 import {
+  brandMediaInitialCalendar,
   createBrandMediaReads,
   deniedArticleGroups,
+  prefetchBrandMediaReads,
   type BrandMediaPanel,
 } from './employee-brand-media-reads';
 import { EmployeePluginUnavailableError } from './employee-plugin-carrier-authority';
@@ -346,28 +348,30 @@ it.each([true, false])(
   },
 );
 
+const scheduled = {
+  id: id(11),
+  topicId: id(12),
+  workspaceId: scope.workspaceId,
+  instanceId: scope.employeeInstanceId,
+  title: '最初获准的稿件',
+  revision: 1,
+  createdAt: '2026-12-04T00:00:00.000Z',
+  updatedAt: '2026-12-04T00:00:00.000Z',
+  requirements: '',
+  body: null,
+  references: [],
+  images: [],
+  publication: {
+    state: 'scheduled' as const,
+    schedule: { plannedAt: '2026-12-15T10:00:00.000Z', timezone: 'UTC' },
+    links: null,
+  },
+};
+
 it.each([true, false])(
   'uses only the fresh full month for populated snapshots, preloaded by the carrier: %s',
   async (preloaded) => {
-    const old = {
-      id: id(11),
-      topicId: id(12),
-      workspaceId: scope.workspaceId,
-      instanceId: scope.employeeInstanceId,
-      title: '最初获准的稿件',
-      revision: 1,
-      createdAt: '2026-12-04T00:00:00.000Z',
-      updatedAt: '2026-12-04T00:00:00.000Z',
-      requirements: '',
-      body: null,
-      references: [],
-      images: [],
-      publication: {
-        state: 'scheduled' as const,
-        schedule: { plannedAt: '2026-12-15T10:00:00.000Z', timezone: 'UTC' },
-        links: null,
-      },
-    };
+    const old = scheduled;
     const { reads, fetcher } = fixture().start(
       scope,
       grant,
@@ -390,6 +394,104 @@ it.each([true, false])(
     expect(fetcher).toHaveBeenCalledTimes(preloaded ? 0 : 1);
   },
 );
+
+it.each(['full month', 'hover only', 'pending hover'])(
+  'consumes the opening calendar once across remounts, TTL and write invalidation (%s)',
+  async (mode) => {
+    const start = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const { panel, client, fetcher } = fixture().start();
+      const input = {
+        view: 'calendar' as const,
+        ...brandMediaInitialCalendar(),
+      };
+      const reader = panel.signal;
+      const month = (title: string) => ({
+        view: 'calendar' as const,
+        items: [{ ...scheduled, title }],
+      });
+      let finish!: (value: Response) => void;
+      const held = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      fetcher.mockResolvedValueOnce(Response.json(context));
+      if (mode === 'pending hover') fetcher.mockReturnValueOnce(held);
+      else fetcher.mockResolvedValueOnce(Response.json(month('M0')));
+      const hover = prefetchBrandMediaReads(
+        client,
+        panel,
+        panel.queries!,
+        reader,
+      );
+      if (mode !== 'pending hover') await hover;
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      const source = {
+        root,
+        calendar: input,
+        signal: reader,
+        read: vi.fn(async () => ready),
+      };
+      const opened = {
+        ...panel,
+        brandMediaBootstrap: source,
+        brandMediaOpeningMonth: mode === 'hover only' ? undefined : month('M1'),
+      };
+      const mount = () => createBrandMediaReads(client, { ...opened });
+      const reads = mount();
+      clock.mockReturnValue(start + 1000);
+      const first = reads.read(input, reader);
+      finish(Response.json(month('M0')));
+      await hover;
+      const expected = opened.brandMediaOpeningMonth ?? month('M0');
+      await expect(first).resolves.toEqual(expected);
+      clock.mockReturnValue(start + (mode === 'hover only' ? 14_999 : 15_999));
+      await expect(mount().read(input, reader)).resolves.toEqual(expected);
+      expect(fetcher).toHaveBeenCalledTimes(2);
+
+      clock.mockReturnValue(start + 16_001);
+      fetcher.mockResolvedValueOnce(Response.json(month('M2')));
+      await expect(mount().read(input, reader)).resolves.toEqual(month('M2'));
+      await expect(reads.read(input, reader)).resolves.toEqual(month('M2'));
+      expect(fetcher).toHaveBeenCalledTimes(3);
+      await reads.invalidate(['calendar']);
+      fetcher.mockResolvedValueOnce(Response.json(month('M3')));
+      await expect(mount().read(input, reader)).resolves.toEqual(month('M3'));
+      expect(fetcher).toHaveBeenCalledTimes(4);
+      expect(source.read).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
+
+it('retires the opening month before a concurrent write refresh, including on remount', async () => {
+  const { panel, client, fetcher } = fixture().start(
+    scope,
+    grant,
+    {
+      root,
+      calendar: date,
+      signal: new AbortController().signal,
+      read: async () => ready,
+    },
+    { view: 'calendar', items: [scheduled] },
+  );
+  const mount = () => createBrandMediaReads(client, panel);
+  const reads = mount();
+  const retired = expect(
+    reads.read(calendar, panel.signal),
+  ).rejects.toBeDefined();
+  await reads.invalidate(['calendar']);
+  const fresh = mount().read(calendar, panel.signal);
+  await retired;
+  await expect(fresh).resolves.toEqual({ view: 'calendar', items: [] });
+  await expect(reads.read(calendar, panel.signal)).resolves.toEqual({
+    view: 'calendar',
+    items: [],
+  });
+  expect(fetcher).toHaveBeenCalledOnce();
+});
 
 it.each([
   { ...ready, identity: { ...ready.identity, personId: id(41) } },

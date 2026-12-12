@@ -148,6 +148,10 @@ export async function prefetchBrandMediaReads(
   ]);
 }
 
+// The same opening can mount multiple readers. A cache hit or a write also
+// consumes its snapshot, even when TanStack never calls the query function.
+const consumedCalendars = new WeakSet<BrandMediaOpeningSeed>();
+
 export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
   const { grant, queries, brandMediaBootstrap } = panel;
   const calendar = brandMediaBootstrap?.calendar;
@@ -167,7 +171,6 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
   const authority = brandMediaAuthorityParams(grant);
   let first: Promise<BrandMediaWorkspaceBootstrapResult> | undefined;
   let contextSeed = Boolean(brandMediaBootstrap);
-  let calendarSeed = Boolean(brandMediaBootstrap);
   signal.addEventListener(
     'abort',
     () => {
@@ -238,20 +241,34 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
       });
     },
     read(input: View, reader: AbortSignal) {
-      return fetch(input.view, viewParams(input), reader, async (active) => {
-        if (
-          calendarSeed &&
-          calendar &&
-          input.view === 'calendar' &&
-          input.month === calendar.month &&
-          input.timezone === calendar.timezone
-        ) {
-          calendarSeed = false;
+      const args = viewParams(input);
+      const opening =
+        brandMediaBootstrap &&
+        calendar &&
+        input.view === 'calendar' &&
+        input.month === calendar.month &&
+        input.timezone === calendar.timezone &&
+        !signal.aborted &&
+        !reader.aborted &&
+        !consumedCalendars.has(brandMediaBootstrap);
+      if (opening) {
+        consumedCalendars.add(brandMediaBootstrap);
+        // The full read after grant confirmation supersedes even an in-flight
+        // hover. Rotate just this key before fetching, with no async setData.
+        if (queries && panel.brandMediaOpeningMonth)
+          void queries.evict('brand-media.calendar', ...authority, ...args);
+      }
+      return fetch(input.view, args, reader, async (active) => {
+        if (opening) {
           if (panel.brandMediaOpeningMonth) return panel.brandMediaOpeningMonth;
-          const {
-            calendar: { complete, ...result },
-          } = await initial();
-          if (complete && !result.items.length) return result;
+          if (
+            !queries?.getData('brand-media.calendar', ...authority, ...args)
+          ) {
+            const {
+              calendar: { complete, ...result },
+            } = await initial();
+            if (complete && !result.items.length) return result;
+          }
         }
         return client.read(input, active);
       });
@@ -261,8 +278,9 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
       articleIds?: ReadonlySet<string>,
     ) {
       if (groups.includes('context')) contextSeed = false;
-      if (groups.includes('calendar')) calendarSeed = false;
       if (signal.aborted) return;
+      if (brandMediaBootstrap && groups.includes('calendar'))
+        consumedCalendars.add(brandMediaBootstrap);
       // Prefetched months and lists from previous mounts need not be in
       // this reader's local index. Retire all derived keys for this grant.
       // AI completion may arrive on the calendar before this visit reads topics.

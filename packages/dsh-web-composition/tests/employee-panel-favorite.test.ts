@@ -678,6 +678,109 @@ const panelProps = {
   active: true,
   viewerId: panelsViewer,
 };
+
+it.each(['cold favorites', 'late commit'] as const)(
+  'reconciles the mounted favorites list after %s without replaying the PUT',
+  async (mode) => {
+    const mount = await createLauncherMount();
+    const { scope, doc } = admitted();
+    const file = makeFavoriteTestFile();
+    const { objectId } = file;
+    const changed = vi.fn();
+    Object.assign(window, { dispatchEvent: changed });
+    let commit!: () => void, release!: () => void;
+    const firstPut = new Promise<void>((resolve) => {
+      commit = resolve;
+    });
+    const listGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let serverFavorite = false;
+    const favorite = vi.fn(
+      async ({ body }: { body: { favorite: boolean } }) => {
+        if (body.favorite) await firstPut;
+        serverFavorite = body.favorite;
+        return { objectId, viewerId: panelsViewer, favorite: serverFavorite };
+      },
+    );
+    const dataClient = createEmployeePanelDataClient({ favorite });
+    const read = vi.fn(async () => {
+      if (serverFavorite) await listGate;
+      return { files: serverFavorite ? [{ ...file, favorite: true }] : [] };
+    });
+    const params = deliverablesQueryParams('favorite', '', '');
+    const pending = () =>
+      getPendingDeliverableFavorites(scope).get(objectId)?.favorite;
+    const cached = () =>
+      scope.getData<{ pages: { files: WorkbenchDeliverable[] }[] }>(
+        WORKBENCH_FILES_RESOURCE,
+        ...params,
+      )?.pages[0]?.files;
+    let writer!: ReturnType<typeof useWorkbenchFileFavorite>;
+    function Writer() {
+      writer = useWorkbenchFileFavorite({
+        ...panelProps,
+        ownerKey: 'files',
+        dataClient,
+        queryScope: scope,
+      });
+      return null;
+    }
+    function Favorites() {
+      useWorkbenchInfiniteQuery(
+        {
+          resource: WORKBENCH_FILES_RESOURCE,
+          params,
+          initialPageParam: null,
+          getNextPageParam: () => undefined,
+          staleTime: 30_000,
+          read,
+        },
+        scope,
+      );
+      return createElement(Writer);
+    }
+    try {
+      await mount.render(createElement(Writer));
+      let first!: Promise<void>;
+      await act(async () => {
+        first = writer.setFavorite(objectId, true, file);
+      });
+      await mount.render(createElement(Favorites));
+      expect(cached()).toEqual([]);
+      expect(pending()).toBe(true);
+      if (mode === 'late commit') {
+        await act(async () => {
+          await writer.setFavorite(objectId, false, file, false, {
+            optimistic: false,
+          });
+        });
+        expect(pending()).toBeUndefined();
+        expect(read).toHaveBeenCalledTimes(2);
+      }
+      await act(async () => {
+        commit();
+      });
+      expect(read).toHaveBeenCalledTimes(mode === 'late commit' ? 3 : 2);
+      expect(cached()).toEqual([]);
+      expect(pending()).toBe(mode === 'late commit' ? undefined : true);
+      await act(async () => {
+        release();
+        await first;
+      });
+      expect(cached()).toMatchObject([{ objectId, favorite: true }]);
+      expect(pending()).toBeUndefined();
+      expect(favorite).toHaveBeenCalledTimes(mode === 'late commit' ? 2 : 1);
+      expect(changed).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      commit();
+      await mount.dispose();
+      doc.dispose();
+    }
+  },
+);
+
 const settle = () =>
   act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 15));

@@ -2311,18 +2311,21 @@ suite('installed native employee panels with synthetic business owner', () => {
     expect((await evidence()).sessionId).toBe(sessions[0]);
     // beforeEach assigns the native page ID from the map's insertion index.
     const pageId = `native-${[...observations.keys()].indexOf(page)}`;
-    const firstSessionPage = () =>
-      network.requests.find(
-        (request) =>
-          request.page === pageId &&
-          request.method === 'POST' &&
-          new URL(request.url).pathname === '/api/session/page',
-      );
-    await expect
-      .poll(firstSessionPage)
-      .toMatchObject({ status: 200, finished: true });
-    expect(firstSessionPage()?.failure).toBeUndefined();
-    expect(firstSessionPage()?.canceled).not.toBe(true);
+    const expectFirstSessionPage = async (start: number) => {
+      const firstSessionPage = () =>
+        network.requests.find(
+          (request, index) =>
+            index >= start &&
+            request.page === pageId &&
+            request.method === 'POST' &&
+            new URL(request.url).pathname === '/api/session/page',
+        );
+      await expect
+        .poll(firstSessionPage)
+        .toMatchObject({ status: 200, finished: true });
+      expect(firstSessionPage()?.failure).toBeUndefined();
+      expect(firstSessionPage()?.canceled).not.toBe(true);
+    };
     await command('openSession', sessions[1]!);
     const card = page.locator('[data-presented-files-row]').first();
     expect(await page.locator('html').getAttribute('lang')).toBe(
@@ -2336,14 +2339,19 @@ suite('installed native employee panels with synthetic business owner', () => {
     await page.screenshot({
       path: join(artifacts, 'b-1440-light-delivery-details.png'),
     });
+    expect((await evidence()).sessionId).toBe(sessions[1]);
+    const detailsStart = network.requests.length;
     await action.click();
     await expect
       .poll(async () => (await evidence()).activeContent)
       .toBe(
         `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
       );
+    await expectFirstSessionPage(detailsStart);
+    const prefetchStart = network.requests.length;
     await command('coldFilesPrefetch');
     await settle(page);
+    await expectFirstSessionPage(prefetchStart);
     await command('denyWorkspace');
     await page
       .getByRole('status')

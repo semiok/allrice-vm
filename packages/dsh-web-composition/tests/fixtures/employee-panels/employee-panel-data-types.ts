@@ -38,6 +38,7 @@ export interface PanelDataFixture {
   finishPreview(): void;
   setLegacyPanel(enabled: boolean): void;
   openPublicationScope(hosted: boolean): void;
+  hasMaterialPreview(): boolean;
   denyPublicationScope(): void;
   holdPublication(): void;
   finishPublication(): void;
@@ -94,6 +95,15 @@ interface ConvergenceController {
 
 declare global {
   interface Window {
+    __nativeDeliveryCache: {
+      warm(): Promise<void>;
+      snapshot(): {
+        revision: number;
+        pending: boolean;
+        cached: boolean;
+        aborted: boolean;
+      };
+    };
     __panelDataFixture: PanelDataFixture;
     __convergenceFixture: ConvergenceController;
   }

@@ -10,6 +10,7 @@ import {
   beginDeliverableFavoriteWrite,
   clearDeliverablesScopeOnDenial,
   clearPendingDeliverableFavorite,
+  getPendingDeliverableFavorites,
   getWorkbenchErrorStatus,
   isLatestDeliverableFavoriteWrite,
   isWorkbenchReadDeniedStatus,
@@ -27,7 +28,7 @@ interface PendingOptimisticFavorite {
 
 function revalidateFavoriteScope(scope: WorkbenchQueryScope, objectId: string) {
   if (scope.signal.aborted) return;
-  void scope
+  const lists = scope
     .revalidateResource(WORKBENCH_FILES_RESOURCE, {
       refetchType: 'active',
     })
@@ -37,6 +38,7 @@ function revalidateFavoriteScope(scope: WorkbenchQueryScope, objectId: string) {
       .revalidate(WORKBENCH_FILE_DETAIL_RESOURCE, objectId)
       .catch(() => {});
   }
+  return lists;
 }
 
 function releasePendingOptimisticFavorite(
@@ -231,11 +233,16 @@ export function useWorkbenchFileFavorite(props: {
         pendingOptimistic.current = null;
       }
       if (putSignal.aborted) return;
+      const confirmed =
+        result.viewerId === props.viewerId &&
+        result.objectId === objectId &&
+        result.favorite === favorite;
       if (scope) {
-        if (
-          scope.signal.aborted ||
-          !isLatestDeliverableFavoriteWrite(scope, objectId, scopeWriteSeq)
-        ) {
+        if (!isLatestDeliverableFavoriteWrite(scope, objectId, scopeWriteSeq)) {
+          // An earlier PUT may have committed last. Only reread the server,
+          // never publish its value or disturb a newer optimistic write.
+          if (confirmed && !getPendingDeliverableFavorites(scope).has(objectId))
+            revalidateFavoriteScope(scope, objectId);
           if (isStillActiveInstance())
             setState({ key, data, using: '', error: '' });
           return;
@@ -243,15 +250,19 @@ export function useWorkbenchFileFavorite(props: {
       } else if (!isStillActiveInstance()) {
         return;
       }
-      if (
-        result.viewerId !== props.viewerId ||
-        result.objectId !== objectId ||
-        result.favorite !== favorite
-      )
-        throw Error('操作未完成，请重试。');
+      if (!confirmed) throw Error('操作未完成，请重试。');
       if (scope && !scope.signal.aborted) {
-        clearPendingDeliverableFavorite(scope, objectId);
-        revalidateFavoriteScope(scope, objectId);
+        // A tab first loaded during the PUT still has its pre-commit list.
+        // Keep its projection until the active list has reconciled.
+        const lists = revalidateFavoriteScope(scope, objectId);
+        if (optimistic) {
+          void lists?.then(() => {
+            if (
+              isLatestDeliverableFavoriteWrite(scope, objectId, scopeWriteSeq)
+            )
+              clearPendingDeliverableFavorite(scope, objectId);
+          });
+        } else clearPendingDeliverableFavorite(scope, objectId);
       }
       if (isStillActiveInstance()) {
         setState({ key, data, using: '', error: '' });

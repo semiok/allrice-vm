@@ -35,6 +35,13 @@ import {
   EmployeePanelsWriteUnknownError,
 } from '../../../../../apps/web/lib/chatflow/employee-panel-data-http';
 import { EnterpriseMaterialsPanel } from '../../../../../apps/web/app/chatflow/enterprise-materials-panel';
+import {
+  getPendingDeliverableFavorites,
+  MATERIAL_PREVIEW_RESOURCE,
+  previewLruForScope,
+  setPendingDeliverableFavorite,
+  WORKBENCH_FILE_DETAIL_RESOURCE,
+} from '../../../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
 import legacyWorkbench from '../../../../../apps/web/app/chatflow/workbench.module.css';
 import { WorkbenchFilesPanel } from '../../../../../apps/web/app/chatflow/workbench-files-panel';
 import { WorkbenchDeliverablePreview } from '../../../../../apps/web/app/chatflow/workspace-file-preview';
@@ -174,6 +181,12 @@ const bound = createEmployeePanelDataClient({
   },
   async selectMaterial(input, signal) {
     await call('selectMaterial', input, signal);
+    if (new URLSearchParams(location.search).has('httpSelection'))
+      return createEmployeePanelsHttpClient({
+        workspaceId: panelsWorkspace,
+        employeeInstanceId: panelsEmployee,
+        threadId: uid(7),
+      }).selectMaterial(input, signal);
     return sample.selection(input.revisionId);
   },
   async listDeliverables(input, signal) {
@@ -426,6 +439,7 @@ function Fixture() {
     window.dispatchEvent(new Event('allrice:workbench-files-changed'));
   };
   useEffect(() => {
+    let materialsScope: WorkbenchQueryScope;
     window.__panelDataFixture = {
       setState(value) {
         state = value;
@@ -485,13 +499,18 @@ function Fixture() {
         );
         publicationDocument.current = doc;
         setKind('materials');
-        setOwner({
-          hosted,
-          queryScope: doc.openWorkspaceScope(
-            { workspaceId: panelsWorkspace, moduleId: 'enterprise-materials' },
-            doc.signal,
-          ),
-        });
+        materialsScope = doc.openWorkspaceScope(
+          { workspaceId: panelsWorkspace, moduleId: 'enterprise-materials' },
+          doc.signal,
+        );
+        setOwner({ hosted, queryScope: materialsScope });
+      },
+      hasMaterialPreview() {
+        return previewLruForScope(materialsScope).has(
+          MATERIAL_PREVIEW_RESOURCE,
+          references[0]!.revisionId,
+          panelsWorkspace,
+        );
       },
       denyPublicationScope() {
         publicationDocument.current!.denyScope('workspace', {
@@ -709,6 +728,31 @@ if (delivery) {
           signal,
         )
       : undefined;
+  if (queryScope) {
+    const file = files[0]!;
+    window.__nativeDeliveryCache = {
+      async warm() {
+        await queryScope.setData(
+          WORKBENCH_FILE_DETAIL_RESOURCE,
+          { file, quotable: true },
+          file.objectId,
+        );
+        setPendingDeliverableFavorite(queryScope, file.objectId, {
+          favorite: true,
+          file,
+        });
+      },
+      snapshot: () => ({
+        revision: queryScope.denialRevision,
+        pending: getPendingDeliverableFavorites(queryScope).has(file.objectId),
+        cached: !!queryScope.getData(
+          WORKBENCH_FILE_DETAIL_RESOURCE,
+          file.objectId,
+        ),
+        aborted: queryScope.signal.aborted,
+      }),
+    };
+  }
   const dataClient = createEmployeePanelDataClient(
     createEmployeePanelsHttpClient({
       workspaceId: panelsWorkspace,

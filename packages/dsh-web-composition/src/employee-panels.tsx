@@ -1110,7 +1110,9 @@ export function EmployeeNativeDelivery({
       if (active.aborted) return;
       const status = getWorkbenchErrorStatus(cause);
       const denied = status === 401 || status === 403;
-      if (denied || status === 404) {
+      // A missing native coordinate is an unarchived file, not a denial of
+      // the workspace's unrelated deliverables.
+      if (denied) {
         if (filesScope)
           clearDeliverablesScopeOnDenial(filesScope, {
             status,
