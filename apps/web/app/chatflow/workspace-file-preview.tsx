@@ -191,6 +191,9 @@ export function WorkbenchDeliverablePreview(props: {
     if (reopened && !denied && !detailQuery.error) {
       void detailQuery.refetch().catch(() => {});
     }
+  }, [props.active, denied, detailQuery.error, detailQuery.refetch]);
+
+  useEffect(() => {
     if (!props.active) return;
     return () => {
       if (!queryScope.signal.aborted) {
@@ -199,14 +202,7 @@ export function WorkbenchDeliverablePreview(props: {
           .catch(() => {});
       }
     };
-  }, [
-    props.active,
-    denied,
-    detailQuery.error,
-    detailQuery.refetch,
-    queryScope,
-    props.objectId,
-  ]);
+  }, [props.active, queryScope, props.objectId]);
 
   useEffect(() => {
     const changed = () => {

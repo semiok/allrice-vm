@@ -417,7 +417,11 @@ function createResource(
             client
               .getQueryCache()
               .find({ queryKey: targetKey, exact: true })
-              ?.setState({ data: undefined, dataUpdatedAt: 0 });
+              ?.setState({
+                data: undefined,
+                dataUpdatedAt: 0,
+                status: 'pending',
+              });
           } else {
             client.setQueryData<T>(targetKey, previous);
           }
@@ -435,7 +439,11 @@ function createResource(
               client
                 .getQueryCache()
                 .find({ queryKey: targetKey, exact: true })
-                ?.setState({ data: undefined, dataUpdatedAt: 0 });
+                ?.setState({
+                  data: undefined,
+                  dataUpdatedAt: 0,
+                  status: 'pending',
+                });
             } else {
               client.setQueryData<T>(targetKey, previous);
             }
@@ -467,19 +475,23 @@ function createResource(
       client
         .getQueryCache()
         .find({ queryKey: targetKey, exact: true })
-        ?.setState({ data: undefined, dataUpdatedAt: 0 });
+        ?.setState({ data: undefined, dataUpdatedAt: 0, status: 'pending' });
     },
     async cancel() {
       const targetKey = current.key;
       const priorRead = readCycle;
       readCycle = new AbortController();
+      // Cancel the TanStack query with `{ revert: true }` BEFORE aborting
+      // `priorRead` so retryer settles with `CancelledError({ revert: true })`
+      // and restores `#revertState` cleanly without poisoning `query.state.error`.
+      const cancelling = client.cancelQueries(
+        { queryKey: targetKey, exact: true },
+        { revert: true },
+      );
       priorRead.abort(
         new DOMException('Workbench read cancelled', 'AbortError'),
       );
-      await client.cancelQueries(
-        { queryKey: targetKey, exact: true },
-        { revert: false },
-      );
+      await cancelling;
     },
     evict,
     invalidate: evict,

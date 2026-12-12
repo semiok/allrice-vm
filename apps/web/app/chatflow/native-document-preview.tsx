@@ -64,6 +64,9 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
     page?: TextPreview;
     error: string;
   }>({ key: '', error: '' });
+  const completedSourceKeyRef = useRef('');
+  const onReadFailureRef = useRef(onReadFailure);
+  onReadFailureRef.current = onReadFailure;
   const sourceNeeded =
     source && preview.kind !== 'text' && hasSourcePreview(preview);
   const sourceKey = sourceNeeded
@@ -74,13 +77,18 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
   const error = sourceState.key === sourceKey ? sourceState.error : '';
   useEffect(() => {
     if (!sourceNeeded || (!pageUrl && !readPage)) {
+      completedSourceKeyRef.current = '';
       setSourceState({ key: '', error: '' });
       return;
     }
     if (!active) return;
-    if (sourceState.key === sourceKey && sourceState.page) return;
+    if (completedSourceKeyRef.current === sourceKey) return;
     const controller = new AbortController();
-    setSourceState({ key: sourceKey, error: '' });
+    setSourceState((prev) =>
+      prev.key === sourceKey && !prev.error && !prev.page
+        ? prev
+        : { key: sourceKey, error: '' },
+    );
     void (
       readPage
         ? readPage({ source: true }, controller.signal)
@@ -95,29 +103,21 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
           throw Error(
             value.kind === 'download_only' ? value.reason : '源文本不可用',
           );
+        completedSourceKeyRef.current = sourceKey;
         setSourceState({ key: sourceKey, page: value, error: '' });
       })
       .catch((e) => {
         if (!controller.signal.aborted) {
+          completedSourceKeyRef.current = '';
           setSourceState({
             key: sourceKey,
             error: e instanceof Error ? e.message : '源文本读取失败',
           });
-          onReadFailure?.();
+          onReadFailureRef.current?.();
         }
       });
     return () => controller.abort();
-  }, [
-    active,
-    sourceNeeded,
-    sourceKey,
-    sourceState.key,
-    sourceState.page,
-    pageUrl,
-    readPage,
-    headers,
-    onReadFailure,
-  ]);
+  }, [active, sourceNeeded, sourceKey, pageUrl, readPage, headers]);
   if (sourceNeeded) {
     if (error) return <p role="alert">{error}</p>;
     return sourcePage ? (

@@ -193,7 +193,7 @@ export function useWorkbenchFileFavorite(props: {
         scope.clearResourceData(WORKBENCH_FILES_RESOURCE);
         void scope
           .revalidateResource(WORKBENCH_FILES_RESOURCE, {
-            refetchType: 'none',
+            refetchType: 'active',
           })
           .catch(() => {});
         void scope

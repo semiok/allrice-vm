@@ -776,11 +776,13 @@ describe('workbench query authority', () => {
   });
 
   it('supports in-flight cancel, in-place clearData/clearResourceData, predicate eviction, and LRU deleteMatching', async () => {
+    const mounted = vi.spyOn(QueryClient.prototype, 'mount');
     const document = createWorkbenchQueryDocument(
       identity,
       new AbortController().signal,
     );
     try {
+      const client = mounted.mock.contexts[0] as QueryClient;
       const scope = document.openWorkspaceScope(
         { workspaceId: 'workspace-1', moduleId: 'preview-revocation' },
         document.signal,
@@ -826,7 +828,8 @@ describe('workbench query authority', () => {
       ).toBe('p2');
       expect(lru.size()).toBe(1);
 
-      // clearData and clearResourceData physically clear cached data in-place.
+      // clearData and clearResourceData physically clear cached data in-place
+      // and reset status to 'pending' (never leaving status: 'success' with data: undefined).
       await scope.fetch({
         resource: 'deliverables',
         params: ['all'],
@@ -842,10 +845,23 @@ describe('workbench query authority', () => {
       scope.clearData('deliverables', 'all');
       expect(scope.getData('deliverables', 'all')).toBeUndefined();
       expect(scope.getData('deliverables', 'favorite')).toBe('list-fav');
+      const clearedAll = client
+        .getQueryCache()
+        .getAll()
+        .find((q) => q.queryKey.includes('all'));
+      expect(clearedAll?.state.status).toBe('pending');
+      expect(clearedAll?.state.data).toBeUndefined();
       scope.clearResourceData('deliverables');
       expect(scope.getData('deliverables', 'favorite')).toBeUndefined();
 
-      // cancel() aborts an in-flight readSignal immediately.
+      // cancel() aborts an in-flight readSignal immediately and reverts state
+      // cleanly without poisoning query.state.error with CancelledError.
+      await scope.fetch({
+        resource: 'deliverable-detail',
+        params: ['obj-9'],
+        staleTime: 0,
+        read: async () => 'initial-detail',
+      });
       let observedSignal: AbortSignal | undefined;
       const pending = scope
         .fetch({
@@ -867,7 +883,13 @@ describe('workbench query authority', () => {
       expect(observedSignal?.aborted).toBe(false);
       await scope.cancel('deliverable-detail', 'obj-9');
       expect(observedSignal?.aborted).toBe(true);
-      await expect(pending).resolves.toBe('cancelled');
+      await expect(pending).resolves.toBe('initial-detail');
+      const detailState = client
+        .getQueryCache()
+        .getAll()
+        .find((q) => q.queryKey.includes('obj-9'))?.state;
+      expect(detailState?.error).toBeNull();
+      expect(detailState?.data).toBe('initial-detail');
     } finally {
       document.dispose();
     }
