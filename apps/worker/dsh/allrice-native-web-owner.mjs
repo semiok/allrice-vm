@@ -1416,11 +1416,11 @@ export function observeNativePrompts(scope, lifetime, capture) {
               session.header.origin === 'subagent')
           )
             return inHost
-              ? {
+              ? acceptReply({
                   outcome: 'rejected',
                   code: 'MEMORY_SOURCE_DENIED',
                   text: '仅可使用当前唯一已采用的真人纯文本，不得包含附件或外部工具内容。',
-                }
+                })
               : false;
           if (remember && observer.rememberOutcomeUnknown)
             return unknownMemoryCandidate;
