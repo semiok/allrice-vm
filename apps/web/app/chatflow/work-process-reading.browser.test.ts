@@ -300,9 +300,7 @@ suite('reading a receipt while late native trace changes its group', () => {
             await page.getByText('工具结果已精简', { exact: true }).count(),
           ).toBe(0);
           expect(
-            await page
-              .getByText('这次记忆请求已处理。', { exact: true })
-              .count(),
+            await page.getByText('周报已按要求整理。', { exact: true }).count(),
           ).toBe(1);
           expect(await page.locator('body').innerText()).not.toContain('6 项');
           expect(

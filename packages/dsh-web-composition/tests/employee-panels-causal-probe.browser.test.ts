@@ -37,8 +37,8 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
-const memory = (page: Page) =>
-  page.locator('section[aria-label="Rice · 记忆"]').filter({ visible: true });
+const workflow = (page: Page) =>
+  page.locator('section[aria-label="Rice · 能力"]').filter({ visible: true });
 const settle = (page: Page) =>
   page.evaluate(
     () =>
@@ -90,7 +90,7 @@ async function checkDomRestoration(page: Page, script: string) {
         next = document.createComment('owned-order-control');
       surface.className = 'surface-proof';
       if (raw !== null) surface.setAttribute('style', raw);
-      panel.setAttribute('aria-label', 'Rice · 记忆');
+      panel.setAttribute('aria-label', '企业资料');
       panel.style.cssText = 'width:20px;height:20px';
       surface.append(panel);
       app.append(surface);
@@ -227,7 +227,7 @@ async function checkSamplingDom(page: Page, script: string) {
   ]) {
     const value = await page.evaluate((kind) => {
       document.body.innerHTML =
-        '<div id="frame" style="position:relative;width:200px;height:160px"><div data-rightbar-col style="position:absolute;left:80px;top:0;width:120px;height:160px;box-sizing:border-box;border-left:1px solid transparent;padding-top:12px"><div><section aria-label="Rice · 记忆" style="height:148px;position:relative"><i id="subject" class="diagnostic-subject" style="position:absolute;left:12px;top:12px;width:16px;height:16px;border-radius:8px;background:red"></i></section></div></div><div data-side="rightbar" style="position:absolute;left:80px;top:0;bottom:0;width:8px;margin-left:-4px;cursor:col-resize;z-index:11"></div></div>';
+        '<div id="frame" style="position:relative;width:200px;height:160px"><div data-rightbar-col style="position:absolute;left:80px;top:0;width:120px;height:160px;box-sizing:border-box;border-left:1px solid transparent;padding-top:12px"><div><section aria-label="企业资料" style="height:148px;position:relative"><i id="subject" class="diagnostic-subject" style="position:absolute;left:12px;top:12px;width:16px;height:16px;border-radius:8px;background:red"></i></section></div></div><div data-side="rightbar" style="position:absolute;left:80px;top:0;bottom:0;width:8px;margin-left:-4px;cursor:col-resize;z-index:11"></div></div>';
       const control = document.querySelector<HTMLElement>(
         '[data-side="rightbar"]',
       )!;
@@ -463,14 +463,15 @@ suite('diagnostic-only panels causal probes; no acceptance claim', () => {
           window.__allricePanelsIntegration?.evidence().nativeInputReady ===
           true,
       );
-      await native.evaluate(() =>
-        window.__allricePanelsIntegration!.setTheme('light'),
-      );
+      await native.evaluate(() => {
+        window.__allricePanelsIntegration!.setTheme('light');
+        window.__allricePanelsIntegration!.setState('empty');
+      });
       await native
         .locator('[aria-label="工作台入口"]')
-        .getByRole('button', { name: /^记忆(?:，|$)/ })
+        .getByRole('button', { name: /^能力(?:，|$)/ })
         .click();
-      await memory(native).waitFor({ state: 'visible' });
+      await workflow(native).waitFor({ state: 'visible' });
       await native.mouse.move(0, 0);
       await native.evaluate(async () => {
         if (document.activeElement instanceof HTMLElement)
@@ -483,8 +484,8 @@ suite('diagnostic-only panels causal probes; no acceptance claim', () => {
         causalReplayOrigin +
         '/?' +
         new URLSearchParams({
-          kind: 'experience',
-          state: 'list',
+          kind: 'workflow',
+          state: 'empty',
           theme: 'light',
           paneWidth: String(original.root.width),
           paneHeight: String(original.root.height),
@@ -508,7 +509,9 @@ suite('diagnostic-only panels causal probes; no acceptance claim', () => {
           route.request().url() !== replay.navigationUrl ||
           route.request().method() !== 'GET'
         )
-          throw Error('Unprovided reference resource');
+          throw Error(
+            'Unprovided reference resource: ' + route.request().url(),
+          );
         journal.record('reference', 'route-fulfill-issued', {
           ...receipt,
           status: 200,
@@ -531,7 +534,7 @@ suite('diagnostic-only panels causal probes; no acceptance claim', () => {
         status: navigation?.status(),
         mainFrame: navigation?.frame() === reference.mainFrame(),
       });
-      await memory(reference).waitFor({ state: 'visible' });
+      await workflow(reference).waitFor({ state: 'visible' });
       await reference.mouse.move(0, 0);
       await reference.evaluate(async () => {
         if (document.activeElement instanceof HTMLElement)
@@ -540,11 +543,11 @@ suite('diagnostic-only panels causal probes; no acceptance claim', () => {
       });
       await settle(reference);
       originalReference = await snapshot(reference);
-      const expected = await memory(reference).screenshot({
+      const expected = await workflow(reference).screenshot({
         path: join(out, 'original-rev2.png'),
         animations: 'disabled',
       });
-      const actual = await memory(native).screenshot({
+      const actual = await workflow(native).screenshot({
         path: join(out, 'original-native.png'),
         animations: 'disabled',
       });

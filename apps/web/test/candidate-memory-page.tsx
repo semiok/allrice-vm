@@ -10,7 +10,8 @@ import { createRoot } from 'react-dom/client';
 import type { ChatFlowEventEnvelope } from '@allrice/contracts';
 import { EmployeeMemoryView } from '../app/runtime-console/employee-memory-view';
 import { ChatTranscript } from '../app/chatflow/chat-transcript';
-import { WorkbenchExperiencePanel } from '../app/chatflow/workbench-experience-panel';
+import { EmployeeDetailsModal } from '../app/chatflow/employee-details-modal';
+import { EmployeeMemoryEntry } from '../app/chatflow/employee-memory-entry';
 import { createSessionRunStream } from '../app/chatflow/session-run-stream';
 import type { History } from '../app/chatflow/chatflow-types';
 import '../app/dsh-upstream/design-platform.css';
@@ -22,6 +23,7 @@ import '@allrice/ui/styles.css';
 
 type Fixture = {
   ownerId: string;
+  loginSessionId: string;
   organizationId: string;
   workspaceId: string;
   otherWorkspaceId: string;
@@ -192,22 +194,28 @@ function App({ fixture }: { fixture: Fixture }) {
         </>
       )}
       {management ? (
-        <WorkbenchExperiencePanel
-          memoryRequest={{ instanceId, revision: 1 }}
-          scopeId={workspaceId}
-          workspaceId={workspaceId}
-          employees={[
-            {
-              id: instanceId,
-              name: query.has('instance') ? 'Rice' : '测试助手',
-            },
-          ]}
-          headers={headers}
-          active
-        />
+        <EmployeeDetailsModal
+          ariaLabel="员工详情"
+          title="AI 员工详情"
+          onClose={() => {}}
+          closeDisabled={false}
+          focusEditor={false}
+          size="default"
+        >
+          <EmployeeMemoryEntry
+            scopeId={workspaceId}
+            workspaceId={workspaceId}
+            instanceId={instanceId}
+            name="Rice"
+            headers={{
+              ...headers,
+              'x-allrice-expected-session-id': fixture.loginSessionId,
+            }}
+          />
+        </EmployeeDetailsModal>
       ) : (
         <ChatTranscript
-          memoryScope={workspaceId}
+          transcriptScope={workspaceId}
           workspaceId={workspaceId}
           employeeName="AllRice 助手"
           messages={history.messages}

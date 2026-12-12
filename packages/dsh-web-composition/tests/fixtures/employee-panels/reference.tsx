@@ -10,23 +10,19 @@ import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client';
 import { EnterpriseMaterialsPanel } from '../../../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { WorkbenchFilesPanel } from '../../../../../apps/web/app/chatflow/workbench-files-panel';
-import { EmployeeMemorySidebar } from '../../../../../apps/web/app/chatflow/employee-memory-sidebar';
+// Preserve the original rev2 CSS order and digest in the isolated reference.
+// This stylesheet is read from the pinned Git snapshot only.
+import 'allrice-reference:rev2-memory-css';
 import { EmployeeCapabilitiesPanel } from '../../../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { syntheticPanelSnapshot } from './presentation';
 import { panelStates, type PanelsState } from './data';
 
 export const referenceCarrierId = 'pinned-rev2-public-slot-v1';
-export const referenceKinds = [
-  'files',
-  'materials',
-  'experience',
-  'workflow',
-] as const;
+export const referenceKinds = ['files', 'materials', 'workflow'] as const;
 export type ReferenceKind = (typeof referenceKinds)[number];
 const titles = {
   files: '交付成果',
   materials: '企业资料',
-  experience: '记忆',
   workflow: '能力',
 };
 const sessionId = 'session-00000000-0000-4000-8000-000000000036' as SessionIdOf;
@@ -60,8 +56,6 @@ export function renderReferenceContent(
           onUse={() => {}}
         />
       );
-    case 'experience':
-      return <EmployeeMemorySidebar {...scope.experience} active={active} />;
     case 'workflow':
       return (
         <EmployeeCapabilitiesPanel

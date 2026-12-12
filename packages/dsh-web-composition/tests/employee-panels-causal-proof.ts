@@ -236,7 +236,15 @@ export function assertCausalSampling(value: PanelsCausalSnapshot) {
         !isRoundCorner(subjectNode!.styles['corner-shape']) ||
         !noExtraPaint(subjectNode!)
       )
-        fail('ancestor subject hit is not a standard round cutout');
+        fail(
+          'ancestor subject hit is not a standard round cutout ' +
+            JSON.stringify({
+              tag: subjectNode!.tag,
+              rect: subjectNode!.rect,
+              shape: subjectNode!.styles['corner-shape'],
+              shadow: subjectNode!.styles['box-shadow'],
+            }),
+        );
       // Only unscaled, axis-aligned CSS boxes support this border-radius test.
       for (
         let node = subjectNode;

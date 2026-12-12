@@ -14,7 +14,8 @@ import {
   WorkbenchDeliverableSchema,
 } from '@allrice/contracts';
 import { FocusController } from '../components/theme/focus-controller';
-import { EmployeeMemorySidebar } from '../app/chatflow/employee-memory-sidebar';
+import { EmployeeDetailsModal } from '../app/chatflow/employee-details-modal';
+import { EmployeeMemoryEntry } from '../app/chatflow/employee-memory-entry';
 import {
   EmployeeProfileForm,
   employeeProfileFormFromRaw,
@@ -282,12 +283,13 @@ const unexpectedReads: string[] = [];
 let mounted = false;
 const actions =
   caseName === 'memory'
-    ? mode === 'edit'
-      ? [
-          { selector: `button:has-text("${memory.summary}")` },
-          { role: 'button', name: '修改' },
-        ]
-      : [{ role: 'button', name: '新增' }]
+    ? [
+        { role: 'button', name: '员工记忆' },
+        {
+          role: 'button',
+          name: mode === 'edit' ? '编辑 ' + memory.summary : '添加',
+        },
+      ]
     : undefined;
 function publish() {
   window.__focusCapture = {
@@ -330,7 +332,23 @@ window.fetch = async (input, init) => {
     );
   }
   let body: unknown;
-  if (url.pathname.endsWith('/preview') && canvasPreview)
+  if (url.pathname === '/api/v1/memories/manage') {
+    const row = { ...memory, details: undefined };
+    body = {
+      schemaVersion: 2,
+      workspaceId,
+      instanceId: id(7),
+      counts: { active: 1, pending: 0 },
+      active: [row],
+      pending: [],
+      nextActiveCursor: null,
+      nextPendingCursor: null,
+      collectionVersion: digest,
+      pageVersion: digest,
+    };
+  } else if (url.pathname === '/api/v1/memories/' + memory.id)
+    body = { schemaVersion: 2, memory };
+  else if (url.pathname.endsWith('/preview') && canvasPreview)
     body = canvasPreview.preview;
   else if (url.pathname === '/api/v1/workbench/files')
     body = {
@@ -447,16 +465,22 @@ function Fixture() {
   let content: ReactNode;
   if (caseName === 'memory')
     content = (
-      <EmployeeMemorySidebar
-        targetKey="preview-fixture"
-        employeeName="Rice"
-        rows={[memory]}
-        onReload={noop}
-        onReadDetail={async () => memory}
-        onConfirm={deniedWrite}
-        onDelete={deniedWrite}
-        onSave={deniedWrite}
-      />
+      <EmployeeDetailsModal
+        ariaLabel="员工详情"
+        title="AI 员工详情"
+        onClose={noop}
+        closeDisabled={false}
+        focusEditor={false}
+        size="default"
+      >
+        <EmployeeMemoryEntry
+          scopeId="memory"
+          workspaceId={workspaceId}
+          instanceId={id(7)}
+          headers={headers}
+          name="Rice"
+        />
+      </EmployeeDetailsModal>
     );
   else if (caseName === 'employee-edit')
     content = (

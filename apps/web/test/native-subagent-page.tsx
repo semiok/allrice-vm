@@ -272,8 +272,7 @@ function Page() {
                 }
               />
               <WorkbenchEntries
-                counts={{ files: 33, materials: 0, experience: 1, workflow: 0 }}
-                experience
+                counts={{ files: 33, materials: 0, workflow: 0 }}
                 workflow={icons && !query.has('no-workflow')}
                 open={icons && selected !== null}
                 selected={selected}
@@ -336,7 +335,6 @@ function Page() {
         {icons && !childView && (
           <section aria-label="图标工作台">
             <WorkbenchStart
-              experience
               workflow={!query.has('no-workflow')}
               onOpen={setSelected}
             />

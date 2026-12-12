@@ -20,7 +20,7 @@ import type * as SidebarProduct from '../../../src/employee-sidebar';
 import type * as Primitives from '@deepseek-ai/dsh-client-ui-primitives';
 import type { createSidebarFixtureData } from '../sidebar-data.mjs';
 import type * as PanelsProduct from '../../../src/employee-panels';
-import { syntheticMainKey, syntheticPanelSnapshot } from './presentation';
+import { syntheticMainKey, syntheticPanelSnapshot } from './presentation-live';
 import {
   createSyntheticPanelsData,
   panelsEmployee,

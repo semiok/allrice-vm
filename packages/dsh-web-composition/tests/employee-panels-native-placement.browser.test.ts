@@ -28,7 +28,6 @@ import {
   type PanelPixelScope,
 } from './employee-panels-pixel-approvals';
 import {
-  captureApprovedMemoryToolbarReference,
   comparePanelsOriginContent,
   cropPanelsOriginFrame,
   type CapturedPanelPngs,
@@ -79,8 +78,8 @@ const expectedPngs = labels
     ['frame', 'element', 'panel-window'].map((kind) => `${label}-${kind}.png`),
   )
   .sort();
-const memory = (page: Page) =>
-  page.locator('section[aria-label="Rice · 记忆"]').filter({ visible: true });
+const workflow = (page: Page) =>
+  page.locator('section[aria-label="Rice · 能力"]').filter({ visible: true });
 const snapshot = (page: Page) =>
   page.evaluate(() => window.__allricePanelsCausalDom!.snapshot());
 const settle = (page: Page) =>
@@ -143,7 +142,7 @@ async function dismissInitialNativeCatalog(page: Page, out: string) {
 async function nativeHost(page: Page, offset: { x: number; y: number }) {
   return page.evaluateHandle(
     ({ offset, nonce }) => {
-      const panel = document.querySelector('section[aria-label="Rice · 记忆"]');
+      const panel = document.querySelector('section[aria-label="Rice · 能力"]');
       if (!(panel instanceof HTMLElement))
         throw Error('Missing isolated native panel');
       const surface = panel.parentElement!;
@@ -427,7 +426,7 @@ suite(
         owner: Awaited<ReturnType<typeof nativeHost>> | undefined;
       let original: Awaited<ReturnType<typeof capture>> | undefined,
         refStart: Awaited<ReturnType<typeof capture>> | undefined;
-      let referenceWithEmployeeAvatar: CapturedPanelPngs | undefined;
+      let referencePanel: CapturedPanelPngs | undefined;
       let baseline: Awaited<ReturnType<typeof capture>> | undefined,
         transform: Awaited<ReturnType<typeof capture>> | undefined,
         layout: Awaited<ReturnType<typeof capture>> | undefined,
@@ -462,8 +461,8 @@ suite(
               mode,
               viewport: b.viewport,
               theme: 'light',
-              state: 'list',
-              panel: 'experience',
+              state: 'empty',
+              panel: 'workflow',
               expectedCapture: `${a.label}-frame`,
               actualCapture: `${b.label}-frame`,
               unreadDeliverables: fiveUnreadDeliverables ? 5 : undefined,
@@ -574,7 +573,7 @@ suite(
         });
         const window = cropPanelsOriginFrame(frame, value.root);
         await writeFile(join(out, label + '-panel-window.png'), window);
-        const element = await memory(page).screenshot({
+        const element = await workflow(page).screenshot({
           path: join(out, label + '-element.png'),
           animations: 'disabled',
         });
@@ -713,14 +712,15 @@ suite(
             window.__allricePanelsIntegration?.evidence().nativeInputReady ===
             true,
         );
-        await native.evaluate(() =>
-          window.__allricePanelsIntegration!.setTheme('light'),
-        );
+        await native.evaluate(() => {
+          window.__allricePanelsIntegration!.setTheme('light');
+          window.__allricePanelsIntegration!.setState('empty');
+        });
         await native
           .locator('[aria-label="工作台入口"]')
-          .getByRole('button', { name: /^记忆(?:，|$)/ })
+          .getByRole('button', { name: /^能力(?:，|$)/ })
           .click();
-        await memory(native).waitFor({ state: 'visible' });
+        await workflow(native).waitFor({ state: 'visible' });
         const nativeRoot = (await snapshot(native)).root;
         expect(nativeRoot).toEqual({ x: 793, y: 38, width: 647, height: 962 });
         const replay: CausalReplayRegistration = {
@@ -730,8 +730,8 @@ suite(
             causalReplayOrigin +
             '/?' +
             new URLSearchParams({
-              kind: 'experience',
-              state: 'list',
+              kind: 'workflow',
+              state: 'empty',
               theme: 'light',
               paneWidth: String(nativeRoot.width),
               paneHeight: String(nativeRoot.height),
@@ -748,7 +748,9 @@ suite(
           };
           journal.record('reference', 'route-entry', receipt);
           if (receipt.url !== replay.navigationUrl || receipt.method !== 'GET')
-            throw Error('Unprovided reference resource');
+            throw Error(
+              'Unprovided reference resource: ' + route.request().url(),
+            );
           journal.record('reference', 'route-fulfill-issued', {
             ...receipt,
             status: 200,
@@ -775,7 +777,7 @@ suite(
             }),
           ),
         ]);
-        await memory(reference).waitFor({ state: 'visible' });
+        await workflow(reference).waitFor({ state: 'visible' });
         for (const page of [native, reference]) {
           await page.mouse.move(720, 0);
           if (page === native) await dismissInitialNativeCatalog(page, out);
@@ -818,13 +820,7 @@ suite(
         expect(await controlBounds()).toEqual(bounds);
         original = await capture(native, 'native-original');
         refStart = await capture(reference, 'reference-start');
-        const approvedToolbar = await captureApprovedMemoryToolbarReference(
-          reference,
-          memory(reference),
-          snapshot,
-          join(out, 't6-memory-reference', 'reference-start'),
-        );
-        referenceWithEmployeeAvatar = approvedToolbar.pngs;
+        referencePanel = refStart;
         expect(refStart.value.root).toEqual({ ...nativeRoot, x: 0, y: 0 });
         const repeated = await capture(native, 'native-original-repeat');
         assertCausalInvariant(original.value, repeated.value);
@@ -887,7 +883,7 @@ suite(
             current.value,
             referenceValue,
           );
-          const approvedToolbarReference = approvedToolbar.value;
+          const approvedToolbarReference = refStart.value;
           const differences = comparePanelsOriginContent(
             current.value,
             approvedToolbarReference,
@@ -920,12 +916,12 @@ suite(
         );
         expect(returned!.owner).toEqual(transform!.owner);
         await save('comparisons.json', {
-          baseline: compare(referenceWithEmployeeAvatar, baseline),
-          transform: compare(referenceWithEmployeeAvatar, transform!),
-          layout: compare(referenceWithEmployeeAvatar, layout!),
-          returned: compare(referenceWithEmployeeAvatar, returned!),
+          baseline: compare(referencePanel, baseline),
+          transform: compare(referencePanel, transform!),
+          layout: compare(referencePanel, layout!),
+          returned: compare(referencePanel, returned!),
           mechanism: compare(transform!, layout!),
-          referenceCaptures: 't6-memory-reference/',
+          referenceCaptures: 'reference-start',
           note: 'Formal element and lossless saved-frame panel window remain separate. No mechanism is required to match reference; full-page background is retained.',
         });
         valid = true;
@@ -1032,20 +1028,18 @@ suite(
         }
         const values = {
           baseline:
-            referenceWithEmployeeAvatar && baseline
-              ? compare(referenceWithEmployeeAvatar, baseline)
+            referencePanel && baseline
+              ? compare(referencePanel, baseline)
               : null,
           transform:
-            referenceWithEmployeeAvatar && transform
-              ? compare(referenceWithEmployeeAvatar, transform)
+            referencePanel && transform
+              ? compare(referencePanel, transform)
               : null,
           layout:
-            referenceWithEmployeeAvatar && layout
-              ? compare(referenceWithEmployeeAvatar, layout)
-              : null,
+            referencePanel && layout ? compare(referencePanel, layout) : null,
           returned:
-            referenceWithEmployeeAvatar && returned
-              ? compare(referenceWithEmployeeAvatar, returned)
+            referencePanel && returned
+              ? compare(referencePanel, returned)
               : null,
           mechanism: transform && layout ? compare(transform, layout) : null,
         };
@@ -1078,7 +1072,7 @@ suite(
           actualPngs,
           cleanup,
           measuredScope:
-            'One native 1440/light/list/experience panel with the deliverables button compositing hint held constant across native captures. Reversible observed pixels under public positioning methods only; discrete sampling, not whole-domain visibility or product repair. Internal compositing/raster cause and full layer diagnostics not assessed. Current baseline required; no historical pixels used.',
+            'One native 1440/light/empty/workflow panel with the deliverables button compositing hint held constant across native captures. Reversible observed pixels under public positioning methods only; discrete sampling, not whole-domain visibility or product repair. Internal compositing/raster cause and full layer diagnostics not assessed. Current baseline required; no historical pixels used.',
           failures: failures.map((error) => ({
             message: String(error),
             stack: error instanceof Error ? error.stack : null,
@@ -1096,10 +1090,10 @@ suite(
         classifyNativePlacementEffect(
           valid,
           {
-            baseline: compare(referenceWithEmployeeAvatar!, baseline!),
-            transform: compare(referenceWithEmployeeAvatar!, transform!),
-            layout: compare(referenceWithEmployeeAvatar!, layout!),
-            returned: compare(referenceWithEmployeeAvatar!, returned!),
+            baseline: compare(referencePanel!, baseline!),
+            transform: compare(referencePanel!, transform!),
+            layout: compare(referencePanel!, layout!),
+            returned: compare(referencePanel!, returned!),
             mechanism: compare(transform!, layout!),
           },
           {
