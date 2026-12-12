@@ -133,9 +133,12 @@
 }
 
 .workbenchShell
-  :global([data-conversation-scroll] button[aria-label='回到底部']),
-.workbenchShell
-  :global([data-conversation-scroll] button[aria-label='Back to bottom']) {
+  :global(
+    [data-conversation-scroll]
+      div:has(> div > [data-chat-flow])
+      + div
+      > button[type='button'][aria-label]:only-child
+  ) {
   display: none;
 }
 

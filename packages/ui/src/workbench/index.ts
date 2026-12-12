@@ -45,6 +45,7 @@ export {
   createDeniedWorkbenchQueryScope,
   createWorkbenchQueryDocument,
   useOptionalWorkbenchQueryScope,
+  useLocalWorkbenchQueryScope,
   useWorkbenchInfiniteQuery,
   useWorkbenchQuery,
   workbenchQueryKey,

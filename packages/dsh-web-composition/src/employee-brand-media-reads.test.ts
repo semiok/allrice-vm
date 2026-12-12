@@ -104,12 +104,73 @@ function fixture(documentGeneration = 'document-1', useQueries = true) {
     return {
       client,
       fetcher,
+      panel,
       reads: createBrandMediaReads(client, panel),
       lifetime,
     };
   }
   return { admission, start };
 }
+
+it('reuses topics for 15 seconds, delivers the next conflict and retries only on reload', async () => {
+  const { panel, client, fetcher, reads } = fixture().start();
+  const topics = { view: 'topics' as const };
+  const reader = new AbortController().signal;
+  const started = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(started);
+  try {
+    const original = await reads.read(topics, reader);
+    const reopened = createBrandMediaReads(client, {
+      ...panel,
+      signal: reader,
+    });
+    fetcher.mockResolvedValueOnce(
+      Response.json(
+        {
+          error: {
+            code: 'CONFLICT',
+            message: '选题的参考资料已撤回。',
+            requestId: id(10),
+            retryable: false,
+          },
+        },
+        { status: 409 },
+      ),
+    );
+    clock.mockReturnValue(started + 14_999);
+    await expect(reopened.read(topics, reader)).resolves.toEqual(original);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    clock.mockReturnValue(started + 15_001);
+    await expect(reopened.read(topics, reader)).rejects.toMatchObject({
+      status: 409,
+      message: '选题的参考资料已撤回。',
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    await reopened.invalidate(['topics']);
+    await expect(reopened.read(topics, reader)).resolves.toEqual(original);
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it('invalidates topics from a previous visit when an AI receipt arrives on the calendar before opening topics', async () => {
+  const { panel, client, fetcher, reads } = fixture().start();
+  const topics = { view: 'topics' as const };
+  const reader = new AbortController().signal;
+  await reads.read(topics, reader);
+  const reopen = () =>
+    createBrandMediaReads(client, {
+      ...panel,
+      signal: new AbortController().signal,
+    });
+  await reopen().read(topics, reader);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  const calendarVisit = reopen();
+  await calendarVisit.invalidate(['topics']);
+  await calendarVisit.read(topics, reader);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+});
 
 it('shares the same grant and request key, serves 15s SWR for lists, rechecks article ACLs and invalidates only changed resources', async () => {
   const { reads, fetcher } = fixture().start();

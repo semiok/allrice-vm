@@ -113,6 +113,21 @@
   color: inherit;
 }
 
+.previewMarkdown > section :not(pre) > code {
+  background-color: var(--dsw-static-neutral-bluish-100);
+}
+
+.previewMarkdown > section :global(.md-code-block),
+.previewMarkdown > section [data-code-block-banner],
+.previewMarkdown > section pre {
+  color: inherit;
+  background: var(--dsw-static-neutral-bluish-50);
+}
+
+.previewMarkdown > section [data-code-block-banner] :is(button, span, div) {
+  color: inherit;
+}
+
 .previewMarkdown > section h1 {
   margin-top: 0;
 }

@@ -216,7 +216,7 @@ function EmployeePublicationPanel({
   }>();
   return (
     <>
-      {dataClient && snapshot.publicationManagement && (
+      {isActive && dataClient && snapshot.publicationManagement && (
         <Suspense fallback={null}>
           <ReferencePublicationPending
             queryScope={queryScope}
@@ -226,7 +226,7 @@ function EmployeePublicationPanel({
             receiptScope={snapshot.publicationManagement}
             dataClient={dataClient}
             panel={kind}
-            dialogOpen={isActive && publication !== null}
+            dialogOpen={publication !== null}
             signal={signal}
           />
         </Suspense>
@@ -239,9 +239,10 @@ function EmployeePublicationPanel({
           setPublication({ target, options });
         },
       })}
-      {isActive && publication && (
+      {publication && !queryScope?.signal.aborted && (
         <Suspense fallback={null}>
           <ReferencePublicationDialog
+            active={isActive}
             queryScope={queryScope}
             onAuthStatus={onAuthStatus}
             workspaceId={workspaceId}
@@ -973,6 +974,11 @@ function EmployeeNativeDelivery({
   );
   const data = snapshot?.files.dataClient;
   const filesScope = snapshot?.files.queryScope;
+  const denied = useSyncExternalStore(
+    filesScope?.subscribe ?? noUnreadSubscription,
+    () => filesScope?.signal.aborted ?? false,
+    () => filesScope?.signal.aborted ?? false,
+  );
   const onAuthStatus = useRef(snapshot?.files.onAuthStatus);
   onAuthStatus.current = snapshot?.files.onAuthStatus;
   const workspaceId = snapshot?.files.workspaceId;
@@ -1112,6 +1118,7 @@ function EmployeeNativeDelivery({
     tab.visible,
   ]);
   if (!snapshot || !tab.visible || signal.aborted) return null;
+  if (denied) return <p role="status">无权访问</p>;
   const current = resolution?.signal === signal ? resolution : undefined;
   return (
     <div className={`${css.surface} ${css.body}`}>

@@ -629,9 +629,8 @@ export function bindEmployeeAccountWorkbench(
                   ? port.brandMediaReadAuthority?.()
                   : undefined;
               brandAuthority?.throwIfAborted();
-              // Bind to root/document lifetime rather than focus lifetime
-              // (`view.signal`) so switching Employee A -> B -> A retains
-              // cached reads while preserving grant/authority revocation.
+              // The root bounds all reads. A plugin's observed grant can
+              // survive a return to chat, but retires on selection change.
               const rootAnchor = view.root.signal;
               const target = view.root.target;
               return queryDocument.openScope(

@@ -169,6 +169,7 @@ export function bindEmployeePluginCarrier(
       type GrantLease = {
         selection: EmployeePluginSelection;
         grant: EmployeePluginGrant;
+        ready: Promise<void>;
         abort: AbortController;
         cleanup(): void;
       };
@@ -182,16 +183,17 @@ export function bindEmployeePluginCarrier(
       };
       const ensureGrantLease = (
         moduleId: string,
-        registration: Registration,
+        observe: NonNullable<Registration['observeGrant']>,
         selection: EmployeePluginSelection,
         grant: EmployeePluginGrant,
-        observeLive: boolean,
+        opening?: AbortSignal,
       ) => {
         const existing = grantLeases.get(moduleId);
         if (
           existing &&
           !existing.abort.signal.aborted &&
           existing.selection.signal === selection.signal &&
+          sameEmployeePluginScope(existing.selection.scope, selection.scope) &&
           sameEmployeePluginGrant(existing.grant, grant)
         ) {
           return existing;
@@ -209,7 +211,10 @@ export function bindEmployeePluginCarrier(
         ) {
           leaseAbort.abort();
         }
-        const revoke = () => revokeGrantLease(moduleId);
+        const revoke = () => {
+          if (grantLeases.get(moduleId)?.abort === leaseAbort)
+            revokeGrantLease(moduleId);
+        };
         const grantEvent = employeePluginGrantChanged(selection.scope);
         ownerSignal.addEventListener('abort', revoke, { once: true });
         selection.signal.addEventListener('abort', revoke, { once: true });
@@ -227,26 +232,26 @@ export function bindEmployeePluginCarrier(
             window.removeEventListener(grantEvent, revoke);
           }
         };
+        // Only the handshake belongs to the opening navigation. The stream
+        // follows the cached grant through hover, open and return to chat.
+        const signal = leaseAbort.signal;
+        const ready = Promise.resolve().then(() => {
+          signal.throwIfAborted();
+          return observe(
+            { scope: selection.scope, grant, signal },
+            opening ? AbortSignal.any([signal, opening]) : signal,
+            revoke,
+          );
+        });
         const lease: GrantLease = {
           selection,
           grant,
+          ready,
           abort: leaseAbort,
           cleanup,
         };
         grantLeases.set(moduleId, lease);
-        if (
-          observeLive &&
-          registration.observeGrant &&
-          !leaseAbort.signal.aborted
-        ) {
-          void registration
-            .observeGrant(
-              { scope: selection.scope, grant, signal: leaseAbort.signal },
-              leaseAbort.signal,
-              revoke,
-            )
-            .catch(() => revoke());
-        }
+        void ready.catch(revoke);
         return lease;
       };
       const lifetime = new AbortController();
@@ -750,11 +755,15 @@ export function bindEmployeePluginCarrier(
           });
           const lease = ensureGrantLease(
             moduleId,
-            registration,
+            registration.observeGrant,
             selection,
             frozenGrant,
-            true,
           );
+          try {
+            await lease.ready;
+          } catch {
+            return;
+          }
           if (lease.abort.signal.aborted || caller?.aborted) return;
           const queries = owner.openQueries?.(
             selection,
@@ -933,17 +942,26 @@ export function bindEmployeePluginCarrier(
               throw new EmployeePluginUnavailableError();
             }
             const target = Object.freeze({ scope, grant, signal });
-            const revokeAndInterrupt = () => {
-              revokeGrantLease(moduleId);
-              interrupt();
-            };
+            const queryLease =
+              registration.observeGrant && owner.openQueries
+                ? ensureGrantLease(
+                    moduleId,
+                    registration.observeGrant,
+                    selection,
+                    grant,
+                    openSignal,
+                  )
+                : undefined;
+            queryLease?.abort.signal.throwIfAborted();
+            queryLease?.abort.signal.addEventListener('abort', interrupt, {
+              once: true,
+              signal,
+            });
             const [brandMediaBootstrap] = await Promise.all([
               bootstrap,
-              registration.observeGrant?.(
-                target,
-                openSignal,
-                revokeAndInterrupt,
-              ),
+              queryLease
+                ? queryLease.ready
+                : registration.observeGrant?.(target, openSignal, interrupt),
             ]);
             assertOpening();
             let brandMediaOpeningMonth: BrandMediaMonth | undefined;
@@ -965,17 +983,6 @@ export function bindEmployeePluginCarrier(
                 assertOpening();
               }
             }
-            // A directory read authorizes the open. Scoped caching also
-            // needs the module's live withdrawal observer.
-            const queryLease = registration.observeGrant
-              ? ensureGrantLease(
-                  moduleId,
-                  registration,
-                  selection,
-                  grant,
-                  false,
-                )
-              : undefined;
             const queries = queryLease
               ? owner.openQueries?.(selection, grant, queryLease.abort.signal)
               : undefined;

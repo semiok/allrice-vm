@@ -274,7 +274,21 @@ export function WorkbenchDeliverablePreview(props: {
   }, [props.active, queryScope, props.objectId]);
 
   useEffect(() => {
-    const changed = () => {
+    const changed = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{
+          kind?: string;
+          sourceScope?: unknown;
+          objectId?: string;
+        }>
+      ).detail;
+      // The writer already reconciles its own list and detail.
+      if (
+        detail?.kind === 'favorite' &&
+        (detail.sourceScope === queryScope ||
+          detail.objectId !== props.objectId)
+      )
+        return;
       if (!queryScope.signal.aborted) {
         void queryScope
           .revalidate(WORKBENCH_FILE_DETAIL_RESOURCE, props.objectId)

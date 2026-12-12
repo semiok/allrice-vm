@@ -265,8 +265,12 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
       if (signal.aborted) return;
       // Prefetched months and lists from previous mounts need not be in
       // this reader's local index. Retire all derived keys for this grant.
-      const derived = new Set(
-        groups.filter((group) => group === 'calendar' || group === 'articles'),
+      // AI completion may arrive on the calendar before this visit reads topics.
+      const derived = new Set<BrandMediaReadGroup>(
+        groups.filter(
+          (group) =>
+            group === 'calendar' || group === 'articles' || group === 'topics',
+        ),
       );
       if (queries)
         for (const group of derived)
@@ -283,7 +287,7 @@ export function createBrandMediaReads(client: Client, panel: BrandMediaPanel) {
           continue;
         resourceKeys.delete(key);
         if (queries) {
-          if (group !== 'calendar' && group !== 'articles')
+          if (!derived.has(group))
             retire.push(queries.invalidate(name, ...params));
         } else {
           uncachedReads.get(key)?.abort();

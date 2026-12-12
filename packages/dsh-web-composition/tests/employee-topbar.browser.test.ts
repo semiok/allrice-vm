@@ -637,6 +637,11 @@ suite('installed employee topbar and native Start', () => {
             await measure(451.5, 62.25),
             await measure(500, 44),
           ];
+          await measure(500, window.innerHeight);
+          const overscrollTop =
+            document.documentElement.style.getPropertyValue(
+              '--ar-viewport-top',
+            );
           // Pinch-zoom (scale > 1) must NOT clamp --ar-viewport-height or lock shrunk mode.
           const origScale = Object.getOwnPropertyDescriptor(
             Object.getPrototypeOf(vv),
@@ -680,6 +685,7 @@ suite('installed employee topbar and native Start', () => {
           );
           return {
             whileOpen,
+            overscrollTop,
             whilePinchZoomed,
             restoredVar,
             candidateBar,
@@ -700,6 +706,7 @@ suite('installed employee topbar and native Start', () => {
       });
 
       expect(metrics).not.toBeNull();
+      expect(metrics!.overscrollTop).toBe('344px');
       expect(metrics!.whileOpen.cssVar).toBe('500px');
       expect(metrics!.whileOpen.appHeight).toBe(500);
       expect(metrics!.whileOpen.windowScrollY).toBe(0);
@@ -780,7 +787,24 @@ suite('installed employee topbar and native Start', () => {
           await scrollBtn.waitFor({ state: 'hidden' });
           expect(await scrollBtn.isVisible()).toBe(false);
 
-          // Scroll up past 80px threshold -> button appears centered directly above composer.
+          // DSH has stopped following even at a short distance from the tail.
+          await page.evaluate(() => {
+            const scroller = document.querySelector<HTMLElement>(
+              '[data-content-phase="active"] > [data-conversation-scroll]',
+            )!;
+            scroller.scrollTop =
+              scroller.scrollHeight - scroller.clientHeight - 50;
+          });
+          await page
+            .locator(
+              '[data-content-phase="active"] > [data-conversation-scroll] button[aria-label="回到底部"]',
+            )
+            .waitFor({ state: 'attached' });
+          await scrollBtn.waitFor({ state: 'visible' });
+          await scrollBtn.click();
+          await scrollBtn.waitFor({ state: 'hidden' });
+
+          // Scroll farther up and verify placement above the composer.
           await page.evaluate(async () => {
             const scroller = document.querySelector<HTMLElement>(
               '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',

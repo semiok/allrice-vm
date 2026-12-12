@@ -111,6 +111,9 @@
   min-width: 0;
 }
 .scope {
+  /* The standalone caption fallback must fit the same 18px outline as the native badge. */
+  max-block-size: 18px;
+  align-content: center;
   flex: 0 0 auto;
   max-width: 34%;
   overflow: hidden;

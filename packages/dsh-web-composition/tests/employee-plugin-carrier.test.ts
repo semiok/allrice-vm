@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { observeBrandMediaGrant } from '../src/employee-brand-media';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { brandMediaRelease } from '@allrice/contracts';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import { expect, it, vi } from 'vitest';
@@ -28,6 +31,107 @@ it.each([
     expect(panel.signal.aborted).toBe(true);
     await expect(panel.write(submit)).rejects.toThrow('unavailable');
     expect(submit).toHaveBeenCalledTimes(1);
+  },
+);
+
+it.each([false, true])(
+  'maintains exactly one live grant through chat return and retires cached reads on withdrawal (hover=%s)',
+  async (hover) => {
+    const owner = new AbortController();
+    const doc = createWorkbenchQueryDocument(
+      {
+        organizationId: 'org-a',
+        personId: 'person-a',
+        documentGeneration: 'observed',
+      },
+      owner.signal,
+    );
+    const f = fixture(brandMediaRelease.moduleId, undefined, undefined, {
+      open(selection, grant, signal) {
+        const scope = doc.openScope(
+          {
+            workspaceId: selection.scope.workspaceId,
+            employeeInstanceId: selection.scope.employeeInstanceId,
+            rootId: selection.scope.threadId,
+            moduleId: grant.release.moduleId,
+            moduleRevision: grant.revision,
+          },
+          signal,
+        );
+        return { scope, render: (children) => children };
+      },
+      prefetch: async (_, scope) => {
+        await scope.setData('seed', 'hover');
+      },
+    });
+    const grant = {
+      ...f.grant,
+      release: brandMediaRelease,
+      employee: { revision: 1, versionId: randomUUID() },
+    };
+    f.owner.set({
+      ...f.scope,
+      workspaceId: randomUUID(),
+      threadId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+    });
+    f.access.set(grant);
+    f.observe.mockImplementation(observeBrandMediaGrant);
+    const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+    const events = vi.fn(async (url: string) => {
+      expect(new URL(url, 'https://test.invalid').pathname).toMatch(
+        /\/workspace\/events$/,
+      );
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streams.push(controller);
+          controller.enqueue(
+            new TextEncoder().encode('event: ready\ndata: {}\n\n'),
+          );
+        },
+      });
+      return new Response(stream, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+    vi.stubGlobal('fetch', events);
+    try {
+      if (hover) await f.carrier.prefetch!(f.moduleId, grant);
+      await f.carrier.open(f.moduleId);
+      const original = f.panel().queries!;
+      if (hover) expect(original.getData('seed')).toBe('hover');
+      await original.setData('topics', 'private');
+      f.panel().returnToChat();
+      await f.carrier.open(f.moduleId);
+      expect(f.panel().queries).toBe(original);
+      expect(original.getData('topics')).toBe('private');
+      f.panel().returnToChat();
+      expect(f.observe).toHaveBeenCalledTimes(1);
+      const [target, , withdraw] = f.observe.mock.calls[0]!;
+      expect(target.signal.aborted).toBe(false);
+      expect(events).toHaveBeenCalledTimes(1);
+      const retired = new Promise<void>((resolve) =>
+        original.signal.addEventListener('abort', () => resolve(), {
+          once: true,
+        }),
+      );
+      streams[0]!.close();
+      await retired;
+      expect(target.signal.aborted).toBe(true);
+      expect(original.signal.aborted).toBe(true);
+      expect(original.getData('topics')).toBeUndefined();
+      await f.carrier.open(f.moduleId);
+      expect(f.observe).toHaveBeenCalledTimes(2);
+      expect(events).toHaveBeenCalledTimes(2);
+      withdraw();
+      expect(f.panel().queries!.signal.aborted).toBe(false);
+      f.observe.mock.calls[1]![2]();
+      expect(f.current()).toBeNull();
+    } finally {
+      f.lifetime.abort();
+      owner.abort();
+      vi.unstubAllGlobals();
+    }
   },
 );
 

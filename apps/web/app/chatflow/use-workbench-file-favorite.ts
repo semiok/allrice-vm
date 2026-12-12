@@ -64,6 +64,7 @@ export function useWorkbenchFileFavorite(props: {
   workspaceId: string;
   headers: Record<string, string>;
   active: boolean;
+  retainOnHide?: boolean;
   dataClient?: EmployeePanelDataClient;
   queryScope?: WorkbenchQueryScope;
   onAuthStatus?: (status: number) => void;
@@ -127,14 +128,16 @@ export function useWorkbenchFileFavorite(props: {
   }, [key, data]);
 
   useEffect(() => {
-    if (!props.active) {
+    // Native KeepAlive keeps the write and optimistic projection together.
+    // A standalone MET247 directory still releases its action on close.
+    if (!props.active && !props.retainOnHide) {
       ++activeEpoch.current;
       releasePendingOptimisticFavorite(pendingOptimistic, false);
       setState((prior) =>
         prior.key === key && prior.using ? { ...prior, using: '' } : prior,
       );
     }
-  }, [key, props.active]);
+  }, [key, props.active, props.retainOnHide]);
 
   async function setFavorite(
     objectId: string,

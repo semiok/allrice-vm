@@ -243,8 +243,21 @@ export function createEmployeePanelsHttpClient(
         !active.aborted &&
         path.startsWith('/materials') &&
         referenceReadDenied(error)
-      )
-        clearMaterialReads(error, signal);
+      ) {
+        const { status, accessLoss } = panelFailure(error);
+        const wider = accessLoss && accessLoss !== 'item';
+        if (wider || path === '/materials') clearMaterialReads(error, signal);
+        else if (path !== '/materials/options') {
+          // Retire derived snapshots and preserve the triggering status for
+          // raw callers. This is cancellation, not a directory HTTP failure.
+          clearMaterialReads(
+            Object.assign(
+              new DOMException('Material directory invalidated', 'AbortError'),
+              { status },
+            ),
+          );
+        }
+      }
       // No automatic replay or new requestId. Caller can only read the original
       // receipt; an absent receipt still does not establish that nothing ran.
       if (error instanceof EmployeePanelsWriteRejectedError) throw error;

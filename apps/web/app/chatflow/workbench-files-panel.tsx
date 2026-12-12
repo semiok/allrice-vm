@@ -419,6 +419,7 @@ export function WorkbenchFilesPanel(props: {
   const referenceActions = useWorkbenchFileReference({ ...props, queryScope });
   const favorite = useWorkbenchFileFavorite({
     ...props,
+    retainOnHide: !!props.queryScope,
     queryScope,
     onAuthStatus: props.onAuthStatus,
   });

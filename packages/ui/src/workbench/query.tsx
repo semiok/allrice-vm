@@ -13,6 +13,7 @@ import {
   useEffect,
   useCallback,
   useContext,
+  useId,
   useMemo,
   useRef,
   useSyncExternalStore,
@@ -209,6 +210,8 @@ export interface WorkbenchQueryScope {
   ): Promise<void>;
   /** Cancel an in-flight read without clearing cached data or recording an error. */
   cancel(resource: string, ...params: WorkbenchKeyPart[]): Promise<void>;
+  /** Clear an independent key and its read epoch without revoking sibling data. */
+  clearKeyData(resource: string, ...params: WorkbenchKeyPart[]): void;
   /** Clear cached payload data in-place without rotating key generation or triggering refetch. */
   clearData(resource: string, ...params: WorkbenchKeyPart[]): void;
   /** Clear cached payload data in-place across all variants of a resource without triggering refetch. */
@@ -671,6 +674,17 @@ export function createWorkbenchQueryDocument(
   document: WorkbenchDocumentIdentity,
   authority: AbortSignal,
 ): WorkbenchQueryDocument {
+  const { doc, activate } = prepareQueryDocument(document, authority);
+  activate();
+  return doc;
+}
+
+// A standalone React panel can be rendered speculatively. Only a committed
+// owner may subscribe its QueryClient to the global focus/online managers.
+function prepareQueryDocument(
+  document: WorkbenchDocumentIdentity,
+  authority: AbortSignal,
+) {
   authority.throwIfAborted();
   const identity = Object.freeze({
     documentGeneration: identityPart(document.documentGeneration),
@@ -689,8 +703,12 @@ export function createWorkbenchQueryDocument(
       },
     },
   });
-  // The reader owns transport readiness, even without a mounted observer.
-  client.mount();
+  let mounted = false;
+  function activate() {
+    if (mounted || signal.aborted) return;
+    mounted = true;
+    client.mount();
+  }
   const scopes = new Map<
     string,
     {
@@ -766,7 +784,7 @@ export function createWorkbenchQueryDocument(
       withdrawnItems.clear();
       unsubscribeCache();
       client.clear();
-      client.unmount();
+      if (mounted) client.unmount();
       notifyAccess();
       accessListeners.clear();
     },
@@ -1007,11 +1025,15 @@ export function createWorkbenchQueryDocument(
         if (!entry) return;
         await entry.cancel();
       },
-      clearData(resource: string, ...params: WorkbenchKeyPart[]) {
+      clearKeyData(resource: string, ...params: WorkbenchKeyPart[]) {
         if (lifetime.aborted) return;
         const key = resourceKey(prefix, resource, params);
         const entry = resources.get(JSON.stringify(key));
         entry?.clearData();
+      },
+      clearData(resource: string, ...params: WorkbenchKeyPart[]) {
+        if (lifetime.aborted) return;
+        scope.clearKeyData(resource, ...params);
         bumpDenialRevision();
       },
       clearResourceData(resource: string) {
@@ -1218,7 +1240,7 @@ export function createWorkbenchQueryDocument(
     return scope;
   }
 
-  return Object.freeze({
+  const doc: WorkbenchQueryDocument = Object.freeze({
     signal,
     identity,
     openScope,
@@ -1361,6 +1383,47 @@ export function createWorkbenchQueryDocument(
     },
     dispose: () => controller.abort(),
   });
+  return { doc, activate };
+}
+
+export function useLocalWorkbenchQueryScope(
+  provided: WorkbenchQueryScope | undefined,
+  ownerKey: string,
+  workspaceId: string,
+  viewerId: string | undefined,
+  moduleId: string,
+  dataClient: unknown,
+) {
+  const id = useId();
+  const local = useMemo(() => {
+    if (provided) return;
+    const { doc, activate } = prepareQueryDocument(
+      {
+        documentGeneration: 'panel-local-' + id,
+        organizationId: 'panel-local',
+        personId: viewerId?.trim() || 'panel-viewer',
+      },
+      new AbortController().signal,
+    );
+    const scope = doc.openWorkspaceScope(
+      { workspaceId: workspaceId.trim() || 'panel-workspace', moduleId },
+      doc.signal,
+    );
+    return { doc, scope, activate, retained: false };
+  }, [provided, id, ownerKey, workspaceId, viewerId, moduleId, dataClient]);
+  useEffect(() => {
+    if (!local) return;
+    local.retained = true;
+    local.activate();
+    return () => {
+      local.retained = false;
+      // StrictMode reclaims the same owner during synchronous effect replay.
+      queueMicrotask(() => {
+        if (!local.retained) local.doc.dispose();
+      });
+    };
+  }, [local]);
+  return provided ?? local!.scope;
 }
 
 const DENIED_QUERY_CLIENT = new QueryClient({
@@ -1411,6 +1474,7 @@ export function createDeniedWorkbenchQueryScope(
     revalidate: rejectAborted,
     revalidateResource: rejectAborted,
     async cancel() {},
+    clearKeyData() {},
     clearData() {},
     clearResourceData() {},
     evict: rejectAborted,
@@ -1606,6 +1670,7 @@ export function useWorkbenchQuery<T, Selected = T>(
   const client = binding.client;
   const options = client.defaultQueryOptions<T, Error, Selected, T>({
     ...optionsFor(request, generation, { allowInitialData }),
+    _optimisticResults: 'optimistic',
     placeholderData,
     enabled,
     select,
@@ -1625,7 +1690,13 @@ export function useWorkbenchQuery<T, Selected = T>(
     fetchStatus: scopeActive ? fetchStatus : ('idle' as const),
     isPending: scopeActive ? isPending : false,
     isFetching: scopeActive ? isFetching : false,
-    refetch,
+    refetch: useCallback(
+      (...args: Parameters<typeof refetch>) =>
+        !scopeActive || generation.signal.aborted
+          ? Promise.resolve()
+          : refetch(...args),
+      [scopeActive, generation, refetch],
+    ),
   };
 }
 
@@ -1687,6 +1758,7 @@ export function useWorkbenchInfiniteQuery<TPage, TPageParam = string | null>(
     });
   const options = {
     ...input,
+    _optimisticResults: 'optimistic' as const,
     placeholderData,
     enabled,
     queryHash,
@@ -1716,7 +1788,19 @@ export function useWorkbenchInfiniteQuery<TPage, TPageParam = string | null>(
     isFetching: scopeActive ? result.isFetching : false,
     isFetchingNextPage: scopeActive ? result.isFetchingNextPage : false,
     hasNextPage: scopeActive ? result.hasNextPage : false,
-    fetchNextPage: result.fetchNextPage,
-    refetch: result.refetch,
+    fetchNextPage: useCallback(
+      (...args: Parameters<typeof result.fetchNextPage>) =>
+        !scopeActive || generation.signal.aborted
+          ? Promise.resolve()
+          : result.fetchNextPage(...args),
+      [scopeActive, generation, result.fetchNextPage],
+    ),
+    refetch: useCallback(
+      (...args: Parameters<typeof result.refetch>) =>
+        !scopeActive || generation.signal.aborted
+          ? Promise.resolve()
+          : result.refetch(...args),
+      [scopeActive, generation, result.refetch],
+    ),
   };
 }

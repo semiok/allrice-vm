@@ -81,7 +81,7 @@ export function useReferencePublicationOptions(props: {
             // The BFF forwards wider access losses to the document owner.
             // A denial of just the options must not cancel the concurrent
             // deliverables catalog read (including its own denial response).
-            scope.clearData(
+            scope.clearKeyData(
               PUBLICATION_OPTIONS_RESOURCE,
               props.workspaceId,
               props.viewerId ?? '',

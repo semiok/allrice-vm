@@ -15,6 +15,7 @@ export function panelFailure(cause: unknown) {
   // HTTP failure for access loss without classifying the write as rejected.
   const seen = new Set<unknown>();
   while (cause && typeof cause === 'object' && !seen.has(cause)) {
+    if (cause instanceof DOMException && cause.name === 'AbortError') break;
     seen.add(cause);
     const {
       status,

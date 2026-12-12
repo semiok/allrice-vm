@@ -130,16 +130,15 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
         );
         snapshots.set(id, {
           ...value,
-          ...(coldDocument &&
-            id === panelSessionA && {
-              files: {
-                ...value.files,
-                queryScope: coldDocument.openWorkspaceScope(
-                  { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
-                  coldDocument.signal,
-                ),
-              },
-            }),
+          ...(coldDocument && {
+            files: {
+              ...value.files,
+              queryScope: coldDocument.openWorkspaceScope(
+                { workspaceId: panelsWorkspace, moduleId: 'workbench-files' },
+                coldDocument.signal,
+              ),
+            },
+          }),
           filesUnread: unknownCount ? null : value.filesUnread,
           ...(formal && {
             publicationManagement: {
@@ -362,6 +361,9 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
       revision++;
       refresh();
     },
+    openFilesTab() {
+      ctx.sidebarRight.openTab('allrice-employee-panels.files');
+    },
     switchScope() {
       revision++;
       refresh();
@@ -376,6 +378,9 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
         new AbortController().signal,
       );
       refresh();
+    },
+    denyWorkspace() {
+      coldDocument!.denyScope('workspace', { workspaceId: panelsWorkspace });
     },
     finishFilesPrefetch() {
       coldDocument?.dispose();

@@ -701,13 +701,21 @@ function actorId(context: Identity) {
   return context.actor.id;
 }
 
+/** The existing principal read failed before assignment/instance checks. */
+export class EmployeeWorkspaceAccessLost extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
 async function authority(
   context: Identity,
   sql: Sql,
   lock: boolean | 'update_user' = false,
 ) {
   const principal = await readContentPrincipal(context, sql, lock);
-  if (!principal || (lock && !principal.writable))
+  if (!principal) throw new EmployeeWorkspaceAccessLost();
+  if (lock && !principal.writable)
     throw new DataAccessError('authorization_denied');
   return principal;
 }
@@ -1532,7 +1540,7 @@ export async function resolveEmployeeSessionInstance(
 ) {
   if (lock === 'read') {
     if (!(await readContentPrincipal(context, tx, true)))
-      throw new DataAccessError('authorization_denied');
+      throw new EmployeeWorkspaceAccessLost();
   } else await authority(context, tx, lock);
   await assignment(context, assignmentId, tx, lock !== false);
   // A read never creates the general instance; a missing one is not found.

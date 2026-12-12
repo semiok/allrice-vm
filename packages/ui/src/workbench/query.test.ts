@@ -1,9 +1,15 @@
-import { act, createElement, Fragment } from 'react';
+import { act, createElement, Fragment, StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { onlineManager, QueryClient } from '@tanstack/react-query';
+import {
+  onlineManager,
+  QueryClient,
+  QueryObserver,
+  InfiniteQueryObserver,
+} from '@tanstack/react-query';
 import {
   createDeniedWorkbenchQueryScope,
   createWorkbenchQueryDocument,
+  useLocalWorkbenchQueryScope,
   useWorkbenchInfiniteQuery,
   useWorkbenchQuery,
   workbenchQueryKey,
@@ -899,6 +905,7 @@ describe('workbench query authority', () => {
       expect(detailState?.data).toBe('initial-detail');
     } finally {
       document.dispose();
+      mounted.mockRestore();
     }
   });
 
@@ -976,6 +983,53 @@ describe('workbench query authority', () => {
     return root;
   }
 
+  it('mounts only committed local clients and retires the previous owner after render under StrictMode', async () => {
+    const root = await mountQueryRoot();
+    const mount = vi.spyOn(QueryClient.prototype, 'mount');
+    const unmount = vi.spyOn(QueryClient.prototype, 'unmount');
+    let current!: AbortSignal;
+    const duringRender: boolean[] = [];
+    function Probe({ owner }: { owner: string }) {
+      const scope = useLocalWorkbenchQueryScope(
+        undefined,
+        owner,
+        address.workspaceId,
+        identity.personId,
+        address.moduleId,
+        undefined,
+      );
+      if (current && current !== scope.signal)
+        duringRender.push(current.aborted);
+      current = scope.signal;
+      return null;
+    }
+    const render = (owner: string) =>
+      act(async () =>
+        root.render(
+          createElement(StrictMode, null, createElement(Probe, { owner })),
+        ),
+      );
+    try {
+      await render('a');
+      const previous = current;
+      expect(previous.aborted).toBe(false);
+      expect(mount).toHaveBeenCalledTimes(1);
+      expect(unmount).not.toHaveBeenCalled();
+      await render('b');
+      expect(duringRender).toEqual([false]);
+      expect(previous.aborted).toBe(true);
+      expect(current.aborted).toBe(false);
+      expect(mount).toHaveBeenCalledTimes(2);
+      expect(unmount).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      mount.mockRestore();
+      unmount.mockRestore();
+      vi.unstubAllGlobals();
+    }
+    expect(current.aborted).toBe(true);
+  });
+
   it('binds both mounted observers to the live client on denied → live → another document', async () => {
     const root = await mountQueryRoot();
     const auth = new AbortController();
@@ -985,6 +1039,10 @@ describe('workbench query authority', () => {
     const scopes = documents.map((doc) => doc.openScope(address, auth.signal));
     const denied = createDeniedWorkbenchQueryScope();
     let latest: unknown;
+    const refetch = vi.spyOn(QueryObserver.prototype, 'refetch');
+    const nextPage = vi.spyOn(InfiniteQueryObserver.prototype, 'fetchNextPage');
+    let actions!: () => Promise<unknown>;
+    const firstLoad = new Map<number, boolean[]>();
     const reads = vi.fn(async (id: number) => String(id));
     function Probe({ id }: { id: number }) {
       const scope = scopes[id] ?? denied;
@@ -1007,14 +1065,23 @@ describe('workbench query authority', () => {
         },
         scope,
       );
+      if (!firstLoad.has(id))
+        firstLoad.set(id, [detail.isFetching, list.isFetching]);
+      actions = () =>
+        Promise.all([detail.refetch(), list.refetch(), list.fetchNextPage()]);
       latest = [detail.data, list.data?.pages[0]];
       return null;
     }
     try {
       await act(async () => root.render(createElement(Probe, { id: -1 })));
+      await actions();
+      expect(firstLoad.get(-1)).toEqual([false, false]);
+      expect(refetch).not.toHaveBeenCalled();
+      expect(nextPage).not.toHaveBeenCalled();
       expect(reads).not.toHaveBeenCalled();
       for (const [id, scope] of scopes.entries()) {
         await act(async () => root.render(createElement(Probe, { id })));
+        expect(firstLoad.get(id)).toEqual([true, true]);
         expect(scope.getData('detail')).toBe(String(id));
         expect(scope.getData('list')).toEqual({
           pages: [String(id)],
@@ -1036,9 +1103,17 @@ describe('workbench query authority', () => {
         expect(latest).toEqual([undefined, undefined]);
       }
       expect(reads).toHaveBeenCalledTimes(4);
+      const beforeDenial = actions;
       await act(async () => scopes[1]!.denyLogin());
       expect(latest).toEqual([undefined, undefined]);
+      await beforeDenial();
+      await actions();
+      expect(refetch).not.toHaveBeenCalled();
+      expect(nextPage).not.toHaveBeenCalled();
+      expect(reads).toHaveBeenCalledTimes(4);
     } finally {
+      refetch.mockRestore();
+      nextPage.mockRestore();
       await act(async () => root.unmount());
       auth.abort();
       vi.unstubAllGlobals();

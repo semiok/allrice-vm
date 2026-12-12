@@ -1,7 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { type DEntryIdentity, type RequestContext } from '@allrice/contracts';
-import { DataAccessError, IdentityError } from '@allrice/database';
+import {
+  requireEmployeePanelsContext,
+  withEmployeePanelAccessLoss,
+} from './employee-panels-context';
+import {
+  DataAccessError,
+  EmployeeWorkspaceAccessLost,
+  IdentityError,
+  createEnterpriseMaterialsPort,
+} from '@allrice/database';
 import type * as Database from '@allrice/database';
 import { GET } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
 import { skillTestCatalog } from '../../test/employee-skills-host-data';
@@ -14,6 +23,7 @@ const ports = vi.hoisted(() => ({
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
+  createEnterpriseMaterialsPort: vi.fn(),
   requireEmployeePanelsAccess: ports.authorize,
   getEmployeeSkillCatalog: ports.catalog,
   readContentPrincipal: ports.principal,
@@ -70,6 +80,64 @@ beforeEach(() => {
   ports.authorize.mockReset().mockResolvedValue(identity);
   ports.catalog.mockReset().mockResolvedValue(catalog);
   ports.principal.mockReset().mockResolvedValue({ writable: true });
+});
+
+it('classifies commit-time panel losses using only the owner transaction', async () => {
+  const query = new URLSearchParams({
+    workspaceId: selection.workspaceId,
+    threadId: selection.threadId,
+  });
+  const scope = await requireEmployeePanelsContext(
+    new Request('https://allrice.test/panels?' + query),
+    selection.employeeInstanceId,
+    false,
+    undefined,
+    { recheck: 'caller' },
+  );
+  const check = vi.mocked(createEnterpriseMaterialsPort).mock.calls.at(-1)![0]
+    .requireCurrentAccess!;
+  const tx = {} as NonNullable<Parameters<typeof check>[2]>;
+  const signal = new AbortController().signal;
+  const header = (error: unknown) =>
+    withEmployeePanelAccessLoss(
+      new Response(null, { status: 403 }),
+      error,
+    ).headers.get('x-allrice-panel-access-loss');
+  for (const [cause, expected] of [
+    [new EmployeeWorkspaceAccessLost(), 'workspace'],
+    [new DataAccessError('authorization_denied'), 'employee'],
+    [new DataAccessError('not_found'), 'employee'],
+  ] as const) {
+    ports.authorize.mockRejectedValueOnce(cause);
+    const failure = await check(context, signal, tx).catch(
+      (error: unknown) => error,
+    );
+    expect(failure).toMatchObject({ code: cause.code });
+    expect(header(failure)).toBe(expected);
+    expect(ports.authorize).toHaveBeenLastCalledWith(context, selection, tx);
+  }
+  ports.authorize.mockResolvedValueOnce({ ...identity, employeeRevision: 2 });
+  await expect(check(context, signal, tx).catch(header)).resolves.toBe(
+    'employee',
+  );
+  expect(ports.authorize).toHaveBeenCalledTimes(5);
+  expect(ports.principal).not.toHaveBeenCalled();
+  ports.principal
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ writable: false });
+  await expect(scope.assertWriteCurrent(tx).catch(header)).resolves.toBe(
+    'workspace',
+  );
+  const readonly = await scope
+    .assertWriteCurrent(tx)
+    .catch((error: unknown) => error);
+  expect(readonly).toMatchObject({ code: 'authorization_denied' });
+  expect(header(readonly)).toBeNull();
+  expect(ports.principal.mock.calls).toEqual([
+    [context, tx],
+    [context, tx],
+  ]);
+  expect(ports.context).toHaveBeenCalledOnce();
 });
 
 it('reads only with the current 4.0 thread and rechecks that selection before exposing the catalog', async () => {

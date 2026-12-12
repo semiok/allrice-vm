@@ -37,6 +37,7 @@ import {
   getPendingDeliverableFavorites,
   useWorkbenchPanelQueryScope,
   WORKBENCH_FILES_RESOURCE,
+  PUBLICATION_OPTIONS_RESOURCE,
   WORKBENCH_FILE_DETAIL_RESOURCE,
 } from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
 import { createLauncherMount } from './fixtures/employee-settings/launcher-mount';
@@ -962,6 +963,176 @@ it('drops a successful deep link and Blob after a sibling HTTP 403 without abort
     expect(scope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, id)).toBeUndefined();
   } finally {
     downloaded.mockRestore();
+    await mount.dispose();
+    doc.dispose();
+  }
+});
+
+it.each([403, 404])(
+  'keeps a concurrent deep link and download live when only publication options return %i',
+  async (status) => {
+    const mount = await createLauncherMount();
+    const { scope, doc } = admitted();
+    const sample = createSyntheticPanelsData();
+    const file = sample.files.files[0]!;
+    attachPanelWindow(
+      'https://test.invalid/?workspaceId=' +
+        panelsWorkspace +
+        '&file=' +
+        file.objectId,
+    );
+    const delivery = Promise.withResolvers<void>();
+    const denied = Promise.withResolvers<Response>();
+    const fetch = vi.fn(() => denied.promise);
+    const click = vi.fn();
+    Object.assign(document, {
+      createElement: () => ({ click, remove: vi.fn() }),
+      body: { append: vi.fn() },
+    });
+    const deep = vi.fn(async () => {
+      await delivery.promise;
+      return sample.files;
+    });
+    const dataClient = createEmployeePanelDataClient({
+      ...createEmployeePanelsHttpClient(
+        {
+          workspaceId: panelsWorkspace,
+          employeeInstanceId: panelsEmployee,
+          threadId: uid(7),
+        },
+        { fetch },
+      ),
+      listDeliverables: async (input) =>
+        input.objectId ? deep() : sample.files,
+    });
+    const onOpen = vi.fn();
+    let download!: ReturnType<typeof useEmployeePanelDownload>;
+    function Probe() {
+      WorkbenchFilesPanel({
+        ...panelProps,
+        dataClient,
+        queryScope: scope,
+        ownerKey: 'files',
+        sessionId: uid(7),
+        refreshKey: '1',
+        onOpen,
+        onPublish: vi.fn(),
+        onUse: vi.fn(),
+      });
+      download = useEmployeePanelDownload(dataClient, 'files', true, {
+        queryScope: scope,
+      });
+      return null;
+    }
+    try {
+      await scope.setData(
+        PUBLICATION_OPTIONS_RESOURCE,
+        sample.options,
+        panelsWorkspace,
+        panelsViewer,
+      );
+      await scope.revalidateResource(PUBLICATION_OPTIONS_RESOURCE);
+      const revision = scope.denialRevision;
+      await mount.render(createElement(Probe));
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(deep).toHaveBeenCalledTimes(1);
+      const pending = download.download(async () => {
+        await delivery.promise;
+        return new Blob(['current']);
+      }, 'current.txt');
+      await act(async () => {
+        denied.resolve(
+          Response.json(
+            {},
+            { status, headers: { 'x-allrice-panel-access-loss': 'item' } },
+          ),
+        );
+        await vi.waitFor(() =>
+          expect(
+            scope.getData(
+              PUBLICATION_OPTIONS_RESOURCE,
+              panelsWorkspace,
+              panelsViewer,
+            ),
+          ).toBeUndefined(),
+        );
+      });
+      expect(scope.denialRevision).toBe(revision);
+      await act(async () => {
+        delivery.resolve();
+        await pending;
+      });
+      await settle();
+      expect(click).toHaveBeenCalledTimes(1);
+      expect(onOpen).toHaveBeenCalledWith(file);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      await mount.dispose();
+      doc.dispose();
+    }
+  },
+);
+
+it('keeps the pending star on native tab hide and commits without flashing an old value', async () => {
+  const mount = await createLauncherMount();
+  const { scope, doc } = admitted();
+  const file = makeFavoriteTestFile(uid(333), false);
+  const params = deliverablesQueryParams('all', '', '');
+  const catalog = {
+    pages: [
+      {
+        files: [file],
+        viewerId: panelsViewer,
+        quotableFileIds: [],
+        employees: [],
+        nextCursor: null,
+      },
+    ],
+    pageParams: [null],
+  };
+  const write = Promise.withResolvers<unknown>();
+  const favorite = vi.fn(() => write.promise);
+  const dataClient = createEmployeePanelDataClient({ favorite });
+  const star = () =>
+    scope.getData<typeof catalog>(WORKBENCH_FILES_RESOURCE, ...params)?.pages[0]
+      ?.files[0]?.favorite;
+  let value!: ReturnType<typeof useWorkbenchFileFavorite>;
+  function Probe({ active }: { active: boolean }) {
+    value = useWorkbenchFileFavorite({
+      ...panelProps,
+      active,
+      retainOnHide: true,
+      ownerKey: 'files',
+      dataClient,
+      queryScope: scope,
+    });
+    return null;
+  }
+  Object.assign(window, { dispatchEvent: vi.fn() });
+  try {
+    await scope.setData(WORKBENCH_FILES_RESOURCE, catalog, ...params);
+    await mount.render(createElement(Probe, { active: true }));
+    let pending!: Promise<void>;
+    await act(async () => {
+      pending = value.setFavorite(file.objectId, true, file);
+    });
+    await mount.render(createElement(Probe, { active: false }));
+    expect(star()).toBe(true);
+    expect(getPendingDeliverableFavorites(scope).size).toBe(1);
+    await act(async () => {
+      write.resolve({
+        viewerId: panelsViewer,
+        objectId: file.objectId,
+        favorite: true,
+      });
+      await pending;
+    });
+    await mount.render(createElement(Probe, { active: true }));
+    expect(star()).toBe(true);
+    expect(value.using).toBe('');
+    expect(getPendingDeliverableFavorites(scope).size).toBe(0);
+    expect(favorite).toHaveBeenCalledTimes(1);
+  } finally {
     await mount.dispose();
     doc.dispose();
   }

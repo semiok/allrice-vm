@@ -545,7 +545,9 @@ it.each([
           throw Error('identity precondition missed');
         },
       });
+      let transport!: AbortSignal;
       const view = boundPanel(f, async (input, init) => {
+        transport = init!.signal!;
         const request = new Request(
           new URL(String(input), 'https://test.invalid'),
           init,
@@ -565,6 +567,8 @@ it.each([
       });
       const { files, materials } = view();
       const scope = files.queryScope!;
+      files.onOpen(createSyntheticPanelsData().files.files[0]!);
+      expect(view().filePreview).toBeDefined();
       await scope.setData('deliverables', 'private');
       await materials.queryScope!.setData('enterprise-materials', 'sibling');
       const cause = await files
@@ -591,8 +595,21 @@ it.each([
       expect(materials.queryScope!.getData('enterprise-materials')).toBe(
         level === 'item' || !level ? 'sibling' : undefined,
       );
-      if (level === 'employee')
+      if (level === 'employee' || level === 'workspace') {
         expect(view().files.queryScope!.signal.aborted).toBe(true);
+        expect(view().materials.queryScope!.signal.aborted).toBe(true);
+        expect(view().filePreview).toBeUndefined();
+        expect(view().files.readOnly).toBe(true);
+        expect(view().dataAuthority).toBeUndefined();
+        expect(view().files.dataClient).not.toBe(files.dataClient);
+        expect(transport.aborted).toBe(true);
+        await expect(
+          files.dataClient!.listDeliverables(
+            { workspaceId },
+            new AbortController().signal,
+          ),
+        ).rejects.toThrow();
+      }
     } finally {
       f.close();
     }
@@ -641,6 +658,44 @@ it.each(['commit', 'revoke'] as const)(
     }
   },
 );
+
+it('retires a pending non-query favorite transport when a sibling read reports workspace loss', async () => {
+  const f = fixture({ withQueryHub: true });
+  const { objectId } = createSyntheticPanelsData().files.files[0]!;
+  let transport!: AbortSignal;
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  try {
+    const read = boundPanel(f, async (_, init) => {
+      if (init?.method === 'PUT') {
+        transport = init.signal!;
+        return held;
+      }
+      return new Response(null, {
+        status: 403,
+        headers: { 'x-allrice-panel-access-loss': 'workspace' },
+      });
+    });
+    const client = read().files.dataClient!;
+    const caller = new AbortController();
+    const pending = client.favorite(
+      { workspaceId, objectId, body: { favorite: true } },
+      caller.signal,
+    );
+    expect(transport.aborted).toBe(false);
+    await expect(
+      client.listDeliverables({ workspaceId }, caller.signal),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(caller.signal.aborted).toBe(false);
+    expect(transport.aborted).toBe(true);
+    release(Response.json({ objectId, viewerId: personId, favorite: true }));
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  } finally {
+    f.close();
+  }
+});
 
 it('routes dialog options HTTP 401 through the bound account owner and clears sibling data once', async () => {
   const f = fixture({ withQueryHub: true });

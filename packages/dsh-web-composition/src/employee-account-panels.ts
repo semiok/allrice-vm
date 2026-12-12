@@ -97,23 +97,24 @@ export function bindEmployeeAccountPanels(
     fileReading = undefined;
     fileKeys = undefined;
     fileUnread = null;
-    // The directory scopes are shared across employees. Retire this root's
-    // consumers and purge their projections without denying other employees.
+    // A new snapshot retires the bound HTTP port, including non-query writes.
+    const prior = snapshot;
+    snapshot = {
+      ...prior,
+      dataAuthority: undefined,
+      filePreview: undefined,
+      files: {
+        ...prior.files,
+        queryScope: createDeniedWorkbenchQueryScope(),
+      },
+      materials: {
+        ...prior.materials,
+        queryScope: createDeniedWorkbenchQueryScope(),
+      },
+    };
+    // Workspace loss already aborted both scopes. Employee loss must purge
+    // projections while keeping the workspace available to other employees.
     if (level === 'employee') {
-      const prior = snapshot;
-      snapshot = {
-        ...prior,
-        dataAuthority: undefined,
-        filePreview: undefined,
-        files: {
-          ...prior.files,
-          queryScope: createDeniedWorkbenchQueryScope(),
-        },
-        materials: {
-          ...prior.materials,
-          queryScope: createDeniedWorkbenchQueryScope(),
-        },
-      };
       prior.files.queryScope?.evictAll();
       prior.materials.queryScope?.evictAll();
     }
@@ -614,6 +615,7 @@ export function bindEmployeeAccountPanels(
       const view = current(nativeId);
       if (
         !view ||
+        !snapshot?.dataAuthority ||
         ctx
           .get?.('allriceWorkbenchQueries')
           ?.document.isDenied(view.root.target)

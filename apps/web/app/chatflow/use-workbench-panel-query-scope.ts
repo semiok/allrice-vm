@@ -1,12 +1,11 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
+import { useCallback, useSyncExternalStore } from 'react';
 import {
-  createWorkbenchQueryDocument,
+  useLocalWorkbenchQueryScope,
   useOptionalWorkbenchQueryScope,
   type WorkbenchInfiniteData,
   type WorkbenchKeyPart,
-  type WorkbenchQueryDocument,
   type WorkbenchQueryLru,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
@@ -44,20 +43,6 @@ export function materialsQueryParams(
   return [category, query, locatedSourceId ?? null];
 }
 
-let localDocSeq = 0;
-let clientSeq = 0;
-const clientIds = new WeakMap<object, number>();
-
-function clientIdentity(client: unknown): number {
-  if (!client || typeof client !== 'object') return 0;
-  let id = clientIds.get(client);
-  if (id === undefined) {
-    id = ++clientSeq;
-    clientIds.set(client, id);
-  }
-  return id;
-}
-
 /**
  * Resolves the admitted WorkbenchQueryScope (explicit prop or provider context),
  * or falls back to a strictly isolated local scope for standalone test mounts.
@@ -75,64 +60,14 @@ export function useWorkbenchPanelQueryScope(input: {
   const inherited = useOptionalWorkbenchQueryScope();
   const provided = input.queryScope ?? inherited ?? undefined;
 
-  const localKey = provided
-    ? ''
-    : JSON.stringify([
-        input.ownerKey,
-        input.workspaceId,
-        input.viewerId ?? '',
-        input.moduleId,
-        input.headers ?? null,
-        clientIdentity(input.dataClient),
-      ]);
-  const ownedRef = useRef<{
-    key: string;
-    doc: WorkbenchQueryDocument;
-    scope: WorkbenchQueryScope;
-  } | null>(null);
-
-  if (!provided && (!ownedRef.current || ownedRef.current.key !== localKey)) {
-    ownedRef.current?.doc.dispose();
-    const doc = createWorkbenchQueryDocument(
-      {
-        documentGeneration: `panel-local-${++localDocSeq}`,
-        organizationId: 'panel-local',
-        personId: input.viewerId?.trim() || 'panel-viewer',
-      },
-      new AbortController().signal,
-    );
-    const scope = doc.openWorkspaceScope(
-      {
-        workspaceId: input.workspaceId?.trim() || 'panel-workspace',
-        moduleId: input.moduleId,
-      },
-      doc.signal,
-    );
-    ownedRef.current = { key: localKey, doc, scope };
-  }
-
-  // StrictMode replays effects synchronously. Dispose only if this exact
-  // owner was not reclaimed. Login loss is terminal for the same local key.
-  const lease = useRef(0);
-  useEffect(() => {
-    const token = ++lease.current;
-    const current = ownedRef.current;
-    if (!current) return;
-    if (provided) {
-      current.doc.dispose();
-      ownedRef.current = null;
-      return;
-    }
-    return () =>
-      queueMicrotask(() => {
-        if (lease.current === token && ownedRef.current === current) {
-          current.doc.dispose();
-          ownedRef.current = null;
-        }
-      });
-  }, [provided, localKey]);
-
-  return provided ?? ownedRef.current!.scope;
+  return useLocalWorkbenchQueryScope(
+    provided,
+    provided ? '' : JSON.stringify([input.ownerKey, input.headers ?? null]),
+    input.workspaceId,
+    input.viewerId,
+    input.moduleId,
+    input.dataClient,
+  );
 }
 
 const previewLrus = new WeakMap<WorkbenchQueryScope, WorkbenchQueryLru>();

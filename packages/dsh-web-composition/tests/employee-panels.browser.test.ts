@@ -1036,6 +1036,21 @@ suite('installed native employee panels with synthetic business owner', () => {
           });
         else if (url.pathname.endsWith('/reference') && req.method() === 'POST')
           await route.fulfill({ json: { reference: selected } });
+        else if (
+          url.pathname.endsWith(
+            `/materials/revisions/${selected.revisionId}/preview`,
+          )
+        )
+          await route.fulfill({
+            json: {
+              kind: 'text',
+              text: 'KeepAlive',
+              mediaType: 'text/plain',
+              offset: 1,
+              lines: 1,
+              eof: true,
+            },
+          });
         else if (url.pathname.endsWith('/materials/options'))
           await route.fulfill({
             json: { viewerId: panelsViewer, options: data.options },
@@ -1132,6 +1147,75 @@ suite('installed native employee panels with synthetic business owner', () => {
       await page.screenshot({
         path: join(artifacts, `formal-reference-${width}.png`),
       });
+      if (width === 1440) {
+        // Drive an actual native tab change while a portal owns focus.
+        const dialog = page.getByRole('dialog', { name: '上传企业资料' });
+        const upload = body(page, 'materials').getByRole('button', {
+          name: '上传',
+          exact: true,
+        });
+        const hide = async () => {
+          await command('openFilesTab');
+          await body(page, 'files').waitFor({ state: 'visible' });
+          await dialog.waitFor({ state: 'hidden' });
+          await settle(page);
+        };
+        await upload.click();
+        await dialog.getByRole('textbox').fill('保留用途');
+        await dialog.getByLabel('选择文件', { exact: true }).setInputFiles({
+          name: '切换标签.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('KeepAlive'),
+        });
+        await hide();
+        await launch('materials');
+        await dialog.waitFor();
+        expect(await dialog.getByRole('textbox').inputValue()).toBe('保留用途');
+        await dialog.getByText('已选：切换标签.txt', { exact: true }).waitFor();
+        let uploads = 0,
+          receipts = 0;
+        let release!: () => void;
+        const gate = new Promise<void>((done) => {
+          release = done;
+        });
+        await page.route('**/materials/publications?*', async (route) => {
+          uploads++;
+          await gate;
+          await route.fulfill({
+            json: {
+              sourceId: selected.sourceId,
+              revisionId: selected.revisionId,
+            },
+          });
+        });
+        page.on('request', (request) => {
+          if (new URL(request.url()).pathname.includes('/write-receipts/'))
+            receipts++;
+        });
+        const pending = () =>
+          page.evaluate(() =>
+            Object.keys(sessionStorage).some((key) =>
+              key.startsWith('allrice:publication-receipts:v2:'),
+            ),
+          );
+        try {
+          await dialog
+            .getByRole('button', { name: '发布', exact: true })
+            .click();
+          await expect.poll(() => uploads).toBe(1);
+          expect(await pending()).toBe(true);
+          await hide();
+          expect(receipts).toBe(0);
+        } finally {
+          release();
+        }
+        await expect.poll(pending).toBe(false);
+        await launch('materials');
+        await settle(page);
+        expect(await dialog.count()).toBe(0);
+        expect(uploads).toBe(1);
+        expect(receipts).toBe(0);
+      }
       if (width === 390) {
         await page
           .getByRole('button', { name: '收起右侧边栏', exact: true })
@@ -2243,6 +2327,13 @@ suite('installed native employee panels with synthetic business owner', () => {
       .toBe(
         `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
       );
+    await command('coldFilesPrefetch');
+    await settle(page);
+    await command('denyWorkspace');
+    await page
+      .getByRole('status')
+      .and(page.getByText('无权访问', { exact: true }))
+      .waitFor({ state: 'visible' });
   });
 
   it('keeps visited right-drawer panels mounted while hidden without extra fetches, updates live header badges, and disposes on session switch (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {

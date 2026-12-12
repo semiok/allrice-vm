@@ -85,6 +85,7 @@ type Props = {
   options?: ReferencePublicationOptions;
   dataClient?: EmployeePanelDataClient;
   receiptScope?: ReferencePublicationScope;
+  active?: boolean;
   target: ReferencePublicationTarget;
   onClose: () => void;
   onSaved: (result: { sourceId: string; revisionId?: string }) => void;
@@ -380,6 +381,7 @@ function PublicationForm({
   workspaceId,
   viewerId,
   headers,
+  active = true,
   options: suppliedOptions,
   queryScope: providedScope,
   onAuthStatus,
@@ -426,7 +428,7 @@ function PublicationForm({
   const download = useEmployeePanelDownload(
     data,
     `${workspaceId}/${viewerId}`,
-    true,
+    active,
     { queryScope, onDenied },
   );
   const purposeLabelId = useId();
@@ -435,7 +437,7 @@ function PublicationForm({
     workspaceId,
     viewerId,
     headers,
-    active: true,
+    active,
     supplied: suppliedOptions,
     queryScope,
     onAuthStatus,
@@ -525,12 +527,13 @@ function PublicationForm({
     [checks, data, receiptKey, workspaceId, onDenied, queryScope],
   );
   useEffect(() => {
+    if (!active) return;
     for (const receipt of initialReceipts)
       void reconcile(receipt)?.then((result) => {
         if (alive.current && result?.outcome === 'recorded')
           refreshPublishedFiles();
       });
-  }, [initialReceipts, reconcile]);
+  }, [active, initialReceipts, reconcile]);
 
   const title = {
     file: '添加为企业资料',
@@ -578,6 +581,7 @@ function PublicationForm({
 
   async function save() {
     if (
+      !active ||
       queryScope.signal.aborted ||
       !permitted ||
       pending.current ||
@@ -771,11 +775,13 @@ function PublicationForm({
   }
 
   const shownError = error || download.error || available.error;
-  const { ignoreEscape } = useEmployeeDialogKeyboard(true);
+  const { ignoreEscape } = useEmployeeDialogKeyboard(active);
   const closeDialog = useCallback(() => {
     if (!pending.current) onClose();
   }, [onClose]);
-  const popup = useEmployeeDialogLayer(closeDialog, true);
+  const popup = useEmployeeDialogLayer(closeDialog, active);
+  // Hide the modal portal, retaining the draft, File and any issued write.
+  if (!active) return null;
   return (
     <Dialog
       open

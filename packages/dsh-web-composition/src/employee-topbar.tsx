@@ -142,12 +142,10 @@ export function nativeStartCorner(
   };
 }
 
-const SCROLL_TO_BOTTOM_SHOW_PX = 80;
-const SCROLL_TO_BOTTOM_HIDE_PX = 40;
 const SCROLL_TO_BOTTOM_GAP_PX = 12;
 const SCROLL_TO_BOTTOM_SIZE_PX = 36;
 const nativeTailAction =
-  'button[aria-label="回到底部"],button[aria-label="Back to bottom"]';
+  'div:has(> div > [data-chat-flow]) + div > button[type="button"][aria-label]:only-child';
 
 function bindMobileViewportSync(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
@@ -172,12 +170,13 @@ function bindMobileViewportSync(): () => void {
     }
     const visualHeight = vv.height;
     const layoutHeight = window.innerHeight;
-    if (
-      visualHeight > 0 &&
-      (layoutHeight - visualHeight > 1 || vv.offsetTop > 0)
-    ) {
+    const offset = Math.max(
+      0,
+      Math.min(vv.offsetTop, layoutHeight - visualHeight),
+    );
+    if (visualHeight > 0 && (layoutHeight - visualHeight > 1 || offset > 0)) {
       root.dataset.arViewportShrunk = '';
-      root.style.setProperty('--ar-viewport-top', `${vv.offsetTop}px`);
+      root.style.setProperty('--ar-viewport-top', `${offset}px`);
       root.style.setProperty('--ar-viewport-height', `${visualHeight}px`);
     } else {
       delete root.dataset.arViewportShrunk;
@@ -259,6 +258,7 @@ function createScrollToBottomController(): {
   };
   const listeners = new Set<() => void>();
   const owners: string[] = [];
+  let refreshOwner: (() => void) | undefined;
   let currentContent: HTMLElement | null = null;
   let currentScroller: HTMLElement | null = null;
   let currentSeat: HTMLElement | null = null;
@@ -284,12 +284,14 @@ function createScrollToBottomController(): {
     getSnapshot: () => snapshot,
     claimOwner(id) {
       owners.push(id);
+      refreshOwner?.();
       if (snapshot.ownerId !== owners[0]) {
         publish({ ...snapshot, ownerId: owners[0] ?? null });
       }
       return () => {
         const index = owners.indexOf(id);
         if (index >= 0) owners.splice(index, 1);
+        refreshOwner?.();
         const nextOwner = owners[0] ?? null;
         if (snapshot.ownerId !== nextOwner) {
           publish({ ...snapshot, ownerId: nextOwner });
@@ -315,12 +317,10 @@ function createScrollToBottomController(): {
       return () => {};
     }
 
-    let visible = false;
     let rafId: number | undefined;
     let resizeObserver: ResizeObserver | undefined;
 
     const hideButton = () => {
-      visible = false;
       publish({ ...snapshot, visible: false });
     };
 
@@ -328,9 +328,6 @@ function createScrollToBottomController(): {
       rafId = undefined;
       const active = findActiveConversation();
       if (!active) {
-        if (currentScroller) {
-          currentScroller.removeEventListener('scroll', scheduleUpdate);
-        }
         resizeObserver?.disconnect();
         currentContent = null;
         currentScroller = null;
@@ -344,18 +341,10 @@ function createScrollToBottomController(): {
         active.scroller !== currentScroller ||
         active.seat !== currentSeat
       ) {
-        if (currentScroller) {
-          currentScroller.removeEventListener('scroll', scheduleUpdate);
-        }
         resizeObserver?.disconnect();
         currentContent = active.content;
         currentScroller = active.scroller;
         currentSeat = active.seat;
-        // Reset hysteresis when switching to a different conversation scroller.
-        visible = false;
-        currentScroller.addEventListener('scroll', scheduleUpdate, {
-          passive: true,
-        });
         if (typeof ResizeObserver !== 'undefined') {
           resizeObserver = new ResizeObserver(scheduleUpdate);
           resizeObserver.observe(currentContent);
@@ -364,18 +353,8 @@ function createScrollToBottomController(): {
         }
       }
 
-      const distanceFromBottom =
-        currentScroller.scrollHeight -
-        currentScroller.scrollTop -
-        currentScroller.clientHeight;
-      if (visible) {
-        if (distanceFromBottom <= SCROLL_TO_BOTTOM_HIDE_PX) visible = false;
-      } else if (distanceFromBottom > SCROLL_TO_BOTTOM_SHOW_PX) {
-        visible = true;
-      }
-
-      if (!visible || !currentScroller.querySelector(nativeTailAction)) {
-        publish({ ...snapshot, visible: false });
+      if (!currentScroller.querySelector(nativeTailAction)) {
+        hideButton();
         return;
       }
 
@@ -411,27 +390,38 @@ function createScrollToBottomController(): {
       rafId = window.requestAnimationFrame(update);
     };
 
-    const anchorClass = mobileCss.scrollToBottomAnchor!;
-    const mutationObserver = new MutationObserver((records) => {
-      for (const record of records) {
-        const target = record.target;
-        if (
-          target instanceof Element &&
-          (target.classList.contains(anchorClass) ||
-            target.closest(`.${anchorClass}`) !== null)
-        ) {
-          continue;
-        }
-        scheduleUpdate();
-        return;
+    // Watch the conversation shell, not streamed rows or the document.
+    // rc.2 places its tail action in the slot immediately after the flow root.
+    const mutationObserver = new MutationObserver(() => bindConversations());
+    const bindConversations = () => {
+      mutationObserver.disconnect();
+      for (const content of document.querySelectorAll(
+        '[data-conversation-content]',
+      )) {
+        if (content.parentElement)
+          mutationObserver.observe(content.parentElement, { childList: true });
+        mutationObserver.observe(content, {
+          attributes: true,
+          attributeFilter: ['data-content-phase', 'data-conversation-session'],
+          childList: true,
+        });
+        const scroller = content.querySelector(
+          ':scope > [data-conversation-scroll]',
+        );
+        if (!scroller) continue;
+        const flow = scroller.querySelector('[data-chat-flow]');
+        // During initial mount the frame can arrive after the native slot.
+        const frame = flow?.parentElement?.parentElement?.parentElement;
+        mutationObserver.observe(scroller, {
+          childList: true,
+          subtree: !frame,
+        });
+        if (frame) mutationObserver.observe(frame, { childList: true });
       }
-    });
-    mutationObserver.observe(document.body, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['data-content-phase', 'hidden', 'style', 'class'],
-    });
+      scheduleUpdate();
+    };
+    refreshOwner = bindConversations;
+    bindConversations();
 
     window.addEventListener('resize', scheduleUpdate);
     window.visualViewport?.addEventListener('resize', scheduleUpdate);
@@ -442,7 +432,7 @@ function createScrollToBottomController(): {
       if (rafId !== undefined) window.cancelAnimationFrame(rafId);
       mutationObserver.disconnect();
       resizeObserver?.disconnect();
-      currentScroller?.removeEventListener('scroll', scheduleUpdate);
+      refreshOwner = undefined;
       currentContent = null;
       currentScroller = null;
       currentSeat = null;

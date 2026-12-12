@@ -10,6 +10,7 @@ import {
   BrandContentError,
   DataAccessError,
   EmployeeInstanceError,
+  EmployeeWorkspaceAccessLost,
   getDatabase,
   IdentityError,
   ReferenceLibraryError,
@@ -107,6 +108,8 @@ export async function qualifyEmployeePanel<T>(
     return await read();
   } catch (error) {
     if (error instanceof EmployeePanelAccessLost) throw error;
+    if (error instanceof EmployeeWorkspaceAccessLost)
+      throw new EmployeePanelAccessLost('workspace');
     if (
       (error instanceof DataAccessError &&
         (error.code === 'authorization_denied' ||
@@ -222,8 +225,10 @@ export async function requireEmployeePanelsContext(
     tx: NonNullable<Parameters<typeof readContentPrincipal>[1]>,
   ) {
     assertPortalCredential();
-    if (!(await readContentPrincipal(context, tx))?.writable)
-      throw new DataAccessError('authorization_denied');
+    const principal = await readContentPrincipal(context, tx);
+    if (!principal) throw new EmployeePanelAccessLost('workspace');
+    // A read-only member still has access to the workspace and its files.
+    if (!principal.writable) throw new DataAccessError('authorization_denied');
     assertPortalCredential();
   }
   async function current(candidate: RequestContext, signal: AbortSignal) {
@@ -272,13 +277,24 @@ export async function requireEmployeePanelsContext(
     if (transaction) {
       // At the storage finalizer, the qualification and its writers must
       // share the same database transaction and hold the same rows.
-      const next = await dependencies.authorize(
-        candidate,
-        selection,
-        transaction,
-      );
+      const next = await dependencies
+        .authorize(candidate, selection, transaction)
+        .catch((cause: unknown) => {
+          // The locked principal read already established the denial boundary.
+          // Do not acquire another connection or re-read it after a failure.
+          if (cause instanceof EmployeePanelAccessLost) throw cause;
+          if (cause instanceof EmployeeWorkspaceAccessLost)
+            throw new EmployeePanelAccessLost('workspace');
+          if (
+            cause instanceof DataAccessError &&
+            (cause.code === 'authorization_denied' ||
+              cause.code === 'not_found')
+          )
+            throw new EmployeePanelAccessLost('employee', cause.code);
+          throw cause;
+        });
       if (!sameDEntryIdentity(identity, next))
-        throw new DataAccessError('authorization_denied');
+        throw new EmployeePanelAccessLost('employee');
       signal.throwIfAborted();
       return;
     }
