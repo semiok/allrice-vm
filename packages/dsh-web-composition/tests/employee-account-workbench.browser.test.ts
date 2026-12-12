@@ -4826,9 +4826,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .click();
             await dialog.waitFor({ state: 'hidden' });
           }
-          async function holdBrandPanelOpening(employeeId: string) {
-            // Returning to chat can retain the active stream. Invalidate this
-            // employee's cached lease so the opening needs a fresh handshake.
+          async function invalidateBrandPanelLease(employeeId: string) {
+            // Returning to chat can retain the active stream. Invalidate its
+            // lease before the user starts navigation for a fresh handshake.
             await page.evaluate(
               (topic) => window.dispatchEvent(new Event(topic)),
               employeePluginGrantChanged({
@@ -4838,6 +4838,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 employeeInstanceId: employeeId,
               }),
             );
+          }
+          async function holdBrandPanelOpening(employeeId: string) {
             const requested = Promise.withResolvers<void>();
             const release = Promise.withResolvers<void>();
             const events = (url: URL) =>
@@ -7692,6 +7694,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ] as const) {
                 await waitForFocusedRoot(directory.roots[0]!);
                 await unloadBrandThread();
+                const holdOpeningStream =
+                  invalidate === 'restore-success' ||
+                  invalidate === 'close-opening-panel' ||
+                  invalidate === 'deny-restoration';
+                if (holdOpeningStream)
+                  await invalidateBrandPanelLease(pendingB.employeeInstanceId);
                 const browserRevision = directory.revision;
                 const selectedOnHost = Promise.withResolvers<number>();
                 const returnsDuringMonth =
@@ -7745,10 +7753,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ).toBe(200);
                   await detail.waitFor({ state: 'hidden' });
                   const panelWasOpening =
-                    invalidate === 'restore-success' ||
-                    invalidate === 'close-opening-panel' ||
-                    invalidate === 'deny-restoration' ||
-                    returnsDuringMonth;
+                    holdOpeningStream || returnsDuringMonth;
                   const rejectedBeforeCommit =
                     invalidate === 'deny-before-commit' ||
                     invalidate === 'deny-after-navigation-start' ||
@@ -8464,6 +8469,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   pendingB.threadId,
                   bootstrapBrand,
                 );
+                await invalidateBrandPanelLease(pendingB.employeeInstanceId);
                 const openingPanel = await holdBrandPanelOpening(
                   pendingB.employeeInstanceId,
                 );
@@ -8614,6 +8620,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const historyB = await delayHostSelection(pendingB.threadId);
                 const dispatchedBrand = Promise.withResolvers<number>();
                 const lateBrand = Promise.withResolvers<void>();
+                await invalidateBrandPanelLease(pendingB.employeeInstanceId);
                 const openingPanel = await holdBrandPanelOpening(
                   pendingB.employeeInstanceId,
                 );
@@ -8819,6 +8826,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
+              await invalidateBrandPanelLease(pendingB.employeeInstanceId);
               const stableOpening = await holdBrandPanelOpening(
                 pendingB.employeeInstanceId,
               );
@@ -11216,6 +11224,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               history.pushState(null, '', destination);
               window.dispatchEvent(new PopStateEvent('popstate'));
             }, url);
+          await invalidateBrandPanelLease(pendingB.employeeInstanceId);
           await openDetails('数据分析');
           const panel = await holdBrandPanelOpening(
             pendingB.employeeInstanceId,
