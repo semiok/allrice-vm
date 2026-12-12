@@ -11,7 +11,7 @@ import {
   resolveDEntryIdentity,
 } from '@allrice/database';
 
-function denyArchivedEmployee(error: unknown): never {
+export function denyArchivedEmployee(error: unknown): never {
   if (
     error instanceof EmployeeInstanceError &&
     error.code === 'instance_archived'

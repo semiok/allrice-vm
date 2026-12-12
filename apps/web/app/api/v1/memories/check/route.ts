@@ -2,7 +2,10 @@ import { sameOriginBrowserWrite } from '../../../../../lib/identity/request-orig
 import { DataAccessError } from '@allrice/database';
 import { getRequestContext } from '../../../../../lib/identity/session';
 import { storageErrorResponse } from '../../../../../lib/storage/responses';
-import { personalEmployeeMemory } from '../../../../../lib/memory/employee-memory-personal-source';
+import {
+  denyArchivedEmployee,
+  personalEmployeeMemory,
+} from '../../../../../lib/memory/employee-memory-personal-source';
 export const runtime = 'nodejs';
 export async function POST(request: Request) {
   try {
@@ -19,11 +22,9 @@ export async function POST(request: Request) {
       (expectedViewer && expectedViewer !== context.actor.id)
     )
       throw new DataAccessError('authentication_required');
-    const result = await personalEmployeeMemory.checkReceipt(
-      context,
-      await request.json(),
-      request.signal,
-    );
+    const result = await personalEmployeeMemory
+      .checkReceipt(context, await request.json(), request.signal)
+      .catch(denyArchivedEmployee);
     return Response.json(result, {
       headers: { 'cache-control': 'private, no-store' },
     });
