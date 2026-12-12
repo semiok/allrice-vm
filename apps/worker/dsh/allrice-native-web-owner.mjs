@@ -1802,14 +1802,107 @@ export function observeScienceProxyCalls(
     if (active.aborted) {
       throw new Error('Materials Project proxy request aborted');
     }
+    const ALLOWED_QUERY_KEYS = new Set([
+      'materialIds',
+      'formula',
+      'elements',
+      'fields',
+      'limit',
+    ]);
+    const MATERIAL_ID_PATTERN = /^mp-\d{1,10}$/;
+    const ELEMENT_PATTERN = /^[A-Z][a-z]?$/;
+    const FIELD_PATTERN = /^[a-z0-9_]{1,64}$/;
+    const FORMULA_PATTERN = /^[A-Za-z0-9().,\-\s]{1,80}$/;
+    const normalizedQuery = Object.create(null);
+    if (query !== undefined) {
+      if (!query || typeof query !== 'object' || Array.isArray(query)) {
+        throw new Error(
+          'Invalid Materials Project query: expected an object with optional selectors (materialIds, formula, elements, fields, limit).',
+        );
+      }
+      for (const key of Object.getOwnPropertyNames(query)) {
+        if (!ALLOWED_QUERY_KEYS.has(key)) {
+          throw new Error(
+            `Invalid Materials Project query parameter "${key}". Allowed parameters: endpoint, materialIds, formula, elements, fields, limit.`,
+          );
+        }
+        const value = query[key];
+        if (value === undefined) continue;
+        if (key === 'materialIds' || key === 'elements' || key === 'fields') {
+          if (value === null || (Array.isArray(value) && value.length === 0)) {
+            continue;
+          }
+          const maxItems =
+            key === 'materialIds' ? 20 : key === 'elements' ? 8 : 25;
+          const pattern =
+            key === 'materialIds'
+              ? MATERIAL_ID_PATTERN
+              : key === 'elements'
+                ? ELEMENT_PATTERN
+                : FIELD_PATTERN;
+          const hint =
+            key === 'materialIds'
+              ? 'IDs matching /^mp-\\d{1,10}$/ (e.g. "mp-149")'
+              : key === 'elements'
+                ? 'element symbols matching /^[A-Z][a-z]?$/ (e.g. "Si", "Li", "O")'
+                : 'snake_case field names matching /^[a-z0-9_]{1,64}$/ (e.g. "band_gap")';
+          if (
+            !Array.isArray(value) ||
+            value.length > maxItems ||
+            value.some(
+              (item) => typeof item !== 'string' || !pattern.test(item),
+            )
+          ) {
+            throw new Error(
+              `Invalid Materials Project query parameter "${key}": expected 1 to ${maxItems} ${hint}.`,
+            );
+          }
+          normalizedQuery[key] = value;
+          continue;
+        }
+        if (key === 'formula') {
+          if (
+            value === null ||
+            (typeof value === 'string' && value.trim().length === 0)
+          ) {
+            continue;
+          }
+          if (typeof value !== 'string' || !FORMULA_PATTERN.test(value)) {
+            throw new Error(
+              'Invalid Materials Project query parameter "formula": expected 1 to 80 ASCII formula characters matching /^[A-Za-z0-9().,\\-\\s]{1,80}$/ (e.g. "Si", "LiFePO4").',
+            );
+          }
+          normalizedQuery[key] = value;
+          continue;
+        }
+        if (key === 'limit') {
+          if (value === null) continue;
+          if (!Number.isSafeInteger(value) || value < 1 || value > 50) {
+            throw new Error(
+              'Invalid Materials Project query parameter "limit": expected an integer between 1 and 50.',
+            );
+          }
+          normalizedQuery[key] = value;
+        }
+      }
+    }
+    if (
+      !normalizedQuery.materialIds &&
+      !normalizedQuery.formula &&
+      !normalizedQuery.elements
+    ) {
+      throw new Error(
+        'Invalid Materials Project query: provide at least one non-empty selector (materialIds, formula, or elements).',
+      );
+    }
     const ticket = randomUUID();
-    const body = JSON.stringify({
+    const wirePayload = Object.assign(Object.create(null), normalizedQuery, {
       adapterId,
       sessionId,
       ticket,
       endpoint,
-      ...query,
     });
+    const body = JSON.stringify(wirePayload);
     if (body.includes(capability)) {
       throw new Error('Materials Project query contains a host credential');
     }
@@ -1891,7 +1984,7 @@ export function observeScienceProxyCalls(
     disposeTool = scope.tools.register({
       name: 'materials_project_query',
       description:
-        'Query the host-proxied Materials Project API without exposing MP_API_KEY in the sandbox. When MP_API_KEY is unconfigured, returns offline COD/OQMD/Alexandria fallback guidance.',
+        'Query the host-proxied Materials Project API without exposing MP_API_KEY in the sandbox. Provide at least one non-empty selector (materialIds, formula, or elements); empty optional arrays/strings are omitted. When MP_API_KEY is unconfigured, returns offline COD/OQMD/Alexandria fallback guidance.',
       timeoutMs: 15_000,
       parameters: {
         type: 'object',
@@ -1904,18 +1997,22 @@ export function observeScienceProxyCalls(
           },
           materialIds: {
             type: 'array',
-            items: { type: 'string' },
+            items: { type: 'string', pattern: '^mp-\\d{1,10}$' },
             maxItems: 20,
           },
-          formula: { type: 'string', maxLength: 64 },
+          formula: {
+            type: 'string',
+            maxLength: 80,
+            pattern: '^[A-Za-z0-9().,\\-\\s]{1,80}$',
+          },
           elements: {
             type: 'array',
-            items: { type: 'string' },
+            items: { type: 'string', pattern: '^[A-Z][a-z]?$' },
             maxItems: 8,
           },
           fields: {
             type: 'array',
-            items: { type: 'string' },
+            items: { type: 'string', pattern: '^[a-z0-9_]{1,64}$' },
             maxItems: 25,
           },
           limit: { type: 'integer', minimum: 1, maximum: 50 },

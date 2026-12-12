@@ -9,11 +9,13 @@ import {
   getDatabase,
   readDEntryWorkflowSkills,
   readActiveOfficialSkills,
+  readEmployeeMaterialsSciencePackState,
   readOfficialSkillBody,
   requireCurrentWorkspaceWriteAuthority,
   requireDEntryNativeIdentity,
   skillBytesChecksum,
   subscribeDEntrySkillChanges,
+  withQueuedDatabaseRead,
 } from '@allrice/database';
 import {
   PRINCIPAL_SKILL_FRAME_MAX_BYTES,
@@ -23,6 +25,7 @@ import {
   type PrincipalSkillSummary,
 } from '@allrice/d-entry-principal/types';
 import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
+import { readMaterialsSciencePackSkills } from '../science/industry-pack-skills.js';
 
 const unavailable = { kind: 'unavailable' } as const;
 type Skill = PrincipalSkillSummary & {
@@ -182,6 +185,32 @@ export function nativeWebSkillSource(
     }
   }
   async function readAll(signal: AbortSignal, name?: string) {
+    let industrySkills: readonly Skill[] = [];
+    const industryNames = new Set<string>();
+    if (account) {
+      signal.throwIfAborted();
+      const packState = await withQueuedDatabaseRead(signal, () =>
+        readEmployeeMaterialsSciencePackState(
+          {
+            organizationId: identity.organizationId,
+            workspaceId: identity.workspaceId,
+            ownerId: identity.personId,
+            employeeInstanceId: identity.employeeInstanceId,
+          },
+          undefined,
+          false,
+          signal,
+        ),
+      );
+      signal.throwIfAborted();
+      if (packState.enabled) {
+        const verified = await readMaterialsSciencePackSkills(signal);
+        for (const entry of verified) industryNames.add(entry.name);
+        industrySkills = name
+          ? verified.filter((entry) => entry.name === name)
+          : verified;
+      }
+    }
     const selected = account
       ? await readActiveOfficialSkills(
           context,
@@ -192,11 +221,18 @@ export function nativeWebSkillSource(
         )
       : undefined;
     const official =
-      selected?.skills.filter(({ source }) => !name || source.name === name) ??
-      [];
+      selected?.skills.filter(
+        ({ source }) =>
+          !industryNames.has(source.name) && (!name || source.name === name),
+      ) ?? [];
     const found: Skill[] = (await platform(signal, name)).filter(
-      (entry) => !selected?.managedNames.has(entry.name),
+      (entry) =>
+        !selected?.managedNames.has(entry.name) &&
+        !industryNames.has(entry.name),
     );
+    if (industrySkills.length > 0) {
+      found.push(...industrySkills);
+    }
     if (selected) {
       found.push(
         ...official.map(({ source, revision }) => ({
@@ -221,6 +257,7 @@ export function nativeWebSkillSource(
       const { definition, manifest, employeeAuthored } =
         await personal.readPackage(pin, signal);
       if (
+        industryNames.has(definition.name) ||
         (manifest?.resources.length && !(account && employeeAuthored)) ||
         (!definition.invocation.userInvocable &&
           !definition.invocation.modelInvocable) ||
@@ -248,7 +285,11 @@ export function nativeWebSkillSource(
       Buffer.byteLength('{"kind":"catalog","entries":[]}') +
       found.reduce((total, entry) => total + encodedSize(entry), 0);
     for (const workflow of workflows) {
-      if (!workflow.userInvocable && !workflow.modelInvocable) continue;
+      if (
+        industryNames.has(workflow.name) ||
+        (!workflow.userInvocable && !workflow.modelInvocable)
+      )
+        continue;
       bytes += encodedSize(workflow);
       if (bytes > PRINCIPAL_SKILL_FRAME_MAX_BYTES) break;
       found.push(workflow);

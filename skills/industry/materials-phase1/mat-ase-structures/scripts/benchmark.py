@@ -143,7 +143,7 @@ def write_bundle(out_dir: Path, payload: dict[str, bytes], env_lock: dict, recei
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--refdata", type=Path, default=Path("/opt/refdata/materials-crystals"))
+    parser.add_argument("--refdata", type=Path, default=Path("/opt/refdata/materials-reference"))
     args = parser.parse_args()
     out_dir: Path = args.output
     out_dir.mkdir(parents=True, exist_ok=True)

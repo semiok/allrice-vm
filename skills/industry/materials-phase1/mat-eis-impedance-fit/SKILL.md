@@ -27,7 +27,7 @@ metadata:
 ## AllRice 运行环境与资源适配
 
 - **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-eis/bin/python`（预装 `impedance.py 1.7.1`、`scipy`、`numpy`、`pandas`、`matplotlib`）。
+  - 4.2 正式挂载点：`/opt/science/materials-phase1-native/electrochemical-impedance/bin/python`（预装 `impedance.py 1.7.1`、`scipy`、`numpy`、`pandas`、`matplotlib`）。
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-phase1-native-verified-arm64-20261201/electrochemical-impedance/bin/python`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-eis-example`（`impedance.py` 固定 66 点公开验收谱 `exampleData.csv`）及用户受权上传的实验 CSV/BioLogic/Gamry 导出表（Excel 导出先经 `pandas/openpyxl` 清洗为标准三列 CSV）。
@@ -52,4 +52,4 @@ metadata:
 - **固定提交 SHA**：`d4fd2abe8e9a990847d168e73794633f0ad65aeb`
 - **上游文件**：`src/materials_skills/skills/impedance/SKILL.md`（SHA-256: `22dddb3fd7aa3b46be4c4118c749399361de02bdb4243354541813d6430bc42f`）
 - **许可证**：`MIT`（上游 `pyproject.toml` 声明 `license = "MIT"`，详见随包 [原版许可与声明](references/LICENSE.upstream.txt) 与 [上游原文](references/upstream.md)）
-- **AllRice 适配修改说明**：将描述压缩至 500 字符以内以符合 DSH/AllRice 合同，清理非标准 frontmatter 字段；保留 Lin-KK 检验、复数联合拟合、模量加权、`ignoreBelowX` 符号审查与 Python 3.12 `linKK` 已知缺陷排错说明；补充 `/opt/science/materials-eis`、`/opt/refdata/materials-eis-example` 路径、4G/8G 档位及 `research-characterization-bundle` 交付契约。
+- **AllRice 适配修改说明**：将描述压缩至 500 字符以内以符合 DSH/AllRice 合同，清理非标准 frontmatter 字段；保留 Lin-KK 检验、复数联合拟合、模量加权、`ignoreBelowX` 符号审查与 Python 3.12 `linKK` 已知缺陷排错说明；补充 `/opt/science/materials-phase1-native`、`/opt/refdata/materials-eis-example` 路径、4G/8G 档位及 `research-characterization-bundle` 交付契约。

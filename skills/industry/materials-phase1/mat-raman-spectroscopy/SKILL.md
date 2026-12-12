@@ -26,7 +26,7 @@ metadata:
 ## AllRice 运行环境与资源适配
 
 - **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-spectra/bin/python`（预装 `scipy`、`lmfit >= 1.3`、`pybaselines >= 1.2`、`numpy`、`matplotlib`）。
+  - 4.2 正式挂载点：`/opt/science/materials-characterization-env/spectra/bin/python`（预装 `scipy`、`lmfit >= 1.3`、`pybaselines >= 1.2`、`numpy`、`matplotlib`）。
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/spectra/bin/python`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-raman-sers`（Zenodo 3572359 跨实验室 SERS 3,516 条实测谱）与 `/opt/refdata/materials-characterization`（合成硅拉曼标准夹具）。
@@ -52,4 +52,4 @@ metadata:
 - **固定提交 SHA**：`ac652c4de983c8fe74c8e6f191e492ad6acf53d9`
 - **上游文件**：`spectroscopy/SKILL.md`（SHA-256: `ef14af9017e58a4359115d01a86dd18fab21ce455c2ba63e409f2d3d04420f9e`）与 `spectroscopy/references/raman.md`（SHA-256: `b9e1812cab93cb406c957c34c0fc1eaf2c65fd5bb01a7e75b88f7dfdabed92f1`）
 - **许可证**：`MIT`（详见随包 [原版许可](references/LICENSE.upstream.txt)、[通用光谱上游](references/upstream.md) 与 [拉曼专条上游](references/upstream-raman.md)）
-- **AllRice 适配修改说明**：移除 Claude `allowed-tools` 声明与跨技术未打包引用；融合拉曼宇宙射线检出、AsLS 参数敏感度检查与硅标样窗口校准规则；绑定 `/opt/science/materials-spectra` 与 `/opt/refdata/materials-raman-sers` 只读盘、4G/8G 档位及 `research-characterization-bundle` 交付契约。
+- **AllRice 适配修改说明**：移除 Claude `allowed-tools` 声明与跨技术未打包引用；融合拉曼宇宙射线检出、AsLS 参数敏感度检查与硅标样窗口校准规则；绑定 `/opt/science/materials-characterization-env` 与 `/opt/refdata/materials-raman-sers` 只读盘、4G/8G 档位及 `research-characterization-bundle` 交付契约。

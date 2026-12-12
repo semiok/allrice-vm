@@ -206,7 +206,7 @@ function withoutHumanAccountTools(
 }
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v18';
+  'account-employee-tool-prompt-v19';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 export const accountScienceProxyProof = 'account-managed-science-proxy-v1';
 
@@ -2627,6 +2627,8 @@ export function installAccountEmployeeToolGuard(
         shell ||
         access.ant ||
         exec.name === 'web_search' ||
+        exec.name === 'materials_project_query' ||
+        exec.name === 'present' ||
         vocational ||
         epoch !== undefined;
       const read = observed

@@ -14,7 +14,9 @@ import {
   createAccountEmployeeToolRegistry,
   createAccountVocationalTools,
   loadAccountEmployeeToolModules,
+  requiresRootAgent,
 } from './registry.js';
+import { installAccountEmployeeToolGuard } from '../account-employee-tool-guard.js';
 
 it('releases exact native memory registrations and admits new definitions on hot remount', async () => {
   const ctx = new Context();
@@ -325,5 +327,170 @@ it('does not load or mount withheld ask_user_question or exit_plan_mode packages
     expect(ask).not.toHaveBeenCalled();
   } finally {
     await ctx.fiber.dispose();
+  }
+});
+
+it('strips dsh-tool-present from standard/nested presets, mounts and admits present for root agents, and isolates subagents and non-science accounts', async () => {
+  const standard = composeEntries(nativeWebBundlePatches()).find(
+    ({ id, name }) =>
+      id === 'preset-standard' && name === '@deepseek-ai/dsh-agent-preset',
+  );
+  const rawPlugins = standard?.config?.plugins as
+    PresetDefinition['plugins'] | undefined;
+  expect(rawPlugins).toBeDefined();
+  expect(collectPluginNames(rawPlugins!)).toContain(
+    '@deepseek-ai/dsh-tool-present',
+  );
+
+  // Preset filtering removes dsh-tool-present (top-level and nested) so presets cannot double-mount it.
+  expect(
+    collectPluginNames(accountEmployeePresetTools(rawPlugins!)),
+  ).not.toContain('@deepseek-ai/dsh-tool-present');
+  const nestedFiltered = accountEmployeePresetTools([
+    {
+      name: 'cordis:group',
+      group: true,
+      config: [
+        { name: '@deepseek-ai/dsh-tool-present', config: { maxFiles: 4 } },
+        { name: '@deepseek-ai/dsh-time-context' },
+      ],
+    } as PresetDefinition['plugins'][number],
+  ]);
+  expect(collectPluginNames(nestedFiltered)).not.toContain(
+    '@deepseek-ai/dsh-tool-present',
+  );
+  expect(collectPluginNames(nestedFiltered)).toContain(
+    '@deepseek-ai/dsh-time-context',
+  );
+
+  // present requires root agent (never exposed to delegated subagents).
+  expect(requiresRootAgent('present')).toBe(true);
+
+  const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+  expect([...modules.tools.keys()]).toContain('@deepseek-ai/dsh-tool-present');
+
+  // Verify mounting top-level and nested cordis:group present plugin, plus root vs subagent guard isolation.
+  for (const nested of [false, true]) {
+    const ctx = new Context();
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(SkillRegistry, {});
+    ctx.provide('userQuestions', {
+      ask: vi.fn(),
+    } as unknown as Context['userQuestions']);
+    ctx.provide('agents', {} as Context['agents']);
+    ctx.provide('shellEnv', { collect: () => ({}) });
+    ctx.provide('workingDirectory', {
+      ensure: async () => '/work',
+    } as unknown as Context['workingDirectory']);
+    ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'read-only' }) });
+    ctx.provide('fs', {
+      lstat: async () => undefined,
+      resolve: async (p: string) => p,
+      stat: async () => undefined,
+      processPath: (p: string) => p,
+    } as unknown as Context['fs']);
+    ctx.provide('shell', {
+      sandboxMode: 'workspace-write',
+      resolve: () => {
+        throw Error('unused');
+      },
+      execute: async () => {
+        throw Error('unused');
+      },
+    } as unknown as Context['shell']);
+    try {
+      const registry = createAccountEmployeeToolRegistry(ctx);
+      const rootAgent = {
+        id: 'root-session-1',
+        session: {
+          id: 'root-session-1',
+          header: {},
+          requestHeader: () => undefined,
+        },
+      } as unknown as Agent;
+      const childAgent = {
+        id: 'child-session-1',
+        session: {
+          id: 'child-session-1',
+          header: { parentSession: 'root-session-1' },
+          requestHeader: () => undefined,
+        },
+      } as unknown as Agent;
+      installAccountEmployeeToolGuard(ctx, {
+        admitted: () => registry.admitted,
+        delegationDepthOf: (agent) => (agent === childAgent ? 1 : 0),
+        readCurrent: async () => {
+          throw Error('unused');
+        },
+        current: {} as never,
+        lifetime: new AbortController().signal,
+        writes: {
+          register: async () => {},
+          finish: async () => {},
+        },
+      });
+      const plugins: PresetDefinition['plugins'] = [
+        { name: '@deepseek-ai/dsh-tool-bash' },
+        {
+          name: '@deepseek-ai/dsh-tool-todo',
+          config: { allowParallelInProgress: true },
+        },
+        { name: '@deepseek-ai/dsh-tool-skill' },
+        { name: '@deepseek-ai/dsh-tool-schedule' },
+        nested
+          ? ({
+              name: 'cordis:group',
+              group: true,
+              config: [
+                {
+                  name: '@deepseek-ai/dsh-tool-present',
+                  config: { maxFiles: 4 },
+                },
+              ],
+            } as PresetDefinition['plugins'][number])
+          : { name: '@deepseek-ai/dsh-tool-present' },
+      ];
+      await registry.mountTools({
+        modules,
+        plugins,
+        subagents: false,
+      });
+      expect(ctx.tools.get('present')).toBeDefined();
+      expect(registry.admitted.get('present')).toBe(ctx.tools.get('present'));
+      // Non-science accounts get `present` without leaking science proxy tools.
+      expect(registry.hasScienceProxy()).toBe(false);
+      expect(registry.admitted.has('materials_project_query')).toBe(false);
+
+      // Root agent sees `present` in systemPrompt; delegated subagent does NOT.
+      const rootPrompt = await ctx.systemPrompt.assemble({
+        scope: rootAgent,
+        agent: rootAgent,
+      });
+      expect(rootPrompt.tools.map(({ name }) => name)).toContain('present');
+      const childPrompt = await ctx.systemPrompt.assemble({
+        scope: childAgent,
+        agent: childAgent,
+      });
+      expect(childPrompt.tools.map(({ name }) => name)).not.toContain(
+        'present',
+      );
+
+      // Subagent calling `present` directly is blocked by tool guard.
+      const childExec = await ctx.tools.execute({
+        name: 'present',
+        arguments: { files: [{ path: 'report.md' }] },
+        callId: 'subagent-present-call' as never,
+        agent: childAgent,
+        signal: new AbortController().signal,
+      });
+      expect(childExec.isError).toBe(true);
+      expect(
+        JSON.stringify(childExec.isError ? childExec.error : ''),
+      ).toContain('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+    } finally {
+      await ctx.fiber.dispose();
+    }
   }
 });

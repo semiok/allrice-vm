@@ -29,9 +29,10 @@ metadata:
 
 - **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/science/chem-mlip-cpu/bin/python`（预装 PyTorch CPU ARM64、`mace-torch`、`e3nn==0.4.4`、`chgnet`、`ase`、`pymatgen`；注意 `e3nn>=0.5` 反序列化 MACE-MP-0 旧权重会触发 `ValueError: too many values to unpack`，且 PyTorch $\ge 2.6$ 加载 MACE-MP-0 权重需显式设 `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1`）。
-  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/chem/test-ml-20261130/mlip-cpu/bin/python`（同盘预装 MACE 与 CHGNet）。
+  - 已挂载 M1 只读 ARM64 MLIP 替代/补充环境：`/opt/science/materials-mattersim/mattersim-cpu/bin/python`（预装 `mattersim 1.2.2`、`phonopy 4.12.0`、`ase`、`pymatgen`，对应权重 `/opt/refdata/materials-phase1-models/mattersim-v1.0.0-{1M,5M}.pth`）与 `/opt/science/materials-phase1-native/deepmd-cpu/bin/python`（`deepmd 3.1.3`）；MACE/CHGNet 需待 `chem-mlip-cpu` 镜像挂载，禁止退化或用 MatterSim 冒充 MACE/CHGNet 报错时无声明替代。
+  - 兼容只读测试盘前缀：`/opt/allrice/science/envs/chem/test-ml-20261130/mlip-cpu/bin/python`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/refdata/materials-phase1-models`（MIT 权重：`2023-12-10-mace-128-L0_energy_epoch-249.model` 等 6 份模型及 `source.json` 校验和）与 `/opt/refdata/materials-crystals`。
+  - 4.2 正式挂载点：`/opt/refdata/materials-phase1-models`（MIT 权重：`2023-12-10-mace-128-L0_energy_epoch-249.model` 等 6 份模型及 `source.json` 校验和）与 `/opt/refdata/materials-reference`。
   - 用户私有 DFT 微调标签仅存放在当前项目受权工作目录，禁止写入共享只读盘。
 - **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
 

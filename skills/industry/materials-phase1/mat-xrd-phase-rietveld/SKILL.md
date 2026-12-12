@@ -29,7 +29,7 @@ metadata:
 ## AllRice 运行环境与资源适配
 
 - **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-diffraction/bin/python`（预装 Linux ARM64 源码编译 C/Fortran 核心的 `GSAS-II`、`scipy`、`numpy`、`matplotlib`）。
+  - 4.2 正式挂载点：`/opt/science/materials-characterization-env/diffraction/bin/python`（预装 Linux ARM64 源码编译 C/Fortran 核心的 `GSAS-II`、`scipy`、`numpy`、`matplotlib`）。
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/diffraction/bin/python`。
   - 确认可真实导入 `GSASIIscriptable` 或调用编译衍射核，不以 GUI 启动代替计算验证。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
@@ -57,4 +57,4 @@ metadata:
 - **上游文件**：`gsas-ii-rietveld-refinement/SKILL.md`（SHA-256: `021b6d10216b51a44dce2ac8d5fa61893146dc685771f88e3908cb6d2ff5e590`）
 - **许可证**：`MIT`（详见随包 [原版许可](references/LICENSE.upstream.txt) 与 [上游原文](references/upstream.md)）
 - **合规版本冻结说明**：上游自 v2.2.0 起切换为 PolyForm Noncommercial，本技能严格锁定在 MIT 许可的 v2.1.0 提交 `6638e54e5161173ddb3a4bedc8854827b7c8ab67`，禁止无审升级到非商版本。
-- **AllRice 适配修改说明**：将描述压缩至 500 字符以内以符合 DSH/AllRice 合同；在保留上游保守分阶段精修与辩证止损核心方法的基础上，整合 AllRice 原创 MAT17 粉末物相初筛规范、`/opt/science/materials-diffraction` 与 `/opt/refdata/materials-powder-xrd` 路径、4G/8G 档位及 `research-characterization-bundle` 交付与叠图渲染规范。
+- **AllRice 适配修改说明**：将描述压缩至 500 字符以内以符合 DSH/AllRice 合同；在保留上游保守分阶段精修与辩证止损核心方法的基础上，整合 AllRice 原创 MAT17 粉末物相初筛规范、`/opt/science/materials-characterization-env` 与 `/opt/refdata/materials-powder-xrd` 路径、4G/8G 档位及 `research-characterization-bundle` 交付与叠图渲染规范。

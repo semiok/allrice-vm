@@ -39,6 +39,7 @@ def find_upf(refdata: Path) -> Path:
     candidates = [
         refdata / "sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF",
         refdata / "Si.pbe-n-rrkjus_psl.1.0.0.UPF",
+        Path("/opt/refdata/materials-reference/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF"),
         Path("/opt/refdata/materials/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF"),
         Path("/opt/refdata/materials-sssp/Si.pbe-n-rrkjus_psl.1.0.0.UPF"),
     ]
@@ -51,7 +52,7 @@ def find_upf(refdata: Path) -> Path:
                 return p
     raise FileNotFoundError(
         f"Si UPF pseudopotential not found under {refdata}. "
-        "Mount /opt/refdata/materials-sssp (or pass --refdata <dir containing Si*.UPF>)."
+        "Mount /opt/refdata/materials-reference (or pass --refdata <dir containing Si*.UPF>)."
     )
 
 
@@ -200,7 +201,7 @@ def write_bundle(out_dir: Path, payload: dict[str, bytes], env_lock: dict, recei
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--refdata", type=Path, default=Path("/opt/refdata/materials-sssp"))
+    parser.add_argument("--refdata", type=Path, default=Path("/opt/refdata/materials-reference"))
     parser.add_argument("--solver", type=Path, default=None)
     args = parser.parse_args()
     out_dir: Path = args.output

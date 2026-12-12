@@ -32,7 +32,7 @@ metadata:
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/chem/test-native-20261130/qe/bin/pw.x`。
   - 禁止在运行时下载或编译赝势/求解器。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/refdata/materials-sssp`（已验封 SSSP Efficiency/Precision UPF 赝势库，如 `sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF`）与 `/opt/refdata/materials-crystals`。
+  - 4.2 正式挂载点：`/opt/refdata/materials-reference`（已验封 `sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF` 等 SSSP UPF 赝势库与 `gpaw/` 数据）与 `/opt/refdata/materials-cod`（若未挂载 `/opt/science/chem-qe`，须向用户说明待传输 `chem-qe` 环境盘）。
   - 兼容当前只读测试盘前缀：`/opt/refdata/materials/sssp/efficiency/`。
   - 计算 `outdir` 仅指向当前任务可写目录，绝不写入 `/opt/refdata/`。
 - **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
@@ -56,4 +56,4 @@ metadata:
 - **固定提交 SHA**：`0a3ad100a791b8e34facb423e4514a1ba4bd027f`
 - **上游文件**：`skills/electronic-structure/quantum-espresso/SKILL.md`（SHA-256: `20326cf47c9808bdd671ea8fad1f4e0d3458c3612099c835bfa71f2db8495ce9`）
 - **许可证**：`MIT`（详见随包 [原版许可](references/LICENSE.upstream.txt) 与 [上游原文](references/upstream.md)）
-- **AllRice 适配修改说明**：重构 frontmatter 以符合 DSH `FileSystemSkillProvider` 合同（补齐 `description` 与 `metadata`）；绑定 AllRice Linux ARM64 `/opt/science/chem-qe` 与 `/opt/refdata/materials-sssp` 只读盘、4G/8G 线程内存档位、A3 长任务与 SSH 算力接力边界及 `research-computation-bundle` 交付契约。
+- **AllRice 适配修改说明**：重构 frontmatter 以符合 DSH `FileSystemSkillProvider` 合同（补齐 `description` 与 `metadata`）；绑定 AllRice Linux ARM64 `/opt/science/chem-qe` 与 `/opt/refdata/materials-reference` 只读盘、4G/8G 线程内存档位、A3 长任务与 SSH 算力接力边界及 `research-computation-bundle` 交付契约。

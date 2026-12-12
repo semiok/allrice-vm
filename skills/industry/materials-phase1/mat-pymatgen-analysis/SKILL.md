@@ -25,11 +25,11 @@ metadata:
 ## AllRice 运行环境与资源适配
 
 - **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-crystal/bin/python`（预装 `pymatgen`、`spglib`、`ase`、`numpy`、`scipy`、`matplotlib`）。
+  - 4.2 正式挂载点：`/opt/science/materials-crystal/crystal/bin/python`（预装 `pymatgen`、`spglib`、`ase`、`numpy`、`scipy`、`matplotlib`）。
   - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-crystal-20261130/crystal/bin/python`。
   - 仅使用预装只读栈，禁止在 VM 内执行 `uv pip install` / `pip install`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/refdata/materials-crystals`（标准结构夹具）、`/opt/refdata/materials-cod`（离线实验 CIF 参考）。
+  - 4.2 正式挂载点：`/opt/refdata/materials-reference`（标准结构夹具）、`/opt/refdata/materials-cod`（离线实验 CIF 参考）。
   - 严禁在代码、日志、清单或交付 JSON 中出现任何 `MP_API_KEY` 明文凭据。
 - **推荐线程数与内存档位（4 GiB vs 8 GiB）**：
 

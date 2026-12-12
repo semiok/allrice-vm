@@ -18,6 +18,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readEmployeeMaterialsSciencePackState,
   withDEntryBusinessAuthority,
+  withQueuedDatabaseRead,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -219,6 +220,55 @@ export function buildMaterialsProjectUpstreamUrl(
   return url;
 }
 
+const ALLOWED_WIRE_MATERIALS_PROJECT_KEYS = new Set([
+  'adapterId',
+  'sessionId',
+  'ticket',
+  'endpoint',
+  'materialIds',
+  'formula',
+  'elements',
+  'fields',
+  'limit',
+]);
+
+function normalizeRawMaterialsProjectRequest(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const source = raw as Record<string, unknown>;
+  const normalized = Object.create(null) as Record<string, unknown>;
+  for (const key of Object.getOwnPropertyNames(source)) {
+    if (!ALLOWED_WIRE_MATERIALS_PROJECT_KEYS.has(key)) {
+      throw new EgressError('DENIED');
+    }
+    const val = source[key];
+    if (key === 'materialIds' || key === 'elements' || key === 'fields') {
+      if (
+        val === undefined ||
+        val === null ||
+        (Array.isArray(val) && val.length === 0)
+      ) {
+        continue;
+      }
+    } else if (key === 'formula') {
+      if (
+        val === undefined ||
+        val === null ||
+        (typeof val === 'string' && val.trim().length === 0)
+      ) {
+        continue;
+      }
+    } else if (key === 'limit') {
+      if (val === undefined || val === null) {
+        continue;
+      }
+    }
+    normalized[key] = val;
+  }
+  return normalized;
+}
+
 export async function readGuestMaterialsProjectRequest(
   request: IncomingMessage,
   signal: AbortSignal,
@@ -249,8 +299,9 @@ export async function readGuestMaterialsProjectRequest(
     signal.throwIfAborted();
     try {
       if (size !== Number(length)) throw new EgressError('DENIED');
+      const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       return WireMaterialsProjectRequestSchema.parse(
-        JSON.parse(Buffer.concat(chunks).toString('utf8')),
+        normalizeRawMaterialsProjectRequest(raw),
       );
     } catch {
       throw new EgressError('DENIED');
@@ -332,7 +383,9 @@ export function createHostMaterialsProjectProxy(
     options.assertSciencePackEnabled ??
     (async (scope, signal) => {
       signal.throwIfAborted();
-      const state = await readEmployeeMaterialsSciencePackState(scope);
+      const state = await withQueuedDatabaseRead(signal, () =>
+        readEmployeeMaterialsSciencePackState(scope, undefined, false, signal),
+      );
       return state.enabled;
     });
 

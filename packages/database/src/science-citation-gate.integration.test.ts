@@ -1236,6 +1236,8 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       expect(counts[8]!.listSql).toBe(counts[50]!.listSql);
 
       expect(counts[0]!.packStateSql).toBe(1);
+      expect(counts[1]!.packStateSql).toBe(1);
+      expect(counts[8]!.packStateSql).toBe(1);
       expect(counts[50]!.packStateSql).toBe(1);
 
       expect(counts[1]!.getReceiptSql).toBe(counts[8]!.getReceiptSql);
@@ -1340,6 +1342,205 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         bgEnv.cleanup();
       }
     } finally {
+      env.cleanup();
+    }
+  });
+
+  it('cancels queued and in-flight readEmployeeMaterialsSciencePackState via AbortSignal, throws signal.reason, and releases the connection (P2-3 / P3-2)', async () => {
+    const env = await prepareDeliveryContext({ enablePack: true });
+    const readerDb = database.createDedicatedDatabase(fixture.db, {
+      max: 1,
+      lockTimeoutMs: 5_000,
+      statementTimeoutMs: 5_000,
+    });
+    const scope = {
+      organizationId: env.owner.organizationId,
+      workspaceId: env.owner.workspaceId,
+      ownerId: env.owner.personId,
+      employeeInstanceId: env.owner.employeeInstanceId,
+    };
+
+    const wrapCancelSpy = (target: ReturnType<typeof database.getDatabase>) => {
+      let cancelCalls = 0;
+      const proxy = new Proxy(target, {
+        apply(fn, thisArg, argArray) {
+          const query = Reflect.apply(
+            fn as (...args: unknown[]) => unknown,
+            thisArg,
+            argArray,
+          ) as Promise<unknown> & { cancel?: () => unknown };
+          if (query && typeof query.cancel === 'function') {
+            const origCancel = query.cancel.bind(query);
+            query.cancel = () => {
+              cancelCalls += 1;
+              return origCancel();
+            };
+          }
+          return query;
+        },
+      });
+      return {
+        sql: proxy,
+        getCancelCalls: () => cancelCalls,
+        resetCancelCalls: () => {
+          cancelCalls = 0;
+        },
+      };
+    };
+
+    try {
+      const [pidRow] = await readerDb<{ pid: number }[]>`
+        select pg_backend_pid()::int as pid`;
+      const readerPid = pidRow!.pid;
+      const spy = wrapCancelSpy(readerDb);
+
+      // 1. Queued-pool cancellation (lockForWrite = false): occupy the sole pool slot,
+      //    abort while queued, assert PendingQuery.cancel() fires and exact signal.reason is thrown.
+      let releasePool!: () => void;
+      const poolGate = new Promise<void>((resolve) => {
+        releasePool = resolve;
+      });
+      let notifyPoolBusy!: () => void;
+      const poolBusy = new Promise<void>((resolve) => {
+        notifyPoolBusy = resolve;
+      });
+      const poolHolder = readerDb.begin(async (tx) => {
+        await tx`select 1`;
+        notifyPoolBusy();
+        await poolGate;
+      });
+      await poolBusy;
+
+      const queuedController = new AbortController();
+      const queuedReason = new Error('PACK_STATE_QUEUED_ABORT');
+      let queuedSettledBeforeRelease = false;
+      const queuedRead = readEmployeeMaterialsSciencePackState(
+        scope,
+        spy.sql,
+        false,
+        queuedController.signal,
+      ).then(
+        () => ({ ok: true as const }),
+        (error: unknown) => {
+          queuedSettledBeforeRelease = true;
+          return { ok: false as const, error };
+        },
+      );
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      queuedController.abort(queuedReason);
+      const queuedOutcome = await queuedRead;
+      expect(queuedSettledBeforeRelease).toBe(true);
+      expect(queuedOutcome.ok).toBe(false);
+      if (!queuedOutcome.ok) {
+        expect(queuedOutcome.error).toBe(queuedReason);
+      }
+      expect(spy.getCancelCalls()).toBeGreaterThanOrEqual(1);
+
+      releasePool();
+      await poolHolder;
+
+      // Connection is clean and reusable immediately after queued cancel.
+      expect(
+        (await readEmployeeMaterialsSciencePackState(scope, readerDb, false))
+          .enabled,
+      ).toBe(true);
+
+      // 2. In-flight PG row-lock cancellation (lockForWrite = true): hold FOR UPDATE on
+      //    allrice_organization_industry_packs, wait deterministically via pg_stat_activity,
+      //    abort, and assert signal.reason (NOT raw PG 57014) + connection release.
+      spy.resetCancelCalls();
+      let releaseRowLock!: () => void;
+      const rowLockGate = new Promise<void>((resolve) => {
+        releaseRowLock = resolve;
+      });
+      let notifyRowLocked!: () => void;
+      const rowLocked = new Promise<void>((resolve) => {
+        notifyRowLocked = resolve;
+      });
+      const rowLockHolder = fixture.db.begin(async (tx) => {
+        await tx`
+          select 1
+          from allrice_organization_industry_packs
+          where organization_id = ${env.owner.organizationId}
+            and pack_id = ${MATERIALS_SCIENCE_PACK_ID}
+          for update`;
+        notifyRowLocked();
+        await rowLockGate;
+      });
+      await rowLocked;
+
+      const inflightController = new AbortController();
+      const inflightReason = new Error('PACK_STATE_INFLIGHT_ABORT');
+      const inflightRead = readEmployeeMaterialsSciencePackState(
+        scope,
+        spy.sql,
+        true,
+        inflightController.signal,
+      ).then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+
+      const deadline = Date.now() + 4_000;
+      let observedLockWait = false;
+      while (Date.now() < deadline) {
+        const [activity] = await fixture.db<
+          { wait_event_type: string | null }[]
+        >`select wait_event_type from pg_stat_activity where pid = ${readerPid}`;
+        if (activity?.wait_event_type === 'Lock') {
+          observedLockWait = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      expect(observedLockWait).toBe(true);
+
+      inflightController.abort(inflightReason);
+      const inflightOutcome = await inflightRead;
+      expect(inflightOutcome.ok).toBe(false);
+      if (!inflightOutcome.ok) {
+        expect(inflightOutcome.error).toBe(inflightReason);
+      }
+      expect(spy.getCancelCalls()).toBeGreaterThanOrEqual(1);
+
+      releaseRowLock();
+      await rowLockHolder;
+
+      // Single reader connection is released and serves the next read cleanly.
+      expect(
+        (await readEmployeeMaterialsSciencePackState(scope, readerDb, false))
+          .enabled,
+      ).toBe(true);
+
+      // 3. Async rejected query.cancel() channel error is safely swallowed and signal.reason surfaces.
+      const rejectCancelController = new AbortController();
+      const rejectCancelReason = new Error('PACK_STATE_REJECT_CANCEL_ABORT');
+      let rejectCancelInvoked = false;
+      let rejectPending!: (error: unknown) => void;
+      const fakeSql = (() => {
+        const pending = new Promise<never>((_resolve, reject) => {
+          rejectPending = reject;
+        }) as Promise<never> & { cancel: () => Promise<void> };
+        pending.cancel = () => {
+          rejectCancelInvoked = true;
+          rejectPending(
+            Object.assign(new Error('canceling statement'), { code: '57014' }),
+          );
+          return Promise.reject(new Error('cancel channel glitch'));
+        };
+        return pending;
+      }) as unknown as ReturnType<typeof database.getDatabase>;
+      const fakeRead = readEmployeeMaterialsSciencePackState(
+        scope,
+        fakeSql,
+        false,
+        rejectCancelController.signal,
+      );
+      rejectCancelController.abort(rejectCancelReason);
+      await expect(fakeRead).rejects.toBe(rejectCancelReason);
+      expect(rejectCancelInvoked).toBe(true);
+    } finally {
+      await readerDb.end({ timeout: 5 });
       env.cleanup();
     }
   });

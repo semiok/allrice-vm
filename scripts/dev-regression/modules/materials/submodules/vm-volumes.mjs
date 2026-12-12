@@ -8,6 +8,31 @@ export const EXPECTED_DATA_MOUNT_ROOT = '/opt/refdata';
 export const EXPECTED_MAX_LAUNCH_MEMORY_MIB = 16 * 1024;
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 
+/** Exact 16 M1 sealed volume artifactId -> .ext4 image filename mapping (matching packages/contracts/src/science-pack.ts). */
+export const SEALED_VOLUME_IMAGE_NAMES = Object.freeze({
+  'materials-crystal': 'materials-env-test-crystal-20261130.ext4',
+  'materials-phase1-native':
+    'materials-env-test-phase1-native-verified-arm64-20261201.ext4',
+  'materials-characterization-env':
+    'materials-env-test-characterization-arm64-20261130.ext4',
+  'materials-phase-equilibrium': 'materials-env-test-phase-arm64-20261130.ext4',
+  'materials-cod-query': 'materials-env-test-cod-query-20261130.ext4',
+  'materials-mattersim':
+    'materials-env-test-mattersim-v122-arm64-20261201.ext4',
+  'materials-reference': 'materials-data-test-reference-20261130.ext4',
+  'materials-cod': 'materials-data-cod-2026-07-06-7d0b1c92.ext4',
+  'materials-phase1-models':
+    'materials-data-phase1-open-potentials-20261201.ext4',
+  'materials-tdb': 'materials-data-tdb-alzn-sgte-2025.ext4',
+  'materials-oqmd': 'materials-data-oqmd-1.8-2026-02.ext4',
+  'materials-alexandria': 'materials-data-alexandria-pbe-3d-2025-07-02.ext4',
+  'materials-powder-xrd': 'materials-data-mineral-xrd-zenodo-20032690.ext4',
+  'materials-raman-sers': 'materials-data-sers-interlab-zenodo-3572359.ext4',
+  'materials-eis-example': 'materials-data-test-eis-example-impedance-171.ext4',
+  'materials-characterization':
+    'materials-data-test-characterization-reference-20261130.ext4',
+});
+
 /**
  * Pure, deterministic verifier for M1 local science-packs directory
  * (/Users/snow/allrice40-dev/science-packs) and pack-manifest.json mount policy.
@@ -184,80 +209,127 @@ export function verifyLocalSciencePacks(packsDir, options = {}) {
     );
   }
 
-  // Verify readOnlyVolumes role & mount mode policy from pack-manifest.json if provided.
+  // Verify readOnlyVolumes role, mount mode policy, and sealed artifact image coverage from pack-manifest.json.
   let policyChecked = 0;
-  if (options.packManifestPath && fs.existsSync(options.packManifestPath)) {
-    const packManifest = JSON.parse(
-      fs.readFileSync(options.packManifestPath, 'utf8'),
-    );
-    const volumes = packManifest?.vm?.readOnlyVolumes ?? [];
-    for (const vol of volumes) {
-      policyChecked += 1;
-      const modeFlags = String(vol.mode ?? '')
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (vol.role === 'env') {
-        if (
-          !String(vol.guestMount ?? '').startsWith(
-            `${EXPECTED_ENV_MOUNT_ROOT}/`,
-          )
-        ) {
+  let sealedArtifactsVerified = 0;
+  const pendingArtifacts = [];
+  const presentImageNames = new Set(
+    images.map((img) => img?.name).filter((name) => typeof name === 'string'),
+  );
+  if (options.packManifestPath) {
+    if (!fs.existsSync(options.packManifestPath)) {
+      errors.push(`Pack manifest not found: ${options.packManifestPath}`);
+    } else {
+      const packManifest = JSON.parse(
+        fs.readFileSync(options.packManifestPath, 'utf8'),
+      );
+      const volumes = packManifest?.vm?.readOnlyVolumes ?? [];
+      const seenArtifactIds = new Set();
+      const seenGuestMounts = new Set();
+      for (const vol of volumes) {
+        policyChecked += 1;
+        if (vol.artifactId) {
+          if (seenArtifactIds.has(vol.artifactId)) {
+            errors.push(
+              `Duplicate readOnlyVolume artifactId "${vol.artifactId}"`,
+            );
+          }
+          seenArtifactIds.add(vol.artifactId);
+        }
+        if (vol.guestMount) {
+          if (seenGuestMounts.has(vol.guestMount)) {
+            errors.push(
+              `Duplicate readOnlyVolume guestMount "${vol.guestMount}"`,
+            );
+          }
+          seenGuestMounts.add(vol.guestMount);
+        }
+        const modeFlags = String(vol.mode ?? '')
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (vol.role === 'env') {
+          if (
+            !String(vol.guestMount ?? '').startsWith(
+              `${EXPECTED_ENV_MOUNT_ROOT}/`,
+            )
+          ) {
+            errors.push(
+              `env volume "${vol.artifactId}" must mount under ${EXPECTED_ENV_MOUNT_ROOT}/, got ${vol.guestMount}`,
+            );
+          }
+          if (modeFlags.includes('noexec')) {
+            errors.push(
+              `env volume "${vol.artifactId}" must be executable (must NOT carry noexec)`,
+            );
+          }
+          if (
+            !modeFlags.includes('ro') ||
+            !modeFlags.includes('nosuid') ||
+            !modeFlags.includes('nodev')
+          ) {
+            errors.push(
+              `env volume "${vol.artifactId}" missing ro,nosuid,nodev flags (${vol.mode})`,
+            );
+          }
+        } else if (vol.role === 'data') {
+          if (
+            !String(vol.guestMount ?? '').startsWith(
+              `${EXPECTED_DATA_MOUNT_ROOT}/`,
+            )
+          ) {
+            errors.push(
+              `data volume "${vol.artifactId}" must mount under ${EXPECTED_DATA_MOUNT_ROOT}/, got ${vol.guestMount}`,
+            );
+          }
+          if (!modeFlags.includes('noexec')) {
+            errors.push(
+              `data volume "${vol.artifactId}" MUST carry noexec (${vol.mode})`,
+            );
+          }
+          if (
+            !modeFlags.includes('ro') ||
+            !modeFlags.includes('nosuid') ||
+            !modeFlags.includes('nodev')
+          ) {
+            errors.push(
+              `data volume "${vol.artifactId}" missing ro,nosuid,nodev flags (${vol.mode})`,
+            );
+          }
+        } else {
           errors.push(
-            `env volume "${vol.artifactId}" must mount under ${EXPECTED_ENV_MOUNT_ROOT}/, got ${vol.guestMount}`,
+            `Unknown readOnlyVolume role "${vol.role}" on ${vol.artifactId}`,
           );
         }
-        if (modeFlags.includes('noexec')) {
-          errors.push(
-            `env volume "${vol.artifactId}" must be executable (must NOT carry noexec)`,
+
+        if (vol.status === 'pending') {
+          pendingArtifacts.push(vol.artifactId);
+          warnings.push(
+            `Pending transfer volume "${vol.artifactId}" (${vol.guestMount}) awaiting sealed .ext4 disk`,
           );
+        } else {
+          const expectedImage = SEALED_VOLUME_IMAGE_NAMES[vol.artifactId];
+          if (!expectedImage) {
+            errors.push(
+              `Sealed readOnlyVolume "${vol.artifactId}" has no mapped .ext4 image in SEALED_VOLUME_IMAGE_NAMES`,
+            );
+          } else if (!presentImageNames.has(expectedImage)) {
+            errors.push(
+              `Sealed readOnlyVolume "${vol.artifactId}" requires missing .ext4 image "${expectedImage}" in M5-COPY-MANIFEST.json`,
+            );
+          } else {
+            sealedArtifactsVerified += 1;
+          }
         }
-        if (
-          !modeFlags.includes('ro') ||
-          !modeFlags.includes('nosuid') ||
-          !modeFlags.includes('nodev')
-        ) {
-          errors.push(
-            `env volume "${vol.artifactId}" missing ro,nosuid,nodev flags (${vol.mode})`,
-          );
-        }
-      } else if (vol.role === 'data') {
-        if (
-          !String(vol.guestMount ?? '').startsWith(
-            `${EXPECTED_DATA_MOUNT_ROOT}/`,
-          )
-        ) {
-          errors.push(
-            `data volume "${vol.artifactId}" must mount under ${EXPECTED_DATA_MOUNT_ROOT}/, got ${vol.guestMount}`,
-          );
-        }
-        if (!modeFlags.includes('noexec')) {
-          errors.push(
-            `data volume "${vol.artifactId}" MUST carry noexec (${vol.mode})`,
-          );
-        }
-        if (
-          !modeFlags.includes('ro') ||
-          !modeFlags.includes('nosuid') ||
-          !modeFlags.includes('nodev')
-        ) {
-          errors.push(
-            `data volume "${vol.artifactId}" missing ro,nosuid,nodev flags (${vol.mode})`,
-          );
-        }
-      } else {
+      }
+      if (
+        packManifest?.vm?.heavyMemoryMiB &&
+        packManifest.vm.heavyMemoryMiB > EXPECTED_MAX_LAUNCH_MEMORY_MIB
+      ) {
         errors.push(
-          `Unknown readOnlyVolume role "${vol.role}" on ${vol.artifactId}`,
+          `heavyMemoryMiB (${packManifest.vm.heavyMemoryMiB}) exceeds PERSON_VM_LAUNCH_MEMORY_MAX_MIB (${EXPECTED_MAX_LAUNCH_MEMORY_MIB})`,
         );
       }
-    }
-    if (
-      packManifest?.vm?.heavyMemoryMiB &&
-      packManifest.vm.heavyMemoryMiB > EXPECTED_MAX_LAUNCH_MEMORY_MIB
-    ) {
-      errors.push(
-        `heavyMemoryMiB (${packManifest.vm.heavyMemoryMiB}) exceeds PERSON_VM_LAUNCH_MEMORY_MAX_MIB (${EXPECTED_MAX_LAUNCH_MEMORY_MIB})`,
-      );
     }
   }
 
@@ -275,6 +347,8 @@ export function verifyLocalSciencePacks(packsDir, options = {}) {
       totalGiB: Number((totalBytes / 1024 ** 3).toFixed(2)),
       fsckVerified,
       policyChecked,
+      sealedArtifactsVerified,
+      pendingArtifacts,
     },
   };
 }

@@ -816,4 +816,348 @@ describe('materials-project-proxy', () => {
       await dshCtx.fiber.dispose();
     }
   });
+
+  it('normalizes empty optional arrays/null/blank formula on both Guest and Host while enforcing strict security bounds', async () => {
+    const adapterId = 'c'.repeat(64);
+    const makeReq = (payload: unknown) => {
+      const body = JSON.stringify(payload);
+      const stream = Readable.from([Buffer.from(body)]) as IncomingMessage;
+      stream.headers = {
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(body)),
+      };
+      return stream;
+    };
+
+    // 1. Exact real-machine payload from gpt-6.2-sol (elements: []) must be accepted!
+    const livePayload = {
+      adapterId,
+      sessionId: 'sess-live-mp',
+      ticket: randomUUID(),
+      endpoint: 'materials/summary',
+      materialIds: ['mp-149'],
+      formula: 'Si',
+      elements: [],
+      fields: ['material_id', 'formula_pretty', 'band_gap'],
+      limit: 1,
+    };
+    const parsedLive = await readGuestMaterialsProjectRequest(
+      makeReq(livePayload),
+      new AbortController().signal,
+    );
+    expect(parsedLive).toMatchObject({
+      endpoint: 'materials/summary',
+      materialIds: ['mp-149'],
+      formula: 'Si',
+      fields: ['material_id', 'formula_pretty', 'band_gap'],
+      limit: 1,
+    });
+    expect(parsedLive.elements).toBeUndefined();
+
+    // 2. Empty materialIds/fields, blank formula, and null limit normalize cleanly when another selector exists.
+    const parsedMixed = await readGuestMaterialsProjectRequest(
+      makeReq({
+        adapterId,
+        sessionId: 'sess-mixed',
+        ticket: randomUUID(),
+        endpoint: 'materials/thermo',
+        materialIds: [],
+        formula: '   ',
+        elements: ['Si', 'O'],
+        fields: [],
+        limit: null,
+      }),
+      new AbortController().signal,
+    );
+    expect(parsedMixed.elements).toEqual(['Si', 'O']);
+    expect(parsedMixed.materialIds).toBeUndefined();
+    expect(parsedMixed.formula).toBeUndefined();
+    expect(parsedMixed.fields).toBeUndefined();
+    expect(parsedMixed.limit).toBeUndefined();
+
+    // 3. Security bounds: ALL invalid/missing/unknown/oversized payloads must STILL throw EgressError('DENIED')!
+    const invalidPayloads: unknown[] = [
+      // All selectors empty after normalization -> rejected by hasSelector
+      {
+        adapterId,
+        sessionId: 'sess-empty',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: [],
+        elements: [],
+        formula: '   ',
+      },
+      // Unknown property even if empty array or null -> rejected by .strict()
+      {
+        adapterId,
+        sessionId: 'sess-unknown-arr',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        extraField: [],
+      },
+      {
+        adapterId,
+        sessionId: 'sess-unknown-null',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        extraNull: null,
+      },
+      // Non-empty array with invalid element -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-bad-elem',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        elements: [''],
+      },
+      // Wrong type for limit (empty string) -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-bad-limit',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        limit: '',
+      },
+      // Out-of-bounds limit -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-huge-limit',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        limit: 51,
+      },
+      // Oversized elements array (> 8) -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-too-many-elements',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        elements: ['H', 'He', 'Li', 'Be', 'B', 'C', 'N', 'O', 'F'],
+      },
+      // Oversized payload (> 8 KiB) -> rejected
+      {
+        adapterId,
+        sessionId: 'sess-oversized',
+        ticket: randomUUID(),
+        endpoint: 'materials/summary',
+        formula: 'Si'.repeat(5000),
+      },
+    ];
+    for (const bad of invalidPayloads) {
+      await expect(
+        readGuestMaterialsProjectRequest(
+          makeReq(bad),
+          new AbortController().signal,
+        ),
+      ).rejects.toMatchObject({ code: 'DENIED' });
+    }
+
+    // Own "__proto__" key in raw JSON wire payload must be rejected by Host (not silently dropped).
+    const protoRawJson = `{"__proto__":{"polluted":true},"adapterId":"${adapterId}","sessionId":"sess-proto","ticket":"${randomUUID()}","endpoint":"materials/summary","formula":"Si"}`;
+    const protoReq = Object.assign(Readable.from([Buffer.from(protoRawJson)]), {
+      headers: {
+        'content-type': 'application/json',
+        'content-length': String(Buffer.byteLength(protoRawJson)),
+      },
+    }) as unknown as IncomingMessage;
+    await expect(
+      readGuestMaterialsProjectRequest(protoReq, new AbortController().signal),
+    ).rejects.toMatchObject({ code: 'DENIED' });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    // 4. Guest observeScienceProxyCalls strips empty optional arrays/blank formula before wire send,
+    //    rejects unknown/spoofed/__proto__ keys and empty selectors with actionable S3 hints (0 Host calls).
+    const capturedBodies: Record<string, unknown>[] = [];
+    const registered: {
+      name: string;
+      execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+    }[] = [];
+    const sessionId = 'root-session-mp-norm';
+    const guest = observeScienceProxyCalls(
+      {
+        tools: {
+          register: (tool: {
+            name: string;
+            execute: (args: unknown, ctx: unknown) => Promise<unknown>;
+          }) => {
+            registered.push(tool);
+            return () => {};
+          },
+        },
+      },
+      adapterId,
+      new AbortController().signal,
+      (sid: string) =>
+        sid === sessionId
+          ? {
+              signal: new AbortController().signal,
+              proof: {
+                rootSessionId: sessionId,
+                claims: [
+                  {
+                    sessionId,
+                    requestId: randomUUID(),
+                    messageId: randomUUID(),
+                    turn: 1,
+                  },
+                ],
+                turn: 1,
+                cursor: 0,
+              },
+            }
+          : null,
+      {
+        origin: 'http://127.0.0.1:43210',
+        capability: 'cap-norm-secret',
+        enabled: true,
+        fetch: async (_target: URL, init: RequestInit) => {
+          const parsedBody = JSON.parse(String(init.body)) as Record<
+            string,
+            unknown
+          >;
+          capturedBodies.push(parsedBody);
+          // Validate the wire body through the real Host parser!
+          await readGuestMaterialsProjectRequest(
+            makeReq(parsedBody),
+            init.signal!,
+          );
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              source: 'materials-project',
+              endpoint: 'materials/summary',
+              data: { data: [{ material_id: 'mp-149' }] },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      },
+    );
+    try {
+      // Valid real-world payload with empty elements / blank formula passes cleanly.
+      await registered[0]!.execute(
+        {
+          endpoint: 'materials/summary',
+          materialIds: ['mp-149'],
+          formula: '   ',
+          elements: [],
+          fields: ['material_id'],
+          limit: 1,
+        },
+        { session: { id: sessionId }, callId: 'tool-mp-norm-1' },
+      );
+      expect(capturedBodies).toHaveLength(1);
+      expect(capturedBodies[0]).toMatchObject({
+        adapterId,
+        sessionId,
+        endpoint: 'materials/summary',
+        materialIds: ['mp-149'],
+        fields: ['material_id'],
+        limit: 1,
+      });
+      expect(Object.hasOwn(capturedBodies[0]!, 'elements')).toBe(false);
+      expect(Object.hasOwn(capturedBodies[0]!, 'formula')).toBe(false);
+
+      // Metadata spoof keys, own "__proto__", empty selectors, and invalid limit are rejected
+      // on Guest with actionable S3 hints and ZERO extra Host requests.
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            materialIds: ['mp-149'],
+            adapterId: 'f'.repeat(64),
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-spoof' },
+        ),
+      ).rejects.toThrow(
+        /Invalid Materials Project query parameter "adapterId"/,
+      );
+
+      const protoArgs = JSON.parse(
+        '{"endpoint":"materials/summary","formula":"Si","__proto__":{"polluted":true}}',
+      ) as Record<string, unknown>;
+      await expect(
+        registered[0]!.execute(protoArgs, {
+          session: { id: sessionId },
+          callId: 'tool-mp-proto',
+        }),
+      ).rejects.toThrow(
+        /Invalid Materials Project query parameter "__proto__"/,
+      );
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            formula: '   ',
+            elements: [],
+            materialIds: [],
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-empty-selectors' },
+        ),
+      ).rejects.toThrow(/at least one non-empty selector/);
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            formula: 'Si',
+            limit: 500,
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-limit' },
+        ),
+      ).rejects.toThrow(/parameter "limit"/);
+
+      // Common LLM format errors fail locally on Guest with actionable S3 regex hints (0 Host calls).
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            elements: ['silicon'],
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-element' },
+        ),
+      ).rejects.toThrow(/parameter "elements".*element symbols/);
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            materialIds: ['149'],
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-id' },
+        ),
+      ).rejects.toThrow(/parameter "materialIds".*mp-/);
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            formula: 'Si',
+            fields: ['bandGap'],
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-field' },
+        ),
+      ).rejects.toThrow(/parameter "fields".*snake_case/);
+
+      await expect(
+        registered[0]!.execute(
+          {
+            endpoint: 'materials/summary',
+            formula: 'SiO₂',
+          },
+          { session: { id: sessionId }, callId: 'tool-mp-bad-formula' },
+        ),
+      ).rejects.toThrow(/parameter "formula".*ASCII/);
+
+      expect(capturedBodies).toHaveLength(1);
+    } finally {
+      guest.dispose();
+    }
+  });
 });

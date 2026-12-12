@@ -36,9 +36,7 @@ export async function run(ctx) {
       await composer.click();
       await page.keyboard.type('@');
 
-      const menu = page
-        .locator('[role="listbox"], [role="menu"], [data-mention-menu]')
-        .first();
+      const menu = page.locator('[role="listbox"]').first();
       await menu.waitFor({ state: 'visible', timeout: 8000 });
       const topText = await menu.innerText();
       ctx.assert.includes(
@@ -47,38 +45,46 @@ export async function run(ctx) {
         '@ top-level menu must expose「材料科研」alongside「企业资料」',
       );
 
-      // Search @LAMMPS, @pymatgen, @MACE and assert responsive search hits.
+      // Search @LAMMPS, @pymatgen, @MACE and assert responsive search hits inside the mention listbox.
       const searchTimings = {};
       for (const term of ['LAMMPS', 'pymatgen', 'MACE']) {
         await composer.fill('');
         await composer.click();
         const t0 = performance.now();
         await page.keyboard.type(`@${term}`);
-        const hit = page
-          .locator(
-            `[role="option"]:has-text("${term}"), [data-mention-item]:has-text("${term}")`,
-          )
-          .first();
+        const hit = menu.locator(`[role="option"]:has-text("${term}")`).first();
         await hit.waitFor({ state: 'visible', timeout: 1500 });
         searchTimings[term] = Math.round(performance.now() - t0);
       }
       t.attachMetric('mentionSearchMs', searchTimings);
 
-      // Click a matched mention/example item and assert draft backfill occurs with ZERO auto-submit.
-      const firstHit = page
-        .locator('[role="option"], [data-mention-item]')
-        .first();
-      await firstHit.click();
-      const draftVal = await composer
+      // Click the matched @MACE option inside the opened listbox and assert composer content
+      // actually mutated from raw "@MACE" (inserted mention chip or example draft) with ZERO auto-submit.
+      const beforeDraft = await composer
         .inputValue()
         .catch(async () => composer.innerText());
+      const firstHit = menu.locator('[role="option"]:has-text("MACE")').first();
+      await firstHit.click();
+      const draftState = await composer.evaluate((el) => {
+        const isInput = 'value' in el && typeof el.value === 'string';
+        const text = isInput ? el.value : (el.innerText ?? '');
+        const hasMentionChip = Boolean(
+          el.querySelector?.('[contenteditable="false"], [data-mention-ref]'),
+        );
+        return { text, hasMentionChip };
+      });
       ctx.assert.ok(
-        draftVal.trim().length > 0,
-        'Clicking @材料科研 item must populate composer draft',
-        'non-empty composer draft',
-        JSON.stringify(draftVal),
+        draftState.text.trim().length > 0 &&
+          (draftState.hasMentionChip ||
+            draftState.text.trim() !== beforeDraft.trim()),
+        'Clicking @材料科研 option must insert a mention chip or example draft (changing composer beyond raw "@MACE")',
+        'changed composer draft or inserted mention chip',
+        JSON.stringify({ beforeDraft, draftState }),
       );
-      ctx.assert.noHostPathOrSecretLeak(draftVal, '@材料科研 composer draft');
+      ctx.assert.noHostPathOrSecretLeak(
+        draftState.text,
+        '@材料科研 composer draft',
+      );
       ctx.assert.zeroRunSubmitted(
         { submitCount, runCount },
         '@材料科研 example task backfill',
