@@ -224,18 +224,7 @@ suite('memory public management port: real transactions without a Run', () => {
               );
               response = new Response(null, { status: 204 });
             } else {
-              response = Response.json(
-                await port.confirm(
-                  f.context,
-                  {
-                    target,
-                    body: body as Parameters<
-                      EmployeeMemoryPort['confirm']
-                    >[1]['body'],
-                  },
-                  requestSignal(),
-                ),
-              );
+              throw new Error('Unexpected personal memory method');
             }
           }
         } catch (error) {
@@ -738,16 +727,16 @@ suite('memory public management port: real transactions without a Run', () => {
     expect(await snapshot(saved.memory.id)).toEqual(before);
   });
 
-  it.each(['create', 'edit', 'confirm', 'withdraw'] as const)(
+  it.each(['create', 'edit', 'draft edit', 'withdraw'] as const)(
     'retains the real client %s key and CAS through post-commit revocation, a later denial and recovery',
     async (action) => {
       const f = await setup(),
         { port: current } = permitted();
       let row: EmployeeMemoryRecord | null = null;
-      if (action === 'confirm') {
+      if (action === 'draft edit') {
         row = await seedPersonalMemoryPair(fixture.db, f.context, {
           ...query(f),
-          summary: '待确认周报偏好',
+          summary: '历史周报偏好草稿',
           details: '仅当前员工',
         });
       } else if (action !== 'create') {
@@ -779,11 +768,9 @@ suite('memory public management port: real transactions without a Run', () => {
         details: '限定为当前员工工作周报',
       };
       const invoke = () =>
-        action === 'confirm'
-          ? consumer.client.confirm(row!)
-          : action === 'withdraw'
-            ? consumer.client.remove(row!)
-            : consumer.client.save(pair, row);
+        action === 'withdraw'
+          ? consumer.client.remove(row!)
+          : consumer.client.save(pair, row);
       await expect(invoke()).rejects.toMatchObject({ definitive: false });
       expect(consumer.requests).toHaveLength(1); // No automatic retry.
       expect(consumer.writes.size).toBe(1);
@@ -807,7 +794,7 @@ suite('memory public management port: real transactions without a Run', () => {
       expect(consumer.writes.size).toBe(1); // Earlier unknown cannot be disproved.
       enabled = true;
       revoke = false;
-      if (action === 'edit' || action === 'confirm') {
+      if (action === 'edit' || action === 'draft edit') {
         row = (
           await current.detail(
             f.context,

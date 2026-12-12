@@ -77,8 +77,6 @@ suite(
         '../../../apps/web/app/api/v1/memories/manage/route.ts';
       const createPath = '../../../apps/web/app/api/v1/memories/route.ts';
       const recordPath = '../../../apps/web/app/api/v1/memories/[id]/route.ts';
-      const promotePath =
-        '../../../apps/web/app/api/v1/memories/[id]/promote/route.ts';
       const adminListPath =
         '../../../apps/web/app/api/v1/admin/organizations/[organizationId]/employee-memories/route.ts';
       const adminDetailPath =
@@ -97,9 +95,37 @@ suite(
         PATCH: MemoryHandler;
         DELETE: MemoryHandler;
       });
-      ({ POST: promote } = (await import(promotePath)) as {
-        POST: MemoryHandler;
-      });
+      // Legacy receipt and source tests still exercise the internal port.
+      // No public POST /promote route is registered in V3.
+      const portPath =
+        '../../../apps/web/lib/memory/employee-memory-personal-source.ts';
+      const errorsPath = '../../../apps/web/lib/storage/responses.ts';
+      const { personalEmployeeMemory } = await import(portPath);
+      const { storageErrorResponse } = await import(errorsPath);
+      promote = async (request, route) => {
+        try {
+          return Response.json(
+            await personalEmployeeMemory.confirm(
+              await ports.context(request),
+              {
+                target: {
+                  workspaceId: new URL(request.url).searchParams.get(
+                    'workspaceId',
+                  ),
+                  memoryId: (await route.params).id,
+                },
+                body: await request.json(),
+              },
+              request.signal,
+            ),
+            { headers: { 'cache-control': 'private, no-store' } },
+          );
+        } catch (error) {
+          const response = storageErrorResponse(error);
+          response.headers.set('cache-control', 'private, no-store');
+          return response;
+        }
+      };
       ({ GET: adminList } = (await import(adminListPath)) as {
         GET: typeof adminList;
       });

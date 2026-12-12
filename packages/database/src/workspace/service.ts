@@ -80,7 +80,10 @@ import {
   type EmployeeMemoryIdentity,
   type EmployeeMemoryScope,
 } from './employee-memory.ts';
-import { memoryPairContent } from './employee-memory-primitives.ts';
+import {
+  memoryPairContent,
+  initialMemoryTrust,
+} from './employee-memory-primitives.ts';
 import {
   insertEmployeeMemoryPair,
   insertMemoryRevision,
@@ -3115,11 +3118,7 @@ async function createEmployeeMemoryRecord<
     const lifecycleState = executionContext
       ? 'candidate'
       : memory.lifecycleState;
-    const trust =
-      memory.sourceType === 'user' ||
-      (memory.sourceType === 'message' && lifecycleState === 'durable')
-        ? 'user_confirmed'
-        : 'derived';
+    const trust = initialMemoryTrust(memory.sourceType);
     if (source) {
       const [session] = await tx`select id from allrice_chat_sessions
         where id=${source.session_id} and owner_id=${scope.ownerId} and organization_id=${scope.organizationId}
@@ -3609,25 +3608,14 @@ export async function deleteManagedEmployeeMemory(
 export async function getEmployeeWorkspace(
   context: RequestContext,
   requestedWorkspaceId?: string,
-  instanceId?: string,
 ) {
   const workspaceId = await resolveWorkspaceId(context, requestedWorkspaceId);
   const assignment = await ensureDefaultEmployee(context, requestedWorkspaceId);
   const { listEmployeeHub } = await import('../employees/employeehub.ts');
   const employeeHub = await listEmployeeHub(context, workspaceId);
-  const defaultMemoryInstance = employeeHub.assignments
-    .flatMap((item) => item.instances ?? [])
-    .find((item) => item.id === assignment?.id && !item.archivedAt)?.id;
-  const [sessions, memories] = await Promise.all([
-    listChatSessions(context, workspaceId, {
-      includeArchived: true,
-    }),
-    instanceId || defaultMemoryInstance
-      ? listWorkspaceMemories(context, workspaceId, undefined, {
-          instanceId: instanceId ?? defaultMemoryInstance,
-        })
-      : Promise.resolve([]),
-  ]);
+  const sessions = await listChatSessions(context, workspaceId, {
+    includeArchived: true,
+  });
   // Published employee manifests stay immutable. New Runs inherit the current
   // platform model, so the employee's public details must read that same policy.
   const currentModelPolicy = await platformEmployeeModelPolicy();
@@ -3778,7 +3766,6 @@ export async function getEmployeeWorkspace(
       };
     }),
     sessionModels,
-    memories,
   };
 }
 

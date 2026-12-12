@@ -289,7 +289,7 @@ describe('native memory across chat navigation', () => {
     const fetcher = vi.fn(async () => ack());
     vi.stubGlobal('fetch', fetcher);
     const write = (bridge: typeof first) =>
-      bridge.mutate({ action: 'confirm', row: record }, () => {}, {});
+      bridge.mutate({ action: 'save', pair, row: record }, () => {}, {});
     await expect(write(first)).rejects.toMatchObject({ name: 'AbortError' });
     expect(fetcher).not.toHaveBeenCalled();
     retire();
@@ -326,7 +326,7 @@ describe('native memory across chat navigation', () => {
     vi.stubGlobal('fetch', fetcher);
 
     const write = before.mutate(
-      { action: 'confirm', row: record },
+      { action: 'save', pair, row: record },
       () => {},
       source,
     );
@@ -342,7 +342,7 @@ describe('native memory across chat navigation', () => {
     expect(newPane).toHaveBeenCalledExactlyOnceWith(source);
     expect(oldPane).not.toHaveBeenCalled();
     await expect(
-      before.mutate({ action: 'confirm', row: record }, () => {}, source),
+      before.mutate({ action: 'save', pair, row: record }, () => {}, source),
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(fetcher).toHaveBeenCalledTimes(1);
     unsubscribe();
@@ -511,8 +511,9 @@ describe('employee memory v2 consumer operation identity', () => {
       .mockResolvedValueOnce(conflict('cas_conflict'));
     vi.stubGlobal('fetch', fetch);
     const client = employeeMemoryClient(target, new Map());
-    await expect(client.confirm(record)).rejects.toThrow(memoryUnknown);
-    await expect(client.confirm(record)).rejects.toThrow(
+    expect(client).not.toHaveProperty('confirm');
+    await expect(client.save(pair, record)).rejects.toThrow(memoryUnknown);
+    await expect(client.save(pair, record)).rejects.toThrow(
       '记忆已变化，请重新读取后再操作。',
     );
   });

@@ -35,7 +35,7 @@ export type MemorySourceRead = (
   row: Pick<MemoryRow, 'id'>,
   signal: AbortSignal,
 ) => Promise<MemorySourceViewProjection>;
-type Action = 'create' | 'edit' | 'promote' | 'delete';
+type Action = 'create' | 'edit' | 'delete';
 type Identity = {
   fingerprint: string;
   key: string;
@@ -298,10 +298,7 @@ export function employeeMemoryClient(
           ? { ...mutation, ...pair, reason: '本人编辑' }
           : mutation;
     const url = row
-      ? path(row.id) +
-        (action === 'promote' ? '/promote' : '') +
-        '?workspaceId=' +
-        encodeURIComponent(target.workspaceId)
+      ? path(row.id) + '?workspaceId=' + encodeURIComponent(target.workspaceId)
       : '/api/v1/memories';
     const settle = options.beginWrite?.('memory:' + operation.key);
     let confirmed: boolean | 'recorded' = false;
@@ -331,12 +328,7 @@ export function employeeMemoryClient(
         (action === 'create' && result.memory.revision !== 1) ||
         (row && result.memory.id !== row.id) ||
         (operation.cas &&
-          (action === 'edit'
-            ? result.memory.revision !== operation.cas.expectedRevision + 1
-            : result.memory.revision < operation.cas.expectedRevision ||
-              result.memory.revision > operation.cas.expectedRevision + 1)) ||
-        (action === 'promote' &&
-          result.memory.pairDigest !== operation.cas?.pairDigest) ||
+          result.memory.revision !== operation.cas.expectedRevision + 1) ||
         (pair &&
           (result.memory.summary !== pair.summary ||
             result.memory.details !== pair.details))
@@ -469,7 +461,6 @@ export function employeeMemoryClient(
     },
     save: (pair: MemoryPair, row: MemoryRow | null) =>
       write(row ? 'edit' : 'create', row, PersonalMemoryPairSchema.parse(pair)),
-    confirm: (row: MemoryRow) => write('promote', row),
     remove: (row: MemoryRow) => write('delete', row),
   };
 }

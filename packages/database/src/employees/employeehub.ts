@@ -526,24 +526,6 @@ export async function listEmployeeHub(
         and workspace_id = ${workspaceId}
       order by name, id
     `;
-    const memoryCounts = await sql<{ employee_id: string; count: number }[]>`
-      select employee_id, count(*)::integer
-      from allrice_memories
-      where organization_id = ${context.organizationId}
-        and workspace_id = ${workspaceId}
-        and employee_id is not null
-        and owner_id=${userId(context)}
-        and instance_id in (select i.id from allrice_employee_instances i
-          join allrice_employee_assignments a on a.id=i.assignment_id
-          where i.organization_id=${context.organizationId} and i.workspace_id=${workspaceId}
-            and i.owner_id=${userId(context)} and i.archived_at is null and a.active)
-        and summary is not null
-        and archived_at is null
-      group by employee_id
-    `;
-    const memoryCountByEmployee = new Map(
-      memoryCounts.map((row) => [row.employee_id, row.count]),
-    );
     const directory = canAdminister
       ? await sql<EmployeeDirectoryRow[]>`
           select distinct on (e.id)
@@ -599,7 +581,6 @@ export async function listEmployeeHub(
             active: assignment.active,
             assignedBy: assignment.assigned_by,
             assignedAt: assignment.assigned_at.toISOString(),
-            memoryCount: memoryCountByEmployee.get(assignment.employee_id) ?? 0,
             instances: instances.filter(
               (instance) => instance.assignmentId === assignment.assignment_id,
             ),
