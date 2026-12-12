@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { onlineManager, QueryClient } from '@tanstack/react-query';
-import { createWorkbenchQueryDocument, workbenchQueryKey } from './query';
+import {
+  createDeniedWorkbenchQueryScope,
+  createWorkbenchQueryDocument,
+  workbenchQueryKey,
+} from './query';
 
 const identity = {
   documentGeneration: 'document-1',
@@ -893,5 +897,46 @@ describe('workbench query authority', () => {
     } finally {
       document.dispose();
     }
+  });
+
+  it('provides an explicit already-aborted denied scope that rejects reads and writes without creating a live client', async () => {
+    const denied = createDeniedWorkbenchQueryScope();
+    expect(denied.signal.aborted).toBe(true);
+    expect(denied.getData('deliverables', 'all')).toBeUndefined();
+    expect(denied.getDataUpdatedAt('deliverables', 'all')).toBeUndefined();
+    const read = vi.fn(async () => 'should-never-run');
+    await expect(
+      denied.fetch({ resource: 'deliverables', read }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(
+      denied.prefetch({ resource: 'deliverables', read }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(
+      denied.prefetchInfinite({
+        resource: 'deliverables',
+        initialPageParam: null,
+        getNextPageParam: () => undefined,
+        read,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(denied.setData('deliverables', 'x')).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(
+      denied.revalidateResource('deliverables'),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    await expect(denied.evict('deliverables')).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(read).not.toHaveBeenCalled();
+
+    const lru = denied.createLru(4);
+    expect(lru.size()).toBe(0);
+    expect(lru.has('preview', '1')).toBe(false);
+    expect(() => lru.touch('preview', '1')).toThrow();
+    await expect(
+      lru.fetch({ resource: 'preview', read }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(read).not.toHaveBeenCalled();
   });
 });

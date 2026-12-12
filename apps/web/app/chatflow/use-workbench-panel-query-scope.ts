@@ -261,6 +261,99 @@ export function clearPendingDeliverableFavorite(
   notifyPendingFavorites(store);
 }
 
+export function clearAllPendingDeliverableFavorites(
+  scope: WorkbenchQueryScope,
+) {
+  const store = pendingFavoritesByScope.get(scope);
+  if (!store || store.entries.size === 0) return;
+  store.entries.clear();
+  notifyPendingFavorites(store);
+}
+
+export function isWorkbenchReadDeniedStatus(cause: unknown): boolean {
+  const status = (cause as { status?: number } | null | undefined)?.status;
+  return status === 401 || status === 403 || status === 404;
+}
+
+/**
+ * Clears cached deliverables list, detail, preview, LRU, and pending favorite
+ * state when any read/write entry point observes an access denial.
+ */
+export function clearDeliverablesScopeOnDenial(
+  scope: WorkbenchQueryScope,
+  options?: {
+    excludeListParams?: readonly WorkbenchKeyPart[];
+    objectId?: string;
+  },
+) {
+  if (scope.signal.aborted) return;
+  if (options?.excludeListParams) {
+    scope.clearData(WORKBENCH_FILES_RESOURCE, ...options.excludeListParams);
+    scope.evictResource(WORKBENCH_FILES_RESOURCE, {
+      excludeParams: options.excludeListParams,
+    });
+  } else {
+    scope.clearResourceData(WORKBENCH_FILES_RESOURCE);
+    scope.evictResource(WORKBENCH_FILES_RESOURCE);
+  }
+  if (options?.objectId) {
+    clearPendingDeliverableFavorite(scope, options.objectId);
+    void scope
+      .evict(WORKBENCH_FILE_DETAIL_RESOURCE, options.objectId)
+      .catch(() => {});
+    scope.evictResource(WORKBENCH_FILE_PREVIEW_RESOURCE, {
+      predicate: (params) => params[0] === options.objectId,
+    });
+    previewLruForScope(scope).deleteMatching(
+      WORKBENCH_FILE_PREVIEW_RESOURCE,
+      (params) => params[0] === options.objectId,
+    );
+  } else {
+    clearAllPendingDeliverableFavorites(scope);
+    scope.evictResource(WORKBENCH_FILE_DETAIL_RESOURCE);
+    scope.evictResource(WORKBENCH_FILE_PREVIEW_RESOURCE);
+    previewLruForScope(scope).clear();
+  }
+}
+
+/**
+ * Clears cached enterprise materials list and preview entries when any read
+ * entry point observes an access denial.
+ */
+export function clearMaterialsScopeOnDenial(
+  scope: WorkbenchQueryScope,
+  options?: {
+    excludeListParams?: readonly WorkbenchKeyPart[];
+    revisionId?: string;
+  },
+) {
+  if (scope.signal.aborted) return;
+  if (options?.excludeListParams) {
+    scope.clearData(
+      ENTERPRISE_MATERIALS_RESOURCE,
+      ...options.excludeListParams,
+    );
+    scope.evictResource(ENTERPRISE_MATERIALS_RESOURCE, {
+      excludeParams: options.excludeListParams,
+    });
+  } else {
+    scope.clearResourceData(ENTERPRISE_MATERIALS_RESOURCE);
+    scope.evictResource(ENTERPRISE_MATERIALS_RESOURCE);
+  }
+  if (options?.revisionId) {
+    scope.evictResource(MATERIAL_PREVIEW_RESOURCE, {
+      predicate: (params) => params[0] === options.revisionId,
+    });
+    previewLruForScope(scope).deleteMatching(
+      MATERIAL_PREVIEW_RESOURCE,
+      (params) => params[0] === options.revisionId,
+    );
+  } else {
+    scope.evictResource(MATERIAL_PREVIEW_RESOURCE);
+    previewLruForScope(scope).clear();
+  }
+}
+
 export interface DeliverableDetailCacheEntry {
   file: WorkbenchDeliverable;
   quotable: boolean;

@@ -50,6 +50,7 @@ import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
 import { WorkbenchIcon } from './workbench-modules';
 import { useReferencePublicationOptions } from './use-reference-publication-options';
 import {
+  clearDeliverablesScopeOnDenial,
   previewLruForScope,
   useWorkbenchPanelQueryScope,
   WORKBENCH_FILE_DETAIL_RESOURCE,
@@ -118,18 +119,7 @@ export function WorkbenchDeliverablePreview(props: {
 
   const forgetPreview = useCallback(() => {
     setDeniedKey(key);
-    if (!queryScope.signal.aborted) {
-      void queryScope
-        .evict(WORKBENCH_FILE_DETAIL_RESOURCE, props.objectId)
-        .catch(() => {});
-      queryScope.evictResource(WORKBENCH_FILE_PREVIEW_RESOURCE, {
-        predicate: (params) => params[0] === props.objectId,
-      });
-      previewLruForScope(queryScope).deleteMatching(
-        WORKBENCH_FILE_PREVIEW_RESOURCE,
-        (params) => params[0] === props.objectId,
-      );
-    }
+    clearDeliverablesScopeOnDenial(queryScope, { objectId: props.objectId });
   }, [key, props.objectId, queryScope]);
 
   const initialSeed = useMemo<DeliverableDetailCacheEntry | undefined>(() => {
@@ -337,10 +327,16 @@ export function WorkspaceFilePreview(props: {
       if (!signal.aborted && accessDenied(error)) {
         previewLru.delete(WORKBENCH_FILE_PREVIEW_RESOURCE, ...previewParams);
         setDenied(true);
-        onAccessDenied?.();
+        if (onAccessDenied) {
+          onAccessDenied();
+        } else {
+          clearDeliverablesScopeOnDenial(queryScope, {
+            objectId: props.objectId,
+          });
+        }
       }
     },
-    [onAccessDenied, previewLru, previewParams],
+    [onAccessDenied, previewLru, previewParams, props.objectId, queryScope],
   );
   const readPage = useCallback(
     (page: { source: true; offset?: number }, signal: AbortSignal) =>

@@ -36,8 +36,11 @@ import {
   moduleLabels,
 } from '../../../apps/web/app/chatflow/workbench-modules';
 import {
+  clearDeliverablesScopeOnDenial,
+  clearMaterialsScopeOnDenial,
   deliverablesQueryParams,
   ENTERPRISE_MATERIALS_RESOURCE,
+  isWorkbenchReadDeniedStatus,
   materialsQueryParams,
   WORKBENCH_FILES_RESOURCE,
   WORKBENCH_LIST_GC_MS,
@@ -682,32 +685,46 @@ export function EmployeePanelsEntries({
           )
             return;
           const employeeId = currentEmployee?.id ?? '';
+          const params = deliverablesQueryParams('all', employeeId, '');
           void queryScope
             .prefetchInfinite<
               Awaited<ReturnType<typeof dataClient.listDeliverables>>,
               string | null
             >({
               resource: WORKBENCH_FILES_RESOURCE,
-              params: deliverablesQueryParams('all', employeeId, ''),
+              params,
               initialPageParam: null,
               getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
               staleTime: WORKBENCH_LIST_STALE_MS,
               gcTime: WORKBENCH_LIST_GC_MS,
               async read(pageParam, signal) {
-                const value = await dataClient.listDeliverables(
-                  {
-                    workspaceId,
-                    category: 'all',
-                    ...(employeeId ? { employeeInstanceId: employeeId } : {}),
-                    query: '',
-                    ...(pageParam ? { cursor: pageParam } : {}),
-                  },
-                  signal,
-                );
-                if (value.viewerId && viewerId && value.viewerId !== viewerId) {
-                  throw Error('文件加载失败，请重新加载。');
+                try {
+                  const value = await dataClient.listDeliverables(
+                    {
+                      workspaceId,
+                      category: 'all',
+                      ...(employeeId ? { employeeInstanceId: employeeId } : {}),
+                      query: '',
+                      ...(pageParam ? { cursor: pageParam } : {}),
+                    },
+                    signal,
+                  );
+                  if (
+                    value.viewerId &&
+                    viewerId &&
+                    value.viewerId !== viewerId
+                  ) {
+                    throw Error('文件加载失败，请重新加载。');
+                  }
+                  return value;
+                } catch (cause) {
+                  if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+                    clearDeliverablesScopeOnDenial(queryScope, {
+                      excludeListParams: params,
+                    });
+                  }
+                  throw cause;
                 }
-                return value;
               },
             })
             .catch(() => {});
@@ -723,13 +740,14 @@ export function EmployeePanelsEntries({
             !viewerId
           )
             return;
+          const params = materialsQueryParams('all', '', undefined);
           void queryScope
             .prefetchInfinite<
               Awaited<ReturnType<typeof dataClient.queryMaterials>>,
               z.infer<typeof ReferenceSearchCursorSchema> | null
             >({
               resource: ENTERPRISE_MATERIALS_RESOURCE,
-              params: materialsQueryParams('all', '', undefined),
+              params,
               initialPageParam: null,
               getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
               staleTime: WORKBENCH_LIST_STALE_MS,
@@ -741,17 +759,26 @@ export function EmployeePanelsEntries({
                   limit: 20,
                   ...(pageParam ? { cursor: pageParam } : {}),
                 });
-                const value = await dataClient.queryMaterials(
-                  { workspaceId, query: input },
-                  signal,
-                );
-                if (
-                  value.viewerId !== viewerId ||
-                  value.options.workspaceId !== workspaceId
-                ) {
-                  throw Error('资料加载失败');
+                try {
+                  const value = await dataClient.queryMaterials(
+                    { workspaceId, query: input },
+                    signal,
+                  );
+                  if (
+                    value.viewerId !== viewerId ||
+                    value.options.workspaceId !== workspaceId
+                  ) {
+                    throw Error('资料加载失败');
+                  }
+                  return value;
+                } catch (cause) {
+                  if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+                    clearMaterialsScopeOnDenial(queryScope, {
+                      excludeListParams: params,
+                    });
+                  }
+                  throw cause;
                 }
-                return value;
               },
             })
             .catch(() => {});

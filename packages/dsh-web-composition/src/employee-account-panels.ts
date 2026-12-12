@@ -1,6 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { WorkbenchDeliverable } from '@allrice/contracts';
-import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
+import {
+  createDeniedWorkbenchQueryScope,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import {
   employeeChoice,
   employeeChoiceId,
@@ -71,8 +74,13 @@ export function bindEmployeeAccountPanels(
   };
   const fileUnreadSource = { getSnapshot: () => fileUnread, subscribe };
 
-  function readFileCatalog(view: EmployeeAccountActiveRoot) {
-    const active = AbortSignal.any([signal, view.signal]);
+  function readFileCatalog(
+    view: EmployeeAccountActiveRoot,
+    scopeSignal?: AbortSignal,
+  ) {
+    const active = scopeSignal
+      ? AbortSignal.any([signal, view.signal, scopeSignal])
+      : AbortSignal.any([signal, view.signal]);
     const {
       organizationId,
       personId,
@@ -427,26 +435,30 @@ export function bindEmployeeAccountPanels(
 
     let filesQueryScope: WorkbenchQueryScope | undefined;
     let materialsQueryScope: WorkbenchQueryScope | undefined;
-    if (
-      !signal.aborted &&
-      workbenchQueries &&
-      !workbenchQueries.document.isDenied({ workspaceId })
-    ) {
-      try {
-        filesQueryScope = workbenchQueries.openWorkspaceScope(
-          workspaceId,
-          'workbench-files',
-        );
-      } catch {
-        filesQueryScope = undefined;
-      }
-      try {
-        materialsQueryScope = workbenchQueries.openWorkspaceScope(
-          workspaceId,
-          'enterprise-materials',
-        );
-      } catch {
-        materialsQueryScope = undefined;
+    if (signal.aborted) {
+      filesQueryScope = createDeniedWorkbenchQueryScope();
+      materialsQueryScope = createDeniedWorkbenchQueryScope();
+    } else if (workbenchQueries) {
+      if (workbenchQueries.document.isDenied({ workspaceId })) {
+        filesQueryScope = createDeniedWorkbenchQueryScope();
+        materialsQueryScope = createDeniedWorkbenchQueryScope();
+      } else {
+        try {
+          filesQueryScope = workbenchQueries.openWorkspaceScope(
+            workspaceId,
+            'workbench-files',
+          );
+        } catch {
+          filesQueryScope = createDeniedWorkbenchQueryScope();
+        }
+        try {
+          materialsQueryScope = workbenchQueries.openWorkspaceScope(
+            workspaceId,
+            'enterprise-materials',
+          );
+        } catch {
+          materialsQueryScope = createDeniedWorkbenchQueryScope();
+        }
       }
     }
 
@@ -464,7 +476,7 @@ export function bindEmployeeAccountPanels(
         queryScope: filesQueryScope,
         refreshKey: scopeKey,
         currentEmployee: { id: employeeInstanceId, name: employeeName },
-        onRead: readFileCatalog(view),
+        onRead: readFileCatalog(view, filesQueryScope?.signal),
         onOpen(file) {
           if (active.aborted || snapshot?.scopeKey !== scopeKey) return;
           const initialDeliverable =

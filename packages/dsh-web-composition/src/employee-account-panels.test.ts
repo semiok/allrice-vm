@@ -392,3 +392,21 @@ it('never re-fetches memories when openEmployeeScope is denied for an active or 
     f.close();
   }
 });
+
+it('passes explicit aborted query scopes for files and materials when workspace access is denied', () => {
+  const f = fixture({ withQueryHub: true });
+  try {
+    const [, port] = vi.mocked(bindEmployeePanelsHttp).mock.lastCall!;
+    f.queryDocument!.denyScope('workspace', { workspaceId });
+    f.open(firstEmployee, id(15));
+    const snapshot = port.getSnapshot(
+      id(15) as Parameters<typeof port.getSnapshot>[0],
+    )!;
+    expect(snapshot.files.queryScope).toBeDefined();
+    expect(snapshot.files.queryScope!.signal.aborted).toBe(true);
+    expect(snapshot.materials.queryScope).toBeDefined();
+    expect(snapshot.materials.queryScope!.signal.aborted).toBe(true);
+  } finally {
+    f.close();
+  }
+});

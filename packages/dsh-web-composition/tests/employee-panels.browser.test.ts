@@ -856,10 +856,34 @@ suite('installed native employee panels with synthetic business owner', () => {
         return cards;
       };
 
+      const verifyTabPanels = async (
+        target: ReturnType<typeof body>,
+        tabs: readonly string[],
+        selected: string,
+      ) => {
+        for (const name of tabs) {
+          const tab = target.getByRole('tab', { name, exact: true });
+          await tab.waitFor();
+          const tabId = await tab.getAttribute('id');
+          const controls = await tab.getAttribute('aria-controls');
+          expect(tabId).toBeTruthy();
+          expect(controls).toBeTruthy();
+          const panel = target.locator(`[role="tabpanel"][id="${controls}"]`);
+          expect(await panel.count()).toBe(1);
+          expect(await panel.getAttribute('aria-labelledby')).toBe(tabId);
+          expect(
+            await panel.evaluate((node) => node.hasAttribute('hidden')),
+          ).toBe(name !== selected);
+        }
+      };
+
       await open('materials');
       const materials = body(page, 'materials');
+      const materialTabs = ['全部', '全公司', '部门', '我的'] as const;
+      await verifyTabPanels(materials, materialTabs, '全部');
       state = 'loading';
       await materials.getByRole('tab', { name: '全公司', exact: true }).click();
+      await verifyTabPanels(materials, materialTabs, '全公司');
       const materialCards = await shape(materials, '正在读取企业资料');
       const matchesMaterials = ({ route }: (typeof pending)[number]) =>
         new URL(route.request().url()).pathname ===

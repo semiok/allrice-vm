@@ -42,6 +42,7 @@ export {
   type CapabilityCardProps,
 } from './capability-card';
 export {
+  createDeniedWorkbenchQueryScope,
   createWorkbenchQueryDocument,
   useOptionalWorkbenchQueryScope,
   useWorkbenchInfiniteQuery,

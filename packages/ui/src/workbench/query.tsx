@@ -1298,6 +1298,96 @@ export function createWorkbenchQueryDocument(
   });
 }
 
+const DENIED_QUERY_CLIENT = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: false,
+      enabled: false,
+    },
+  },
+});
+
+let deniedScopeSeq = 0;
+
+/**
+ * Explicit already-aborted query scope representing a denied or retired
+ * authority boundary. Passing this across host-to-panel props prevents panel
+ * hooks from falling back to a fresh standalone local query document.
+ */
+export function createDeniedWorkbenchQueryScope(
+  reason: unknown = new DOMException(
+    'Workbench scope access denied',
+    'AbortError',
+  ),
+): WorkbenchQueryScope {
+  const signal = AbortSignal.abort(reason);
+  const prefix = Object.freeze([
+    'allrice-workbench',
+    '__denied__',
+    ++deniedScopeSeq,
+  ] as const);
+  const resources = new Map<string, ReturnType<typeof createResource>>();
+  let sequence = 0;
+  const nextGeneration = () => ++sequence;
+  const rejectAborted = () => Promise.reject(signal.reason);
+  const scope: WorkbenchQueryScope = Object.freeze({
+    signal,
+    fetch: rejectAborted,
+    prefetch: rejectAborted,
+    prefetchInfinite: rejectAborted,
+    getData: () => undefined,
+    getDataUpdatedAt: () => undefined,
+    setData: rejectAborted,
+    setResourceData: rejectAborted,
+    revalidate: rejectAborted,
+    revalidateResource: rejectAborted,
+    async cancel() {},
+    clearData() {},
+    clearResourceData() {},
+    evict: rejectAborted,
+    evictResource() {},
+    invalidate: rejectAborted,
+    evictAll() {},
+    createLru(maxEntries = DEFAULT_PREVIEW_LRU_LIMIT) {
+      if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+        throw new RangeError('Workbench LRU maxEntries must be >= 1');
+      }
+      return Object.freeze({
+        maxEntries,
+        touch() {
+          signal.throwIfAborted();
+        },
+        delete() {},
+        deleteMatching() {},
+        has: () => false,
+        fetch: rejectAborted,
+        size: () => 0,
+        keys: () => [],
+        clear() {},
+      });
+    },
+    subscribe: () => () => undefined,
+  });
+  bindings.set(scope, {
+    prefix,
+    resources,
+    client: DENIED_QUERY_CLIENT,
+    nextGeneration,
+    active: () => false,
+    subscribe: () => () => undefined,
+    Provider({ children }) {
+      return (
+        <QueryClientProvider client={DENIED_QUERY_CLIENT}>
+          <ScopeContext.Provider value={scope}>
+            {children}
+          </ScopeContext.Provider>
+        </QueryClientProvider>
+      );
+    },
+  });
+  return scope;
+}
+
 export function WorkbenchQueryProvider({
   scope,
   children,

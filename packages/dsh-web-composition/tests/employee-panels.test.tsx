@@ -1,5 +1,6 @@
 // Unit-only synthetic UI controllers; no browser, DB, model or VM.
 import { Context } from '@deepseek-ai/cordis';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { ReferenceSelectionSchema } from '@allrice/contracts';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {
@@ -34,6 +35,17 @@ import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-fi
 import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
 import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { WorkbenchEntries } from '../../../apps/web/app/chatflow/workbench-modules';
+import {
+  deliverablesQueryParams,
+  ENTERPRISE_MATERIALS_RESOURCE,
+  MATERIAL_PREVIEW_RESOURCE,
+  materialsQueryParams,
+  previewLruForScope,
+  WORKBENCH_FILE_DETAIL_RESOURCE,
+  WORKBENCH_FILE_PREVIEW_RESOURCE,
+  WORKBENCH_FILES_RESOURCE,
+} from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
+import { createEmployeePanelDataClient } from '../../../apps/web/lib/chatflow/employee-panel-data';
 import css from '../src/employee-panels.module.css';
 import { nativeClientModule } from './native-client-module.mjs';
 import {
@@ -728,5 +740,128 @@ describe('right-drawer keep-alive hidden-tab zero side effects & red-dot sync (C
     );
     expect(entries).toContain('3 项新增');
     expect(entries).toContain('记忆，有待确认记忆');
+  });
+
+  it('clears sibling lists, detail, and preview caches when hover prefetch observes 403 denial', async () => {
+    const { ctx } = setup();
+    const owner = syntheticPanelsOwner();
+    const authority = new AbortController();
+    const doc = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'doc-prefetch-deny',
+        organizationId: '00000000-0000-4000-8000-000000000001',
+        personId: '00000000-0000-4000-8000-000000000003',
+      },
+      authority.signal,
+    );
+    try {
+      const filesScope = doc.openWorkspaceScope(
+        {
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          moduleId: 'workbench-files',
+        },
+        authority.signal,
+      );
+      const materialsScope = doc.openWorkspaceScope(
+        {
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          moduleId: 'enterprise-materials',
+        },
+        authority.signal,
+      );
+      const empId = '00000000-0000-4000-8000-000000000004';
+      const objId = '00000000-0000-4000-8000-000000000101';
+      const revId = '00000000-0000-4000-8000-000000000201';
+      await filesScope.setData(
+        WORKBENCH_FILES_RESOURCE,
+        { pages: [{ files: [{ objectId: objId }] }], pageParams: [null] },
+        ...deliverablesQueryParams('artifact', empId, ''),
+      );
+      await filesScope.setData(
+        WORKBENCH_FILE_DETAIL_RESOURCE,
+        { file: { objectId: objId } },
+        objId,
+      );
+      await previewLruForScope(filesScope).fetch({
+        resource: WORKBENCH_FILE_PREVIEW_RESOURCE,
+        params: [objId, 'secret.md', 'workbench'],
+        staleTime: 60_000,
+        read: async () => ({ kind: 'text', text: 'secret' }),
+      });
+      await materialsScope.setData(
+        ENTERPRISE_MATERIALS_RESOURCE,
+        {
+          pages: [{ references: [{ revisionId: revId }] }],
+          pageParams: [null],
+        },
+        ...materialsQueryParams('company', '', undefined),
+      );
+      await previewLruForScope(materialsScope).fetch({
+        resource: MATERIAL_PREVIEW_RESOURCE,
+        params: [revId, '00000000-0000-4000-8000-000000000002'],
+        staleTime: 60_000,
+        read: async () => ({ kind: 'text', text: 'material' }),
+      });
+
+      const deniedError = Object.assign(Error('无权访问'), { status: 403 });
+      const dataClient = createEmployeePanelDataClient({
+        listDeliverables: async () => {
+          throw deniedError;
+        },
+        queryMaterials: async () => {
+          throw deniedError;
+        },
+      });
+      const base = owner.snapshot();
+      const snapshot = {
+        ...base,
+        files: {
+          ...base.files,
+          viewerId: '00000000-0000-4000-8000-000000000003',
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          currentEmployee: { id: empId, name: '数据分析' },
+          dataClient,
+          queryScope: filesScope,
+        },
+        materials: {
+          ...base.materials,
+          viewerId: '00000000-0000-4000-8000-000000000003',
+          workspaceId: '00000000-0000-4000-8000-000000000002',
+          dataClient,
+          queryScope: materialsScope,
+        },
+      };
+      const element = EmployeePanelsEntries({
+        ...headerProps(ctx, owner),
+        snapshot,
+        filesUnread: 0,
+        memoryPending: false,
+      }) as ReactElement<{ onPrefetch?: (kind: string) => void }>;
+
+      element.props.onPrefetch?.('files');
+      element.props.onPrefetch?.('materials');
+
+      await vi.waitFor(() => {
+        expect(
+          filesScope.getData(
+            WORKBENCH_FILES_RESOURCE,
+            ...deliverablesQueryParams('artifact', empId, ''),
+          ),
+        ).toBeUndefined();
+        expect(
+          filesScope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, objId),
+        ).toBeUndefined();
+        expect(previewLruForScope(filesScope).size()).toBe(0);
+        expect(
+          materialsScope.getData(
+            ENTERPRISE_MATERIALS_RESOURCE,
+            ...materialsQueryParams('company', '', undefined),
+          ),
+        ).toBeUndefined();
+        expect(previewLruForScope(materialsScope).size()).toBe(0);
+      });
+    } finally {
+      doc.dispose();
+    }
   });
 });

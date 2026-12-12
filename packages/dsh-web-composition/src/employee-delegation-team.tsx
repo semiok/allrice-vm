@@ -16,6 +16,7 @@ import {
   StateDot,
   Tag,
   Tooltip,
+  useDismissOnOutsidePointer,
   type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -267,9 +268,14 @@ export function bindEmployeeDelegationTeam(
     }, [stopHover]);
 
     useEffect(() => stopHover, [stopHover]);
-    useLayoutEffect(() => {
-      if (open && pinned.current) panel.current?.focus();
-    }, [open]);
+    useDismissOnOutsidePointer(
+      root,
+      open,
+      (next) => {
+        if (!next) close();
+      },
+      panel,
+    );
 
     useEffect(() => {
       if (!open) return;
@@ -376,20 +382,47 @@ export function bindEmployeeDelegationTeam(
           compact ? css.panel + ' ' + css.panelCompact : css.panel
         }
         ariaLabel="智能体团队"
-        onOpenChange={(nextOpen, reason) => {
+        shouldFocusOnOpen={() => pinned.current}
+        onOpenChange={(nextOpen, details) => {
           if (nextOpen) {
+            if (owner.signal.aborted) {
+              details.cancel();
+              return;
+            }
             stopHover();
             pinned.current = true;
+            if (open) {
+              panel.current?.focus();
+              return;
+            }
             setReceipt(undefined);
             setOpen(true);
             return;
           }
-          if (reason === 'trigger-press') {
+          if (details.reason === 'trigger-press') {
+            details.cancel();
             stopHover();
             pinned.current = true;
             panel.current?.focus();
             return;
           }
+          // Stock rc.2 TeamAction dismisses outside clicks via capture-phase
+          // pointerdown (`useDismissOnOutsidePointer`), not Base UI's click-based
+          // `outside-press`. Non-guard `focus-out` (e.g. composer focus on thread
+          // restore) is also canceled, while Base UI focus-guard Tab exit remains
+          // enabled to prevent a keyboard focus trap under `<Popover>`.
+          if (
+            details.reason === 'outside-press' ||
+            (details.reason === 'focus-out' && !details.fromFocusGuard)
+          ) {
+            details.cancel();
+            return;
+          }
+          if (
+            details.reason === 'escape-key' &&
+            panel.current?.contains(document.activeElement)
+          )
+            trigger.current?.focus();
           close();
         }}
         onRootMouseLeave={scheduleClose}

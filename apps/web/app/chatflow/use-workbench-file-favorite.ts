@@ -7,16 +7,48 @@ import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-
 import { useEmployeePanelData } from './use-employee-panel-data';
 import {
   applyDeliverableFavoriteToScope,
+  clearDeliverablesScopeOnDenial,
   clearPendingDeliverableFavorite,
-  previewLruForScope,
+  isWorkbenchReadDeniedStatus,
   WORKBENCH_FILE_DETAIL_RESOURCE,
-  WORKBENCH_FILE_PREVIEW_RESOURCE,
   WORKBENCH_FILES_RESOURCE,
 } from './use-workbench-panel-query-scope';
 
-function isAccessDeniedError(cause: unknown): boolean {
-  const status = (cause as { status?: number } | null | undefined)?.status;
-  return status === 401 || status === 403 || status === 404;
+interface PendingOptimisticFavorite {
+  generation: number;
+  objectId: string;
+  scope: WorkbenchQueryScope;
+  rollback: () => Promise<void>;
+}
+
+function releasePendingOptimisticFavorite(
+  pendingRef: { current: PendingOptimisticFavorite | null },
+  reconcile: boolean,
+) {
+  const pending = pendingRef.current;
+  if (!pending) return;
+  pendingRef.current = null;
+  const { scope, objectId, rollback } = pending;
+  if (!scope.signal.aborted) {
+    clearPendingDeliverableFavorite(scope, objectId);
+  }
+  void rollback()
+    .then(() => {
+      if (!reconcile || scope.signal.aborted) return;
+      void scope
+        .revalidateResource(WORKBENCH_FILES_RESOURCE, {
+          refetchType: 'active',
+        })
+        .catch(() => {});
+      if (
+        scope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, objectId) !== undefined
+      ) {
+        void scope
+          .revalidate(WORKBENCH_FILE_DETAIL_RESOURCE, objectId)
+          .catch(() => {});
+      }
+    })
+    .catch(() => {});
 }
 
 /** A personal preference; the server independently checks the current actor and file. */
@@ -40,11 +72,7 @@ export function useWorkbenchFileFavorite(props: {
   } | null>(null);
   const writeEpoch = useRef(0);
   const activeEpoch = useRef(0);
-  const pendingOptimistic = useRef<{
-    generation: number;
-    objectId: string;
-    rollback: () => Promise<void>;
-  } | null>(null);
+  const pendingOptimistic = useRef<PendingOptimisticFavorite | null>(null);
   const [state, setState] = useState({ key, data, using: '', error: '' });
   useEffect(() => {
     const controller =
@@ -56,27 +84,19 @@ export function useWorkbenchFileFavorite(props: {
     request.current = { key, data, controller };
     ++writeEpoch.current;
     ++activeEpoch.current;
-    pendingOptimistic.current = null;
+    releasePendingOptimisticFavorite(pendingOptimistic, true);
     setState({ key, data, using: '', error: '' });
     return () => {
       ++writeEpoch.current;
       ++activeEpoch.current;
-      pendingOptimistic.current = null;
+      releasePendingOptimisticFavorite(pendingOptimistic, true);
       controller.abort();
     };
   }, [key, data]);
   useEffect(() => {
     if (!props.active) {
       ++activeEpoch.current;
-      const pending = pendingOptimistic.current;
-      if (pending) {
-        pendingOptimistic.current = null;
-        const scope = current.current.queryScope;
-        if (scope && !scope.signal.aborted) {
-          clearPendingDeliverableFavorite(scope, pending.objectId);
-        }
-        void pending.rollback().catch(() => {});
-      }
+      releasePendingOptimisticFavorite(pendingOptimistic, false);
       setState((prior) =>
         prior.key === key && prior.using ? { ...prior, using: '' } : prior,
       );
@@ -123,6 +143,7 @@ export function useWorkbenchFileFavorite(props: {
           pendingOptimistic.current = {
             generation,
             objectId,
+            scope,
             rollback: optimistic.rollback,
           };
         }
@@ -130,6 +151,13 @@ export function useWorkbenchFileFavorite(props: {
         optimistic = undefined;
       }
     }
+
+    if (
+      controller.signal.aborted ||
+      generation !== writeEpoch.current ||
+      startedActiveEpoch !== activeEpoch.current
+    )
+      return;
 
     try {
       const result = await data.favorite(
@@ -188,24 +216,9 @@ export function useWorkbenchFileFavorite(props: {
         !controller.signal.aborted &&
         scope &&
         !scope.signal.aborted &&
-        isAccessDeniedError(cause)
+        isWorkbenchReadDeniedStatus(cause)
       ) {
-        scope.clearResourceData(WORKBENCH_FILES_RESOURCE);
-        void scope
-          .revalidateResource(WORKBENCH_FILES_RESOURCE, {
-            refetchType: 'active',
-          })
-          .catch(() => {});
-        void scope
-          .evict(WORKBENCH_FILE_DETAIL_RESOURCE, objectId)
-          .catch(() => {});
-        scope.evictResource(WORKBENCH_FILE_PREVIEW_RESOURCE, {
-          predicate: (params) => params[0] === objectId,
-        });
-        previewLruForScope(scope).deleteMatching(
-          WORKBENCH_FILE_PREVIEW_RESOURCE,
-          (params) => params[0] === objectId,
-        );
+        clearDeliverablesScopeOnDenial(scope, { objectId });
       }
       if (
         !controller.signal.aborted &&

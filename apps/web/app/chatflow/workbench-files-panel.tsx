@@ -24,6 +24,7 @@ import {
   IconButton,
   StatusNotice,
   Tabs,
+  TabsContent,
   TabsList,
   TabsTrigger,
   useWorkbenchInfiniteQuery,
@@ -53,9 +54,10 @@ import { FileRow } from './dsh-upstream/files/FileRow';
 import { formatFileListDate } from '../../lib/chatflow/file-list-date';
 import { useReferencePublicationOptions } from './use-reference-publication-options';
 import {
+  clearDeliverablesScopeOnDenial,
   deliverablesQueryParams,
   getPendingDeliverableFavorites,
-  previewLruForScope,
+  isWorkbenchReadDeniedStatus,
   usePendingDeliverableFavoritesVersion,
   useWorkbenchPanelQueryScope,
   WORKBENCH_FILE_DETAIL_RESOURCE,
@@ -66,6 +68,13 @@ import {
 } from './use-workbench-panel-query-scope';
 
 type FileCategory = 'all' | 'artifact' | 'upload' | 'favorite';
+
+const fileCategories = [
+  ['all', '全部'],
+  ['artifact', '员工交付'],
+  ['upload', '我的上传'],
+  ['favorite', '我的收藏'],
+] as const;
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : '操作未完成，请重试。';
@@ -230,17 +239,11 @@ export function WorkbenchFilesPanel(props: {
           setWithdrawnCatalog(false);
           return value;
         } catch (cause) {
-          if (!signal.aborted) {
-            const status = (cause as { status?: number } | null | undefined)
-              ?.status;
-            if (status === 401 || status === 403 || status === 404) {
-              setWithdrawnCatalog(true);
-              queryScope.clearData(WORKBENCH_FILES_RESOURCE, ...queryParams);
-              queryScope.evictResource(WORKBENCH_FILES_RESOURCE, {
-                excludeParams: queryParams,
-              });
-              previewLruForScope(queryScope).clear();
-            }
+          if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+            setWithdrawnCatalog(true);
+            clearDeliverablesScopeOnDenial(queryScope, {
+              excludeListParams: queryParams,
+            });
           }
           throw cause;
         }
@@ -343,11 +346,10 @@ export function WorkbenchFilesPanel(props: {
 
   const reload = useCallback(() => {
     setLinkRevision((n) => n + 1);
-    if (!queryScope.signal.aborted) {
-      void queryScope
-        .revalidateResource(WORKBENCH_FILES_RESOURCE, { refetchType: 'active' })
-        .catch(() => {});
-    }
+    if (queryScope.signal.aborted) return;
+    void queryScope
+      .revalidateResource(WORKBENCH_FILES_RESOURCE, { refetchType: 'active' })
+      .catch(() => {});
     if (props.active) {
       void deliverablesQuery.refetch().catch(() => {});
     }
@@ -409,7 +411,7 @@ export function WorkbenchFilesPanel(props: {
 
   // DeepLink `?file=` strictly guarded by `props.active` (zero hidden execution).
   useEffect(() => {
-    if (!props.active) return;
+    if (!props.active || queryScope.signal.aborted) return;
     const url = new URL(window.location.href),
       id = UuidSchema.safeParse(url.searchParams.get('file'));
     if (!id.success) return;
@@ -556,6 +558,7 @@ export function WorkbenchFilesPanel(props: {
         />
       </div>
       <Tabs
+        className={css.tabsRoot}
         value={category}
         onValueChange={(value) => {
           if (
@@ -569,178 +572,200 @@ export function WorkbenchFilesPanel(props: {
         }}
       >
         <TabsList className={css.tabsList} aria-label="文件类型">
-          {(
-            [
-              ['all', '全部'],
-              ['artifact', '员工交付'],
-              ['upload', '我的上传'],
-              ['favorite', '我的收藏'],
-            ] as const
-          ).map(([id, label]) => (
+          {fileCategories.map(([id, label]) => (
             <TabsTrigger key={id} value={id} className={css.tabTrigger}>
               {label}
             </TabsTrigger>
           ))}
         </TabsList>
-      </Tabs>
-      {(error ||
-        download.error ||
-        referenceActions.error ||
-        favorite.error ||
-        (linkStatus?.scope === props.ownerKey && linkStatus.error)) && (
-        <WorkbenchPanelAlert>
-          {error ||
-            download.error ||
-            referenceActions.error ||
-            favorite.error ||
-            linkStatus?.error}
-          {(error || linkStatus?.error) && (
-            <Button type="button" variant="outline" size="xs" onClick={reload}>
-              重新加载
-            </Button>
-          )}
-        </WorkbenchPanelAlert>
-      )}
-      {referenceActions.notice && (
-        <StatusNotice className={css.notice}>
-          {referenceActions.notice}
-        </StatusNotice>
-      )}
-      <div
-        className={nativeFiles.body}
-        ref={list}
-        aria-busy={loading}
-        onScroll={() => {
-          const node = list.current;
-          if (!node) return;
-          savedScrollTop.current = node.scrollTop;
-          if (
-            props.active &&
-            node.scrollHeight - node.scrollTop - node.clientHeight < 80 &&
-            deliverablesQuery.hasNextPage &&
-            !deliverablesQuery.isFetchingNextPage &&
-            !loading &&
-            !error
-          ) {
-            void deliverablesQuery.fetchNextPage();
-          }
-        }}
-      >
-        {files.map((file) => {
-          const created = formatFileListDate(file.createdAt);
-          const scope = file.publication
-            ? file.publication.audience.scope === 'company'
-              ? '全公司'
-              : file.publication.audience.scope === 'personal'
-                ? '仅自己'
-                : publicationOptions?.departments
-                    ?.filter((department) =>
-                      file.publication!.audience.departmentIds.includes(
-                        department.id,
-                      ),
-                    )
-                    .map((department) => department.name)
-                    .join('、')
-            : '';
-          const isQuotable = !!catalog?.quotableFileIds.includes(file.objectId);
-          return (
-            <FileRow
-              key={file.objectId}
-              fileId={file.objectId}
-              fileName={file.fileName}
-              onOpen={() => handleOpen(file)}
-              titleLeading={
-                file.favorite ? (
-                  <span className={css.favorite} aria-label="已收藏">
-                    <WorkbenchIcon kind="star" filled size={13} />
-                  </span>
-                ) : undefined
-              }
-              subtitle={
-                <>
-                  {created}
-                  {file.publication && (
-                    <>
-                      {' '}
-                      · <WorkbenchIcon kind="materials" size={13} /> {scope}
-                    </>
-                  )}
-                </>
-              }
-              subtitleTitle={[created, scope].filter(Boolean).join(' · ')}
-              actions={
-                <>
-                  {referenceActions.pending?.fileId === file.objectId && (
-                    <ReferencePrepareStatus
-                      inline
-                      fileName={referenceActions.pending.reference.fileName}
-                      onCancel={referenceActions.cancel}
-                    />
-                  )}
-                  <FileMenu
-                    active={props.active}
-                    file={file}
-                    disabled={
-                      !referenceActions.canUse ||
-                      referenceActions.using !== null ||
-                      !isQuotable
+        {fileCategories.map(([id]) => (
+          <TabsContent key={id} value={id} keepMounted className={css.tabPanel}>
+            {category === id && (
+              <>
+                {(error ||
+                  download.error ||
+                  referenceActions.error ||
+                  favorite.error ||
+                  (linkStatus?.scope === props.ownerKey &&
+                    linkStatus.error)) && (
+                  <WorkbenchPanelAlert>
+                    {error ||
+                      download.error ||
+                      referenceActions.error ||
+                      favorite.error ||
+                      linkStatus?.error}
+                    {(error || linkStatus?.error) && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={reload}
+                      >
+                        重新加载
+                      </Button>
+                    )}
+                  </WorkbenchPanelAlert>
+                )}
+                {referenceActions.notice && (
+                  <StatusNotice className={css.notice}>
+                    {referenceActions.notice}
+                  </StatusNotice>
+                )}
+                <div
+                  className={nativeFiles.body}
+                  ref={list}
+                  aria-busy={loading}
+                  onScroll={() => {
+                    const node = list.current;
+                    if (!node) return;
+                    savedScrollTop.current = node.scrollTop;
+                    if (
+                      props.active &&
+                      node.scrollHeight - node.scrollTop - node.clientHeight <
+                        80 &&
+                      deliverablesQuery.hasNextPage &&
+                      !deliverablesQuery.isFetchingNextPage &&
+                      !loading &&
+                      !error
+                    ) {
+                      void deliverablesQuery.fetchNextPage();
                     }
-                    onUse={() => void referenceActions.useFile(file)}
-                    onDownload={
-                      props.dataClient
-                        ? () =>
-                            void download.download(
-                              (signal) =>
-                                data.downloadDeliverable(
-                                  {
-                                    workspaceId: props.workspaceId,
-                                    objectId: file.objectId,
-                                  },
-                                  signal,
+                  }}
+                >
+                  {files.map((file) => {
+                    const created = formatFileListDate(file.createdAt);
+                    const scope = file.publication
+                      ? file.publication.audience.scope === 'company'
+                        ? '全公司'
+                        : file.publication.audience.scope === 'personal'
+                          ? '仅自己'
+                          : publicationOptions?.departments
+                              ?.filter((department) =>
+                                file.publication!.audience.departmentIds.includes(
+                                  department.id,
                                 ),
-                              file.fileName,
-                            )
-                        : undefined
-                    }
-                    favoriteDisabled={favorite.disabled || !!favorite.using}
-                    onFavorite={() =>
-                      void favorite.setFavorite(
-                        file.objectId,
-                        !file.favorite,
-                        file,
-                        isQuotable,
-                      )
-                    }
-                    onPublish={
-                      props.onPublish && catalog?.viewerId === props.viewerId
-                        ? () => props.onPublish?.(file)
-                        : undefined
-                    }
-                  />
-                </>
-              }
-            />
-          );
-        })}
-        {!files.length && !loading && !error && !favorite.error && (
-          <div className={css.empty}>
-            <WorkbenchIcon kind="files" size={36} />
-            <h3>
-              {query
-                ? '未找到相关文件'
-                : category === 'favorite'
-                  ? '还没有收藏'
-                  : '还没有交付成果'}
-            </h3>
-            <p>
-              {query
-                ? '换个关键词试试。'
-                : '员工交付的文件和你在对话中上传的文件会显示在这里。'}
-            </p>
-          </div>
-        )}
-        {loading && <WorkbenchListLoading label="正在读取交付成果" />}
-      </div>
+                              )
+                              .map((department) => department.name)
+                              .join('、')
+                      : '';
+                    const isQuotable = !!catalog?.quotableFileIds.includes(
+                      file.objectId,
+                    );
+                    return (
+                      <FileRow
+                        key={file.objectId}
+                        fileId={file.objectId}
+                        fileName={file.fileName}
+                        onOpen={() => handleOpen(file)}
+                        titleLeading={
+                          file.favorite ? (
+                            <span className={css.favorite} aria-label="已收藏">
+                              <WorkbenchIcon kind="star" filled size={13} />
+                            </span>
+                          ) : undefined
+                        }
+                        subtitle={
+                          <>
+                            {created}
+                            {file.publication && (
+                              <>
+                                {' '}
+                                · <WorkbenchIcon
+                                  kind="materials"
+                                  size={13}
+                                />{' '}
+                                {scope}
+                              </>
+                            )}
+                          </>
+                        }
+                        subtitleTitle={[created, scope]
+                          .filter(Boolean)
+                          .join(' · ')}
+                        actions={
+                          <>
+                            {referenceActions.pending?.fileId ===
+                              file.objectId && (
+                              <ReferencePrepareStatus
+                                inline
+                                fileName={
+                                  referenceActions.pending.reference.fileName
+                                }
+                                onCancel={referenceActions.cancel}
+                              />
+                            )}
+                            <FileMenu
+                              active={props.active}
+                              file={file}
+                              disabled={
+                                !referenceActions.canUse ||
+                                referenceActions.using !== null ||
+                                !isQuotable
+                              }
+                              onUse={() => void referenceActions.useFile(file)}
+                              onDownload={
+                                props.dataClient
+                                  ? () =>
+                                      void download.download(
+                                        (signal) =>
+                                          data.downloadDeliverable(
+                                            {
+                                              workspaceId: props.workspaceId,
+                                              objectId: file.objectId,
+                                            },
+                                            signal,
+                                          ),
+                                        file.fileName,
+                                      )
+                                  : undefined
+                              }
+                              favoriteDisabled={
+                                favorite.disabled || !!favorite.using
+                              }
+                              onFavorite={() =>
+                                void favorite.setFavorite(
+                                  file.objectId,
+                                  !file.favorite,
+                                  file,
+                                  isQuotable,
+                                )
+                              }
+                              onPublish={
+                                props.onPublish &&
+                                catalog?.viewerId === props.viewerId
+                                  ? () => props.onPublish?.(file)
+                                  : undefined
+                              }
+                            />
+                          </>
+                        }
+                      />
+                    );
+                  })}
+                  {!files.length && !loading && !error && !favorite.error && (
+                    <div className={css.empty}>
+                      <WorkbenchIcon kind="files" size={36} />
+                      <h3>
+                        {query
+                          ? '未找到相关文件'
+                          : category === 'favorite'
+                            ? '还没有收藏'
+                            : '还没有交付成果'}
+                      </h3>
+                      <p>
+                        {query
+                          ? '换个关键词试试。'
+                          : '员工交付的文件和你在对话中上传的文件会显示在这里。'}
+                      </p>
+                    </div>
+                  )}
+                  {loading && <WorkbenchListLoading label="正在读取交付成果" />}
+                </div>
+              </>
+            )}
+          </TabsContent>
+        ))}
+      </Tabs>
     </section>
   );
 }

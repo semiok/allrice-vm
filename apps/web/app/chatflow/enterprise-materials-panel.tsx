@@ -26,6 +26,7 @@ import {
   IconButton,
   StatusNotice,
   Tabs,
+  TabsContent,
   TabsList,
   TabsTrigger,
   useWorkbenchInfiniteQuery,
@@ -73,7 +74,9 @@ import nativeFiles from './dsh-upstream/files/FilesBody.module.css';
 import { FileRow } from './dsh-upstream/files/FileRow';
 import { formatFileListDate } from '../../lib/chatflow/file-list-date';
 import {
+  clearMaterialsScopeOnDenial,
   ENTERPRISE_MATERIALS_RESOURCE,
+  isWorkbenchReadDeniedStatus,
   MATERIAL_PREVIEW_RESOURCE,
   materialsQueryParams,
   previewLruForScope,
@@ -245,20 +248,11 @@ export function EnterpriseMaterialsPanel(props: {
           setWithdrawnCatalog(false);
           return value;
         } catch (cause) {
-          if (!signal.aborted) {
-            const status = (cause as { status?: number } | null | undefined)
-              ?.status;
-            if (status === 401 || status === 403 || status === 404) {
-              setWithdrawnCatalog(true);
-              queryScope.clearData(
-                ENTERPRISE_MATERIALS_RESOURCE,
-                ...queryParams,
-              );
-              queryScope.evictResource(ENTERPRISE_MATERIALS_RESOURCE, {
-                excludeParams: queryParams,
-              });
-              previewLruForScope(queryScope).clear();
-            }
+          if (!signal.aborted && isWorkbenchReadDeniedStatus(cause)) {
+            setWithdrawnCatalog(true);
+            clearMaterialsScopeOnDenial(queryScope, {
+              excludeListParams: queryParams,
+            });
           }
           throw cause;
         }
@@ -268,13 +262,12 @@ export function EnterpriseMaterialsPanel(props: {
   );
 
   const reload = useCallback(() => {
-    if (!queryScope.signal.aborted) {
-      void queryScope
-        .revalidateResource(ENTERPRISE_MATERIALS_RESOURCE, {
-          refetchType: 'active',
-        })
-        .catch(() => {});
-    }
+    if (queryScope.signal.aborted) return;
+    void queryScope
+      .revalidateResource(ENTERPRISE_MATERIALS_RESOURCE, {
+        refetchType: 'active',
+      })
+      .catch(() => {});
     if (props.active && props.viewerId) {
       void materialsQuery.refetch().catch(() => {});
     }
@@ -291,14 +284,9 @@ export function EnterpriseMaterialsPanel(props: {
         return;
       if (!queryScope.signal.aborted) {
         setWithdrawnCatalog(true);
-        queryScope.evictResource(ENTERPRISE_MATERIALS_RESOURCE);
-        if (failedRevisionId) {
-          previewLruForScope(queryScope).delete(
-            MATERIAL_PREVIEW_RESOURCE,
-            failedRevisionId,
-            props.workspaceId,
-          );
-        }
+        clearMaterialsScopeOnDenial(queryScope, {
+          revisionId: failedRevisionId,
+        });
       }
       setSelected(null);
       setDeniedRevisions([]);
@@ -308,7 +296,7 @@ export function EnterpriseMaterialsPanel(props: {
       }));
       if ((cause as { status?: number }).status === 404) reload();
     },
-    [identity, data, queryScope, reload, props.workspaceId],
+    [identity, data, queryScope, reload],
   );
 
   const downloadFile = (r: ReferenceRevision) =>
@@ -877,6 +865,7 @@ export function EnterpriseMaterialsPanel(props: {
             )}
           </div>
           <Tabs
+            className={files.tabsRoot}
             value={category}
             onValueChange={(value) => {
               if (
@@ -900,138 +889,160 @@ export function EnterpriseMaterialsPanel(props: {
                 </TabsTrigger>
               ))}
             </TabsList>
-          </Tabs>
-          {queryError ? (
-            <WorkbenchPanelAlert>
-              资料加载失败{' '}
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                onClick={reload}
+            {Object.keys(categories).map((value) => (
+              <TabsContent
+                key={value}
+                value={value}
+                keepMounted
+                className={files.tabPanel}
               >
-                重新加载
-              </Button>
-            </WorkbenchPanelAlert>
-          ) : !catalog ? (
-            <WorkbenchListLoading label="正在读取企业资料" />
-          ) : (
-            <div
-              className={nativeFiles.body}
-              ref={list}
-              aria-busy={loading}
-              onScroll={() => {
-                const node = list.current;
-                if (!node) return;
-                savedScrollTop.current = node.scrollTop;
-                if (
-                  props.active &&
-                  node.scrollHeight - node.scrollTop - node.clientHeight < 80 &&
-                  materialsQuery.hasNextPage &&
-                  !materialsQuery.isFetchingNextPage &&
-                  !loading &&
-                  !queryError
-                ) {
-                  void materialsQuery.fetchNextPage();
-                }
-              }}
-            >
-              {catalog.references
-                .filter((r) => r.publication)
-                .map((r) => {
-                  const subtitle = `${r.purpose} · ${r.publication!.publisherId === props.viewerId ? '我' : r.publication!.publisherName} · ${formatFileListDate(r.createdAt)}`;
-                  const searchMatches = query.trim()
-                    ? catalog.matches.filter(
-                        (match) => match.revisionId === r.revisionId,
-                      )
-                    : [];
-                  const preparing = preparingReference === r.revisionId;
-                  const reservePreparation = searchMatches.length > 0;
-                  return (
-                    <FileRow
-                      key={r.revisionId}
-                      fileId={r.revisionId}
-                      fileName={r.fileName}
-                      disabled={deniedRevisions.includes(r.revisionId)}
-                      onOpen={() =>
-                        setSelected({
-                          sourceId: r.sourceId,
-                          revisionId: r.revisionId,
-                        })
-                      }
-                      titleTrailing={
-                        <span
-                          className={css.scope}
-                          title={audienceLabel(r)}
-                          data-file-row-scope
-                        >
-                          {audienceLabel(r)}
-                        </span>
-                      }
-                      subtitle={subtitle}
-                      subtitleTitle={subtitle}
-                      supplement={searchMatches.map((match) => (
-                        <span className={css.excerpt} key={match.revisionId}>
-                          <MarkedExcerpt
-                            content={match.content}
-                            query={query.trim()}
-                          />
-                        </span>
-                      ))}
-                      actions={
-                        <>
-                          {!props.readOnly &&
-                            (preparing || reservePreparation) && (
-                              <ReferencePrepareStatus
-                                inline
-                                reserved={!preparing}
-                                fileName={r.fileName}
-                                onCancel={cancelQuote}
-                              />
-                            )}
-                          {iconAction(
-                            '引用到对话',
-                            <IconPlusOutlineRegular size={15} />,
-                            () => void quote(r),
-                            quoteDisabled(r),
-                            nativeFiles.tool,
-                            true,
-                          )}
-                          <MaterialMenu
-                            active={props.active}
-                            reference={r}
-                            downloadUrl={downloadUrl(r)}
-                            onDownload={
-                              scopedDownload ? () => downloadFile(r) : undefined
-                            }
-                            onCopy={() => void copy(r)}
-                            onManage={
-                              canManage(r) && props.onManage
-                                ? (kind) => manage(r, kind)
-                                : undefined
-                            }
-                            className={`${nativeFiles.tool} ${files.rowIconButton}`}
-                            iconSize={15}
-                          />
-                        </>
-                      }
-                    />
-                  );
-                })}
-              {!catalog.references.length && (
-                <div className={files.empty}>
-                  <WorkbenchIcon kind="materials" size={36} />
-                  <h3>{query.trim() ? '未找到相关资料' : '还没有企业资料'}</h3>
-                  <p>
-                    {query.trim()
-                      ? '换个关键词试试。'
-                      : '你可以上传文件，也可以从交付成果添加。'}
-                  </p>
-                </div>
-              )}
-              {loading && <WorkbenchListLoading label="正在读取企业资料" />}
-            </div>
-          )}
+                {category === value &&
+                  (queryError ? (
+                    <WorkbenchPanelAlert>
+                      资料加载失败{' '}
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={reload}
+                      >
+                        重新加载
+                      </Button>
+                    </WorkbenchPanelAlert>
+                  ) : !catalog ? (
+                    <WorkbenchListLoading label="正在读取企业资料" />
+                  ) : (
+                    <div
+                      className={nativeFiles.body}
+                      ref={list}
+                      aria-busy={loading}
+                      onScroll={() => {
+                        const node = list.current;
+                        if (!node) return;
+                        savedScrollTop.current = node.scrollTop;
+                        if (
+                          props.active &&
+                          node.scrollHeight -
+                            node.scrollTop -
+                            node.clientHeight <
+                            80 &&
+                          materialsQuery.hasNextPage &&
+                          !materialsQuery.isFetchingNextPage &&
+                          !loading &&
+                          !queryError
+                        ) {
+                          void materialsQuery.fetchNextPage();
+                        }
+                      }}
+                    >
+                      {catalog.references
+                        .filter((r) => r.publication)
+                        .map((r) => {
+                          const subtitle = `${r.purpose} · ${r.publication!.publisherId === props.viewerId ? '我' : r.publication!.publisherName} · ${formatFileListDate(r.createdAt)}`;
+                          const searchMatches = query.trim()
+                            ? catalog.matches.filter(
+                                (match) => match.revisionId === r.revisionId,
+                              )
+                            : [];
+                          const preparing = preparingReference === r.revisionId;
+                          const reservePreparation = searchMatches.length > 0;
+                          return (
+                            <FileRow
+                              key={r.revisionId}
+                              fileId={r.revisionId}
+                              fileName={r.fileName}
+                              disabled={deniedRevisions.includes(r.revisionId)}
+                              onOpen={() =>
+                                setSelected({
+                                  sourceId: r.sourceId,
+                                  revisionId: r.revisionId,
+                                })
+                              }
+                              titleTrailing={
+                                <span
+                                  className={css.scope}
+                                  title={audienceLabel(r)}
+                                  data-file-row-scope
+                                >
+                                  {audienceLabel(r)}
+                                </span>
+                              }
+                              subtitle={subtitle}
+                              subtitleTitle={subtitle}
+                              supplement={searchMatches.map((match) => (
+                                <span
+                                  className={css.excerpt}
+                                  key={match.revisionId}
+                                >
+                                  <MarkedExcerpt
+                                    content={match.content}
+                                    query={query.trim()}
+                                  />
+                                </span>
+                              ))}
+                              actions={
+                                <>
+                                  {!props.readOnly &&
+                                    (preparing || reservePreparation) && (
+                                      <ReferencePrepareStatus
+                                        inline
+                                        reserved={!preparing}
+                                        fileName={r.fileName}
+                                        onCancel={cancelQuote}
+                                      />
+                                    )}
+                                  {iconAction(
+                                    '引用到对话',
+                                    <IconPlusOutlineRegular size={15} />,
+                                    () => void quote(r),
+                                    quoteDisabled(r),
+                                    nativeFiles.tool,
+                                    true,
+                                  )}
+                                  <MaterialMenu
+                                    active={props.active}
+                                    reference={r}
+                                    downloadUrl={downloadUrl(r)}
+                                    onDownload={
+                                      scopedDownload
+                                        ? () => downloadFile(r)
+                                        : undefined
+                                    }
+                                    onCopy={() => void copy(r)}
+                                    onManage={
+                                      canManage(r) && props.onManage
+                                        ? (kind) => manage(r, kind)
+                                        : undefined
+                                    }
+                                    className={`${nativeFiles.tool} ${files.rowIconButton}`}
+                                    iconSize={15}
+                                  />
+                                </>
+                              }
+                            />
+                          );
+                        })}
+                      {!catalog.references.length && (
+                        <div className={files.empty}>
+                          <WorkbenchIcon kind="materials" size={36} />
+                          <h3>
+                            {query.trim() ? '未找到相关资料' : '还没有企业资料'}
+                          </h3>
+                          <p>
+                            {query.trim()
+                              ? '换个关键词试试。'
+                              : '你可以上传文件，也可以从交付成果添加。'}
+                          </p>
+                        </div>
+                      )}
+                      {loading && (
+                        <WorkbenchListLoading label="正在读取企业资料" />
+                      )}
+                    </div>
+                  ))}
+              </TabsContent>
+            ))}
+          </Tabs>
         </>
       )}
     </section>

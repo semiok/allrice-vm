@@ -8,8 +8,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorkbenchDeliverablesActionsCatalog } from '../../../apps/web/lib/chatflow/workbench-file-actions';
 import {
   applyDeliverableFavoriteToScope,
+  clearDeliverablesScopeOnDenial,
+  clearMaterialsScopeOnDenial,
   deliverablesQueryParams,
+  ENTERPRISE_MATERIALS_RESOURCE,
+  getPendingDeliverableFavorites,
   MATERIAL_PREVIEW_RESOURCE,
+  materialsQueryParams,
   previewLruForScope,
   WORKBENCH_FILE_DETAIL_RESOURCE,
   WORKBENCH_FILE_PREVIEW_RESOURCE,
@@ -354,5 +359,186 @@ describe('UI-PR2 cache, optimistic favorite, preview LRU and BrandMedia grant is
     ).rejects.toMatchObject({
       name: 'AbortError',
     });
+  });
+
+  it('evicts warm deliverables lists, detail, preview, LRU, and pending favorites on file or catalog denial', async () => {
+    const authority = new AbortController();
+    const doc = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'doc-pr2-deny',
+        organizationId: id(1),
+        personId: id(3),
+      },
+      authority.signal,
+    );
+    disposers.push(doc.dispose);
+    const scope = doc.openWorkspaceScope(
+      { workspaceId: id(2), moduleId: 'workbench-files' },
+      authority.signal,
+    );
+    const file1 = makeDeliverable(1, false);
+    const file2 = makeDeliverable(2, false);
+
+    // Seed warm lists across categories, detail cache, preview LRU, and pending favorite.
+    await scope.setData(
+      WORKBENCH_FILES_RESOURCE,
+      { pages: [makeCatalog([file1, file2])], pageParams: [null] },
+      ...deliverablesQueryParams('all', '', ''),
+    );
+    await scope.setData(
+      WORKBENCH_FILES_RESOURCE,
+      { pages: [makeCatalog([file1])], pageParams: [null] },
+      ...deliverablesQueryParams('artifact', '', ''),
+    );
+    await scope.setData(
+      WORKBENCH_FILE_DETAIL_RESOURCE,
+      { file: file1, quotable: true, publicationViewerId: id(3) },
+      file1.objectId,
+    );
+    await scope.setData(
+      WORKBENCH_FILE_DETAIL_RESOURCE,
+      { file: file2, quotable: true, publicationViewerId: id(3) },
+      file2.objectId,
+    );
+    const lru = previewLruForScope(scope);
+    await lru.fetch({
+      resource: WORKBENCH_FILE_PREVIEW_RESOURCE,
+      params: [file1.objectId, file1.fileName, 'workbench'],
+      staleTime: WORKBENCH_LIST_STALE_MS,
+      read: async () => ({ kind: 'text', text: 'secret-1' }),
+    });
+    await lru.fetch({
+      resource: WORKBENCH_FILE_PREVIEW_RESOURCE,
+      params: [file2.objectId, file2.fileName, 'workbench'],
+      staleTime: WORKBENCH_LIST_STALE_MS,
+      read: async () => ({ kind: 'text', text: 'allowed-2' }),
+    });
+    await applyDeliverableFavoriteToScope(scope, {
+      objectId: file1.objectId,
+      favorite: true,
+      file: file1,
+      quotable: true,
+    });
+
+    // Single-file denial (`forgetPreview`): evicts warm lists + denied file's detail/preview/LRU/pending favorite.
+    clearDeliverablesScopeOnDenial(scope, { objectId: file1.objectId });
+    expect(
+      scope.getData(
+        WORKBENCH_FILES_RESOURCE,
+        ...deliverablesQueryParams('all', '', ''),
+      ),
+    ).toBeUndefined();
+    expect(
+      scope.getData(
+        WORKBENCH_FILES_RESOURCE,
+        ...deliverablesQueryParams('artifact', '', ''),
+      ),
+    ).toBeUndefined();
+    expect(
+      scope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, file1.objectId),
+    ).toBeUndefined();
+    expect(
+      scope.getData(
+        WORKBENCH_FILE_PREVIEW_RESOURCE,
+        file1.objectId,
+        file1.fileName,
+        'workbench',
+      ),
+    ).toBeUndefined();
+    expect(getPendingDeliverableFavorites(scope).has(file1.objectId)).toBe(
+      false,
+    );
+    // Unrelated file's detail & preview stay intact until catalog-level denial.
+    expect(
+      scope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, file2.objectId),
+    ).toBeDefined();
+    expect(
+      scope.getData(
+        WORKBENCH_FILE_PREVIEW_RESOURCE,
+        file2.objectId,
+        file2.fileName,
+        'workbench',
+      ),
+    ).toBeDefined();
+
+    // Catalog-level denial (panel or hover-prefetch): clears active list data + evicts sibling lists, details, and previews.
+    await scope.setData(
+      WORKBENCH_FILES_RESOURCE,
+      { pages: [makeCatalog([file2])], pageParams: [null] },
+      ...deliverablesQueryParams('all', id(4), ''),
+    );
+    await scope.setData(
+      WORKBENCH_FILES_RESOURCE,
+      { pages: [makeCatalog([file2])], pageParams: [null] },
+      ...deliverablesQueryParams('upload', id(4), ''),
+    );
+    clearDeliverablesScopeOnDenial(scope, {
+      excludeListParams: deliverablesQueryParams('all', id(4), ''),
+    });
+    expect(
+      scope.getData(
+        WORKBENCH_FILES_RESOURCE,
+        ...deliverablesQueryParams('all', id(4), ''),
+      ),
+    ).toBeUndefined();
+    expect(
+      scope.getData(
+        WORKBENCH_FILES_RESOURCE,
+        ...deliverablesQueryParams('upload', id(4), ''),
+      ),
+    ).toBeUndefined();
+    expect(
+      scope.getData(WORKBENCH_FILE_DETAIL_RESOURCE, file2.objectId),
+    ).toBeUndefined();
+    expect(
+      scope.getData(
+        WORKBENCH_FILE_PREVIEW_RESOURCE,
+        file2.objectId,
+        file2.fileName,
+        'workbench',
+      ),
+    ).toBeUndefined();
+    expect(lru.size()).toBe(0);
+
+    // Materials catalog denial (panel or hover-prefetch): clears active list + sibling lists + material previews.
+    const matScope = doc.openWorkspaceScope(
+      { workspaceId: id(2), moduleId: 'enterprise-materials' },
+      authority.signal,
+    );
+    await matScope.setData(
+      ENTERPRISE_MATERIALS_RESOURCE,
+      { pages: [{ references: [] }], pageParams: [null] },
+      ...materialsQueryParams('all', '', undefined),
+    );
+    await matScope.setData(
+      ENTERPRISE_MATERIALS_RESOURCE,
+      { pages: [{ references: [] }], pageParams: [null] },
+      ...materialsQueryParams('company', '', undefined),
+    );
+    await previewLruForScope(matScope).fetch({
+      resource: MATERIAL_PREVIEW_RESOURCE,
+      params: [id(501), id(2)],
+      staleTime: WORKBENCH_LIST_STALE_MS,
+      read: async () => ({ kind: 'text', text: 'material-1' }),
+    });
+    clearMaterialsScopeOnDenial(matScope, {
+      excludeListParams: materialsQueryParams('all', '', undefined),
+    });
+    expect(
+      matScope.getData(
+        ENTERPRISE_MATERIALS_RESOURCE,
+        ...materialsQueryParams('all', '', undefined),
+      ),
+    ).toBeUndefined();
+    expect(
+      matScope.getData(
+        ENTERPRISE_MATERIALS_RESOURCE,
+        ...materialsQueryParams('company', '', undefined),
+      ),
+    ).toBeUndefined();
+    expect(
+      matScope.getData(MATERIAL_PREVIEW_RESOURCE, id(501), id(2)),
+    ).toBeUndefined();
+    expect(previewLruForScope(matScope).size()).toBe(0);
   });
 });

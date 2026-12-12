@@ -1,5 +1,11 @@
-import type { ReactElement, ReactNode, Ref } from 'react';
+import type { ReactElement, ReactNode, Ref, RefObject } from 'react';
 import { Popover, PopoverContent, PopoverTrigger } from '@allrice/ui/workbench';
+
+export type DelegationTeamPopoverOpenDetails = {
+  reason?: string;
+  fromFocusGuard: boolean;
+  cancel(): void;
+};
 
 export function DelegationTeamPopover({
   open,
@@ -11,6 +17,7 @@ export function DelegationTeamPopover({
   panelClassName,
   ariaLabel,
   trigger,
+  shouldFocusOnOpen,
   onOpenChange,
   onRootMouseLeave,
   onPanelMouseEnter,
@@ -22,11 +29,12 @@ export function DelegationTeamPopover({
   sideOffset: number;
   rootRef: Ref<HTMLDivElement>;
   rootClassName?: string;
-  panelRef: Ref<HTMLDivElement>;
+  panelRef: RefObject<HTMLDivElement | null>;
   panelClassName?: string;
   ariaLabel: string;
   trigger: ReactElement;
-  onOpenChange(open: boolean, reason?: string): void;
+  shouldFocusOnOpen(): boolean;
+  onOpenChange(open: boolean, details: DelegationTeamPopoverOpenDetails): void;
   onRootMouseLeave(): void;
   onPanelMouseEnter(): void;
   onPanelMouseLeave(): void;
@@ -40,9 +48,18 @@ export function DelegationTeamPopover({
     >
       <Popover
         open={open}
-        onOpenChange={(nextOpen, details) =>
-          onOpenChange(nextOpen, details?.reason)
-        }
+        onOpenChange={(nextOpen, details) => {
+          const fromFocusGuard =
+            details?.trigger?.hasAttribute('data-base-ui-focus-guard') ===
+              true ||
+            (details?.event?.target instanceof Element &&
+              details.event.target.hasAttribute('data-base-ui-focus-guard'));
+          onOpenChange(nextOpen, {
+            reason: details?.reason,
+            fromFocusGuard,
+            cancel: () => details?.cancel?.(),
+          });
+        }}
       >
         <PopoverTrigger render={trigger} />
         <PopoverContent
@@ -52,6 +69,8 @@ export function DelegationTeamPopover({
           size={compact ? 'compact' : 'wide'}
           ref={panelRef}
           className={panelClassName}
+          initialFocus={() => (shouldFocusOnOpen() ? panelRef.current : false)}
+          finalFocus={false}
           role="dialog"
           tabIndex={-1}
           aria-label={ariaLabel}

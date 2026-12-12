@@ -175,6 +175,16 @@
 .toolbar .iconButton:hover:not(:disabled) {
   background: var(--dsw-alias-interactive-bg-hover);
 }
+.tabsRoot,
+.tabPanel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.tabPanel[hidden] {
+  display: none;
+}
 .tabsList {
   display: flex;
   flex-wrap: nowrap;
