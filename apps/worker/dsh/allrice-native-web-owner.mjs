@@ -582,6 +582,10 @@ const unknownMemoryCandidate = Object.freeze({
 });
 const isUnknownMemoryResult = (result) =>
   result?.outcome !== 'result' && result?.outcome !== 'rejected';
+const unknownMemoryReply = (result) =>
+  result?.outcome === 'unknown' && typeof result.text === 'string'
+    ? result
+    : unknownMemoryCandidate;
 
 // Only the exact, sealed registration may opt in. A successful around-dispatch
 // result, on its own, cannot mark entry into the registered implementation.
@@ -1425,7 +1429,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 })
               : false;
           if (remember && observer.rememberOutcomeUnknown)
-            return unknownMemoryCandidate;
+            return observer.rememberOutcomeUnknown;
           return observer
             .publishMemoryCall(
               {
@@ -1455,7 +1459,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 currentMemoryTools(attempt.memoryToolWitness)
               ) {
                 if (remember && isUnknownMemoryResult(ref))
-                  return unknownMemoryCandidate;
+                  return unknownMemoryReply(ref);
                 return inHost ? acceptReply(ref) : ref;
               }
               return null;
@@ -1680,7 +1684,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
           handlerRecords: 0,
           registryResult: false,
           memoryReplies: new Map(),
-          rememberOutcomeUnknown: false,
+          rememberOutcomeUnknown: null,
           async publishMemoryCall(fact, nativeSignal, argumentsFromTool) {
             if (value.memoryCalls !== true) return null;
             const vocational = isVocationalTool(fact.name);
@@ -1721,7 +1725,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
                 // Tool registration changes can suppress a reply within the
                 // same turn. Record the dispatched write's status here.
                 if (remember && isUnknownMemoryResult(ref))
-                  observer.rememberOutcomeUnknown = true;
+                  observer.rememberOutcomeUnknown ??= unknownMemoryReply(ref);
                 resolve(ref);
                 return true;
               };

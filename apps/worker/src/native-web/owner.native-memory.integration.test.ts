@@ -98,14 +98,15 @@ const build = {
   webBuildId: 'isolated-memory-build',
 };
 
-it.skipIf(
+const nativeMemory = it.skipIf(
   !cli ||
     process.env.NATIVE_MEMORY_POSTGRES !== '1' ||
     process.env.ALLRICE_RUN_DB_INTEGRATION !== '1',
-)(
-  'commits both sealed rc.2 tool occurrences before native memory execution and denies revoked or mismatched evidence',
+);
+nativeMemory.each(['host unknown', 'lost reply'] as const)(
+  'commits both sealed rc.2 tool occurrences, fences retries after %s and denies revoked or mismatched evidence',
   { tags: ['manual:NATIVE_MEMORY_POSTGRES'], timeout: 45_000 },
-  async () => {
+  async (delivery) => {
     const { db, close } = await createRuntimeFixtureDatabase({
       ownSchemaOnly: true,
     });
@@ -247,6 +248,7 @@ it.skipIf(
       const delivered = new Map<string, { id: string; value: unknown }>();
       const rememberCallId = randomUUID();
       const retryCallId = randomUUID();
+      const modelReferences: (string | undefined)[][] = [];
       const callbackInputs = new Map<
         string,
         Parameters<MemoryHostPublication['call']>[1]
@@ -539,9 +541,10 @@ it.skipIf(
         expect(typeof dispatch.mock.calls[0]?.[1]).toBe('function');
       }
 
+      const canceled = Error('Canceled after the real candidate commit');
+      let postCommitFailure: unknown;
       async function commitWithoutDelivery(ref: string, input: unknown) {
         const abort = new AbortController();
-        const canceled = Error('Canceled after the real candidate commit');
         const createDedicated = client.createDedicatedDatabase;
         vi.spyOn(client, 'createDedicatedDatabase').mockImplementationOnce(
           (db) => {
@@ -574,12 +577,12 @@ it.skipIf(
             });
           },
         );
-        await expect(
-          host.remember(context, target(ref), input, abort.signal),
-        ).rejects.toMatchObject({
-          name: 'EmployeeMemoryWriteOutcomeUnknown',
-          cause: canceled,
-        });
+        try {
+          return await host.remember(context, target(ref), input, abort.signal);
+        } catch (cause) {
+          postCommitFailure = cause;
+          throw cause;
+        }
       }
 
       const humanText =
@@ -663,21 +666,22 @@ it.skipIf(
             ).toContain(message?.id);
           }
 
-          if (!title && assistantCalls === 3) {
+          if (!title && (assistantCalls === 3 || assistantCalls === 4)) {
             const modelInput = Buffer.concat(chunks).toString('utf8');
-            expect(modelInput).toContain(confirmed.details);
-            expect(modelInput).toContain(
-              'Memory outcome is unknown. Do not retry.',
+            modelReferences.push(
+              Array.from(
+                modelInput.matchAll(
+                  /Memory outcome is unknown\. Do not retry\. Check the original operation in 员工记忆(?: with reference ([0-9a-f-]+))?\./g,
+                ),
+                (match) => match[1],
+              ),
             );
-          }
-          if (!title && assistantCalls === 4) {
-            const modelInput = Buffer.concat(chunks).toString('utf8');
-            expect(modelInput).toContain(retryCallId);
-            expect(
-              modelInput.match(/Memory outcome is unknown\. Do not retry\./g)
-                ?.length,
-            ).toBeGreaterThanOrEqual(2);
-            results.resolve();
+            if (assistantCalls === 3)
+              expect(modelInput).toContain(confirmed.details);
+            else {
+              expect(modelInput).toContain(retryCallId);
+              results.resolve();
+            }
           }
           const called =
             title || assistantCalls > 3
@@ -816,10 +820,7 @@ it.skipIf(
                   const toolActions = unknownWrite
                     ? {
                         ...host,
-                        async remember() {
-                          await commitWithoutDelivery(ref, args.value);
-                          throw Error('Candidate result was lost after commit');
-                        },
+                        remember: () => commitWithoutDelivery(ref, args.value),
                       }
                     : toolId === 'memory_remember'
                       ? {
@@ -853,10 +854,16 @@ it.skipIf(
                         : JSON.parse(result.text),
                   });
                   if (unknownWrite) {
+                    expect(postCommitFailure).toMatchObject({
+                      name: 'EmployeeMemoryWriteOutcomeUnknown',
+                      cause: canceled,
+                    });
                     expect(result.outcome).toBe('unknown');
-                    // The database commit happened, but the private response
-                    // carries no authoritative result to the waiting tool.
-                    return null;
+                    expect(result.text).toContain(
+                      `with reference ${nativeRequestRef}.`,
+                    );
+                    // Only the transport-loss case drops the Host's actual reply.
+                    if (delivery === 'lost reply') return null;
                   }
                   return result;
                 } catch (cause) {
@@ -981,6 +988,21 @@ it.skipIf(
         ),
       ).resolves.toEqual({ status: 'applied', current: true });
       expect(otherRemembered.value).toBeNull();
+      // The second dispatch is a committed no_change. Even when the model
+      // retries with a new call ID the Guest must not dispatch a third write.
+      const expected = delivery === 'host unknown' ? otherRef : undefined;
+      expect(modelReferences).toEqual([[expected], [expected, expected]]);
+      if (delivery === 'host unknown') {
+        const reference = z.string().uuid().parse(modelReferences[1]![1]);
+        expect(reference).not.toBe(ref);
+        await expect(
+          checkMemoryReceipt(
+            context,
+            { workspaceId: f.workspace, instanceId: employee.id, reference },
+            signal,
+          ),
+        ).resolves.toEqual({ status: 'no_change', current: true });
+      }
       expect(
         await host.remember(context, target(ref), candidate, signal),
       ).toEqual(remembered.value);
