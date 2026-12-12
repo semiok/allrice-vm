@@ -10,7 +10,11 @@ import {
   readWorkbenchFilePolicies,
   scienceReceiptSchemaReady,
 } from './workbench-file-access.ts';
-import { nativeMemoryMetadataKey } from './memory-native-source.ts';
+import {
+  nativeMemoryMetadataKey,
+  nativeMemorySource,
+} from './memory-native-source.ts';
+import { DataAccessError } from './data.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 type Tx = Sql | TransactionSql;
 export type Origin = {
@@ -30,31 +34,72 @@ type Row = Origin & {
 };
 const identity = (r: Origin) =>
   runtimePolicyDigest([r.source_type, r.source_id, r.metadata]);
+type Caller = { messageId: string; sessionId?: string };
+export type SourceQualifier = (
+  rows: Origin[],
+  roots: ReadonlyMap<string, unknown>,
+) => Promise<void>;
+
 export async function lockOrigins(
   tx: Tx,
   s: EmployeeMemoryScope,
   rows: Origin[],
+  qualify?: SourceQualifier,
+  caller?: Caller,
 ) {
-  const sessions = rows.filter(
-    (r) =>
-      !r.native_source && ['message', 'checkpoint'].includes(r.source_type),
-  );
-  const keys = new Map(
-    sessions.map((r) => [r.source_type + ':' + r.source_id, r]),
-  );
+  // Resolve aliases first: multiple messages, checkpoints, the caller and a
+  // native root may refer to the same session. Only the ordered set takes locks.
+  const keys = new Map<string, { kind: string; id: string }>();
+  for (const row of rows) {
+    if (row.native_source) {
+      if (qualify) {
+        const id = nativeMemorySource(row.metadata)?.threadId;
+        if (id) keys.set('native:' + id, { kind: 'native', id });
+      }
+    } else if (
+      row.source_id &&
+      ['message', 'checkpoint'].includes(row.source_type)
+    ) {
+      keys.set(row.source_type + ':' + row.source_id, {
+        kind: row.source_type,
+        id: row.source_id,
+      });
+    }
+  }
+  if (caller) keys.set('caller', { kind: 'caller', id: caller.messageId });
   const origins = [...keys.values()];
   const allowed = new Set<string>();
+  const roots = new Map<string, unknown>();
   if (origins.length) {
-    const found = await tx<{ kind: string; id: string }[]>`
- select k.kind,k.id from unnest(${origins.map((o) => o.source_type)}::text[],${origins.map((o) => o.source_id)}::uuid[]) k(kind,id)
- left join allrice_messages msg on k.kind='message' and msg.id=k.id and msg.organization_id=${s.organizationId} and msg.workspace_id=${s.workspaceId} and msg.owner_id=${s.ownerId}
+    const found = await tx<
+      { kind: string; id: string; session_id: string; root: unknown }[]
+    >`
+ with sources as materialized (
+ select k.kind,k.id,case when k.kind='native' then k.id else coalesce(msg.session_id,cp.session_id) end session_id
+ from unnest(${origins.map((o) => o.kind)}::text[],${origins.map((o) => o.id)}::uuid[]) k(kind,id)
+ left join allrice_messages msg on (k.kind='message' or (k.kind='caller' and msg.role='user')) and msg.id=k.id and msg.organization_id=${s.organizationId} and msg.workspace_id=${s.workspaceId} and msg.owner_id=${s.ownerId}
  left join allrice_context_checkpoints cp on k.kind='checkpoint' and cp.id=k.id and cp.organization_id=${s.organizationId} and cp.workspace_id=${s.workspaceId} and cp.owner_id=${s.ownerId}
- join allrice_chat_sessions s on s.id=coalesce(msg.session_id,cp.session_id)
- where s.organization_id=${s.organizationId} and s.workspace_id=${s.workspaceId} and s.owner_id=${s.ownerId}
+ ), locked as materialized (
+ select s.id,s.execution_generation,s.d_entry_native_root from allrice_chat_sessions s
+ where s.id in (select session_id from sources) and s.organization_id=${s.organizationId} and s.workspace_id=${s.workspaceId} and s.owner_id=${s.ownerId}
  and coalesce(s.employee_instance_id,s.employee_assignment_id)=${s.instanceId} and s.archived_at is null
- order by s.id for share of s`;
-    for (const row of found) allowed.add(row.kind + ':' + row.id);
+ order by s.id for share of s)
+ select k.kind,k.id,s.id session_id,case when k.kind='native' then s.d_entry_native_root end root
+ from sources k join locked s on k.session_id=s.id where k.kind<>'native' or s.execution_generation='4.0'`;
+    for (const row of found) {
+      if (row.kind === 'native') roots.set(row.session_id, row.root);
+      else if (
+        row.kind !== 'caller' ||
+        !caller?.sessionId ||
+        caller.sessionId === row.session_id
+      )
+        allowed.add(row.kind + ':' + row.id);
+    }
   }
+  if (caller && !allowed.has('caller:' + caller.messageId))
+    throw new DataAccessError('authorization_denied');
+  // The native reader consumes the locked roots and then locks Runs; files last.
+  if (qualify && rows.length) await qualify(rows, roots);
   const files = [
     ...new Set(
       rows.flatMap((r) =>
@@ -104,13 +149,16 @@ export async function lockOrigins(
     allowed.has(r.source_type + ':' + r.source_id);
 }
 export type SourceCheck = (r: Origin) => boolean;
-export type SourceQualifier = (rows: Origin[]) => Promise<void>;
+export function retryMemorySource(): never {
+  throw Object.assign(Error('memory source changed'), { code: '40001' });
+}
 export async function prepareMemoryOrigins(
   tx: Tx,
   s: EmployeeMemoryScope,
   ids: string[],
   qualify?: SourceQualifier,
   operationKey?: string,
+  caller?: Caller,
 ) {
   // Locate both the result and the predecessor before the scope order lock.
   // Never use the creator's metadata as proof of the modifying invocation.
@@ -125,12 +173,10 @@ export async function prepareMemoryOrigins(
         >`select m.id,m.source_type,m.source_id,m.metadata,m.metadata ? ${nativeMemoryMetadataKey} native_source
  from allrice_memories m where (m.id=any(${ids}::uuid[]) ${prior}) and ${ordinaryMemoryPredicate(tx, s)}`
       : [];
-  const permitted = await lockOrigins(tx, s, before);
-  if (qualify && before.length) await qualify(before);
+  const permitted = await lockOrigins(tx, s, before, qualify, caller);
   const checked = new Map(before.map((row) => [row.id, identity(row)]));
   return (row: Origin) => {
-    if (checked.get(row.id) !== identity(row))
-      throw Object.assign(Error('memory source changed'), { code: '40001' });
+    if (checked.get(row.id) !== identity(row)) retryMemorySource();
     return permitted(row);
   };
 }

@@ -9,6 +9,8 @@ import {
   type ExecutionContext,
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
+import { lockOrigins } from './memory-pins.ts';
+import { transactionRetryCounts } from './core/transaction-retries.ts';
 import * as client from './core/client.ts';
 import { traceMemory, seedIndex, sizes } from './memory-performance.fixture.ts';
 import { createStorageMetadata, markStorageReady } from './data.ts';
@@ -255,6 +257,300 @@ suite(
         }
       }
     }, 60000);
+    async function writer(pairs: Pair[]) {
+      const f = await setup(pairs, true, false, true);
+      const [run] =
+        await fixture.db`select er.user_message_id,a.employee_id from allrice_employee_runs er join allrice_employee_assignments a on a.id=er.employee_assignment_id where er.run_id=${f.rootRunId}`;
+      const context = (await authenticateSession(
+        (await createSession(f.user)).token,
+        { organizationId: f.org, workspaceId: f.workspace },
+      ))!;
+      const messageId = String(run!.user_message_id);
+      const adoption = { messageId: 'prompt', sequence: 1 };
+      const apply = (input: unknown, callId: string = randomUUID()) =>
+        rememberRunMemory(
+          f.auth,
+          context,
+          messageId,
+          { nativeSessionId: f.session, callId, adoption },
+          input,
+        );
+      const reference = (id: string) =>
+        'run:v3:' +
+        runtimePolicyDigest([f.rootRunId, messageId, adoption, f.session, id]);
+      const receipt = (key: string) =>
+        checkMemoryReceipt(
+          context,
+          {
+            workspaceId: f.workspace,
+            instanceId: f.assignment,
+            reference: key,
+          },
+          new AbortController().signal,
+        );
+      return {
+        ...f,
+        apply,
+        receipt,
+        reference,
+        context,
+        messageId,
+        scope: {
+          ...f.auth.scope,
+          instanceId: f.assignment,
+          employeeId: String(run!.employee_id),
+        },
+      };
+    }
+
+    it.each(['update', 'forget', 'duplicate'])(
+      'blocks %s on a revoked unread target or keeper before any archive, spend or receipt',
+      async (action) => {
+        const f = await writer([defaultPair, defaultPair]);
+        const [a, b] = f.projection.memoryContextStateV2.pins;
+        const denied = action === 'duplicate' ? b! : a!;
+        await fixture.db`update allrice_memories set source_type='message',source_id=${f.messageId},trust_level='derived',metadata='{"memoryWriteVersion":3}',last_verified_at=null where id=${a!.id}`;
+        const thread = randomUUID(),
+          message = randomUUID();
+        await fixture.db`insert into allrice_chat_sessions(id,organization_id,workspace_id,project_id,owner_id,title,employee_assignment_id,employee_version_id,archived_at)
+        select ${thread},organization_id,workspace_id,project_id,owner_id,'Withdrawn',employee_assignment_id,employee_version_id,now()
+        from allrice_chat_sessions where id=${f.session}`;
+        await fixture.db`insert into allrice_messages(id,organization_id,workspace_id,session_id,owner_id,role,content)
+        values(${message},${f.org},${f.workspace},${thread},${f.user},'user','{"text":"原约定","citations":[]}')`;
+        await fixture.db`update allrice_memories set source_type='message',source_id=${message} where id=${denied.id}`;
+        const before = await state(f.rootRunId);
+        await assertRunMemoryContextCurrent(f.auth.scope);
+        await expect(
+          readRunMemoryOrdinal(f.auth, { number: denied.number }),
+        ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
+        const input =
+          action === 'update'
+            ? {
+                action,
+                number: a!.number,
+                summary: '改口',
+                details: null,
+                memoryClass: 'work_note',
+              }
+            : {
+                action: 'forget',
+                number: a!.number,
+                ...(action === 'duplicate'
+                  ? { reason: 'duplicate', keepNumber: b!.number }
+                  : { reason: 'explicit' }),
+              };
+        const call = randomUUID();
+        await expect(f.apply(input, call)).rejects.toMatchObject({
+          code: 'MEMORY_CONTEXT_UNAVAILABLE',
+        });
+        expect(await f.receipt(f.reference(call))).toEqual({
+          status: 'unknown',
+        });
+        expect(await state(f.rootRunId)).toEqual(before);
+        expect(
+          await fixture.db`select revision,archived_at from allrice_memories where owner_id=${f.user}`,
+        ).toEqual(Array(2).fill({ revision: 1, archived_at: null }));
+        await fixture.db`update allrice_chat_sessions set archived_at=null where id=${thread}`;
+        await expect(f.apply(input)).resolves.toMatchObject({
+          status: 'applied',
+        });
+      },
+    );
+    it.each(['draft', 'expired'])(
+      'does not suppress a new V3 fact with an identical %s',
+      async (kind) => {
+        const f = await writer([]);
+        const request = { action: 'remember', ...defaultPair };
+        await f.apply(request);
+        const [stale] =
+          await fixture.db`update allrice_memories set metadata='{}',trust_level=${kind === 'expired' ? 'user_confirmed' : 'derived'},
+        captured_at=clock_timestamp()-interval '2 days', expires_at=case when ${kind === 'expired'} then clock_timestamp()-interval '1 day' end where owner_id=${f.user} returning id`;
+        const call = randomUUID();
+        const result = await f.apply(request, call);
+        expect(result).toMatchObject({ status: 'applied', current: true });
+        expect(await f.receipt(result.operationKey)).toEqual({
+          status: 'applied',
+          current: true,
+        });
+        expect(await f.apply(request, call)).toEqual(result);
+        expect(await f.apply(request)).toMatchObject({ status: 'no_change' });
+        const fresh = await freezeEmployeeMemoryIndexV2(
+          fixture.db,
+          f.scope,
+          {},
+        );
+        expect(fresh.memoryContextStateV2.pins).toHaveLength(1);
+        expect(fresh.memoryContextStateV2.pins[0]!.id).not.toBe(stale!.id);
+        expect(
+          await fixture.db`select id from allrice_memories where owner_id=${f.user} and archived_at is null`,
+        ).toHaveLength(2);
+      },
+    );
+    async function waiter(tx: TransactionSql, pid: number) {
+      const blocked = async () => {
+        const [r] =
+          await tx`select pid from pg_locks where not granted and ${pid}=any(pg_blocking_pids(pid)) limit 1`;
+        return r?.pid as number | undefined;
+      };
+      await expect
+        .poll(blocked, { timeout: 1500, interval: 10 })
+        .toBeTypeOf('number');
+      return (await blocked())!;
+    }
+    it('restarts admission on 40001 when a locked pin changes source after prelocation', async () => {
+      const f = await writer([defaultPair]);
+      const key = 'employee-memory-run-current:40001:retrying';
+      const before = transactionRetryCounts()[key] ?? 0;
+      let pending: Promise<void> | undefined;
+      try {
+        await fixture.db.begin(async (tx) => {
+          const [blocker] =
+            await tx`update allrice_memories set source_type='message',source_id=${f.messageId} where owner_id=${f.user} returning pg_backend_pid() pid`;
+          pending = assertRunMemoryContextCurrent(f.auth.scope);
+          void pending.catch(() => {});
+          await waiter(tx, blocker!.pid);
+        });
+      } finally {
+        await pending;
+      }
+      expect(transactionRetryCounts()[key]).toBe(before + 1);
+    });
+    it('rechecks a true miss under both locks and waits for a live Broker commit before resolving its source', async () => {
+      const f = await writer([]);
+      const id = randomUUID(),
+        ref = f.reference(id);
+      const key = 'employee-memory-run-receipt:40001:retrying';
+      const before = transactionRetryCounts()[key] ?? 0;
+      expect(await f.receipt(ref)).toEqual({ status: 'unknown' });
+      let writing: ReturnType<typeof f.apply> | undefined,
+        checking: ReturnType<typeof f.receipt> | undefined;
+      try {
+        await fixture.db.begin(async (tx) => {
+          await tx`lock table allrice_memory_revisions in share mode`;
+          const [blocker] = await tx`select pg_backend_pid() pid`;
+          writing = f.apply({ action: 'remember', ...defaultPair }, id);
+          void writing.catch(() => {});
+          const writingPid = await waiter(tx, blocker!.pid);
+          checking = f.receipt(ref);
+          void checking.catch(() => {});
+          await waiter(tx, writingPid);
+        });
+      } finally {
+        await Promise.all([writing, checking]);
+      }
+      expect(await writing).toMatchObject({
+        operationKey: ref,
+        status: 'applied',
+      });
+      expect(await checking).toEqual({ status: 'applied', current: true });
+      expect(transactionRetryCounts()[key]).toBe(before + 1);
+      expect(
+        await fixture.db`select id from allrice_memories where owner_id=${f.user}`,
+      ).toHaveLength(1);
+    });
+    it('locks caller, legacy messages and native sources in one ordered session batch before Runs and files', async () => {
+      const f = await writer([]);
+      const thread = randomUUID();
+      await fixture.db`insert into allrice_chat_sessions(id,organization_id,workspace_id,project_id,owner_id,title,employee_assignment_id,employee_version_id,execution_generation)
+       select ${thread},organization_id,workspace_id,project_id,owner_id,'Native',employee_assignment_id,employee_version_id,'4.0' from allrice_chat_sessions where id=${f.session}`;
+      const file = randomUUID();
+      await createStorageMetadata(f.context, {
+        id: file,
+        workspaceId: f.workspace,
+        category: 'uploads',
+        mediaType: 'text/plain',
+        sizeBytes: 1,
+        checksum: 'sha256:' + 'a'.repeat(64),
+        visibility: 'private',
+        retentionUntil: null,
+        immutable: false,
+      });
+      await markStorageReady(f.context, file);
+      const native = {
+        version: 1,
+        canonicalTool: 'workspace.memory.remember',
+        nativeOwnerRef: 'owner',
+        nativeProfileRef: 'profile',
+        scope: {
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          ownerId: f.user,
+          employeeInstanceId: f.assignment,
+          employeeId: f.scope.employeeId,
+        },
+        threadId: thread,
+        b: randomUUID(),
+        executionBoundaryRef: 'execution',
+        rootOriginRef: 'root',
+        nativeCall: {
+          rootSessionRef: 'root',
+          parentSessionRef: null,
+          sessionRef: 'root',
+          callRef: randomUUID(),
+          toolId: 'memory_remember',
+          toolVersion: 'v3',
+        },
+        sourceRef: 'human',
+        kind: 'ordinary-human-message',
+        proof: { version: 'v1', digest: 'digest' },
+      };
+      const rows = [
+        {
+          id: randomUUID(),
+          source_type: 'message',
+          source_id: null,
+          native_source: true,
+          metadata: { allriceEmployeeMemoryV4: native },
+        },
+        {
+          id: randomUUID(),
+          source_type: 'file',
+          source_id: file,
+          native_source: false,
+          metadata: {},
+        },
+        {
+          id: randomUUID(),
+          source_type: 'message',
+          source_id: f.messageId,
+          native_source: false,
+          metadata: {},
+        },
+      ];
+      const t = await traceMemory(fixture.db);
+      try {
+        await t.traced.begin(async (tx) => {
+          const permitted = await lockOrigins(
+            tx,
+            f.scope,
+            rows,
+            async (_, roots) => {
+              expect([...roots.keys()]).toEqual([thread]);
+              await tx`select id from allrice_runs where id=${f.rootRunId} for share`;
+            },
+            { messageId: f.messageId, sessionId: f.session },
+          );
+          expect(rows.every(permitted)).toBe(true);
+        });
+        const queries = t.queries();
+        const sessions = queries.filter(
+          (q) => q.includes('allrice_chat_sessions') && q.includes('for share'),
+        );
+        expect(sessions).toHaveLength(1);
+        expect(sessions[0]).toContain('order by s.id for share of s');
+        const run = queries.findIndex((q) => q.includes('from allrice_runs'));
+        expect(run).toBeGreaterThan(queries.indexOf(sessions[0]!));
+        expect(
+          queries.findIndex(
+            (q) =>
+              q.includes('from allrice_storage_objects o') &&
+              q.includes('for share of o'),
+          ),
+        ).toBeGreaterThan(run);
+      } finally {
+        await t.close();
+      }
+    });
     it('preserves a Run after correction and forgetting, rejects the old numbers without spend, and checks receipts before CAS', async () => {
       const f = await setup(
         [

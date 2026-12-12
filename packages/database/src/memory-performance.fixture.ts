@@ -34,6 +34,7 @@ export async function traceMemory(db: Sql) {
   vi.mocked(client.getDatabase).mockReturnValue(traced);
   return {
     traced,
+    queries: () => reads.map((r) => r.query.toLowerCase()),
     async measure<T>(name: string, total: number, run: () => Promise<T>) {
       reads.length = 0;
       const start = performance.now();

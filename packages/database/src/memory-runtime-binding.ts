@@ -71,6 +71,7 @@ export interface MemoryRuntimeOwnerReads {
   ): Promise<AdoptedHumanSourceProjection>;
   storedSources(
     selectors: StoredHumanSourceSelectorProjection[],
+    roots: ReadonlyMap<string, unknown>,
   ): Promise<AdoptedHumanSourceProjection[]>;
   storedSource(
     input: StoredHumanSourceSelectorProjection,

@@ -344,12 +344,13 @@ export function workflowMemoryRuntime(
             source: source(evidence, authority()),
           };
         },
-        async storedSources(selectors) {
+        async storedSources(selectors, roots) {
           const selected = authority();
           const records = await readStoredMemoryEvidenceBatch(
             tx,
             selected.identity,
             selectors,
+            roots,
           );
           signal.throwIfAborted();
           return records.map((r) => source(r, selected));

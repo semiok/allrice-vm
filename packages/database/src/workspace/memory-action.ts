@@ -24,10 +24,7 @@ import {
   insertMemoryRevision,
   type MemoryRow,
 } from './employee-memory-mutation.ts';
-import {
-  personalMemoryIndexReadPredicate,
-  residentRows,
-} from './employee-memory-read.ts';
+import { activeMemory, residentRows } from './employee-memory-read.ts';
 
 type Tx = Sql | TransactionSql;
 type Scope = EmployeeMemoryScope;
@@ -279,10 +276,11 @@ export async function applyMemoryAction(
   const rows = await tx<
     MemoryRow[]
   >`select m.* from allrice_memories m where ${ordinaryMemoryPredicate(tx, s)} and
- ((m.id=any(${ids}::uuid[]) and ${personalMemoryIndexReadPredicate(tx, s)}) ${
+ ((m.archived_at is null and ${activeMemory(tx)} and (m.expires_at is null or m.expires_at>clock_timestamp())
+ and (m.id=any(${ids}::uuid[]) ${pair ? tx`or m.summary=${pair.summary}` : tx``})) ${
    pair
-     ? tx`or (m.summary=${pair.summary} and m.lifecycle_state='durable' and
- (m.archived_at is null or (m.metadata->>'factSource'=${source.factSource} and m.details is not distinct from ${pair.details}::text)))`
+     ? tx`or (m.archived_at is not null and m.lifecycle_state='durable' and m.summary=${pair.summary}
+ and m.metadata->>'factSource'=${source.factSource} and m.details is not distinct from ${pair.details}::text)`
      : tx``
  })
  order by m.id for update of m`;
