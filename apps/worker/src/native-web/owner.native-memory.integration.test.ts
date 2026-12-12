@@ -111,9 +111,8 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
       ownSchemaOnly: true,
     });
     const database = vi.spyOn(client, 'getDatabase').mockReturnValue(db);
-    const seal = vi
-      .spyOn(buildIdentity, 'readServiceBuildIdentity')
-      .mockResolvedValue({
+    const sealWorker = () =>
+      vi.spyOn(buildIdentity, 'readServiceBuildIdentity').mockResolvedValue({
         ...build,
         schemaVersion: 1,
         environment: 'dev',
@@ -133,6 +132,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
           releaseAdmission: 'disabled',
         },
       });
+    let seal = sealWorker();
     const roots: string[] = [];
     const cleanup: (() => Promise<void>)[] = [];
     const failures: unknown[] = [];
@@ -226,6 +226,29 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         );
       });
       const signal = AbortSignal.timeout(35_000);
+      const fixture = '../../../web/test/native-memory-receipt-http.fixture.ts';
+      const { startReceiptServer } = await import(fixture);
+      const http = await startReceiptServer();
+      cleanup.push(http.close);
+      async function webReceipt(
+        reference: string,
+        instanceId = employee.id,
+        session = login,
+      ) {
+        seal.mockRestore();
+        try {
+          return await http.check(
+            session,
+            f.org,
+            f.workspace,
+            instanceId,
+            reference,
+          );
+        } finally {
+          seal = sealWorker();
+        }
+      }
+      const unknown = { status: 200, body: { status: 'unknown' } };
       const host = createNativeEmployeeMemoryHost();
       const publication: MemoryHostPublication = host;
       const selected = selectNativeMemoryConfiguration(
@@ -817,6 +840,27 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
                     );
                   const unknownWrite =
                     toolId === 'memory_remember' && attempts.size === 2;
+                  if (
+                    delivery === 'host unknown' &&
+                    toolId === 'memory_remember' &&
+                    !unknownWrite
+                  ) {
+                    // The real tool event is durable but there is no operation yet.
+                    await expect
+                      .soft(
+                        checkMemoryReceipt(
+                          context,
+                          {
+                            workspaceId: f.workspace,
+                            instanceId: employee.id,
+                            reference: ref,
+                          },
+                          signal,
+                        ),
+                      )
+                      .resolves.toEqual({ status: 'unknown' });
+                    expect.soft(await webReceipt(ref)).toEqual(unknown);
+                  }
                   const toolActions = unknownWrite
                     ? {
                         ...host,
@@ -988,6 +1032,20 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         ),
       ).resolves.toEqual({ status: 'applied', current: true });
       expect(otherRemembered.value).toBeNull();
+      if (delivery === 'host unknown') {
+        expect
+          .soft(await webReceipt(ref))
+          .toEqual({ status: 200, body: { status: 'applied', current: true } });
+        expect
+          .soft(await webReceipt(otherRef))
+          .toEqual({
+            status: 200,
+            body: { status: 'no_change', current: true },
+          });
+        expect.soft(await webReceipt(readRef)).toEqual(unknown);
+        expect.soft(await webReceipt(ref, peer.assignment)).toEqual(unknown);
+        expect.soft(await webReceipt(randomUUID())).toEqual(unknown);
+      }
       // The second dispatch is a committed no_change. Even when the model
       // retries with a new call ID the Guest must not dispatch a third write.
       const expected = delivery === 'host unknown' ? otherRef : undefined;
@@ -1700,6 +1758,15 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         status: 'recorded',
         effect: { status: 'no_change', current: false },
       });
+      if (delivery === 'host unknown') {
+        expect((await webReceipt(ref)).status).toBe(401);
+        expect(await webReceipt(otherRef, employee.id, newLogin)).toEqual({
+          status: 200,
+          body: { status: 'no_change', current: false },
+        });
+        await db`update allrice_chat_sessions set archived_at=now() where id=${primary.id}`;
+        expect(await webReceipt(ref, employee.id, newLogin)).toEqual(unknown);
+      }
       await expect(
         changeEmployeeInstanceLifecycle(current, employee.id, {
           workspaceId: f.workspace,
@@ -1724,6 +1791,8 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         ),
       ).rejects.toMatchObject({ code: 'instance_archived' });
       expect(await savedIndex()).toEqual(spent);
+      if (delivery === 'host unknown')
+        expect((await webReceipt(ref, employee.id, newLogin)).status).toBe(403);
     } catch (cause) {
       failures.push(cause);
     } finally {
