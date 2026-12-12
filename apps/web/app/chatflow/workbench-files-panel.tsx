@@ -206,6 +206,7 @@ export function WorkbenchFilesPanel(props: {
       getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
       staleTime: WORKBENCH_LIST_STALE_MS,
       gcTime: WORKBENCH_LIST_GC_MS,
+      keepPreviousData: !withdrawnCatalog,
       enabled: props.active,
       async read(pageParam, signal) {
         try {
@@ -250,10 +251,14 @@ export function WorkbenchFilesPanel(props: {
 
   const pageCount = deliverablesQuery.data?.pages.length ?? 0;
   useEffect(() => {
-    if (prevFilterRef.current.identity === filterIdentity && pageCount > 1) {
+    if (
+      prevFilterRef.current.identity === filterIdentity &&
+      !deliverablesQuery.isFetching &&
+      pageCount > 1
+    ) {
       prevFilterRef.current.multiPage = true;
     }
-  }, [filterIdentity, pageCount]);
+  }, [filterIdentity, deliverablesQuery.isFetching, pageCount]);
 
   const pendingFavoritesVersion =
     usePendingDeliverableFavoritesVersion(queryScope);
