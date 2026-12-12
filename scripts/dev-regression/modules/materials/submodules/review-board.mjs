@@ -58,9 +58,19 @@ export async function run(ctx) {
         'button[aria-label="打开科研评审板"], button:has-text("科研评审板"), [role="tab"]:has-text("科研评审板"), button:has-text("评审板")',
       )
       .first();
+    await reviewTab
+      .waitFor({ state: 'visible', timeout: 8_000 })
+      .catch(() => {});
     if (await reviewTab.isVisible().catch(() => false)) {
       await reviewTab.click();
     }
+    const backfillBtn = page
+      .locator('button:has-text("填入对话草稿（零误发）")')
+      .first();
+    // Wait for ScienceReviewBoardView to mount and resolve async listBundles/readSeries.
+    await backfillBtn
+      .waitFor({ state: 'visible', timeout: 8_000 })
+      .catch(() => {});
     const annotCheckbox = page
       .locator(
         'label:has-text("选入修订草稿") input[type="checkbox"]:not(:disabled), [role="checkbox"][aria-label*="选入修订草稿"]:not([aria-disabled="true"]), input[type="checkbox"][aria-label*="选入修订草稿"]:not(:disabled)',
@@ -72,9 +82,6 @@ export async function run(ctx) {
         await annotCheckbox.click();
       }
     }
-    const backfillBtn = page
-      .locator('button:has-text("填入对话草稿（零误发）")')
-      .first();
     const visible = await backfillBtn.isVisible().catch(() => false);
     if (!visible) {
       t.skip(
@@ -88,6 +95,11 @@ export async function run(ctx) {
       );
     }
     await backfillBtn.click();
+    // Wait for async POST .../revision-draft to finish and populate the composer draft.
+    const draftNotice = page
+      .locator(':text("已填入对话草稿（不会自动发送）")')
+      .first();
+    await draftNotice.waitFor({ state: 'visible', timeout: 8_000 });
     const composer = page
       .locator('textarea, [contenteditable="true"][role="textbox"]')
       .first();

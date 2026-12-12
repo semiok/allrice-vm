@@ -2259,9 +2259,11 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     }
 
     let composerDraft = '';
-    let reviewBoardOpen = false;
+    let reviewTabClicked = false;
+    let reviewBoardReady = false;
     let annotationChecked = false;
     let backfillClicked = false;
+    let draftNoticeAwaited = false;
     const fakePage = {
       on: () => {},
       goto: async () => ({ status: () => 200 }),
@@ -2276,19 +2278,33 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
       }),
       locator: (selector: string) => ({
         first: () => ({
-          waitFor: async () => {},
+          waitFor: async () => {
+            if (
+              selector.includes('填入对话草稿（零误发）') &&
+              reviewTabClicked
+            ) {
+              // Simulate async readSeries completing only after waitFor is awaited.
+              reviewBoardReady = true;
+            } else if (
+              selector.includes('已填入对话草稿（不会自动发送）') &&
+              backfillClicked
+            ) {
+              // Simulate async POST .../revision-draft populating draft only after notice waitFor.
+              draftNoticeAwaited = true;
+              composerDraft = '请根据评审板批注修订图 1 的纵轴单位';
+            }
+          },
           click: async () => {
             if (selector.includes('button[aria-label="打开科研评审板"]')) {
-              reviewBoardOpen = true;
-            } else if (selector.includes('选入修订草稿') && reviewBoardOpen) {
+              reviewTabClicked = true;
+            } else if (selector.includes('选入修订草稿') && reviewBoardReady) {
               annotationChecked = true;
             } else if (
               selector.includes('填入对话草稿（零误发）') &&
-              reviewBoardOpen &&
+              reviewBoardReady &&
               annotationChecked
             ) {
               backfillClicked = true;
-              composerDraft = '请根据评审板批注修订图 1 的纵轴单位';
             }
           },
           isVisible: async () => {
@@ -2296,10 +2312,10 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
               return true;
             }
             if (selector.includes('选入修订草稿')) {
-              return reviewBoardOpen;
+              return reviewBoardReady;
             }
             if (selector.includes('填入对话草稿（零误发）')) {
-              return reviewBoardOpen;
+              return reviewBoardReady;
             }
             return false;
           },
@@ -2374,9 +2390,11 @@ describe('dev-regression real-API module contract parity (Round 2 fixes)', () =>
     expect(packRevision).toBe(1);
     expect(orgPagesFetched).toBe(2);
     expect(primaryOptedOut).toBe(false);
-    expect(reviewBoardOpen).toBe(true);
+    expect(reviewTabClicked).toBe(true);
+    expect(reviewBoardReady).toBe(true);
     expect(annotationChecked).toBe(true);
     expect(backfillClicked).toBe(true);
+    expect(draftNoticeAwaited).toBe(true);
     expect(empToggleBodies.map((b) => b.enabled)).toEqual([false, true]);
     expect(overrideCalls).toHaveLength(2);
     expect(overrideCalls[0]).toMatchObject({
