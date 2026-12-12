@@ -734,6 +734,8 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
         : Array.isArray(entry.reasons)
           ? entry.reasons
               .filter((r): r is string => typeof r === 'string')
+              .map((reason) => reason.trim())
+              .filter(Boolean)
               .join(' · ')
           : '';
     const retractedAt = entry.retractedAt ?? entry.retractionDate;
@@ -1231,6 +1233,7 @@ export async function listScienceBundles(
             and d.workspace_id = ${auth.workspaceId}
             and d.owner_id = ${auth.viewerId}
             and (${threadId}::uuid is null or d.session_id = ${threadId})
+            and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
             and coalesce(r.manifest_type, a.provenance->'scienceBundle'->>'manifestType') in (
               'research-figure-bundle',
               'research-computation-bundle',
@@ -1334,6 +1337,7 @@ export async function listScienceBundles(
               and r.owner_id = ${auth.viewerId}
               and r.deliverable_version_id is null
               and r.citation_verdict in ('warn', 'blocked')
+              and r.citation_summary #>> '{draftDelivery,companionManifest}' is distinct from 'true'
               and (${threadId}::uuid is null or r.thread_id = ${threadId})
               and (${manifestType}::text is null or r.manifest_type = ${manifestType})
             order by r.created_at desc, r.id desc
@@ -1587,6 +1591,7 @@ export async function readScienceBundleSeries(
           and d.owner_id = ${auth.viewerId}
           and d.series_id = ${seriesId}
           and (${threadId}::uuid is null or d.session_id = ${threadId})
+          and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
           and (
             r.id is not null
             or (a.provenance ? 'scienceBundle')
@@ -1823,6 +1828,7 @@ export async function addScienceBundleAnnotation(
         and d.organization_id = ${auth.organizationId}
         and d.workspace_id = ${auth.workspaceId}
         and d.owner_id = ${auth.viewerId}
+        and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
         and (
           r.id is not null
           or (a.provenance ? 'scienceBundle')
@@ -2061,6 +2067,7 @@ export async function markScienceBundleAnnotationAddressed(
       where d.organization_id = ${auth.organizationId}
         and d.workspace_id = ${auth.workspaceId}
         and d.owner_id = ${auth.viewerId}
+        and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
         and (
           r.id is not null
           or (a.provenance ? 'scienceBundle')
@@ -2288,6 +2295,7 @@ export async function createScienceRevisionDraft(
           and d.organization_id = ${auth.organizationId}
           and d.workspace_id = ${auth.workspaceId}
           and d.owner_id = ${auth.viewerId}
+          and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
           and (
             r.id is not null
             or (a.provenance ? 'scienceBundle')

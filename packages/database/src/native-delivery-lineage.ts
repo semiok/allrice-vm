@@ -9,36 +9,58 @@ import {
   ScienceReviewBoardError,
 } from './science-review-board.ts';
 
-// A path identifies the series, but a revision may have advanced its head
-// under another name. Keep the original path's allocated display name.
-export async function nativeDeliveryHead(
+type Owner = Pick<
+  DEntryNativeRunCandidate,
+  'organizationId' | 'workspaceId' | 'ownerId'
+>;
+type DeliveryScope = Owner & { threadId: string };
+
+// Resolve the target and companion in one snapshot. The latest version may
+// have a new path, but the original path keeps its allocated display name.
+export async function nativeDeliveryHeads(
   tx: TransactionSql,
-  scope: {
-    organizationId: string;
-    workspaceId: string;
-    ownerId: string;
-    threadId: string;
-  },
+  scope: DeliveryScope,
   prefix: string,
+  revision?: { seriesId: string; manifestPrefix: string },
 ) {
   const { organizationId, workspaceId, ownerId, threadId } = scope;
-  const [head] = await tx<
-    { id: string; series_id: string; version: number; file_name: string }[]
+  const prefixes = revision ? [prefix, revision.manifestPrefix] : [prefix];
+  const rows = await tx<
+    {
+      prefix: string;
+      id: string;
+      series_id: string;
+      version: number;
+      file_name: string;
+    }[]
   >`
     with matched as (
-      select d.series_id, d.file_name from allrice_deliverable_versions d
+      select distinct on (prefix)
+        left(a.request_id, ${prefix.length}) as prefix, d.series_id, d.file_name
+      from allrice_deliverable_versions d
       join allrice_workbench_artifacts a on a.version_id=d.id
       where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
         and d.owner_id=${ownerId} and d.session_id=${threadId}
-        and left(a.request_id, ${prefix.length})=${prefix}
-      order by d.version desc limit 1
+        and left(a.request_id, ${prefix.length})=any(${prefixes}::text[])
+      order by prefix, d.version desc
     )
-    select v.id, v.series_id, v.version, m.file_name from matched m
-    join allrice_deliverable_versions v on v.series_id=m.series_id
-    where v.organization_id=${organizationId} and v.workspace_id=${workspaceId}
-      and v.owner_id=${ownerId} and v.session_id=${threadId}
-    order by v.version desc limit 1`;
-  return head;
+    select m.prefix, v.id, v.series_id, v.version, m.file_name from matched m
+    cross join lateral (
+      select id,series_id,version from allrice_deliverable_versions
+      where series_id=m.series_id and organization_id=${organizationId} and workspace_id=${workspaceId}
+        and owner_id=${ownerId} and session_id=${threadId}
+      order by version desc limit 1
+    ) v`;
+  const heads = new Map(rows.map((row) => [row.prefix, row]));
+  if (revision) {
+    const target = heads.get(prefix);
+    if (
+      (target && target.series_id !== revision.seriesId) ||
+      heads.get(revision.manifestPrefix)?.series_id === revision.seriesId
+    )
+      invalid();
+  }
+  return heads;
 }
 
 const declaration = z.object({
@@ -47,6 +69,13 @@ const declaration = z.object({
   replacesFeedbackIds:
     CreateScienceRevisionDraftInputSchema.shape.annotationIds,
 });
+
+export const ScienceRevisionSchema = declaration
+  .extend({
+    manifestObjectId: UuidSchema,
+    manifestChecksum: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+  })
+  .strict();
 
 function invalid(): never {
   throw new ScienceReviewBoardError('invalid_annotation_state');
@@ -89,6 +118,7 @@ export function capturedScienceRevision(
       invalid();
     return {
       target,
+      manifest,
       provenance: {
         ...parsed.data,
         manifestObjectId: manifest.object.id,
@@ -98,14 +128,20 @@ export function capturedScienceRevision(
   }
 }
 
-type Revision = NonNullable<ReturnType<typeof capturedScienceRevision>>;
+type RevisionScope = Owner & {
+  prompt: Pick<
+    DEntryNativeRunCandidate['prompt'],
+    'threadId' | 'employeeInstanceId'
+  >;
+  attempt: Pick<DEntryNativeRunCandidate['attempt'], 'sessionId'>;
+};
 
 // Under the workspace quota mutex. Check before storing bytes, then recheck
 // in the publication transaction. Only the latter locks the immutable parent
 // and submitted feedback, in the board's version -> feedback (PK) order.
 export async function scienceRevisionParent(
   tx: TransactionSql,
-  candidate: DEntryNativeRunCandidate,
+  candidate: RevisionScope,
   revision: z.infer<typeof declaration>,
   publish: boolean,
 ) {
@@ -144,18 +180,19 @@ export async function scienceRevisionParent(
 
 export async function addressScienceRevision(
   tx: TransactionSql,
-  revision: Revision,
+  scope: Owner,
+  revision: z.infer<typeof declaration>,
   resultVersionId: string,
 ) {
-  const { seriesId, parentVersionId, replacesFeedbackIds } =
-    revision.provenance;
+  const { seriesId, parentVersionId, replacesFeedbackIds } = revision;
   const recorded = await tx`
     with addressed as (
       update allrice_artifact_feedback
       set state='addressed', result_artifact_id=${resultVersionId},
           resolution='修订产物已通过交付清单关联此批注。', updated_at=clock_timestamp()
       where id=any(${replacesFeedbackIds}::uuid[]) and artifact_id=${parentVersionId}
-        and state='submitted'
+        and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
+        and actor_id=${scope.ownerId} and state='submitted'
       returning id, organization_id, workspace_id, actor_id
     )
     insert into allrice_audit_events

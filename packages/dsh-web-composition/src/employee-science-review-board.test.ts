@@ -825,6 +825,8 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       expect(renderPane()).toContain('正在加载科研评审板…');
       await expect(waitForPack()).rejects.toMatchObject({ status: 503 });
       expect(renderPane()).toContain('暂时无法读取材料科研能力包状态');
+      expect(renderPane()).toContain('role="alert"');
+      expect(renderPane()).toContain('重试加载');
       expect(renderPane()).not.toContain('当前员工未启用材料科研能力包');
       expect(renderPane()).not.toContain('data-slot="science-review-board"');
 
@@ -841,6 +843,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
 
       // Trigger read-authority abort -> BOTH caches clear immediately!
       authority.abort();
+      expect(renderPane()).not.toContain('重试加载');
       expect(renderPane()).not.toContain('data-slot="science-review-board"');
       expect(renderPane()).not.toContain('当前员工未启用材料科研能力包');
       expect(sharedScienceReviewBoardCache.getScopeKey()).toBeNull();
@@ -857,6 +860,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       // Directory change callback also refreshes cleanly
       expect(directoryListener).toBeTypeOf('function');
       directoryListener?.();
+      expect(packReads).toBe(4);
       for (const dispose of cleanups) dispose();
       switchIndustryPackScope(null);
       sharedScienceReviewBoardCache.switchScope(null);

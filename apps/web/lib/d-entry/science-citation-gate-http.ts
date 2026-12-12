@@ -7,6 +7,7 @@ import {
   DataAccessError,
   IdentityError,
   ScienceCitationGateError,
+  ScienceReviewBoardError,
   applyScienceGateOverride,
 } from '@allrice/database';
 import { apiProblem, isRequestValidationError } from '../api-error-response';
@@ -231,6 +232,21 @@ export function mapScienceCitationGateError(error: unknown): Response {
           : '当前账号无权执行此操作。';
     return applyHeaders(
       apiProblem({ status, code, message, retryable: false }),
+    );
+  }
+
+  if (
+    error instanceof ScienceReviewBoardError &&
+    error.code === 'invalid_annotation_state'
+  ) {
+    return applyHeaders(
+      apiProblem({
+        status: 409,
+        code: 'CONFLICT',
+        message:
+          '修订清单与当前版本或批注不匹配。请刷新评审板，基于最新版本重新生成修订草稿。',
+        retryable: false,
+      }),
     );
   }
 

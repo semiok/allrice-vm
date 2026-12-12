@@ -992,16 +992,19 @@ integration(
         const now = Date.now();
         await page.clock.setFixedTime(new Date(now));
         await page.route('**/api/v1/me/industry-packs?*', async (route) => {
-          if (++reads === 1) {
-            await pending;
+          if (++reads % 2 === 1) {
+            if (reads === 1) await pending;
             await route.fulfill({ json: packs });
           } else {
-            await route.fulfill({ status: 503 });
+            await route.fulfill({ status: reads === 6 ? 403 : 503 });
           }
         });
         await page.goto(`${origin}/?pack-slot`);
         const disabled = page.getByText('当前员工未启用材料科研能力包');
-        await page.getByText('正在加载科研评审板…').waitFor();
+        await page
+          .getByRole('status')
+          .getByText('正在加载科研评审板…')
+          .waitFor();
         expect(await disabled.count()).toBe(0);
         release();
         await disabled.waitFor();
@@ -1012,11 +1015,85 @@ integration(
         await disabled.waitFor({ state: 'hidden' });
         await page.clock.setFixedTime(new Date(now + 30_000));
         await toggle.click();
-        await page.getByText('暂时无法读取材料科研能力包状态').waitFor();
+        const failure = page
+          .getByRole('alert')
+          .getByText('暂时无法读取材料科研能力包状态');
+        await failure.waitFor();
         expect(await disabled.count()).toBe(0);
         expect(reads).toBe(2);
+        await page.getByRole('button', { name: '重试加载' }).click();
+        await disabled.waitFor();
+        expect(reads).toBe(3);
+        await toggle.click();
+        await page.clock.setFixedTime(new Date(now + 60_000));
+        await toggle.click();
+        await failure.waitFor();
+        expect(reads).toBe(4);
+        await toggle.click();
+        await failure.waitFor({ state: 'hidden' });
+        await toggle.click();
+        await disabled.waitFor();
+        expect(reads).toBe(5);
+        await toggle.click();
+        await page.clock.setFixedTime(new Date(now + 90_000));
+        await toggle.click();
+        await page
+          .getByRole('alert')
+          .getByText(/确认你仍有权访问/)
+          .waitFor();
+        expect(
+          await page.getByRole('button', { name: '重试加载' }).count(),
+        ).toBe(0);
+        await toggle.click();
+        await failure.waitFor({ state: 'hidden' });
+        await toggle.click();
+        await failure.waitFor();
+        expect(reads).toBe(6);
       } finally {
         release();
+        await page.close();
+      }
+    });
+
+    it('restores both file and header actions after 30s without a mounted sidebar', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const page = await browser.newPage();
+      let reads = 0;
+      try {
+        await page.context().addCookies([
+          {
+            name: 'fixture_session',
+            value: memberUser.session.token,
+            url: origin,
+          },
+        ]);
+        const now = Date.now();
+        await page.clock.setFixedTime(new Date(now));
+        await page.route('**/api/v1/me/industry-packs?*', async (route) => {
+          reads++;
+          await route.fulfill({ json: packs });
+        });
+        await page.goto(`${origin}/?pack-actions`);
+        const header = page.getByRole('button', { name: '打开科研评审板' });
+        const toggle = page.getByRole('button', { name: '切换交付卡片' });
+        await header.waitFor();
+        expect(reads).toBe(1);
+        await page.clock.setFixedTime(new Date(now + 30_000));
+        await toggle.click();
+        await page
+          .getByRole('button', { name: '科研评审板', exact: true })
+          .waitFor();
+        expect(reads).toBe(2);
+        await page.clock.setFixedTime(new Date(now + 60_000));
+        await toggle.click();
+        await header.waitFor();
+        expect(reads).toBe(3);
+      } finally {
         await page.close();
       }
     });
@@ -1056,6 +1133,19 @@ integration(
           }
         });
 
+        // Legacy clients can receive an empty ID array alongside item-level warning IDs.
+        let suppliedEmptyIds = false;
+        await page.route('**/science/bundles/*', async (route) => {
+          const response = await route.fetch();
+          const body = await response.json();
+          for (const version of body.versions ?? []) {
+            if (version.receipt?.citationVerdict === 'warn') {
+              version.receipt.citationSummary.warningIds = [];
+              suppliedEmptyIds = true;
+            }
+          }
+          await route.fulfill({ response, json: body });
+        });
         await page.goto(origin, { waitUntil: 'networkidle' });
 
         // 1) Initial load: Figure bundle v2 (latest) visible with L1 warn badge.
@@ -1211,7 +1301,14 @@ integration(
         await page
           .getByRole('textbox', { name: '人工核验放行依据' })
           .fill('已人工比对 arXiv 原文与实验参数，确认数据来源可靠');
+        expect(suppliedEmptyIds).toBe(true);
+        const approval = page.waitForRequest(
+          (req) => req.url().endsWith('/override') && req.method() === 'POST',
+        );
         await page.getByRole('button', { name: '确认已核验并放行' }).click();
+        expect((await approval).postDataJSON().warningIds).toEqual([
+          'warn-preprint-1',
+        ]);
         await page
           .getByText('已记录 L1 人工核验放行')
           .waitFor({ state: 'visible' });

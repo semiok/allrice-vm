@@ -171,7 +171,7 @@ function ScienceReviewBoardE2EApp() {
 
 // Mount the registered pane as well as the inner board tested by the main harness.
 // Only the DSH slot host and tab visibility are simulated here.
-function bindPackPane() {
+function bindPackPane(actions = false) {
   const bootstrap = readBootstrap();
   const sessionId = 'science-pane';
   const { signal } = new AbortController();
@@ -182,14 +182,31 @@ function bindPackPane() {
         organizationId: bootstrap.organizationId,
         workspaceId: bootstrap.workspaceId,
         personId: bootstrap.viewerId,
-        employeeInstanceId: bootstrap.employees[1]!.id,
+        employeeInstanceId: bootstrap.employees[actions ? 0 : 1]!.id,
         threadId: bootstrap.threadId,
         nativeSessionId: sessionId,
       },
     },
   };
   let Pane!: ComponentType<Record<string, unknown>>;
+  let Header!: typeof Pane;
+  let Deliverable!: typeof Pane;
+  const presented = [{ path: '/work/lifepo4_rate_v2.json', seq: 4, index: 0 }];
+  const nodes = new Map([
+    [
+      'turn',
+      {
+        location: {
+          kind: 'turn',
+          turn: { data: new Map([['deliverables', { presented }]]) },
+        },
+      },
+    ],
+  ]);
   const native = {
+    uiConversation: {
+      binding: () => ({ target: () => ({ getSnapshot: () => ({ nodes }) }) }),
+    },
     inject: (_: string[], fn: (ctx: unknown) => void) => fn(native),
     effect: (fn: () => void) => fn(),
     sidebarRightTabs: { register: () => () => {} },
@@ -197,6 +214,8 @@ function bindPackPane() {
       inject: (_: string, fn: () => void) => fn(),
       register: ({ name }: { name: string }, component: typeof Pane) => {
         if (name === 'sidebar.right.pane.tab') Pane = component;
+        if (name === 'conversation.session.header.actions') Header = component;
+        if (name === 'deliverables.file.actions') Deliverable = component;
         return () => {};
       },
     },
@@ -210,6 +229,23 @@ function bindPackPane() {
     } as never,
     { getSnapshot: () => view, subscribe: () => () => {} } as never,
   );
+  if (actions)
+    return function PackActions() {
+      const [showFile, setShowFile] = useState(false);
+      return (
+        <>
+          <Button onClick={() => setShowFile(!showFile)}>切换交付卡片</Button>
+          {showFile ? (
+            <Deliverable
+              sessionId={sessionId}
+              actionUrl={`/api/present.open?sessionId=${sessionId}&seq=4&index=0`}
+            />
+          ) : (
+            <Header sessionId={sessionId} />
+          )}
+        </>
+      );
+    };
   return function PackPane() {
     const [visible, setVisible] = useState(true);
     return (
@@ -234,7 +270,9 @@ if (mount) {
   const App =
     location.search === '?pack-slot'
       ? bindPackPane()
-      : ScienceReviewBoardE2EApp;
+      : location.search === '?pack-actions'
+        ? bindPackPane(true)
+        : ScienceReviewBoardE2EApp;
   createRoot(mount).render(
     <StrictMode>
       <App />

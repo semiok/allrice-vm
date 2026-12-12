@@ -4,6 +4,7 @@ import {
   DataAccessError,
   IdentityError,
   ScienceCitationGateError,
+  ScienceReviewBoardError,
 } from '@allrice/database';
 import { POST as routePost } from '../../app/api/v1/d-entry/employees/[panelEmployeeInstanceId]/science/receipts/[receiptId]/override/route';
 import {
@@ -295,6 +296,11 @@ describe('science-citation-gate-http security & error mapping', () => {
     expect(mapScienceCitationGateError(wrapped401).status).toBe(401);
     expect(mapScienceCitationGateError(wrapped404).status).toBe(404);
     expect(mapScienceCitationGateError(wrappedConflict).status).toBe(409);
+    const stale = mapScienceCitationGateError(
+      new ScienceReviewBoardError('invalid_annotation_state'),
+    );
+    expect(stale.status).toBe(409);
+    expect(await stale.text()).toContain('最新版本');
 
     for (const code of ['40P01', '55P03', '40001', '57014', '53300'] as const) {
       const res = mapScienceCitationGateError(

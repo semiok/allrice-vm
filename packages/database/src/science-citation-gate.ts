@@ -9,8 +9,9 @@
  *   3. allrice_organization_industry_packs (FOR SHARE)
  *   4. allrice_employee_instances / allrice_employee_module_bindings / release policy (FOR SHARE)
  *   5. allrice_science_delivery_receipts (FOR UPDATE) -> allrice_chat_sessions (FOR SHARE)
- *   6. allrice_storage_objects (FOR UPDATE)
- *   7. allrice_deliverable_versions / allrice_workbench_artifacts / allrice_science_gate_overrides
+ *   6. allrice_storage_objects (ORDER BY id FOR UPDATE)
+ *   7. Revision only: parent version FOR SHARE NOWAIT -> submitted feedback ORDER BY id FOR UPDATE NOWAIT
+ *   8. allrice_deliverable_versions / allrice_workbench_artifacts / allrice_science_gate_overrides
  *
  * Transaction discipline (D3):
  *   - External citation verification & StoragePort byte I/O ALWAYS happen outside PG transactions.
@@ -42,7 +43,12 @@ import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
 import { DataAccessError } from './data.ts';
-import { nativeDeliveryHead } from './native-delivery-lineage.ts';
+import {
+  addressScienceRevision,
+  nativeDeliveryHeads,
+  scienceRevisionParent,
+  ScienceRevisionSchema,
+} from './native-delivery-lineage.ts';
 import { allocateWorkbenchFileName } from './workbench-file-name.ts';
 
 type Db = ReturnType<typeof getDatabase>;
@@ -159,6 +165,8 @@ export const ScienceGateDraftDeliveryMetaSchema = z
     mediaType: z.string().min(1).max(200),
     requestPrefix: z.string().min(1).max(120),
     executionId: UuidSchema,
+    revision: ScienceRevisionSchema.optional(),
+    companionManifest: z.literal(true).optional(),
     sizeBytes: z.number().int().nonnegative().safe(),
   })
   .strict();
@@ -1057,6 +1065,38 @@ export async function getScienceDeliveryReceipt(
   return toReceiptDetailFromJoined(row);
 }
 
+// Recover the original native session from the recorded step, never from
+// the approval request. The companion receipt must still cover the exact bytes.
+async function readRevisionEvidence(
+  tx: postgres.TransactionSql,
+  receipt: ReceiptRow,
+  draft: ScienceGateDraftDeliveryMeta,
+  revision: z.infer<typeof ScienceRevisionSchema>,
+) {
+  const [source] = await tx<
+    { session_id: string | null; manifest_prefix: string | null }[]
+  >`
+    select e.payload->>'sessionId' as session_id,
+           r.citation_summary #>> '{draftDelivery,requestPrefix}' as manifest_prefix
+    from allrice_science_delivery_receipts r
+    join allrice_run_events e on e.run_id=r.run_id and e.organization_id=r.organization_id
+      and e.workspace_id=r.workspace_id and e.id=${draft.executionId} and e.event_type='step.started'
+    join allrice_storage_objects o on o.id=r.draft_object_id and o.checksum=r.candidate_digest
+    where r.organization_id=${receipt.organization_id} and r.workspace_id=${receipt.workspace_id}
+      and r.owner_id=${receipt.owner_id} and r.thread_id=${receipt.thread_id} and r.run_id=${receipt.run_id}
+      and r.draft_object_id=${revision.manifestObjectId} and r.candidate_digest=${revision.manifestChecksum}
+      and r.citation_verdict='warn' and r.deliverable_version_id is null
+      and r.citation_summary #>> '{draftDelivery,companionManifest}'='true'
+      and r.citation_summary #>> '{draftDelivery,executionId}'=${draft.executionId}`;
+  if (!source?.session_id || !source.manifest_prefix)
+    throw new ScienceCitationGateError('receipt_draft_missing');
+  return {
+    seriesId: revision.seriesId,
+    sessionId: source.session_id,
+    manifestPrefix: source.manifest_prefix,
+  };
+}
+
 /**
  * Human override for a non-blocking L1 `warn` receipt:
  *   - Strictly rejects `blocked` receipts with `receipt_blocked_unoverridable` (403).
@@ -1275,53 +1315,70 @@ export async function applyScienceGateOverride(
       throw new ScienceCitationGateError('receipt_draft_missing');
     }
 
-    // Lock 6: private immutable draft storage object (FOR UPDATE).
-    const [draftObject] = await tx<
-      {
-        id: string;
-        checksum: string;
-        media_type: string;
-        size_bytes: string;
-        state: string;
-        visibility: string;
-        immutable: boolean;
-      }[]
+    // A companion is immutable evidence, never a separately approvable result.
+    if (draftMeta.companionManifest)
+      throw new ScienceCitationGateError('receipt_not_found');
+    const { revision } = draftMeta;
+    const objectIds = revision
+      ? [receipt.draft_object_id, revision.manifestObjectId]
+      : [receipt.draft_object_id];
+    // Lock both captured objects in primary-key order under the workspace mutex.
+    const objects = await tx<
+      { id: string; checksum: string; size_bytes: string }[]
     >`
-      select id, checksum, media_type, size_bytes, state, visibility, immutable
+      select id, checksum, size_bytes
       from allrice_storage_objects
-      where id = ${receipt.draft_object_id}
+      where id=any(${objectIds}::uuid[])
         and organization_id = ${organizationId}
         and workspace_id = ${workspaceId}
         and owner_id = ${ownerId}
         and category = 'exports'
+        and state='ready' and visibility='private' and immutable
         and deleted_at is null
-      for update`;
+        and (retention_until is null or retention_until>clock_timestamp())
+      order by id for update`;
+    const draftObject = objects.find((o) => o.id === receipt.draft_object_id);
     if (
       !draftObject ||
-      draftObject.state !== 'ready' ||
-      draftObject.visibility !== 'private' ||
-      !draftObject.immutable ||
       draftObject.checksum !== receipt.candidate_digest ||
-      Number(draftObject.size_bytes) !== draftMeta.sizeBytes
+      Number(draftObject.size_bytes) !== draftMeta.sizeBytes ||
+      objects.length !== objectIds.length
     ) {
       throw new ScienceCitationGateError('receipt_draft_missing');
     }
 
-    // Lock 7: lineage read + atomic publication of deliverable_version, workbench_artifact,
-    // override audit row, and receipt CAS link.
-    const previous = await nativeDeliveryHead(
+    const scope = {
+      organizationId,
+      workspaceId,
+      ownerId,
+      threadId: receipt.thread_id,
+    };
+    const evidence = revision
+      ? await readRevisionEvidence(tx, receipt, draftMeta, revision)
+      : undefined;
+    const heads = await nativeDeliveryHeads(
       tx,
-      {
-        organizationId,
-        workspaceId,
-        ownerId,
-        threadId: receipt.thread_id,
-      },
+      scope,
       draftMeta.requestPrefix,
+      evidence,
     );
+    const matched = heads.get(draftMeta.requestPrefix);
+    const previous =
+      revision && evidence
+        ? await scienceRevisionParent(
+            tx,
+            {
+              ...scope,
+              prompt: { threadId: receipt.thread_id, employeeInstanceId },
+              attempt: { sessionId: evidence.sessionId },
+            },
+            revision,
+            true,
+          )
+        : matched;
 
     const fileName =
-      previous?.file_name ??
+      matched?.file_name ??
       (await allocateWorkbenchFileName(
         tx,
         { organizationId, workspaceId, ownerId },
@@ -1397,11 +1454,14 @@ export async function applyScienceGateOverride(
             receiptId: receipt.id,
             overrideId,
             citationVerdict: 'warn',
+            ...revision,
           },
         })},
         ${receipt.request_id},
         ${requestDigest}
       )`;
+
+    if (revision) await addressScienceRevision(tx, scope, revision, versionId);
 
     // Targetless ON CONFLICT DO NOTHING + same-tx read-back check (D4.5).
     const [insertedOverride] = await tx<OverrideRow[]>`

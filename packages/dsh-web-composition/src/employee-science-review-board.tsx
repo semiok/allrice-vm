@@ -64,6 +64,7 @@ import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
+import { VocationalSkillRequestError } from './employee-vocational-skills-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
 import {
   invalidateIndustryPackCache,
@@ -1557,9 +1558,11 @@ function L1CitationPopover({
       await onOverrideWarning({
         receiptId: receipt.id,
         candidateDigest: receipt.candidateDigest,
-        warningIds:
-          receipt.citationSummary.warningIds ??
-          (warningIds.length > 0 ? warningIds : ['warn-unverified']),
+        warningIds: receipt.citationSummary.warningIds?.length
+          ? receipt.citationSummary.warningIds
+          : warningIds.length
+            ? warningIds
+            : ['warn-unverified'],
         reason: trimmed,
       });
       setReason('');
@@ -3832,7 +3835,7 @@ export function bindEmployeeScienceReviewBoard(
   let packVersion = 0;
   let readAuthority: AbortSignal | undefined;
   // Successful reads live only in the shared, scope-bound pack cache.
-  let packRead: AbortSignal | 'failed' | undefined;
+  let packRead: AbortSignal | 'failed' | 'denied' | undefined;
 
   const notifyPackState = () => {
     packVersion += 1;
@@ -3900,8 +3903,13 @@ export function bindEmployeeScienceReviewBoard(
               });
           }
         })
-        .catch(() => {
+        .catch((error) => {
           if (attempt.aborted || packRead !== attempt) return;
+          if (
+            error instanceof VocationalSkillRequestError &&
+            (error.panelAccessLoss || [401, 403, 404].includes(error.status))
+          )
+            return onAuthorityAbort();
           packRead = 'failed';
           notifyPackState();
         });
@@ -3910,13 +3918,29 @@ export function bindEmployeeScienceReviewBoard(
   }
 
   function onAuthorityAbort() {
-    packRead = 'failed';
+    packRead = 'denied';
     sharedScienceReviewBoardCache.switchScope(null);
     switchIndustryPackScope(null);
     notifyPackState();
   }
 
-  function useSessionSciencePack(sessionId: SessionIdOf): {
+  function retryPackRead(
+    sessionId: SessionIdOf,
+    view: EmployeeAccountActiveRoot | null,
+  ) {
+    if (
+      view &&
+      packRead === 'failed' &&
+      !readAuthority?.aborted &&
+      activeViewForSession(sessionId) === view
+    )
+      syncScope();
+  }
+
+  function useSessionSciencePack(
+    sessionId: SessionIdOf,
+    active = true,
+  ): {
     view: EmployeeAccountActiveRoot | null;
     status: 'loading' | 'failed' | 'disabled' | 'enabled';
   } {
@@ -3934,13 +3958,28 @@ export function bindEmployeeScienceReviewBoard(
     );
     void tick;
     const view = activeViewForSession(sessionId);
-    if (!view) return { view: null, status: 'loading' };
-    if (readAuthority?.aborted) return { view, status: 'failed' };
-    const cached = peekCachedIndustryPacks(
-      packScopeFromView(view, workbench.loginSessionId),
-    );
-    if (!cached)
-      return { view, status: packRead === 'failed' ? 'failed' : 'loading' };
+    const denied = readAuthority?.aborted || packRead === 'denied';
+    const cached =
+      view && !denied
+        ? peekCachedIndustryPacks(
+            packScopeFromView(view, workbench.loginSessionId),
+          )
+        : undefined;
+    const loading = !cached && !denied && packRead !== 'failed';
+    // Any visible entry point may be the first to render after the shared TTL.
+    useEffect(() => {
+      if (
+        active &&
+        view &&
+        loading &&
+        packRead === undefined &&
+        activeViewForSession(sessionId) === view
+      ) {
+        syncScope();
+      }
+    }, [active, loading, sessionId, view]);
+    if (!view) return { view, status: 'loading' };
+    if (!cached) return { view, status: loading ? 'loading' : 'failed' };
     const enabled = findEnabledSciencePack(
       cached.packs,
       view.root.target.employeeInstanceId,
@@ -3982,7 +4021,7 @@ export function bindEmployeeScienceReviewBoard(
       function ScienceHeaderAction({
         sessionId,
       }: PropsRuntime<'conversation.session.header.actions'>) {
-        const { status } = useSessionSciencePack(sessionId);
+        const { status } = useSessionSciencePack(sessionId, true);
         if (status !== 'enabled') return null;
         return (
           <Button
@@ -4012,7 +4051,7 @@ export function bindEmployeeScienceReviewBoard(
       > & {
         uiConversation: Context['uiConversation'];
       }) {
-        const { view, status } = useSessionSciencePack(sessionId);
+        const { view, status } = useSessionSciencePack(sessionId, true);
         const enabled = status === 'enabled';
         // Do NOT gate on `props.available`: in headless AllRice 4.0 SaaS `present.host`
         // reports `available: false` (desktop Finder/Explorer opening), whereas the web
@@ -4127,19 +4166,11 @@ export function bindEmployeeScienceReviewBoard(
         useTabInfo,
       }: PropsRuntime<'sidebar.right.pane.tab'>) {
         const { tab } = useTabInfo();
-        const { view, status } = useSessionSciencePack(sessionId);
-        // The pack snapshot can expire while this tab is hidden.
+        const { view, status } = useSessionSciencePack(sessionId, tab.visible);
+        // Retry only on open, never as a reaction to a failed response.
         useEffect(() => {
-          if (
-            tab.visible &&
-            view &&
-            status === 'loading' &&
-            packRead === undefined &&
-            activeViewForSession(sessionId) === view
-          ) {
-            syncScope();
-          }
-        }, [sessionId, status, tab.visible, view]);
+          if (tab.visible) retryPackRead(sessionId, view);
+        }, [sessionId, tab.visible, view]);
         const parsed = parseScienceBundleResourceAddress(tab.contentId);
         const boardScope = useMemo(
           () =>
@@ -4202,16 +4233,46 @@ export function bindEmployeeScienceReviewBoard(
         }, []);
 
         if (!tab.visible) return null;
-        if (!view || status !== 'enabled' || !boardScope) {
+        if (status === 'failed') {
+          const canRetry = packRead === 'failed' && !readAuthority?.aborted;
           return (
             <div className={css.surface}>
               <div className={css.emptyState}>
+                <StatusNotice tone="danger">
+                  <div className={css.noticeContent}>
+                    <strong>暂时无法读取材料科研能力包状态</strong>
+                    <span>
+                      {canRetry
+                        ? '请重试加载，或关闭后重新打开评审板。'
+                        : '请刷新页面，确认你仍有权访问此员工。'}
+                    </span>
+                  </div>
+                </StatusNotice>
+                {canRetry && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => retryPackRead(sessionId, view)}
+                  >
+                    重试加载
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        }
+        if (!view || status !== 'enabled' || !boardScope) {
+          return (
+            <div className={css.surface}>
+              <div
+                className={css.emptyState}
+                role={status === 'loading' ? 'status' : undefined}
+              >
                 <p className={css.emptyTitle}>
                   {status === 'disabled'
                     ? '当前员工未启用材料科研能力包'
-                    : status === 'failed'
-                      ? '暂时无法读取材料科研能力包状态'
-                      : '正在加载科研评审板…'}
+                    : '正在加载科研评审板…'}
                 </p>
                 {status === 'disabled' && (
                   <p className={css.emptyBody}>

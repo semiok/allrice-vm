@@ -737,6 +737,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
                doi: '10.1038/s41586-023-05742-0',
                verdict: 'blocked_retracted',
                source: 'Retraction Watch',
+               reasons: ['   ', '  retracted  ', '', '  notice  '],
              },
            ],
          })},
@@ -839,6 +840,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
         ?.citationSummary.items[0],
     ).toMatchObject({
       verdict: 'blocked_retracted',
+      detail: 'retracted · notice',
       source: 'Retraction Watch',
     });
     // Only warn & blocked draft receipts appear (unlinked pass is excluded), and warn draft includes override!

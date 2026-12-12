@@ -6,6 +6,7 @@ import {
   MATERIALS_SCIENCE_PACK_VERSION,
 } from '@allrice/contracts';
 import * as database from './core/client.ts';
+import { transactionRetryCounts } from './core/transaction-retries.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
   DataAccessError,
@@ -29,7 +30,10 @@ import {
   createSession,
   ensureBootstrapPortalPrincipal,
 } from './identity.ts';
-import { scienceRevisionParent } from './native-delivery-lineage.ts';
+import {
+  addressScienceRevision,
+  scienceRevisionParent,
+} from './native-delivery-lineage.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -50,6 +54,7 @@ import {
 } from './science-pack.ts';
 import {
   addScienceBundleAnnotation,
+  listScienceBundles,
   readScienceBundleSeries,
 } from './science-review-board.ts';
 import { listWorkspaceFiles } from './workspace/service.ts';
@@ -693,9 +698,9 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     }
   });
 
-  it('binds only the current native science parent and all submitted annotations, atomically across renames and replay', async () => {
-    const env = await prepareDeliveryContext({ enablePack: true });
-    const other = await prepareDeliveryContext({ enablePack: true });
+  async function prepareRevision(
+    env: Awaited<ReturnType<typeof prepareDeliveryContext>>,
+  ) {
     const { db } = fixture;
     const signal = new AbortController().signal;
     const counter = createCountingDatabase(db);
@@ -748,47 +753,290 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     const { workspaceId, employeeInstanceId } = env.owner;
     const firstPath = '/work/si_band_v1.png';
     const nextPath = '/work/si_band_v2.png';
+    const first = await publish(env, 20, firstPath);
+    const parentVersionId = first.versionIds[0]!;
+    const annotate = (id: string, checksum: string) =>
+      addScienceBundleAnnotation(
+        env.context,
+        employeeInstanceId,
+        id,
+        {
+          workspaceId,
+          checksum,
+          anchor: {
+            kind: 'rect',
+            panelId: 'main',
+            x0: 0.1,
+            y0: 0.1,
+            x1: 0.5,
+            y1: 0.5,
+          },
+          body: '调整坐标范围',
+        },
+        db,
+      );
+    const { seriesId, annotation } = await annotate(
+      parentVersionId,
+      first.receipts[0]!.candidateDigest,
+    );
+    const read = () =>
+      readScienceBundleSeries(
+        env.context,
+        employeeInstanceId,
+        seriesId,
+        { workspaceId },
+        db,
+      );
+    const declaration = {
+      seriesId,
+      parentVersionId,
+      replacesFeedbackIds: [annotation.id],
+    };
+
+    const list = () =>
+      listScienceBundles(
+        env.context,
+        employeeInstanceId,
+        { workspaceId, threadId: env.f.session },
+        db,
+      );
+    return {
+      counter,
+      publish,
+      workspaceId,
+      employeeInstanceId,
+      firstPath,
+      nextPath,
+      first,
+      parentVersionId,
+      annotate,
+      seriesId,
+      annotation,
+      read,
+      declaration,
+      list,
+    };
+  }
+
+  it('publishes only the reviewed warn revision as v2, keeps the manifest as evidence, and rejects stale approvals', async () => {
+    const env = await prepareDeliveryContext();
+    const { db } = fixture;
     try {
-      const first = await publish(env, 20, firstPath);
-      const parentVersionId = first.versionIds[0]!;
-      const annotate = (id: string, checksum: string) =>
-        addScienceBundleAnnotation(
+      const {
+        publish,
+        workspaceId,
+        employeeInstanceId,
+        nextPath,
+        parentVersionId,
+        seriesId,
+        annotation,
+        read,
+        declaration,
+        list,
+      } = await prepareRevision(env);
+      const offer = () =>
+        publish(env, 21, nextPath, declaration, undefined, 'warn');
+      const draft = await offer();
+      const stale = await publish(
+        env,
+        22,
+        '/work/revised.png',
+        declaration,
+        undefined,
+        'warn',
+      );
+      const [report, manifest] = draft.receipts;
+      expect(draft.outcome).toBe('warn_draft');
+      expect(report!.citationSummary.draftDelivery).toMatchObject({
+        revision: {
+          ...declaration,
+          manifestObjectId: manifest!.draftObjectId,
+          manifestChecksum: manifest!.candidateDigest,
+        },
+      });
+      expect((await read()).versions[0]!.annotations[0]!.state).toBe(
+        'submitted',
+      );
+      expect(
+        (await list()).draftReceipts.map((r) => r.receiptId).sort(),
+      ).toEqual([report!.id, stale.receipts[0]!.id].sort());
+      const release = (receipt: (typeof draft.receipts)[number]) =>
+        applyScienceGateOverride(
           env.context,
           employeeInstanceId,
-          id,
+          receipt.id,
           {
             workspaceId,
-            checksum,
-            anchor: {
-              kind: 'rect',
-              panelId: 'main',
-              x0: 0.1,
-              y0: 0.1,
-              x1: 0.5,
-              y1: 0.5,
-            },
-            body: '调整坐标范围',
+            candidateDigest: receipt.candidateDigest,
+            warningIds: receipt.citationSummary.warningIds,
+            reason: 'Manually verified on the publisher website',
           },
           db,
         );
-      const { seriesId, annotation } = await annotate(
-        parentVersionId,
-        first.receipts[0]!.candidateDigest,
-      );
-      const read = () =>
-        readScienceBundleSeries(
-          env.context,
-          employeeInstanceId,
-          seriesId,
-          { workspaceId },
-          db,
-        );
-      const declaration = {
+      await expect(release(manifest!)).rejects.toMatchObject({
+        code: 'receipt_not_found',
+      });
+      const approved = await release(report!);
+      expect(approved).toMatchObject({
         seriesId,
+        version: 2,
+        fileName: 'si_band_v2.png',
+      });
+      const resultVersionId = approved.publishedVersionId;
+      expect((await read()).versions).toMatchObject([
+        {
+          versionId: resultVersionId,
+          parentVersionId,
+          replacesFeedbackIds: [annotation.id],
+        },
+        {
+          versionId: parentVersionId,
+          annotations: [{ state: 'addressed', resultVersionId }],
+        },
+      ]);
+      const [artifact] =
+        await db`select provenance->'scienceBundle' as bundle from allrice_workbench_artifacts where version_id=${resultVersionId}`;
+      expect(artifact?.bundle).toMatchObject({
+        ...declaration,
+        manifestObjectId: manifest!.draftObjectId,
+        manifestChecksum: manifest!.candidateDigest,
+        overrideId: approved.overrideId,
+      });
+      await expect(offer()).resolves.toMatchObject({
+        outcome: 'published',
+        versionIds: [resultVersionId],
+      });
+      await expect(release(report!)).rejects.toMatchObject({
+        code: 'receipt_already_published',
+      });
+      await expect(release(stale.receipts[0]!)).rejects.toMatchObject({
+        code: 'invalid_annotation_state',
+      });
+      expect((await list()).bundles).toMatchObject([
+        { seriesId, latestVersion: 2 },
+      ]);
+      expect((await list()).draftReceipts.map((r) => r.receiptId)).toEqual([
+        stale.receipts[0]!.id,
+      ]);
+      expect(
+        await db`select resource_id from allrice_audit_events where action='science.annotation.addressed' and resource_id=${annotation.id}`,
+      ).toHaveLength(1);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('rejects a conflicting series before writing bytes and retries a real NOWAIT feedback conflict after releasing quota', async () => {
+    const env = await prepareDeliveryContext();
+    const { db } = fixture;
+    try {
+      const {
+        publish,
+        workspaceId,
+        nextPath,
+        annotation,
+        read,
+        declaration,
+        list,
+      } = await prepareRevision(env);
+      await publish(env, 21, '/work/existing.png');
+      const put = vi.spyOn(env.storage, 'put');
+      try {
+        await expect(
+          publish(env, 22, '/work/existing.png', declaration),
+        ).rejects.toMatchObject({ code: 'invalid_annotation_state' });
+        expect(put).not.toHaveBeenCalled();
+        const gate = await db.reserve();
+        const retryKey = 'd-entry-native-delivery.publish:55P03:retrying';
+        const retries = () => transactionRetryCounts()[retryKey] ?? 0;
+        const before = retries();
+        let attempts = 0;
+        let held = false;
+        try {
+          const result = await publish(
+            env,
+            23,
+            nextPath,
+            declaration,
+            async () => {
+              if (++attempts === 1) {
+                await gate`begin`;
+                held = true;
+                await gate`select id from allrice_artifact_feedback where id=${annotation.id} for update`;
+              } else {
+                expect(retries()).toBe(before + 1);
+                const [row] =
+                  await gate`select pg_try_advisory_xact_lock(hashtextextended(${env.owner.organizationId + ':' + workspaceId},42)) as free`;
+                expect(row?.free).toBe(true);
+                await gate`commit`;
+                held = false;
+              }
+            },
+          );
+          expect(attempts).toBe(2);
+          expect(put).toHaveBeenCalledTimes(2);
+          expect((await read()).versions).toMatchObject([
+            { version: 2 },
+            {
+              annotations: [
+                { state: 'addressed', resultVersionId: result.versionIds[0] },
+              ],
+            },
+          ]);
+          expect((await list()).bundles.map((b) => b.fileName).sort()).toEqual([
+            'existing.png',
+            'si_band_v2.png',
+          ]);
+        } finally {
+          try {
+            if (held) await gate`rollback`;
+          } finally {
+            gate.release();
+          }
+        }
+      } finally {
+        put.mockRestore();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('binds only the current native science parent and all submitted annotations, atomically across renames and replay', async () => {
+    const env = await prepareDeliveryContext({ enablePack: true });
+    const other = await prepareDeliveryContext({ enablePack: true });
+    const { db } = fixture;
+    try {
+      const {
+        counter,
+        publish,
+        workspaceId,
+        employeeInstanceId,
+        firstPath,
+        nextPath,
+        first,
         parentVersionId,
-        replacesFeedbackIds: [annotation.id],
-      };
+        annotate,
+        seriesId,
+        annotation,
+        read,
+        declaration,
+        list,
+      } = await prepareRevision(env);
       const rejected = { code: 'invalid_annotation_state' };
+      // The update must enforce the scope itself, even after the parent check.
+      for (const key of ['organizationId', 'workspaceId', 'ownerId'] as const) {
+        await expect(
+          db.begin((tx) =>
+            addressScienceRevision(
+              tx,
+              { ...env.candidate, [key]: randomUUID() },
+              declaration,
+              parentVersionId,
+            ),
+          ),
+        ).rejects.toMatchObject(rejected);
+      }
       // Exercise the lineage fence independently of the caller's run validation.
       for (const scope of [
         {
@@ -838,6 +1086,12 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       const oneCount = counter.getCount();
       const v2 = second.versionIds[0]!;
       expect(second.versionIds).toHaveLength(2);
+      const board = await list();
+      expect(board.bundles.map((b) => b.fileName)).toEqual(['si_band_v2.png']);
+      expect(board.draftReceipts.map((r) => r.citationVerdict).sort()).toEqual([
+        'blocked',
+        'warn',
+      ]);
       const [metadata] =
         await db`select a.provenance->'scienceBundle' as bundle, d.object_id
         from allrice_workbench_artifacts a join allrice_deliverable_versions d on d.id=${second.versionIds[1]!}
