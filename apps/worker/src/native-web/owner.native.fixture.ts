@@ -545,6 +545,13 @@ export async function setupNativeWebFixture(
          ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
          ...(${isolated.accountSubagentControl === true} ? ['subagents'] : [])];
        export async function apply(ctx, config) {
+         if (${isolated.nativeMemoryEnabled === true}) {
+           const {appendFileSync} = await import('node:fs');
+           ctx.on('session/event', (session,event) => {
+             if (event.type === 'tool/result') appendFileSync(${JSON.stringify(join(root, 'tool-outcomes.jsonl'))},
+               JSON.stringify({sessionId:session.id,isError:event.data.message.isError,code:event.data.error?.code})+'\\n');
+           },{global:true});
+         }
          if (${isolated.onScheduleDiagnostic !== undefined}) {
            ctx.logger.exporter({ levels: { default: 2 }, export({ type, args }) {
              const [warning] = args;
@@ -1327,6 +1334,12 @@ export async function setupNativeWebFixture(
       if (!authenticatedUrl)
         throw Error('Isolated browser authentication unavailable');
       return authenticatedUrl;
+    },
+    async toolOutcomes() {
+      return (await readFile(join(root, 'tool-outcomes.jsonl'), 'utf8'))
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line));
     },
     async observedProfilePatch() {
       return {
