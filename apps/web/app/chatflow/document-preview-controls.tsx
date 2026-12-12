@@ -74,7 +74,16 @@ export class DocumentReadingArea extends Component<
     // Moving its host can blur a toolbar button, but never reclaim outside focus.
     const focused = document.activeElement;
     const restore = focused instanceof HTMLElement && host.contains(focused);
+    // The user can already be reading a long purpose in the outer area.
+    // Keep the heading at its screen position when the PDF takes over.
+    const area = this.area.current;
+    const scroll =
+      slot && area && host.parentElement === area && area.scrollTop > 0
+        ? slot.closest<HTMLElement>('[data-document-zoom-scrollport]')
+        : null;
+    const top = scroll ? host.getBoundingClientRect().top : 0;
     parent.prepend(host);
+    if (scroll) scroll.scrollTop += host.getBoundingClientRect().top - top;
     if (
       restore &&
       document.activeElement === document.body &&

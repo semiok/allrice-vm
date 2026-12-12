@@ -19036,6 +19036,91 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     return { promise, resolve };
   }
 
+  it('MET247 keeps the visible material purpose in place when the PDF viewport mounts', async () => {
+    const f = await materialFixture({ width: 390 }, deliverablePdf());
+    const preview = delayResponse();
+    const chunk = delayResponse();
+    try {
+      await f.page.setViewportSize({ width: 390, height: 844 });
+      const marker = '退货核验';
+      const purpose = '华东 华南 西南 华北 东北 西北 华中 港澳 海外'
+        .split(' ')
+        .map((region) => {
+          const topic = region === '华中' ? marker : '月度结算';
+          return `${region}区${topic}适用说明：对照销售台账、出库明细与签收日期，按客户和结算周期核对发货数量、折扣与运费。跨月订单单独汇总，差异项附原始单据，并由区域负责人在关账前复核。`;
+        })
+        .join('');
+      const ref = ReferenceRevisionSchema.parse({
+        ...f.materials.references[0],
+        fileName: '月度结算指南.pdf',
+        mediaType: 'application/pdf',
+        purpose,
+      });
+      f.materials.references = [ref];
+      await f.page.route('**/preview*', async (route) => {
+        await preview.promise;
+        await route.fallback();
+      });
+      await f.page.route('**/api/dsh-ui/pdf?*', async (route) => {
+        await chunk.promise;
+        await route.fallback();
+      });
+      await f.page
+        .locator('header')
+        .getByRole('button', { name: '企业资料', exact: true })
+        .click();
+      await Promise.all([
+        f.page.waitForRequest('**/preview*'),
+        f.panel
+          .getByRole('region', { name: '企业资料', exact: true })
+          .getByRole('button', { name: ref.fileName, exact: true })
+          .click(),
+      ]);
+      expect(f.materials.reads).toEqual([]);
+      const loading = f.page.waitForRequest('**/api/dsh-ui/pdf?*');
+      preview.resolve();
+      await loading;
+      const area = f.panel.locator('[class*="deliveryReadingArea"]:visible');
+      const viewport = area.locator('[data-document-zoom-scrollport]');
+      expect(await viewport.count()).toBe(0);
+      expect(f.materials.reads).toEqual([ref.revisionId]);
+      await area.evaluate((n) => {
+        n.scrollTop = 160;
+      });
+      const paragraph = (await area
+        .getByText(purpose, { exact: true })
+        .elementHandle())!;
+      const position = () =>
+        paragraph.evaluate(async (node, text) => {
+          await new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done())),
+          );
+          const start = node.textContent!.indexOf(text);
+          const range = document.createRange();
+          range.setStart(node.firstChild!, start);
+          range.setEnd(node.firstChild!, start + text.length);
+          const { x, y, height } = range.getClientRects()[0]!;
+          const hit = document.elementFromPoint(x + 1, y + height / 2);
+          return { y, visible: node.contains(hit) };
+        }, marker);
+      const before = await position();
+      expect(await area.evaluate((n) => n.scrollTop)).toBeGreaterThan(0);
+      expect(before.visible).toBe(true);
+      chunk.resolve();
+      await viewport
+        .getByText('Delivery original preview', { exact: true })
+        .waitFor();
+      const after = await position();
+      expect(after.visible).toBe(true);
+      expect(f.materials.reads).toEqual([ref.revisionId]);
+      expect(Math.abs(after.y - before.y)).toBeLessThanOrEqual(1);
+    } finally {
+      preview.resolve();
+      chunk.resolve();
+      await f.close();
+    }
+  }, 30000);
+
   it.each(['企业资料', '交付成果'])(
     'MET247 keeps the focused download through delayed preview and PDF viewport in %s',
     async (name) => {
