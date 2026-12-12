@@ -2,11 +2,18 @@
 // Renders the real ScienceReviewBoardView inside a DSH-styled chat + right-sidebar
 // shell with a simulated native composer (Option A draft insertion, zero auto-send)
 // and QueueDock coexistence bar, backed by real HTTP routes & PostgreSQL.
-import { StrictMode, useMemo, useRef, useState } from 'react';
+import {
+  type ComponentType,
+  StrictMode,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { Badge } from '@allrice/ui/workbench';
 import {
+  bindEmployeeScienceReviewBoard,
   insertScienceRevisionDraftText,
   ScienceReviewBoardView,
 } from '../../../packages/dsh-web-composition/src/employee-science-review-board';
@@ -162,11 +169,75 @@ function ScienceReviewBoardE2EApp() {
   );
 }
 
+// Mount the registered pane as well as the inner board tested by the main harness.
+// Only the DSH slot host and tab visibility are simulated here.
+function bindPackPane() {
+  const bootstrap = readBootstrap();
+  const sessionId = 'science-pane';
+  const { signal } = new AbortController();
+  const view = {
+    signal,
+    root: {
+      target: {
+        organizationId: bootstrap.organizationId,
+        workspaceId: bootstrap.workspaceId,
+        personId: bootstrap.viewerId,
+        employeeInstanceId: bootstrap.employees[1]!.id,
+        threadId: bootstrap.threadId,
+        nativeSessionId: sessionId,
+      },
+    },
+  };
+  let Pane!: ComponentType<Record<string, unknown>>;
+  const native = {
+    inject: (_: string[], fn: (ctx: unknown) => void) => fn(native),
+    effect: (fn: () => void) => fn(),
+    sidebarRightTabs: { register: () => () => {} },
+    slots: {
+      inject: (_: string, fn: () => void) => fn(),
+      register: ({ name }: { name: string }, component: typeof Pane) => {
+        if (name === 'sidebar.right.pane.tab') Pane = component;
+        return () => {};
+      },
+    },
+  };
+  bindEmployeeScienceReviewBoard(
+    native as never,
+    {
+      signal,
+      loginSessionId: bootstrap.loginSessionId,
+      subscribeDirectory: () => () => {},
+    } as never,
+    { getSnapshot: () => view, subscribe: () => () => {} } as never,
+  );
+  return function PackPane() {
+    const [visible, setVisible] = useState(true);
+    return (
+      <>
+        <Button onClick={() => setVisible(!visible)}>切换侧栏</Button>
+        <Pane
+          sessionId={sessionId}
+          useTabInfo={() => ({
+            tab: {
+              visible,
+              contentId: `dsh-resource://allrice-science-bundle/${sessionId}`,
+            },
+          })}
+        />
+      </>
+    );
+  };
+}
+
 const mount = document.getElementById('root');
 if (mount) {
+  const App =
+    location.search === '?pack-slot'
+      ? bindPackPane()
+      : ScienceReviewBoardE2EApp;
   createRoot(mount).render(
     <StrictMode>
-      <ScienceReviewBoardE2EApp />
+      <App />
     </StrictMode>,
   );
 }

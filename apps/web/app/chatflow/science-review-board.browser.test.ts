@@ -24,6 +24,7 @@ import {
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import {
+  listMeIndustryPacks,
   setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
 } from '../../../../packages/database/src/science-pack.ts';
@@ -161,7 +162,7 @@ integration(
       preview: Record<string, unknown>;
       createdAt: string;
       receipt?: {
-        verdict: 'pass' | 'warn' | 'blocked';
+        verdict: 'pass' | 'warn' | 'blocked' | 'not_applicable';
         summary: Record<string, unknown>;
       };
     }) {
@@ -472,6 +473,16 @@ integration(
         title: 'Si 晶胞 QE SCF 收敛曲线',
         manifestType: 'research-computation-bundle',
         createdAt: '2026-12-11T08:30:00.000Z',
+        receipt: {
+          verdict: 'not_applicable',
+          summary: {
+            totalCitations: 0,
+            verifiedCount: 0,
+            blockedCount: 0,
+            warnCount: 0,
+            entries: [],
+          },
+        },
         preview: {
           panelId: 'comp-scf-main',
           axes: {
@@ -964,8 +975,54 @@ integration(
       expect(failures).toEqual([]);
     }, 30_000);
 
+    it('distinguishes pending, opted out and failed pack reads when reopening the DSH pane after cache expiry', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const page = await browser.newPage();
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let reads = 0;
+      try {
+        const now = Date.now();
+        await page.clock.setFixedTime(new Date(now));
+        await page.route('**/api/v1/me/industry-packs?*', async (route) => {
+          if (++reads === 1) {
+            await pending;
+            await route.fulfill({ json: packs });
+          } else {
+            await route.fulfill({ status: 503 });
+          }
+        });
+        await page.goto(`${origin}/?pack-slot`);
+        const disabled = page.getByText('当前员工未启用材料科研能力包');
+        await page.getByText('正在加载科研评审板…').waitFor();
+        expect(await disabled.count()).toBe(0);
+        release();
+        await disabled.waitFor();
+        expect(reads).toBe(1);
+
+        const toggle = page.getByRole('button', { name: '切换侧栏' });
+        await toggle.click();
+        await disabled.waitFor({ state: 'hidden' });
+        await page.clock.setFixedTime(new Date(now + 30_000));
+        await toggle.click();
+        await page.getByText('暂时无法读取材料科研能力包状态').waitFor();
+        expect(await disabled.count()).toBe(0);
+        expect(reads).toBe(2);
+      } finally {
+        release();
+        await page.close();
+      }
+    });
+
     it(
-      'verifies 3 bundle views, drag/keyboard annotations, v1/v2 compare, L1 warn/blocked popovers, Option A draft (0 auto-send), 403 cache clearing, and 4 viewports',
+      'verifies 3 bundle views, drag/keyboard annotations, v1/v2 compare, L1 warn/not_applicable/blocked popovers, Option A draft (0 auto-send), 403 cache clearing, and 4 viewports',
       { timeout: 120_000 },
       async () => {
         const context = await browser.newContext({
@@ -1070,6 +1127,11 @@ integration(
           .waitFor({ state: 'visible' });
 
         // Option A primary CTA: insert signed revision draft into composer (ZERO auto-send!)
+        const draftResponse = page.waitForResponse(
+          (response) =>
+            response.url().endsWith('/revision-draft') &&
+            response.request().method() === 'POST',
+        );
         await page
           .getByRole('button', { name: '填入对话草稿（零误发）' })
           .click();
@@ -1079,6 +1141,24 @@ integration(
         const composerValue = await page
           .getByTestId('native-composer-input')
           .inputValue();
+        const draft = await (await draftResponse).json();
+        expect(draft.annotationIds).toHaveLength(2);
+        expect(composerValue).toContain('保留 v2 原文件，使用新文件名');
+        expect(composerValue).toContain(
+          'manifest.json 一起用一次 present 交付',
+        );
+        expect(composerValue).toContain(
+          JSON.stringify({
+            type: 'research-figure-bundle',
+            seriesId: draft.seriesId,
+            parentVersionId: draft.sourceVersionId,
+            replacesFeedbackIds: draft.annotationIds,
+          }),
+        );
+        for (const id of draft.annotationIds) {
+          expect(id).toHaveLength(36);
+          expect(composerValue).toContain(`[批注 ${id}]`);
+        }
         expect(composerValue).toContain('LiFePO4 倍率充放电曲线');
         expect(composerValue).toContain('请增大 0.5C 曲线图例字号');
         expect(
@@ -1147,6 +1227,24 @@ integration(
         await page.getByRole('button', { name: /展开只读输入脚本/ }).click();
         await page.getByText(/ecutwfc = 60.0/).waitFor({ state: 'visible' });
 
+        expect(
+          await page
+            .getByRole('button', { name: '查看 L1 引用核验明细' })
+            .textContent(),
+        ).toBe('L1 无需核验');
+        await page
+          .getByRole('button', { name: '查看 L1 引用核验明细' })
+          .click();
+        await page
+          .getByText('L1 文献引用核验回执')
+          .waitFor({ state: 'visible' });
+        expect(await page.getByText(/检测到撤稿或疑似捏造引用/).count()).toBe(
+          0,
+        );
+        await page.keyboard.press('Escape');
+        await page
+          .getByText('L1 文献引用核验回执')
+          .waitFor({ state: 'hidden' });
         // Capture Screenshot 2: 1440x900 Dark (Computation bundle + non-converged + pw.in)
         await assertNoOverflowAndCapture(page, {
           width: 1440,
@@ -1225,6 +1323,11 @@ integration(
         await page
           .getByText(/候选产物已被 L1 引用闸门强制阻断/)
           .waitFor({ state: 'visible' });
+        expect(
+          await page
+            .getByRole('button', { name: '查看 L1 引用核验明细' })
+            .textContent(),
+        ).toContain('L1 已阻断 · 1 异常');
         await page
           .getByRole('button', { name: '查看 L1 引用核验明细' })
           .click();

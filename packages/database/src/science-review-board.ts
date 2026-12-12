@@ -2337,14 +2337,22 @@ export async function createScienceRevisionDraft(
   const orderedIds = annotations.map((a) => a.id);
 
   const lines: string[] = [
-    `请基于不可变版本 v${versionRow.version}（${title}，type=${manifestType}，series=${seriesId}，versionId=${versionId}，checksum=${versionRow.object_checksum.slice(0, 19)}…）按以下精确坐标批注修订，生成新版本 v${targetVersion}（保持 v${versionRow.version} 只读不可变，并在 manifest.replacesFeedbackIds 中声明对应批注 ID）：`,
+    `请基于不可变版本 v${versionRow.version}（${title}，checksum=${versionRow.object_checksum.slice(0, 19)}…）按以下精确坐标批注修订，生成新版本 v${targetVersion}。`,
+    `保留 v${versionRow.version} 原文件，使用新文件名。将修订产物与同目录的 manifest.json 一起用一次 present 交付。`,
+    '将以下字段写入清单顶层，replacesFeedbackIds 中每个批注 ID 都要使用完整的 36 位 UUID。',
+    JSON.stringify({
+      type: manifestType,
+      seriesId,
+      parentVersionId: versionId,
+      replacesFeedbackIds: orderedIds,
+    }),
   ];
 
   annotations.forEach((annot, index) => {
     const coord = formatAnchorForPrompt(annot.anchor);
     const axisPart = annot.axisLabel ? ` · 物理区间: ${annot.axisLabel}` : '';
     lines.push(
-      `${index + 1}. [批注 ${annot.id.slice(0, 8)}] ${coord}${axisPart}：${annot.body}`,
+      `${index + 1}. [批注 ${annot.id}] ${coord}${axisPart}：${annot.body}`,
     );
   });
 

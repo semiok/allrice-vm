@@ -413,10 +413,12 @@ function l1ButtonLabel(
     blocked: number;
   } | null,
 ): string {
-  if (!verdict || !counts) return '无 L1 引用回执';
+  if (verdict === 'not_applicable') return 'L1 无需核验';
+  if (!counts) return '无 L1 引用回执';
   if (verdict === 'pass') return `L1 已通过 ${counts.verified}/${counts.total}`;
   if (verdict === 'warn') return `L1 需复核 · ${counts.warn} 待核验`;
-  return `L1 已阻断 · ${counts.blocked} 异常`;
+  if (verdict === 'blocked') return `L1 已阻断 · ${counts.blocked} 异常`;
+  return '无 L1 引用回执';
 }
 
 function citationItemTone(
@@ -3829,6 +3831,8 @@ export function bindEmployeeScienceReviewBoard(
   const refreshedDeliverables = new Set<string>();
   let packVersion = 0;
   let readAuthority: AbortSignal | undefined;
+  // Successful reads live only in the shared, scope-bound pack cache.
+  let packRead: AbortSignal | 'failed' | undefined;
 
   const notifyPackState = () => {
     packVersion += 1;
@@ -3851,6 +3855,14 @@ export function bindEmployeeScienceReviewBoard(
 
   function syncScope() {
     refreshedDeliverables.clear();
+    packRead = undefined;
+    const signal = workbench.queryReadAuthority?.();
+    if (signal !== readAuthority) {
+      readAuthority?.removeEventListener('abort', onAuthorityAbort);
+      readAuthority = signal;
+      signal?.addEventListener('abort', onAuthorityAbort, { once: true });
+    }
+    if (signal?.aborted) return onAuthorityAbort();
     const view = selection.getSnapshot();
     if (!view || view.signal.aborted || active.aborted) {
       sharedScienceReviewBoardCache.switchScope(null);
@@ -3863,9 +3875,11 @@ export function bindEmployeeScienceReviewBoard(
       );
       switchIndustryPackScope(sciencePackScopeKey(pScope));
       const attempt = AbortSignal.any([active, view.signal]);
+      packRead = attempt;
       void readScopedIndustryPacks(pScope, attempt)
         .then((res) => {
-          if (attempt.aborted) return;
+          if (attempt.aborted || packRead !== attempt) return;
+          packRead = undefined;
           notifyPackState();
           if (
             findEnabledSciencePack(
@@ -3887,33 +3901,24 @@ export function bindEmployeeScienceReviewBoard(
           }
         })
         .catch(() => {
-          if (!attempt.aborted) notifyPackState();
+          if (attempt.aborted || packRead !== attempt) return;
+          packRead = 'failed';
+          notifyPackState();
         });
-    }
-    const signal = workbench.queryReadAuthority?.();
-    if (signal !== readAuthority) {
-      readAuthority?.removeEventListener('abort', onAuthorityAbort);
-      readAuthority = signal;
-      if (signal?.aborted) {
-        sharedScienceReviewBoardCache.switchScope(null);
-        switchIndustryPackScope(null);
-        notifyPackState();
-      } else {
-        signal?.addEventListener('abort', onAuthorityAbort, { once: true });
-      }
     }
     notifyPackState();
   }
 
-  const onAuthorityAbort = () => {
+  function onAuthorityAbort() {
+    packRead = 'failed';
     sharedScienceReviewBoardCache.switchScope(null);
     switchIndustryPackScope(null);
     notifyPackState();
-  };
+  }
 
-  function useSessionScienceEnabled(sessionId: SessionIdOf): {
+  function useSessionSciencePack(sessionId: SessionIdOf): {
     view: EmployeeAccountActiveRoot | null;
-    enabled: boolean;
+    status: 'loading' | 'failed' | 'disabled' | 'enabled';
   } {
     const tick = useSyncExternalStore(
       useCallback((listener: () => void) => {
@@ -3929,15 +3934,18 @@ export function bindEmployeeScienceReviewBoard(
     );
     void tick;
     const view = activeViewForSession(sessionId);
-    if (!view) return { view: null, enabled: false };
+    if (!view) return { view: null, status: 'loading' };
+    if (readAuthority?.aborted) return { view, status: 'failed' };
     const cached = peekCachedIndustryPacks(
       packScopeFromView(view, workbench.loginSessionId),
     );
-    const enabled = Boolean(
-      cached &&
-      findEnabledSciencePack(cached.packs, view.root.target.employeeInstanceId),
+    if (!cached)
+      return { view, status: packRead === 'failed' ? 'failed' : 'loading' };
+    const enabled = findEnabledSciencePack(
+      cached.packs,
+      view.root.target.employeeInstanceId,
     );
-    return { view, enabled };
+    return { view, status: enabled ? 'enabled' : 'disabled' };
   }
 
   ctx.inject(
@@ -3974,8 +3982,8 @@ export function bindEmployeeScienceReviewBoard(
       function ScienceHeaderAction({
         sessionId,
       }: PropsRuntime<'conversation.session.header.actions'>) {
-        const { enabled } = useSessionScienceEnabled(sessionId);
-        if (!enabled) return null;
+        const { status } = useSessionSciencePack(sessionId);
+        if (status !== 'enabled') return null;
         return (
           <Button
             type="button"
@@ -4004,7 +4012,8 @@ export function bindEmployeeScienceReviewBoard(
       > & {
         uiConversation: Context['uiConversation'];
       }) {
-        const { view, enabled } = useSessionScienceEnabled(sessionId);
+        const { view, status } = useSessionSciencePack(sessionId);
+        const enabled = status === 'enabled';
         // Do NOT gate on `props.available`: in headless AllRice 4.0 SaaS `present.host`
         // reports `available: false` (desktop Finder/Explorer opening), whereas the web
         // right-sidebar Review Board is always available (aligned with NativeDeliveryVersionAction).
@@ -4083,7 +4092,7 @@ export function bindEmployeeScienceReviewBoard(
                   err.status === 403 ||
                   err.accessLoss !== null)
               ) {
-                switchIndustryPackScope(null);
+                return onAuthorityAbort();
               }
               notifyPackState();
             });
@@ -4118,7 +4127,19 @@ export function bindEmployeeScienceReviewBoard(
         useTabInfo,
       }: PropsRuntime<'sidebar.right.pane.tab'>) {
         const { tab } = useTabInfo();
-        const { view, enabled } = useSessionScienceEnabled(sessionId);
+        const { view, status } = useSessionSciencePack(sessionId);
+        // The pack snapshot can expire while this tab is hidden.
+        useEffect(() => {
+          if (
+            tab.visible &&
+            view &&
+            status === 'loading' &&
+            packRead === undefined &&
+            activeViewForSession(sessionId) === view
+          ) {
+            syncScope();
+          }
+        }, [sessionId, status, tab.visible, view]);
         const parsed = parseScienceBundleResourceAddress(tab.contentId);
         const boardScope = useMemo(
           () =>
@@ -4175,22 +4196,28 @@ export function bindEmployeeScienceReviewBoard(
         );
 
         const handleAccessLost = useCallback((reason: string | null) => {
+          if (reason !== null) return onAuthorityAbort();
           sharedScienceReviewBoardCache.switchScope(null);
-          if (reason !== null) {
-            switchIndustryPackScope(null);
-          }
           notifyPackState();
         }, []);
 
         if (!tab.visible) return null;
-        if (!view || !enabled || !boardScope) {
+        if (!view || status !== 'enabled' || !boardScope) {
           return (
             <div className={css.surface}>
               <div className={css.emptyState}>
-                <p className={css.emptyTitle}>当前员工未启用材料科研能力包</p>
-                <p className={css.emptyBody}>
-                  启用材料科研行业包后，可在此审阅图表、计算仿真与表征谱图产物。
+                <p className={css.emptyTitle}>
+                  {status === 'disabled'
+                    ? '当前员工未启用材料科研能力包'
+                    : status === 'failed'
+                      ? '暂时无法读取材料科研能力包状态'
+                      : '正在加载科研评审板…'}
                 </p>
+                {status === 'disabled' && (
+                  <p className={css.emptyBody}>
+                    启用材料科研行业包后，可在此审阅图表、计算仿真与表征谱图产物。
+                  </p>
+                )}
               </div>
             </div>
           );

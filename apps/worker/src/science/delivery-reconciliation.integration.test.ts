@@ -35,6 +35,7 @@ import {
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
   createEmployeeInstance,
+  createScienceRevisionDraft,
   createSession,
   dEntryReleasePolicyKey,
   ensureBootstrapPortalPrincipal,
@@ -2178,21 +2179,30 @@ suite(
             },
             env.db,
           );
+          const draft = await createScienceRevisionDraft(
+            env.context,
+            env.employee.id,
+            source.versionId,
+            { workspaceId: env.workspaceId, annotationIds: [annotation.id] },
+            env.db,
+          );
+          // Send the exact manifest from the generated draft through native present.
+          const manifest = draft.draftText
+            .split('\n')
+            .find((line) => line.startsWith('{'))!;
+          expect(JSON.parse(manifest)).toMatchObject({
+            seriesId: source.seriesId,
+            parentVersionId: source.versionId,
+            replacesFeedbackIds: [annotation.id],
+          });
           const revised = 'valid-doi-report-v2.md';
           await writeFile(
             join(deliveryRoot, revised),
             '# Revised report\nRef: https://doi.org/10.1063/1.4812323\n',
           );
-          const presentRevision = async (step: number, id: string) => {
+          const presentRevision = async (step: number, contents: string) => {
             const callId = 'revision-' + step;
-            await writeFile(
-              join(deliveryRoot, 'manifest.json'),
-              JSON.stringify({
-                seriesId: source.seriesId,
-                parentVersionId: source.versionId,
-                replacesFeedbackIds: [id],
-              }),
-            );
+            await writeFile(join(deliveryRoot, 'manifest.json'), contents);
             emitCallObservation(step, 19 + step, callId);
             return ctx.tools.execute({
               name: 'present',
@@ -2207,13 +2217,16 @@ suite(
               signal: lifetime.signal,
             });
           };
-          const invalid = await presentRevision(3, randomUUID());
+          const invalid = await presentRevision(
+            3,
+            manifest.replace(annotation.id, randomUUID()),
+          );
           expect(invalid.isError).toBe(true);
           expect(JSON.stringify(invalid.content)).toContain(
             'replacesFeedbackIds',
           );
           expect(appended).toHaveLength(1);
-          expect((await presentRevision(4, annotation.id)).isError).toBe(false);
+          expect((await presentRevision(4, manifest)).isError).toBe(false);
           expect(appended).toHaveLength(2);
           const updated = await readScienceBundleSeries(
             env.context,
