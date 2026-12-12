@@ -18,6 +18,7 @@ import {
   vi,
 } from 'vitest';
 import {
+  PersonVmError,
   PersonVmService,
   PostgresPersonVmStore,
   type PersonVmAdmissionBoundary,
@@ -37,6 +38,7 @@ import {
   type ModelGatewayStore,
 } from '@allrice/model-gateway';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
+import { DataAccessError } from '../../database/src/data.ts';
 import { assertRuntimeFixtureDatabase } from '../../database/src/runtime-fixture-database.ts';
 // Existing test-only native/disk/readiness ports, never a substitute PG host.
 import { context, harness } from '../../person-vm/src/test-support.ts';
@@ -1214,7 +1216,15 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
     },
   );
 
-  it.each(['rollback', 'ledger'] as const)(
+  it.each([
+    'rollback',
+    'ledger',
+    'data',
+    'identity',
+    'person',
+    'business',
+    'gateway',
+  ] as const)(
     'MET-305 joins a failed managed preparation (%s) and drains only after the live sibling finishes',
     async (mode) => {
       const f = await setup();
@@ -1248,6 +1258,13 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
           active: 1,
           queued: 1,
         });
+        if (mode === 'data') throw new DataAccessError('authorization_denied');
+        if (mode === 'identity') throw { code: 'authorization_denied' };
+        if (mode === 'person') throw new PersonVmError('AUTHORIZATION_DENIED');
+        if (mode === 'business')
+          throw Error('D_ENTRY_BUSINESS_ATTRIBUTION_DENIED');
+        if (mode === 'gateway')
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
         try {
           await db.begin(async (tx) => {
             await tx`do $$ begin raise exception 'private SQL detail' using errcode='55P03'; end $$`;
@@ -1280,15 +1297,23 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
       try {
         const response = await mounted.post();
         await mounted.join();
-        expect(response.status).toBe(503);
+        const sqlFailure = mode === 'rollback' || mode === 'ledger';
+        const code = sqlFailure ? 'LEDGER_UNAVAILABLE' : 'AUTHORIZATION_DENIED';
+        expect(response.status).toBe(sqlFailure ? 503 : 403);
+        expect(terminal(response.chunks)).toMatchObject({
+          reason: { kind: 'error', failure: { code } },
+        });
         expect(JSON.stringify(response)).not.toContain('55P03');
         expect(JSON.stringify(response)).not.toContain('private');
         expect(warn).toHaveBeenCalledWith(
           '[model-gateway] request checkpoint failed',
           expect.objectContaining({
             stage: 'gateway-admission',
-            code: 'LEDGER_UNAVAILABLE',
-            sqlState: '55P03',
+            code:
+              mode === 'business'
+                ? 'D_ENTRY_BUSINESS_ATTRIBUTION_DENIED'
+                : code,
+            ...(sqlFailure && { sqlState: '55P03' }),
           }),
         );
         expect(prepare).toHaveBeenCalledOnce();

@@ -21,7 +21,7 @@ import {
   PersonVmError,
 } from '@allrice/person-vm';
 import { createMeteredTransport, measureGatewayStage } from '../transport.ts';
-import { runGatewayAdmission } from '../admission.ts';
+import { deniedByIdentityOrData, runGatewayAdmission } from '../admission.ts';
 import { assertBinding, vmKey } from './binding.ts';
 import type { ModelGatewayOptions, TurnLifecycle } from './types.ts';
 import {
@@ -190,14 +190,6 @@ function diagnosticErrorName(error: unknown) {
   return diagnosticErrorNames.has(name) ? name : 'Error';
 }
 
-function deniedByIdentityOrData(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    'code' in error &&
-    error.code === 'authorization_denied'
-  );
-}
-
 // Keep a domain error as the primary code, including when cleanup adds
 // an AggregateError. Never copy driver messages, SQL or arbitrary codes.
 function diagnosticSqlState(error: unknown) {
@@ -228,7 +220,6 @@ function diagnosticCode(error: unknown): string {
     seen.add(error);
     if (error instanceof ModelGatewayError || error instanceof PersonVmError)
       return error.code;
-    if (deniedByIdentityOrData(error)) return 'AUTHORIZATION_DENIED';
     if (
       error instanceof LlmError &&
       nativeDiagnosticCodes.has(error.failure.code)
@@ -239,6 +230,7 @@ function diagnosticCode(error: unknown): string {
     const { message, name } = error;
     if (name === 'ZodError') return 'SCHEMA_INVALID';
     if (localDiagnosticCodes.has(message)) return message;
+    if (deniedByIdentityOrData(error)) return 'AUTHORIZATION_DENIED';
     const code = 'code' in error ? error.code : undefined;
     if (typeof code === 'string') {
       if (
@@ -259,7 +251,7 @@ function diagnosticCode(error: unknown): string {
     // same fixed diagnostic vocabulary applies to that cause.
     error = error.cause;
   }
-  return fallback;
+  return deniedByIdentityOrData(error) ? 'AUTHORIZATION_DENIED' : fallback;
 }
 
 export function createModelTurnHandler(

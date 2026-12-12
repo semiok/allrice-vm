@@ -214,7 +214,7 @@ export function createProductionDEntryBusiness(input: {
       signal: AbortSignal,
     ) => Promise<T>,
     options: {
-      withTransaction?: DEntryBusinessTransaction;
+      withTransaction?: (active: AbortSignal) => DEntryBusinessTransaction;
       transaction?: BusinessTransaction;
       liveAttempt?: DEntryLiveModelAttempt;
       allowSucceededTerminal?: boolean;
@@ -303,7 +303,7 @@ export function createProductionDEntryBusiness(input: {
           if (!transaction) verifiedPresets.delete(tx);
         }
       },
-      transaction ? (use) => use(transaction) : withTransaction,
+      transaction ? (use) => use(transaction) : withTransaction?.(active),
       liveAttempt,
       allowSucceededTerminal,
     );
@@ -380,12 +380,12 @@ export function createProductionDEntryBusiness(input: {
         return value;
       },
       {
-        withTransaction: (write) =>
+        withTransaction: (active) => (write) =>
           input.withHostWriter
-            ? input.withHostWriter(write, signal)
+            ? input.withHostWriter(write, active)
             : withRetryableTransaction(getDatabase(), write, {
                 site: 'd_entry_model_issue',
-                signal,
+                signal: active,
               }),
       },
     );

@@ -742,11 +742,11 @@ export async function createDEntryBrowserAction(
     requestId: input.requestId,
   };
   const ledger = createBrowserOperationLedger(ctx, db);
-  // The renderer heartbeat takes the operation root before it reads the
-  // Run. Use that order for a continuation on the already-open workspace.
+  // Production admission already holds Host -> Run. Never queue behind a
+  // heartbeat that owns Root and may need that Run. Roll back before dispatch.
   const tx = input.transaction;
   await tx`select root_run_id from allrice_runtime_roots where root_run_id=${input.runId}
-    and organization_id=${organizationId} and workspace_id=${workspaceId} for update`;
+    and organization_id=${organizationId} and workspace_id=${workspaceId} for update nowait`;
   return withDEntryDataAction(
     input.transaction,
     input,

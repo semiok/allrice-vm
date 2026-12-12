@@ -1368,7 +1368,44 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               observationId: opened.observation.id,
               action: { type: 'click', elementId: 'e1' },
             });
-            const next = (await (await prepare(act))()) as typeof opened;
+            // Reproduce executeVocationalCall's Host -> Run locks both on
+            // the conflict and on the successful submission of the same claim.
+            const prepareAction = () =>
+              db.begin(async (transaction) => {
+                await transaction`set local lock_timeout = '500ms'`;
+                await assertDEntryAccountHostWriter(
+                  transaction,
+                  f.initial,
+                  true,
+                );
+                expect(
+                  await transaction`select id from allrice_runs where id=${runId} for no key update`,
+                ).toHaveLength(1);
+                // A blocking FOR UPDATE would fail with 57014 before 55P03.
+                await transaction`set local statement_timeout = '350ms'`;
+                return prepareDEntryVocationalBackend(
+                  {
+                    ...act,
+                    transaction,
+                    workerId,
+                    storageRoot: isolated.storageRoot,
+                  },
+                  { db },
+                );
+              });
+            if (outcome === 'completed') {
+              await db.begin(async (heartbeat) => {
+                expect(
+                  await heartbeat`select root_run_id from allrice_runtime_roots
+                  where root_run_id=${runId} for update`,
+                ).toHaveLength(1);
+                await expect(prepareAction()).rejects.toMatchObject({
+                  code: '55P03',
+                });
+                expect(perform).toHaveBeenCalledOnce();
+              });
+            }
+            const next = (await (await prepareAction())()) as typeof opened;
             expect(next.observation.revision).toBe(
               opened.observation.revision + 1,
             );

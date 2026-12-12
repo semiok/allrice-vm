@@ -1021,15 +1021,23 @@ export function createDEntryAccountHostStore(
       write: (tx: TransactionSql) => Promise<T>,
       signal: AbortSignal,
     ): Promise<T> {
-      let backend: { pid: number; started: string } | undefined;
       let sample: ReturnType<typeof setTimeout> | undefined;
       try {
         return await withRetryableTransaction(
           sql,
           async (tx) => {
-            [backend] = await tx<{ pid: number; started: string }[]>`
+            const [backend] = await tx<{ pid: number; started: string }[]>`
               select pg_backend_pid() as pid,transaction_timestamp()::text as started,
                 set_config('lock_timeout','500ms',true)`;
+            // Pool checkout is not a lock wait. Sample only this attempt's
+            // backend, asynchronously through the independent diagnostics pool.
+            sample = setTimeout(() => {
+              if (backend)
+                void sampleModelWriter(backend.pid, backend.started).catch(
+                  () => {},
+                );
+            }, 250);
+            sample.unref();
             await lockWriter(tx, key);
             signal.throwIfAborted();
             const result = await write(tx);
@@ -1041,16 +1049,6 @@ export function createDEntryAccountHostStore(
             signal,
             async beforeAttempt() {
               clearTimeout(sample);
-              backend = undefined;
-              // Arm outside begin. Never wait for diagnostics or borrow a
-              // second business connection in the writer transaction.
-              sample = setTimeout(() => {
-                if (backend)
-                  void sampleModelWriter(backend.pid, backend.started).catch(
-                    () => {},
-                  );
-              }, 250);
-              sample.unref();
             },
           },
         );
