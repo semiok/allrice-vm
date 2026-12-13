@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {
+  NativeDeliveryResolutionSchema,
   ReferenceActionSchema,
   ReferenceInputSelectionResultSchema,
   ReferenceLibraryOptionsSchema,
@@ -97,7 +98,7 @@ const methods = {
       coordinate: z.hash('sha256'),
       occurrence: z.hash('sha256').optional(),
     }),
-    uploadResult.parse,
+    NativeDeliveryResolutionSchema.parse,
   ),
   captureReference: method(
     file.extend({ requestId: UuidSchema }),

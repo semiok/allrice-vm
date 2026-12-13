@@ -4,7 +4,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
 import { Button } from '@allrice/ui/workbench';
 import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -29,13 +29,15 @@ function sessionIdle(session: SessionSnapshot) {
 export function bindEmployeeTurnContinuation(
   ctx: Context,
   selection: EmployeeAccountSelection,
+  refreshQueue: (sessionId: string) => void,
 ) {
   // The existing input dock owns the durable queue read. A turn footer shares
-  // its idle verdict without starting a second request or touching the queue.
-  let idleView: EmployeeAccountActiveRoot | undefined;
+  // its idle verdict and asks that same owner to refresh after the turn closes.
+  type IdleRead = { view: EmployeeAccountActiveRoot; startedAt: number };
+  let idleRead: IdleRead | undefined;
   const listeners = new Set<() => void>();
-  function publish(view: EmployeeAccountActiveRoot | undefined) {
-    idleView = view;
+  function publish(read: IdleRead | undefined) {
+    idleRead = read;
     for (const listener of listeners) listener();
   }
   function subscribe(listener: () => void) {
@@ -46,14 +48,20 @@ export function bindEmployeeTurnContinuation(
   ctx.inject(['conversation', 'sessions'], (native) => {
     function Continuation({ slot }: { slot: PropsRuntime<typeof tail> }) {
       const { sessionId, turn, useAccess, useSession, useChat } = slot;
-      const view = useSyncExternalStore(subscribe, () => idleView);
+      const read = useSyncExternalStore(subscribe, () => idleRead);
+      const view = read?.view;
+      const [observedAt] = useState(() => performance.now());
       const idle = useSession(sessionIdle);
       const latest = useChat((chat) => chat.timeline.turnOrder.at(-1));
       const canPrompt = useAccess('session/prompt');
       const [notice, setNotice] = useState('');
+      useEffect(() => {
+        if (idle && canPrompt && latest === turn.turn) refreshQueue(sessionId);
+      }, [idle, canPrompt, latest, sessionId, turn.turn]);
       const current = () =>
         view &&
-        idleView === view &&
+        idleRead === read &&
+        read.startedAt > observedAt &&
         selection.getSnapshot() === view &&
         !view.signal.aborted &&
         view.root.target.nativeSessionId === sessionId;
@@ -107,7 +115,7 @@ export function bindEmployeeTurnContinuation(
         !continuableErrors.has(reason.error.code)
       )
         return null;
-      return <Continuation slot={props} />;
+      return <Continuation key={props.turn.end?.seq} slot={props} />;
     }
 
     native.slots.inject(tail, () =>
@@ -118,10 +126,11 @@ export function bindEmployeeTurnContinuation(
     );
   });
 
-  return (view: EmployeeAccountActiveRoot) => {
-    publish(view);
+  return (view: EmployeeAccountActiveRoot, startedAt: number) => {
+    const read = { view, startedAt };
+    publish(read);
     return () => {
-      if (idleView === view) publish(undefined);
+      if (idleRead === read) publish(undefined);
     };
   };
 }

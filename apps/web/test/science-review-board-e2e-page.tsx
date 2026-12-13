@@ -11,9 +11,10 @@ import {
 } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
-import { Badge } from '@allrice/ui/workbench';
+import { Badge, createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import {
   EmployeeNativeDelivery,
+  EmployeePanelsGuide,
   NativeDeliveryVersionAction,
 } from '../../../packages/dsh-web-composition/src/employee-panels';
 import type { EmployeePanelsBinding } from '../../../packages/dsh-web-composition/src/employee-panels-port';
@@ -36,6 +37,10 @@ type HarnessBootstrap = {
   threadId: string;
   employees: Array<{ id: string; name: string; enabled: boolean }>;
   candidatePath: string;
+  formalDelivery: {
+    objectId: string;
+    scienceBundle: { seriesId: string; versionId: string };
+  };
 };
 
 function readBootstrap(): HarnessBootstrap {
@@ -192,7 +197,7 @@ function ScienceReviewBoardE2EApp() {
 
 // Mount the registered pane as well as the inner board tested by the main harness.
 // Only the DSH slot host and tab visibility are simulated here.
-function bindPackPane(actions = false) {
+function bindPackPane(actions: false | 'pending' | 'formal' = false) {
   const bootstrap = readBootstrap();
   const sessionId = 'science-pane';
   const { signal } = new AbortController();
@@ -211,7 +216,20 @@ function bindPackPane(actions = false) {
   };
   let Pane!: ComponentType<Record<string, unknown>>;
   let openResource: (id: string) => void = () => {};
+  const documentQueries = createWorkbenchQueryDocument(
+    {
+      documentGeneration: bootstrap.loginSessionId,
+      organizationId: bootstrap.organizationId,
+      personId: bootstrap.viewerId,
+    },
+    signal,
+  );
+  const services = new Map<string, unknown>([
+    ['allriceWorkbenchQueries', { document: documentQueries }],
+  ]);
   const native = {
+    get: (key: string) => services.get(key),
+    provide: (key: string, value: unknown) => services.set(key, value),
     locale: {
       subscribe: () => () => {},
       resolveText: ({ zh }: { zh: string }) => zh,
@@ -284,6 +302,7 @@ function bindPackPane(actions = false) {
             occurrence?: string;
           }) => {
             if (!occurrence) throw Error('路径匹配误选了旧版本');
+            if (actions === 'formal') return bootstrap.formalDelivery;
             throw Object.assign(Error('未归档'), { status: 404 });
           },
         },
@@ -305,6 +324,7 @@ function bindPackPane(actions = false) {
             contentId: address,
             signal,
             navigation: { revision: address },
+            actions: { openResource },
           },
         }),
       };
@@ -318,6 +338,15 @@ function bindPackPane(actions = false) {
           >
             切换交付卡片
           </Button>
+          {actions === 'formal' && (
+            <Button
+              onClick={() =>
+                documentQueries.denyScope('employee', view.root.target)
+              }
+            >
+              模拟交付侧栏确认撤权
+            </Button>
+          )}
           {showFile && (
             <NativeDeliveryVersionAction
               {...({
@@ -342,6 +371,17 @@ function bindPackPane(actions = false) {
               } as unknown as React.ComponentProps<
                 typeof EmployeeNativeDelivery
               >)}
+            />
+          ) : actions === 'formal' && !showFile ? (
+            <EmployeePanelsGuide
+              {...({
+                ...tabProps,
+                useTabInfo: () => ({
+                  tab: { ...tabProps.useTabInfo().tab, visible: true },
+                }),
+                ctx: native,
+                binding,
+              } as unknown as React.ComponentProps<typeof EmployeePanelsGuide>)}
             />
           ) : null}
         </>
@@ -373,8 +413,10 @@ if (mount) {
     location.search === '?pack-slot'
       ? bindPackPane()
       : location.search === '?pack-actions'
-        ? bindPackPane(true)
-        : ScienceReviewBoardE2EApp;
+        ? bindPackPane('pending')
+        : location.search === '?formal-actions'
+          ? bindPackPane('formal')
+          : ScienceReviewBoardE2EApp;
   createRoot(mount).render(
     <StrictMode>
       <App />

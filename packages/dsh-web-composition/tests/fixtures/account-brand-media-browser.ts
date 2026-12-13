@@ -300,13 +300,12 @@ export async function expectPluginCardLayout(
           probe.style.color = value;
           return getComputedStyle(probe).color;
         };
-        const fill =
-          variant === 'outline'
-            ? 'var(--dsw-alias-bg-layer-1)'
-            : 'var(--dsw-alias-button-ghost-active-fill)';
         const edge =
-          variant === 'outline' ? 'var(--dsw-alias-border-l3)' : 'transparent';
-        const fillsMatch = style.backgroundColor === color(fill);
+          variant === 'outline'
+            ? 'var(--dsw-alias-border-l3)'
+            : 'var(--dsw-alias-border-l2)';
+        const fillsMatch =
+          style.backgroundColor === color('var(--dsw-alias-bg-layer-1)');
         const edgesMatch = style.borderTopColor === color(edge);
         probe.remove();
         return {
@@ -548,7 +547,8 @@ export async function exerciseAccountBrandMedia({
   // The planner's earlier binding was revoked. The account still has the
   // plugin, and the analyst still needs a first employee binding.
   await expectPluginCardLayout(shelf, ['已安装', '安装', '已安装']);
-  await card.getByText('已安装 · 未启用', { exact: true }).waitFor();
+  const brandMetadata = card.getByText(/^AllRice 官方 · \d/u);
+  await brandMetadata.waitFor();
   await capture('empty');
   await teamCard
     .getByRole('button', { name: '查看团队任务详情', exact: true })
@@ -557,9 +557,7 @@ export async function exerciseAccountBrandMedia({
     name: '团队任务',
     exact: true,
   });
-  await teamDetails
-    .getByText('应用插件 · AllRice 官方', { exact: true })
-    .waitFor();
+  await teamDetails.getByText(/^应用插件 · DSH 原生 · \d/u).waitFor();
   await capture('team-task-detail');
   await teamDetails.getByRole('button', { name: '关闭', exact: true }).click();
   const installed = page.waitForResponse(
@@ -608,7 +606,8 @@ export async function exerciseAccountBrandMedia({
     .poll(() => employeeSwitch.getAttribute('aria-checked'))
     .toBe('false');
   await applications.click();
-  await card.getByText(/已安装 · 未启用/).waitFor();
+  await card.getByRole('button', { name: '已安装', exact: true }).waitFor();
+  await brandMetadata.waitFor();
   await detailTrigger.click();
   expect(await launch.count()).toBe(0);
   const details = pluginDetails;
@@ -1228,7 +1227,8 @@ export async function exerciseAccountBrandMedia({
     .waitFor({ state: 'hidden' });
   expect(await editor.innerHTML()).toBe(before);
   await openShelf();
-  await card.getByText(/已安装 · 未启用/).waitFor();
+  await card.getByRole('button', { name: '已安装', exact: true }).waitFor();
+  await brandMetadata.waitFor();
   await detailTrigger.click();
   expect(await launch.count()).toBe(0);
   await expect

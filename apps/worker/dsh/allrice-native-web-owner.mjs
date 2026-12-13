@@ -1283,6 +1283,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
       attempt.calls.delete(exec.callId);
       attempt.dispatched.add(exec.callId);
       let sealedVersion;
+      let vocationalDispatched = false;
       if (nativeToolBodyClaims.has(exec.token)) return next();
       const vocational = publishedVocationalTools.has(definition);
       let inputRejection;
@@ -1332,6 +1333,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
           } catch {
             return false;
           }
+          vocationalDispatched = true;
           return observer
             .publishMemoryCall(
               {
@@ -1438,8 +1440,9 @@ export function observeNativePrompts(scope, lifetime, capture) {
         (vocational || currentMemoryTools(attempt.memoryToolWitness))
       ) {
         if (!inputRejection) {
-          const text =
-            '暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。';
+          const text = vocationalDispatched
+            ? '暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。'
+            : '本次职业工具调用未开始，请稍后重试。';
           return {
             ...result,
             error: { ...result.error, message: text },

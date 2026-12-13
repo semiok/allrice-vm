@@ -249,6 +249,46 @@ describe('employee-science-review-board pure guards & helpers', () => {
 });
 
 describe('createScienceReviewBoardCache scope isolation & access-loss clearing (D3 / S1)', () => {
+  it('delivers a late withdrawal even if the other parallel read already failed', async () => {
+    const cache = createScienceReviewBoardCache();
+    const scope = makeScope();
+    const signal = new AbortController().signal;
+    const withdrawn = vi.fn();
+    const off = cache.subscribeAccessLoss(withdrawn);
+    let deny!: (response: Response) => void;
+    const delayed = new Promise<Response>((resolve) => {
+      deny = resolve;
+    });
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation((input) =>
+        String(input).includes('requestId')
+          ? delayed
+          : Promise.resolve(new Response(null, { status: 500 })),
+      );
+    try {
+      const list = cache.listBundles(scope, signal);
+      const exact = cache.listBundles(scope, signal, {
+        threadId: OBJ_ID,
+        requestId: 'delivery',
+      });
+      await expect(Promise.all([list, exact])).rejects.toMatchObject({
+        status: 500,
+      });
+      expect(withdrawn).not.toHaveBeenCalled();
+      deny(new Response(null, { status: 403 }));
+      await expect(exact).rejects.toMatchObject({ status: 403 });
+      expect(withdrawn).toHaveBeenCalledExactlyOnceWith(
+        scienceReviewBoardScopeKey(scope),
+        expect.objectContaining({ status: 403 }),
+      );
+      expect(cache.getScopeKey()).toBeNull();
+    } finally {
+      off();
+      fetchMock.mockRestore();
+    }
+  });
+
   it('deduplicates in-flight reads, clears cache on scope switch, and evicts immediately on 403/access-loss', async () => {
     const cache = createScienceReviewBoardCache();
     const scopeA = makeScope();

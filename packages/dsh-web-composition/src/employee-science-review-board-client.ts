@@ -499,6 +499,11 @@ interface InflightBucket<T> {
   readonly promise: Promise<T>;
 }
 
+type AccessLossListener = (
+  key: ScienceReviewBoardScopeKey,
+  error: ScienceReviewBoardClientError,
+) => void;
+
 export type ScienceBoardViewSnapshot = Readonly<{
   authority: AbortSignal;
   listData: ScienceBundleListClientResponse;
@@ -542,6 +547,7 @@ export function createScienceReviewBoardCache() {
   const inflight = new Map<string, InflightBucket<unknown>>();
   const pendingActions = new Set<AbortController>();
   const latestSeq = new Map<string, number>();
+  const accessListeners = new Set<AccessLossListener>();
 
   function abortAndClear(nextScope: ScienceReviewBoardScopeKey | null) {
     currentScope = nextScope;
@@ -565,6 +571,16 @@ export function createScienceReviewBoardCache() {
 
   function invalidate() {
     abortAndClear(currentScope);
+  }
+
+  function withdraw(
+    scopeKey: ScienceReviewBoardScopeKey,
+    error: ScienceReviewBoardClientError,
+  ) {
+    abortAndClear(null);
+    if (error.status === 401 || error.status === 403 || error.accessLoss)
+      for (const listener of accessListeners) listener(scopeKey, error);
+    return error;
   }
 
   function waitWithAbort<T>(
@@ -598,11 +614,13 @@ export function createScienceReviewBoardCache() {
       payload.employeeInstanceId.toLowerCase() !==
         scope.employeeInstanceId.toLowerCase()
     ) {
-      abortAndClear(null);
-      throw new ScienceReviewBoardClientError(
-        403,
-        'workspace',
-        '当前科研评审板返回身份与会话不匹配，已清空缓存。',
+      throw withdraw(
+        scienceReviewBoardScopeKey(scope),
+        new ScienceReviewBoardClientError(
+          403,
+          'workspace',
+          '当前科研评审板返回身份与会话不匹配，已清空缓存。',
+        ),
       );
     }
   }
@@ -629,6 +647,7 @@ export function createScienceReviewBoardCache() {
     options: { bypassCache?: boolean } | undefined,
     loader: (attemptSignal: AbortSignal) => Promise<Response>,
     parseResponse: (response: Response) => Promise<T>,
+    missingClearsScope = true,
   ): Promise<T> {
     signal.throwIfAborted();
     const scopeKey = scienceReviewBoardScopeKey(scope);
@@ -665,18 +684,20 @@ export function createScienceReviewBoardCache() {
           if (
             response.status === 401 ||
             response.status === 403 ||
-            response.status === 404 ||
+            (missingClearsScope && response.status === 404) ||
             accessLoss !== null
           ) {
             const msg = await readErrorMessage(response);
             if (capturedEpoch !== scopeEpoch && accessLoss !== 'login') {
               throw new DOMException('Scope stale', 'AbortError');
             }
-            abortAndClear(null);
-            throw new ScienceReviewBoardClientError(
-              response.status,
-              accessLoss,
-              msg,
+            throw withdraw(
+              scopeKey,
+              new ScienceReviewBoardClientError(
+                response.status,
+                accessLoss,
+                msg,
+              ),
             );
           }
           if (!response.ok) {
@@ -726,6 +747,12 @@ export function createScienceReviewBoardCache() {
   return {
     switchScope,
     invalidate,
+    subscribeAccessLoss(listener: AccessLossListener) {
+      accessListeners.add(listener);
+      return () => {
+        accessListeners.delete(listener);
+      };
+    },
     getScopeKey: () => currentScope,
     getScopeSignal: () => scopeController.signal,
     peekBoardView(scope: ScienceReviewBoardScopeKey, key: string) {
@@ -839,6 +866,38 @@ export function createScienceReviewBoardCache() {
       );
     },
 
+    readRaster(
+      scope: ScienceReviewBoardScope,
+      url: string,
+      signal: AbortSignal,
+    ) {
+      return runScopedRead(
+        scope,
+        `raster:${url}`,
+        undefined,
+        signal,
+        undefined,
+        (signal) =>
+          fetch(url, {
+            cache: 'no-store',
+            mode: 'same-origin',
+            credentials: 'same-origin',
+            redirect: 'error',
+            referrerPolicy: 'no-referrer',
+            headers: scienceReviewBoardHeaders(scope),
+            signal,
+          }),
+        async (response) => {
+          const blob = await response.blob();
+          if (!['image/png', 'image/jpeg', 'image/webp'].includes(blob.type))
+            throw Error('此静态图当前无法预览。');
+          return blob;
+        },
+        // Missing bytes are local to the image; explicit withdrawal still evicts the board.
+        false,
+      );
+    },
+
     async previewDraft(
       scope: ScienceReviewBoardScope,
       draft: ScienceDraftReceiptClient,
@@ -917,11 +976,9 @@ export function createScienceReviewBoardCache() {
           if (capturedEpoch !== scopeEpoch && accessLoss !== 'login') {
             throw new DOMException('Scope stale', 'AbortError');
           }
-          abortAndClear(null);
-          throw new ScienceReviewBoardClientError(
-            response.status,
-            accessLoss,
-            msg,
+          throw withdraw(
+            scopeKey,
+            new ScienceReviewBoardClientError(response.status, accessLoss, msg),
           );
         }
         if (!response.ok) {

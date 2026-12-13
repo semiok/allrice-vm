@@ -680,11 +680,31 @@ export function registerVocationalCatalogTests() {
             | undefined;
           let lostSkillReplays = 0;
           const repository = 'https://github.com/example/translation-review';
-          await page.route('**/api/v1/me/native-task-queue?*', (route) =>
-            route.fulfill({
-              json: { tasks: [], activeLimit: 4, nextCursor: null },
-            }),
-          );
+          const queueUrl = '**/api/v1/me/native-task-queue?*';
+          let holdQueue = false;
+          let queueReadsDuringFailure = 0;
+          let continuationIdle = false;
+          let releaseOldQueue!: () => void;
+          let releaseNewQueue!: () => void;
+          const oldQueue = new Promise<void>((resolve) => {
+            releaseOldQueue = resolve;
+          });
+          const newQueue = new Promise<void>((resolve) => {
+            releaseNewQueue = resolve;
+          });
+          await page.route(queueUrl, async (route) => {
+            const read = holdQueue ? ++queueReadsDuringFailure : 0;
+            if (read === 1) await oldQueue;
+            if (read === 2) await newQueue;
+            await route.fulfill({
+              json: {
+                tasks: [],
+                activeLimit: 4,
+                nextCursor: null,
+                continuationIdle: read < 2 || continuationIdle,
+              },
+            });
+          });
           await page.route(
             '**/api/v1/employee-instances/*/modules?*',
             async (route) => {
@@ -1040,6 +1060,8 @@ export function registerVocationalCatalogTests() {
             'fixture-plugin/continuation-model-calls.txt',
           );
           await writeFile(continuationProbe, '0');
+          holdQueue = true;
+          await expect.poll(() => queueReadsDuringFailure).toBe(1);
           await draft.fill('验证模型中断。');
           await page
             .getByRole('button', { name: '发送消息', exact: true })
@@ -1047,6 +1069,15 @@ export function registerVocationalCatalogTests() {
           const continueDraft = page.getByRole('button', {
             name: '填入续办草稿',
           });
+          await page.getByText('PI_AI_ERROR', { exact: true }).waitFor();
+          releaseOldQueue();
+          await expect.poll(() => queueReadsDuringFailure).toBe(2);
+          expect(await continueDraft.count()).toBe(0);
+          const unsettled = page.waitForResponse(queueUrl);
+          releaseNewQueue();
+          expect((await (await unsettled).json()).continuationIdle).toBe(false);
+          expect(await continueDraft.count()).toBe(0);
+          continuationIdle = true;
           try {
             await continueDraft.waitFor();
           } catch (cause) {

@@ -235,6 +235,7 @@ export function WorkbenchStart(props: {
   workflow: boolean;
   onOpen: (kind: WorkbenchModule) => void;
   terminal?: ReactNode;
+  additionalEntry?: ReactNode;
 }) {
   return (
     <div className={css.guide}>
@@ -250,37 +251,62 @@ export function WorkbenchStart(props: {
             ...(props.workflow ? ['workflow'] : []),
           ] as WorkbenchModule[]
         ).map((kind) => (
-          <Button
-            size="sm"
-            variant="ghost"
-            type="button"
+          <WorkbenchGuideAction
             key={kind}
-            className={css.card}
             onClick={() => props.onOpen(kind)}
-          >
-            <span className={`${css.tile} ${css[kind]}`}>
-              <WorkbenchIcon kind={kind} size={27} />
-            </span>
-            <span>
-              <strong>{moduleLabels[kind]}</strong>
-              <small>
-                {kind === 'materials'
-                  ? '公司、部门和你自己可用的参考资料'
-                  : kind === 'files'
-                    ? '员工交付的文件和你在对话中上传的文件'
-                    : kind === 'experience'
-                      ? '员工记住的你的偏好和工作习惯'
-                      : '打开这位员工的业务工作台'}
-              </small>
-            </span>
-            <span className={css.chevron} aria-hidden="true">
-              <WorkbenchIcon kind="chevron-right" />
-            </span>
-          </Button>
+            icon={<WorkbenchIcon kind={kind} size={27} />}
+            kind={kind}
+            title={moduleLabels[kind]}
+            description={
+              kind === 'materials'
+                ? '公司、部门和你自己可用的参考资料'
+                : kind === 'files'
+                  ? '员工交付的文件和你在对话中上传的文件'
+                  : kind === 'experience'
+                    ? '员工记住的你的偏好和工作习惯'
+                    : '打开这位员工的业务工作台'
+            }
+          />
         ))}
+        {props.additionalEntry}
         {props.terminal}
       </div>
     </div>
+  );
+}
+
+export function WorkbenchGuideAction({
+  icon,
+  kind,
+  title,
+  description,
+  onClick,
+}: {
+  icon: ReactNode;
+  kind?: WorkbenchModule;
+  title: string;
+  description: string;
+  onClick: () => void;
+}) {
+  return (
+    <Button
+      size="sm"
+      variant="ghost"
+      type="button"
+      className={css.card}
+      onClick={onClick}
+    >
+      <span className={kind ? `${css.tile} ${css[kind]}` : css.tile}>
+        {icon}
+      </span>
+      <span>
+        <strong>{title}</strong>
+        <small>{description}</small>
+      </span>
+      <span className={css.chevron} aria-hidden="true">
+        <WorkbenchIcon kind="chevron-right" />
+      </span>
+    </Button>
   );
 }
 

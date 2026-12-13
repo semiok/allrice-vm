@@ -18,6 +18,7 @@ import {
 import {
   findDEntryNativeDelivery,
   publishCapturedDEntryDelivery,
+  resolveDEntryNativeDelivery,
 } from './d-entry-native-delivery.ts';
 import {
   assertDEntryNativeDeliveryRun,
@@ -1627,12 +1628,18 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
 
       // Official delivery is now resolvable via both native delivery and getStoredFile,
       // while ordinary storage delete STILL refuses to delete the published deliverable.
-      const resolvedObjectId = await findDEntryNativeDelivery(
+      const resolved = await resolveDEntryNativeDelivery(
         env.context,
         selection,
         coordinate([env.rootSessionId, warnPath]),
       );
-      expect(resolvedObjectId).toBe(receipt.draftObjectId);
+      expect(resolved).toEqual({
+        objectId: receipt.draftObjectId,
+        scienceBundle: {
+          seriesId: expect.any(String),
+          versionId: published.publishedVersionId,
+        },
+      });
       const promotedFile = await getStoredFile(
         env.context,
         receipt.draftObjectId!,

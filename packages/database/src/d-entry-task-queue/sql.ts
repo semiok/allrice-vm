@@ -115,7 +115,15 @@ export function visible(
   lockSession = false,
 ) {
   return tx`q.source<>'goal' and not (q.input ? 'brandMediaAi')
-    and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+    and ${authorizedQueueRow(tx, context, lockSession)}`;
+}
+
+export function authorizedQueueRow(
+  tx: TransactionSql,
+  context: Pick<RequestContext, 'actor' | 'organizationId' | 'workspaceId'>,
+  lockSession = false,
+) {
+  return tx`q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
     and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})
     and exists (select 1 from allrice_memberships m
       where m.user_id=q.person_id and m.organization_id=q.organization_id and m.active

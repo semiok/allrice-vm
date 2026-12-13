@@ -166,6 +166,7 @@ function hasInteractiveCurves(version: ScienceBundleVersionClient) {
     return Boolean(
       characterization &&
       (characterization.raw.length ||
+        characterization.baseline.length ||
         characterization.fit.length ||
         characterization.residual.length),
     );
@@ -2444,6 +2445,7 @@ export interface ScienceReviewBoardViewProps {
   initialSeriesId?: string;
   initialVersionId?: string;
   initialRequestId?: string;
+  navigationRevision?: number;
   rasterUrlResolver?: (
     version: ScienceBundleVersionClient,
   ) => string | undefined;
@@ -2536,6 +2538,7 @@ export function ScienceReviewBoardView(props: ScienceReviewBoardViewProps) {
         props.initialRequestId,
         props.initialSeriesId,
         props.initialVersionId,
+        props.navigationRevision,
       ])}
       {...props}
     />
@@ -2549,6 +2552,7 @@ function ScienceReviewBoardContent({
   initialSeriesId,
   initialVersionId,
   initialRequestId,
+  navigationRevision,
   rasterUrlResolver,
   onInsertDraft,
   onAccessLost,
@@ -2559,6 +2563,7 @@ function ScienceReviewBoardContent({
     initialRequestId,
     initialSeriesId,
     initialVersionId,
+    navigationRevision,
   ]);
   const cached = cache.peekBoardView(scopeKey, viewKey);
   const [warm] = useState(Boolean(cached));
@@ -2566,6 +2571,7 @@ function ScienceReviewBoardContent({
   scopeRef.current = scope;
   const onAccessLostRef = useRef(onAccessLost);
   onAccessLostRef.current = onAccessLost;
+  const revoked = useRef(false);
   const actionControllersRef = useRef<Set<AbortController>>(new Set());
   const composerReturnFocusRef = useRef<HTMLElement | null>(null);
   const modeControlId = useId();
@@ -2700,11 +2706,14 @@ function ScienceReviewBoardContent({
   });
 
   const handleClientError = useCallback((err: unknown, previewKey?: string) => {
+    if (revoked.current) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
     if (err instanceof ScienceReviewBoardClientError) {
       const scopeRevoked =
         err.status === 401 || err.status === 403 || err.accessLoss !== null;
       if (scopeRevoked) {
+        revoked.current = true;
+        setLoadingList(false);
         setListData(null);
         setBundles([]);
         setDraftReceipts([]);
@@ -2749,8 +2758,17 @@ function ScienceReviewBoardContent({
     );
   }, []);
 
+  useLayoutEffect(
+    () =>
+      cache.subscribeAccessLoss((key, error) => {
+        if (key === scopeKey) handleClientError(error);
+      }),
+    [cache, scopeKey, handleClientError],
+  );
+
   // Load page 1 of bundles + pending draft receipts.
   useEffect(() => {
+    if (revoked.current) return;
     const controller = new AbortController();
     setBoardError(null);
     if (reloadNonce > 0) {
@@ -2996,6 +3014,36 @@ function ScienceReviewBoardContent({
     rasterOnly ||
     Boolean(safeRasterUrl && rasterVersionId === activeVersion?.versionId);
   const canDrawOnCanvas = !showRaster || (rasterOnly && Boolean(safeRasterUrl));
+  const requestedRaster = showRaster ? safeRasterUrl : undefined;
+  const [raster, setRaster] = useState<{
+    request: string;
+    url: string | null;
+  }>();
+  useEffect(() => {
+    if (!requestedRaster || revoked.current) return;
+    const controller = new AbortController();
+    let url: string | undefined;
+    void cache
+      .readRaster(scopeRef.current, requestedRaster, controller.signal)
+      .then((blob) => {
+        if (controller.signal.aborted || revoked.current) return;
+        url = URL.createObjectURL(blob);
+        setRaster({ request: requestedRaster, url });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted && !revoked.current)
+          setRaster({ request: requestedRaster, url: null });
+      });
+    return () => {
+      controller.abort();
+      if (url) URL.revokeObjectURL(url);
+      setRaster((current) =>
+        current?.request === requestedRaster ? undefined : current,
+      );
+    };
+  }, [cache, requestedRaster]);
+  const visibleRaster =
+    raster?.request === requestedRaster ? raster?.url : undefined;
 
   function rasterUrl(version: ScienceBundleVersionClient) {
     if (!version.preview.rasterObjectId) return undefined;
@@ -3128,19 +3176,18 @@ function ScienceReviewBoardContent({
     version: ScienceBundleVersionClient,
     canDraw: boolean,
   ) {
-    const url = rasterUrl(version);
-    return url ? (
+    return visibleRaster ? (
       <ScienceRasterPlot
-        key={version.versionId + ':' + url}
+        key={version.versionId + ':' + visibleRaster}
         version={version}
-        url={url}
+        url={visibleRaster}
         canDraw={canDraw}
         drawTool={canDraw ? drawTool : 'browse'}
         selectedAnnotationId={selectedAnnotationId}
         onSelectAnnotation={setSelectedAnnotationId}
         onDraftAnchor={(anchor) => openComposer({ anchor, body: '' })}
       />
-    ) : (
+    ) : requestedRaster && visibleRaster === undefined ? null : (
       <p role="status" className={css.emptyBody}>
         此静态图当前无法预览。
       </p>
@@ -3838,12 +3885,17 @@ function ScienceReviewBoardContent({
               ) : rasterOnly ? (
                 renderRasterOnly(activeVersion, canWrite)
               ) : showRaster && safeRasterUrl ? (
-                <img
-                  src={safeRasterUrl}
-                  alt={`${activeVersion.title} 高分辨率静态渲染图`}
-                  referrerPolicy="no-referrer"
-                  className={css.rasterImg}
-                />
+                visibleRaster ? (
+                  <img
+                    src={visibleRaster}
+                    alt={`${activeVersion.title} 高分辨率静态渲染图`}
+                    className={css.rasterImg}
+                  />
+                ) : visibleRaster === null ? (
+                  <p role="status" className={css.emptyBody}>
+                    此静态图当前无法预览。
+                  </p>
+                ) : null
               ) : activeVersion.manifestType ===
                 'research-characterization-bundle' ? (
                 <ScienceCharacterizationPlot
@@ -4146,6 +4198,14 @@ function sameActiveTarget(
  * - `slots.register('sidebar.right.pane.tab')`
  * - `slots.register('conversation.input.dock')` (null capture for Option A draft insertion with zero auto-send)
  */
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    allriceScienceReviewPack: {
+      useEnabled(sessionId: SessionIdOf, visible: boolean): boolean;
+    };
+  }
+}
+
 export function bindEmployeeScienceReviewBoard(
   ctx: Context,
   workbench: EmployeeAccountWorkbenchPort,
@@ -4189,6 +4249,8 @@ export function bindEmployeeScienceReviewBoard(
     }
     if (signal?.aborted) return onAuthorityAbort();
     const view = selection.getSnapshot();
+    if (view && panelQueries?.isDenied(view.root.target))
+      return onAuthorityAbort();
     if (!view || view.signal.aborted || active.aborted) {
       sharedScienceReviewBoardCache.switchScope(null);
       switchIndustryPackScope(null);
@@ -4230,6 +4292,7 @@ export function bindEmployeeScienceReviewBoard(
   }
 
   function onAuthorityAbort() {
+    if (packRead === 'denied') return;
     packRead = 'denied';
     sharedScienceReviewBoardCache.switchScope(null);
     switchIndustryPackScope(null);
@@ -4311,11 +4374,22 @@ export function bindEmployeeScienceReviewBoard(
     return { view, status: enabled ? 'enabled' : 'disabled' };
   }
 
+  const panelQueries = ctx.get?.('allriceWorkbenchQueries')?.document;
+  ctx.provide?.('allriceScienceReviewPack', {
+    useEnabled(sessionId, visible) {
+      return useSessionSciencePack(sessionId, visible).status === 'enabled';
+    },
+  });
+
   ctx.inject(
     ['sidebarRightTabs', 'sidebarRight', 'conversation', 'sessions'],
     (native) => {
       active.addEventListener('abort', onAuthorityAbort, { once: true });
       const offSelection = selection.subscribe(syncScope);
+      const offPanelAccess = panelQueries?.subscribeAccess(() => {
+        const view = selection.getSnapshot();
+        if (panelQueries.isDenied(view?.root.target ?? {})) onAuthorityAbort();
+      });
       const offDirectory = workbench.subscribeDirectory(() => {
         sharedScienceReviewBoardCache.invalidate();
         invalidateIndustryPackCache();
@@ -4474,6 +4548,11 @@ export function bindEmployeeScienceReviewBoard(
             initialSeriesId={parsed.requestId ? undefined : parsed.seriesId}
             initialVersionId={parsed.requestId ? undefined : parsed.versionId}
             initialRequestId={parsed?.requestId}
+            navigationRevision={
+              parsed.requestId || parsed.seriesId
+                ? tab.navigation?.revision
+                : undefined
+            }
             rasterUrlResolver={resolveRasterUrl}
             onInsertDraft={handleInsertDraft}
             onAccessLost={handleAccessLost}
@@ -4510,6 +4589,7 @@ export function bindEmployeeScienceReviewBoard(
 
       native.effect(() => () => {
         offSelection();
+        offPanelAccess?.();
         offDirectory();
         offPackChanges();
         readAuthority?.removeEventListener('abort', onAuthorityAbort);

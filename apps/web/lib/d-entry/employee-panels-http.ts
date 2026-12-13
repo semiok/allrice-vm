@@ -13,7 +13,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
-  findDEntryNativeDelivery,
+  resolveDEntryNativeDelivery,
   quotableWorkbenchFileIds,
   readWorkbenchDeliverableIds,
   ReferenceRuntimeError,
@@ -356,7 +356,7 @@ export function createEmployeePanelsHandlers(
         query.getAll('occurrence').length > 1
       )
         throw new DataAccessError('not_found');
-      const objectId = await findDEntryNativeDelivery(
+      const delivery = await resolveDEntryNativeDelivery(
         scope.context,
         scope.selection,
         query.get('coordinate')!,
@@ -364,11 +364,11 @@ export function createEmployeePanelsHandlers(
       );
       const resource = await scope.deliverables.download(
         scope.context,
-        { objectId },
+        { objectId: delivery.objectId },
         request.signal,
       );
       await resource.reauthorize(request.signal);
-      return { objectId };
+      return delivery;
     }),
     listDeliverables: route(false, async (scope, _params, request) => {
       const params = new URL(request.url).searchParams;

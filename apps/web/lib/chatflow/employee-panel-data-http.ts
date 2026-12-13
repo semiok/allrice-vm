@@ -5,6 +5,7 @@ import {
   DEntrySelectionInputSchema,
   DeliverableFavoriteResultProjectionSchema,
   DeliverableUploadResultProjectionSchema,
+  NativeDeliveryResolutionSchema,
   MaterialsActionResultProjectionSchema,
   PanelWriteReceiptQuerySchema,
   PanelWriteReceiptSchema,
@@ -501,7 +502,7 @@ export function createEmployeePanelsHttpClient(
       input: { workspaceId: string; coordinate: string; occurrence?: string },
       signal: AbortSignal,
     ) {
-      return DeliverableUploadResultProjectionSchema.parse(
+      return NativeDeliveryResolutionSchema.parse(
         await call('/deliverables/native', signal, input, {
           query: {
             coordinate: z.hash('sha256').parse(input.coordinate),

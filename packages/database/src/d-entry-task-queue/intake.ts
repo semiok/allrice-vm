@@ -31,6 +31,7 @@ import {
   lockQuota,
   lockTransitionRow,
   sqlState,
+  authorizedQueueRow,
   visible,
   writeTransitionRow,
 } from './sql.ts';
@@ -947,9 +948,24 @@ export function createIntakeMethods(
               )`;
           if (current.length !== tasks.length) return deny();
         }
+        // The visible list omits internal Goal and Brand Media tasks. Check
+        // their settlement under the same thread authority on the first page.
+        let continuationIdle: boolean | undefined;
+        if (thread && cursor === undefined) {
+          continuationIdle = false;
+          if (tasks.length === 0) {
+            const [unsettled] = await tx`
+              select 1 from allrice_d_entry_task_queue q
+              where q.thread_id=${thread} and ${authorizedQueueRow(tx, context)}
+                and q.state in ${tx(['queued', ...active])}
+              limit 1`;
+            continuationIdle = !unsettled;
+          }
+        }
         const page = tasks.slice(0, 100);
         const view = DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+          ...(continuationIdle !== undefined && { continuationIdle }),
           tasks: page.map((row) => {
             const editableText =
               thread !== null

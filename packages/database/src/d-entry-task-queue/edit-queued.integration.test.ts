@@ -486,18 +486,19 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
 
     // BrandMedia AI row is invisible to user queue edit -> not_found.
     const brandId = randomUUID();
+    const internalBinding = await a.createThread();
     await a.db`
       insert into allrice_d_entry_task_queue
         (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,
          native_session_id,source,request_id,login_session_id,input,state)
       values (${brandId},9001,9001,${a.host.personId},${a.host.organizationId},${a.fixture.workspace},
-        ${a.instance.id},${binding.threadId},${a.host.vmId},${binding.nativeSessionId},
+        ${a.instance.id},${internalBinding.threadId},${a.host.vmId},${internalBinding.nativeSessionId},
         'prompt',${randomUUID()},${a.loginSessionId},
         ${a.db.json({
           brandMediaAi: { runId: randomUUID() },
           request: {
             requestId: randomUUID(),
-            sessionId: binding.nativeSessionId,
+            sessionId: internalBinding.nativeSessionId,
             mode: 'queue',
             content: [{ type: 'text', text: '品牌任务' }],
           },
@@ -505,6 +506,9 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
     await expect(
       a.queue.editQueued(a.context, brandId, '越权修改'),
     ).rejects.toMatchObject({ code: 'not_found' });
+    await expect(
+      a.queue.read(a.context, undefined, internalBinding.threadId),
+    ).resolves.toMatchObject({ tasks: [], continuationIdle: false });
 
     // Uncertain and terminal states must return already_started and remain untouched.
     const checkedStates: DEntryTaskQueueState[] = [
@@ -763,6 +767,7 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
       );
       const readSql = counter.value();
       expect(view.tasks).toHaveLength(targetSize);
+      expect(view.continuationIdle).toBe(targetSize === 0);
       expect(readSql).toBeLessThanOrEqual(8);
 
       let editSql: number | null = null;

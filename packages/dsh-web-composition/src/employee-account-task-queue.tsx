@@ -323,7 +323,9 @@ export function bindEmployeeAccountTaskQueue(
 ) {
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
   bindCancelledQueuedPromptConvergence(ctx, refreshers);
-  const publishIdleQueue = bindEmployeeTurnContinuation(ctx, selection);
+  const publishIdleQueue = bindEmployeeTurnContinuation(ctx, selection, (id) =>
+    refreshers.get(id)?.refreshNow(),
+  );
 
   function Queue({
     sessionId,
@@ -365,23 +367,29 @@ export function bindEmployeeAccountTaskQueue(
     );
 
     const { refreshNow, scheduleEnqueueBurst, cancelEnqueueBurst } = queue;
-    const lastRunningQueue = useRef<typeof queue.view>(null);
     useLayoutEffect(() => {
-      if (running) lastRunningQueue.current = queue.view;
-    }, [running, queue.view]);
-    const queueIdle =
-      !running &&
-      queue.view !== lastRunningQueue.current &&
-      queue.view?.tasks.length === 0 &&
-      !queue.view.nextCursor &&
-      !queue.readFailed &&
-      !queue.cancelling &&
-      !queue.skipping &&
-      !queue.steering;
-    useLayoutEffect(() => {
-      if (active && queueIdle && !active.signal.aborted)
-        return publishIdleQueue(active);
-    }, [active, queueIdle]);
+      if (
+        active &&
+        !active.signal.aborted &&
+        !running &&
+        pendingSubmissions.length === 0 &&
+        queue.idleReadStartedAt !== null &&
+        !queue.cancelling &&
+        !queue.editing &&
+        !queue.skipping &&
+        !queue.steering
+      )
+        return publishIdleQueue(active, queue.idleReadStartedAt);
+    }, [
+      active,
+      running,
+      pendingSubmissions.length,
+      queue.idleReadStartedAt,
+      queue.cancelling,
+      queue.editing,
+      queue.skipping,
+      queue.steering,
+    ]);
 
     useEffect(() => {
       if (!target) return;

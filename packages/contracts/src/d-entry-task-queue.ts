@@ -239,6 +239,7 @@ export type DEntryTaskQueueAttachmentSummary = z.infer<
 
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
+  continuationIdle: z.boolean().optional(),
   tasks: z.array(
     z.strictObject({
       id: UuidSchema,

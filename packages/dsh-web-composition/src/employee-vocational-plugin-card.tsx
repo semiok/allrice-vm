@@ -174,7 +174,7 @@ export function EmployeeVocationalPluginDialog({
       description={
         removing
           ? undefined
-          : ['应用插件', 'AllRice 官方', plugin.version]
+          : ['应用插件', plugin.source ?? 'AllRice 官方', plugin.version]
               .filter(Boolean)
               .join(' · ')
       }
