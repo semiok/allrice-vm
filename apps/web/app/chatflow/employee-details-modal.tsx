@@ -40,7 +40,7 @@ import {
 import css from './employee-profile-details.module.css';
 
 interface DetailsSubview {
-  backLabel: string;
+  backIconLabel?: string;
   title: string;
   onBack: () => void;
   opener?: HTMLElement | null;
@@ -75,7 +75,7 @@ export function saveEmployeeDetailsOpener(opener?: HTMLElement) {
 }
 
 export function EmployeeDetailsSubview({
-  backLabel,
+  backIconLabel,
   title,
   onBack,
   onDismiss,
@@ -86,9 +86,9 @@ export function EmployeeDetailsSubview({
   const setSubview = host?.setSubview;
   useLayoutEffect(() => {
     if (!setSubview) return;
-    setSubview({ backLabel, title, onBack, opener, onDismiss });
+    setSubview({ backIconLabel, title, onBack, opener, onDismiss });
     return () => setSubview();
-  }, [setSubview, backLabel, title, onBack, opener, onDismiss]);
+  }, [setSubview, backIconLabel, title, onBack, opener, onDismiss]);
   return host?.outlet ? createPortal(children, host.outlet) : null;
 }
 
@@ -179,16 +179,27 @@ export function EmployeeDetailsModal({
           }
         >
           <DialogHeader className={css.dialogHeader}>
-            {(subview || onBack) && (
+            {subview && !subview.backIconLabel ? (
+              <Button
+                ref={subviewBack}
+                type="button"
+                variant="ghost"
+                aria-label="返回员工详情"
+                startIcon={<IconChevronLeftOutlineRegular size={16} />}
+                onClick={() => subview.onBack()}
+              >
+                返回
+              </Button>
+            ) : subview || onBack ? (
               <IconButton
                 ref={subview ? subviewBack : dismiss}
-                aria-label={subview?.backLabel ?? '返回员工详情'}
+                aria-label={subview?.backIconLabel ?? '返回员工详情'}
                 disabled={closeDisabled}
-                onClick={subview?.onBack ?? onBack}
+                onClick={subview ? () => subview.onBack() : onBack}
               >
                 <IconChevronLeftOutlineRegular size={16} />
               </IconButton>
-            )}
+            ) : null}
             <DialogTitle className={css.dialogTitle}>
               {subview?.title ?? title}
             </DialogTitle>

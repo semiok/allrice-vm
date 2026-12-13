@@ -392,7 +392,7 @@ function EmployeeMemoryManager(
             ? '记忆详情'
             : '员工记忆'
       }
-      backLabel={
+      backIconLabel={
         discard
           ? '继续编辑'
           : deleting
