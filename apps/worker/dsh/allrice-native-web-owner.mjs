@@ -246,6 +246,21 @@ function isNativeRpcPrompt(source) {
   return source?.kind === 'user' && typeof source.rpcId === 'string';
 }
 
+function matchesCommittedToolArguments(call, args) {
+  try {
+    const dispatched =
+      typeof call.argumentsJson === 'string'
+        ? JSON.parse(call.argumentsJson)
+        : call.argumentsJson;
+    return (
+      isDeepStrictEqual(dispatched, args) &&
+      isDeepStrictEqual(JSON.parse(call.assistantArgumentsJson), args)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function nativePromptOccurrence(session, message, turn) {
   const { source } = message;
   const parentSessionId =
@@ -881,18 +896,34 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
         group = [];
       }
     }
-    if (
-      event.type === 'tool/call' &&
-      !['mcp__allrice__memory_read', 'mcp__allrice__memory_remember'].includes(
-        event.data.name,
+    if (event.type === 'tool/result') {
+      // rc.2 links each model-visible result to its physical call event.
+      // Unknown or replaced results cannot attest to memory-only context.
+      const [sequence] = event.sourceEventSeqs ?? [];
+      const call = events[sequence];
+      if (
+        event.sourceEventSeqs?.length !== 1 ||
+        !call ||
+        call.seq !== sequence ||
+        sequence <= start.seq ||
+        sequence >= event.seq ||
+        call.type !== 'tool/call' ||
+        typeof call.data.callId !== 'string' ||
+        call.data.callId !== event.data.message?.toolCallId ||
+        call.data.turn !== event.data.turn ||
+        call.data.step !== event.data.step ||
+        ![
+          'mcp__allrice__memory_read',
+          'mcp__allrice__memory_remember',
+        ].includes(call.data.name)
       )
-    )
-      cleanMemoryTurn = false;
+        cleanMemoryTurn = false;
+    }
     if (
       event.type === 'user/message' &&
-      (!['user', 'runtime-context', 'time-context'].includes(
-        event.data.source?.kind,
-      ) ||
+      ((event.data.source?.kind !== 'user' &&
+        (event.data.source?.kind === 'compact-checkpoint' ||
+          !isNativeRuntimeContext(event.data.source, event))) ||
         event.data.source?.allriceSessionReference ||
         event.data.source?.sensitive ||
         event.data.content?.some(
@@ -1244,17 +1275,6 @@ export function observeNativePrompts(scope, lifetime, capture) {
           event.data.step === attempt.step
         ) {
           attempt.assistant = event;
-          if (
-            event.data.message.content.some(
-              (block) =>
-                block.type === 'tool-call' &&
-                ![
-                  'mcp__allrice__memory_read',
-                  'mcp__allrice__memory_remember',
-                ].includes(block.name),
-            )
-          )
-            attempt.memoryWriteEligible = false;
         }
         if (event.type !== 'tool/call') return;
         const { turn, step, callId, name } = event.data;
@@ -1356,24 +1376,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
             !vocationalClaimAllowed(session.id)
           )
             return false;
-          let originalArgs;
-          try {
-            originalArgs =
-              typeof call.argumentsJson === 'string'
-                ? JSON.parse(call.argumentsJson)
-                : call.argumentsJson;
-          } catch {
-            return false;
-          }
-          try {
-            if (
-              !isDeepStrictEqual(originalArgs, args) ||
-              !isDeepStrictEqual(JSON.parse(call.assistantArgumentsJson), args)
-            )
-              return false;
-          } catch {
-            return false;
-          }
+          if (!matchesCommittedToolArguments(call, args)) return false;
           vocationalDispatched = true;
           return observer
             .publishMemoryCall(
@@ -1419,7 +1422,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
           if (
             toolId === 'memory_remember' &&
             (!attempt.memoryWriteEligible ||
-              session.header.origin === 'subagent')
+              !isNativeOrdinaryRoot(session.header))
           )
             return inHost
               ? acceptReply({
@@ -1428,6 +1431,10 @@ export function observeNativePrompts(scope, lifetime, capture) {
                   text: '仅可使用当前唯一已采用的真人纯文本，不得包含附件或外部工具内容。',
                 })
               : false;
+          // A sibling tool can finish before this handler starts. Use only
+          // arguments already committed in the same assistant message.
+          if (remember && !matchesCommittedToolArguments(call, args))
+            return false;
           if (remember && observer.rememberOutcomeUnknown)
             return observer.rememberOutcomeUnknown;
           return observer

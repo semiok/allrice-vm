@@ -126,8 +126,9 @@ export interface EmployeeAccountWorkbenchPort {
   readonly accountId?: string;
   /** Retire this document on a successful logout of its exact login session. */
   confirmLogout?(expectedSessionId: string): boolean;
-  /** Fences protected reads while the authenticated document is revalidating. */
+  /** Read generation of the currently admitted account document. */
   queryReadAuthority?(): AbortSignal;
+  subscribeQueryReadAuthority?(listener: () => void): () => void;
   brandMediaReadAuthority?(): AbortSignal;
   readonly sidebar: Pick<
     EmployeeSidebarPort,

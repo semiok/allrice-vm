@@ -318,7 +318,8 @@ export function createAccountWorkbenchBrowser(
   let closed: Promise<void> | undefined;
   let scheduleRead = 0;
   let initialRestoration = true;
-  let restoreVisibility: (() => void) | undefined;
+  let reconnectNotice: HTMLElement | undefined;
+  const readAuthorityListeners = new Set<() => void>();
   let reconnectCheck: AbortController | undefined;
   let focusCheck: AbortController | undefined;
   const authSourceId = createAuthAuthoritySourceId();
@@ -823,13 +824,20 @@ export function createAccountWorkbenchBrowser(
 
   function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
     if (signal.aborted) return;
-    focusCheck?.abort();
-    focusCheck = undefined;
-    invalidateStartupReadRpcs();
-    owner.abort(reason);
-    businessReads.abort();
-    publishScheduleDirectory(null);
-    socket?.close();
+    try {
+      reconnectNotice?.remove();
+      reconnectNotice = undefined;
+      if (reason) hideRetiredDocument();
+    } finally {
+      focusCheck?.abort();
+      reconnectCheck?.abort();
+      invalidateStartupReadRpcs();
+      owner.abort(reason);
+      businessReads.abort();
+      readAuthorityListeners.clear();
+      publishScheduleDirectory(null);
+      socket?.close();
+    }
   }
 
   // Zero-secret cross-window auth fence (CARBON-REVIEW P0-1):
@@ -847,13 +855,14 @@ export function createAccountWorkbenchBrowser(
   // 0ms visibilitychange + window.focus external cookie-swap check (ZERO >3s
   // blind window): catches out-of-band cookie changes without BroadcastChannel.
   function checkSessionOnFocus() {
-    if (signal.aborted || restoreVisibility) return;
+    if (signal.aborted) return;
     if (
       typeof document !== 'undefined' &&
       document.visibilityState === 'hidden'
     )
       return;
-    if (focusCheck && !focusCheck.signal.aborted) return;
+    // An earlier status request may have used credentials from before this focus.
+    focusCheck?.abort();
     const check = new AbortController();
     focusCheck = check;
     void readDirectory(check.signal)
@@ -943,7 +952,11 @@ export function createAccountWorkbenchBrowser(
     )
       return cancel('sign-in');
     if (cursor && before !== directory.getDirectory()) return false;
-    return publishDirectory(current, cursor);
+    try {
+      return publishDirectory(current, cursor);
+    } catch {
+      return cancel('denied');
+    }
   }
 
   let loadingPage = false;
@@ -958,92 +971,92 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  function showReconnectStatus(mode: 'notice' | 'shield') {
+    const status = createAccountWaitOverlay(document, {
+      title: '正在重新连接…',
+      description: '准备好后会自动继续。',
+      reconnect: mode,
+      classes: {
+        surface: mode === 'shield' ? statusCss.reconnectSurface : undefined,
+        card: statusCss.waitCard,
+        indicator: statusCss.waitIndicator,
+        spinner: statusCss.spinner,
+        track: statusCss.track,
+        arc: statusCss.arc,
+        title: statusCss.waitTitle,
+        description: statusCss.waitDescription,
+      },
+    });
+    document.body.append(status);
+    return status;
+  }
+
+  function hideRetiredDocument() {
+    if (typeof document === 'undefined' || !document.body) return;
+    const shield = showReconnectStatus('shield');
+    const hide = () => {
+      for (const child of document.body.children) {
+        if (!(child instanceof HTMLElement) || child === shield) continue;
+        if (
+          child.style.display !== 'none' ||
+          child.style.getPropertyPriority('display') !== 'important'
+        )
+          child.style.setProperty('display', 'none', 'important');
+        if (!child.inert) child.inert = true;
+      }
+    };
+    hide();
+    const observer = new MutationObserver(hide);
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['style', 'inert'],
+    });
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    )
+      window.addEventListener('pagehide', () => observer.disconnect(), {
+        once: true,
+      });
+  }
+
   async function revalidate() {
     if (signal.aborted) return;
     reconnectCheck?.abort();
     const check = new AbortController();
     reconnectCheck = check;
-    if (!restoreVisibility) {
-      invalidateStartupReadRpcs();
-      businessReads.abort();
-      invalidateDelegationReads();
-      const status = createAccountWaitOverlay(document, {
-        title: '正在重新连接…',
-        description: '准备好后会自动继续。',
-        reconnect: true,
-        classes: {
-          surface: statusCss.reconnectSurface,
-          card: statusCss.waitCard,
-          indicator: statusCss.waitIndicator,
-          spinner: statusCss.spinner,
-          track: statusCss.track,
-          arc: statusCss.arc,
-          title: statusCss.waitTitle,
-          description: statusCss.waitDescription,
-        },
-      });
-      const hidden = new Map<
-        HTMLElement,
-        { display: string; priority: string; inert: boolean }
-      >();
-      const hidePrivateContent = () => {
-        for (const child of document.body.children) {
-          if (!(child instanceof HTMLElement) || child === status) continue;
-          if (!hidden.has(child))
-            hidden.set(child, {
-              display: child.style.getPropertyValue('display'),
-              priority: child.style.getPropertyPriority('display'),
-              inert: child.inert,
-            });
-          if (
-            child.style.display !== 'none' ||
-            child.style.getPropertyPriority('display') !== 'important'
-          )
-            child.style.setProperty('display', 'none', 'important');
-          if (!child.inert) child.inert = true;
-        }
-      };
-      const observer = new MutationObserver(hidePrivateContent);
-      const stop = () => observer.disconnect();
-      signal.addEventListener('abort', stop, { once: true });
-      document.body.append(status);
-      hidePrivateContent();
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ['style', 'inert'],
-      });
-      restoreVisibility = () => {
-        stop();
-        signal.removeEventListener('abort', stop);
-        status.remove();
-        for (const [child, state] of hidden) {
-          child.style.setProperty('display', state.display, state.priority);
-          child.inert = state.inert;
-        }
-        if (!signal.aborted) {
-          // A focus attempt could have failed while the transport was fenced.
-          // Callers may reissue it against the newly admitted document.
-          if (catalogFocus) {
-            catalogFocus.stop.abort();
-            catalogFocus = undefined;
-            hostRoot = undefined;
-          }
-          businessReads = new AbortController();
-          invalidateDelegationReads();
-          recheckRetainedAddress();
-        }
-        restoreVisibility = undefined;
-      };
-    }
+    invalidateStartupReadRpcs();
+    invalidateDelegationReads();
+    reconnectNotice ??= showReconnectStatus('notice');
     try {
-      // Status can expose account loss, but only the replacement mux can
-      // restore an interactive document with a current navigation ticket.
+      // A status check can retire the document. Only a directory frame with
+      // the replacement peer's ticket can complete reconnection.
       await readDirectory(check.signal);
     } catch {
-      // A new admitted mux projection can restore visibility after a network loss.
+      // The native transport owns reconnection and backoff.
+    } finally {
+      if (reconnectCheck === check) reconnectCheck = undefined;
     }
+  }
+
+  function finishReconnect() {
+    reconnectCheck?.abort();
+    reconnectCheck = undefined;
+    reconnectNotice?.remove();
+    reconnectNotice = undefined;
+    if (catalogFocus) {
+      catalogFocus.stop.abort();
+      catalogFocus = undefined;
+      hostRoot = undefined;
+    }
+    const previous = businessReads;
+    businessReads = new AbortController();
+    previous.abort();
+    readAuthorityListeners.forEach((listener) => listener());
+    invalidateDelegationReads();
+    recheckRetainedAddress();
   }
 
   function beginSelection(
@@ -1924,6 +1937,10 @@ export function createAccountWorkbenchBrowser(
       return true;
     },
     queryReadAuthority: () => businessReads.signal,
+    subscribeQueryReadAuthority(listener) {
+      readAuthorityListeners.add(listener);
+      return () => readAuthorityListeners.delete(listener);
+    },
     brandMediaReadAuthority() {
       // Both replaceable sources abort before handoff. Keep one authority
       // identity across the carrier's hover, grant observation and open.
@@ -2509,8 +2526,8 @@ export function createAccountWorkbenchBrowser(
         connecting.addEventListener('open', () => timing.onWsOpen(), {
           once: true,
         });
-        if (socket) {
-          reconnectCheck?.abort();
+        const replacement = socket !== undefined;
+        if (replacement) {
           navigationPeer.controller.abort();
           navigationPeer = createNavigationPeer();
         }
@@ -2551,11 +2568,12 @@ export function createAccountWorkbenchBrowser(
               socket !== connecting
             )
               return;
-            peer.connectionId = ticket;
-            peer.admit();
-            timing.onWsAdmit();
-            reconnectCheck?.abort();
-            restoreVisibility?.();
+            if (!peer.connectionId) {
+              peer.connectionId = ticket;
+              peer.admit();
+              timing.onWsAdmit();
+              if (replacement) finishReconnect();
+            }
           } catch {
             cancel('denied');
           }

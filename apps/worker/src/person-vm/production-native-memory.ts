@@ -229,7 +229,7 @@ export async function executeProductionNativeMemoryTool(
       return {
         outcome: 'rejected',
         code: 'MEMORY_CONFLICT',
-        text: '目标受保护、已变化或不符合去重条件。请遵循本人当前说法，不要覆盖本人记录。',
+        text: '目标受保护、已变化或不符合去重条件。请核对当前目录和用户指定的条目。',
       };
     if (
       error instanceof MemoryContextError ||

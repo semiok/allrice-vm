@@ -728,10 +728,22 @@ export async function rememberNativeEmployeeMemory(
             { check, orderHeld: true },
           );
           requireOriginalContextOrigin(saved.origin, execution);
+          // The transaction bound the login, employee and call to the same
+          // scope. Only the adopted ordinary root message can authorize
+          // changing its exact numbered, versioned owner record.
+          const pin =
+            source.kind === 'ordinary-human-message' && 'number' in pair
+              ? saved.state.pins[pair.number - 1]
+              : undefined;
           return {
             rootContextRef: 'native:' + saved.id,
             pins: saved.state.pins,
             invalid: saved.invalid,
+            ...(pin &&
+              'number' in pair &&
+              pin.number === pair.number && {
+                ownerMutation: { action: pair.action, pin },
+              }),
           };
         },
       );

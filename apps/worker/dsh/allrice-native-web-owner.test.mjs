@@ -1428,10 +1428,21 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
           .proofState,
       ).toBe('adopted');
       const faked = { id: 'short-circuit', name: tool.name, type: 'tool-call' };
-      const actual = { id: 'real-body', name: tool.name, type: 'tool-call' };
+      const actual = {
+        id: 'real-body',
+        name: tool.name,
+        type: 'tool-call',
+        arguments: '{}',
+      };
       const replaced = { ...actual, id: 'replacement-body' };
       const preflight = { ...actual, id: 'invalid-input' };
-      const oversized = { ...actual, id: 'oversized-input' };
+      const oversizedArgs = { summary: '合法标题', details: '中'.repeat(8500) };
+      const oversized = {
+        ...actual,
+        id: 'oversized-input',
+        arguments: JSON.stringify(oversizedArgs),
+      };
+      const mismatch = { ...actual, id: 'uncommitted-input' };
       const withdrawn = { ...actual, id: 'withdrawn-before-delivery' };
       const mismatchedReply = { ...actual, id: 'mismatched-reference-reply' };
       const uncertain = { ...actual, id: 'unconfirmed-write' };
@@ -1449,7 +1460,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
             actual,
             replaced,
             ...(inHost
-              ? [preflight, oversized, withdrawn, uncertain, retry]
+              ? [preflight, oversized, withdrawn, uncertain, retry, mismatch]
               : []),
             ...(mode === 'memory-reference' ? [mismatchedReply] : []),
           ],
@@ -1549,10 +1560,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
           text: '{"status":"applied","current":true}',
         };
         await expect(
-          invokeNative(oversized, {
-            summary: '合法标题',
-            details: '中'.repeat(8500),
-          }),
+          invokeNative(oversized, oversizedArgs),
         ).resolves.toMatchObject({
           isError: true,
           error: {
@@ -1560,6 +1568,9 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
             info: { code: 'TOOL_INPUT_INVALID' },
           },
         });
+        await expect(
+          invokeNative(mismatch, { summary: '未提交的参数' }),
+        ).resolves.toEqual(unavailable);
         const refused = invokeNative(preflight);
         await reply(preflight, reject);
         expect(await refused).toMatchObject({
