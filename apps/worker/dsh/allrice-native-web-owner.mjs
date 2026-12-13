@@ -589,6 +589,11 @@ const publishedMemoryTools = new WeakMap();
 const hostMemoryTools = new WeakSet();
 const publishedVocationalTools = new WeakMap();
 const isVocationalTool = (name) => name.startsWith('mcp__allrice__vocational_');
+const scheduleMutationTools = new Set([
+  'schedule_create',
+  'schedule_update',
+  'schedule_delete',
+]);
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
 const unknownMemoryCandidate = Object.freeze({
@@ -1280,6 +1285,17 @@ export function observeNativePrompts(
           event.data.step === attempt.step
         ) {
           attempt.assistant = event;
+          // Native peers can run sibling calls in parallel. The committed
+          // batch already proves this step includes a schedule write, even
+          // before its result is available to the context check.
+          if (
+            event.data.message.content.some(
+              (block) =>
+                block.type === 'tool-call' &&
+                scheduleMutationTools.has(block.name),
+            )
+          )
+            attempt.memoryWriteEligible = false;
         }
         if (event.type !== 'tool/call') return;
         const { turn, step, callId, name } = event.data;
