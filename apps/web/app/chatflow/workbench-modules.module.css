@@ -184,7 +184,8 @@
 /* A restored desktop split can leave a phone guide less than 200px wide. */
 @media (width < 768px) {
   :global([data-dockkit-split]) .guide {
-    container: split-guide / inline-size;
+    container-name: split-guide;
+    container-type: inline-size;
     justify-content: safe center;
     padding-inline: var(--ar-space-2);
   }
