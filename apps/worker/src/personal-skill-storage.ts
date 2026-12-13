@@ -3,7 +3,6 @@ import { LocalStorageAdapter } from '@allrice/storage';
 import { personalSkillLimits, type StorageObject } from '@allrice/contracts';
 import {
   PersonalSkillError,
-  type resolveAccountAuthoredSkillResource,
   resolvePersonalSkillResource,
   skillBytesChecksum,
 } from '@allrice/database';
@@ -59,9 +58,9 @@ export async function readPrivateSkillResource(
 }
 
 export async function readResolvedSkillResource(
-  selected: Awaited<ReturnType<typeof resolveAccountAuthoredSkillResource>>,
+  selected: Awaited<ReturnType<typeof resolvePersonalSkillResource>>,
   resolve: () => Promise<
-    Awaited<ReturnType<typeof resolveAccountAuthoredSkillResource>>
+    Awaited<ReturnType<typeof resolvePersonalSkillResource>>
   >,
   storageRoot: string,
   signal?: AbortSignal,

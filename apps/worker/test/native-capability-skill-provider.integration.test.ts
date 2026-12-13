@@ -1090,9 +1090,43 @@ suite(
 
         // 3. Opt out ONLY the primary employee -> 0 mat-* skills for primary, still 10 for colleague!
         const beforeOptOutNotifies = watchNotified;
-        await f.db`insert into allrice_employee_module_bindings
+        const pinned = await accountSource.read(
+          { kind: 'list', history: true },
+          signal,
+        );
+        if (pinned.kind !== 'catalog' || !pinned.fence)
+          throw Error('Missing pack snapshot');
+        const oldFence = pinned.fence + ':pack';
+        const inserted = deferred();
+        const commit = deferred();
+        const optOut = f.db.begin(async (writer) => {
+          // This is the pack writer's parent lock before its first employee row.
+          await writer`select pack_id from allrice_organization_industry_packs
+            where organization_id=${identity.organizationId}
+            and pack_id=${MATERIALS_SCIENCE_PACK_ID} for share`;
+          await writer`insert into allrice_employee_module_bindings
           (organization_id, workspace_id, owner_id, instance_id, module_id, contract_version, content_version, digest, revision, revoked_at)
           values (${identity.organizationId}, ${identity.workspaceId}, ${identity.personId}, ${identity.employeeInstanceId}, ${MATERIALS_SCIENCE_PACK_ID}, 1, ${MATERIALS_SCIENCE_PACK_VERSION}, ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, 1, clock_timestamp())`;
+
+          inserted.resolve();
+          await commit.promise;
+        });
+        try {
+          await Promise.race([inserted.promise, optOut]);
+          await expect(
+            f.db.begin((tx) =>
+              matchesSkillDispatchFence(identity, oldFence, signal, tx),
+            ),
+          ).rejects.toMatchObject({ code: '55P03' });
+        } finally {
+          commit.resolve();
+          await optOut;
+        }
+        await expect(
+          f.db.begin((tx) =>
+            matchesSkillDispatchFence(identity, oldFence, signal, tx),
+          ),
+        ).resolves.toBe(false);
         await watch.throughCommit(signal);
         expect(watchNotified).toBeGreaterThan(beforeOptOutNotifies);
 

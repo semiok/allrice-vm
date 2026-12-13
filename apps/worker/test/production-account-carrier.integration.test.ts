@@ -201,13 +201,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
          (2,2,${host.personId},${host.organizationId},${initial.workspaceId},
           ${initial.employeeInstanceId},${initial.threadId},${host.vmId},${initial.nativeSessionId},
           'prompt',${randomUUID()},${login.id},'{}')`;
-      const accept = (position: number, messageId: string) =>
-        db`update allrice_d_entry_task_queue set state='running',claim_id=${randomUUID()},
+      const accept = (position: number, messageId: string) => {
+        const claim = randomUUID();
+        return db`update allrice_d_entry_task_queue set state='running',claim_id=${claim},
         claim_generation=${host.generation},claim_instance_id=${host.instanceId},claim_epoch=${host.leaseEpoch},
-        native_attempt_id=${randomUUID()},native_operation='dispatch',native_instance_id=${host.instanceId},
+        native_attempt_id=${claim},native_operation='dispatch',native_instance_id=${host.instanceId},
         native_generation=${host.generation},native_epoch=${host.leaseEpoch},native_message_id=${messageId},
-        native_receipt_id=${messageId},native_cursor=1
+        native_receipt_id=${messageId},native_cursor=1,
+        input=case when source='delegation' then jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(${claim}::text)) else input end
         where person_id=${host.personId} and position=${position}`;
+      };
       await accept(1, acceptedMessage);
       let guestOccurrence = acceptedMessage;
       let guestTurnStart = 0;
@@ -585,17 +588,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         values (${host.personId},${host.organizationId},${delegated},${host.generation},
           ${host.vmId},${member.nativeSessionId},'streaming',${memberMessage},1)`;
       await db`update allrice_d_entry_task_queue set
-        input=${db.json({ ...memberInput, teamReturnToLead: true })} where id=${delegated}`;
+        input=jsonb_set(input,'{teamReturnToLead}','true') where id=${delegated}`;
       await expectMissingMemberOccurrence();
       await db`update allrice_d_entry_task_queue set
-        input=${db.json({ delegation: { ...memberInput.delegation, nativeSessionId: sibling.nativeSessionId } })}
+        input=jsonb_set(input - 'teamReturnToLead','{delegation,nativeSessionId}',to_jsonb(${sibling.nativeSessionId}::text))
         where id=${delegated}`;
       await expectMissingMemberOccurrence();
       const otherLogin = await createSession(host.personId);
       await db`update allrice_d_entry_task_queue set
-        input=${db.json(memberInput)},login_session_id=${otherLogin.id} where id=${delegated}`;
+        input=jsonb_set(input,'{delegation,nativeSessionId}',to_jsonb(${initial.nativeSessionId}::text)),
+        login_session_id=${otherLogin.id} where id=${delegated}`;
       await expectMissingMemberOccurrence();
-      await db`update allrice_d_entry_task_queue set login_session_id=${login.id}
+      await db`update allrice_d_entry_task_queue set login_session_id=${login.id},
+        native_receipt_id=${randomUUID()} where id=${delegated}`;
+      await expectMissingMemberOccurrence();
+      await db`update allrice_d_entry_task_queue set native_receipt_id=${memberMessage},
+        input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(${randomUUID()}::text))
+        where id=${delegated}`;
+      await expectMissingMemberOccurrence();
+      await db`update allrice_d_entry_task_queue set
+        input=jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(native_attempt_id::text))
         where id=${delegated}`;
       guestOccurrence = memberMessage;
       const memberReply = await sendThroughWeb(await memberCancel());

@@ -2778,11 +2778,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       // Seed a separate Skill so its body marker can only enter the model
       // transcript through the loader, rather than a draft authoring call.
       const privateBody = `授权内容 ${randomUUID()}`;
+      const catalogMarker = `目录可见 ${randomUUID()}`;
+      const catalogDerived = `目录派生 ${randomUUID()}`;
       const derived = `核对结论 ${randomUUID()}`;
       const egressName = 'history-disclosure-fixture';
       const { definition, originalText } = await parsePersonalSkill(
         Buffer.from(
-          `---\nname: ${egressName}\ndescription: 核对技能历史访问权限。\n---\n\n${privateBody}\n`,
+          `---\nname: ${egressName}\ndescription: ${catalogMarker}\n---\n\n${privateBody}\n`,
         ),
       );
       const installationId = randomUUID(),
@@ -2802,6 +2804,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
           values(${org},${workspace},${user},${employee.id},${installationId},true)`;
       });
+      const catalogOnly = vi.fn((messages: unknown) => {
+        const history = JSON.stringify(messages);
+        expect(history).toContain(catalogMarker);
+        expect(history).not.toContain(privateBody);
+        return catalogDerived;
+      });
+      await prompt(false, false, undefined, { reply: catalogOnly });
+      expect(catalogOnly).toHaveBeenCalledOnce();
       const privateLoad = await prompt(
         false,
         false,
@@ -2831,6 +2841,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const afterRevoke = vi.fn((messages: unknown) => {
         const history = JSON.stringify(messages);
         expect(history).not.toContain(privateBody);
+        expect(history).not.toContain(catalogMarker);
+        expect(history).not.toContain(catalogDerived);
         expect(history).not.toContain(derived);
         expect(history).not.toContain(privateLoad.callId);
         expect(history).toContain('请继续核对当前任务。');
@@ -2854,6 +2866,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         nextOffset: 16_384,
         resourcePin: expect.stringMatching(/^sha256:/),
       });
+      const resourceKept = vi.fn((messages: unknown) => {
+        expect(messages).toContainEqual(
+          expect.objectContaining({
+            role: 'tool',
+            toolCallId: resource.callId,
+          }),
+        );
+        return '继续使用已授权的同版本资源。';
+      });
+      await prompt(false, false, undefined, { reply: resourceKept });
+      expect(resourceKept).toHaveBeenCalledOnce();
       const timeout = { reads: 0, closed: 0 };
       upgradeGrantTimeout = timeout;
       const upgrade = await openDraft(
@@ -2871,6 +2894,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         skill: { id: first.skill.id, version: 2, card: { version: '1.1.0' } },
       });
       expect((await create.confirm([employee.id])).status).toBe(409);
+      const resourceRetired = vi.fn((messages: unknown) => {
+        expect(messages).not.toContainEqual(
+          expect.objectContaining({
+            role: 'tool',
+            toolCallId: resource.callId,
+          }),
+        );
+        return '重新核对当前版本。';
+      });
+      await prompt(false, false, undefined, { reply: resourceRetired });
+      expect(resourceRetired).toHaveBeenCalledOnce();
       const stale = await submitSkill({
         operation: 'read_resource',
         skillName: name,

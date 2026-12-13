@@ -29,6 +29,15 @@ export async function readSkillDispatchFence(
     const [gate] = await sql<{ acquired: boolean }[]>`
       select pg_try_advisory_xact_lock_shared(hashtextextended(${`employee-content:${organizationId}`},0)) acquired`;
     if (!gate?.acquired) throw new DataAccessError('authorization_denied');
+    if (lock.materialPack) {
+      // The first opt-out can insert a previously absent employee row. Pin
+      // its parent before the next READ COMMITTED statement takes a snapshot.
+      const [pack] = await sql`
+        select p.pack_id from allrice_organization_industry_packs p
+        where p.organization_id=${organizationId} and p.pack_id='allrice.materials-science'
+        for no key update of p nowait`;
+      if (!pack) throw new DataAccessError('authorization_denied');
+    }
   }
   const query = sql<{ facts: unknown }[]>`
     with settings as materialized (
@@ -40,7 +49,7 @@ export async function readSkillDispatchFence(
     ), pack as materialized (
       select p.pack_id,p.xmin::text revision from allrice_organization_industry_packs p
       where p.organization_id=${organizationId} and p.pack_id='allrice.materials-science'
-      ${lock?.materialPack ? sql`for no key update of p nowait` : lock ? sql`for share of p nowait` : sql``}
+      ${lock && !lock.materialPack ? sql`for share of p nowait` : sql``}
     ), modules as materialized (
       select b.module_id,b.xmin::text revision from allrice_employee_module_bindings b
       where b.organization_id=${organizationId} and b.workspace_id=${workspaceId} and b.owner_id=${personId}

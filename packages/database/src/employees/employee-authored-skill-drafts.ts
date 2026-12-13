@@ -11,6 +11,7 @@ import {
   employeeSkillAuthorRef,
   type DEntryEmployeeSessionBinding,
   type EmployeeAuthoredSkillPreview,
+  type PersonalSkillItem,
   type RequestContext,
 } from '@allrice/contracts';
 import { z } from 'zod';
@@ -380,6 +381,42 @@ export type EmployeeSkillDraftScope = {
   employeeRevision: number;
   threadId: string;
 };
+
+/** The write has already committed. Compare the entire visible receipt at
+ * response time without touching its idempotency record or installed version. */
+export async function assertEmployeeAuthoredSkillReceiptCurrent(
+  context: RequestContext,
+  scope: EmployeeSkillDraftScope,
+  draftId: string,
+  receipt: PersonalSkillItem,
+) {
+  await getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      const identity = await readLiveEmployeePanelIdentity(tx, context, {
+        workspaceId: context.workspaceId,
+        employeeInstanceId: scope.instanceId,
+        threadId: scope.threadId,
+      });
+      if (
+        identity.employeeVersionId !== scope.employeeVersionId ||
+        identity.employeeRevision !== scope.employeeRevision ||
+        receipt.source.kind !== 'employee_authored' ||
+        receipt.source.draftId !== draftId ||
+        receipt.source.employeeInstanceId !== scope.instanceId
+      )
+        throw new DataAccessError('authorization_denied');
+      const [current] = await personalSkillItems(context, tx, receipt.id);
+      if (
+        current?.state !== 'installed' ||
+        current.versionId !== receipt.versionId ||
+        current.revision !== receipt.revision ||
+        !isDeepStrictEqual(current.bindings, receipt.bindings)
+      )
+        throw new DataAccessError('authorization_denied');
+    },
+  );
+}
 
 export async function readEmployeeAuthoredSkillDraft(
   context: RequestContext,

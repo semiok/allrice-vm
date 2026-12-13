@@ -11,9 +11,11 @@ import {
   vocationalManagedTools,
   localFileMediaType,
   personalSkillLimits,
+  type PersonalSkillItem,
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  assertEmployeeAuthoredSkillReceiptCurrent,
   EmployeeSkillDraftError,
   PersonalSkillError,
   ReferenceLibraryError,
@@ -434,6 +436,7 @@ export async function confirmEmployeePanelAuthoredSkill(
       draftScope,
       draftId,
       assertCurrent,
+      assertPortalCredential,
       assertWriteCurrent,
       requireCurrentAccess,
     } = await authoredSkillScope(request, route);
@@ -449,6 +452,21 @@ export async function confirmEmployeePanelAuthoredSkill(
     );
     const status =
       draft.target.operation === 'install' ? 'installed' : 'upgraded';
+    async function deliver(skill: PersonalSkillItem) {
+      await assertCurrent();
+      await assertEmployeeAuthoredSkillReceiptCurrent(
+        context,
+        draftScope,
+        draftId,
+        skill,
+      );
+      assertPortalCredential();
+      request.signal.throwIfAborted();
+      return Response.json(
+        EmployeeAuthoredSkillConfirmResultSchema.parse({ status, skill }),
+        { headers: workbenchFileHeaders },
+      );
+    }
     if (draft.receipt) {
       const skill = await replayEmployeeAuthoredSkillConfirmation(
         context,
@@ -461,11 +479,7 @@ export async function confirmEmployeePanelAuthoredSkill(
         requireCurrentAccess,
         assertWriteCurrent,
       );
-      await assertCurrent();
-      return Response.json(
-        EmployeeAuthoredSkillConfirmResultSchema.parse({ status, skill }),
-        { headers: workbenchFileHeaders },
-      );
+      return await deliver(skill);
     }
     if (draft.view.status === 'expired')
       throw new EmployeeSkillDraftError('expired');
@@ -538,14 +552,7 @@ export async function confirmEmployeePanelAuthoredSkill(
       requireCurrentAccess,
       assertWriteCurrent,
     );
-    await assertCurrent();
-    return Response.json(
-      EmployeeAuthoredSkillConfirmResultSchema.parse({
-        status,
-        skill: result.skill,
-      }),
-      { headers: workbenchFileHeaders },
-    );
+    return await deliver(result.skill);
   } catch (error) {
     return skillWriteError(error, 'confirm');
   }

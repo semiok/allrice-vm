@@ -21,6 +21,7 @@ import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import {
   EmployeeSkillDraftError,
+  assertEmployeeAuthoredSkillReceiptCurrent,
   loadOfficialAuthoredSkillNames,
   readEmployeeAuthoredSkillDraft,
   stageEmployeeAuthoredSkill,
@@ -633,6 +634,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ),
         );
         expect(replay).toEqual(confirmed.skill);
+        await expect(
+          measure(size, 'final receipt', () =>
+            assertEmployeeAuthoredSkillReceiptCurrent(
+              context,
+              scope,
+              requestId,
+              confirmed.skill,
+            ),
+          ),
+        ).resolves.toBeUndefined();
         const upgrade = await stage(replay.id);
         await measure(size, 'update preview', async () => {
           const preview = await readEmployeeAuthoredSkillDraft(
@@ -644,6 +655,25 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           if (!preview.recheckImpact) throw Error('Missing final update proof');
           await preview.recheckImpact();
         });
+        if (size === 50) {
+          // The POST has already committed. Revoking a different selected
+          // employee must block delivery without changing the installation.
+          await db`update allrice_employee_instances set archived_at=clock_timestamp()
+            where id=${targets[49]!}`;
+          for (const receipt of [confirmed.skill, replay])
+            await expect(
+              assertEmployeeAuthoredSkillReceiptCurrent(
+                context,
+                scope,
+                requestId,
+                receipt,
+              ),
+            ).rejects.toMatchObject({ code: 'authorization_denied' });
+          const [installed] =
+            await db`select current_version_id from allrice_personal_skill_installations
+            where id=${confirmed.skill.id}`;
+          expect(installed?.current_version_id).toBe(confirmed.skill.versionId);
+        }
       }
       console.info('AUTHORED_SKILL_SQL', JSON.stringify(sampled));
       for (const stage of [
@@ -651,6 +681,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         'confirm',
         'replay',
         'update preview',
+        'final receipt',
       ]) {
         const samples = sampled.filter((sample) => sample.stage === stage);
         expect(samples.map(({ queries }) => queries).slice(1)).toEqual(

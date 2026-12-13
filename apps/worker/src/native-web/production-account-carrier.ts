@@ -1976,6 +1976,10 @@ export function createProductionAccountCarrier(
                         and q.input->>'teamReturnToLead' is distinct from 'true'
                         and q.native_instance_id=q.claim_instance_id
                         and q.native_epoch=q.claim_epoch
+                        and q.native_operation='dispatch'
+                        and q.native_attempt_id=q.claim_id
+                        and q.input->>'nativeDispatchScopeId'=q.native_attempt_id::text
+                        and q.native_receipt_id=q.native_message_id
                         and exists (
                           select 1 from allrice_d_entry_task_queue lead
                           where lead.id=case

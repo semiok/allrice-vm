@@ -17,7 +17,10 @@ import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type * as NativeSession from '@deepseek-ai/dsh-session';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
-import { skillHistoryRecord } from './account-capabilities/skill-history.js';
+import {
+  skillContentDigest,
+  skillHistoryRecord,
+} from './account-capabilities/skill-history.js';
 import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import type * as NativeLlm from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -1936,6 +1939,7 @@ export async function apply(ctx: Context, config: Configuration) {
       const principal = Object.freeze({
         kind: 'allrice-d-entry' as const,
         scopeId,
+        steerTargetMessageId: allriceOccurrence,
         identity: Object.freeze({
           organizationId: binding.organizationId,
           workspaceId: binding.workspaceId,
@@ -2529,6 +2533,20 @@ export async function apply(ctx: Context, config: Configuration) {
     observeSkillLoadContext,
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
+    recordSkillResource(
+      session: Agent['session'],
+      callId: string,
+      source: { name: string; revision: string },
+      content: unknown,
+    ) {
+      appendPluginRecord(session, skillHistoryRecord, {
+        version: 1,
+        phase: 'resource',
+        callId,
+        ...source,
+        digest: skillContentDigest(content),
+      });
+    },
     setVocationalTools: vocational.tools.setVocationalTools,
     allowsVocationalClaim(id: string) {
       const agent = ctx.agents.get(id as SessionId);

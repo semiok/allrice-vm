@@ -1,3 +1,10 @@
+import type { Agent } from '@deepseek-ai/dsh-agent';
+import { Context } from '@deepseek-ai/cordis';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
+import {
+  installPrincipalSkillProvider,
+  PrincipalSkillClient,
+} from '../../../../../packages/d-entry-principal/src/skill-provider.js';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import {
   createAssistantMessage,
@@ -216,4 +223,209 @@ it('preserves same-version Skill lineage through native pruning, reminders, ques
     projectSkillHistory(afterCompaction, history(), new Set(), undefined)
       .request.messages,
   ).toEqual([human]);
+});
+
+it('checks catalog disclosures and standalone resources without discarding native entries', () => {
+  const session = Session.create(SessionId('catalog-and-resource-fixture'));
+  const model = { provider: 'fixture', model: 'local' };
+  const revision = 'sha256:' + '3'.repeat(64);
+  const name = 'managed-weekly';
+  const pin = skillHistorySource(name, revision, 'model');
+  const catalog = createUserMessage({
+    source: {
+      kind: 'skill-catalog',
+      form: 'catalog',
+      entries: [
+        { name, description: 'private catalog entry' },
+        { name: 'native-local', description: 'local instructions' },
+      ],
+      ...{ allriceCatalogRevisions: [revision, null] },
+    },
+    content: [
+      {
+        type: 'text',
+        text: '<available_skills>\n- `managed-weekly`: private catalog entry\n- `native-local`: local instructions\n</available_skills>',
+      },
+    ],
+  });
+  const callId = ToolCallId('standalone-official-skill-resource');
+  const call = createAssistantMessage({
+    source: model,
+    content: [
+      {
+        type: 'tool-call',
+        id: callId,
+        name: 'mcp__allrice__vocational_workspace_skill_read',
+        arguments: JSON.stringify({ skill: name, path: 'notes.md' }),
+      },
+    ],
+  });
+  const result = createToolResultMessage({
+    callId,
+    isError: false,
+    content: [{ type: 'text', text: 'private resource marker' }],
+  });
+  session.append('turn/start', { turn: 1 });
+  // The resource call takes place before any skill load or catalog disclosure.
+  session.append(
+    'assistant/message',
+    {
+      turn: 1,
+      step: 1,
+      message: call,
+      stream: [],
+    },
+    { surfaceOp: 'append' },
+  );
+  appendPluginRecord(session, skillHistoryRecord, {
+    version: 1,
+    phase: 'resource',
+    callId,
+    name,
+    revision,
+    digest: skillContentDigest(result.content),
+  });
+  session.append(
+    'tool/result',
+    { turn: 1, step: 1, message: result },
+    {
+      surfaceOp: 'append',
+    },
+  );
+  session.append('user/message', catalog, { surfaceOp: 'append' });
+  const step = session.append('step/start', { turn: 1, step: 2 });
+  const before: GenerateOptions = {
+    ...model,
+    messages: [call, result, catalog],
+  };
+  const history = () => readSkillHistory(session.snapshotEvents());
+  expect(
+    needsLiveSkillProof({ ...before, messages: [catalog] }, history()),
+  ).toBe(true);
+  projectSkillHistory(before, history(), new Set([pin]), (proof) => {
+    expect(proof.anchor).toBe(step.seq);
+    appendPluginRecord(session, skillHistoryRecord, proof);
+  });
+  const derived = createAssistantMessage({
+    source: model,
+    content: [
+      { type: 'text', text: 'A response based on the catalog and resource' },
+    ],
+  });
+  session.append(
+    'assistant/message',
+    { message: derived, turn: 1, step: 2, stream: [] },
+    { surfaceOp: 'append' },
+  );
+  const request: GenerateOptions = {
+    ...model,
+    messages: [call, result, catalog, derived],
+  };
+  expect(
+    projectSkillHistory(request, history(), new Set([pin]), undefined).request,
+  ).toBe(request);
+  const revoked = projectSkillHistory(request, history(), new Set(), undefined);
+  expect(revoked.request.messages).toHaveLength(1);
+  expect(revoked.request.messages[0]).toMatchObject({
+    content: [
+      {
+        type: 'text',
+        text: '<available_skills>\n- `native-local`: local instructions\n</available_skills>',
+      },
+    ],
+    source: {
+      entries: [{ name: 'native-local', description: 'local instructions' }],
+    },
+  });
+});
+
+it('keeps the live source for an admitted steer and fails closed when its original occurrence differs', async () => {
+  const ctx = new Context();
+  const session = Session.create(SessionId('native-scoped-steer'));
+  const agent = { id: session.id, session } as unknown as Agent;
+  const abort = new AbortController();
+  const scopeId = 'scope-original';
+  const fence = 'sha256:' + '7'.repeat(64);
+  const identity = {
+    organizationId: 'org-id',
+    workspaceId: 'workspace-id',
+    personId: 'person-id',
+    employeeInstanceId: 'instance-id',
+    employeeRevision: 1,
+    employeeVersionId: 'version-id',
+    threadId: 'thread-id',
+  };
+  const skills = new PrincipalSkillClient(
+    scopeId,
+    abort.signal,
+    (frame) => {
+      if (frame.type === 'skill-read')
+        skills.receive({
+          type: 'skill-result',
+          id: frame.id,
+          result: { kind: 'catalog', entries: [], fence },
+        });
+    },
+    () => {},
+  );
+  const issue = {
+    access: 'execute' as const,
+    identity,
+    root: {
+      nativeSessionId: session.id,
+      rootBindingRef: 'preset',
+      rootOriginDigest: 'origin',
+    },
+    scopeId,
+  };
+  const message = (scopeId: string, steerTargetMessageId?: string) =>
+    createUserMessage({
+      source: {
+        kind: 'user',
+        rpcId: 'human-request',
+        principal: {
+          kind: 'allrice-d-entry',
+          identity,
+          scopeId,
+          ...(steerTargetMessageId && { steerTargetMessageId }),
+        },
+      } as Parameters<typeof createUserMessage>[0]['source'],
+      content: [{ type: 'text', text: '继续检查下一项。' }],
+    });
+  const original = message(scopeId);
+  try {
+    await ctx.plugin(SkillRegistry);
+    ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
+    ctx.provide('tools', {} as Context['tools']);
+    const principal = installPrincipalSkillProvider(
+      ctx,
+      new Map([[scopeId, { issue, active: true, abort, skills }]]),
+    );
+    const preStep = (input: ReturnType<typeof message>, step: number) =>
+      ctx.waterfall(
+        'agent/pre-step',
+        {
+          agent,
+          messages: [input],
+          turn: 1,
+          step,
+          signal: abort.signal,
+        },
+        async () => ({ kind: 'enter', messages: [input] }),
+      );
+    session.append('turn/start', { turn: 1 });
+    await preStep(original, 1);
+    session.append('user/message', original, { surfaceOp: 'append' });
+    await preStep(message('verified-steer', original.id), 2);
+    await expect(
+      principal.readCurrent(agent, abort.signal),
+    ).resolves.toMatchObject({ fence });
+    await preStep(message('wrong-steer', 'another-round'), 3);
+    await expect(principal.readCurrent(agent, abort.signal)).rejects.toThrow(
+      '暂时无法核对技能授权',
+    );
+  } finally {
+    abort.abort();
+    await ctx.fiber.dispose();
+  }
 });

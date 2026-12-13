@@ -979,7 +979,12 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
 
 /** Carry only the inbox facts for an exact scoped prompt through the existing
  * authenticated owner transport. A waiter is registered before dispatch. */
-export function observeNativePrompts(scope, lifetime, capture) {
+export function observeNativePrompts(
+  scope,
+  lifetime,
+  capture,
+  recordSkillResource,
+) {
   const observers = new Map();
   const sources = new Map();
   const turns = new WeakMap();
@@ -1348,7 +1353,17 @@ export function observeNativePrompts(scope, lifetime, capture) {
       if (nativeToolBodyClaims.has(exec.token)) return next();
       const vocational = publishedVocationalTools.has(definition);
       let inputRejection;
+      let resourceReceipt;
       const acceptReply = (reply) => {
+        if (
+          vocational &&
+          reply?.outcome === 'result' &&
+          reply.skillSource &&
+          typeof reply.text === 'string' &&
+          typeof reply.skillSource.name === 'string' &&
+          /^sha256:[a-f0-9]{64}$/.test(reply.skillSource.revision)
+        )
+          resourceReceipt = reply;
         if (reply?.outcome !== 'rejected') return reply;
         inputRejection = reply;
         // Hold details until this exact invocation reaches DSH's result seam.
@@ -1482,6 +1497,17 @@ export function observeNativePrompts(scope, lifetime, capture) {
         nativeToolBodyClaims.delete(exec.token);
       }
       const claimed = inboxClaims.get(session);
+      if (
+        resourceReceipt &&
+        !result.isError &&
+        result.value === resourceReceipt.text
+      )
+        recordSkillResource?.(
+          session,
+          exec.callId,
+          resourceReceipt.skillSource,
+          [{ type: 'text', text: resourceReceipt.text }],
+        );
       // DSH accepts structured failures from tools/execute. The relocated
       // Guest owner can project the authorized receipt without loading DSH.
       if (
@@ -3539,7 +3565,12 @@ export function applyNativeWebOwner(
           const select = managed?.selectScopedModel;
           if (scoped && typeof select !== 'function')
             throw Error('Native managed model policy is unavailable');
-          const promptFacts = observeNativePrompts(scope, signal, current);
+          const promptFacts = observeNativePrompts(
+            scope,
+            signal,
+            current,
+            account?.recordSkillResource,
+          );
           if (modelAdapter.vocationalTools?.length) {
             if (!account?.setVocationalTools)
               throw Error(

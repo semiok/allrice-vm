@@ -1,3 +1,4 @@
+import { employeeSkillAuthorTool } from '@allrice/contracts';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -32,7 +33,7 @@ type Phase = 'assistant' | 'compaction';
 type Dispatch = { version: 1; phase: Phase; anchor: number; sources: string[] };
 type Load = {
   version: 1;
-  phase: 'load';
+  phase: 'load' | 'resource';
   callId: string;
   name: string;
   revision: string;
@@ -66,6 +67,86 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
 
 const noSources: readonly string[] = [];
 
+function catalogOf(message: Message) {
+  if (message.role !== 'user' || !('source' in message)) return;
+  const source = message.source;
+  if (
+    source?.kind !== 'skill-catalog' ||
+    source.form !== 'catalog' ||
+    !Array.isArray(source.entries) ||
+    source.entries.some(
+      (entry) =>
+        !entry ||
+        typeof entry.name !== 'string' ||
+        typeof entry.description !== 'string',
+    )
+  )
+    return;
+  const revisions =
+    'allriceCatalogRevisions' in source && source.allriceCatalogRevisions;
+  const pins = source.entries.map(({ name }, index) => {
+    const revision = Array.isArray(revisions) && revisions[index];
+    if (revision === null) return null;
+    return typeof revision === 'string' && revisionPattern.test(revision)
+      ? skillHistorySource(name, revision, 'model')
+      : unknownSource;
+  });
+  return { message, source, pins };
+}
+
+function trimCatalog(
+  catalog: NonNullable<ReturnType<typeof catalogOf>>,
+  allowed: ReadonlySet<string>,
+) {
+  const { message, source, pins } = catalog;
+  const keep = pins.map((pin) => pin === null || allowed.has(pin));
+  if (keep.every(Boolean)) return message;
+  if (!keep.some(Boolean)) return;
+  const body = message.content[0];
+  if (message.content.length !== 1 || body?.type !== 'text') return;
+  // The native renderer uses one escaped line per normalized source entry.
+  // Remove only corresponding lines from that existing frame.
+  const lines = body.text.split('\n');
+  const start = lines.indexOf('<available_skills>') + 1;
+  const end = lines.indexOf('</available_skills>', start);
+  if (
+    start === 0 ||
+    end !== start + keep.length ||
+    source.entries.some(
+      ({ name }, index) =>
+        !lines[start + index]?.startsWith('- `' + name + '`: '),
+    )
+  )
+    return;
+  return {
+    ...message,
+    source: {
+      ...source,
+      entries: source.entries.filter((_, index) => keep[index]),
+    },
+    content: [
+      {
+        ...body,
+        text: lines
+          .filter(
+            (_, index) => index < start || index >= end || keep[index - start],
+          )
+          .join('\n'),
+      },
+    ],
+  };
+}
+
+function isSkillResourceCall(name: string, args: string) {
+  if (name === 'mcp__allrice__vocational_workspace_skill_read') return true;
+  if (name !== employeeSkillAuthorTool) return false;
+  try {
+    return JSON.parse(args)?.operation === 'read_resource';
+  } catch {
+    return false;
+  }
+}
+
 function mergeSources(sources: Iterable<readonly string[]>) {
   const merged = new Set<string>();
   for (const pins of sources) for (const pin of pins) merged.add(pin);
@@ -83,6 +164,8 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     { id: string; callId: string; sources: readonly string[] }
   >();
   const loads = new Map<string, Load>();
+  const resourceCalls = new Set<string>();
+  const questions = new Map<string, readonly string[]>();
   const summaries = new Map<
     number,
     { id: string; sources: readonly string[] }
@@ -113,7 +196,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     ) {
       const record = recordEvent.data as Proof;
       if (record.version !== 1) continue;
-      if (record.phase === 'load') {
+      if (record.phase === 'load' || record.phase === 'resource') {
         if (
           typeof record.callId === 'string' &&
           typeof record.name === 'string' &&
@@ -174,7 +257,17 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         lastAssistantSources = sources;
         attach(event.data.message.id, sources);
         for (const block of event.data.message.content)
-          if (block.type === 'tool-call') byCall.set(block.id, sources);
+          if (block.type === 'tool-call') {
+            byCall.set(block.id, sources);
+            if (block.name === 'ask_user_question')
+              questions.set(
+                block.id,
+                mergeSources([questions.get(block.id) ?? noSources, sources]),
+              );
+            if (isSkillResourceCall(block.name, block.arguments))
+              resourceCalls.add(block.id);
+            else resourceCalls.delete(block.id);
+          }
         break;
       }
       case 'tool/result': {
@@ -199,21 +292,33 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           attach(message.id, previous.sources);
           break;
         }
-        const name = !message.isError && readManagedName(message);
         const load = loads.get(message.toolCallId);
         loads.delete(message.toolCallId);
+        const resource =
+          resourceCalls.delete(message.toolCallId) &&
+          !(
+            message.content.length === 1 &&
+            message.content[0]?.type === 'text' &&
+            message.content[0].text === '{"kind":"skill-resource-stale"}'
+          );
+        const name =
+          !message.isError &&
+          (resource && load?.phase === 'resource'
+            ? load.name
+            : readManagedName(message));
         const revision =
           name &&
           load?.name === name &&
           load.digest === skillContentDigest(message.content) &&
           load.revision;
-        const own = name
-          ? [
-              revision
-                ? skillHistorySource(name, revision, 'model')
-                : unknownSource,
-            ]
-          : noSources;
+        const own =
+          name || (resource && !message.isError)
+            ? [
+                name && revision
+                  ? skillHistorySource(name, revision, 'model')
+                  : unknownSource,
+              ]
+            : noSources;
         const sources = mergeSources([
           byCall.get(message.toolCallId) ?? fallback(),
           own,
@@ -230,6 +335,15 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         const message = event.data;
         const source = message.source;
         switch (source.kind) {
+          case 'skill-catalog': {
+            const catalog = catalogOf(message);
+            if (catalog)
+              attach(
+                message.id,
+                catalog.pins.filter((source) => source !== null),
+              );
+            break;
+          }
           case 'skill-invocation': {
             const name = readManagedName(message);
             if (!name) break;
@@ -253,7 +367,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             break;
           case 'user-question-reply':
             // The answer packet also contains the model's original questions.
-            attach(message.id, byCall.get(source.callId) ?? fallback());
+            attach(message.id, questions.get(source.callId) ?? fallback());
             break;
           case 'repeat-tool-reminder':
             // The native detailed notice quotes the repeated arguments.
@@ -266,19 +380,21 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       }
     }
   }
-  return { byMessage, byCall, inherited, assistant, compaction };
+  return { byMessage, questions, inherited, assistant, compaction };
 }
 
 function messageSources(
   message: Message,
   history: ReturnType<typeof readSkillHistory>,
 ): readonly string[] {
+  const catalog = catalogOf(message);
+  if (catalog) return catalog.pins.filter((pin) => pin !== null);
   const recorded = message.id && history.byMessage.get(message.id);
   if (recorded) return recorded;
   const source =
     message.role === 'user' && 'source' in message ? message.source : undefined;
   if (source?.kind === 'user-question-reply')
-    return history.byCall.get(source.callId) ?? [...history.inherited];
+    return history.questions.get(source.callId) ?? [...history.inherited];
   if (
     source?.kind === 'repeat-tool-reminder' ||
     source?.kind === 'compact-checkpoint'
@@ -301,34 +417,62 @@ export function projectSkillHistory(
   const sourcesFor = (message: Message) => messageSources(message, history);
   const visible = (message: Message) =>
     sourcesFor(message).every((source) => allowed.has(source));
-  const forbiddenCalls = new Set<string>();
+  // A provider can reuse a call ID on a later assistant message. Pair each
+  // result with its preceding occurrence before dropping either side.
+  type Pair = { blocked: boolean };
+  const pending = new Map<string, Pair>();
+  const calls = new Map<Message, Map<string, Pair>>();
+  const results = new Map<Message, Pair>();
   for (const message of request.messages) {
-    if (visible(message)) continue;
-    if (message.role === 'tool') forbiddenCalls.add(message.toolCallId);
-    if (message.role === 'assistant')
-      for (const block of message.content)
-        if (block.type === 'tool-call') forbiddenCalls.add(block.id);
+    if (message.role === 'assistant') {
+      const current = new Map<string, Pair>();
+      for (const block of message.content) {
+        if (block.type !== 'tool-call') continue;
+        const pair = { blocked: !visible(message) };
+        current.set(block.id, pair);
+        pending.set(block.id, pair);
+      }
+      if (current.size) calls.set(message, current);
+    } else if (message.role === 'tool') {
+      const pair = pending.get(message.toolCallId);
+      if (!pair) continue;
+      pair.blocked ||= !visible(message);
+      results.set(message, pair);
+      pending.delete(message.toolCallId);
+    }
   }
   const sources = new Set<string>();
   const messages: Message[] = [];
   let projected = false;
   for (const message of request.messages) {
-    if (
-      !visible(message) ||
-      (message.role === 'tool' && forbiddenCalls.has(message.toolCallId))
-    ) {
+    const catalog = catalogOf(message);
+    if (catalog) {
+      const safe = trimCatalog(catalog, allowed);
+      if (safe !== message) projected = true;
+      if (safe) {
+        messages.push(safe);
+        for (const pin of catalog.pins)
+          if (pin && allowed.has(pin)) sources.add(pin);
+      }
+      continue;
+    }
+    if (!visible(message) || results.get(message)?.blocked) {
       projected = true;
       continue;
     }
     if (
       message.role === 'assistant' &&
       message.content.some(
-        (block) => block.type === 'tool-call' && forbiddenCalls.has(block.id),
+        (block) =>
+          block.type === 'tool-call' &&
+          calls.get(message)?.get(block.id)?.blocked,
       )
     ) {
       projected = true;
       const content = message.content.filter(
-        (block) => block.type !== 'tool-call' || !forbiddenCalls.has(block.id),
+        (block) =>
+          block.type !== 'tool-call' ||
+          !calls.get(message)?.get(block.id)?.blocked,
       );
       if (!content.length) continue;
       messages.push({ ...message, content });

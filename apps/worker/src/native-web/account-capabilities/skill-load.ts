@@ -144,10 +144,13 @@ export function installSkillLoadGuard(
       const history = readSkillHistory(events);
       const allowed = new Set<string>();
       const principal = ctx.get('allricePrincipal')?.skills;
-      const live =
+      const needsProof =
         request.purpose !== 'session-title' &&
-        agent &&
-        needsLiveSkillProof(request, history)
+        needsLiveSkillProof(request, history);
+      if (needsProof && (!agent || !principal))
+        throw Error('暂时无法核对技能授权，请稍后继续对话。');
+      const live =
+        needsProof && agent
           ? await principal?.readCurrent(agent, signal)
           : undefined;
       signal.throwIfAborted();

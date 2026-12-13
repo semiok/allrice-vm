@@ -3563,6 +3563,11 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
       cursor: 2,
     });
     expect(nextStep).toHaveLength(1);
+    expect(nextStep[0]).toMatchObject({
+      source: {
+        principal: { scopeId: scope1, steerTargetMessageId: rootOccurrence.id },
+      },
+    });
     expect(nextTurn).toHaveLength(0);
 
     // 2. Abort-race fallback: agent.steer routes into nextTurn -> synchronously removed

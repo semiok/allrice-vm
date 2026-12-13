@@ -6,6 +6,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import {
   BUNDLED_SKILL_RANK,
+  isModelInvocable,
   type SkillProviderControl,
 } from '@deepseek-ai/dsh-skill';
 import {
@@ -137,6 +138,30 @@ function sourceScope(message: {
     return principal.scopeId;
 }
 
+function nativeCatalog(source: unknown) {
+  if (!source || typeof source !== 'object') return;
+  const entry = source as {
+    kind?: unknown;
+    form?: unknown;
+    entries?: { name: string; description: string }[];
+    allriceCatalogRevisions?: unknown;
+  };
+  if (
+    entry.kind === 'skill-catalog' &&
+    entry.form === 'catalog' &&
+    Array.isArray(entry.entries) &&
+    entry.entries.every(
+      (skill) =>
+        typeof skill?.name === 'string' &&
+        typeof skill.description === 'string',
+    )
+  )
+    return {
+      entries: entry.entries,
+      stamped: Array.isArray(entry.allriceCatalogRevisions),
+    };
+}
+
 /** Preserve the initiating native peer across a queued turn. Never borrow a
  * scope from another login merely because it is available in this process. */
 export function installPrincipalSkillProvider(
@@ -152,11 +177,12 @@ export function installPrincipalSkillProvider(
         catalog?: {
           entries: readonly PrincipalSkillSummary[];
           changed: AbortSignal;
+          cwd?: string;
         };
       }
     | undefined
   >();
-  const turns = new WeakMap<Agent, { turn: number; scope: Scope }>();
+  const turns = new WeakMap<Agent, { turn: number; scope?: Scope }>();
   const completedLoads = new WeakMap<
     ToolExecution,
     LoadedSkill & { name: string }
@@ -221,12 +247,12 @@ export function installPrincipalSkillProvider(
         registry = control;
         return {
           name: 'allrice-capabilities',
-          async list({ signal }) {
+          async list({ cwd, signal }) {
             const claim = current.getStore();
             const changed = claim?.scope.skills.revisionSignal();
             const result = await read({ kind: 'list' }, signal);
             if (claim && changed && result?.kind === 'catalog')
-              claim.catalog = { entries: result.entries, changed };
+              claim.catalog = { entries: result.entries, changed, cwd };
             // The native model catalog updates only for a complete observation.
             // A successful Worker reply is complete within this discovery turn.
             return {
@@ -290,48 +316,178 @@ export function installPrincipalSkillProvider(
       'agent/pre-step',
       async ({ agent, messages, turn, signal }, next) => {
         if (turns.get(agent)?.turn !== turn) turns.delete(agent);
-        if (messages.length) {
-          const inputs = messages.filter(
-            ({ source }) => source.kind === 'user',
+        const inputs = messages.filter(({ source }) => source.kind === 'user');
+        if (inputs.length) {
+          const existing = turns.get(agent)?.scope;
+          const root =
+            existing?.issue.access === 'execute' && existing.issue.root;
+          const events = agent.session.snapshotEvents();
+          const boundary = events.findLast(
+            (event) => event.type === 'turn/start',
           );
-          const id = inputs[0] && sourceScope(inputs[0]);
-          const scope =
-            id && inputs.every((message) => sourceScope(message) === id)
-              ? bound(scopes.get(id))
-              : undefined;
-          if (scope) turns.set(agent, { scope, turn });
-          else if (inputs.length) turns.delete(agent);
+          const currentInputs = new Map(
+            events
+              .slice((boundary?.seq ?? -1) + 1)
+              .flatMap((event) =>
+                event.type === 'user/message'
+                  ? [[event.data.id, event.data] as const]
+                  : [],
+              ),
+          );
+          const authorized = inputs.map((message) => {
+            const scopeId = sourceScope(message);
+            const scope = scopeId ? bound(scopes.get(scopeId)) : undefined;
+            if (scope) return scope;
+            const source = message.source;
+            const principal =
+              'principal' in source ? source.principal : undefined;
+            const targetId =
+              principal &&
+              typeof principal === 'object' &&
+              'steerTargetMessageId' in principal &&
+              principal.steerTargetMessageId;
+            const original =
+              typeof targetId === 'string'
+                ? currentInputs.get(targetId as typeof message.id)
+                : undefined;
+            if (
+              scopeId &&
+              original &&
+              existing &&
+              root &&
+              root.nativeSessionId === agent.id &&
+              boundary?.data.turn === turn &&
+              sourceScope(original) === existing.issue.scopeId
+            )
+              return bound(existing);
+          });
+          const scope = authorized[0];
+          turns.set(agent, {
+            turn,
+            scope:
+              scope && authorized.every((item) => item === scope)
+                ? scope
+                : undefined,
+          });
         }
         const claimed = turns.get(agent);
         const loads = new Map<string, LoadedSkill>();
-        const decision = await run(
+        return run(
           claimed?.turn === turn ? claimed.scope : undefined,
           signal,
-          next,
+          async () => {
+            const decision = await next();
+            if (decision.kind === 'reject') return decision;
+            const catalogInput = decision.messages.some((message) =>
+              nativeCatalog(message.source),
+            );
+            const snapshots = catalogInput
+              ? []
+              : agent.session.snapshotEvents();
+            const last = catalogInput
+              ? undefined
+              : agent.session.surface.nodes
+                  .map((seq) => snapshots[seq])
+                  .findLast(
+                    (event) =>
+                      event?.type === 'user/message' &&
+                      nativeCatalog(event.data.source),
+                  );
+            const legacy =
+              last?.type === 'user/message'
+                ? nativeCatalog(last.data.source)
+                : undefined;
+            const managed = current.getStore()?.catalog;
+            const view =
+              (catalogInput || (legacy && !legacy.stamped)) && managed
+                ? await target.skills.snapshot({
+                    cwd: managed.cwd,
+                    scope: agent,
+                    signal,
+                  })
+                : undefined;
+            if (catalogInput && (!view?.complete || managed?.changed.aborted))
+              throw Error('暂时无法核对技能授权，请稍后继续对话。');
+            const winners = new Map(
+              view?.skills
+                .filter(isModelInvocable)
+                .map((skill) => [skill.name, skill]) ?? [],
+            );
+            const matched = new Map(
+              managed?.entries.map((entry) => [entry.name, entry.revision]),
+            );
+            let messages = decision.messages;
+            if (
+              last?.type === 'user/message' &&
+              legacy &&
+              !legacy.stamped &&
+              view?.complete &&
+              !managed?.changed.aborted &&
+              legacy.entries.length === winners.size &&
+              legacy.entries.every(({ name, description }) => {
+                // The native catalog normalizes whitespace and caps descriptions at 500 characters.
+                const current = winners
+                  .get(name)
+                  ?.description.replaceAll(/\s+/gu, ' ')
+                  .trim();
+                return (
+                  current !== undefined &&
+                  description ===
+                    (current.length <= 500
+                      ? current
+                      : current.slice(0, 497) + '...')
+                );
+              })
+            )
+              messages = [
+                ...messages,
+                { ...last.data, id: randomUUID() as typeof last.data.id },
+              ];
+            return {
+              ...decision,
+              messages: messages.map((message) => {
+                const fact = message.source;
+                const catalog = nativeCatalog(fact);
+                if (catalog && view?.complete)
+                  return {
+                    ...message,
+                    source: {
+                      ...fact,
+                      allriceCatalogRevisions: catalog.entries.map(
+                        ({ name }) => {
+                          const winner = winners.get(name);
+                          if (!winner) return '';
+                          if (winner.provider !== source.provider) return null;
+                          return managed?.changed.aborted === false
+                            ? (matched.get(name) ?? '')
+                            : '';
+                        },
+                      ),
+                    },
+                  };
+                if (
+                  fact.kind !== 'skill-invocation' ||
+                  !('name' in fact) ||
+                  typeof fact.name !== 'string'
+                )
+                  return message;
+                const loaded = loads.get(fact.name);
+                return loaded
+                  ? {
+                      ...message,
+                      source: {
+                        ...fact,
+                        allriceSkillRevision: loaded.revision,
+                      },
+                    }
+                  : message;
+              }),
+            };
+          },
           false,
           agent,
           loads,
         );
-        if (decision.kind === 'reject' || !loads.size) return decision;
-        return {
-          ...decision,
-          messages: decision.messages.map((message) => {
-            const fact = message.source;
-            if (
-              fact.kind !== 'skill-invocation' ||
-              !('name' in fact) ||
-              typeof fact.name !== 'string'
-            )
-              return message;
-            const loaded = loads.get(fact.name);
-            return loaded
-              ? {
-                  ...message,
-                  source: { ...fact, allriceSkillRevision: loaded.revision },
-                }
-              : message;
-          }),
-        };
       },
       { prepend: true },
     );
