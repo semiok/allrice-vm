@@ -54,6 +54,7 @@ import {
   accountNavigationClaimPrefix,
   accountNavigationReceiptPrefix,
   accountNavigationReleasePrefix,
+  accountPublicationClaimMaxMs,
   accountPublicationClaimPrefix,
   accountPublicationHeader,
   accountPublicationKindHeader,
@@ -151,8 +152,11 @@ type CapturedPublication = {
 const publicationCapture = new AsyncLocalStorage<CapturedPublication>();
 type FrameClaim = (signal: AbortSignal) => Promise<{
   deadline: number;
+  observedMs: number;
+  validForMs: number;
   frame: string;
 }>;
+class FollowPublicationUnavailable extends DEntryNativeUnavailable {}
 const navigationPublicationMs = 750;
 
 /** Comes from the carrier that the document verified, never a lookup of
@@ -627,6 +631,7 @@ export interface DEntryAccountDocument {
       sources: DEntryAccountPublicationSource[],
       caller: AbortSignal,
       claim: FrameClaim,
+      streamId: string,
     ): Promise<void>;
     sendPinnedDelegation?(
       sources: DEntryAccountPublicationSource[],
@@ -638,7 +643,7 @@ export interface DEntryAccountDocument {
           DEntryAccountPublication['delegationTeam']
         >;
       },
-      streamId?: string,
+      streamId: string,
     ): Promise<void>;
     readonly publication?: true;
     publish(
@@ -2678,6 +2683,11 @@ export function createDEntryAccountWorkbenchHandlers(
     using signalLink = createLinkedAbortSignal([service, stop.signal]);
     const signal = signalLink.signal;
     const connection: { peer?: WebSocket } = {};
+    let firstCloseCause: string | undefined;
+    function closeMux(cause: string, status: number, revoked?: AbortSignal) {
+      firstCloseCause ??= cause;
+      if (connection.peer) closePeer(connection.peer, status, revoked);
+    }
     let document: DEntryAccountDocument | undefined;
     let admission: Awaited<ReturnType<typeof enter>> | undefined;
     try {
@@ -2734,6 +2744,7 @@ export function createDEntryAccountWorkbenchHandlers(
       document = admission.document;
       if (scope.workspaceId !== document.scope.workspaceId) throw denied();
       using carrier = document.registerBrowserCarrier?.(() => {
+        firstCloseCause ??= 'carrier-retired';
         const { peer } = connection;
         if (peer?.readyState === WebSocket.OPEN) peer.close(1012);
         stop.abort(new PersonVmError('LEASE_CONFLICT'));
@@ -2793,13 +2804,29 @@ export function createDEntryAccountWorkbenchHandlers(
           reject(error);
         }
       });
+      const connectionRef = createHash('sha256')
+        .update(publicationPeer ?? randomUUID())
+        .digest('hex')
+        .slice(0, 16);
+      ws.once('close', (code) => {
+        if (code === 1000 && !firstCloseCause) return;
+        console.info('[d-entry] account mux closed', {
+          hop: 'worker',
+          connectionRef,
+          code,
+          cause: firstCloseCause ?? 'peer-close',
+        });
+      });
       const onRevoke = () =>
-        closePeer(
-          ws,
+        closeMux(
+          'owner-revoked',
           muxFailureStatus(admitted.revoked.reason),
           admitted.revoked,
         );
-      const onStop = () => ws.terminate();
+      const onStop = () => {
+        firstCloseCause ??= 'service-stop';
+        ws.terminate();
+      };
       const stream = on(ws, 'message', {
         signal: active,
         close: ['close'],
@@ -2833,7 +2860,11 @@ export function createDEntryAccountWorkbenchHandlers(
           if (projectionFailure && projectionFailure.error === error)
             throw error;
           if (!caller.aborted && !active.aborted) {
-            closePeer(ws, muxFailureStatus(error), admitted.revoked);
+            closeMux(
+              'authority-check',
+              muxFailureStatus(error),
+              admitted.revoked,
+            );
             stop.abort(error);
           }
           throw error;
@@ -2885,7 +2916,7 @@ export function createDEntryAccountWorkbenchHandlers(
             // An uncertain read cannot renew presence. Leave recovery of the
             // native connection to its existing owner.
             if (status === 401 || status === 404) {
-              closePeer(ws, status, admitted.revoked);
+              closeMux('browser-presence', status, admitted.revoked);
               stop.abort(error);
             }
           })
@@ -2965,13 +2996,14 @@ export function createDEntryAccountWorkbenchHandlers(
         accept();
       };
       async function claimFrame(delivery: AbortSignal, claim: FrameClaim) {
-        if (pendingClaims.size >= 32) throw unavailable();
+        if (pendingClaims.size >= 32)
+          throw new FollowPublicationUnavailable('follow-claim-capacity');
         const id = randomUUID();
         const ready = new Promise<void>((resolve) => {
           pendingClaims.set(id, resolve);
         });
         using budget = createLinkedAbortSignal([delivery], {
-          timeoutMs: 2_000,
+          timeoutMs: accountPublicationClaimMaxMs,
         });
         const checking = budget.signal;
         try {
@@ -2989,9 +3021,19 @@ export function createDEntryAccountWorkbenchHandlers(
             ]),
             checking,
           );
-          const held = await claim(checking);
+          const held = await waitForDEntryAccountRead(
+            claim(checking),
+            checking,
+          ).catch(() => {
+            delivery.throwIfAborted();
+            throw new FollowPublicationUnavailable('follow-guest-claim');
+          });
           checking.throwIfAborted();
           return { id, ...held };
+        } catch (error) {
+          if (checking.aborted && !delivery.aborted)
+            throw new FollowPublicationUnavailable('follow-claim-timeout');
+          throw error;
         } finally {
           pendingClaims.delete(id);
         }
@@ -3052,12 +3094,17 @@ export function createDEntryAccountWorkbenchHandlers(
             )
               throw unavailable();
             if (pin) {
-              const remainingMs = Math.floor(pin.deadline - performance.now());
-              if (!Number.isSafeInteger(remainingMs) || remainingMs <= 0)
-                throw new DEntryNativeUnavailable(
-                  'account-publication-pin-expired',
-                );
-              const receipt = JSON.stringify({ id: pin.id, remainingMs });
+              if (performance.now() >= pin.deadline)
+                throw new FollowPublicationUnavailable('follow-pin-expired');
+              // Web starts its clock when it acknowledges the offer, before
+              // the Guest starts its hold. Send the Guest's original receipt
+              // duration so Web does not deduct the same transit time twice.
+              const receipt = JSON.stringify({
+                id: pin.id,
+                observedMs: pin.observedMs,
+                remainingMs: pin.validForMs,
+                streamId,
+              });
               sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');
             } else sent = send(wrapped);
             void sent.catch(() => {});
@@ -3077,7 +3124,10 @@ export function createDEntryAccountWorkbenchHandlers(
             Boolean(streamId) &&
             sent === undefined &&
             (error instanceof DEntryAccountPublicationSourceDenied ||
-              error instanceof DEntryA2WriteFrozenError);
+              error instanceof DEntryA2WriteFrozenError ||
+              error instanceof FollowPublicationUnavailable ||
+              (typeof frame === 'function' &&
+                error instanceof DEntryAccountHostLeaseBusy));
           // A rejected or uncertain send terminates this delivery unless a
           // single isolated stream lost only its own source before any bytes
           // were written to the shared account socket.
@@ -3086,7 +3136,7 @@ export function createDEntryAccountWorkbenchHandlers(
             !delivery.aborted &&
             ws.readyState === WebSocket.OPEN
           ) {
-            closePeer(ws, muxFailureStatus(error), admitted.revoked);
+            closeMux('publication', muxFailureStatus(error), admitted.revoked);
             stop.abort(error);
           }
           throw error;
@@ -3096,9 +3146,10 @@ export function createDEntryAccountWorkbenchHandlers(
         sources: DEntryAccountPublicationSource[],
         caller: AbortSignal,
         claim: FrameClaim,
+        streamId: string,
       ) {
         using delivery = createLinkedAbortSignal([active, caller]);
-        await publishFrame(claim, delivery.signal, sources);
+        await publishFrame(claim, delivery.signal, sources, streamId);
       }
       async function sendBatch(
         frames: readonly string[],
@@ -3125,7 +3176,7 @@ export function createDEntryAccountWorkbenchHandlers(
             DEntryAccountPublication['delegationTeam']
           >;
         },
-        streamId?: string,
+        streamId: string,
       ) {
         using delivery = createLinkedAbortSignal([active, caller]);
         await publishFrame(
@@ -3147,7 +3198,11 @@ export function createDEntryAccountWorkbenchHandlers(
                   .catch((cause: unknown) => cause)
               : error;
             if (!active.aborted && ws.readyState === WebSocket.OPEN) {
-              closePeer(ws, muxFailureStatus(failure), admitted.revoked);
+              closeMux(
+                'directory',
+                muxFailureStatus(failure),
+                admitted.revoked,
+              );
               stop.abort(failure);
             }
             throw failure;
@@ -3255,7 +3310,7 @@ export function createDEntryAccountWorkbenchHandlers(
               status +
               ' Account Workbench\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
           );
-      } else closePeer(peer, muxFailureStatus(error), document?.revoked);
+      } else closeMux('mux', muxFailureStatus(error), document?.revoked);
     } finally {
       // An in-flight select can still observe this peer after mux exits.
       stop.abort();

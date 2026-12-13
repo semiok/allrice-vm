@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest';
 import { adoptedMemoryMessage } from './allrice-jsonrpc-implementation.mjs';
+import { observeOriginalRequest } from './allrice-native-web-owner.mjs';
 const start = { type: 'turn/start' };
 const step = { type: 'step/start' };
 const text = (id, seq, kind = 'user', value = '周报先列风险') => ({
@@ -83,4 +84,100 @@ it('does not accept a forged user, file, prior or simultaneous external source, 
       ),
     ).toBeUndefined();
   }
+});
+
+const nativeOrigin = { delegated: false, prompts: [{ messageId: 'first' }] };
+function nativeMemoryAttempt(extra, origin = nativeOrigin) {
+  const events = [start, step, human, ...extra].map((event, seq) => ({
+    ...event,
+    seq,
+  }));
+  events[0].data = { turn: 1 };
+  return observeOriginalRequest(
+    { events, inheritedEventCount: 0 },
+    events.length - 1,
+    1,
+    origin,
+  );
+}
+
+it('retains a single adopted human alongside stock first-step advisories', () => {
+  const advisory = (source) => ({
+    ...text('advisory', 0),
+    data: { ...text('advisory', 0).data, source },
+  });
+  expect(
+    nativeMemoryAttempt([
+      advisory({
+        kind: 'skill-catalog',
+        form: 'catalog',
+        entries: [{ name: 'unit', description: 'Fixture' }],
+      }),
+      advisory({
+        kind: 'model-selection',
+        form: 'notice',
+        summary: 'Selected model',
+      }),
+      advisory({
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: 'Tool reminder',
+      }),
+    ]),
+  ).toMatchObject({ firstMemoryAttempt: true, memoryWriteEligible: true });
+
+  for (const event of [
+    advisory({
+      kind: 'skill-catalog',
+      form: 'catalog',
+      entries: [{ name: 'unit' }],
+    }),
+    {
+      ...advisory({ kind: 'compact-checkpoint', compactionId: 'fixture' }),
+      surfaceOp: { op: 'replace' },
+      sourceEventSeqs: [0, 1, 2],
+    },
+    advisory({ kind: 'runtime-context', allriceSessionReference: 'other' }),
+    advisory({ kind: 'time-context', sensitive: true }),
+    {
+      ...advisory({ kind: 'time-context' }),
+      data: {
+        source: { kind: 'time-context' },
+        content: [{ type: 'image' }],
+      },
+    },
+    text('attachment', 0, 'runtime-context', '[allrice-file:v1:fixture]'),
+  ])
+    expect(nativeMemoryAttempt([event]).memoryWriteEligible).toBe(false);
+  expect(
+    nativeMemoryAttempt([], { ...nativeOrigin, delegated: true }).human,
+  ).toBeNull();
+});
+
+it('gates later attempts on the actual journaled result and its call lineage', () => {
+  const call = {
+    type: 'tool/call',
+    data: { turn: 1, step: 1, callId: 'external', name: 'web_search' },
+  };
+  const result = {
+    type: 'tool/result',
+    sourceEventSeqs: [3],
+    data: { turn: 1, step: 1, message: { toolCallId: 'external' } },
+  };
+  expect(nativeMemoryAttempt([call]).memoryWriteEligible).toBe(true);
+  expect(
+    nativeMemoryAttempt([call, result, end, step]).memoryWriteEligible,
+  ).toBe(false);
+  expect(
+    nativeMemoryAttempt([
+      { ...call, data: { ...call.data, name: 'mcp__allrice__memory_read' } },
+      result,
+      end,
+      step,
+    ]).memoryWriteEligible,
+  ).toBe(true);
+  expect(
+    nativeMemoryAttempt([{ ...result, sourceEventSeqs: [2] }])
+      .memoryWriteEligible,
+  ).toBe(false);
 });

@@ -2697,7 +2697,7 @@ it.each(['session/page', 'session/attachment'] as const)(
   },
 );
 
-it('publishes Team follow frames via sendPinnedDelegation without wire streamId and isolates single-stream denials', async () => {
+it('binds follow pins to their streams and isolates source denial, failed claims and expired holds', async () => {
   const f = await fixture({ onTestFinished });
   const owner = {
     host: {
@@ -2826,7 +2826,9 @@ it('publishes Team follow frames via sendPinnedDelegation without wire streamId 
     async () => ({
       frame:
         '{"type":"item","streamId":"team-follow","value":{"type":"snapshot"}}',
-      deadline: performance.now() + 5_000,
+      deadline: performance.now() + 750,
+      observedMs: 420,
+      validForMs: 750,
     }),
     { delegation: 'team-with-grant', delegationTeam },
     'team-follow',
@@ -2842,7 +2844,12 @@ it('publishes Team follow frames via sendPinnedDelegation without wire streamId 
     },
     frame:
       '{"type":"item","streamId":"team-follow","value":{"type":"snapshot"}}',
-    pin: { id: expect.any(String), remainingMs: expect.any(Number) },
+    pin: {
+      id: expect.any(String),
+      streamId: 'team-follow',
+      observedMs: 420,
+      remainingMs: 750,
+    },
   });
   // Single-frame publication envelope must NOT include streamId (Web edge rejects it).
   expect(delivered.streamId).toBeUndefined();
@@ -2856,12 +2863,53 @@ it('publishes Team follow frames via sendPinnedDelegation without wire streamId 
       async () => ({
         frame:
           '{"type":"item","streamId":"team-follow","value":{"type":"event"}}',
-        deadline: performance.now() + 5_000,
+        deadline: performance.now() + 750,
+        observedMs: 0,
+        validForMs: 750,
       }),
       { delegation: 'team-with-grant', delegationTeam },
       'team-follow',
     ),
   ).rejects.toBeInstanceOf(DEntryA2WriteFrozenError);
+  await expect(
+    capturedSocket!.sendPinned!(
+      [leadSource],
+      new AbortController().signal,
+      async () => {
+        throw Error('Guest claim ended');
+      },
+      'failed-claim',
+    ),
+  ).rejects.toMatchObject({ graphRule: 'follow-guest-claim' });
+  await expect(
+    capturedSocket!.sendPinned!(
+      [leadSource],
+      new AbortController().signal,
+      async () => ({
+        frame: '{"type":"item","streamId":"expired-claim","value":"private"}',
+        deadline: performance.now() - 1,
+        observedMs: 0,
+        validForMs: 750,
+      }),
+      'expired-claim',
+    ),
+  ).rejects.toMatchObject({ graphRule: 'follow-pin-expired' });
+  await capturedSocket!.sendPinned!(
+    [leadSource],
+    new AbortController().signal,
+    async () => ({
+      frame: '{"type":"item","streamId":"unrelated","value":"available"}',
+      deadline: performance.now() + 750,
+      observedMs: 0,
+      validForMs: 750,
+    }),
+    'unrelated',
+  );
+  await vi.waitFor(() => expect(received).toHaveLength(baseCount + 2));
+  expect(JSON.parse(received.at(-1)!)).toMatchObject({
+    pin: { streamId: 'unrelated' },
+  });
+  expect(received.join()).not.toContain('expired-claim');
   expect(ws.readyState).toBe(WebSocket.OPEN);
   ws.close();
 });

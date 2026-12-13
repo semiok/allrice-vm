@@ -221,6 +221,11 @@ type Snapshot = {
   rootContextRef: string;
   pins: MemoryIndexPin[];
   invalid: Set<number>;
+  /** Issued only by the native owner path after verifying the adopted human. */
+  ownerMutation?: {
+    action: 'update' | 'forget';
+    pin: MemoryIndexPin;
+  };
 };
 export async function applyMemoryAction(
   tx: Tx,
@@ -242,7 +247,7 @@ export async function applyMemoryAction(
     check,
   );
   if (prior) return prior;
-  const { rootContextRef, pins, invalid } = await load();
+  const { rootContextRef, pins, invalid, ownerMutation } = await load();
   const receipt: Omit<Receipt, 'binding' | 'version' | 'actor'> = {
     action: action.action,
     kind: 'memory',
@@ -298,21 +303,33 @@ export async function applyMemoryAction(
     return row;
   }
   const old = target && cas(target);
+  const canMutateConfirmed =
+    old?.trust_level === 'user_confirmed' &&
+    ownerMutation?.action === action.action &&
+    target !== undefined &&
+    ownerMutation.pin.number === target.number &&
+    ownerMutation.pin.id === target.id &&
+    ownerMutation.pin.revision === target.revision &&
+    ownerMutation.pin.pairDigest === target.pairDigest;
   if (
     old &&
+    !canMutateConfirmed &&
     (old.trust_level !== 'derived' ||
       old.metadata?.memoryWriteVersion !== 3 ||
       old.last_verified_at !== null)
   )
     throw new EmployeeMemoryConflict();
-  if (
-    keep &&
-    old &&
-    (keep.id === old.id ||
-      cas(keep).memory_class !== old.memory_class ||
-      target!.pairDigest !== keep.pairDigest)
-  )
-    throw new EmployeeMemoryConflict();
+  if (keep && old) {
+    const survivor = cas(keep);
+    if (
+      survivor.id === old.id ||
+      survivor.memory_class !== old.memory_class ||
+      target!.pairDigest !== keep.pairDigest ||
+      (old.trust_level === 'user_confirmed' &&
+        survivor.trust_level !== 'user_confirmed')
+    )
+      throw new EmployeeMemoryConflict();
+  }
   if (pair && action.action !== 'forget') {
     const same = rows.find(
       (r) =>
@@ -326,6 +343,7 @@ export async function applyMemoryAction(
           r.archived_at ||
           (r.summary === pair.summary &&
             r.trust_level === 'user_confirmed' &&
+            !(canMutateConfirmed && r.id === old?.id) &&
             r.details !== pair.details),
       )
     )

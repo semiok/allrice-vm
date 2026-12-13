@@ -1,6 +1,7 @@
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
-import { randomBytes, randomUUID } from 'node:crypto';
+import console from 'node:console';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { addAbortListener, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
@@ -23,12 +24,14 @@ import {
   accountNavigationClaimPrefix,
   accountNavigationReceiptPrefix,
   accountNavigationReleasePrefix,
+  accountPublicationClaimMaxMs,
   accountPublicationClaimPrefix,
   accountPublicationKindHeader,
   accountPublicationPinMaxMs,
   accountPublicationPeerHeader,
   DataAccessError,
   DEntryA2WriteFrozenError,
+  DEntryAccountHostLeaseBusy,
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
   publishDEntryAccountOutput,
@@ -42,6 +45,7 @@ const accountRevocation = Buffer.from(
 const isAccountRevocation = (message, binary) =>
   !binary && Buffer.isBuffer(message) && message.equals(accountRevocation);
 const connectWorkerSocket = (url, options) => new WebSocket(url, options);
+class FollowPinExpired extends Error {}
 
 const navigationRelays = new Map();
 
@@ -403,6 +407,8 @@ export function createDEntryNativeGateway({
           // read as the Worker Upgrade, before the browser peer has opened.
           const accountDownlink = account ? messages(worker) : undefined;
           let accountCloseCode = 1000;
+          let firstCloseCause;
+          const noteClose = (cause) => (firstCloseCause ??= cause);
           const publicationStop = new AbortController();
           const publicationSignal = globalThis.AbortSignal.any([
             abort.signal,
@@ -420,7 +426,10 @@ export function createDEntryNativeGateway({
             worker.on('message', (message, binary) => {
               // Observe the trusted Worker notice even when an earlier
               // browser send is still backpressured.
-              if (isAccountRevocation(message, binary)) accountCloseCode = 4403;
+              if (isAccountRevocation(message, binary)) {
+                noteClose('worker-revoked');
+                accountCloseCode = 4403;
+              }
             });
           // An older Worker may accept the socket without implementing
           // reconnect. Only a positive response from the fixed Worker
@@ -434,6 +443,7 @@ export function createDEntryNativeGateway({
           });
           workerClosed = new Promise((resolve) =>
             worker.once('close', (code) => {
+              if (account && code !== 1000) noteClose('worker-close');
               if (
                 account &&
                 accountCloseCode !== 4403 &&
@@ -448,12 +458,13 @@ export function createDEntryNativeGateway({
           );
           const terminate = () => worker.terminate();
           abort.signal.addEventListener('abort', terminate, { once: true });
-          const loseWorker = (reason) => {
+          const loseWorker = (reason, cause = 'worker-error') => {
             if (
               account &&
               !abort.signal.aborted &&
               peer?.readyState === WebSocket.OPEN
             ) {
+              noteClose(cause);
               if (accountCloseCode === 1000) accountCloseCode = 1011;
               closingBrowserForWorkerFailure = true;
               peer.close(accountCloseCode);
@@ -518,6 +529,21 @@ export function createDEntryNativeGateway({
                 reject(error);
               }
             });
+            if (account) {
+              const connectionRef = createHash('sha256')
+                .update(publicationPeer ?? randomUUID())
+                .digest('hex')
+                .slice(0, 16);
+              peer.once('close', (code) => {
+                if (code === 1000 && !firstCloseCause) return;
+                console.info('[d-entry] account mux closed', {
+                  hop: 'web',
+                  connectionRef,
+                  code,
+                  cause: firstCloseCause ?? 'browser-close',
+                });
+              });
+            }
             peer.once('close', stop);
             peer.on('error', stop);
             if (brandMedia && publicationPeer && !abort.signal.aborted)
@@ -568,8 +594,10 @@ export function createDEntryNativeGateway({
                 for (const [ws, answered] of pongs) {
                   if (ws.readyState !== WebSocket.OPEN) continue;
                   if (!answered) {
-                    if (ws === worker && account) loseWorker();
+                    if (ws === worker && account)
+                      loseWorker(undefined, 'worker-pong-timeout');
                     else {
+                      if (account) noteClose('browser-pong-timeout');
                       ws.terminate();
                       stop();
                     }
@@ -593,6 +621,44 @@ export function createDEntryNativeGateway({
             // The Guest can only start its hold after Worker gets that claim.
             const followClaims = new Map();
             const deniedStreams = new Set();
+            async function failStream(streamId, proof, code, send) {
+              if (deniedStreams.size >= 256)
+                deniedStreams.delete(deniedStreams.values().next().value);
+              deniedStreams.add(streamId);
+              if (worker.readyState === WebSocket.OPEN)
+                worker.send(
+                  JSON.stringify({ type: 'cancel', streamId }),
+                  { binary: false },
+                  () => {},
+                );
+              // The terminal receipt contains no source bytes. It still
+              // requires the exact login, account and Host to be current.
+              const accountProof = { ...proof, sources: [] };
+              delete accountProof.delegation;
+              delete accountProof.delegationTeam;
+              let sent;
+              await publishSocket(accountProof, () => {
+                publicationSignal.throwIfAborted();
+                if (
+                  peer.readyState !== WebSocket.OPEN ||
+                  accountCloseCode !== 1000
+                )
+                  throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                sent = send(
+                  JSON.stringify({
+                    type: 'error',
+                    streamId,
+                    error: {
+                      code,
+                      message: 'ENTRY_ACTION_UNAVAILABLE',
+                      details: {},
+                    },
+                  }),
+                );
+                void sent.catch(() => {});
+              });
+              await sent;
+            }
             const forward = async (frames, to) => {
               for await (const [message, binary] of frames) {
                 // A typed account close retires the remaining downlink. Any
@@ -638,28 +704,24 @@ export function createDEntryNativeGateway({
                   const id = UuidSchema.parse(delivered.id);
                   if (
                     delivered.peer !== publicationPeer ||
-                    followClaims.size >= 32 ||
                     followClaims.has(id)
                   )
                     throw Error('D_ENTRY_PUBLICATION_CLAIM');
-                  followClaims.set(id, globalThis.performance.now());
+                  const now = globalThis.performance.now();
+                  // A cancelled Worker claim can leave an offer without any
+                  // frame. Once its window closes, it can never be published.
+                  for (const [pending, started] of followClaims) {
+                    if (
+                      now - started <
+                      accountPublicationClaimMaxMs + accountPublicationPinMaxMs
+                    )
+                      break;
+                    followClaims.delete(pending);
+                  }
+                  if (followClaims.size >= 32) continue;
+                  followClaims.set(id, now);
                   worker.ping(accountPublicationClaimPrefix + id);
                   continue;
-                }
-                let deadline = Infinity;
-                if (delivered.pin !== undefined) {
-                  const id = UuidSchema.parse(delivered.pin.id);
-                  const started = followClaims.get(id);
-                  followClaims.delete(id);
-                  const { remainingMs } = delivered.pin;
-                  if (
-                    started === undefined ||
-                    !Number.isSafeInteger(remainingMs) ||
-                    remainingMs <= 0 ||
-                    remainingMs > accountPublicationPinMaxMs
-                  )
-                    throw Error('D_ENTRY_PUBLICATION_PIN');
-                  deadline = started + remainingMs;
                 }
                 const proof = DEntryAccountPublicationSchema.parse(
                   delivered.proof,
@@ -705,6 +767,45 @@ export function createDEntryNativeGateway({
                       : String(proof.portalExpiresAt))
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                let deadline = Infinity;
+                let pinnedStreamId;
+                if (delivered.pin !== undefined) {
+                  const id = UuidSchema.parse(delivered.pin.id);
+                  const started = followClaims.get(id);
+                  followClaims.delete(id);
+                  const {
+                    observedMs = 0,
+                    remainingMs,
+                    streamId: boundStream,
+                  } = delivered.pin;
+                  if (
+                    !Number.isSafeInteger(observedMs) ||
+                    observedMs < 0 ||
+                    observedMs > accountPublicationClaimMaxMs ||
+                    !Number.isSafeInteger(remainingMs) ||
+                    remainingMs <= 0 ||
+                    remainingMs > accountPublicationPinMaxMs
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_PIN');
+                  if (boundStream !== undefined) {
+                    const item = JSON.parse(singleFrame);
+                    if (
+                      typeof boundStream !== 'string' ||
+                      !boundStream.length ||
+                      boundStream.length > 256 ||
+                      item?.type !== 'item' ||
+                      item.streamId !== boundStream
+                    )
+                      throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                    pinnedStreamId = boundStream;
+                  }
+                  if (started === undefined && !pinnedStreamId)
+                    throw Error('D_ENTRY_PUBLICATION_PIN');
+                  deadline =
+                    started === undefined
+                      ? 0
+                      : started + observedMs + remainingMs;
+                }
                 const isDeniedFrame = (raw) => {
                   if (deniedStreams.size === 0) return false;
                   try {
@@ -732,8 +833,7 @@ export function createDEntryNativeGateway({
                       abort.signal.throwIfAborted();
                       if (
                         peer.readyState !== WebSocket.OPEN ||
-                        accountCloseCode !== 1000 ||
-                        globalThis.performance.now() >= deadline
+                        accountCloseCode !== 1000
                       )
                         throw Error('D_ENTRY_PUBLICATION_CLOSED');
                       if (batchFrames.length === 1) {
@@ -756,46 +856,12 @@ export function createDEntryNativeGateway({
                       (error instanceof DEntryAccountPublicationSourceDenied ||
                         error instanceof DEntryA2WriteFrozenError)
                     ) {
-                      if (deniedStreams.has(streamId))
-                        deniedStreams.delete(streamId);
-                      else if (deniedStreams.size >= 256) {
-                        const oldest = deniedStreams.values().next().value;
-                        if (oldest !== undefined) deniedStreams.delete(oldest);
-                      }
-                      deniedStreams.add(streamId);
-                      if (worker.readyState === WebSocket.OPEN)
-                        worker.send(
-                          JSON.stringify({ type: 'cancel', streamId }),
-                          { binary: false },
-                          () => {},
-                        );
-                      const errorFrame = JSON.stringify({
-                        type: 'error',
+                      await failStream(
                         streamId,
-                        error: {
-                          code: 'gateway/forbidden',
-                          message: 'ENTRY_ACTION_UNAVAILABLE',
-                          details: {},
-                        },
-                      });
-                      let denialSent;
-                      await publish(
-                        { ...proof, sources: [] },
-                        token,
-                        abort.signal,
-                        () => {
-                          abort.signal.throwIfAborted();
-                          if (
-                            peer.readyState !== WebSocket.OPEN ||
-                            accountCloseCode !== 1000 ||
-                            globalThis.performance.now() >= deadline
-                          )
-                            throw Error('D_ENTRY_PUBLICATION_CLOSED');
-                          denialSent = send(errorFrame);
-                          void denialSent.catch(() => {});
-                        },
+                        proof,
+                        'gateway/forbidden',
+                        send,
                       );
-                      await denialSent;
                       continue;
                     }
                     throw error;
@@ -809,16 +875,42 @@ export function createDEntryNativeGateway({
                   abort.signal.throwIfAborted();
                   if (
                     peer.readyState !== WebSocket.OPEN ||
-                    accountCloseCode !== 1000 ||
-                    globalThis.performance.now() >= deadline
+                    accountCloseCode !== 1000
                   )
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                  if (globalThis.performance.now() >= deadline)
+                    throw new FollowPinExpired();
                   sent = send(delivered.frame);
                   void sent.catch(() => {});
                 };
-                if (delivered.pin !== undefined)
-                  await publish(proof, token, abort.signal, enqueue);
-                else await publishSocket(proof, enqueue);
+                if (delivered.pin !== undefined) {
+                  try {
+                    if (globalThis.performance.now() >= deadline)
+                      throw new FollowPinExpired();
+                    await publish(proof, token, publicationSignal, enqueue);
+                  } catch (error) {
+                    const sourceLost =
+                      error instanceof DEntryAccountPublicationSourceDenied ||
+                      error instanceof DEntryA2WriteFrozenError;
+                    if (
+                      sent !== undefined ||
+                      !pinnedStreamId ||
+                      !(
+                        sourceLost ||
+                        error instanceof FollowPinExpired ||
+                        error instanceof DEntryAccountHostLeaseBusy
+                      )
+                    )
+                      throw error;
+                    await failStream(
+                      pinnedStreamId,
+                      proof,
+                      sourceLost ? 'gateway/forbidden' : 'gateway/unavailable',
+                      send,
+                    );
+                    continue;
+                  }
+                } else await publishSocket(proof, enqueue);
                 await sent;
               }
             };
@@ -841,6 +933,7 @@ export function createDEntryNativeGateway({
                 })
                 .catch(async (error) => {
                   if (!account || abort.signal.aborted) throw error;
+                  noteClose('downlink');
                   const denied =
                     error instanceof DataAccessError &&
                     !(error instanceof DEntryA2WriteFrozenError) &&

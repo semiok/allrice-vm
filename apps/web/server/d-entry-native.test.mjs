@@ -11,6 +11,7 @@ import {
   accountNavigationClaimPrefix,
   accountNavigationReceiptPrefix,
   accountNavigationReleasePrefix,
+  accountPublicationClaimPrefix,
   accountPublicationPeerHeader,
   bindDEntryAccountHttpPublication,
   DataAccessError,
@@ -96,6 +97,158 @@ async function fixture(connect, installPublisher = true) {
     },
   };
 }
+
+it('uses the Guest-measured work once and retires only the expired or denied follow stream', async () => {
+  const f = await fixture();
+  const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    for (const socket of worker.clients) socket.terminate();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  f.probe.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  const { organizationId, workspaceId, personId } = f.worker.identity;
+  const accountId = randomUUID();
+  const joined = once(worker, 'connection');
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') +
+      '/api/v1/d-entry/account-mux?' +
+      new URLSearchParams({ accountId, organizationId, workspaceId }),
+    {
+      headers: {
+        origin: f.origin,
+        cookie: 'allrice_session=original_browser_session_token',
+      },
+    },
+  );
+  cleanups.push(() => browser.terminate());
+  const opened = once(browser, 'open');
+  const [peer, request] = await joined;
+  await opened;
+  const publicationPeer = request.headers[accountPublicationPeerHeader];
+  const proof = {
+    personId,
+    organizationId,
+    workspaceId,
+    loginSessionId: randomUUID(),
+    owner: {
+      accountId,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      generation: randomUUID(),
+      leaseEpoch: 1,
+      jobId: 'fixture',
+    },
+    sources: [
+      {
+        employeeInstanceId: randomUUID(),
+        threadId: randomUUID(),
+        nativeSessionId: 'fixture-session',
+      },
+    ],
+  };
+  let now = globalThis.performance.now();
+  const clock = vi
+    .spyOn(globalThis.performance, 'now')
+    .mockImplementation(() => now);
+  const messages = [];
+  browser.on('message', (data) => messages.push(JSON.parse(String(data))));
+  const cancels = [];
+  peer.on('message', (data) => cancels.push(JSON.parse(String(data))));
+  async function pinned(
+    streamId,
+    elapsed,
+    { observedMs = 0, delegated = false } = {},
+  ) {
+    const id = randomUUID();
+    await new Promise((resolve) => {
+      const ack = (data) => {
+        if (String(data) !== accountPublicationClaimPrefix + id) return;
+        peer.off('ping', ack);
+        resolve();
+      };
+      peer.on('ping', ack);
+      peer.send(
+        JSON.stringify({
+          type: 'follow-publication-offer',
+          peer: publicationPeer,
+          id,
+        }),
+      );
+    });
+    now += elapsed;
+    peer.send(
+      JSON.stringify({
+        peer: publicationPeer,
+        proof: {
+          ...proof,
+          ...(delegated && { delegation: 'team-with-grant' }),
+        },
+        frame: JSON.stringify({
+          type: 'item',
+          streamId,
+          value: 'protected ' + streamId,
+        }),
+        pin: { id, streamId, remainingMs: 750, observedMs },
+      }),
+    );
+  }
+  try {
+    await pinned('slow-guest', 900, { observedMs: 800 });
+    await vi.waitFor(() =>
+      expect(messages).toEqual([
+        { type: 'item', streamId: 'slow-guest', value: 'protected slow-guest' },
+      ]),
+    );
+    await pinned('expired', 750);
+    await vi.waitFor(() =>
+      expect(cancels).toContainEqual({ type: 'cancel', streamId: 'expired' }),
+    );
+    await vi.waitFor(() =>
+      expect(messages[1]).toMatchObject({
+        type: 'error',
+        streamId: 'expired',
+        error: { code: 'gateway/unavailable' },
+      }),
+    );
+    f.publishAccount.mockRejectedValueOnce(
+      new DEntryAccountPublicationSourceDenied(),
+    );
+    await pinned('source-lost', 0, { delegated: true });
+    await vi.waitFor(() =>
+      expect(messages[2]).toMatchObject({
+        type: 'error',
+        streamId: 'source-lost',
+        error: { code: 'gateway/forbidden' },
+      }),
+    );
+    expect(f.publishAccount.mock.calls.at(-1)[0]).toEqual({
+      ...proof,
+      sources: [],
+    });
+    await pinned('unrelated', 0);
+    await vi.waitFor(() =>
+      expect(messages[3]).toMatchObject({
+        type: 'item',
+        streamId: 'unrelated',
+      }),
+    );
+    expect(browser.readyState).toBe(WebSocket.OPEN);
+    const closed = once(browser, 'close');
+    f.publishAccount.mockRejectedValueOnce(
+      new DataAccessError('authorization_denied'),
+    );
+    await pinned('account-revoked', 0);
+    expect((await closed)[0]).toBe(4403);
+    expect(messages).toHaveLength(4);
+  } finally {
+    clock.mockRestore();
+  }
+});
 
 it('uses the same Web listener and original Bearer to Worker, whose Mux gate blocks a browser child write', async () => {
   const f = await fixture(),

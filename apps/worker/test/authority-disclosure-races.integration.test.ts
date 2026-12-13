@@ -39,6 +39,7 @@ import {
   createDEntryCutoverGateStore,
   createEmployeeInstance,
   createSession,
+  DEntryAccountPublicationSourceDenied,
   dEntryReleasePolicyKey,
   listOrganizationPeople,
   pinDEntryEmployeeSession,
@@ -169,6 +170,16 @@ type Trial = {
     ): Promise<DEntryAccountDirectory>;
   };
 };
+
+function isScopedDenial(trial: Trial, proof: DEntryAccountPublication) {
+  // The fixture's only account-only mux output after source revocation is
+  // the error receipt. Its exact payload is asserted at the browser below.
+  return (
+    proof.sources.length === 0 &&
+    (trial.sink === 'ws-mux' || trial.sink === 'native-terminal') &&
+    trial.receipts.some(({ kind }) => kind === 'revoke-committed')
+  );
+}
 
 function queueTrial(
   sink: AuthoritySink,
@@ -489,29 +500,52 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               // Exercise the actual Worker/Web claim protocol. The isolated
               // Guest archive holder itself is exercised in host.test.ts.
               const sendDelta = (ordinal: number) =>
-                socket.sendPinned!([source], socket.signal, async (signal) => {
-                  signal.throwIfAborted();
-                  return {
-                    deadline: performance.now() + 750,
-                    frame: JSON.stringify({
-                      type: 'item',
-                      streamId,
-                      value: ['fixture-delta', ordinal],
-                    }),
-                  };
-                });
-              await sendDelta(0);
-              if (running.sink !== 'native-terminal') await sendDelta(1);
-              await socket.send(
-                JSON.stringify({
-                  type: 'end',
+                socket.sendPinned!(
+                  [source],
+                  socket.signal,
+                  async (signal) => {
+                    signal.throwIfAborted();
+                    return {
+                      deadline: performance.now() + 750,
+                      observedMs: 0,
+                      validForMs: 750,
+                      frame: JSON.stringify({
+                        type: 'item',
+                        streamId,
+                        value: ['fixture-delta', ordinal],
+                      }),
+                    };
+                  },
                   streamId,
-                }),
-                undefined,
-                undefined,
-                undefined,
-                [source],
-              );
+                );
+              try {
+                await sendDelta(0);
+                if (running.sink !== 'native-terminal') await sendDelta(1);
+                await socket.sendBatch!(
+                  [JSON.stringify({ type: 'end', streamId })],
+                  socket.signal,
+                  [source],
+                  streamId,
+                );
+              } catch (error) {
+                if (!(error instanceof DEntryAccountPublicationSourceDenied))
+                  throw error;
+                await socket.send(
+                  JSON.stringify({
+                    type: 'error',
+                    streamId,
+                    error: {
+                      code: 'gateway/forbidden',
+                      message: 'ENTRY_ACTION_UNAVAILABLE',
+                      details: {},
+                    },
+                  }),
+                  undefined,
+                  undefined,
+                  undefined,
+                  [],
+                );
+              }
             }
           },
         };
@@ -540,7 +574,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             signal,
             () => {
               write();
-              active.receipts.push({ kind: 'worker-handoff' });
+              if (!isScopedDenial(active, proof))
+                active.receipts.push({ kind: 'worker-handoff' });
             },
             db,
           );
@@ -599,7 +634,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           signal,
           () => {
             write();
-            if (ordinal >= 0)
+            if (ordinal >= 0 && !isScopedDenial(active, proof))
               active.receipts.push({
                 kind: 'handoff',
                 ordinal,
@@ -1760,7 +1795,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             }
                           } else {
                             frames.push(frame);
-                            if (JSON.parse(frame).type === 'end') peer.close();
+                            if (
+                              ['end', 'error'].includes(JSON.parse(frame).type)
+                            )
+                              peer.close(1000);
                           }
                         };
                       },
@@ -1836,7 +1874,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                 } else {
                   active.observed.push(text);
-                  if (JSON.parse(text).type === 'end') browser.close();
+                  if (['end', 'error'].includes(JSON.parse(text).type))
+                    browser.close(1000);
                 }
               }
               peers.delete(browser);
@@ -1860,8 +1899,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             active.resume!.resolve();
           }
           await completed;
-          if (revoked && (sink === 'ws-mux' || sink === 'native-terminal'))
-            expect(active.closeCode).toBe(1011);
+          const streamRevoked =
+            revoked && (sink === 'ws-mux' || sink === 'native-terminal');
+          if (streamRevoked) expect(active.closeCode).toBe(1000);
           if (revoked && sink === 'native-terminal') {
             trial = queueTrial('directory', login, false);
             const current = await readAccountResponse(login);
@@ -1893,9 +1933,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 value: ['fixture-delta', index],
               }),
             );
-            const terminal = revoked
-              ? []
-              : [{ type: 'end', streamId: 'fixture-stream' }];
+            const terminal = streamRevoked
+              ? [
+                  {
+                    type: 'error',
+                    streamId: 'fixture-stream',
+                    error: {
+                      code: 'gateway/forbidden',
+                      message: 'ENTRY_ACTION_UNAVAILABLE',
+                      details: {},
+                    },
+                  },
+                ]
+              : revoked
+                ? []
+                : [{ type: 'end', streamId: 'fixture-stream' }];
             expect(active.observed.map((frame) => JSON.parse(frame))).toEqual([
               ...expected,
               ...terminal,
@@ -2064,7 +2116,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     const frame = JSON.parse(String(data));
                     frames.push(frame);
                     if (frame.type === 'end' || frame.type === 'error')
-                      client.close();
+                      client.close(1000);
                   };
                   client.onclose = ({ code }) => {
                     globalThis.clearTimeout(limit);
@@ -2108,7 +2160,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         expect(workspaceState.archivedSessionIds).toEqual([nativeSessionId]);
         heldNative.resume!.resolve();
-        expect((await withdrawing).frames).toEqual([]);
+        await expect(withdrawing).resolves.toEqual({
+          code: 1000,
+          frames: [
+            {
+              type: 'error',
+              streamId: 'ordinary-follow',
+              error: {
+                code: 'gateway/unavailable',
+                message: 'ENTRY_ACTION_UNAVAILABLE',
+                details: {},
+              },
+            },
+          ],
+        });
         expect(guest.catalog.follows).toHaveLength(2);
       }
       // Open the public BrandMedia route against the real Worker and the

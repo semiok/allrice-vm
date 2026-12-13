@@ -229,6 +229,7 @@ suite(
       readonly childRequest = `fixture-child-request:${randomUUID()}`;
       readonly applicationName = `memory-runtime-contract:${randomUUID()}`;
       readonly pids: number[] = [];
+      readonly steeringCalls = new Set<string>();
       readonly businessScope;
       readonly root: z.infer<typeof ExecutionSchema>;
       readonly observations: Record<string, z.infer<typeof ExecutionSchema>>;
@@ -409,7 +410,9 @@ suite(
             digest: `fixture-proof:${call.nativeCall.callRef}`,
           },
           accessRevisionRef: `fixture-access-${row.source_revision}`,
-          kind: 'ordinary-human-message',
+          ...(this.steeringCalls.has(call.nativeCall.callRef)
+            ? { kind: 'adopted-steering', adoptedByExecution: true }
+            : { kind: 'ordinary-human-message' }),
         });
       }
       async bind(
@@ -1112,13 +1115,6 @@ suite(
       expect(await f.state()).toEqual(before);
       expect(await f.remember(update, live(), call)).toEqual(result);
       const other = pins.find((p) => p.id !== initial.id)!;
-      await expect(
-        f.remember(
-          { ...update, number: other.number },
-          live(),
-          await f.secondCall(),
-        ),
-      ).rejects.toMatchObject({ details: { reason: 'cas_conflict' } });
       expect(await f.read(other.number)).toContain('保留本人的条目');
       const fresh = await newIndex(f);
       expect(fresh).toContain('周报先列进度');
@@ -1164,6 +1160,182 @@ suite(
       expect((await f.port.list(f.context, query, live())).counts.active).toBe(
         1,
       );
+    });
+
+    it('lets the ordinary root owner update a confirmed pair in place by number and forget another confirmed pair', async () => {
+      const f = await writing([
+        { summary: '周报格式', details: '先写风险' },
+        { summary: '已经过时', details: null },
+        { summary: '另一条本人记录', details: '仍要保留' },
+      ]);
+      const { pins } = (await f.state())!.state;
+      const bySummary = new Map(
+        (
+          await f.port.list(
+            f.context,
+            {
+              workspaceId: f.scope.workspaceId,
+              instanceId: f.scope.instanceId,
+            },
+            live(),
+          )
+        ).active.map((row) => [row.summary, row.id]),
+      );
+      const pin = (summary: string) =>
+        pins.find(({ id }) => id === bySummary.get(summary))!;
+      const update = {
+        action: 'update',
+        number: pin('周报格式').number,
+        summary: '周报格式',
+        details: '先写进度',
+        memoryClass: 'work_note',
+      };
+      await expect(
+        f.remember(
+          {
+            ...update,
+            summary: '另一条本人记录',
+          },
+          live(),
+          await f.secondCall(),
+        ),
+      ).rejects.toMatchObject({
+        details: { reason: 'cas_conflict' },
+      });
+      const result = await f.remember(update);
+      expect(result.status).toBe('applied');
+      expect(await f.remember(update)).toEqual(result);
+      const outdated = pin('已经过时');
+      const forgotten = await f.remember(
+        {
+          action: 'forget',
+          reason: 'explicit',
+          number: outdated.number,
+        },
+        live(),
+        await f.secondCall(),
+      );
+      expect(forgotten).toMatchObject({ status: 'applied', id: outdated.id });
+      for (const number of [update.number, outdated.number])
+        await expect(f.read(number)).rejects.toMatchObject({
+          code: 'MEMORY_TARGET_INVALIDATED',
+        });
+      const [replacement] = await database.db`
+        select trust_level, source_type, details, last_verified_at
+        from allrice_memories where id=${result.id}
+      `;
+      expect(replacement).toEqual({
+        trust_level: 'derived',
+        source_type: 'message',
+        details: update.details,
+        last_verified_at: null,
+      });
+      const next = await newIndex(f);
+      expect(next).toContain('周报格式');
+      expect(next).toContain('另一条本人记录');
+      expect(next).not.toContain('已经过时');
+    });
+
+    it('preserves the confirmed copy when the ordinary root deduplicates a mixed-trust pair', async () => {
+      const pair = { summary: '周报格式', details: '先写风险' };
+      const f = await writing();
+      const derived = await f.remember(pair);
+      const confirmed = await database.db.begin((tx) =>
+        insertEmployeeMemoryPair(tx, f.context, f.scope, pair, {
+          sourceType: 'user',
+          sourceId: null,
+          sourceLabel: 'confirmed duplicate fixture',
+          trust: 'user_confirmed',
+          confidence: 1,
+          lifecycleState: 'durable',
+          memoryClass: 'work_note',
+        }),
+      );
+      await newIndex(f);
+      const { pins } = (await f.state())!.state;
+      expect(pins).toHaveLength(2);
+      const confirmedPin = pins.find(({ id }) => id === confirmed.id)!;
+      const derivedPin = pins.find(({ id }) => id === derived.id)!;
+      const action = { action: 'forget', reason: 'duplicate' };
+      const before = await effects(f);
+      await expect(
+        f.remember(
+          {
+            ...action,
+            number: confirmedPin.number,
+            keepNumber: derivedPin.number,
+          },
+          live(),
+          await f.secondCall(),
+        ),
+      ).rejects.toMatchObject({ details: { reason: 'cas_conflict' } });
+      expect(await effects(f)).toEqual(before);
+
+      const dedup = {
+        ...action,
+        number: derivedPin.number,
+        keepNumber: confirmedPin.number,
+      };
+      const call = await f.secondCall();
+      const receipt = await f.remember(dedup, live(), call);
+      expect(receipt).toMatchObject({ status: 'applied', id: derived.id });
+      expect(await f.remember(dedup, live(), call)).toEqual(receipt);
+      await expect(f.read(derivedPin.number)).rejects.toMatchObject({
+        code: 'MEMORY_TARGET_INVALIDATED',
+      });
+      expect(await f.read(confirmedPin.number)).toContain(pair.details);
+      const rows = await database.db`
+        select id, trust_level, revision from allrice_memories
+        where owner_id=${f.scope.ownerId} and archived_at is null
+      `;
+      expect(rows).toEqual([
+        {
+          id: confirmedPin.id,
+          trust_level: 'user_confirmed',
+          revision: confirmedPin.revision,
+        },
+      ]);
+    });
+
+    it('protects owner-confirmed records from foreign logins, adopted steering, child calls and missing direct evidence', async () => {
+      const f = await writing([{ summary: '本人确认', details: '保持' }]);
+      const [target] = (await f.state())!.state.pins;
+      const action = {
+        action: 'forget',
+        reason: 'explicit',
+        number: target!.number,
+      };
+      const initial = await effects(f);
+      for (const foreign of [
+        { ...f.context, organizationId: randomUUID() },
+        { ...f.context, actor: { type: 'user' as const, id: randomUUID() } },
+      ])
+        await expect(
+          f.port.remember(foreign, f.target(f.rememberRequest), action, live()),
+        ).rejects.toBeInstanceOf(DataAccessError);
+
+      const steering = await f.secondCall();
+      f.steeringCalls.add(
+        f.observations[steering]!.binding.nativeCall!.callRef,
+      );
+      await expect(f.remember(action, live(), steering)).rejects.toMatchObject({
+        details: { reason: 'cas_conflict' },
+      });
+      const child = f.observations[f.childRequest]!;
+      child.binding.nativeCall!.toolId = 'memory_remember';
+      await database.db`update memory_runtime_owner_contract_fixture
+        set observations=${database.db.json(f.observations)} where id=${f.id}`;
+      await expect(
+        f.remember(action, live(), f.childRequest),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await f.change({ source_allowed: false });
+      await expect(f.remember(action)).rejects.toThrow(
+        'fixture_actual_human_source_denied',
+      );
+      expect(await effects(f)).toEqual(initial);
+      expect(await f.read(target!.number)).toContain('本人确认');
     });
     it('persists one active pair/revision/audit/receipt for concurrent same-call retries, and conflicts on changed payload', async () => {
       const f = await writing(

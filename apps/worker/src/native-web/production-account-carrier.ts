@@ -28,6 +28,7 @@ import type {
 } from '@allrice/d-entry-principal/types';
 import {
   accountDirectoryPublicationSources,
+  accountPublicationClaimMaxMs,
   accountPublicationPinMaxMs,
   assertDEntryAccountActiveRootOpen,
   createDEntryAccountReadBudget,
@@ -4565,6 +4566,11 @@ export function createProductionAccountCarrier(
                                 throw denied();
                               const issued = z
                                 .strictObject({
+                                  observedMs: z
+                                    .int()
+                                    .nonnegative()
+                                    .max(accountPublicationClaimMaxMs)
+                                    .default(0),
                                   validForMs: z
                                     .int()
                                     .positive()
@@ -4574,7 +4580,14 @@ export function createProductionAccountCarrier(
                                 .parse(receipt.value);
                               value = issued.value;
                               return {
-                                deadline: started + issued.validForMs,
+                                // Guest work is downstream of this send. Add
+                                // only the duration the Guest actually observed.
+                                deadline:
+                                  started +
+                                  issued.observedMs +
+                                  issued.validForMs,
+                                observedMs: issued.observedMs,
+                                validForMs: issued.validForMs,
                                 frame: JSON.stringify({
                                   type: 'item',
                                   streamId,
@@ -4607,9 +4620,8 @@ export function createProductionAccountCarrier(
                                 .sendPinned(
                                   source,
                                   browserCancel.signal,
-                                  async (signal) => {
-                                    return claimPinned(signal);
-                                  },
+                                  claimPinned,
+                                  streamId,
                                 )
                                 .catch((error: unknown) => {
                                   if (!browserCancel.signal.aborted)
@@ -4839,8 +4851,25 @@ export function createProductionAccountCarrier(
                       if (!socket.publication)
                         await socket.current(active, { observe: true });
                       active.throwIfAborted();
+                      const end = { type: 'end' as const, streamId };
+                      if (
+                        pinnedFollow &&
+                        !teamPublication &&
+                        socket.sendBatch
+                      ) {
+                        // The source can be withdrawn between its last pin and
+                        // end. A scoped publication failure can still send an
+                        // account-authorized error for this stream.
+                        await socket.sendBatch(
+                          [JSON.stringify(end)],
+                          browserCancel.signal,
+                          source,
+                          streamId,
+                        );
+                        return;
+                      }
                       await send(
-                        { type: 'end', streamId },
+                        end,
                         undefined,
                         undefined,
                         teamPublication ? [] : source,

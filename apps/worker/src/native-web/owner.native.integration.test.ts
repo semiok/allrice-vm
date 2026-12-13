@@ -2217,10 +2217,16 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli).each([false, true])(
-  'runs the sealed account memory tool after the prompt ACK and fences it to the exact native occurrence (file reference: %s)',
+it
+  .skipIf(!cli)
+  .each(['remember', 'update', 'file', 'parallel', 'after-result'] as const)(
+  'fences the sealed account memory tool to its exact native occurrence (%s)',
   { tags: [tag], timeout: 45000 },
-  async (fileReference) => {
+  async (mode) => {
+    const fileReference = mode === 'file';
+    const afterResult = mode === 'after-result';
+    const denied = fileReference || afterResult;
+    const memoryAttempt = afterResult ? 2 : 1;
     const signal = AbortSignal.timeout(35000);
     const source = deferred<{
       f: Awaited<ReturnType<typeof setup>>;
@@ -2232,9 +2238,13 @@ it.skipIf(!cli).each([false, true])(
     const attempts = new Map<string, number>();
     const capability = 'm'.repeat(43);
     const memoryCallId = randomUUID();
+    const skillCallId = randomUUID();
+    const withSkill = mode === 'parallel' || afterResult;
     const route = { provider: 'openai-codex', model: 'account-memory-fixture' };
     const candidate = {
-      action: 'remember',
+      ...(mode === 'update'
+        ? { action: 'update', number: 1 }
+        : { action: 'remember' }),
       memoryClass: 'work_note',
       summary: '周报先写结论',
       details: '按用户原话保存',
@@ -2293,6 +2303,8 @@ it.skipIf(!cli).each([false, true])(
                   signal,
                 ),
               ).rejects.toBeDefined();
+            }
+            if (count === memoryAttempt) {
               const observer = await f.owner.accountMemoryPrompt(
                 occurrence,
                 signal,
@@ -2321,29 +2333,69 @@ it.skipIf(!cli).each([false, true])(
         const attempt = attempts.get(
           String(request.headers['x-allrice-model-call-reference']),
         );
-        if (attempt === 2) {
+        if (attempt === 1)
+          expect(body.messages).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                source: expect.objectContaining({
+                  kind: 'skill-catalog',
+                  entries: expect.arrayContaining([
+                    expect.objectContaining({
+                      name: 'fixture-skill',
+                    }),
+                  ]),
+                }),
+              }),
+              expect.objectContaining({
+                source: expect.objectContaining({ kind: 'model-selection' }),
+              }),
+            ]),
+          );
+        if (afterResult && attempt === memoryAttempt)
+          expect(JSON.stringify(body)).toContain('品牌自媒体使用说明');
+        if (attempt === memoryAttempt + 1) {
           expect(JSON.stringify(body)).toContain(
-            fileReference
+            denied
               ? '仅可使用当前唯一已采用的真人纯文本'
               : JSON.stringify(result),
           );
           outcome.resolve();
         }
+        const skill = withSkill && attempt === 1;
+        const memory = attempt === memoryAttempt;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         response.end(
           [
-            attempt === 1
-              ? {
-                  type: 'tool-call-delta',
-                  index: 0,
-                  id: memoryCallId,
-                  name: 'mcp__allrice__memory_remember',
-                  argumentsDelta: JSON.stringify(candidate),
-                }
-              : { type: 'text-delta', index: 0, text: '已收到。' },
+            ...(skill
+              ? [
+                  {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: skillCallId,
+                    name: 'skill',
+                    argumentsDelta: JSON.stringify({
+                      name: accountBrandMediaDescriptor.skillName,
+                    }),
+                  },
+                ]
+              : []),
+            ...(memory
+              ? [
+                  {
+                    type: 'tool-call-delta',
+                    index: skill ? 1 : 0,
+                    id: memoryCallId,
+                    name: 'mcp__allrice__memory_remember',
+                    argumentsDelta: JSON.stringify(candidate),
+                  },
+                ]
+              : []),
+            ...(!skill && !memory
+              ? [{ type: 'text-delta', index: 0, text: '已收到。' }]
+              : []),
             {
               type: 'finish',
-              reason: { kind: attempt === 1 ? 'tool-calls' : 'stop' },
+              reason: { kind: skill || memory ? 'tool-calls' : 'stop' },
             },
           ]
             .map((value) => JSON.stringify(value) + '\n')
@@ -2364,6 +2416,7 @@ it.skipIf(!cli).each([false, true])(
       {
         accountHost: true,
         nativeMemoryEnabled: true,
+        nativeMemoryAdvisories: true,
         accountBrandMedia: 'synthetic',
       },
       {
@@ -2434,13 +2487,16 @@ it.skipIf(!cli).each([false, true])(
       undefined,
       'ended',
     ]);
-    expect(writes).toBe(fileReference ? 0 : 1);
+    expect(writes).toBe(denied ? 0 : 1);
     expect(await f.toolOutcomes()).toEqual([
+      ...(withSkill
+        ? [{ sessionId, callId: skillCallId, isError: false }]
+        : []),
       {
         sessionId,
         callId: memoryCallId,
-        isError: fileReference,
-        ...(fileReference && { code: 'MEMORY_SOURCE_DENIED' }),
+        isError: denied,
+        ...(denied && { code: 'MEMORY_SOURCE_DENIED' }),
       },
     ]);
   },

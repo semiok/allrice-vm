@@ -186,6 +186,7 @@ export async function setupNativeWebFixture(
     onScheduleDiagnostic?: (text: string) => void;
     nativeToolEvidenceProbe?: string;
     nativeMemoryEnabled?: boolean;
+    nativeMemoryAdvisories?: true;
     timeContextRefreshMs?: number;
     identity?: Omit<DEntryIdentity, 'threadId'>;
     loginSessionId?: string;
@@ -545,6 +546,23 @@ export async function setupNativeWebFixture(
          ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
          ...(${isolated.accountSubagentControl === true} ? ['subagents'] : [])];
        export async function apply(ctx, config) {
+         if (${isolated.nativeMemoryAdvisories === true}) {
+           const { createUserMessage } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-llm')).href)});
+           ctx.on('agent/pre-step', async ({ turn, step }, next) => {
+             const decision = await next();
+             if (decision.kind !== 'enter' || turn !== 1 || step !== 1) return decision;
+             const advisories = [
+               { kind: 'skill-catalog', form: 'catalog', entries: [{ name: 'fixture-skill', description: 'Fixture skill catalog' }] },
+               { kind: 'model-selection', form: 'notice', summary: 'Fixture model selection' },
+             ];
+             return {
+               ...decision,
+               messages: [...decision.messages, ...advisories.map(source => createUserMessage({
+                 source, content: [{ type: 'text', text: 'Native pre-step advisory fixture' }],
+               }))],
+             };
+           }, { global: true });
+         }
          if (${isolated.nativeMemoryEnabled === true || isolated.accountBrandMedia === 'synthetic'}) {
            const {appendFileSync} = await import('node:fs');
            ctx.on('session/event', (session,event) => {

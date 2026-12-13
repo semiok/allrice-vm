@@ -1072,6 +1072,7 @@ describe('account workbench browser focus', () => {
         workbench,
       } = fixture();
       const connection = socket();
+      const reads = workbench.queryReadAuthority!();
       const first = expect(commit(next)).rejects.toMatchObject({
         name: 'AbortError',
       });
@@ -1079,9 +1080,11 @@ describe('account workbench browser focus', () => {
       pending[0]!.acknowledge();
       await first;
       expect(history.pushState).not.toHaveBeenCalled();
-      expect(workbench.queryReadAuthority?.().aborted).toBe(true);
+      expect(workbench.queryReadAuthority?.()).toBe(reads);
+      expect(reads.aborted).toBe(false);
       const replacement = mux();
       publishMux(replacement, crypto.randomUUID());
+      expect(reads.aborted).toBe(true);
       expect(workbench.queryReadAuthority?.().aborted).toBe(false);
       const models = modelCatalog();
       await vi.waitFor(() => expect(pending).toHaveLength(2));
@@ -1336,13 +1339,107 @@ it.each([
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(f.workbench.signal.aborted).toBe(reason !== undefined);
     expect(f.workbench.signal.reason).toBe(reason);
-    expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+    expect(f.workbench.queryReadAuthority?.().aborted).toBe(
+      reason !== undefined,
+    );
     if (reason === undefined) {
       f.publishMux(f.mux(), crypto.randomUUID());
       expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
     }
   },
 );
+
+it('keeps an independent HTTP read alive and updates the read generation only for a new admitted mux', async () => {
+  const f = fixture();
+  const original = fetch;
+  let reply!: (response: Response) => void;
+  const oldRead = new Promise<Response>((resolve) => {
+    reply = resolve;
+  });
+  let active: AbortSignal | null | undefined;
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    if (!path.endsWith('/rpc')) return original(path, init);
+    active = init.signal;
+    return oldRead;
+  });
+  const before = f.workbench.queryReadAuthority!();
+  const updated = vi.fn();
+  const off = f.workbench.subscribeQueryReadAuthority!(updated);
+  const read = f.transport.fetch('api/session/page', {
+    method: 'POST',
+    body: JSON.stringify({
+      type: 'client-request',
+      method: 'session/page',
+      rpcId: 'independent-read',
+      payload: { args: {} },
+    }),
+  });
+  const retired = f.socket();
+  retired.close(1006);
+  await vi.waitFor(() =>
+    expect(f.requests.some(({ path }) => path.endsWith('/status'))).toBe(true),
+  );
+  const mux = f.mux();
+  f.publishMux(retired);
+  expect(updated).not.toHaveBeenCalled();
+  expect(f.workbench.queryReadAuthority!()).toBe(before);
+  expect(active?.aborted).toBe(false);
+  const ticket = crypto.randomUUID();
+  f.publishMux(mux, ticket);
+  f.publishMux(mux, ticket);
+  expect(updated).toHaveBeenCalledOnce();
+  expect(before.aborted).toBe(true);
+  expect(f.workbench.queryReadAuthority!().aborted).toBe(false);
+  expect(active?.aborted).toBe(false);
+  reply(
+    Response.json({
+      type: 'server-response',
+      rpcId: 'independent-read',
+      result: { ok: true, value: { current: true } },
+    }),
+  );
+  await expect((await read).json()).resolves.toMatchObject({
+    result: { value: { current: true } },
+  });
+  off();
+});
+
+it.each([
+  [4401, 'sign-in'],
+  [4403, 'denied'],
+  [1012, 'renew'],
+] as const)(
+  'permanently fences the old document on close %s',
+  (code, reason) => {
+    const f = fixture();
+    const reads = f.workbench.queryReadAuthority!();
+    f.socket().close(code);
+    expect(f.workbench.signal.reason).toBe(reason);
+    expect(reads.aborted).toBe(true);
+    expect(f.workbench.getDirectory()).toBeNull();
+    expect(f.mux).toThrow();
+  },
+);
+
+it('honors account denial while a replacement socket is still awaiting its ticket', async () => {
+  const f = fixture();
+  const original = fetch;
+  let reply!: (response: Response) => void;
+  const status = new Promise<Response>((resolve) => {
+    reply = resolve;
+  });
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+    path.endsWith('/status') ? status : original(path, init),
+  );
+  const before = f.workbench.queryReadAuthority!();
+  f.socket().close(1011);
+  const replacement = f.mux();
+  reply(new Response(null, { status: 403 }));
+  await vi.waitFor(() => expect(f.workbench.signal.reason).toBe('denied'));
+  f.publishMux(replacement);
+  expect(before.aborted).toBe(true);
+  expect(f.workbench.getDirectory()).toBeNull();
+});
 
 it.each([
   [401, 'sign-in'],
@@ -1497,7 +1594,7 @@ describe('BrandMedia account navigation', () => {
   });
 
   it.each(['management', 'reconnect'] as const)(
-    'ignores a late %s denial once its physical connection is retired',
+    'ignores a late %s denial once a new connection has been admitted',
     async (source) => {
       const f = fixture();
       const original = globalThis.fetch;
@@ -1522,12 +1619,12 @@ describe('BrandMedia account navigation', () => {
       f.socket().close();
       expect(previous?.aborted).toBe(source === 'management');
       const replacement = f.mux();
+      expect(previous?.aborted).toBe(source === 'management');
+      f.publishMux(replacement, crypto.randomUUID());
       expect(previous?.aborted).toBe(true);
       deny(new Response(null, { status: 403 }));
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(f.workbench.signal.aborted).toBe(false);
-      expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
-      f.publishMux(replacement, crypto.randomUUID());
       expect(f.workbench.queryReadAuthority?.().aborted).toBe(false);
     },
   );
@@ -1789,6 +1886,7 @@ describe('BrandMedia account navigation', () => {
   it('discards an old peer receipt and starts numbering again on the new peer', async () => {
     const f = fixture();
     const result = f.brand();
+    const reads = f.workbench.queryReadAuthority!();
     const stale = expect(result).rejects.toMatchObject({ name: 'AbortError' });
     f.socket().close();
     await vi.waitFor(() => {
@@ -1797,13 +1895,14 @@ describe('BrandMedia account navigation', () => {
       );
     });
     await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+    expect(f.workbench.queryReadAuthority?.()).toBe(reads);
     const replacement = f.mux();
     f.publishMux(f.socket());
     expect(f.openings).toHaveLength(1);
-    expect(f.workbench.queryReadAuthority?.().aborted).toBe(true);
+    expect(f.workbench.queryReadAuthority?.()).toBe(reads);
     const connectionId = crypto.randomUUID();
     f.publishMux(replacement, connectionId);
+    expect(reads.aborted).toBe(true);
     const next = f.brand();
     await vi.waitFor(() => expect(f.openings).toHaveLength(2));
     expect(f.requests.at(-1)?.body.navigation).toEqual({
@@ -4076,4 +4175,60 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
     expect(second.workbench.signal.reason).toBe('sign-in');
     expect(readsSecond.aborted).toBe(true);
   });
+
+  it.each(['focus', 'visibilitychange'])(
+    'rechecks the current login on a new %s after reconnection while an older focus check is pending',
+    async (event) => {
+      const windowTarget = new EventTarget();
+      vi.stubGlobal('window', windowTarget);
+      const f = fixture();
+      const oldReads = f.workbench.queryReadAuthority!();
+      const checks: {
+        signal: AbortSignal;
+        respond: (reply: Response) => void;
+      }[] = [];
+      vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+        expect(path).toBe('/api/v1/d-entry/account/status');
+        return new Promise<Response>((respond) => {
+          checks.push({ signal: init.signal!, respond });
+        });
+      });
+
+      f.socket().close(1006);
+      expect(checks).toHaveLength(1);
+      expect(oldReads.aborted).toBe(false);
+      windowTarget.dispatchEvent(new Event('focus'));
+      expect(checks).toHaveLength(2);
+
+      const replacement = f.mux();
+      f.publishMux(replacement, crypto.randomUUID());
+      expect(checks[0]!.signal.aborted).toBe(true);
+      expect(checks[1]!.signal.aborted).toBe(false);
+      const newReads = f.workbench.queryReadAuthority!();
+      expect(newReads.aborted).toBe(false);
+
+      Object.defineProperty(document, 'visibilityState', { value: 'visible' });
+      (event === 'focus' ? windowTarget : document).dispatchEvent(
+        new Event(event),
+      );
+      expect(checks).toHaveLength(3);
+      expect(checks[1]!.signal.aborted).toBe(true);
+      expect(checks[2]!.signal.aborted).toBe(false);
+
+      const stale = Response.json(f.initialProjection);
+      const readStaleBody = vi.spyOn(stale, 'json');
+      checks[1]!.respond(stale);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(readStaleBody).not.toHaveBeenCalled();
+      expect(newReads.aborted).toBe(false);
+
+      checks[2]!.respond(new Response(null, { status: 401 }));
+      await vi.waitFor(() => expect(f.workbench.signal.aborted).toBe(true));
+      expect(f.workbench.signal.reason).toBe('sign-in');
+      expect(newReads.aborted).toBe(true);
+      checks[0]!.respond(Response.json(f.initialProjection));
+      await Promise.resolve();
+      expect(f.workbench.queryReadAuthority!().aborted).toBe(true);
+    },
+  );
 });

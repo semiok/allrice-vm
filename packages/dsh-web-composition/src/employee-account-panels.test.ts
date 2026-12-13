@@ -43,6 +43,8 @@ const secondEmployee = id(5);
 
 function fixture(options?: { withQueryHub?: boolean }) {
   const owner = new AbortController();
+  let readAuthority = new AbortController();
+  const readListeners = new Set<() => void>();
   const queryDocument = options?.withQueryHub
     ? createWorkbenchQueryDocument(
         {
@@ -59,7 +61,7 @@ function fixture(options?: { withQueryHub?: boolean }) {
         openWorkspaceScope(wsId: string, moduleId: string) {
           return queryDocument.openWorkspaceScope(
             { workspaceId: wsId, moduleId },
-            owner.signal,
+            readAuthority.signal,
           );
         },
         peekWorkspaceScope: () => undefined,
@@ -99,6 +101,11 @@ function fixture(options?: { withQueryHub?: boolean }) {
   } as unknown as Context;
   const workbench = {
     signal: owner.signal,
+    queryReadAuthority: () => readAuthority.signal,
+    subscribeQueryReadAuthority(listener: () => void) {
+      readListeners.add(listener);
+      return () => readListeners.delete(listener);
+    },
     loginSessionId: id(19),
     confirmLogout(sessionId: string) {
       if (sessionId !== id(19)) return false;
@@ -132,6 +139,13 @@ function fixture(options?: { withQueryHub?: boolean }) {
   const [, port] = vi.mocked(bindEmployeePanelsHttp).mock.lastCall!;
 
   return {
+    reconnect() {
+      const previous = readAuthority;
+      readAuthority = new AbortController();
+      previous.abort();
+      readListeners.forEach((listener) => listener());
+    },
+    subscriptions: () => [selected.size, readListeners.size],
     open(employeeInstanceId: string, threadId: string) {
       scope.abort();
       scope = new AbortController();
@@ -169,11 +183,104 @@ function fixture(options?: { withQueryHub?: boolean }) {
     owner,
     close() {
       owner.abort();
+      readAuthority.abort();
       scope.abort();
       dispose?.();
     },
   };
 }
+
+it('rebinds both panels on 100 replacements of the same root, fences old responses and keeps a denied employee closed', async () => {
+  const f = fixture({ withQueryHub: true });
+  const filesEvents = vi.spyOn(window, 'addEventListener');
+  const nativeId = id(11);
+  const [, port, resolve] = vi.mocked(bindEmployeePanelsHttp).mock.lastCall!;
+  const current = () =>
+    port.getSnapshot(nativeId as Parameters<typeof port.getSnapshot>[0])!;
+  const changed = vi.fn();
+  const off = port.subscribe(
+    nativeId as Parameters<typeof port.getSnapshot>[0],
+    changed,
+  );
+  const stale = Promise.withResolvers<string>();
+  const started = Promise.withResolvers<void>();
+  try {
+    const initial = f.open(firstEmployee, nativeId)!;
+    const account = resolve!(nativeId, initial);
+    const lateFiles = initial.files.queryScope!.fetch({
+      resource: 'files',
+      read: () => {
+        started.resolve();
+        return stale.promise;
+      },
+    });
+    const lateMaterials = initial.materials.queryScope!.fetch({
+      resource: 'materials',
+      read: () => stale.promise,
+    });
+    const rejected = Promise.all([
+      expect(lateFiles).rejects.toBeDefined(),
+      expect(lateMaterials).rejects.toBeDefined(),
+    ]);
+    await started.promise;
+    changed.mockClear();
+    for (let n = 0; n < 100; n++) {
+      const previous = current();
+      f.reconnect();
+      const next = current();
+      expect(previous.files.queryScope!.signal.aborted).toBe(true);
+      expect(previous.materials.queryScope!.signal.aborted).toBe(true);
+      expect(previous.dataAuthority!.aborted).toBe(true);
+      expect(next.scopeKey).toBe(initial.scopeKey);
+      await expect(
+        next.files.queryScope!.fetch({
+          resource: 'files',
+          read: async () => 'files:' + n,
+        }),
+      ).resolves.toBe('files:' + n);
+      await expect(
+        next.materials.queryScope!.fetch({
+          resource: 'materials',
+          read: async () => 'materials:' + n,
+        }),
+      ).resolves.toBe('materials:' + n);
+    }
+    stale.resolve('old bytes');
+    await rejected;
+    expect(account?.signal?.aborted).toBe(true);
+    expect(changed).toHaveBeenCalledTimes(100);
+    expect(f.subscriptions()).toEqual([1, 1]);
+    expect(
+      filesEvents.mock.calls.filter(
+        ([name, , options]) =>
+          name === 'allrice:workbench-files-changed' &&
+          typeof options === 'object' &&
+          !options.signal?.aborted,
+      ),
+    ).toHaveLength(1);
+    f.queryDocument!.denyScope('employee', {
+      workspaceId,
+      employeeInstanceId: firstEmployee,
+    });
+    f.reconnect();
+    const read = vi.fn(async () => 'protected bytes');
+    for (const scope of [
+      current().files.queryScope!,
+      current().materials.queryScope!,
+    ]) {
+      await expect(
+        scope.fetch({ resource: 'protected', read }),
+      ).rejects.toBeDefined();
+    }
+    expect(read).not.toHaveBeenCalled();
+    expect(resolve!(nativeId, current())).toBeNull();
+  } finally {
+    off();
+    f.close();
+    expect(f.subscriptions()).toEqual([0, 0]);
+    filesEvents.mockRestore();
+  }
+});
 
 it('opens and switches conversations without registering or fetching employee memory', () => {
   const f = fixture();

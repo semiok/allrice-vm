@@ -1312,11 +1312,7 @@ function bench42FollowFrame(id, root, value) {
 }
 
 function followClaimSource(source) {
-  const anchor =
-    /await socket\s*\.sendPinned\(source, browserCancel\.signal, async \(signal\) => \{/u.exec(
-      source,
-    )?.[0];
-  if (!anchor) throw Error('BENCH_TRACE_ANCHOR_CHANGED follow-claim');
+  const anchor = 'const claimPinned = async (signal) => {';
   return replaceObservation(
     source,
     anchor,
@@ -1330,7 +1326,7 @@ function followClaimSource(source) {
 function workerPublicationSource(source) {
   const start = source.indexOf('async function claimFrame(delivery, claim) {');
   const end = source.indexOf(
-    'async function sendPinned(sources, caller, claim) {',
+    'async function sendPinned(sources, caller, claim, streamId) {',
     start,
   );
   if (start < 0 || end < start)
@@ -1350,9 +1346,9 @@ function workerPublicationSource(source) {
       'offer',
     ],
     [
-      'const held = await claim(checking);',
+      'return { id, ...held };',
       '.publicationFrame("claimed", id, checking);',
-      true,
+      false,
       'claim',
     ],
     [publish, '.publicationFrame("pg-start", pin?.id);', false, 'pg-start'],

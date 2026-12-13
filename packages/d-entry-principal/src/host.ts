@@ -234,6 +234,8 @@ function assertContribution(
     throw Error('PRINCIPAL_METADATA_INVALID');
 }
 const followCatalogIntervalMs = 5000;
+// The Guest archive fence is fixed. Carriers anchor this duration to times
+// before the claim reached the Guest and enforce it at their enqueue edges.
 const followPublicationMs = 750;
 
 type FollowWorkspaceRegistry = {
@@ -1528,18 +1530,24 @@ class PrincipalService extends TypertRemoteService {
       const { followId, frameId } = z
         .strictObject({ followId: UuidSchema, frameId: UuidSchema })
         .parse(raw.args);
+      const receivedAt = performance.now();
       const { deadline, value } = await scope.claimFollowPublication(
         followId,
         frameId,
         signal,
       );
       signal.throwIfAborted();
-      const validForMs = Math.floor(deadline - performance.now());
+      const issuedAt = performance.now();
+      const validForMs = Math.floor(deadline - issuedAt);
       if (validForMs <= 0) throw followDenied();
       return {
         kind: 'page',
         endpoint: raw.endpoint,
-        value: { validForMs, value },
+        value: {
+          observedMs: Math.floor(issuedAt - receivedAt),
+          validForMs,
+          value,
+        },
         attachments: [],
       };
     }

@@ -1254,6 +1254,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         let checks = 0;
         const nextEmployee = next.root.employeeInstanceId;
         try {
+          const composer = page.locator(
+            `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+          );
+          const draft = '连接中保留的草稿';
+          await composer.fill(draft);
           interceptSelect(async (route) => {
             const { threadId } = route.request().postDataJSON()
               .selection as Selection;
@@ -1291,6 +1296,18 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             '[data-allrice-account-reconnect-status]',
           );
           expect(await reconnectOverlay.isVisible()).toBe(true);
+          expect(
+            await reconnectOverlay.getAttribute(
+              'data-allrice-account-reconnect-status',
+            ),
+          ).toBe('notice');
+          expect(await composer.isVisible()).toBe(true);
+          expect(await composer.textContent()).toBe(draft);
+          expect(
+            await composer.evaluate(
+              (element) => document.activeElement === element,
+            ),
+          ).toBe(true);
           expect(
             await reconnectOverlay.getAttribute(
               'data-allrice-account-wait-surface',
@@ -1522,16 +1539,35 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             () => window.__f0.queryStatus().pending === 1,
           );
           const immediate = await page.evaluate((cause) => {
+            let privateMount = document.querySelector<HTMLElement>(
+              '[data-f0-query-content]',
+            );
+            while (
+              privateMount?.parentElement &&
+              privateMount.parentElement !== document.body
+            )
+              privateMount = privateMount.parentElement;
             if (cause === 'module') window.__f0.withdrawModule();
             else window.__f0Document.withdraw(cause);
             const authority = window.__f0Document.hasAuthority();
             const { aborted } = window.__f0.queryStatus();
+            const shield = document.querySelector(
+              '[data-allrice-account-reconnect-status="shield"]',
+            );
+            const concealed = Boolean(
+              shield &&
+              privateMount?.inert &&
+              privateMount.style.getPropertyPriority('display') ===
+                'important' &&
+              getComputedStyle(privateMount).display === 'none',
+            );
             window.__f0.releaseLate();
-            return { authority, aborted };
+            return { authority, aborted, concealed };
           }, reason);
           expect(immediate).toEqual({
             authority: reason === 'module',
             aborted: 1,
+            concealed: reason === 'revoked' || reason === 'sign-in',
           });
           await content.waitFor({ state: 'detached' });
           await expect

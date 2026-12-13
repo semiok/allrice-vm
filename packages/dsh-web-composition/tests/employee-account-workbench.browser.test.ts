@@ -9815,39 +9815,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
           expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
-          await page.evaluate(() => {
-            const stylesheet = document.querySelector<HTMLLinkElement>(
-              'link[href="/managed/employee-account-entry.css"]',
-            );
-            if (!stylesheet) throw Error('Managed stylesheet is missing');
-            stylesheet.disabled = true;
-          });
+          const reconnectEditor = editor(roots[1]!);
+          await reconnectEditor.focus();
           authorityStatus = 503;
           holdReconnect = true;
           directory.revision++;
           const firstWire = wire;
           firstWire?.close(1011);
-          await page
-            .getByRole('status')
-            .filter({ hasText: '正在重新连接' })
-            .waitFor();
-          await editor(roots[1]!).waitFor({ state: 'hidden' });
-          await page.evaluate(() => {
-            const portal = document.createElement('div');
-            portal.id = 'late-private-fixture';
-            portal.textContent = 'Private portal during revalidation';
-            document.body.append(portal);
-          });
-          await page.waitForFunction(() => {
-            const portal = document.getElementById('late-private-fixture');
-            return portal?.inert && !portal.getClientRects().length;
-          });
+          const reconnectNotice = page.locator(
+            '[data-allrice-account-reconnect-status="notice"]',
+          );
+          await reconnectNotice.waitFor();
+          expect(await reconnectNotice.innerText()).toContain('正在重新连接');
+          expect(await reconnectEditor.isVisible()).toBe(true);
+          expect(
+            await reconnectEditor.evaluate(
+              (node) =>
+                document.activeElement === node && !node.closest('[inert]'),
+            ),
+          ).toBe(true);
           allowReconnect.resolve();
           await vi.waitFor(() => {
             expect(wire).not.toBe(firstWire);
             expect(wire?.readyState).toBe(1);
           });
-          await editor(roots[1]!).waitFor();
+          await reconnectEditor.waitFor();
+          await reconnectNotice.waitFor({ state: 'hidden' });
           await page.waitForFunction((prior) => {
             const current = window.__a6Observed?.generation();
             return current != null && current !== prior;
@@ -10379,7 +10372,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             // The cross-tab notification removed B's cached view. Its own
             // pending intent remains visible without the write receipt.
             await composerTeamState(true).waitFor();
-            const freshGrant = await holdTeamRpc(isSecondEmployeeRead);
+            // Admit the read while B is focused, then hold its reply across
+            // the switch. The fixture already checks a retired dispatch above.
+            const freshGrant = await holdTeamRpc(isSecondEmployeeRead, 'after');
             try {
               const delivered = page.waitForResponse((response) =>
                 isSecondEmployeeSave(response.request()),
@@ -11405,12 +11400,63 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             result: { ok: false },
           });
           expect(revokedThemeCalls).toEqual([]);
-          // This fixture's document carries an authoritative denial.
-          revoked.abort(new DEntryAccountBrowserRevoked());
-          await page.waitForURL(
-            (url) => url.searchParams.get('openError') === 'denied',
+          // Record the retired document's shield before the normal navigation.
+          const retirementPrefix = 'A8 account retirement ';
+          await page.evaluate((prefix) => {
+            const stylesheet = document.querySelector<HTMLLinkElement>(
+              'link[href="/managed/employee-account-entry.css"]',
+            );
+            const app = document.getElementById('app');
+            if (!stylesheet || !app) throw Error('Managed mount is missing');
+            stylesheet.disabled = true;
+            let portal: HTMLElement | undefined;
+            const observer = new MutationObserver(() => {
+              if (
+                !document.querySelector(
+                  '[data-allrice-account-reconnect-status="shield"]',
+                )
+              )
+                return;
+              if (!portal) {
+                portal = document.createElement('div');
+                portal.textContent = 'Private portal during account revocation';
+                document.body.append(portal);
+              }
+              if (portal.inert && !portal.getClientRects().length) {
+                console.info(
+                  prefix +
+                    JSON.stringify({
+                      app: app.inert && !app.getClientRects().length,
+                      portal: true,
+                    }),
+                );
+                observer.disconnect();
+              }
+            });
+            observer.observe(document.body, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ['style', 'inert'],
+            });
+          }, retirementPrefix);
+          const observedRetirement = page.waitForEvent(
+            'console',
+            (message) =>
+              message.type() === 'info' &&
+              message.text().startsWith(retirementPrefix),
           );
+          revoked.abort(new DEntryAccountBrowserRevoked());
+          const [retirement] = await Promise.all([
+            observedRetirement,
+            page.waitForURL(
+              (url) => url.searchParams.get('openError') === 'denied',
+            ),
+          ]);
           await createdEditor.waitFor({ state: 'hidden' });
+          expect(
+            JSON.parse(retirement.text().slice(retirementPrefix.length)),
+          ).toEqual({ app: true, portal: true });
           expect(
             calls.filter(({ phase }) => phase !== 'team-retired-read'),
           ).not.toContainEqual(
