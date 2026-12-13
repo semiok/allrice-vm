@@ -178,11 +178,14 @@ export function installSkillLoadGuard(
               skillHistorySource(entry.name, entry.revision, 'user'),
             )),
       );
+      // Catalog notifications invalidate a local snapshot, including on
+      // unrelated employee changes. The Host authorizes actual provider
+      // writes against the scoped fence, under the same transaction.
+      live?.changed.throwIfAborted();
       return {
         request: projection.request,
         ...(projection.sources.size &&
           live && {
-            revoked: live.changed,
             fence: usesMaterialPack ? `${live.fence}:pack` : live.fence,
           }),
       };

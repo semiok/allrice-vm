@@ -63,7 +63,6 @@ type ManagedGuestModelCall = {
     signal: AbortSignal,
   ): Promise<{
     request: GenerateOptions;
-    revoked?: AbortSignal;
     fence?: string;
   }>;
   observeSkillLoadContext?(
@@ -309,10 +308,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
         const team = finalized ?? projected;
         if (team?.revoked) signal = AbortSignal.any([signal, team.revoked]);
         const skill = await this.managed.prepareSkillHistory?.(options, signal);
-        if (skill) {
-          options = skill.request;
-          if (skill.revoked) signal = AbortSignal.any([signal, skill.revoked]);
-        }
+        if (skill) options = skill.request;
         signal.throwIfAborted();
         const selection = {
           provider,
