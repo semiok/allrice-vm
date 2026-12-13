@@ -1,7 +1,11 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  IconChevronLeftOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import { BackButton } from '@allrice/ui/workbench';
 import { z } from 'zod';
 import {
   CompanyAssetSchema,
@@ -159,14 +163,15 @@ export function CompanyAssetRevisionView({
   ) {
     return (
       <div className={styles.detail}>
-        <Button
+        <BackButton
+          startIcon={<IconChevronLeftOutlineRegular size={16} />}
           onClick={() => {
             setEditing(false);
             void refresh();
           }}
         >
           返回固定修订
-        </Button>
+        </BackButton>
         <CompanyTemplateEditor
           base={base}
           headers={headers}

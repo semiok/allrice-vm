@@ -22,7 +22,7 @@ const ports = vi.hoisted(() => ({
   adapter: vi.fn(),
   storage: { get: vi.fn() },
 }));
-vi.mock('@allrice/office-runtime/preview', () => ({
+vi.mock('./node-office-preview', () => ({
   previewOfficePdf: ports.render,
 }));
 vi.mock('../identity/session', () => ({ getRequestContext: ports.context }));

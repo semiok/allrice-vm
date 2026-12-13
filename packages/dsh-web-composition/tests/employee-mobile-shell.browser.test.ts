@@ -58,6 +58,7 @@ suite('mobile employee shell in the installed native profile', () => {
   it.each([
     { width: 390, touch: false },
     { width: 1440, touch: false },
+    { width: 1280, touch: false },
     { width: 390, touch: true },
   ])(
     'keeps navigation, read-only history and document actions reachable at $width px (touch=$touch)',
@@ -75,13 +76,14 @@ suite('mobile employee shell in the installed native profile', () => {
       page.setDefaultTimeout(10000);
       const errors: string[] = [];
       page.on('pageerror', (err) => errors.push(err.message));
-      const phoneBack = page.getByRole('button', {
-        name: '返回对话',
-        exact: true,
-      });
+      const duplicateReturn = page.getByText('返回对话', { exact: true });
       const right = page.locator(
         '[data-sidebar-right-panel][data-sidebar-right-open]:visible',
       );
+      const collapse = right.getByRole('button', {
+        name: '收起右侧边栏',
+        exact: true,
+      });
       const corner = page.locator('[data-sidebar-right-expand]:visible');
       const catalog = page.getByRole('button', {
         name: '1 个子智能体',
@@ -135,9 +137,10 @@ suite('mobile employee shell in the installed native profile', () => {
         ).toBe(true);
       };
       const close = async () => {
-        await (
-          mobile ? phoneBack : right.locator('[data-sidebar-right-toggle]')
-        ).click();
+        await reachable(collapse);
+        if (touch) await collapse.tap();
+        else if (mobile) await collapse.press('Enter');
+        else await collapse.click();
         await right.waitFor({ state: 'detached' });
         await page
           .locator('[data-dockkit-strip]:visible')
@@ -344,7 +347,7 @@ suite('mobile employee shell in the installed native profile', () => {
               .locator('[data-rightbar-col]')
               .evaluate((n) => getComputedStyle(n).position),
           ).toBe('static');
-          await reachable(phoneBack);
+          await reachable(collapse);
           expect(
             await right.locator('[data-sidebar-right-mode]').isVisible(),
           ).toBe(false);
@@ -353,9 +356,9 @@ suite('mobile employee shell in the installed native profile', () => {
           ).toBe(false);
         } else {
           expect(box.width).toBeLessThan(width);
-          expect(await phoneBack.count()).toBe(0);
           await reachable(right.locator('[data-sidebar-right-mode]'));
         }
+        expect(await duplicateReturn.count()).toBe(0);
         expect(
           await status.evaluate((n) => getComputedStyle(n).backgroundColor),
         ).toMatch(/^rgb\(/);
@@ -385,7 +388,7 @@ suite('mobile employee shell in the installed native profile', () => {
           for (const compactWidth of [740, width]) {
             await page.setViewportSize({ width: compactWidth, height });
             await settle();
-            await reachable(phoneBack);
+            await reachable(collapse);
             expect(await right.boundingBox()).toEqual({
               x: 0,
               y: 0,
@@ -418,7 +421,7 @@ suite('mobile employee shell in the installed native profile', () => {
             .first();
           await row.waitFor();
           if (mobile && state === 'materials') {
-            const listTop = (await phoneBack.boundingBox())!.y;
+            const listTop = (await collapse.boundingBox())!.y;
             await page.evaluate(() => {
               const v = window.visualViewport!;
               Object.defineProperties(v, {
@@ -428,9 +431,9 @@ suite('mobile employee shell in the installed native profile', () => {
               v.dispatchEvent(new Event('resize'));
             });
             await expect
-              .poll(async () => (await phoneBack.boundingBox())!.y)
+              .poll(async () => (await collapse.boundingBox())!.y)
               .toBe(listTop + 44);
-            await reachable(phoneBack);
+            await reachable(collapse);
             await page.evaluate(() => {
               const v = window.visualViewport!;
               Reflect.deleteProperty(v, 'height');
@@ -438,7 +441,7 @@ suite('mobile employee shell in the installed native profile', () => {
               v.dispatchEvent(new Event('resize'));
             });
             await expect
-              .poll(async () => (await phoneBack.boundingBox())!.y)
+              .poll(async () => (await collapse.boundingBox())!.y)
               .toBe(listTop);
           }
           await shots(state + '-list');
@@ -456,6 +459,43 @@ suite('mobile employee shell in the installed native profile', () => {
             .waitFor();
           await reachable(back);
           const origin = (await back.boundingBox())!;
+          const backStyle = await back.evaluate((button) => {
+            const style = getComputedStyle(button);
+            const bar = button.parentElement!;
+            return {
+              fontSize: style.fontSize,
+              gap: style.gap,
+              barWidth: bar.getBoundingClientRect().width,
+              barHeight: bar.getBoundingClientRect().height,
+              divider: getComputedStyle(bar).borderBottomWidth,
+            };
+          });
+          expect(backStyle).toMatchObject({
+            fontSize: '14px',
+            gap: '4px',
+            barHeight: touch ? 45 : 36,
+            divider: '1px',
+          });
+          expect(origin.width).toBeLessThan(backStyle.barWidth / 2);
+          expect(origin.height).toBeGreaterThanOrEqual(touch ? 44 : 32);
+          const arrowIcon = back.locator('svg');
+          const arrow = (await arrowIcon.boundingBox())!;
+          const paintedLeft = (icon: Locator) =>
+            icon.evaluate((element) => {
+              const svg = element as SVGSVGElement;
+              return new DOMPoint(svg.getBBox().x, 0).matrixTransform(
+                svg.getScreenCTM()!,
+              ).x;
+            });
+          // SVG getBBox excludes the chevron's 1px stroke.
+          expect((await paintedLeft(arrowIcon)) - 0.5).toBeCloseTo(
+            await paintedLeft(toolbar.locator('svg').first()),
+            0,
+          );
+          expect(arrow.y + arrow.height / 2).toBeCloseTo(
+            origin.y + origin.height / 2,
+            0,
+          );
           expect(
             (await toolbar.boundingBox())!.y - origin.y,
           ).toBeLessThanOrEqual(touch ? 45 : 38);
@@ -598,7 +638,8 @@ suite('mobile employee shell in the installed native profile', () => {
           await note.waitFor();
           await page.setViewportSize({ width: 390, height: 844 });
           await settle();
-          await reachable(phoneBack);
+          await reachable(collapse);
+          expect(await duplicateReturn.count()).toBe(0);
           const strip = second.locator('[data-dockkit-strip]');
           expect(
             await strip.evaluate((n) =>
@@ -616,8 +657,7 @@ suite('mobile employee shell in the installed native profile', () => {
               );
             }),
           ).toBe(true);
-          await phoneBack.click();
-          await right.waitFor({ state: 'detached' });
+          await close();
         }
         expect(errors).toEqual([]);
       } catch (error) {

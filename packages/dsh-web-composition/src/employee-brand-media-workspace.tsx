@@ -1,4 +1,4 @@
-import { Badge } from '@allrice/ui/workbench';
+import { BackButton, Badge } from '@allrice/ui/workbench';
 import {
   useCallback,
   useEffect,
@@ -686,14 +686,13 @@ function ArticleDetail({
   return (
     <article className={css['article-detail']}>
       <div className={css['detail-actions']} data-brand-media-detail-actions>
-        <Button
+        <BackButton
           className={css['mobile-back']}
-          size="sm"
-          icon={<IconChevronLeftOutlineRegular size={16} />}
+          startIcon={<IconChevronLeftOutlineRegular size={16} />}
           onClick={onBack}
         >
           文章库
-        </Button>
+        </BackButton>
         <PublicationTag state={article.publication.state} />
         <small>版本 {article.revision}</small>
         {article.publication.schedule && (
@@ -929,14 +928,13 @@ function BrandMediaHeader({
   }, []);
   return (
     <header ref={header} className={css['surface-header']}>
-      <Button
+      <BackButton
         data-brand-media-back
-        size="sm"
-        icon={<IconChevronLeftOutlineRegular size={16} />}
+        startIcon={<IconChevronLeftOutlineRegular size={16} />}
         onClick={onBack}
       >
         返回聊天
-      </Button>
+      </BackButton>
       <h1>
         <span className={css['brand-icon']} aria-hidden="true">
           文
@@ -2794,14 +2792,13 @@ function BrandMediaWorkspaceContent({
                     : undefined,
                 }}
               >
-                <Button
-                  size="sm"
-                  icon={<IconChevronLeftOutlineRegular size={16} />}
+                <BackButton
+                  startIcon={<IconChevronLeftOutlineRegular size={16} />}
                   className={css['mobile-back']}
                   onClick={() => setSelected(undefined)}
                 >
                   文章库
-                </Button>
+                </BackButton>
               </div>
               {deniedArticle && deniedArticle.view === visibleArticle ? (
                 <BrandMediaReadError

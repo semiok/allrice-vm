@@ -611,6 +611,23 @@ Kit 在显式配置目录时关闭 Office 应用与 Group Containers 的可选�
 上的固定 Symbol 共用实例，不按请求建 Map，也不信任入站诊断头。
 标准 Next 入口没有该上下文时，路由自行生成新关联 ID 和单调计时起点。
 
+#### 2026-12-13 · Word/PPT 交付预览加速（MET-225）
+
+OfficeToPdf 继续负责实际转换、前后台排队、同版本合流和取消。Web 与 Worker 各进程
+共享一个 DSH provider，通过公开配置保留 32 条、最多 256 MiB 的内存结果，最多
+4 个转换与 1 个后台转换。Web 监听后用合成 DOCX 在后台初始化惰性转换器和 Kit 字体
+快照，可用 `ALLRICE_OFFICE_PREVIEW_WARMUP=off` 关闭。
+
+AllRice 的存储后端补充跨进程缓存。默认目录是 `ALLRICE_STORAGE_ROOT` 下的
+`_cache/office-pdf-preview-v1`，Web 与 Worker 可通过 `ALLRICE_OFFICE_PREVIEW_CACHE_DIR`
+指向同一个服务专用目录或设为 `off`。默认上限为 512 MiB 和 500 条，可分别通过
+`ALLRICE_OFFICE_PREVIEW_CACHE_MAX_BYTES` 和 `ALLRICE_OFFICE_PREVIEW_CACHE_MAX_ENTRIES`
+调整。使用同一服务账户访问该目录。键绑定对象 UUID、校验和、格式、已安装引擎版本与
+服务启动时的系统字体清单。安装字体后重启服务以刷新字体身份。
+缓存无效时使用原转换。既有预览入口的发布前后鉴权继续有效。员工正式成果只有在
+提交成功后才进入 DSH 后台队列，读取时复用现有大小、校验和检查。
+本地限定的 Office 成果遵循现有处理策略，跳过服务端后台预转。
+
 #### 2026-09-27 · MET-160 设置视觉适配复核
 
 复核官方 `native-settings` 0.1.7-rc.1（`46a7f68b0922371ce7144b668b90e377d8e799f4`）。沿用 Modal、焦点锁定、Esc 和恢复焦点；AllRice 的 `settings-design.module.css` 负责冷灰外观与尺寸，窄屏以原生 select 切换同一 sections slot。`SettingsRoot.tsx` 的样式接入及移动导航补丁、源码摘要已更新到 UI 账本。账号退出、连接管理、电脑能力开关与个人偏好仍由 AllRice 原业务组件处理，无新增 DSH 宿主权限。

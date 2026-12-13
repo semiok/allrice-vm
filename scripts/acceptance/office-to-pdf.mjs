@@ -10,6 +10,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import workerThreads from 'node:worker_threads';
 
 const { AbortController, AbortSignal } = globalThis;
+// This check exercises the provider's source reads and cancellations. The
+// separate office-preview-cache check exercises the shared disk path.
+process.env.ALLRICE_OFFICE_PREVIEW_CACHE_DIR = 'off';
 
 // Run against built packages and committed synthetic inputs. No model, account,
 // managed Office VM or company data is needed. Observe real helper cancellation;

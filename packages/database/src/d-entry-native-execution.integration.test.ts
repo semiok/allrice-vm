@@ -622,6 +622,9 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       exists: (object) => disk.exists(object),
     };
     let boundaries = 0;
+    const onPublished = vi.fn(() => {
+      throw Error('speculative preview unavailable');
+    });
     const first = capture('first-present', 'exact first bytes');
     await expect(
       publishCapturedDEntryDelivery(
@@ -640,8 +643,12 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
           }
         },
         signal,
+        db,
+        undefined,
+        { onPublished },
       ),
     ).rejects.toMatchObject({ code: 'CONNECTION_CLOSED' });
+    expect(onPublished).not.toHaveBeenCalled();
     expect(boundaries).toBe(2);
     expect(stored.size).toBe(1);
     const [pendingObject] =
@@ -678,6 +685,9 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
           storage,
           assertCurrent,
           signal,
+          db,
+          undefined,
+          { onPublished },
         ),
       ).rejects.toThrow('fixture disconnected after COMMIT');
     } finally {
@@ -691,7 +701,11 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       new LocalStorageAdapter(fixture.storageRoot),
       assertCurrent,
       signal,
+      db,
+      undefined,
+      { onPublished },
     );
+    expect(onPublished).not.toHaveBeenCalled();
     expect(stored.size).toBe(1);
     expect(await findDEntryNativeDelivery(context, selection, pathDigest)).toBe(
       pendingObject?.id,
@@ -703,6 +717,9 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       storage,
       assertCurrent,
       signal,
+      db,
+      undefined,
+      { onPublished },
     );
     const latest = await findDEntryNativeDelivery(
       context,
@@ -710,6 +727,10 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       pathDigest,
     );
     expect(latest).not.toBe(pendingObject?.id);
+    expect(onPublished).toHaveBeenCalledExactlyOnceWith({
+      path: file,
+      object: expect.objectContaining({ id: latest }),
+    });
     expect(await new Response(await disk.get(stored.get(latest)!)).text()).toBe(
       'new immutable bytes',
     );

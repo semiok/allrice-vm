@@ -4,7 +4,7 @@ import {
   parseChangesetBytes,
   readArtifactBytes,
 } from '@allrice/database';
-import { previewOfficePdf } from '@allrice/office-runtime/preview';
+import { previewOfficePdf } from './node-office-preview';
 import { getStorageAdapter } from '../storage/runtime';
 import {
   readDocumentTextPage,

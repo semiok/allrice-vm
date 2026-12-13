@@ -1,5 +1,5 @@
 import { forwardRef, type ComponentProps } from 'react';
-import { Button, IconButton } from '@allrice/ui/workbench';
+import { BackButton, IconButton } from '@allrice/ui/workbench';
 import { IconChevronLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
 import styles from './document-reader.module.css';
@@ -13,17 +13,13 @@ export function DocumentBackButton({
 }) {
   return (
     <div className={styles.backBar}>
-      <Button
-        type="button"
-        variant="ghost"
-        size="sm"
-        className={styles.back}
+      <BackButton
         aria-label={`‹ ${label}`}
         startIcon={<IconChevronLeftOutlineRegular size={16} />}
         onClick={onClick}
       >
         {label}
-      </Button>
+      </BackButton>
     </div>
   );
 }

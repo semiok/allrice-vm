@@ -62,6 +62,20 @@ export const Button = forwardRef<HTMLElement, Omit<ButtonProps, 'ref'>>(
   },
 );
 
+export const BackButton = forwardRef<
+  HTMLElement,
+  Omit<ButtonProps, 'variant' | 'size' | 'ref'>
+>(function BackButton({ className, ...props }, ref) {
+  return (
+    <Button
+      {...props}
+      ref={ref}
+      variant="ghost"
+      className={classes(styles.backButton, className)}
+    />
+  );
+});
+
 export const IconButton = forwardRef<
   HTMLElement,
   Omit<ButtonProps, 'variant' | 'aria-label' | 'ref'> & {

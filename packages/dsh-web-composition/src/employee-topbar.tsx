@@ -1,8 +1,3 @@
-import { createPortal } from 'react-dom';
-import {
-  Button,
-  IconChevronLeftOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   useSyncExternalStore,
@@ -98,55 +93,6 @@ function BlankCornerEntries({
   );
 }
 
-// The public layout controller exposes panelInfo, not the frame's layoutInfo.
-// Follow the same session store selector as the native ExpandButton.
-function MobileConversationReturn({
-  ctx,
-  sessionId,
-  useStore,
-}: Pick<ExpandButtonProps, 'sessionId' | 'useStore'> & { ctx: Context }) {
-  const expanded = useStore(
-    (state) => state.bySession[sessionId]?.layout.expanded ?? false,
-  );
-  const { mounted } = ctx.sidebarRight;
-  const current = useSyncExternalStore(mounted.subscribe, mounted.getSnapshot);
-  if (!expanded || current !== sessionId) return null;
-  return createPortal(
-    <Button
-      type="button"
-      size="sm"
-      variant="ghost"
-      className={mobileCss.conversationReturn}
-      onClick={() => {
-        if (
-          mounted.getSnapshot() !== sessionId ||
-          !ctx.sidebarRight.isExpanded()
-        )
-          return;
-        ctx.sidebarRight.toggleExpanded();
-        // Wait for the native expand button to remount. Don't open the keyboard.
-        requestAnimationFrame(() => {
-          if (
-            mounted.getSnapshot() !== sessionId ||
-            ctx.sidebarRight.isExpanded()
-          )
-            return;
-          const controls = document.querySelectorAll<HTMLElement>(
-            '[data-conversation-header-corner] [data-sidebar-right-expand]',
-          );
-          Array.from(controls)
-            .find((el) => el.getClientRects().length)
-            ?.focus({ preventScroll: true });
-        });
-      }}
-    >
-      <IconChevronLeftOutlineRegular size={16} />
-      返回对话
-    </Button>,
-    document.body,
-  );
-}
-
 /** Keep the shipped button, store and shortcuts; Start is a native page open. */
 export function nativeStartCorner(
   ctx: Context,
@@ -186,13 +132,6 @@ export function nativeStartCorner(
     return (
       <>
         {corner}
-        {typeof document !== 'undefined' && (
-          <MobileConversationReturn
-            ctx={ctx}
-            sessionId={props.sessionId}
-            useStore={props.useStore}
-          />
-        )}
         <ConversationScrollToBottomPortal
           store={scrollStore}
           anchorClassName={mobileCss.scrollToBottomAnchor!}
@@ -209,6 +148,43 @@ const mainConversation =
   '[data-phase] > [data-conversation-content]:not([data-sidebar-right-panel] *, [data-conversation-content] *)';
 const outerFlow = '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])';
 const nativeTailAction = `div:has(> div > ${outerFlow}) + div > button[type="button"][aria-label]:only-child`;
+
+function bindMobileCollapseFocus(sidebar: Context['sidebarRight']): () => void {
+  if (typeof document === 'undefined') return () => {};
+  const mobile = window.matchMedia('(width < 768px)');
+  let frame = 0;
+  const restoreFocus = (event: MouseEvent) => {
+    if (!mobile.matches || !(event.target instanceof Element)) return;
+    const owner = event.target
+      .closest('[data-sidebar-right-toggle]')
+      ?.closest<HTMLElement>(
+        '[data-sidebar-right-panel][data-sidebar-right-open]',
+      );
+    const sessionId = sidebar.mounted.getSnapshot();
+    if (!sessionId || owner?.dataset.sidebarRightSession !== sessionId) return;
+    // Native DSH owns collapse. Restore focus once its corner is visible again.
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      if (
+        sidebar.mounted.getSnapshot() !== sessionId ||
+        sidebar.isExpanded() ||
+        document.activeElement !== document.body
+      )
+        return;
+      const corners = document.querySelectorAll<HTMLElement>(
+        '[data-conversation-header-corner] [data-sidebar-right-expand]',
+      );
+      Array.from(corners)
+        .find((corner) => corner.getClientRects().length)
+        ?.focus({ preventScroll: true });
+    });
+  };
+  document.addEventListener('click', restoreFocus, true);
+  return () => {
+    document.removeEventListener('click', restoreFocus, true);
+    cancelAnimationFrame(frame);
+  };
+}
 
 function bindMobileViewportSync(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
@@ -546,6 +522,7 @@ export function apply(ctx: Context) {
     };
   });
   ctx.inject(['slots', 'sidebarRight'], (scope) => {
+    scope.effect(() => bindMobileCollapseFocus(scope.sidebarRight));
     let currentPanels: EmployeePanelsBinding | undefined;
     const listeners = new Set<() => void>();
     const notifyPanels = () => {

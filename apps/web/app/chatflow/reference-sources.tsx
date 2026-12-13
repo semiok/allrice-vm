@@ -6,6 +6,7 @@ import {
   ReferenceChip,
   Tag,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { DocumentBackButton } from './document-preview-controls';
 import { InlineProcessFields } from './work-process-material';
 import css from './reference-sources.module.css';
 
@@ -94,11 +95,7 @@ export function ReferenceSourcePanel({
   return (
     <section className={css.panel} aria-label="引用来源">
       <header className={css.heading}>引用来源</header>
-      {onBack && (
-        <button type="button" className={css.back} onClick={onBack}>
-          ‹ 企业资料
-        </button>
-      )}
+      {onBack && <DocumentBackButton label="企业资料" onClick={onBack} />}
       <div className={css.body}>
         <div className={css.title}>
           <FileTypeIcon path={source.name} size={32} />

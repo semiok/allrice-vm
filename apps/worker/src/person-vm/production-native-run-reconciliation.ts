@@ -27,6 +27,7 @@ import {
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import type { NativeWebOwner } from '../native-web/owner.js';
+import { warmPublishedOfficePreview } from '../office/published-preview.js';
 import type { ProductionAccountModelOwner } from './production-account-model.js';
 import { dEntryNativeRunJournalSelection } from './retained-native-run-reader.js';
 import {
@@ -168,6 +169,8 @@ async function reconcileDeliveries(
             throw new PersonVmError('LEASE_LOST');
         },
         {
+          onPublished: ({ path, object }) =>
+            warmPublishedOfficePreview(path, object, storage),
           evaluateScienceGate: ({
             candidate: currentCandidate,
             files,
