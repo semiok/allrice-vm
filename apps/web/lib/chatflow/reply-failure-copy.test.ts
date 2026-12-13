@@ -142,6 +142,31 @@ describe('plain copy for a reply that did not finish', () => {
     });
   });
 
+  it('localizes the exact connection diagnostic and keeps partial replies', () => {
+    const copy = '模型连接中断。请检查当前输出，再继续对话。';
+    expect(present('DSH_UNKNOWN', 'terminated')).toEqual({
+      body: copy,
+      notice: copy,
+    });
+    expect(present('DSH_TRANSPORT', 'CONNECTION_CLOSED')).toEqual({
+      body: copy,
+      notice: copy,
+    });
+    const input = {
+      code: 'DSH_CONNECTION_CLOSED',
+      text: '已保留的部分回答',
+      nativeText: null,
+      budgetWarning: false,
+      modelFailureCategory: 'transport' as const,
+    };
+    expect(presentReplyFailure(input)).toEqual({
+      body: input.text,
+      notice: copy,
+    });
+    expect(replyFailureCopy('CONNECTION_CLOSED')).toBe(copy);
+    expect(present('AUTH', 'terminated').notice).not.toBe(copy);
+  });
+
   it('adds nothing when the person stopped or declined the work', () => {
     expect(present(null, 'Rice 的这次执行已取消。')).toEqual({
       body: '这次任务已停止。',

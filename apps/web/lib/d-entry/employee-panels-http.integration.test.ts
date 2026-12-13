@@ -2008,8 +2008,12 @@ suite(
               version: string,
             ],
             text: string,
+            beforeSend?: (
+              draft: Awaited<ReturnType<typeof stage>>,
+            ) => Promise<void>,
           ) {
             const draft = await stage(native, ...args);
+            await beforeSend?.(draft);
             drafts.push(draft);
             await writeFile(plan, JSON.stringify(drafts));
             await editor(page).fill(text);
@@ -2050,28 +2054,97 @@ suite(
           );
           expect(upgraded.id).toBe(installed.id);
           expect(upgraded.version).toBe(2);
+          let previewReads = 0;
+          let previewWrites = 0;
           const pending = await sendDraft(
             original,
             ['create', 'pending-history', '1.0.0'],
             '再准备一份技能，留待确认。',
+            async ({ draftId }) => {
+              await original.route(browserUrl(draftId), (route) => {
+                if (route.request().method() === 'GET') {
+                  if (++previewReads === 1)
+                    return route.fulfill({ status: 503 });
+                  return route.continue();
+                }
+                return route.fulfill({
+                  status: ++previewWrites === 1 ? 503 : 404,
+                });
+              });
+            },
           );
-          await original
-            .getByRole('button', { name: '确认安装', exact: true })
+          const pendingCard = original
+            .getByRole('region', { name: '技能预览' })
+            .nth(2);
+          const previewNotice = pendingCard.locator(
+            '[data-slot="workbench-status-notice"]',
+          );
+          const confirmation = pendingCard.getByRole('button', {
+            name: '确认安装',
+            exact: true,
+          });
+          const title = pendingCard.getByRole('heading', {
+            name: '工作记录核对',
+          });
+          await previewNotice
+            .getByText('暂时无法读取技能预览。', { exact: true })
             .waitFor();
+          expect(await previewNotice.getAttribute('data-tone')).toBe('neutral');
+          await previewNotice
+            .getByRole('button', { name: '重试', exact: true })
+            .press('Enter');
+          await confirmation.click();
+          await pendingCard
+            .getByRole('alert')
+            .getByText('确认结果暂未返回。请先核对安装状态。', { exact: true })
+            .waitFor();
+          expect(await confirmation.isDisabled()).toBe(true);
+          await previewNotice
+            .getByRole('button', { name: '核对结果', exact: true })
+            .click();
+          await previewNotice.waitFor({ state: 'hidden' });
+          expect(previewWrites).toBe(1);
+          expect(previewReads).toBe(3);
+          await confirmation.click();
+          await pendingCard
+            .getByRole('alert')
+            .getByText('当前登录无权查看此技能预览。', { exact: true })
+            .waitFor();
+          expect(await confirmation.count()).toBe(0);
+          expect(await title.count()).toBe(0);
+          await original.unroute(browserUrl(pending.draftId));
+
+          const expired = await sendDraft(
+            original,
+            ['create', 'expired-history', '1.0.0'],
+            '再准备一份用于过期验收的技能。',
+            async ({ draftId }) => {
+              await f.db`update allrice_employee_authored_skill_drafts
+                set expires_at=clock_timestamp()-interval '1 second' where id=${draftId}`;
+            },
+          );
+          const expiredCard = original
+            .getByRole('region', { name: '技能预览' })
+            .nth(3);
+          await expiredCard
+            .getByRole('status')
+            .getByText('技能预览已过期，请让员工重新提交。', { exact: true })
+            .waitFor();
+          expect(await expiredCard.getByRole('button').count()).toBe(0);
           const persisted =
             () => f.db`select id,login_session_id,archive is not null as pending
             from allrice_employee_authored_skill_drafts
             where id in ${f.db(drafts.map(({ draftId }) => draftId))}
             order by id`;
           const before = await persisted();
-          expect(before).toHaveLength(3);
-          expect(before.filter((row) => row.pending)).toEqual([
-            {
-              id: pending.draftId,
+          expect(before).toHaveLength(4);
+          expect(before.filter((row) => row.pending)).toEqual(
+            [pending.draftId, expired.draftId].sort().map((id) => ({
+              id,
               login_session_id: owner.login.id,
               pending: true,
-            },
-          ]);
+            })),
+          );
           // Read the genuine pending draft before rotating the Cookie.
           const pendingBefore = await original.request.get(
             originalUrl(pending.draftId),
@@ -2164,13 +2237,14 @@ suite(
             })(),
           ]);
           expect(reopened.map((response) => response.status())).toEqual([
-            200, 200, 200,
+            200, 200, 200, 200,
           ]);
           expect(inbound).toEqual(
             expect.arrayContaining([
               { draftId: install.draftId, method: 'GET', status: 200 },
               { draftId: upgrade.draftId, method: 'GET', status: 200 },
               { draftId: pending.draftId, method: 'GET', status: 200 },
+              { draftId: expired.draftId, method: 'GET', status: 200 },
             ]),
           );
           for (const [response, status, skill] of [
@@ -2196,6 +2270,13 @@ suite(
           expect(await reopened[2]!.json()).toMatchObject({
             status: 'pending',
           });
+          expect(await reopened[3]!.json()).toMatchObject({
+            status: 'expired',
+          });
+          await cards
+            .nth(3)
+            .getByText('技能预览已过期，请让员工重新提交。', { exact: true })
+            .waitFor();
           const siblingLogin = await createSession(scope.personId);
           const sibling = await login(siblingLogin.token);
           const confirm = (page: Page, draftId: string) =>
@@ -2269,6 +2350,7 @@ suite(
           }
           expect((await confirm(history, install.draftId)).status()).toBe(409);
           expect((await confirm(sibling, upgrade.draftId)).status()).toBe(200);
+          expect((await confirm(sibling, expired.draftId)).status()).toBe(410);
           for (const { account, threadId } of otherScopes)
             await expectDenied(history, account, threadId, upgrade.draftId);
           await expectDenied(
@@ -2281,7 +2363,9 @@ suite(
           for (const { draftId } of drafts)
             await expectDenied(history, owner, thread.id, draftId, [403, 404]);
           expect(await persisted()).toEqual(
-            before.map((row) => ({ ...row, pending: false })),
+            before.map((row) =>
+              row.id === pending.draftId ? { ...row, pending: false } : row,
+            ),
           );
           expect(
             await f.db`select version from allrice_personal_skill_versions
