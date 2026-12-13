@@ -19760,6 +19760,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     'return',
     'pinned',
     'away',
+    'clear tail',
+    'above tail',
+    'complete retry',
+    'outer wheel',
+    'outer drag',
+    'footer drag',
   ] as const;
   type ImageCase = (typeof imageCases)[number];
 
@@ -19776,6 +19782,98 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2),
       );
     });
+
+  async function checkImageAlertTail(
+    page: Page,
+    panel: Locator,
+    mode: ImageCase,
+    marker: () => Promise<number>,
+    fail: () => void,
+  ) {
+    const port = panel.locator('[data-document-zoom-scrollport]');
+    const tools = panel.locator('header[aria-label="文件操作"]');
+    const download = panel
+      .getByRole('alert')
+      .filter({ hasText: '文件服务请求失败 (502)。' });
+    const metadata = panel
+      .getByRole('alert')
+      .filter({ hasText: '预览加载失败' });
+    const late = mode === 'above tail';
+    if (!late) {
+      fail();
+      await download.waitFor();
+    }
+    if (mode !== 'clear tail') {
+      await tools.getByRole('button', { name: '收藏', exact: true }).click();
+      await metadata.waitFor();
+    }
+    const clipped = late ? metadata : download;
+    const original = (await clipped.elementHandle())!;
+    const tail = () =>
+      original.evaluate((n) => {
+        const r = n.getBoundingClientRect();
+        return {
+          top: r.top,
+          bottom: r.bottom,
+          hit: n.contains(
+            document.elementFromPoint(r.x + r.width / 2, r.bottom - 6),
+          ),
+        };
+      });
+    // Leave just 12px of the first notice above the image.
+    const edge = (await panel
+      .locator('[class*="deliveryReadingArea"]')
+      .boundingBox())!.y;
+    await page.mouse.move(150, 560);
+    await page.mouse.wheel(0, Math.round((await tail()).bottom - edge - 12));
+    await port.locator('header').waitFor({ state: 'attached' });
+    const before = await tail();
+    const bar = (await tools.boundingBox())!;
+    expect(bar.y + bar.height).toBeLessThanOrEqual(edge);
+    expect(before.top).toBeLessThan(edge);
+    expect(Math.abs(before.bottom - edge - 12)).toBeLessThanOrEqual(1);
+    expect(before.hit).toBe(true);
+    const y = await marker();
+    if (mode === 'clear tail') {
+      expect(
+        await tools
+          .getByRole('button', { name: '下载', exact: true })
+          .evaluate((n) => n === document.activeElement),
+      ).toBe(true);
+      const saved = page.waitForEvent('download');
+      await page.keyboard.press('Enter');
+      await download.waitFor({ state: 'detached' });
+      const file = await saved;
+      expect(Math.abs((await marker()) - y)).toBeLessThanOrEqual(1);
+      return file;
+    }
+    if (late) {
+      expect(await download.count()).toBe(0);
+      fail();
+      await download.waitFor({ state: 'attached' });
+      expect(Math.abs((await marker()) - y)).toBeLessThanOrEqual(1);
+    } else {
+      const offset = await port.evaluate((n) => n.scrollTop);
+      const lower = (await metadata.boundingBox())!;
+      expect(lower.y).toBeGreaterThanOrEqual(edge);
+      expect(lower.y + lower.height).toBeLessThanOrEqual(
+        edge + (await port.evaluate((n) => n.clientHeight)),
+      );
+      const retry = metadata.getByRole('button', { name: '重新加载' });
+      expect(await centerHit(retry)).toBe(true);
+      await retry.click();
+      await metadata.waitFor({ state: 'detached' });
+      await tools
+        .getByRole('button', { name: '取消收藏', exact: true })
+        .waitFor();
+      expect(await port.evaluate((n) => n.scrollTop)).toBe(offset);
+      await marker();
+    }
+    const retained = await tail();
+    expect(retained.hit).toBe(true);
+    expect(Math.abs(retained.bottom - before.bottom)).toBeLessThanOrEqual(1);
+    return null;
+  }
 
   async function checkImageAlert(
     page: Page,
@@ -19832,11 +19930,56 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       await page.keyboard.press('Enter');
     }
     await expect.poll(() => calls.includes('download')).toBe(true);
+    if (
+      mode === 'clear tail' ||
+      mode === 'above tail' ||
+      mode === 'complete retry'
+    )
+      return checkImageAlertTail(page, panel, mode, marker, fail);
+    const footer = panel.locator('footer').getByRole('button', action);
+    const area = panel.locator('[class*="deliveryReadingArea"]');
+    const outer = () => area.evaluate((n) => n.scrollTop);
+    const nested =
+      mode === 'outer wheel' || mode === 'outer drag' || mode === 'footer drag';
+    const dragging =
+      mode === 'drag' || mode === 'outer drag' || mode === 'footer drag';
     const height = await toolbar.evaluate(
       (n) => n.parentElement!.getBoundingClientRect().height,
     );
-    await page.mouse.move(150, 560);
-    if (mode === 'drag') {
+    let dragY = 340;
+    let expectedOuter = 0;
+    await page.mouse.move(150, mode === 'footer drag' ? 500 : 560);
+    if (mode === 'footer drag') {
+      expect(await outer()).toBe(0);
+      expect(await top()).toBe(0);
+      // Cross the heading boundary before using the image's final scroll range.
+      await page.mouse.wheel(0, 180);
+      await port.locator('header').waitFor({ state: 'attached' });
+      expect(await top()).toBe(180);
+      expect(await outer()).toBe(0);
+      await wheelToImageFooter(page, port);
+      await expect.poll(() => centerHit(footer)).toBe(true);
+      await marker(1940);
+      expectedOuter = await outer();
+      const start = (await area.boundingBox())!.y + 30;
+      dragY = start + (await top()) - 42;
+      await page.mouse.move(150, start);
+      await page.mouse.down();
+      await page.mouse.move(150, dragY);
+    } else if (nested) {
+      // Pre-scroll on the toolbar, then move the image independently.
+      expectedOuter = 90;
+      await page.mouse.move(150, (await area.boundingBox())!.y + 22);
+      await page.mouse.wheel(0, expectedOuter);
+      await expect.poll(outer).toBe(expectedOuter);
+      expect(await top()).toBe(0);
+      await page.mouse.move(150, 520);
+      if (dragging) {
+        await page.mouse.down();
+        dragY = 478;
+        await page.mouse.move(150, dragY);
+      } else await page.mouse.wheel(0, 54);
+    } else if (mode === 'drag') {
       await page.mouse.down();
       await page.mouse.move(150, 340);
     } else
@@ -19858,7 +20001,14 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         (n) => n.parentElement!.getBoundingClientRect().bottom,
       )) - (await port.boundingBox())!.y;
     // At the top the heading is back outside the port, directly above it.
-    if (mode === 'return') expect(await centerHit(button)).toBe(true);
+    if (nested) {
+      expect(expectedOuter).toBeGreaterThan(0);
+      expect(await outer()).toBe(expectedOuter);
+      expect(edge).toBeGreaterThan(0);
+      expect((await port.boundingBox())!.y + edge).toBeLessThanOrEqual(
+        (await area.boundingBox())!.y,
+      );
+    } else if (mode === 'return') expect(await centerHit(button)).toBe(true);
     else if (visible) expect(edge).toBeGreaterThan(0);
     else expect(edge).toBeLessThanOrEqual(0);
     if (mode === 'edge') expect(Math.abs(edge)).toBeLessThanOrEqual(1);
@@ -19873,13 +20023,13 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       expect(await centerHit(alert)).toBe(true);
       expect(after).toBeGreaterThan(before);
     } else expect(Math.abs(after - before)).toBeLessThanOrEqual(1);
-    if (mode === 'drag') {
-      await page.mouse.move(150, 326);
+    if (nested) expect(await outer()).toBe(expectedOuter);
+    if (dragging) {
+      await page.mouse.move(150, dragY - 14);
       const next = await marker();
       await page.mouse.up();
       expect(Math.abs(after - next - 14)).toBeLessThanOrEqual(1);
     }
-    const footer = panel.locator('footer').getByRole('button', action);
     const room = () =>
       port.evaluate((n) => n.scrollHeight - n.clientHeight - n.scrollTop);
     if (atFooter) {
@@ -19896,6 +20046,14 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     }
     const label = atFooter ? 1940 : 640;
     const retry = await marker(label);
+    if (nested) {
+      expect(await outer()).toBe(expectedOuter);
+      const bottom = await toolbar.evaluate(
+        (n) => n.parentElement!.getBoundingClientRect().bottom,
+      );
+      expect(bottom).toBeGreaterThan((await port.boundingBox())!.y);
+      expect(bottom).toBeLessThanOrEqual((await area.boundingBox())!.y);
+    }
     if (!atFooter) expect(await focused()).toBe(true);
     const saved = page.waitForEvent('download');
     if (atFooter) await footer.click();
@@ -19908,6 +20066,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       expect(await inner.count()).toBe(mode === 'return' ? 0 : 1);
       expect(Math.abs(cleared - before)).toBeLessThanOrEqual(1);
     } else expect(Math.abs(cleared - retry)).toBeLessThanOrEqual(1);
+    if (nested) expect(await outer()).toBe(expectedOuter);
     if (mode === 'pinned') expect(await room()).toBeLessThanOrEqual(1);
     return file;
   }
@@ -20003,6 +20162,18 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           calls,
           pending.resolve,
         );
+        if (!result) {
+          expect(downloads).toEqual([]);
+          expect(calls).toEqual([
+            'metadata',
+            'preview',
+            'download',
+            'favorite',
+            'error',
+            ...(imageCase === 'complete retry' ? ['metadata'] : []),
+          ]);
+          return;
+        }
         const bytes = await readFile((await result.path())!);
         expect(bytes.equals(Buffer.from(base64, 'base64'))).toBe(true);
         expect(downloads).toEqual([file.fileName]);

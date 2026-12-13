@@ -28,15 +28,10 @@ const PreviewLoaderRef = createContext<RefCallback<HTMLDivElement> | null>(
   null,
 );
 
-type PdfAnchor = {
+type ReadingAnchor = {
   scroll: HTMLElement;
-  top: number;
-  height: number;
   clipped?: { alert: Element; bottom: number };
-};
-
-type ReadingAnchor =
-  PdfAnchor | { scroll: HTMLElement; surface: Element; y: number };
+} & ({ top: number; height: number } | { surface: Element; y: number });
 
 type ReadingSlots = {
   slot: HTMLDivElement | null;
@@ -101,16 +96,39 @@ export class DocumentReadingArea extends Component<
     this.stopFit?.();
   }
 
+  private lastAlertAbove(edge: number) {
+    const alert = Array.from(
+      this.host?.querySelectorAll(':scope > [role="alert"]') ?? [],
+    ).findLast((node) => node.getBoundingClientRect().top < edge);
+    return alert && { alert, bottom: alert.getBoundingClientRect().bottom };
+  }
+
   // Read before React changes the heading. At the last page the browser
   // already clamps scrollTop when an alert disappears.
   override getSnapshotBeforeUpdate(): ReadingAnchor | null {
     const { slot, image } = this.state;
     if (image && this.host?.parentElement === image && image.scrollTop > 0) {
-      const edge = image.getBoundingClientRect().top;
-      if (this.host.getBoundingClientRect().bottom > edge) return null;
+      const area = this.area.current;
+      if (!area) return null;
+      // The outer footer can remain in view while the image scrolls back up.
+      const edge = Math.max(
+        image.getBoundingClientRect().top + image.clientTop,
+        area.getBoundingClientRect().top + area.clientTop,
+      );
+      let clipped;
+      if (this.host.getBoundingClientRect().bottom > edge) {
+        // Keep the toolbar or a fully visible retry in the normal flow.
+        clipped = this.lastAlertAbove(edge);
+        if (!clipped || clipped.bottom <= edge) return null;
+      }
       const surface = image.querySelector('[data-image-preview] img');
       if (!surface) return null;
-      return { scroll: image, surface, y: surface.getBoundingClientRect().top };
+      return {
+        scroll: image,
+        surface,
+        y: surface.getBoundingClientRect().top,
+        clipped,
+      };
     }
     const scroll = slot?.closest<HTMLElement>(
       '[data-document-zoom-scrollport]',
@@ -122,12 +140,8 @@ export class DocumentReadingArea extends Component<
     if (top < height) {
       // Track the last alert crossing the top edge. A second alert can
       // appear above it or disappear below it without replacing this node.
-      const edge = scroll.getBoundingClientRect().top;
-      const alert = Array.from(
-        this.host?.querySelectorAll(':scope > [role="alert"]') ?? [],
-      ).findLast((node) => node.getBoundingClientRect().top < edge);
-      if (!alert) return null;
-      const clipped = { alert, bottom: alert.getBoundingClientRect().bottom };
+      const clipped = this.lastAlertAbove(scroll.getBoundingClientRect().top);
+      if (!clipped) return null;
       return { scroll, top, height, clipped };
     }
     return { scroll, top, height };
@@ -197,7 +211,12 @@ export class DocumentReadingArea extends Component<
       if (before && 'surface' in before) {
         // Include alert margins and account for any clamping at the image bottom.
         if (image === before.scroll && image.contains(before.surface)) {
-          const delta = before.surface.getBoundingClientRect().top - before.y;
+          // A surviving tail wins when a second, complete alert is dismissed below it.
+          const { clipped } = before;
+          const delta =
+            clipped && host.contains(clipped.alert)
+              ? clipped.alert.getBoundingClientRect().bottom - clipped.bottom
+              : before.surface.getBoundingClientRect().top - before.y;
           if (delta) image.scrollTop += delta;
         }
         return;
