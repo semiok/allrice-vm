@@ -29,7 +29,6 @@ import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
 import { savePanelDownload } from '../../../apps/web/lib/chatflow/employee-panel-data';
-import { StatusNotice } from '@allrice/ui/workbench';
 import { WorkbenchToastNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   WorkbenchFilesPanel,
@@ -930,7 +929,9 @@ function WorkspaceSvgDownload({
         {state?.busy ? '正在下载…' : '下载 SVG'}
       </Button>
       {state?.failed && (
-        <StatusNotice>无法下载此文件，请检查访问权限后重试。</StatusNotice>
+        <WorkbenchToastNotice>
+          无法下载此文件，请检查访问权限后重试。
+        </WorkbenchToastNotice>
       )}
     </div>
   );
