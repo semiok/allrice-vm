@@ -640,6 +640,7 @@ export function registerVocationalCatalogTests() {
           let subagentInstalled = false;
           let subagentRevision = 1;
           let subagentEmployees = [peer];
+          let holdSubagentRead: (() => Promise<void>) | undefined;
           let failPeerModules = true;
           let brandShelfReads = 0;
           let holdPeerModules = false;
@@ -989,13 +990,13 @@ export function registerVocationalCatalogTests() {
                 subagentRevision++;
                 subagentEmployees = [];
               }
-              await route.fulfill({
-                json: {
-                  revision: subagentRevision,
-                  installed: subagentInstalled,
-                  enabledEmployeeIds: subagentEmployees,
-                },
-              });
+              const json = {
+                revision: subagentRevision,
+                installed: subagentInstalled,
+                enabledEmployeeIds: subagentEmployees,
+              };
+              if (request.method() === 'GET') await holdSubagentRead?.();
+              await route.fulfill({ json });
             } else if (
               url.pathname.endsWith('/modules') &&
               request.method() === 'POST'
@@ -1211,6 +1212,68 @@ export function registerVocationalCatalogTests() {
             .getByRole('button', { name: '用这个示例' })
             .click();
           await welcome.getByText('当前员工暂时无法使用子智能体。').waitFor();
+          subagentEmployees = [target.employeeInstanceId];
+          await updateGuide(subagentChanged);
+          await welcome.getByRole('button', { name: /^子智能体/ }).click();
+          const useExample = subagentExample.getByRole('button', {
+            name: '用这个示例',
+          });
+          const subagentDraft = page.locator(
+            '[data-composer-input][contenteditable="true"]',
+          );
+          const beforeRevocation = await subagentDraft.innerText();
+          const useStarted = Promise.withResolvers<void>();
+          const releaseOldGrant = Promise.withResolvers<void>();
+          const refreshStarted = Promise.withResolvers<void>();
+          const releaseNewGrant = Promise.withResolvers<void>();
+          holdSubagentRead = () => {
+            useStarted.resolve();
+            return releaseOldGrant.promise;
+          };
+          try {
+            await useExample.click();
+            await awaitBrowserGate(
+              useStarted.promise,
+              'subagent example grant',
+            );
+            subagentEmployees = [peer];
+            subagentRevision++;
+            holdSubagentRead = () => {
+              refreshStarted.resolve();
+              return releaseNewGrant.promise;
+            };
+            await page.evaluate(
+              ({ topic, workspaceId, employeeId }) => {
+                const channel = new BroadcastChannel(topic);
+                channel.postMessage({ workspaceId, employees: [employeeId] });
+                channel.close();
+              },
+              {
+                topic: subagentChanged,
+                workspaceId: target.workspaceId,
+                employeeId: target.employeeInstanceId,
+              },
+            );
+            await awaitBrowserGate(
+              refreshStarted.promise,
+              'subagent grant refresh',
+            );
+            // Finish the click while its fresh authorization response is held.
+            releaseOldGrant.resolve();
+            await expect
+              .poll(() =>
+                useExample.evaluateAll((buttons) =>
+                  buttons.every((button) => !button.matches(':disabled')),
+                ),
+              )
+              .toBe(true);
+            expect(await subagentDraft.innerText()).toBe(beforeRevocation);
+          } finally {
+            holdSubagentRead = undefined;
+            releaseOldGrant.resolve();
+            releaseNewGrant.resolve();
+          }
+          await subagentExample.waitFor({ state: 'hidden' });
           await backFromGuide.click();
           subagentInstalled = false;
           await updateGuide(subagentChanged);

@@ -451,11 +451,16 @@ function NewSessionGuide({
       span &&
       (example.kind === 'team' || example.kind === 'subagent')
     ) {
+      const scope = root.root.target;
       const operation = new AbortController();
       detailRequest.current = operation;
       setOpening(true);
+      // An invalidation can arrive before the in-flight grant read resolves.
+      const stopWatchingGrant =
+        example.kind === 'subagent'
+          ? subagentPluginClient.watch(scope, () => operation.abort())
+          : undefined;
       try {
-        const scope = root.root.target;
         const allowed =
           example.kind === 'team'
             ? await sources.teamTasks?.verify(root, operation.signal)
@@ -481,6 +486,7 @@ function NewSessionGuide({
           return;
         }
       } finally {
+        stopWatchingGrant?.();
         finishDetailRequest(operation);
       }
     }
