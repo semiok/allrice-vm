@@ -1530,6 +1530,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               gatewayFrames: turn.frames,
               pg: rows,
               facts,
+              ...(turn.frames !== expectedFrames && {
+                recentGrants: grantReads.slice(-4),
+                recentSkillReads: reads.slice(-4),
+                nativeDiagnostics: fixture.nativeDiagnostics().slice(-8),
+              }),
             }),
           );
           if (upgradeGrantTimeout) {
