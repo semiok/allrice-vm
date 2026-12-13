@@ -399,12 +399,14 @@ it.each(['schedule', 'subagent-settled'])(
     expect(await read()).toEqual({
       messages: new Set([current]),
       ids: new Set([current.id]),
+      turn: 2,
       independentOfHuman: true,
     });
     expect(await read({ messages: [previous, changed] })).toBeUndefined();
     expect(await read({ messages: [previous] })).toEqual({
       messages: new Set(),
       ids: new Set([current.id]),
+      turn: 2,
       independentOfHuman: true,
     });
     if (kind === 'subagent-settled') {

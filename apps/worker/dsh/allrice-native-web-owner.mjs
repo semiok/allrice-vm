@@ -656,6 +656,7 @@ export async function readSkillInputAdmission(
     return {
       messages: admitted,
       ids: new Set(inputs.keys()),
+      turn: origin.turn,
       independentOfHuman: inheritedRelay || origin.prompts.length === 0,
     };
 }

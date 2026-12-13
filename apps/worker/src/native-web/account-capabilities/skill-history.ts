@@ -35,6 +35,7 @@ type Message = GenerateOptions['messages'][number];
 export type SkillInputAdmission = {
   readonly messages: ReadonlySet<Message>;
   readonly ids: ReadonlySet<string>;
+  readonly turn: number;
   readonly independentOfHuman: boolean;
 };
 type Phase = 'assistant' | 'compaction';
@@ -43,9 +44,14 @@ type Dispatch = {
   phase: Phase;
   anchor: number;
   sources: string[];
-  admitted?: string[];
+  admitted?: AdmittedLineage;
 };
-type Lineage = { sources: readonly string[]; admitted?: readonly string[] };
+type AdmittedLineage = {
+  turn: number;
+  ids: readonly string[];
+  ordinary: readonly string[];
+};
+type Lineage = { sources: readonly string[]; admitted?: AdmittedLineage };
 type Load = {
   version: 1;
   phase: 'load';
@@ -126,14 +132,12 @@ export function coversStoredSkill(
   stored: StoredContent | undefined,
   text: string,
 ) {
+  const ordinary = current?.admitted?.ordinary ?? current?.sources;
   return (
     !!stored &&
     stored.digest === skillContentDigest(text) &&
     stored.sources.every(
-      (source) =>
-        source !== unknownSource &&
-        !current?.admitted &&
-        current?.sources.includes(source),
+      (source) => source !== unknownSource && ordinary?.includes(source),
     )
   );
 }
@@ -290,14 +294,16 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
   const questions = new Map<string, readonly string[]>();
   const summaries = new Map<number, { id: string; lineage: Lineage }>();
   const inherited = new Set<string>();
-  let assistant: { anchor: number; lineage?: Lineage } | undefined;
+  let assistant:
+    { anchor: number; turn: number; lineage?: Lineage } | undefined;
   let lastAssistantSources: readonly string[] | undefined;
-  let compaction: { anchor: number; id: string; lineage?: Lineage } | undefined;
+  let compaction:
+    { anchor: number; turn: number; id: string; lineage?: Lineage } | undefined;
 
   function attach(
     id: string,
     sources: readonly string[],
-    admitted?: readonly string[],
+    admitted?: AdmittedLineage,
   ) {
     byMessage.set(id, { sources, admitted });
     for (const source of sources) inherited.add(source);
@@ -349,12 +355,19 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         Array.isArray(record.sources) &&
         record.sources.every((source) => typeof source === 'string')
       ) {
+        const proof = record.admitted;
         const admitted =
-          Array.isArray(record.admitted) &&
-          record.admitted.length > 0 &&
-          record.admitted.length <= 64 &&
-          record.admitted.every((id) => typeof id === 'string' && id.length > 0)
-            ? record.admitted
+          proof?.turn === target.turn &&
+          Array.isArray(proof.ids) &&
+          proof.ids.length > 0 &&
+          proof.ids.length <= 64 &&
+          proof.ids.every((id) => typeof id === 'string' && id.length > 0) &&
+          Array.isArray(proof.ordinary) &&
+          proof.ordinary.every(
+            (source) =>
+              typeof source === 'string' && record.sources.includes(source),
+          )
+            ? proof
             : undefined;
         target.lineage = { sources: record.sources, admitted };
       }
@@ -366,7 +379,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         break;
       case 'step/start':
         spawnDescriptions.clear();
-        assistant = { anchor: event.seq };
+        assistant = { anchor: event.seq, turn: event.data.turn };
         break;
       case 'assistant/attempt':
         if (assistant) assistant.lineage = undefined;
@@ -385,7 +398,11 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         break;
       }
       case 'compaction/start':
-        compaction = { anchor: event.seq, id: event.data.compactionId };
+        compaction = {
+          anchor: event.seq,
+          turn: event.data.turn,
+          id: event.data.compactionId,
+        };
         break;
       case 'compaction/summary':
         if (
@@ -415,7 +432,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
               try {
                 const description = jsonObject(block.arguments)?.description;
                 if (typeof description === 'string')
-                  spawnDescriptions.set(description.trim(), sources);
+                  spawnDescriptions.set(description, sources);
               } catch {
                 // The native call cannot produce a label from invalid JSON.
               }
@@ -529,9 +546,12 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
               ) {
                 const fields = schedules.get(written.id) ?? {};
                 for (const field of scheduleContentFields) {
-                  if (scheduleArgumentMatches(args[field], written[field]))
+                  if (!scheduleArgumentMatches(args[field], written[field]))
+                    continue;
+                  const digest = skillContentDigest(written[field]);
+                  if (fields[field]?.digest !== digest)
                     fields[field] = {
-                      digest: skillContentDigest(written[field]),
+                      digest,
                       sources: call.sources,
                     };
                 }
@@ -544,7 +564,11 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         }
         const lineage = {
           sources: mergeSources([call?.sources ?? fallback(), own]),
-          admitted: own.length ? undefined : call?.admitted,
+          admitted: call?.admitted && {
+            turn: call.admitted.turn,
+            ids: call.admitted.ids,
+            ordinary: mergeSources([call.admitted.ordinary, own]),
+          },
         };
         toolResults.set(event.seq, {
           id: message.id,
@@ -660,16 +684,21 @@ export function projectSkillHistory(
   admission?: SkillInputAdmission,
 ) {
   const sourcesFor = (message: Message) => messageSources(message, history);
-  function admissionsFor(message: Message) {
+  function admissionsFor(message: Message): AdmittedLineage | undefined {
     if (!message.id || !admission?.ids.size) return;
     if (message.role === 'user' && admission.messages.has(message))
-      return [message.id];
+      return { turn: admission.turn, ids: [message.id], ordinary: noSources };
     const inherited = history.byMessage.get(message.id)?.admitted;
-    if (inherited?.every((id) => admission.ids.has(id))) return inherited;
+    if (
+      inherited?.turn === admission.turn &&
+      inherited.ids.every((id) => admission.ids.has(id))
+    )
+      return inherited;
   }
   const visible = (message: Message) =>
-    !!admissionsFor(message) ||
-    sourcesFor(message).every((source) => allowed.has(source));
+    (admissionsFor(message)?.ordinary ?? sourcesFor(message)).every((source) =>
+      allowed.has(source),
+    );
   // A provider can reuse a call ID on a later assistant message. Pair each
   // result with its preceding occurrence before dropping either side.
   type Pair = { blocked: boolean };
@@ -736,9 +765,9 @@ export function projectSkillHistory(
     for (const source of sourcesFor(message)) {
       // The Host proves the native occurrence for this turn. Keep the input's
       // lineage in the dispatch record so later turns still recheck it.
-      if (admitted && !allowed.has(source)) {
+      if (admitted && !admitted.ordinary.includes(source)) {
         admittedInputSources.add(source);
-        for (const id of admitted) usedAdmissions.add(id);
+        for (const id of admitted.ids) usedAdmissions.add(id);
       } else sources.add(source);
     }
   }
@@ -757,12 +786,18 @@ export function projectSkillHistory(
       version: 1,
       phase,
       anchor: boundary.anchor,
-      sources: [...sources, ...admittedInputSources],
+      sources: [...new Set([...sources, ...admittedInputSources])],
       // A subsequent native step can use its own tool results while the same
       // inputs are still admitted. A separate Skill-authorized source must
       // always go through its own current fence.
-      ...(!sources.size &&
-        usedAdmissions.size && { admitted: [...usedAdmissions] }),
+      ...(usedAdmissions.size &&
+        admission && {
+          admitted: {
+            turn: admission.turn,
+            ids: [...usedAdmissions],
+            ordinary: [...sources],
+          },
+        }),
     });
   return {
     request: projected ? { ...request, messages } : request,

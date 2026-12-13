@@ -423,6 +423,7 @@ it('checks catalog disclosures and standalone resources without discarding nativ
   const admit = async (visible = true) => ({
     ids: new Set([schedule.id]),
     messages: new Set(visible ? [schedule] : []),
+    turn: 2,
     independentOfHuman: true,
   });
   try {
@@ -574,6 +575,7 @@ it('checks catalog disclosures and standalone resources without discarding nativ
       async () => ({
         ids: new Set([goal.id]),
         messages: new Set([goal]),
+        turn: 4,
         independentOfHuman: true,
       }),
     );
@@ -585,6 +587,151 @@ it('checks catalog disclosures and standalone resources without discarding nativ
   } finally {
     await ctx.fiber.dispose();
   }
+});
+
+it('keeps an admitted reminder and a live Skill separately authorized through mixed-turn compaction', () => {
+  const session = Session.create(SessionId('mixed-reminder-compaction'));
+  const model = { provider: 'fixture', model: 'local' };
+  const skill = (name: string, digit: string) => {
+    const revision = 'sha256:' + digit.repeat(64);
+    return createUserMessage({
+      source: {
+        kind: 'skill-catalog',
+        form: 'catalog',
+        entries: [{ name, description: 'Fixture instructions' }],
+        ...{ allriceCatalogRevisions: [revision] },
+      },
+      content: [
+        {
+          type: 'text',
+          text:
+            '<available_skills>\n- `' +
+            name +
+            '`: Fixture instructions\n</available_skills>',
+        },
+      ],
+    });
+  };
+  const old = skill('retired', '1');
+  const live = skill('active', '2');
+  const allowed = new Set([
+    skillHistorySource('active', 'sha256:' + '2'.repeat(64), 'model'),
+  ]);
+  const human = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Review this separately.' }],
+  });
+  const schedule = createUserMessage({
+    source: { kind: 'schedule' } as unknown as Parameters<
+      typeof createUserMessage
+    >[0]['source'],
+    content: [{ type: 'text', text: 'Run the admitted reminder.' }],
+  });
+  const admission = {
+    messages: new Set([schedule]),
+    ids: new Set([schedule.id]),
+    turn: 2,
+    independentOfHuman: false,
+  };
+  const history = () => readSkillHistory(session.snapshotEvents());
+  const append: Parameters<typeof projectSkillHistory>[3] = (proof) =>
+    appendPluginRecord(session, skillHistoryRecord, proof);
+  session.append('turn/start', { turn: 1 });
+  session.append('user/message', old, { surfaceOp: 'append' });
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  session.append('turn/start', { turn: 2 });
+  session.append('user/message', human, { surfaceOp: 'append' });
+  const adopted = session.append('user/message', schedule, {
+    surfaceOp: 'append',
+  });
+  const catalog = session.append('user/message', live, { surfaceOp: 'append' });
+  session.append('step/start', { turn: 2, step: 1 });
+  const first = projectSkillHistory(
+    { ...model, messages: [old, human, schedule, live] },
+    history(),
+    allowed,
+    append,
+    admission,
+  );
+  expect(first.request.messages).toEqual([human, schedule, live]);
+  expect(first.sources).toEqual(allowed);
+  const callId = ToolCallId('mixed-reminder-tool');
+  const assistant = createAssistantMessage({
+    source: model,
+    content: [
+      { type: 'tool-call', name: 'todo_write', id: callId, arguments: '{}' },
+    ],
+  });
+  const result = createToolResultMessage({
+    callId,
+    isError: false,
+    content: [{ type: 'text', text: 'Recorded the authorized steps.' }],
+  });
+  session.append(
+    'assistant/message',
+    { message: assistant, turn: 2, step: 1, stream: [] },
+    { surfaceOp: 'append' },
+  );
+  session.append(
+    'tool/result',
+    { message: result, turn: 2, step: 1 },
+    { surfaceOp: 'append' },
+  );
+  session.append('step/end', { turn: 2, step: 1 });
+  const compactionId = CompactionId('mixed-reminder');
+  const opened = session.append('compaction/start', { compactionId, turn: 2 });
+  const compaction = projectSkillHistory(
+    { ...model, purpose: 'compaction', messages: [schedule, live] },
+    history(),
+    allowed,
+    append,
+    admission,
+  );
+  expect(compaction.sources).toEqual(allowed);
+  const checkpoint = createUserMessage({
+    source: { kind: 'compact-checkpoint', compactionId },
+    content: [
+      { type: 'text', text: 'Summary of the reminder and the active Skill.' },
+    ],
+  });
+  const summarized = session.append('compaction/summary', {
+    ...model,
+    compactionId,
+    summary: [...checkpoint.content],
+    rawOutput: [...checkpoint.content],
+    llmStreamCall: true,
+    shadowedRange: { start: adopted.seq, end: catalog.seq },
+    shadowedSeqs: [adopted.seq, catalog.seq],
+    shadowedTokenCount: 1,
+  });
+  session.append('user/message', checkpoint, {
+    surfaceOp: { op: 'replace', startSeq: adopted.seq, endSeq: catalog.seq },
+    sourceEventSeqs: [opened.seq, summarized.seq, adopted.seq, catalog.seq],
+  });
+  session.append('compaction/end', { compactionId, turn: 2 });
+  const after = { ...model, messages: [human, checkpoint, assistant, result] };
+  const afterAdmission = { ...admission, messages: new Set<never>() };
+  const resumed = projectSkillHistory(
+    after,
+    history(),
+    allowed,
+    undefined,
+    afterAdmission,
+  );
+  expect(resumed.request.messages).toEqual(after.messages);
+  expect(resumed.sources).toEqual(allowed);
+  expect(
+    projectSkillHistory(after, history(), new Set(), undefined, afterAdmission)
+      .request.messages,
+  ).toEqual([human]);
+  session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+  session.append('turn/start', { turn: 3 });
+  expect(
+    projectSkillHistory(after, history(), allowed, undefined, {
+      ...afterAdmission,
+      turn: 3,
+    }).request.messages,
+  ).toEqual([human]);
 });
 
 it('keeps the live source for an admitted steer and fails closed when its original occurrence differs', async () => {
