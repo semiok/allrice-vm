@@ -212,10 +212,10 @@ def render_svg(
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="540" height="270" viewBox="0 0 540 270" '
-            'role="img" aria-label="Powder XRD staged profile fit overlay, background, Bragg ticks, and residual">',
+            'role="img" aria-label="粉末 XRD 分阶段拟合、背景、布拉格峰位与残差">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="22" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            f"MAT17/MAT18 Powder XRD (Cu K-alpha): Si + NaCl Staged Fit (Rwp={rwp:.2f}%)</text>",
+            f"MAT17/MAT18 粉末 XRD (Cu Kα) · Si + NaCl 分阶段拟合 (Rwp={rwp:.2f}%)</text>",
             '<line x1="45" y1="165" x2="515" y2="165" stroke="#64748b"/>',
             '<line x1="45" y1="40" x2="45" y2="165" stroke="#64748b"/>',
             f'<polyline fill="none" stroke="#1e293b" stroke-width="1.2" points="{obs_pts}"/>',
@@ -225,7 +225,7 @@ def render_svg(
             '<line x1="45" y1="222" x2="515" y2="222" stroke="#94a3b8" stroke-dasharray="3,3"/>',
             f'<polyline fill="none" stroke="#2563eb" stroke-width="1.1" points="{res_pts}"/>',
             '<text x="45" y="260" font-family="sans-serif" font-size="10" fill="#475569">'
-            "Black: Obs | Red: Calc | Purple: Bkg | Ticks: Si (green) / NaCl (amber) | Blue: Residual</text>",
+            "衍射角 2θ (°) | 深蓝为模拟观测，红为计算，紫为背景，刻度为 Si（绿）与 NaCl（橙），蓝为残差</text>",
             "</svg>",
             "",
         ]
@@ -257,6 +257,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--refdata", type=Path, default=Path("/opt/refdata/materials-powder-xrd"))
+    parser.add_argument("--require-gsas", action="store_true", help="Require the GSAS-II import for environment acceptance")
     args = parser.parse_args()
     out_dir: Path = args.output
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -268,8 +269,8 @@ def main() -> None:
         with contextlib.redirect_stdout(sys.stderr):
             import GSASIIscriptable  # type: ignore  # noqa: F401
         gsas_available = True
-    except Exception:
-        gsas_available = False
+    except Exception as exc:
+        print(f"GSASIIscriptable import failed: {exc}", file=sys.stderr)
 
     # Optional real mineral powder scans from /opt/refdata/materials-powder-xrd
     real_minerals = {}
@@ -352,11 +353,7 @@ def main() -> None:
         "engine": "scipy-staged-profile-fit",
         "gsasIIImportCheck": gsas_available,
         "gsasIIUsedForFit": False,
-        "gsasIINote": (
-            "GSAS-II Python module import verified in sealed diffraction env; "
-            "benchmark staged profile fit executed via deterministic SciPy least_squares on synthetic SRM 640f + NaCl "
-            "alongside real Zenodo mineral .dat peak search."
-        ),
+        "gsasIINote": "GSASIIscriptable 已导入，未用于拟合" if gsas_available else "未能导入 GSASIIscriptable，未执行 GSAS-II 精修",
         "wavelengthAng": CU_KA_ANG,
         "radiation": "Cu K-alpha1",
         "twoThetaRangeDeg": [20.0, 80.0],
@@ -407,13 +404,14 @@ def main() -> None:
     ]
 
     report = (
-        "# MAT17/MAT18 粉末 XRD 物相初筛与分阶段精修实测报告\n\n"
+        "# MAT17/MAT18 粉末 XRD · SciPy 合成谱分阶段剖面拟合\n\n"
         f"- 拟合引擎：`{metrics['engine']}`（`{platform.system()} {platform.machine()}`；"
-        f"GSAS-II 模块导入可用：`{gsas_available}`，本基准分阶段剖面拟合由 SciPy 执行并独立完成实盘 Zenodo 矿物寻峰，不冒充 GSAS-II 精修）\n"
+        f"{metrics['gsasIINote']}）\n"
+        f"- 实盘 Zenodo 矿物寻峰 {len(real_minerals)}/3，{'、'.join(real_minerals) or '未读取到矿物谱，跳过'}\n"
         f"- 耗时：`{wall_s} s` | 峰值 RSS：`{rss_mib} MiB`\n"
         f"- 寻峰识别：共检出 `{len(peak_rows)}` 个显著衍射峰，相对零点未偏移参考峰匹配数 `{sum(1 for r in peak_rows if r['matched'])}`\n"
         f"- 选定保守候选（6 阶 Chebyshev 背景 + cell+Zero，锁定 U/V/W）：`Rwp={selected['rwpPct']}%`，`Rp={selected['rpPct']}%`，`wR-bkg={selected['wrBkgPct']}%`，`R-bkg={selected['rBkgPct']}%`，`GOF={selected['gof']}`\n"
-        f"- 精修晶胞：Si `a={selected['aSiAng']}({int(round(selected['aSiEsd']*1e6))}) Å`（偏差 `{si_dev_pct:.5f}%`）；"
+        f"- 合成谱拟合晶胞：Si `a={selected['aSiAng']}({int(round(selected['aSiEsd']*1e6))}) Å`（偏差 `{si_dev_pct:.5f}%`）；"
         f"NaCl `a={selected['aNaClAng']}({int(round(selected['aNaClEsd']*1e6))}) Å`（偏差 `{nacl_dev_pct:.5f}%`）\n"
         f"- 辩证审查：正残差未解释峰数 `{selected['unexplainedPositivePeaks']}`；10 阶背景未带来显著物理改善（`Rwp={fit_bkg10['rwpPct']}%`），保留 6 阶保守模型。\n"
     )
@@ -432,18 +430,25 @@ def main() -> None:
         "gsasIIAvailable": gsas_available,
         "refdataMounted": bool(real_minerals),
     }
+    checks = {
+        "dialecticalGatePassed": selected["unexplainedPositivePeaks"] == 0,
+        "siLatticeWithin01Pct": si_dev_pct < 0.1,
+        "naclLatticeWithin01Pct": nacl_dev_pct < 0.1,
+    }
+    if args.require_gsas:
+        checks["gsasIIImportCheck"] = gsas_available
     receipt = {
-        "status": "pass",
+        "status": "pass" if all(checks.values()) else "fail",
+        "gsasIIUsedForFit": False,
+        "engine": metrics["engine"],
         "dataSource": "sealed-refdata+synthetic-srm640f" if real_minerals else "synthetic-srm640f-nacl",
         "wallTimeSec": wall_s,
         "peakRssMiB": rss_mib,
-        "checks": {
-            "dialecticalGatePassed": selected["unexplainedPositivePeaks"] == 0,
-            "siLatticeWithin01Pct": si_dev_pct < 0.1,
-            "naclLatticeWithin01Pct": nacl_dev_pct < 0.1,
-        },
+        "checks": checks,
     }
     write_bundle(out_dir, payload, env_lock, receipt)
+    if receipt["status"] != "pass":
+        raise SystemExit(f"XRD benchmark checks failed: {checks}")
     print(json.dumps(metrics, ensure_ascii=False))
 
 

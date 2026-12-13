@@ -29,7 +29,7 @@ const RUN_ID = '55555555-5555-4555-8555-555555555555';
 function makeFile(
   path: string,
   content: Buffer | Uint8Array,
-  format: 'zip' | 'markdown' | 'json',
+  format: 'zip' | 'markdown' | 'json' | 'png',
 ) {
   const bytes = Buffer.from(content);
   const checksum = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -44,7 +44,12 @@ function makeFile(
       organizationId: ORG_ID,
       workspaceId: WORKSPACE_ID,
       ownerId: OWNER_ID,
-      mediaType: format === 'zip' ? 'application/zip' : 'text/markdown',
+      mediaType: {
+        zip: 'application/zip',
+        markdown: 'text/markdown',
+        png: 'image/png',
+        json: 'application/json',
+      }[format],
       checksum,
       sizeBytes: bytes.length,
       retentionUntil: null,
@@ -56,6 +61,44 @@ function makeFile(
 }
 
 describe('delivery-science-gate', () => {
+  it('extracts the same DOI from a first-edition source note or the two-file revision, never a bare PNG', async () => {
+    const signal = new AbortController().signal;
+    const figure = makeFile(
+      '/work/figure.png',
+      Buffer.from('89504e470d0a1a0a', 'hex'),
+      'png',
+    );
+    const doi = '10.1038/s41586-020-2649-2';
+    expect(
+      (await extractScienceDeliveryArtifacts([figure], signal)).citations,
+    ).toEqual([]);
+    for (const note of [
+      makeFile(
+        '/work/sources.md',
+        Buffer.from('来源 https://doi.org/' + doi + '\n'),
+        'markdown',
+      ),
+      makeFile(
+        '/work/manifest.json',
+        Buffer.from(
+          JSON.stringify({
+            seriesId: randomUUID(),
+            parentVersionId: randomUUID(),
+            replacesFeedbackIds: [randomUUID()],
+            citations: [{ doi }],
+          }),
+        ),
+        'json',
+      ),
+    ]) {
+      const result = await extractScienceDeliveryArtifacts(
+        [figure, note],
+        signal,
+      );
+      expect(result.citations.map((c) => c.doi)).toEqual([doi]);
+    }
+  });
+
   it('parses BibTeX citations cleanly including nested braces and multiple entries', () => {
     const bib = `
       @article{perdew1996,

@@ -223,22 +223,22 @@ def render_svg(trace: list[dict], out_svg: Path) -> None:
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="540" height="235" viewBox="0 0 540 235" '
-            'role="img" aria-label="MLIP MACE and CHGNet relaxation fmax and energy trace">',
+            'role="img" aria-label="MACE 与 CHGNet 松弛最大力与能量轨迹">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="22" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            "MAT08/MAT10 MLIP Relaxation: F_max (eV/A) &amp; Energy (eV/atom) vs Step</text>",
-            '<text x="45" y="45" font-family="sans-serif" font-size="11" fill="#334155">Max Force F_max (eV/A)</text>',
+            "MAT08/MAT10 机器学习势松弛 · 最大力与能量随步数的变化</text>",
+            '<text x="45" y="45" font-family="sans-serif" font-size="11" fill="#334155">最大力 F_max (eV/Å)</text>',
             '<line x1="45" y1="185" x2="245" y2="185" stroke="#64748b"/>',
             '<line x1="45" y1="60" x2="45" y2="185" stroke="#64748b"/>',
             f'<line x1="45" y1="{y_thr:.1f}" x2="245" y2="{y_thr:.1f}" stroke="#dc2626" stroke-dasharray="4,3"/>',
-            f'<text x="243" y="{y_thr - 4:.1f}" text-anchor="end" font-family="sans-serif" font-size="9" fill="#dc2626">0.02 eV/A</text>',
+            f'<text x="243" y="{y_thr - 4:.1f}" text-anchor="end" font-family="sans-serif" font-size="9" fill="#dc2626">0.02 eV/Å</text>',
             *f_lines,
-            '<text x="305" y="45" font-family="sans-serif" font-size="11" fill="#334155">Potential Energy (eV/atom)</text>',
+            '<text x="305" y="45" font-family="sans-serif" font-size="11" fill="#334155">势能 (eV/atom)</text>',
             '<line x1="305" y1="185" x2="505" y2="185" stroke="#64748b"/>',
             '<line x1="305" y1="60" x2="305" y2="185" stroke="#64748b"/>',
             *e_lines,
-            '<text x="45" y="215" font-family="sans-serif" font-size="11" fill="#2563eb">Blue: MACE-MP-0 small (MIT)</text>',
-            '<text x="260" y="215" font-family="sans-serif" font-size="11" fill="#d97706">Orange: CHGNet v0.3.0 (PyTorch CPU)</text>',
+            '<text x="45" y="215" font-family="sans-serif" font-size="11" fill="#2563eb">蓝色为 MACE-MP-0 small (MIT)</text>',
+            '<text x="260" y="215" font-family="sans-serif" font-size="11" fill="#d97706">橙色为 CHGNet v0.3.0 (PyTorch CPU)</text>',
             "</svg>",
             "",
         ]

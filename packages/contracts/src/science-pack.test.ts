@@ -34,15 +34,32 @@ describe('science-pack contracts', () => {
     expect(materialsSciencePackModuleRelease).toEqual({
       moduleId: MATERIALS_SCIENCE_PACK_ID,
       contractVersion: 1,
-      contentVersion: '1.0.0',
+      contentVersion: '1.1.0',
       digest: computed,
     });
   });
 
   it('aligns every volume binding with #186 role mount roots, artifact ids, digests, and mount flags', () => {
-    expect(materialsSciencePackRelease.volumes.length).toBeGreaterThanOrEqual(
-      10,
-    );
+    expect(materialsSciencePackRelease.volumes).toHaveLength(17);
+    expect(materialsSciencePackRelease.volumes.at(-1)).toMatchObject({
+      artifactId: 'materials-fonts',
+      role: 'data',
+      guestMount: '/opt/refdata/materials-fonts',
+      bytes: 25_165_824,
+      digest:
+        '828f78a63649287077ad0f7b522000c596af94662ae2ed96fe9cba3806f997b3',
+    });
+    const font = materialsSciencePackRelease.volumes.at(-1)!;
+    for (const change of [
+      { role: 'env' },
+      { digest: 'sha256:' + font.digest },
+      { mountFlags: 'ro,nosuid,nodev' },
+    ]) {
+      expect(
+        SciencePackVolumeBindingSchema.safeParse({ ...font, ...change })
+          .success,
+      ).toBe(false);
+    }
     const seen = new Set<string>();
     for (const volume of materialsSciencePackRelease.volumes) {
       expect(SciencePackVolumeBindingSchema.parse(volume)).toEqual(volume);
@@ -70,6 +87,8 @@ describe('science-pack contracts', () => {
       import.meta.url,
     );
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      version: string;
+      releaseDigest: string;
       vm: {
         readOnlyVolumes: Array<{
           artifactId: string;
@@ -77,11 +96,15 @@ describe('science-pack contracts', () => {
           guestMount: string;
           mode: string;
           status: 'sealed' | 'pending';
+          bytes?: number;
+          digest?: string;
+          imageName?: string;
         }>;
       };
       skills: Array<{
         id: string;
         name: string;
+        exampleTask: string;
         requirements: { envArtifactId: string };
       }>;
     };
@@ -94,22 +117,14 @@ describe('science-pack contracts', () => {
     const pendingArtifactIds = new Set(pendingVolumes.map((v) => v.artifactId));
 
     // Sealed volumes in pack-manifest.json must match the frozen contract volumes 1:1.
-    expect(
-      sealedVolumes.map(({ artifactId, role, guestMount, mode }) => ({
-        artifactId,
-        role,
-        guestMount,
-        mode,
+    expect(manifest.version).toBe(materialsSciencePackRelease.contentVersion);
+    expect(manifest.releaseDigest).toBe(MATERIALS_SCIENCE_PACK_RELEASE_DIGEST);
+    expect(sealedVolumes).toEqual(
+      materialsSciencePackRelease.volumes.map(({ mountFlags, ...volume }) => ({
+        ...volume,
+        mode: mountFlags,
+        status: 'sealed',
       })),
-    ).toEqual(
-      materialsSciencePackRelease.volumes.map(
-        ({ artifactId, role, guestMount, mountFlags }) => ({
-          artifactId,
-          role,
-          guestMount,
-          mode: mountFlags,
-        }),
-      ),
     );
     // Pending-transfer placeholders are tracked explicitly until sealed and rolled into a new releaseDigest.
     expect([...pendingArtifactIds].sort()).toEqual([
@@ -128,10 +143,91 @@ describe('science-pack contracts', () => {
     for (const skill of materialsSciencePackRelease.catalog.skills) {
       const entry = manifestMap.get(skill.name);
       expect(entry?.id).toBe(skill.skillUuid);
-      if (entry && !pendingArtifactIds.has(entry.requirements.envArtifactId)) {
-        expect(entry.requirements.envArtifactId).toBe(skill.envArtifactId);
-      }
+      expect(entry?.exampleTask).toBe(skill.exampleTask);
+      expect(entry?.requirements.envArtifactId).toBe(skill.envArtifactId);
     }
+    const { software, skills, examples } = materialsSciencePackRelease.catalog;
+    for (const item of [...software, ...skills, ...examples]) {
+      if (pendingArtifactIds.has(item.envArtifactId))
+        expect(item.summary).toContain('待挂载');
+    }
+    for (const example of examples) {
+      expect(example.envArtifactId).toBe(
+        manifestMap.get(example.skillId)?.requirements.envArtifactId,
+      );
+    }
+    const { datasets, models } = materialsSciencePackRelease.catalog;
+    expect(datasets.find((item) => item.id === 'sssp-ref')).toMatchObject({
+      volumeArtifactId: 'materials-reference',
+      mountSubpath: 'sssp',
+    });
+    expect(datasets.find((item) => item.id === 'cod-snapshot')).toMatchObject({
+      volumeArtifactId: 'materials-cod',
+      mountSubpath: 'cod_full.parquet',
+    });
+    expect(
+      datasets.find((item) => item.id === 'oqmd-alexandria'),
+    ).toMatchObject({
+      volumeArtifactId: 'materials-oqmd',
+      mountSubpath: 'formation-energy.sqlite',
+    });
+    expect(
+      datasets.find((item) => item.id === 'materials-tdb'),
+    ).not.toHaveProperty('mountSubpath');
+    for (const id of ['mace-mp0-small', 'chgnet']) {
+      expect(models.find((item) => item.id === id)?.summary).toContain(
+        'chem-mlip-cpu 待挂载',
+      );
+    }
+    for (const [id, artifact] of [
+      ['qe', 'chem-qe'],
+      ['lammps', 'chem-lammps'],
+    ]) {
+      expect(software.find((item) => item.id === id)?.envArtifactId).toBe(
+        artifact,
+      );
+    }
+  });
+
+  it('limits pending examples to input preparation and identifies the CHGNet volume digest', () => {
+    const { catalog, volumes } = materialsSciencePackRelease;
+    expect(catalog.skills).toHaveLength(10);
+    for (const [exampleId, skillId, prompt] of [
+      [
+        'example-mat01-qe',
+        'mat-qe-dft-convergence',
+        'QE 待挂载。请准备硅原胞的 SCF 输入，列出截断能与 k 点网格扫描计划，核对 SSSP 赝势摘要。仅交输入和计划，暂不求解。',
+      ],
+      [
+        'example-mat05-lammps',
+        'mat-lammps-elastic-md',
+        'LAMMPS 与 EAM 势文件待挂载。请准备 108 原子 FCC 铝超胞和 ±2% 体积应变输入，核对单位并列出所需势文件。暂不计算体积模量。',
+      ],
+      [
+        'example-mat08-mlip',
+        'mat-mlip-mace-chgnet',
+        '请准备可回读的扩展 XYZ 晶体结构输入，核对元素与周期性，列出 MACE 和 CHGNet 对照条件。计算环境待挂载，暂不推断或松弛，不替换模型。',
+      ],
+    ] as const) {
+      expect(
+        catalog.examples.find((item) => item.id === exampleId),
+      ).toMatchObject({ skillId, draftPrompt: prompt });
+      expect(catalog.skills.find((item) => item.id === skillId)).toMatchObject({
+        exampleTask: prompt,
+      });
+    }
+    const volume = volumes.find(
+      (item) => item.artifactId === 'materials-phase1-models',
+    )!;
+    expect(catalog.models.find((item) => item.id === 'chgnet')).toMatchObject({
+      volumeArtifactId: volume.artifactId,
+      sha256: volume.digest,
+      summary:
+        'chem-mlip-cpu 待挂载。所示 SHA-256 为材料模型数据卷摘要，CHGNet 检查点随计算环境核验。',
+    });
+    expect(
+      catalog.models.find((item) => item.id === 'mattersim-1m'),
+    ).toMatchObject({ volumeArtifactId: 'materials-mattersim' });
   });
 
   it('round-trips structured science mentions without embedding host paths or secrets', () => {
@@ -148,7 +244,7 @@ describe('science-pack contracts', () => {
     expect(encoded).not.toContain('/Users/');
     expect(decodeScienceMention(encoded)).toEqual({
       packId: MATERIALS_SCIENCE_PACK_ID,
-      packVersion: '1.0.0',
+      packVersion: '1.1.0',
       releaseDigest: materialsSciencePackRelease.releaseDigest,
       itemKind: 'software',
       itemId: 'lammps',

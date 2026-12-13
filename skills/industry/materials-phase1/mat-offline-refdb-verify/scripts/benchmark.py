@@ -19,6 +19,7 @@ import time
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import duckdb
 import gemmi
@@ -282,8 +283,8 @@ def verify_alexandria(bz2_path: Path) -> dict:
 
 def render_svg(cod: dict, oqmd: dict, jarvis: dict, alex: dict, data_source: str, out_svg: Path) -> None:
     rows = [
-        ("COD (Experimental)", f"{cod['recordId']} | NaCl SG#{cod['spaceGroup']} a={cod['latticeAAng']} A", "#2563eb"),
-        ("OQMD (DFT standard)", f"{oqmd['recordId']} | {oqmd['formula']} dH={oqmd['formationEnergyEvPerAtom']:.4f} eV/at", "#059669"),
+        ("COD（实验）", f"{cod['recordId']} | NaCl SG#{cod['spaceGroup']} a={cod['latticeAAng']} Å", "#2563eb"),
+        ("OQMD（DFT 标准态）", f"{oqmd['recordId']} | {oqmd['formula']} dH={oqmd['formationEnergyEvPerAtom']:.4f} eV/at", "#059669"),
         ("JARVIS-DFT (NIST)", f"{jarvis['recordId']} | Si optB88={jarvis['optb88vdwBandgapEv']} eV, mBJ={jarvis['mbjBandgapEv']} eV", "#d97706"),
         ("Alexandria (PBE 3D)", f"{alex['recordId']} | {alex['formula']} E={alex['energyPerAtomEv']:.4f} eV/at", "#7c3aed"),
     ]
@@ -292,18 +293,18 @@ def render_svg(cod: dict, oqmd: dict, jarvis: dict, alex: dict, data_source: str
         y = 60 + idx * 38
         items.append(
             f'<rect x="20" y="{y}" width="150" height="26" rx="4" fill="{color}"/>'
-            f'<text x="30" y="{y + 17}" font-family="sans-serif" font-size="11" font-weight="600" fill="#ffffff">{label}</text>'
-            f'<text x="182" y="{y + 17}" font-family="sans-serif" font-size="11" fill="#0f172a">{detail}</text>'
+            f'<text x="30" y="{y + 17}" font-family="sans-serif" font-size="11" font-weight="600" fill="#ffffff">{escape(label)}</text>'
+            f'<text x="182" y="{y + 17}" font-family="sans-serif" font-size="11" fill="#0f172a">{escape(detail)}</text>'
         )
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="560" height="240" viewBox="0 0 560 240" '
-            'role="img" aria-label="Offline reference database verification summary">',
+            'role="img" aria-label="离线参考库核验摘要">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
             '<text x="20" y="26" font-family="sans-serif" font-size="13" font-weight="600" fill="#0f172a">'
-            f"MAT14-16 Offline Reference DB Verification ({data_source})</text>",
+            f"MAT14-16 离线参考库核验 ({escape(data_source)})</text>",
             '<text x="20" y="44" font-family="sans-serif" font-size="10" fill="#b91c1c">'
-            "Method separation rule: NEVER mix DFT reference states across OQMD / JARVIS / Alexandria in one convex hull.</text>",
+            "不得将 OQMD、JARVIS 和 Alexandria 的不同 DFT 参考态混入同一凸包。</text>",
             *items,
             "</svg>",
             "",
@@ -343,11 +344,7 @@ def main() -> None:
     t0 = time.perf_counter()
     cod_real = args.refdata / "materials-cod/cod_full.parquet"
     oqmd_real = args.refdata / "materials-oqmd/formation-energy.sqlite"
-    jarvis_candidates = (
-        args.refdata / "materials/jdft_3d-9-24-2025.json.zip",
-        args.refdata / "materials-characterization/jdft_3d-9-24-2025.json.zip",
-    )
-    jarvis_real = next((p for p in jarvis_candidates if p.is_file()), jarvis_candidates[0])
+    jarvis_real = args.refdata / "materials-characterization/jdft_3d-9-24-2025.json.zip"
     alex_real = args.refdata / "materials-alexandria/alexandria_00000.json.bz2"
 
     sealed_flags = {

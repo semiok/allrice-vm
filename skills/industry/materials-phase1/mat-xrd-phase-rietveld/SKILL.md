@@ -1,9 +1,9 @@
 ---
 name: mat-xrd-phase-rietveld
-description: "执行粉末 XRD 衍射峰提取、Cu Kα 晶面间距换算与 COD 物相候选初筛，以及 GSAS-II 分阶段 Rietveld 精修与残差辩证审查，交付标准表征包。"
+description: "执行粉末 XRD 衍射峰提取、Cu Kα 晶面间距换算与 COD 物相候选初筛，以及 GSAS-II 分阶段 Rietveld 精修与残差辩证审查，交付标准表征包。通用计算与中文绘图首选 /opt/science/materials-crystal/crystal/bin/python。diffraction 只做精修，回 crystal 绘图。"
 metadata:
   displayName: "粉末 XRD 物相鉴定与 Rietveld 精修"
-  version: "1.0.0"
+  version: "1.1.0"
   matId: "MAT17/MAT18"
   packId: "materials-science-phase1"
   deliverableType: "research-characterization-bundle"
@@ -13,6 +13,8 @@ metadata:
 # 粉末 XRD 物相鉴定与 Rietveld 精修（MAT17 & MAT18）
 
 本技能覆盖粉末 X 射线衍射（XRD）分析完整闭环：先执行原始衍射谱读入、寻峰、Bragg 晶面间距 $d = \lambda / (2\sin\theta)$ 换算与离线 COD 候选物相匹配（MAT17），再使用真实 `GSAS-II`（`GSASIIscriptable`）进行保守分阶段 Rietveld 精修、晶胞/零点敏感性分支对照及正残差峰审查（MAT18）。
+
+通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。diffraction 只做精修，回 crystal 绘图。NaCl 等理论峰位用 crystal 模拟，注明波长、晶格参数和展宽。仅实测谱精修才进 diffraction。按 Bragg 定律反算峰位，标出有据可比的实验峰线，模拟谱不得称作精修。
 
 ## 科学工作流与关键守则
 
@@ -26,11 +28,38 @@ metadata:
    - 规范报告 `Rwp`、`Rp`、`R-bkg`、`wR-bkg`、`RF`、`RF²`、`GOF` 及由协方差矩阵给出的 `value(esd)`（严禁使用含糊的 `Rb`/`wRb` 缩写）；
    - 触发以下任一止损条件必须停止宣称收敛并如实披露：存在显著未解释的正残差峰（$I_{\text{obs}} - I_{\text{calc}} > 0$）、相关系数 $\ge 95\%$、非物理负峰形参数、严重 SVD 告警或背景吞峰。
 
+## 离线运行与最小交付
+
+同员工共享工作目录和只读卷。bash 断网，禁止 curl、pip、apt 探网。子代无 `web_search`、`materials_project_query`（MP）或 `present`。主员工按权限检索并落盘输入，子代查 `/opt/refdata/*`、离线计算和绘图。并发各用独立相对目录 `work/sub_<task>/`。每次 shell 都不继承 export 或 /tmp。派活时内联以下五行，换成实际目录和脚本，专用计算按下文换解释器。
+
+```bash
+set -eu
+mkdir -p work/sub_task && cd work/sub_task
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
+export FONT=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
+/opt/science/materials-crystal/crystal/bin/python plot.py
+```
+
+选配命令用 `shutil.which`、模块用 `importlib.util.find_spec` 判断。必需导入失败保留真实错误。每个绘图进程先执行
+
+```python
+import os
+from matplotlib import font_manager as fm, rcParams
+font = os.environ["FONT"]
+fm.fontManager.addfont(font)
+family = fm.FontProperties(fname=font).get_name()
+assert fm.findfont(fm.FontProperties(family=family), fallback_to_default=False) == font
+rcParams.update({"font.family": [family, "DejaVu Sans"], "axes.unicode_minus": True})
+```
+
+过程摘要、图题、坐标轴、图例默认中文，用户指定语言优先，保留公式、单位、专名和 DOI。对比图有同量纲同条件实验值时默认加参考线，标注条件与出处。主员工 `present` 前亲自读盘，核对 metrics.json/CSV 并复算关键值，回读 PNG，检查中文、−、Å、Ω、θ 和边界。多子图或密集图用 Pillow 局部裁剪，检查标注、误差棒和图例。仅当路由返回可见图像且实际看过才能称视觉复查，否则说明仅做程序检查，不凭口头汇总交付。
+
+下文及附件的全包要求只适用于复现包，SVG 留在包内。单独运行数值夹具时 SVG 文字依赖阅读端字体。正式验收脚本会把标签转成字形路径。面向用户的中文图用已注册字体渲染 PNG，复现包另制 SVG 时设 `rcParams["svg.fonttype"]="path"` 并核对成品。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列 `题名 — https://doi.org/<DOI>`，替换为真实 DOI，不裸写编号。无 DOI 则据实列出处。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
+
 ## AllRice 运行环境与资源适配
 
-- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/materials-characterization-env/diffraction/bin/python`（预装 Linux ARM64 源码编译 C/Fortran 核心的 `GSAS-II`、`scipy`、`numpy`、`matplotlib`）。
-  - 兼容当前只读测试盘前缀：`/opt/allrice/science/envs/materials/test-characterization-arm64-20261130/diffraction/bin/python`。
+- **专用环境路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 4.2 正式挂载点：`/opt/science/materials-characterization-env/diffraction/bin/python`（预装 Linux ARM64 源码编译 C/Fortran 核心的 `GSAS-II`、`scipy`、`numpy`）。此环境不预装 Matplotlib 或 Pillow。把紧凑 CSV/JSON 写入工作目录，回 crystal 绘图，禁止混拼 PYTHONPATH。
   - 确认可真实导入 `GSASIIscriptable` 或调用编译衍射核，不以 GUI 启动代替计算验证。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-powder-xrd`（Zenodo 20032690 紫水晶/石墨/方解石 Cu $K\alpha$ 实测粉末谱）与 `/opt/refdata/materials-cod`（CC0 实验晶体 CIF 源）。
@@ -47,7 +76,7 @@ metadata:
   - 若需大规模全库 COD 全谱匹配或超复杂非公度结构精修，切入 8 GiB 临时档或经授权的 SSH 算力节点接力并回传 `.gpx`/`.lst`/CIF 与残差数据。
 - **标准化交付包与渲染规范**：
   - 交付对象类型为 `research-characterization-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
-  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/peaks.csv`、`results/fit.csv`、`results/residual.csv`、`results/xrd_overlay.svg`（实测谱、拟合谱、差值残差曲线与标定 Bragg 峰位刻度图）及 `results/report.md`（含辩证审查表与证据边界声明）。
+  - 完整复现包须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/peaks.csv`、`results/fit.csv`、`results/residual.csv`、`results/xrd_overlay.svg`（实测谱、拟合谱、差值残差曲线与标定 Bragg 峰位刻度图）及 `results/report.md`（含辩证审查表与证据边界声明）。
   - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
 
 ## 上游来源与许可

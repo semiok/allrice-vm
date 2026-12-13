@@ -50,6 +50,12 @@ const volumeSchema = z.strictObject({
   guestMount: z.string().regex(/^\/opt\/(?:science|refdata)\/[a-z0-9-]+$/u),
   mode: z.enum(['ro,nosuid,nodev', 'ro,noexec,nosuid,nodev']),
   status: z.enum(['sealed', 'pending']),
+  imageName: z.string().min(1).optional(),
+  bytes: z.int().positive().optional(),
+  digest: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/u)
+    .optional(),
 });
 
 const upstreamSchema = z.strictObject({
@@ -126,6 +132,7 @@ const skillEntrySchema = z.strictObject({
 
 const packManifestSchema = z.strictObject({
   schemaVersion: z.literal(1),
+  releaseDigest: ChecksumSchema,
   packId: z.literal('materials-science-phase1'),
   version: z.string().regex(/^\d+\.\d+\.\d+$/u),
   industryId: z.literal('materials-science'),
@@ -178,6 +185,131 @@ function scanSecrets(text: string): string[] {
 }
 
 describe('AllRice 4.2.5 materials-phase1 industry skill pack', () => {
+  it('keeps the ARM64 release runner on the sealed input paths and preserves prior evidence', async () => {
+    const script = join(
+      repositoryRoot,
+      'scripts/run-materials-phase1-arm64-benchmarks.sh',
+    );
+    const runner = await readFile(script, 'utf8');
+    execFileSync('bash', ['-n', script]);
+    for (const path of [
+      'materials-cod/cod_full.parquet',
+      'materials-oqmd/formation-energy.sqlite',
+      'materials-characterization/jdft_3d-9-24-2025.json.zip',
+      'materials-reference/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF',
+      '/opt/science/chem-qe/bin/pw.x',
+      '/opt/science/chem-lammps/bin/lmp',
+      '/opt/science/chem-mlip-cpu/bin/python',
+    ])
+      expect(runner).toContain(path);
+    expect(runner).not.toMatch(
+      /\/opt\/allrice\/science|ALLOW_SYSTEM_PYTHON|PYTHON_BIN|command -v|rm -rf/u,
+    );
+    expect(runner).toContain(
+      '2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b',
+    );
+    expect(runner).toContain('sha256sum --check --status');
+    expect(runner).toContain('mkdir "$EVIDENCE_DIR"');
+    expect(runner).toContain('unset PYTHONHOME PYTHONPATH PYTHONOPTIMIZE');
+    expect(runner).toContain('export PYTHONNOUSERSITE=1');
+    expect(runner).toContain(
+      'any(value is not True for value in checks.values())',
+    );
+    const eis = await readFile(
+      join(packRoot, 'mat-eis-impedance-fit/scripts/benchmark.py'),
+      'utf8',
+    );
+    expect(eis).toContain('"validityMethod": method');
+    expect(eis).toContain('"rcFallbackWithin2Pct"');
+    expect(eis).toContain('"linKKWithin2Pct"');
+    expect(eis).toContain(
+      'residual_check: linkk_res["maxRelResidualPct"] < 2.0',
+    );
+    expect(eis).toContain(
+      '"status": "pass" if all(checks.values()) else "fail"',
+    );
+    expect(eis).toMatch(
+      /write_bundle\(out_dir, payload, env_lock, receipt\)\s+if receipt\["status"\] != "pass":\s+raise SystemExit/u,
+    );
+    expect(runner).not.toContain('echo "PASS');
+    expect(runner).toContain('--require-gsas');
+    expect(runner).toContain('checks.get("gsasIIImportCheck") is not True');
+    const host = await readFile(
+      join(
+        repositoryRoot,
+        'scripts/person-vm-image/run-materials-benchmark.mjs',
+      ),
+      'utf8',
+    );
+    for (const check of [
+      'createReadonlyVolumeResolver',
+      'assertReadonlyArtifactInspection',
+      'assertReadonlyGuestMounts',
+      'before.bootId',
+      'after.bootId',
+      'resultsSha256',
+    ]) {
+      expect(host).toContain(check);
+    }
+    const refdb = await readFile(
+      join(packRoot, 'mat-offline-refdb-verify/SKILL.md'),
+      'utf8',
+    );
+    expect(refdb).toContain('标准库增量解码');
+    expect(refdb).not.toContain('必须 `ijson`');
+  });
+
+  it('rejects contradictory EIS and missing GSAS-II receipts before chart conversion', async () => {
+    const runner = await readFile(
+      join(repositoryRoot, 'scripts/run-materials-phase1-arm64-benchmarks.sh'),
+      'utf8',
+    );
+    const postprocess = runner.split("<<'PY'\n")[1]!.split('\nPY\n')[0]!;
+    // Execute the actual release check on correctly hashed, but invalid, fixture bundles.
+    execFileSync(
+      'python3',
+      [
+        '-B',
+        '-I',
+        '-c',
+        `
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import hashlib, json, sys
+script = sys.stdin.read()
+with TemporaryDirectory() as tmp:
+    for index, (skill, checks, expected) in enumerate([
+        ("mat-eis-impedance-fit", {"linKKWithin2Pct": False}, "Failed or missing benchmark checks"),
+        ("mat-eis-impedance-fit", {"rcFallbackWithin2Pct": False}, "Failed or missing benchmark checks"),
+        ("mat-xrd-phase-rietveld", {"siLatticeWithin01Pct": True}, "Missing GSAS-II import proof"),
+    ]):
+        root = Path(tmp) / str(index) / skill
+        files = {
+            "checks/receipt.json": json.dumps({"dataSource":"sealed-refdata", "status":"pass", "checks":checks}).encode(),
+            "results/plot.svg": b"<svg/>",
+        }
+        for name, data in files.items():
+            (root/name).parent.mkdir(parents=True)
+            (root/name).write_bytes(data)
+        (root/"manifest.json").write_text(json.dumps({"files":{
+            name: {"size":len(data), "sha256":"sha256:"+hashlib.sha256(data).hexdigest()}
+            for name, data in files.items()
+        }}))
+        sys.argv = ["postprocess", str(root), "unused.otf"]
+        try:
+            exec(script, {})
+        except ValueError as exc:
+            if expected not in str(exc): raise
+        else:
+            raise AssertionError("invalid fixture was accepted")
+        if any((root/name).read_bytes()!=data for name,data in files.items()):
+            raise AssertionError("failure overwrote evidence")
+`,
+      ],
+      { input: postprocess },
+    );
+  });
+
   it('validates pack-manifest.json, DSH rc.2 importer compatibility, AllRice adaptation sections, and resource integrity for all 10 skills', async () => {
     const manifestRaw = await readFile(
       join(packRoot, 'pack-manifest.json'),
@@ -243,6 +375,10 @@ describe('AllRice 4.2.5 materials-phase1 industry skill pack', () => {
           `${skill.name} undeclared refdataMount ${refMount}`,
         ).toBe(true);
       }
+      expect(skill.version).toBe(manifest.version);
+      expect(skill.requirements.refdataMounts).toContain(
+        '/opt/refdata/materials-fonts',
+      );
       const skillDir = join(repositoryRoot, skill.directory);
       const rawSkill = await readFile(join(skillDir, 'SKILL.md'));
       const rawText = rawSkill.toString('utf8');

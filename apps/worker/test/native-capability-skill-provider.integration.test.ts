@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
+  MATERIALS_SCIENCE_PACK_VERSION,
   PersonalSkillConfirmResponseSchema,
   PersonalSkillRemoveResponseSchema,
   type PersonalSkillDefinition,
@@ -895,7 +896,7 @@ suite(
         );
         await f.db`insert into allrice_organization_industry_packs
           (organization_id, pack_id, pack_version, release_digest, enabled, memory_tier_mib, revision, updated_by, reason)
-          values (${identity.organizationId}, ${MATERIALS_SCIENCE_PACK_ID}, '1.0.0', ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, true, 4096, 1, ${identity.personId}, 'integration test enable')`;
+          values (${identity.organizationId}, ${MATERIALS_SCIENCE_PACK_ID}, ${MATERIALS_SCIENCE_PACK_VERSION}, ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, true, 4096, 1, ${identity.personId}, 'integration test enable')`;
         await watch.throughCommit(signal);
         expect(watchNotified).toBeGreaterThanOrEqual(1);
 
@@ -932,6 +933,26 @@ suite(
           '<skill-resource path="scripts/benchmark.py">',
         );
 
+        const guides = matEntries.filter(({ name }) =>
+          [
+            'mat-qe-dft-convergence',
+            'mat-lammps-elastic-md',
+            'mat-mlip-mace-chgnet',
+          ].includes(name),
+        );
+        expect(guides).toHaveLength(3);
+        for (const { name, revision } of guides) {
+          const request = { kind: 'body', name, revision } as const;
+          const guide = await accountSource.read(request, signal);
+          expect(guide).toMatchObject({
+            kind: 'body',
+            content: expect.stringContaining('可读指引、准备输入'),
+          });
+          expect(await nonAccountSource.read(request, signal)).toEqual({
+            kind: 'unavailable',
+          });
+        }
+
         // Non-account source never exposes account industry skills.
         const nonAccountCatalog = await nonAccountSource.read(
           { kind: 'list' },
@@ -948,7 +969,7 @@ suite(
         const beforeOptOutNotifies = watchNotified;
         await f.db`insert into allrice_employee_module_bindings
           (organization_id, workspace_id, owner_id, instance_id, module_id, contract_version, content_version, digest, revision, revoked_at)
-          values (${identity.organizationId}, ${identity.workspaceId}, ${identity.personId}, ${identity.employeeInstanceId}, ${MATERIALS_SCIENCE_PACK_ID}, 1, '1.0.0', ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, 1, clock_timestamp())`;
+          values (${identity.organizationId}, ${identity.workspaceId}, ${identity.personId}, ${identity.employeeInstanceId}, ${MATERIALS_SCIENCE_PACK_ID}, 1, ${MATERIALS_SCIENCE_PACK_VERSION}, ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, 1, clock_timestamp())`;
         await watch.throughCommit(signal);
         expect(watchNotified).toBeGreaterThan(beforeOptOutNotifies);
 
@@ -972,6 +993,12 @@ suite(
             signal,
           ),
         ).toEqual({ kind: 'unavailable' });
+
+        for (const { name, revision } of guides) {
+          expect(
+            await accountSource.read({ kind: 'body', name, revision }, signal),
+          ).toEqual({ kind: 'unavailable' });
+        }
 
         // Colleague still has all 10 mat-* skills.
         const colleagueCatalog = await otherEmployeeSource.read(
@@ -1034,7 +1061,7 @@ suite(
       try {
         await f.db`insert into allrice_organization_industry_packs
           (organization_id, pack_id, pack_version, release_digest, enabled, memory_tier_mib, revision, updated_by, reason)
-          values (${identity.organizationId}, ${MATERIALS_SCIENCE_PACK_ID}, '1.0.0', ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, true, 4096, 1, ${identity.personId}, 'scale invariance integration test')`;
+          values (${identity.organizationId}, ${MATERIALS_SCIENCE_PACK_ID}, ${MATERIALS_SCIENCE_PACK_VERSION}, ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, true, 4096, 1, ${identity.personId}, 'scale invariance integration test')`;
 
         // 1. O(1) SQL count invariance across 0 / 1 / 8 / 50 module bindings.
         let totalSql = 0;
@@ -1098,7 +1125,7 @@ suite(
             const targetIdentity = seeded % 2 === 0 ? identity : otherIdentity;
             await f.db`insert into allrice_employee_module_bindings
               (organization_id, workspace_id, owner_id, instance_id, module_id, contract_version, content_version, digest, revision, revoked_at)
-              values (${targetIdentity.organizationId}, ${targetIdentity.workspaceId}, ${targetIdentity.personId}, ${targetIdentity.employeeInstanceId}, ${`scale.probe.module.${seeded}`}, 1, '1.0.0', ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, 1, null)`;
+              values (${targetIdentity.organizationId}, ${targetIdentity.workspaceId}, ${targetIdentity.personId}, ${targetIdentity.employeeInstanceId}, ${`scale.probe.module.${seeded}`}, 1, ${MATERIALS_SCIENCE_PACK_VERSION}, ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, 1, null)`;
           }
           totalSql = 0;
           packStateSql = 0;

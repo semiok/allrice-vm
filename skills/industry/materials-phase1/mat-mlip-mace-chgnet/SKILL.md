@@ -1,9 +1,9 @@
 ---
 name: mat-mlip-mace-chgnet
-description: "在 Linux ARM64 CPU 上用 MACE-MP-0 与 CHGNet 执行通用机器学习原子势能量/受力/应力推断、微调规范检查及受限步数晶体结构松弛，交付标准计算包。"
+description: "在 Linux ARM64 CPU 上用 MACE-MP-0 与 CHGNet 执行通用机器学习原子势能量/受力/应力推断、微调规范检查及受限步数晶体结构松弛，交付标准计算包。通用计算与中文绘图首选 /opt/science/materials-crystal/crystal/bin/python。专用 chem 卷待挂载，不承诺求解。"
 metadata:
   displayName: "机器学习原子势推断与松弛（MACE / CHGNet）"
-  version: "1.0.0"
+  version: "1.1.0"
   matId: "MAT08/MAT10"
   packId: "materials-science-phase1"
   deliverableType: "research-computation-bundle"
@@ -12,7 +12,25 @@ metadata:
 
 # 机器学习原子势推断与松弛（MACE / CHGNet，MAT08 & MAT10）
 
+**当前能力**　chem-mlip-cpu 待挂载。示例、@ 提及和按名读取都不启动求解器。可读指引、准备输入。用 ASE 准备并读回扩展 XYZ，核对元素、晶胞、周期性与模型要求。权重盘不能证明 MACE 或 CHGNet 已安装，也不能据此声称 CHGNet 检查点可用。 对本地求解请求先说明缺少的卷和未执行的步骤，不执行待挂载求解器或其基准，不用系统程序、模拟数值或其他方法冒充结果。下文求解步骤仅供相应环境正式挂载后使用。
+
+**独立 MatterSim 路径**　用户选择 MatterSim 时，可用 `/opt/science/materials-mattersim/mattersim-cpu/bin/python` 与本地 1M 权重单独计算，如实标注模型、输入和单位。不得用它替代指定的 MACE 或 CHGNet。在当前只读 1.2.2 环境中，启动前另设 `KMP_AFFINITY=disabled OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1`。在导入计算器前用本进程同步日志，避免沙箱中不可用的多进程队列。保留诊断，失败时报告实际错误。
+
+```python
+import sys
+from mattersim.utils import logger_utils as log
+
+log.handlers["console"] = log.logger.add(sys.stdout, filter=log.log_filter, enqueue=False)
+from mattersim.forcefield import MatterSimCalculator
+
+calc = MatterSimCalculator(
+    load_path="/opt/refdata/materials-phase1-models/mattersim-v1.0.0-1M.pth", device="cpu"
+)
+```
+
 本技能整合 **MACE**（MAT08：多体等变通用势推断与微调规范）与 **CHGNet**（MAT10：含磁矩与电荷信息的通用晶体图神经网络势推断与结构松弛），全部面向 Linux ARM64 PyTorch CPU 只读封签权重运行，严禁隐式联网下载未审核权重。
+
+通用计算与中文绘图首选 `/opt/science/materials-crystal/crystal/bin/python`。专用 chem 卷待挂载，不承诺求解。
 
 ## 科学工作流与关键守则
 
@@ -25,12 +43,39 @@ metadata:
    - 按**母结构/原型分组**划分训练/验证/留出测试集，严禁将同一轨迹相邻帧同时放入训练集与留出集；无新标签时仅执行基线推断并明确标注 `finetuned: false`；
    - VASP 原始应力单位为 kB，导入 MACE 前必须乘以 $-1/160.21766208$ 转为 eV/Å³；小数据集（$< 500$ 结构）优先冻结主干（`freeze_backbone=True`）并沿用基础模型原子参考能 `E0s`；注意学习率敏感性（MACE-MP-0 默认 `lr=0.01`，而 MACE-OMAT 需 `lr=1e-4`）。
 
+## 离线运行与最小交付
+
+同员工共享工作目录和只读卷。bash 断网，禁止 curl、pip、apt 探网。子代无 `web_search`、`materials_project_query`（MP）或 `present`。主员工按权限检索并落盘输入，子代查 `/opt/refdata/*`、离线计算和绘图。并发各用独立相对目录 `work/sub_<task>/`。每次 shell 都不继承 export 或 /tmp。派活时内联以下五行，换成实际目录和脚本，专用计算按下文换解释器。
+
+```bash
+set -eu
+mkdir -p work/sub_task && cd work/sub_task
+export MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1
+export FONT=/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf
+/opt/science/materials-crystal/crystal/bin/python plot.py
+```
+
+选配命令用 `shutil.which`、模块用 `importlib.util.find_spec` 判断。必需导入失败保留真实错误。每个绘图进程先执行
+
+```python
+import os
+from matplotlib import font_manager as fm, rcParams
+font = os.environ["FONT"]
+fm.fontManager.addfont(font)
+family = fm.FontProperties(fname=font).get_name()
+assert fm.findfont(fm.FontProperties(family=family), fallback_to_default=False) == font
+rcParams.update({"font.family": [family, "DejaVu Sans"], "axes.unicode_minus": True})
+```
+
+过程摘要、图题、坐标轴、图例默认中文，用户指定语言优先，保留公式、单位、专名和 DOI。对比图有同量纲同条件实验值时默认加参考线，标注条件与出处。主员工 `present` 前亲自读盘，核对 metrics.json/CSV 并复算关键值，回读 PNG，检查中文、−、Å、Ω、θ 和边界。多子图或密集图用 Pillow 局部裁剪，检查标注、误差棒和图例。仅当路由返回可见图像且实际看过才能称视觉复查，否则说明仅做程序检查，不凭口头汇总交付。
+
+下文及附件的全包要求只适用于复现包，SVG 留在包内。单独运行数值夹具时 SVG 文字依赖阅读端字体。正式验收脚本会把标签转成字形路径。面向用户的中文图用已注册字体渲染 PNG，复现包另制 SVG 时设 `rcParams["svg.fonttype"]="path"` 并核对成品。用户明确只要单张纯图就只交该图，不擅加文件。依赖文献的首版默认同次 `present` 附极简 `sources.md`，列 `题名 — https://doi.org/<DOI>`，替换为真实 DOI，不裸写编号。无 DOI 则据实列出处。带 `replacesFeedbackIds` 的修订版恰好同目录两件，主件和 `manifest.json`。沿用真实 seriesId、parentVersionId 和反馈 ID，DOI 写进该清单顶层 `citations` 对象数组（每项含 `doi`），不加第三件。若单图限制与修订血缘冲突，先说明并澄清。聊天文本不参加文件引用核验，不给 present 加字段。
+
 ## AllRice 运行环境与资源适配
 
-- **环境激活路径（`role: 'env'`，`ro,nosuid,nodev`）**：
-  - 4.2 正式挂载点：`/opt/science/chem-mlip-cpu/bin/python`（预装 PyTorch CPU ARM64、`mace-torch`、`e3nn==0.4.4`、`chgnet`、`ase`、`pymatgen`；注意 `e3nn>=0.5` 反序列化 MACE-MP-0 旧权重会触发 `ValueError: too many values to unpack`，且 PyTorch $\ge 2.6$ 加载 MACE-MP-0 权重需显式设 `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1`）。
+- **专用环境路径（`role: 'env'`，`ro,nosuid,nodev`）**：
+  - 待挂载，当前不可用，封盘后路径为 `/opt/science/chem-mlip-cpu/bin/python`（预装 PyTorch CPU ARM64、`mace-torch`、`e3nn==0.4.4`、`chgnet`、`ase`、`pymatgen`；注意 `e3nn>=0.5` 反序列化 MACE-MP-0 旧权重会触发 `ValueError: too many values to unpack`，且 PyTorch $\ge 2.6$ 加载 MACE-MP-0 权重需显式设 `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1`）。
   - 已挂载 M1 只读 ARM64 MLIP 替代/补充环境：`/opt/science/materials-mattersim/mattersim-cpu/bin/python`（预装 `mattersim 1.2.2`、`phonopy 4.12.0`、`ase`、`pymatgen`，对应权重 `/opt/refdata/materials-phase1-models/mattersim-v1.0.0-{1M,5M}.pth`）与 `/opt/science/materials-phase1-native/deepmd-cpu/bin/python`（`deepmd 3.1.3`）；MACE/CHGNet 需待 `chem-mlip-cpu` 镜像挂载，禁止退化或用 MatterSim 冒充 MACE/CHGNet 报错时无声明替代。
-  - 兼容只读测试盘前缀：`/opt/allrice/science/envs/chem/test-ml-20261130/mlip-cpu/bin/python`。
 - **参考数据路径（`role: 'data'`，`ro,noexec,nosuid,nodev`）**：
   - 4.2 正式挂载点：`/opt/refdata/materials-phase1-models`（MIT 权重：`2023-12-10-mace-128-L0_energy_epoch-249.model` 等 6 份模型及 `source.json` 校验和）与 `/opt/refdata/materials-reference`。
   - 用户私有 DFT 微调标签仅存放在当前项目受权工作目录，禁止写入共享只读盘。
@@ -46,7 +91,7 @@ metadata:
   - 正式多 epoch 微调（$> 100$ 结构）或大体系 MLIP-MD 必须提示用户切换至经授权的 GPU/HPC SSH 算力接力，并将母结构拆分清单、基础权重 SHA-256、留出集 MAE 与最终 checkpoint 摘要归档回计算包。
 - **标准化交付包与渲染规范**：
   - 交付对象类型为 `research-computation-bundle`，完整契约见 [交付契约](references/delivery-contract.md)。
-  - 必须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/relaxation_trace.csv`、`results/mlip_relaxation.svg`（能量与最大力 $F_{\max}$ 随松弛步数双轴收敛图 + 对照阈值线）及 `results/report.md`。
+  - 完整复现包须产出 `manifest.json`、`environment/lock.json`、`checks/receipt.json`、`results/metrics.json`、`results/relaxation_trace.csv`、`results/mlip_relaxation.svg`（能量与最大力 $F_{\max}$ 随松弛步数双轴收敛图 + 对照阈值线）及 `results/report.md`。
   - 随包提供只读可复现基准脚本 [基准脚本](scripts/benchmark.py)。
 
 ## 上游来源与许可

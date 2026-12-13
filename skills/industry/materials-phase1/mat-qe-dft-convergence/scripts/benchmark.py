@@ -40,8 +40,6 @@ def find_upf(refdata: Path) -> Path:
         refdata / "sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF",
         refdata / "Si.pbe-n-rrkjus_psl.1.0.0.UPF",
         Path("/opt/refdata/materials-reference/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF"),
-        Path("/opt/refdata/materials/sssp/efficiency/Si.pbe-n-rrkjus_psl.1.0.0.UPF"),
-        Path("/opt/refdata/materials-sssp/Si.pbe-n-rrkjus_psl.1.0.0.UPF"),
     ]
     for c in candidates:
         if c.is_file():
@@ -57,14 +55,13 @@ def find_upf(refdata: Path) -> Path:
 
 
 def find_pwx(explicit: Path | None) -> Path:
-    if explicit and explicit.is_file():
+    if explicit is not None:
+        if not explicit.is_file() or not os.access(explicit, os.X_OK):
+            raise FileNotFoundError(f"Expected executable solver file: {explicit}")
         return explicit
-    for candidate in (
-        Path("/opt/science/chem-qe/bin/pw.x"),
-        Path("/opt/allrice/science/envs/chem/test-native-20261130/qe/bin/pw.x"),
-    ):
-        if candidate.is_file():
-            return candidate
+    candidate = Path("/opt/science/chem-qe/bin/pw.x")
+    if candidate.is_file():
+        return candidate
     found = shutil.which("pw.x")
     if found:
         return Path(found)
@@ -167,10 +164,10 @@ def render_svg(cutoff_rows: list[dict], kmesh_rows: list[dict], out_svg: Path) -
     svg = "\n".join(
         [
             '<svg xmlns="http://www.w3.org/2000/svg" width="540" height="230" viewBox="0 0 540 230" '
-            'role="img" aria-label="Quantum ESPRESSO Si convergence curves">',
+            'role="img" aria-label="Quantum ESPRESSO 硅收敛曲线">',
             '<rect width="100%" height="100%" fill="#ffffff"/>',
-            *panel(cutoff_rows, "ecutwfcRy", "Cutoff Scan |dE| (meV/atom, 4x4x4 k)", 10),
-            *panel(kmesh_rows, "kmesh", "k-Mesh Scan |dE| (meV/atom, 48 Ry)", 280),
+            *panel(cutoff_rows, "ecutwfcRy", "截断能扫描 |ΔE| (meV/atom, 4×4×4 k)", 10),
+            *panel(kmesh_rows, "kmesh", "k 网格扫描 |ΔE| (meV/atom, 48 Ry)", 280),
             "</svg>",
             "",
         ]

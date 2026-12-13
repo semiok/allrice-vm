@@ -98,6 +98,41 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
       expect(skill.revision).toMatch(/^sha256:[a-f0-9]{64}$/u);
       expect(skill.description.length).toBeGreaterThan(10);
       expect(skill.description.length).toBeLessThanOrEqual(500);
+      expect(skill.description).toContain('/opt/science/');
+      for (const instruction of [
+        'MPLBACKEND=Agg MPLCONFIGDIR=/tmp/mpl PYTHONDONTWRITEBYTECODE=1 PYTHONUTF8=1',
+        '/opt/refdata/materials-fonts/NotoSansCJKsc-Regular.otf',
+        'fm.fontManager.addfont(font)',
+        'fallback_to_default=False',
+        'bash 断网',
+        'web_search',
+        'materials_project_query',
+        'work/sub_<task>/',
+        '亲自读盘',
+        'Pillow 局部裁剪',
+        'sources.md',
+        'https://doi.org/<DOI>',
+        'replacesFeedbackIds',
+        'citations',
+      ])
+        expect(skill.content, skill.name).toContain(instruction);
+      expect(skill.content).not.toContain('/opt/allrice/science');
+      if (
+        ['mat-xrd-phase-rietveld', 'mat-raman-spectroscopy'].includes(
+          skill.name,
+        )
+      ) {
+        expect(skill.content).toContain('不预装 Matplotlib');
+        expect(skill.content).toContain('紧凑 CSV/JSON');
+      }
+      if (skill.name === 'mat-eis-impedance-fit') {
+        expect(skill.content).toContain(
+          '/opt/science/materials-phase1-native/electrochemical-impedance/bin/python plot.py',
+        );
+        expect(skill.content).toContain('sameSpectrumComparison');
+        expect(skill.content).toContain('负相角');
+        expect(skill.content).toContain('"svg.fonttype": "path"');
+      }
       // Frontmatter stripped; actionable resources embedded.
       expect(skill.content.startsWith('---\n')).toBe(false);
       expect(skill.content).toContain(
@@ -230,6 +265,32 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
         '<skill-resource path="scripts/benchmark.py">',
       );
       expect(loaded?.content).toContain('def main()');
+
+      // Pending solver dependencies still allow reading guidance by name.
+      for (const [name, dependency, input] of [
+        ['mat-qe-dft-convergence', 'chem-qe', 'SCF 输入'],
+        ['mat-lammps-elastic-md', 'chem-lammps 和 chem-eam', 'LAMMPS 结构文件'],
+        ['mat-mlip-mace-chgnet', 'chem-mlip-cpu', '扩展 XYZ'],
+      ] as const) {
+        const skill = await providerControl.run(
+          scope,
+          signal,
+          () => ctx.skills.get(name, { cwd: '/work', signal }),
+          false,
+        );
+        expect(skill?.content).toContain(`${dependency} 待挂载`);
+        expect(skill?.content).toContain('不执行待挂载求解器或其基准');
+        expect(skill?.content).toContain(input);
+        if (name === 'mat-mlip-mace-chgnet') {
+          expect(skill?.content).toContain(
+            '/opt/science/materials-mattersim/mattersim-cpu/bin/python',
+          );
+          expect(skill?.content).toContain(
+            '/opt/refdata/materials-phase1-models/mattersim-v1.0.0-1M.pth',
+          );
+          expect(skill?.content).toContain('不得用它替代指定的 MACE 或 CHGNet');
+        }
+      }
 
       // 3. Disabling pack + sending skills-changed invalidates DSH cache -> ZERO mat-* skills leaked!
       packEnabled = false;
