@@ -833,5 +833,3 @@ export function createScienceReviewBoardHandlers(
     },
   };
 }
-
-export const scienceReviewBoardHandlers = createScienceReviewBoardHandlers();
