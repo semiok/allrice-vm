@@ -42,6 +42,50 @@ describe('citation-l1-verifier', () => {
     });
   });
 
+  it('blocks invalid DOI syntax past both the remote count and time limits', async () => {
+    vi.stubEnv('ALLRICE_S2_API_KEY', '');
+    const fetcher: OwnedHttpsJsonFetcher = async (_url, { signal }) =>
+      new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        });
+      });
+    const verifier = createCitationL1Verifier({
+      batchBudgetMs: 100,
+      batchConcurrency: 1,
+      retractionWatchReader: createInMemoryRetractionWatchReader([]),
+      fetcher,
+    });
+    const citations = [
+      ...Array.from({ length: 201 }, (_, index) => ({
+        doi: `10.1000/long-batch-${index}`,
+      })),
+      { doi: 'invalid-after-budget' },
+    ];
+    const result = await verifier.verifyBatch(
+      citations,
+      new AbortController().signal,
+    );
+    expect(result).toMatchObject({
+      verdict: 'blocked',
+      summary: {
+        totalCitations: 202,
+        blockedCount: 1,
+        fabricatedCount: 1,
+        warnCount: 201,
+        blockedError: {
+          blockedCitations: [
+            { doi: 'invalid-after-budget', status: 'blocked_fabricated' },
+          ],
+        },
+      },
+    });
+    expect(result.summary.entries).toHaveLength(200);
+    expect(result.summary.entries).toContainEqual(
+      expect.objectContaining({ reasons: ['batch_budget_exceeded'] }),
+    );
+  });
+
   it('passes verified citations, skips Semantic Scholar when no commercial key is set, and caches 24h public metadata', async () => {
     vi.stubEnv('ALLRICE_S2_API_KEY', '');
     vi.stubEnv('ALLRICE_CROSSREF_MAILTO', 'science@allrice.example');
@@ -677,7 +721,7 @@ describe('citation-l1-verifier', () => {
       );
       expect(bigResult.verdict).toBe('warn');
       expect(bigResult.summary.entries).toHaveLength(200);
-      expect(bigResult.summary.totalCitations).toBe(200);
+      expect(bigResult.summary.totalCitations).toBe(bigBatch.length);
       expect(bigResult.summary.warningIds).toContain(
         'warn:batch:citation_limit_exceeded',
       );

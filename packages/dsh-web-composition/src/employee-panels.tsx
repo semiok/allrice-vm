@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import {
@@ -83,16 +84,8 @@ import {
   type EmployeePanelsHttpOptions,
 } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 
-import {
-  findEnabledSciencePack,
-  readScopedIndustryPacks,
-} from './employee-science-pack-http';
-import {
-  ScienceReviewBoardClientError,
-  formatScienceBundleResourceAddress,
-  sharedScienceReviewBoardCache,
-} from './employee-science-review-board-client';
-import { VocationalSkillRequestError } from './employee-vocational-skills-http';
+import { sciencePackScopeKey } from './employee-science-pack-http';
+import { formatScienceBundleResourceAddress } from './employee-science-review-board-client';
 
 const ReferencePublicationDialog = lazy(() =>
   import('../../../apps/web/app/chatflow/reference-publication-dialog').then(
@@ -137,6 +130,7 @@ type EmployeePanelContentProps = {
   signal: AbortSignal;
   kind: EmployeePanelKind;
   active?: boolean;
+  previewHeaderAction?: ReactNode;
 };
 
 type PublicationActions = {
@@ -280,6 +274,7 @@ function employeePanelView(
     signal,
     snapshot,
     active = true,
+    previewHeaderAction,
   }: EmployeePanelContentProps,
   publication?: PublicationActions,
 ) {
@@ -355,6 +350,7 @@ function employeePanelView(
             dataClient={props.dataClient}
             queryScope={props.queryScope}
             onAuthStatus={snapshot.files.onAuthStatus}
+            headerAction={previewHeaderAction}
             active={isActive}
             onBack={() => {
               current();
@@ -595,16 +591,20 @@ function EmployeeScienceReviewEntry({
 }) {
   if (!pack.useEnabled(sessionId, visible)) return null;
   return destination ? (
-    <div className={css.deliveryReviewAction}>
-      <Button type="button" variant="outline" size="sm" onClick={open}>
-        科研评审板中查看
-      </Button>
-    </div>
+    <Button
+      type="button"
+      variant="primary"
+      size="sm"
+      className={css.deliveryReviewAction}
+      onClick={open}
+    >
+      去评审板查看
+    </Button>
   ) : (
     <WorkbenchGuideAction
       icon={<IconChecklistOutlineRegular size={27} />}
       title="科研评审板"
-      description="查看科研产物、标注图表并核验待办"
+      description="查看、标注和对比科研图谱"
       onClick={open}
     />
   );
@@ -886,7 +886,7 @@ export function EmployeeNativeDelivery({
       visit,
     ],
   );
-  const { organizationId, employeeInstanceId, threadId } =
+  const { organizationId, employeeInstanceId } =
     snapshot?.publicationManagement ?? {};
   const viewerId = snapshot?.files.viewerId;
   const loginSessionId = snapshot?.loginSessionId;
@@ -894,14 +894,30 @@ export function EmployeeNativeDelivery({
   onAuthStatus.current = snapshot?.files.onAuthStatus;
   const workspaceId = snapshot?.files.workspaceId;
   const scopeKey = snapshot?.scopeKey;
+  const authorizationKey =
+    organizationId && workspaceId && viewerId && employeeInstanceId
+      ? sciencePackScopeKey({
+          organizationId,
+          workspaceId,
+          personId: viewerId,
+          loginSessionId,
+          employeeInstanceId,
+        })
+      : scopeKey;
+  const deliveryKey = JSON.stringify([
+    authorizationKey,
+    scopeKey,
+    sessionId,
+    tab.contentId,
+    visit,
+  ]);
   const [resolution, setResolution] = useState<{
-    signal: AbortSignal;
+    key: string;
+    authority?: AbortSignal;
     objectId: string | null;
     denied?: boolean;
     chooseOccurrence?: boolean;
     revision?: number;
-    requestId?: string;
-    fileName?: string;
     scienceBundle?: z.infer<
       typeof NativeDeliveryResolutionSchema
     >['scienceBundle'];
@@ -924,6 +940,7 @@ export function EmployeeNativeDelivery({
     const pending = new AbortController();
     const active = AbortSignal.any([signal, pending.signal]);
     const revision = filesScope?.denialRevision;
+    const identity = { key: deliveryKey, authority, revision };
     if (active.aborted) return;
     const assertCurrent = () => {
       assertEmployeePanelSession(ctx, sessionId);
@@ -943,13 +960,12 @@ export function EmployeeNativeDelivery({
           active,
         );
         assertCurrent();
-        setResolution({ signal, revision, objectId });
+        setResolution({ ...identity, objectId });
         return;
       }
       if (!exact) {
         setResolution({
-          signal,
-          revision,
+          ...identity,
           objectId: null,
           chooseOccurrence: true,
         });
@@ -1019,85 +1035,20 @@ export function EmployeeNativeDelivery({
         throw Error('DELIVERY_VERSION_UNAVAILABLE');
       const coordinate = await deliveryDigest([sessionId, path]);
       assertCurrent();
-      try {
-        const delivery = await data.resolveNativeDelivery(
-          { workspaceId, coordinate, occurrence },
-          active,
-        );
-        assertCurrent();
-        setResolution({ signal, revision, ...delivery });
-      } catch (cause) {
-        if (
-          getWorkbenchErrorStatus(cause) !== 404 ||
-          !organizationId ||
-          !employeeInstanceId ||
-          !threadId ||
-          !viewerId ||
-          !loginSessionId
-        )
-          throw cause;
-
-        assertCurrent();
-        const scope = {
-          organizationId,
-          workspaceId,
-          employeeInstanceId,
-          viewerId,
-          loginSessionId,
-        };
-        const { packs } = await readScopedIndustryPacks(
-          { ...scope, personId: viewerId },
-          active,
-        );
-        assertCurrent();
-        if (!findEnabledSciencePack(packs, employeeInstanceId)) throw cause;
-
-        const requestId = `dsh-delivery:${coordinate}:${occurrence}`;
-        const result = await sharedScienceReviewBoardCache.listBundles(
-          scope,
-          active,
-          {
-            threadId,
-            requestId,
-          },
-        );
-        assertCurrent();
-        const draft = result.draftReceipts.find(
-          (row) =>
-            row.requestId === requestId &&
-            row.threadId === threadId &&
-            row.citationVerdict === 'warn' &&
-            !row.override,
-        );
-        setResolution({
-          signal,
-          revision,
-          objectId: null,
-          ...(draft && {
-            requestId,
-            fileName: draft.preview?.fileName ?? path.split('/').at(-1),
-          }),
-        });
-      }
+      const delivery = await data.resolveNativeDelivery(
+        { workspaceId, coordinate, occurrence },
+        active,
+      );
+      assertCurrent();
+      setResolution({ ...identity, ...delivery });
     };
     void load().catch((cause) => {
       if (active.aborted) return;
-      const status =
-        cause instanceof ScienceReviewBoardClientError
-          ? cause.status
-          : getWorkbenchErrorStatus(cause);
+      const status = getWorkbenchErrorStatus(cause);
       const denied = status === 401 || status === 403;
       // A missing native coordinate is an unarchived file, not a denial of
       // the workspace's unrelated deliverables.
       if (denied) {
-        if (
-          (cause instanceof ScienceReviewBoardClientError ||
-            cause instanceof VocationalSkillRequestError) &&
-          status !== 401
-        ) {
-          setResolution({ signal, revision, objectId: null, denied });
-          return;
-        }
         if (filesScope)
           clearDeliverablesScopeOnDenial(filesScope, {
             status,
@@ -1107,7 +1058,7 @@ export function EmployeeNativeDelivery({
       }
       if (!signal.aborted && !pending.signal.aborted)
         setResolution({
-          signal,
+          ...identity,
           revision: filesScope?.denialRevision,
           objectId: null,
           denied,
@@ -1120,12 +1071,10 @@ export function EmployeeNativeDelivery({
     data,
     filesScope,
     workspaceId,
-    organizationId,
-    employeeInstanceId,
-    threadId,
-    viewerId,
     loginSessionId,
     scopeKey,
+    authority,
+    deliveryKey,
     sessionId,
     signal,
     tab.contentId,
@@ -1140,7 +1089,9 @@ export function EmployeeNativeDelivery({
   )
     return null;
   const current =
-    resolution?.signal === signal && resolution.revision === scopeRevision
+    resolution?.key === deliveryKey &&
+    !resolution.authority?.aborted &&
+    resolution.revision === scopeRevision
       ? resolution
       : undefined;
   if (filesScope?.signal.aborted || current?.denied)
@@ -1148,69 +1099,46 @@ export function EmployeeNativeDelivery({
   return (
     <div className={`${css.surface} ${css.body}`}>
       {current?.objectId ? (
-        <div className={css.deliveryPreview}>
-          {sciencePack && current.scienceBundle && (
-            <EmployeeScienceReviewEntry
-              pack={sciencePack}
-              sessionId={sessionId}
-              visible={tab.visible}
-              destination={current.scienceBundle}
-              open={() => {
-                assertEmployeePanelSession(ctx, sessionId);
-                assertEmployeePanelsCurrent(
-                  binding,
-                  sessionId,
-                  snapshot,
-                  signal,
-                );
-                tab.actions.openResource(
-                  formatScienceBundleResourceAddress({
+        <EmployeePanelContent
+          ctx={ctx}
+          binding={binding}
+          sessionId={sessionId}
+          signal={signal}
+          kind="files"
+          previewHeaderAction={
+            sciencePack &&
+            current.scienceBundle && (
+              <EmployeeScienceReviewEntry
+                pack={sciencePack}
+                sessionId={sessionId}
+                visible={tab.visible}
+                destination={current.scienceBundle}
+                open={() => {
+                  assertEmployeePanelSession(ctx, sessionId);
+                  assertEmployeePanelsCurrent(
+                    binding,
                     sessionId,
-                    ...current.scienceBundle,
-                  }),
-                );
-              }}
-            />
-          )}
-          <div className={css.deliveryPreviewFile}>
-            <EmployeePanelContent
-              ctx={ctx}
-              binding={binding}
-              sessionId={sessionId}
-              signal={signal}
-              kind="files"
-              snapshot={{
-                ...snapshot,
-                filePreview: {
-                  objectId: current.objectId,
-                  close: tab.actions.close,
-                },
-              }}
-            />
-          </div>
-        </div>
-      ) : current?.requestId ? (
-        <>
-          <strong>{current.fileName}</strong>
-          <p role="status">此版本待核验。</p>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              assertEmployeePanelSession(ctx, sessionId);
-              assertEmployeePanelsCurrent(binding, sessionId, snapshot, signal);
-              ctx.sidebarRight.openResource(
-                formatScienceBundleResourceAddress({
-                  sessionId,
-                  requestId: current.requestId,
-                }),
-              );
-            }}
-          >
-            去科研评审板核验
-          </Button>
-        </>
+                    snapshot,
+                    signal,
+                  );
+                  tab.actions.openResource(
+                    formatScienceBundleResourceAddress({
+                      sessionId,
+                      ...current.scienceBundle,
+                    }),
+                  );
+                }}
+              />
+            )
+          }
+          snapshot={{
+            ...snapshot,
+            filePreview: {
+              objectId: current.objectId,
+              close: tab.actions.close,
+            },
+          }}
+        />
       ) : current ? (
         <p role="status">
           {current.chooseOccurrence

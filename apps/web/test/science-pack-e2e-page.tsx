@@ -93,6 +93,7 @@ function ScienceVocationalAndMentionView() {
     { label: string; ref: string; serialized: string }[]
   >([]);
   const [submitCount, setSubmitCount] = useState(0);
+  const [sendError, setSendError] = useState<string>();
   const [runCount, setRunCount] = useState(0);
   const [triggerReady, setTriggerReady] = useState(0);
   const [refreshTick, setRefreshTick] = useState(0);
@@ -328,6 +329,25 @@ function ScienceVocationalAndMentionView() {
       setDraft((prev) =>
         prev ? `${prev}\n${serialized.trim()}` : serialized.trim(),
       );
+    }
+  }
+
+  async function sendDraft() {
+    setSendError(undefined);
+    const serialize = sourceRef.current?.codec?.serialize;
+    const attempt = AbortSignal.any([scopeController.signal]);
+    try {
+      if (serialize) {
+        await Promise.all(
+          insertedChips.map(({ ref }) => serialize(ref, attempt)),
+        );
+      }
+      if (attempt.aborted) return;
+      setSubmitCount((count) => count + 1);
+      setRunCount((count) => count + 1);
+    } catch (error) {
+      if (!attempt.aborted)
+        setSendError(error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -649,15 +669,10 @@ function ScienceVocationalAndMentionView() {
                 <output aria-label="草稿发送统计">
                   {JSON.stringify({ submitCount, runCount })}
                 </output>
-                <Button
-                  type="button"
-                  onClick={() => {
-                    setSubmitCount((n) => n + 1);
-                    setRunCount((n) => n + 1);
-                  }}
-                >
+                <Button type="button" onClick={() => void sendDraft()}>
                   手动发送
                 </Button>
+                {sendError && <p role="alert">{sendError}</p>}
               </div>
             </div>
           </section>

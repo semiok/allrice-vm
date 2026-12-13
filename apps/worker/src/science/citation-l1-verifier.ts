@@ -1291,6 +1291,21 @@ export function createCitationL1Verifier(
     return { ok: true, fact, fromCache: false };
   }
 
+  function invalidDoiEntry(
+    citation: CitationVerificationInput,
+    index: number,
+    raw: string,
+  ): ScienceCitationEntry {
+    return {
+      id: (citation.id?.trim() || `cite-${index + 1}`).slice(0, 120),
+      doi: raw.slice(0, 256) || 'invalid-doi',
+      status: 'blocked_fabricated',
+      reasons: ['invalid_doi_syntax'],
+      sources: {},
+      url: null,
+    };
+  }
+
   async function verifyCitation(
     citation: CitationVerificationInput,
     index: number,
@@ -1307,14 +1322,7 @@ export function createCitationL1Verifier(
 
     if (!normalized.valid) {
       return {
-        entry: {
-          id: entryId,
-          doi: normalized.raw.slice(0, 256) || 'invalid-doi',
-          status: 'blocked_fabricated',
-          reasons: ['invalid_doi_syntax'],
-          sources: {},
-          url: null,
-        },
+        entry: invalidDoiEntry(citation, index, normalized.raw),
         upstream429Sources: [],
         localLimiterRejectedSources: [],
         cacheHits: 0,
@@ -1559,16 +1567,33 @@ export function createCitationL1Verifier(
       };
     }
 
-    const truncatedCount = Math.max(
-      0,
-      citations.length - MAX_CITATIONS_PER_BATCH,
-    );
-    // Reserve 1 slot for the explicit truncation warning entry when a delivery
-    // exceeds MAX_CITATIONS_PER_BATCH so entries never silently drop >200 DOIs
-    // with an unqualified 'pass' and always satisfy schema bounds (<= 200).
-    const verifyLimit =
-      truncatedCount > 0 ? MAX_CITATIONS_PER_BATCH - 1 : citations.length;
-    const bounded = citations.slice(0, verifyLimit);
+    // Identify invalid syntax across the full request before taking any slots
+    // from the remote verification budget. Keep a bounded set of receipt entries.
+    const overLimit = citations.length > MAX_CITATIONS_PER_BATCH;
+    const verifyLimit = overLimit
+      ? MAX_CITATIONS_PER_BATCH - 1
+      : citations.length;
+    const invalidEntries: { index: number; entry: ScienceCitationEntry }[] = [];
+    const remote: { index: number; citation: CitationVerificationInput }[] = [];
+    let invalidCount = 0;
+    for (const [index, citation] of citations.entries()) {
+      signal.throwIfAborted();
+      const normalized = normalizeDoi(citation.doi);
+      if (!normalized.valid) {
+        invalidCount += 1;
+        if (invalidEntries.length < verifyLimit) {
+          invalidEntries.push({
+            index,
+            entry: invalidDoiEntry(citation, index, normalized.raw),
+          });
+        }
+      } else if (remote.length < verifyLimit) {
+        remote.push({ index, citation });
+      }
+    }
+    const bounded = remote.slice(0, verifyLimit - invalidEntries.length);
+    const unverifiedOverLimit =
+      citations.length - invalidCount - bounded.length;
     const entries: (ScienceCitationEntry | undefined)[] = Array.from({
       length: bounded.length,
     });
@@ -1623,13 +1648,17 @@ export function createCitationL1Verifier(
         const index = nextIndex;
         if (index >= bounded.length) return;
         nextIndex += 1;
-        const citation = bounded[index]!;
+        const { index: originalIndex, citation } = bounded[index]!;
         if (batchSignal.aborted) {
-          entries[index] = makeBudgetFallbackEntry(citation, index);
+          entries[index] = makeBudgetFallbackEntry(citation, originalIndex);
           continue;
         }
         try {
-          const result = await verifyCitation(citation, index, batchSignal);
+          const result = await verifyCitation(
+            citation,
+            originalIndex,
+            batchSignal,
+          );
           entries[index] = result.entry;
           cacheHits += result.cacheHits;
           if (result.upstream429Sources.length > 0) {
@@ -1644,7 +1673,7 @@ export function createCitationL1Verifier(
         } catch (error) {
           if (signal.aborted) throw error;
           if (batchSignal.aborted) {
-            entries[index] = makeBudgetFallbackEntry(citation, index);
+            entries[index] = makeBudgetFallbackEntry(citation, originalIndex);
             continue;
           }
           throw error;
@@ -1655,30 +1684,20 @@ export function createCitationL1Verifier(
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
     signal.throwIfAborted();
 
-    const finalizedEntries: ScienceCitationEntry[] = entries.map(
-      (entry, index) =>
-        entry ?? makeBudgetFallbackEntry(bounded[index]!, index),
-    );
-    if (truncatedCount > 0) {
-      finalizedEntries.push({
-        id: 'batch-limit-warning',
-        doi: `batch-limit-exceeded:${citations.length}`,
-        status: 'warn_unverified',
-        reasons: ['citation_batch_limit_exceeded'],
-        sources: {
-          crossref: 'skipped',
-          openalex: 'skipped',
-          semanticScholar: 'skipped',
-        },
-        url: null,
-        title: `${citations.length - verifyLimit} additional citation(s) exceeded the per-delivery verification limit (${MAX_CITATIONS_PER_BATCH})`,
-      });
-    }
+    const finalizedEntries = [
+      ...invalidEntries,
+      ...bounded.map(({ index, citation }, position) => ({
+        index,
+        entry: entries[position] ?? makeBudgetFallbackEntry(citation, index),
+      })),
+    ]
+      .sort((left, right) => left.index - right.index)
+      .map(({ entry }) => entry);
 
     let verifiedCount = 0;
-    let warnCount = 0;
+    let warnCount = unverifiedOverLimit;
     let retractedCount = 0;
-    let fabricatedCount = 0;
+    let fabricatedCount = invalidCount - invalidEntries.length;
     const warningIdSet = new Set<string>();
     const blockedCitations: ScienceGateBlockedCitation[] = [];
 
@@ -1687,11 +1706,7 @@ export function createCitationL1Verifier(
         verifiedCount += 1;
       } else if (entry.status === 'warn_unverified') {
         warnCount += 1;
-        const warnId =
-          entry.id === 'batch-limit-warning'
-            ? 'warn:batch:citation_limit_exceeded'
-            : `warn:doi:${entry.doi}`.slice(0, 120);
-        warningIdSet.add(warnId);
+        warningIdSet.add(`warn:doi:${entry.doi}`.slice(0, 120));
       } else if (entry.status === 'blocked_retracted') {
         retractedCount += 1;
         if (blockedCitations.length < 50) {
@@ -1719,6 +1734,23 @@ export function createCitationL1Verifier(
       }
     }
 
+    if (unverifiedOverLimit > 0) {
+      warningIdSet.add('warn:batch:citation_limit_exceeded');
+      finalizedEntries.push({
+        id: 'batch-limit-warning',
+        doi: `batch-limit-exceeded:${citations.length}`,
+        status: 'warn_unverified',
+        reasons: ['citation_batch_limit_exceeded'],
+        sources: {
+          crossref: 'skipped',
+          openalex: 'skipped',
+          semanticScholar: 'skipped',
+        },
+        url: null,
+        title: `${unverifiedOverLimit} additional citation(s) exceeded the per-delivery verification limit (${MAX_CITATIONS_PER_BATCH})`,
+      });
+    }
+
     const blockedCount = retractedCount + fabricatedCount;
     const warningIds = [...warningIdSet].sort().slice(0, 50);
 
@@ -1740,7 +1772,7 @@ export function createCitationL1Verifier(
     return {
       verdict,
       summary: {
-        totalCitations: finalizedEntries.length,
+        totalCitations: citations.length,
         verifiedCount,
         warnCount,
         blockedCount,

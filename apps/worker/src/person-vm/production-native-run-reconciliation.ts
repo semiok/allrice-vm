@@ -10,6 +10,7 @@ import {
   DEntryNativeDeliveryClaimSchema,
   DEntryNativeDeliveryCaptureSchema,
   publishCapturedDEntryDelivery,
+  ScienceCitationGateError,
   ScienceReviewBoardError,
   sweepDEntryNativeDeliveryReservations,
   type DEntryNativeRunCandidate,
@@ -229,19 +230,19 @@ async function reconcileDeliveries(
         active,
       );
     } catch (error) {
-      if (
+      const rejection =
         error instanceof ScienceReviewBoardError &&
         error.code === 'invalid_annotation_state'
-      ) {
+          ? '修订清单无法匹配。请从当前会话最新版本重新生成批注草稿，核对 seriesId、parentVersionId 和 replacesFeedbackIds，再将一份修订产物和同目录 manifest.json 一起交付。'
+          : error instanceof ScienceCitationGateError &&
+              error.code === 'pack_not_enabled'
+            ? '当前员工的材料科研能力已停用或变更，本次科研成果无法发布。请确认材料科研能力后重新交付。'
+            : undefined;
+      if (rejection) {
         // A deterministic rejection is safe to report. Never disclose whether a foreign ID exists.
         await owner
           .exchangeNativeDeliveryFor(
-            {
-              ...offer,
-              action: 'delivery-reject',
-              message:
-                '修订清单无法匹配。请从当前会话最新版本重新生成批注草稿，核对 seriesId、parentVersionId 和 replacesFeedbackIds，再将一份修订产物和同目录 manifest.json 一起交付。',
-            },
+            { ...offer, action: 'delivery-reject', message: rejection },
             active,
           )
           .catch(() => {});

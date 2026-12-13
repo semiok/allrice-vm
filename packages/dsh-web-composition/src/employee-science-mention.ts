@@ -402,6 +402,7 @@ export function bindEmployeeScienceMention(
     try {
       const response = await readScopedIndustryPacks(scope, attempt, {
         bypassCache,
+        ...(bypassCache && { authorizationAttempt: signal }),
       });
       if (attempt.aborted) return undefined;
       return findEnabledPackForEmployee(

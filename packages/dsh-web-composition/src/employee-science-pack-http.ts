@@ -36,7 +36,7 @@ interface CachedEntry {
 }
 
 const inflight = new Map<
-  string,
+  string | symbol | AbortSignal,
   {
     controller: AbortController;
     waiters: number;
@@ -88,22 +88,10 @@ export function bindSciencePackQueryHub(
       switchIndustryPackScope(null);
       return;
     }
-    for (const [key, entry] of cachedEntries) {
-      const workspaceId = entry.value.workspaceId;
-      const employeeInstanceId = key.split(':')[4];
-      if (
-        hub.document.isDenied({
-          workspaceId,
-          employeeInstanceId,
-        })
-      ) {
-        cachedEntries.delete(key);
-        const pending = inflight.get(key);
-        if (pending) {
-          inflight.delete(key);
-          pending.controller.abort();
-        }
-      }
+    if (!currentScope) return;
+    const [, workspaceId, , , employeeInstanceId] = currentScope.split(':');
+    if (hub.document.isDenied({ workspaceId, employeeInstanceId })) {
+      switchIndustryPackScope(null);
     }
   });
   if (typeof window !== 'undefined') {
@@ -280,7 +268,7 @@ export function findEnabledSciencePack(
 export async function readScopedIndustryPacks(
   scope: SciencePackClientScope,
   signal: AbortSignal,
-  options?: { bypassCache?: boolean },
+  options?: { bypassCache?: boolean; authorizationAttempt?: AbortSignal },
 ): Promise<MeIndustryPacksResponse> {
   signal.throwIfAborted();
   const key = sciencePackScopeKey(scope);
@@ -293,9 +281,14 @@ export async function readScopedIndustryPacks(
 
   const capturedEpoch = scopeEpoch;
   const capturedWriteEpoch = writeEpoch;
-  let pending = options?.bypassCache ? undefined : inflight.get(key);
+  // A fresh authority read never joins a view's older GET. Native DSH
+  // passes one signal to every reference serializer within a send attempt.
+  const requestKey = options?.bypassCache
+    ? (options.authorizationAttempt ?? Symbol())
+    : key;
+  let pending = inflight.get(requestKey);
   if (pending?.controller.signal.aborted) {
-    inflight.delete(key);
+    inflight.delete(requestKey);
     pending = undefined;
   }
   if (!pending) {
@@ -313,6 +306,14 @@ export async function readScopedIndustryPacks(
           headers: sciencePackHeaders(scope),
           signal: controller.signal,
         });
+        if (
+          capturedEpoch !== scopeEpoch ||
+          capturedWriteEpoch !== writeEpoch ||
+          currentScope !== key ||
+          controller.signal.aborted
+        ) {
+          throw new DOMException('Scope stale', 'AbortError');
+        }
         if (
           response.status === 401 ||
           response.status === 403 ||
@@ -341,13 +342,20 @@ export async function readScopedIndustryPacks(
         if (
           capturedEpoch !== scopeEpoch ||
           capturedWriteEpoch !== writeEpoch ||
-          currentScope !== key
+          currentScope !== key ||
+          controller.signal.aborted
         ) {
           throw new DOMException('Scope stale', 'AbortError');
         }
-        // Only the newest sequence updates the shared cache; earlier concurrent
-        // same-scope reads still resolve cleanly for their own waiters without
-        // aborting Vocational loads or in-flight message serialization.
+        // Withdrawal takes precedence over request order, even if a later
+        // request already registered its sequence and is still in flight.
+        if (!findEnabledSciencePack(parsed.packs, scope.employeeInstanceId)) {
+          writeEpoch += 1;
+          for (const pending of inflight.values()) {
+            if (pending.controller !== controller) pending.controller.abort();
+          }
+          latestSeqByKey.set(key, seq);
+        }
         if (latestSeqByKey.get(key) === seq) {
           const cached: CachedEntry = {
             scope: key,
@@ -362,10 +370,10 @@ export async function readScopedIndustryPacks(
         }
         return parsed;
       })().finally(() => {
-        if (inflight.get(key) === entry) inflight.delete(key);
+        if (inflight.get(requestKey) === entry) inflight.delete(requestKey);
       }),
     };
-    inflight.set(key, entry);
+    inflight.set(requestKey, entry);
     pending = entry;
   }
 
@@ -376,7 +384,7 @@ export async function readScopedIndustryPacks(
     released = true;
     pending.waiters = Math.max(0, pending.waiters - 1);
     if (pending.waiters === 0 && abortReason !== undefined) {
-      if (inflight.get(key) === pending) inflight.delete(key);
+      if (inflight.get(requestKey) === pending) inflight.delete(requestKey);
       pending.controller.abort(abortReason);
     }
   };

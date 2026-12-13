@@ -17,7 +17,9 @@ import {
   listScienceBundles,
   markScienceBundleAnnotationAddressed,
   openScienceDraftPreview,
+  openScienceRasterPreview,
   readScienceBundleSeries,
+  reauthorizeScienceBoard,
   withQueuedDatabaseRead,
 } from '@allrice/database';
 import { apiProblem, isRequestValidationError } from '../api-error-response';
@@ -37,8 +39,10 @@ export interface ScienceReviewBoardHttpDependencies {
   memberContext(request: Request): Promise<RequestContext | null>;
   listBundles: typeof listScienceBundles;
   openDraftPreview: typeof openScienceDraftPreview;
+  openRasterPreview: typeof openScienceRasterPreview;
   storage(): Pick<StoragePort, 'get'>;
   readSeries: typeof readScienceBundleSeries;
+  reauthorizeBoard: typeof reauthorizeScienceBoard;
   addAnnotation: typeof addScienceBundleAnnotation;
   markAnnotationAddressed: typeof markScienceBundleAnnotationAddressed;
   createRevisionDraft: typeof createScienceRevisionDraft;
@@ -447,9 +451,89 @@ export function createScienceReviewBoardHandlers(
             ? dependencies.listBundles(context, employeeInstanceId, query)
             : listScienceBundles(context, employeeInstanceId, query),
         );
-        return applyHeaders(Response.json(result));
+        const canWrite = await (
+          dependencies.reauthorizeBoard ?? reauthorizeScienceBoard
+        )(
+          context,
+          {
+            workspaceId,
+            employeeInstanceId,
+            requireRelease: Boolean(query.requestId),
+            versionIds: result.bundles.map(
+              ({ latestVersionId }) => latestVersionId,
+            ),
+            receiptIds: result.draftReceipts.map(({ receiptId }) => receiptId),
+          },
+          request.signal,
+        );
+        return applyHeaders(Response.json({ ...result, canWrite }));
       } catch (error) {
         return mapScienceReviewBoardError(error);
+      }
+    },
+
+    async previewRaster(
+      request: Request,
+      route: {
+        params: Promise<{ panelEmployeeInstanceId: string; objectId: string }>;
+      },
+    ): Promise<Response> {
+      try {
+        const context = await withQueuedDatabaseRead(request.signal, () =>
+          dependencies.memberContext
+            ? dependencies.memberContext(request)
+            : getRequestContext(request),
+        );
+        if (!context || context.actor.type !== 'user')
+          throw new DataAccessError('authentication_required');
+        const { panelEmployeeInstanceId, objectId } = await route.params;
+        const employeeInstanceId = UuidSchema.parse(
+          panelEmployeeInstanceId,
+        ).toLowerCase();
+        const workspaceId = UuidSchema.parse(
+          new URL(request.url).searchParams.get('workspaceId'),
+        ).toLowerCase();
+        assertExpectedIdentityHeaders(request, context, workspaceId);
+        assertWorkspaceAuthorized(context, workspaceId);
+        const preview = await (
+          dependencies.openRasterPreview ?? openScienceRasterPreview
+        )(
+          context,
+          { workspaceId, employeeInstanceId, objectId },
+          (dependencies.storage ?? getStorageAdapter)(),
+          request.signal,
+        );
+        const bytes = await readPanelResourceBytes(
+          preview,
+          preview.maximum,
+          request.signal,
+        );
+        if (!boundedRaster(bytes, preview.mediaType, 'science'))
+          return applyHeaders(
+            apiProblem({
+              status: 422,
+              code: 'VALIDATION_FAILED',
+              message: '此静态图当前无法预览。',
+            }),
+          );
+        await preview.reauthorize(request.signal);
+        request.signal.throwIfAborted();
+        return applyHeaders(
+          new Response(bytes, {
+            headers: {
+              'Content-Type': preview.mediaType,
+              'Content-Length': String(bytes.byteLength),
+            },
+          }),
+        );
+      } catch (error) {
+        const response = mapScienceReviewBoardError(error);
+        if (
+          error instanceof ScienceReviewBoardError &&
+          error.code === 'bundle_not_found'
+        )
+          response.headers.set('x-allrice-panel-access-loss', 'item');
+        return response;
       }
     },
 
@@ -513,7 +597,7 @@ export function createScienceReviewBoardHandlers(
         );
         const image = preview.mediaType === 'image/png';
         if (image) {
-          if (!boundedRaster(bytes, 'image/png'))
+          if (!boundedRaster(bytes, 'image/png', 'science'))
             throw new ScienceReviewBoardError('bundle_not_found');
         } else {
           try {
@@ -566,26 +650,38 @@ export function createScienceReviewBoardHandlers(
         const workspaceId = UuidSchema.parse(
           searchParams.get('workspaceId') ?? context.workspaceId,
         ).toLowerCase();
-        const threadIdParam = searchParams.get('threadId');
-        const threadId = threadIdParam
-          ? UuidSchema.parse(threadIdParam).toLowerCase()
-          : undefined;
-
+        const thread = searchParams.get('threadId');
+        const version = searchParams.get('versionId');
+        const options = {
+          workspaceId,
+          ...(thread && { threadId: UuidSchema.parse(thread).toLowerCase() }),
+          ...(version && {
+            versionId: UuidSchema.parse(version).toLowerCase(),
+          }),
+        };
         assertExpectedIdentityHeaders(request, context, workspaceId);
         assertWorkspaceAuthorized(context, workspaceId);
 
         const result = await withQueuedDatabaseRead(request.signal, () =>
-          dependencies.readSeries
-            ? dependencies.readSeries(context, employeeInstanceId, seriesId, {
-                workspaceId,
-                ...(threadId ? { threadId } : {}),
-              })
-            : readScienceBundleSeries(context, employeeInstanceId, seriesId, {
-                workspaceId,
-                ...(threadId ? { threadId } : {}),
-              }),
+          (dependencies.readSeries ?? readScienceBundleSeries)(
+            context,
+            employeeInstanceId,
+            seriesId,
+            options,
+          ),
         );
-        return applyHeaders(Response.json(result));
+        const canWrite = await (
+          dependencies.reauthorizeBoard ?? reauthorizeScienceBoard
+        )(
+          context,
+          {
+            workspaceId,
+            employeeInstanceId,
+            versionIds: result.versions.map(({ versionId }) => versionId),
+          },
+          request.signal,
+        );
+        return applyHeaders(Response.json({ ...result, canWrite }));
       } catch (error) {
         return mapScienceReviewBoardError(error);
       }
@@ -737,5 +833,3 @@ export function createScienceReviewBoardHandlers(
     },
   };
 }
-
-export const scienceReviewBoardHandlers = createScienceReviewBoardHandlers();

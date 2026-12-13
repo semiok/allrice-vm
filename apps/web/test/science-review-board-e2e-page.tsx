@@ -17,6 +17,7 @@ import {
   EmployeePanelsGuide,
   NativeDeliveryVersionAction,
 } from '../../../packages/dsh-web-composition/src/employee-panels';
+import { createEmployeePanelsHttpClient } from '../lib/chatflow/employee-panel-data-http';
 import type { EmployeePanelsBinding } from '../../../packages/dsh-web-composition/src/employee-panels-port';
 import {
   bindEmployeeScienceReviewBoard,
@@ -37,10 +38,8 @@ type HarnessBootstrap = {
   threadId: string;
   employees: Array<{ id: string; name: string; enabled: boolean }>;
   candidatePath: string;
-  formalDelivery: {
-    objectId: string;
-    scienceBundle: { seriesId: string; versionId: string };
-  };
+  formalPath: string;
+  ordinaryPath: string;
 };
 
 function readBootstrap(): HarnessBootstrap {
@@ -216,9 +215,12 @@ function ScienceReviewBoardE2EApp() {
 
 // Mount the registered pane as well as the inner board tested by the main harness.
 // Only the DSH slot host and tab visibility are simulated here.
-function bindPackPane(actions: false | 'pending' | 'formal' = false) {
+function bindPackPane(
+  actions: false | 'pending' | 'formal' | 'ordinary' = false,
+) {
   const bootstrap = readBootstrap();
   const sessionId = 'science-pane';
+  const directoryListeners = new Set<() => void>();
   const { signal } = new AbortController();
   const view = {
     signal,
@@ -277,7 +279,16 @@ function bindPackPane(actions: false | 'pending' | 'formal' = false) {
                   data: {
                     turn: 1,
                     callId: 'present-2',
-                    files: [{ path: bootstrap.candidatePath }],
+                    files: [
+                      {
+                        path:
+                          actions === 'formal'
+                            ? bootstrap.formalPath
+                            : actions === 'ordinary'
+                              ? bootstrap.ordinaryPath
+                              : bootstrap.candidatePath,
+                      },
+                    ],
                   },
                 },
               },
@@ -302,7 +313,10 @@ function bindPackPane(actions: false | 'pending' | 'formal' = false) {
     {
       signal,
       loginSessionId: bootstrap.loginSessionId,
-      subscribeDirectory: () => () => {},
+      subscribeDirectory: (listener: () => void) => {
+        directoryListeners.add(listener);
+        return () => directoryListeners.delete(listener);
+      },
     } as never,
     { getSnapshot: () => view, subscribe: () => () => {} } as never,
   );
@@ -314,17 +328,17 @@ function bindPackPane(actions: false | 'pending' | 'formal' = false) {
       files: {
         workspaceId: bootstrap.workspaceId,
         viewerId: bootstrap.viewerId,
-        dataClient: {
-          resolveNativeDelivery: async ({
-            occurrence,
-          }: {
-            occurrence?: string;
-          }) => {
-            if (!occurrence) throw Error('路径匹配误选了旧版本');
-            if (actions === 'formal') return bootstrap.formalDelivery;
-            throw Object.assign(Error('未归档'), { status: 404 });
+        dataClient: createEmployeePanelsHttpClient(
+          {
+            workspaceId: bootstrap.workspaceId,
+            employeeInstanceId: view.root.target.employeeInstanceId,
+            threadId: bootstrap.threadId,
           },
-        },
+          {
+            expectedViewerId: bootstrap.viewerId,
+            expectedLoginSessionId: bootstrap.loginSessionId,
+          },
+        ),
       },
     };
     const binding = {
@@ -345,7 +359,7 @@ function bindPackPane(actions: false | 'pending' | 'formal' = false) {
             contentId: address,
             signal,
             navigation: { revision: 1 },
-            actions: { openResource },
+            actions: { openResource, close: () => setAddress('') },
           },
         }),
       };
@@ -359,6 +373,13 @@ function bindPackPane(actions: false | 'pending' | 'formal' = false) {
             }}
           >
             切换交付卡片
+          </Button>
+          <Button
+            onClick={() => {
+              for (const listener of directoryListeners) listener();
+            }}
+          >
+            后台刷新科研能力
           </Button>
           {actions === 'formal' && (
             <Button
@@ -438,7 +459,9 @@ if (mount) {
         ? bindPackPane('pending')
         : location.search === '?formal-actions'
           ? bindPackPane('formal')
-          : ScienceReviewBoardE2EApp;
+          : location.search === '?ordinary-actions'
+            ? bindPackPane('ordinary')
+            : ScienceReviewBoardE2EApp;
   createRoot(mount).render(
     <StrictMode>
       <App />

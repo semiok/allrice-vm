@@ -1,4 +1,4 @@
-import { forwardRef, type ComponentProps } from 'react';
+import { forwardRef, type ComponentProps, type ReactNode } from 'react';
 import { BackButton, IconButton } from '@allrice/ui/workbench';
 import { IconChevronLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
@@ -7,9 +7,11 @@ import styles from './document-reader.module.css';
 export function DocumentBackButton({
   label,
   onClick,
+  action,
 }: {
   label: string;
   onClick: () => void;
+  action?: ReactNode;
 }) {
   return (
     <div className={styles.backBar}>
@@ -20,6 +22,7 @@ export function DocumentBackButton({
       >
         {label}
       </BackButton>
+      {action}
     </div>
   );
 }

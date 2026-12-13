@@ -440,6 +440,82 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
     }
   });
 
+  it('uses one fresh grant for the concurrent references in a send and reads again after revocation', async () => {
+    const fetch = vi.fn(async () =>
+      Response.json(makeResponse({ enabledA: true })),
+    );
+    const fixture = setupMentionFixture(fetch, makeView(EMP_A, SESSION_A));
+    try {
+      const source = fixture.source();
+      const querySignal = new AbortController().signal;
+      const refs = [];
+      for (const query of ['LAMMPS', 'pymatgen']) {
+        const candidates = await source.candidates(
+          { sessionId: SESSION_A },
+          {
+            query,
+            position: 'inline',
+            drilled: false,
+            signal: querySignal,
+          },
+        );
+        const selected = source.onPick({
+          candidate: candidates.find((item) =>
+            item.name.toLowerCase().includes(query.toLowerCase()),
+          )!,
+          session: { sessionId: SESSION_A },
+          position: 'inline',
+          via: 'menu',
+          action: 'pick',
+          span: { start: 0, end: 1, text: '@' },
+        }) as { insert: { ref: string } };
+        refs.push(selected.insert.ref);
+      }
+      fetch.mockClear();
+      const send = (signal: AbortSignal) =>
+        Promise.all(refs.map((ref) => source.codec!.serialize(ref, signal)));
+      const serialized = await send(new AbortController().signal);
+      expect(
+        serialized.map(
+          (fragment) => decodeScienceMention(fragment.trim())?.itemKind,
+        ),
+      ).toEqual(['software', 'software']);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const separateSends = await Promise.all([
+        send(new AbortController().signal),
+        send(new AbortController().signal),
+      ]);
+      expect(separateSends).toEqual([serialized, serialized]);
+      expect(fetch).toHaveBeenCalledTimes(3);
+
+      const staleA = Promise.withResolvers<Response>();
+      const delayedC = Promise.withResolvers<Response>();
+      fetch
+        .mockReturnValueOnce(staleA.promise)
+        .mockResolvedValueOnce(Response.json(makeResponse({ enabledA: false })))
+        .mockReturnValueOnce(delayedC.promise);
+      const first = send(new AbortController().signal);
+      const revoked = send(new AbortController().signal);
+      const last = send(new AbortController().signal);
+      const outcomes = Promise.allSettled([first, revoked, last]);
+      await expect(revoked).rejects.toThrow('当前员工已停用材料科研行业包');
+      staleA.resolve(Response.json(makeResponse({ enabledA: true })));
+      delayedC.resolve(Response.json(makeResponse({ enabledA: true })));
+      expect((await outcomes).map(({ status }) => status)).toEqual([
+        'rejected',
+        'rejected',
+        'rejected',
+      ]);
+      expect(fetch).toHaveBeenCalledTimes(6);
+      await expect(send(new AbortController().signal)).resolves.toEqual(
+        serialized,
+      );
+      expect(fetch).toHaveBeenCalledTimes(7);
+    } finally {
+      fixture.dispose();
+    }
+  });
+
   it('hides @材料科研 completely for opted-out employee B and rejects late serialize after opt-out', async () => {
     let payload = makeResponse({ enabledA: true, enabledB: false });
     const fetchMock = vi.fn<typeof globalThis.fetch>(

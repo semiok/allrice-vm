@@ -3,3 +3,4 @@ import { employeePanelsHandlers } from '../../../../../../../../lib/d-entry/empl
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const GET = employeePanelsHandlers.resolveNativeDelivery;
+export const POST = employeePanelsHandlers.restoreNativeDelivery;

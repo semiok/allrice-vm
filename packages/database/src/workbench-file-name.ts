@@ -31,31 +31,72 @@ export function availableWorkbenchFileName(
   }
 }
 
-/** Caller holds the existing workspace storage-quota mutex in this transaction. */
+type WorkbenchNameRequest = { objectId: string; requested: string };
+
+/** The suffix is bounded by the number of rows a single workspace can hold.
+ * Only names in a requested collision family are returned to the caller. */
+function nameFamily(requested: string) {
+  const dot = requested.lastIndexOf('.');
+  const extension = dot > 0 ? requested.slice(dot) : '';
+  const stem = dot > 0 ? requested.slice(0, dot) : requested;
+  const prefixBudget = Math.min(16, 255 - extension.length - 18);
+  let prefix = '';
+  for (const point of stem) {
+    if (prefix.length + point.length > prefixBudget) break;
+    prefix += point;
+  }
+  if (prefix) return { prefix, tail: null };
+  return { prefix: Array.from(stem)[0]!, tail: extension };
+}
+
+/** Caller holds the existing workspace storage-quota mutex. Read the
+ * relevant name families once and allocate the batch in request order. */
+export async function allocateWorkbenchFileNames(
+  sql: PersonalFileDatabase,
+  scope: { organizationId: string; workspaceId: string; ownerId: string },
+  requests: readonly WorkbenchNameRequest[],
+  reserved: readonly string[] = [],
+) {
+  const assigned = new Map<string, string>();
+  if (!requests.length) return assigned;
+  const families = requests.map(({ requested }) => nameFamily(requested));
+  const rows = await sql<{ id: string; file_name: string }[]>`
+    with ${personalWorkbenchOrigins(sql, scope)}, candidates as (
+      select id, file_name from origins
+      union all
+      select p.object_id, p.file_name from allrice_workbench_file_policies p
+      join allrice_storage_objects o on o.id=p.object_id
+        and o.organization_id=p.organization_id and o.workspace_id=p.workspace_id and o.owner_id=p.owner_id
+      where p.organization_id=${scope.organizationId} and p.workspace_id=${scope.workspaceId} and p.owner_id=${scope.ownerId}
+        and p.upload_request_id is not null and p.upload_digest is not null
+        and o.category='uploads' and o.state='pending' and o.deleted_at is null
+        and (o.retention_until is null or o.retention_until>clock_timestamp())
+    )
+    select c.id,c.file_name from candidates c
+    where exists (
+      select 1 from jsonb_to_recordset(${sql.json(families)}::jsonb) as f(prefix text, tail text)
+      where starts_with(c.file_name, f.prefix)
+        or (f.tail is not null and starts_with(c.file_name, '（')
+          and right(c.file_name, char_length(f.tail)) = f.tail)
+    )`;
+  for (const { objectId, requested } of requests) {
+    const occupied = new Set(
+      rows.filter((row) => row.id !== objectId).map((row) => row.file_name),
+    );
+    for (const name of reserved) occupied.add(name);
+    for (const name of assigned.values()) occupied.add(name);
+    assigned.set(objectId, availableWorkbenchFileName(requested, occupied));
+  }
+  return assigned;
+}
+
 export async function allocateWorkbenchFileName(
   sql: PersonalFileDatabase,
-  scope: {
-    organizationId: string;
-    workspaceId: string;
-    ownerId: string;
-  },
+  scope: { organizationId: string; workspaceId: string; ownerId: string },
   objectId: string,
   requested: string,
 ) {
-  const rows = await sql<
-    { file_name: string }[]
-  >`with ${personalWorkbenchOrigins(sql, scope)}
-    select file_name from origins where id<>${objectId}
-    union
-    select p.file_name from allrice_workbench_file_policies p
-    join allrice_storage_objects o on o.id=p.object_id
-      and o.organization_id=p.organization_id and o.workspace_id=p.workspace_id and o.owner_id=p.owner_id
-    where p.organization_id=${scope.organizationId} and p.workspace_id=${scope.workspaceId} and p.owner_id=${scope.ownerId}
-      and p.object_id<>${objectId} and p.upload_request_id is not null and p.upload_digest is not null
-      and o.category='uploads' and o.state='pending' and o.deleted_at is null
-      and (o.retention_until is null or o.retention_until>clock_timestamp())`;
-  return availableWorkbenchFileName(
-    requested,
-    new Set(rows.map((row) => row.file_name)),
-  );
+  return (
+    await allocateWorkbenchFileNames(sql, scope, [{ objectId, requested }])
+  ).get(objectId)!;
 }

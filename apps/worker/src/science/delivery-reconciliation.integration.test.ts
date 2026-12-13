@@ -29,7 +29,7 @@ import type {
 } from '@allrice/person-vm';
 import {
   addScienceBundleAnnotation,
-  applyScienceGateOverride,
+  restoreScienceWarningDelivery,
   authenticateSession,
   createChatSession,
   createDEntryAccountHostStore,
@@ -44,6 +44,7 @@ import {
   listScienceDeliveryReceiptsForThread,
   readScienceBundleSeries,
   recordDEntryBusinessRunOrigin,
+  setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
@@ -312,7 +313,18 @@ suite(
       };
     }
 
-    it('reconciles blocked retracted bundle (no ack, 0 official deliverables), warn 429 draft + human override, and verified pass bundle', async () => {
+    const reportManifest = (path = '/work/manifest.json') => ({
+      path,
+      base64: Buffer.from(
+        JSON.stringify({ type: 'research-report-delivery' }),
+      ).toString('base64'),
+    });
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a1mQAAAAASUVORK5CYII=',
+      'base64',
+    );
+
+    it('rejects revoked retries', async () => {
       const env = await seedLiveRun(true);
       const metrics: DeliveryScienceGateMetricEvent[] = [];
       const upstreamCalls: string[] = [];
@@ -323,7 +335,11 @@ suite(
           upstreamCalls.push(url.href);
           if (url.pathname.includes('10.1038%2Fwarn-429')) {
             if (url.origin === CROSSREF_ORIGIN) {
-              return { kind: 'rate_limited', status: 429, retryAfterMs: 1_500 };
+              return {
+                kind: 'rate_limited',
+                status: 429,
+                retryAfterMs: 1_500,
+              };
             }
             return {
               kind: 'ok',
@@ -401,6 +417,32 @@ suite(
           cursor: env.attempt.cursor,
         };
 
+        const revokedOffer = {
+          ...passOffer,
+          ticket: randomUUID(),
+          callId: 'reconcile-opt-out',
+          callSequence: 23,
+        };
+        const ordinaryOffer = {
+          ...passOffer,
+          ticket: randomUUID(),
+          callId: 'reconcile-ordinary-off',
+          callSequence: 24,
+        };
+        let rejectedOptOutAttempts = 0;
+        let revokedReads = 0;
+        const setEmployeeScience = (enabled: boolean) =>
+          setMeIndustryPackEmployees(
+            env.context,
+            MATERIALS_SCIENCE_PACK_ID,
+            {
+              workspaceId: env.workspaceId,
+              employeeIds: [env.f.assignment],
+              enabled,
+            },
+            fixture.db,
+          );
+
         const ackedCallIds: string[] = [];
         const rejectedCalls: { callId: string; message: string }[] = [];
         const pendingOffers = new Map<
@@ -428,6 +470,19 @@ suite(
               offer: warnOffer,
               files: [
                 {
+                  path: '/work/references.json',
+                  base64: Buffer.from(
+                    JSON.stringify({
+                      references: [
+                        {
+                          title: 'Scientific benchmark',
+                          doi: '10.1038/warn-429',
+                        },
+                      ],
+                    }),
+                  ).toString('base64'),
+                },
+                {
                   path: '/work/report-warn.md',
                   base64: Buffer.from(
                     'Ref: https://doi.org/10.1038/warn-429',
@@ -441,6 +496,7 @@ suite(
             {
               offer: passOffer,
               files: [
+                reportManifest(),
                 {
                   path: '/work/report-pass.md',
                   base64: Buffer.from(
@@ -450,63 +506,106 @@ suite(
               ],
             },
           ],
+          [
+            revokedOffer.ticket,
+            {
+              offer: revokedOffer,
+              files: [
+                reportManifest(),
+                {
+                  path: '/work/revoked-report.md',
+                  base64: Buffer.from(
+                    'Ref: https://doi.org/10.1103/verified-si',
+                  ).toString('base64'),
+                },
+              ],
+            },
+          ],
+          [
+            ordinaryOffer.ticket,
+            {
+              offer: ordinaryOffer,
+              files: [
+                {
+                  path: '/work/ordinary-off.md',
+                  base64: Buffer.from('# Daily note').toString('base64'),
+                },
+              ],
+            },
+          ],
         ]);
 
         const stop = new AbortController();
-        const startup: NativeRunJournalOwners = {
-          runJournalOwners: () => [
-            {
-              owner: {
-                modelAdapterId: env.adapterId,
-                nativeInstanceId: env.nativeInstanceId,
-                async readPersistedRunTerminalFor() {
-                  return null;
-                },
-                async exchangeNativeDeliveryFor(request) {
-                  if (request.action === 'delivery-pending') {
-                    return [...pendingOffers.values()].map(
-                      (entry) => entry.offer,
+        const journalOwners: ReturnType<
+          NativeRunJournalOwners['runJournalOwners']
+        > = [
+          {
+            owner: {
+              modelAdapterId: env.adapterId,
+              nativeInstanceId: env.nativeInstanceId,
+              async readPersistedRunTerminalFor() {
+                return null;
+              },
+              async exchangeNativeDeliveryFor(request) {
+                if (request.action === 'delivery-pending') {
+                  return [...pendingOffers.values()]
+                    .slice(0, 4)
+                    .map((entry) => entry.offer);
+                }
+                const entry = pendingOffers.get(request.ticket);
+                if (!entry) return null;
+                if (request.action === 'delivery-read') {
+                  if (entry.offer.callId === revokedOffer.callId)
+                    revokedReads++;
+                  return { ...entry.offer, files: entry.files };
+                }
+                if (request.action === 'delivery-live') {
+                  if (entry.offer.callId === revokedOffer.callId)
+                    await setEmployeeScience(false);
+                  return true;
+                }
+                if (request.action === 'delivery-ack') {
+                  ackedCallIds.push(entry.offer.callId);
+                  pendingOffers.delete(request.ticket);
+                  return true;
+                }
+                if (request.action === 'delivery-reject') {
+                  if (
+                    entry.offer.callId === revokedOffer.callId &&
+                    ++rejectedOptOutAttempts === 1
+                  )
+                    throw new Error(
+                      'Fixture disconnected before the Guest received the rejection',
                     );
-                  }
-                  const entry = pendingOffers.get(request.ticket);
-                  if (!entry) return null;
-                  if (request.action === 'delivery-read') {
-                    return { ...entry.offer, files: entry.files };
-                  }
-                  if (request.action === 'delivery-live') return true;
-                  if (request.action === 'delivery-ack') {
-                    ackedCallIds.push(entry.offer.callId);
-                    pendingOffers.delete(request.ticket);
-                    return true;
-                  }
-                  if (request.action === 'delivery-reject') {
-                    rejectedCalls.push({
-                      callId: entry.offer.callId,
-                      message: request.message,
-                    });
-                    pendingOffers.delete(request.ticket);
-                    return true;
-                  }
-                  return null;
-                },
+                  rejectedCalls.push({
+                    callId: entry.offer.callId,
+                    message: request.message,
+                  });
+                  pendingOffers.delete(request.ticket);
+                  return true;
+                }
+                return null;
               },
-              receipt: {
-                binding: {
-                  organizationId: env.organizationId,
-                  personId: env.personId,
-                  vmId: env.vmId,
-                  instanceId: env.vmInstanceId,
-                  leaseEpoch: env.leaseEpoch,
-                },
-              },
-              endpoint: {
-                workspaceId: env.workspaceId,
-                employeeInstanceId: env.f.assignment,
-                employeeVersionId: env.f.version,
-              },
-              revoked: stop.signal,
             },
-          ],
+            receipt: {
+              binding: {
+                organizationId: env.organizationId,
+                personId: env.personId,
+                vmId: env.vmId,
+                instanceId: env.vmInstanceId,
+                leaseEpoch: env.leaseEpoch,
+              },
+            },
+            endpoint: {
+              workspaceId: env.workspaceId,
+              employeeInstanceId: env.f.assignment,
+              employeeVersionId: env.f.version,
+            },
+            revoked: stop.signal,
+          },
+        ];
+        const startup: NativeRunJournalOwners = {
+          runJournalOwners: () => journalOwners,
         };
 
         const task = reconcileNativeDeliveries(
@@ -522,14 +621,27 @@ suite(
           await vi.waitFor(
             () => {
               expect(ackedCallIds).toEqual(
-                expect.arrayContaining(['reconcile-warn', 'reconcile-pass']),
+                expect.arrayContaining([
+                  'reconcile-warn',
+                  'reconcile-pass',
+                  ordinaryOffer.callId,
+                ]),
               );
               expect(rejectedCalls.map((item) => item.callId)).toContain(
                 'reconcile-blocked',
               );
+              expect(rejectedCalls).toContainEqual(
+                expect.objectContaining({
+                  callId: revokedOffer.callId,
+                  message:
+                    expect.stringContaining(
+                      '当前员工的材料科研能力已停用或变更',
+                    ),
+                }),
+              );
               expect(
                 metrics.filter((m) => m.name === 'science.citation_l1.verdict'),
-              ).toHaveLength(3);
+              ).toHaveLength(4);
             },
             { timeout: 10_000, interval: 50 },
           );
@@ -541,6 +653,10 @@ suite(
         // Blocked offer MUST NEVER be acked, and MUST immediately receive
         // structured delivery-reject feedback containing SCIENCE_CITATION_BLOCKED + DOI.
         expect(ackedCallIds).not.toContain('reconcile-blocked');
+        expect(rejectedOptOutAttempts).toBe(2);
+        expect(revokedReads).toBe(2);
+        expect(ackedCallIds).not.toContain(revokedOffer.callId);
+        await setEmployeeScience(true);
         const blockedReject = rejectedCalls.find(
           (item) => item.callId === 'reconcile-blocked',
         );
@@ -558,7 +674,7 @@ suite(
           threadId: env.f.session,
         };
 
-        // Pass file published officially; blocked & warn files have 0 official exposure.
+        // Warnings publish through the same native delivery resolver as verified results.
         expect(
           await findDEntryNativeDelivery(
             env.context,
@@ -573,15 +689,13 @@ suite(
             coordinate([env.rootSessionId, '/work/xrd-retracted.zip']),
           ),
         ).rejects.toThrow();
-        await expect(
-          findDEntryNativeDelivery(
-            env.context,
-            selection,
-            coordinate([env.rootSessionId, '/work/report-warn.md']),
-          ),
-        ).rejects.toThrow();
+        const warnedFile = await findDEntryNativeDelivery(
+          env.context,
+          selection,
+          coordinate([env.rootSessionId, '/work/report-warn.md']),
+        );
+        expect(warnedFile).toBeTruthy();
 
-        // Inspect persisted receipts and complete warn human override end-to-end.
         const receipts = await listScienceDeliveryReceiptsForThread(
           env.context,
           {
@@ -591,7 +705,14 @@ suite(
           },
           fixture.db,
         );
-        expect(receipts).toHaveLength(3);
+        expect(receipts).toHaveLength(5);
+        await expect(
+          findDEntryNativeDelivery(
+            env.context,
+            selection,
+            coordinate([env.rootSessionId, '/work/revoked-report.md']),
+          ),
+        ).rejects.toMatchObject({ code: 'not_found' });
 
         const blockedReceipt = receipts.find(
           (r) => r.citationVerdict === 'blocked',
@@ -603,63 +724,25 @@ suite(
           'research-characterization-bundle',
         );
         expect(passReceipt.deliverableVersionId).toBeTruthy();
-        expect(warnReceipt.deliverableVersionId).toBeNull();
-
-        const draftBoard = await listScienceBundles(
-          env.context,
-          env.f.assignment,
-          { workspaceId: env.workspaceId, threadId: env.f.session },
-          fixture.db,
+        expect(warnReceipt.deliverableVersionId).toBeTruthy();
+        expect(warnReceipt.draftObjectId).toBeNull();
+        expect(warnReceipt.citationSummary.entries[0]?.status).toBe(
+          'warn_unverified',
         );
-        const warnSummary = draftBoard.draftReceipts.find(
-          (r) => r.receiptId === warnReceipt.id,
-        )!.citationSummary;
-        expect(warnSummary.warningIds).toEqual(
-          warnReceipt.citationSummary.warningIds,
-        );
-        expect(warnSummary.items[0]?.verdict).toBe('warn_unverified');
-        const overridden = await applyScienceGateOverride(
-          env.context,
-          env.f.assignment,
-          warnReceipt.id,
-          {
-            workspaceId: env.workspaceId,
-            candidateDigest: warnReceipt.candidateDigest,
-            warningIds: warnReceipt.citationSummary.warningIds,
-            reason: 'Verified DOI manually during Crossref 429 window',
-          },
-          fixture.db,
-        );
-        expect(overridden.publishedVersionId).toBeTruthy();
-
-        // Now warn file IS officially published and resolvable.
-        expect(
-          await findDEntryNativeDelivery(
+        const [, hash, occurrence] = blockedReceipt.requestId.split(':');
+        await expect(
+          restoreScienceWarningDelivery(
             env.context,
             selection,
-            coordinate([env.rootSessionId, '/work/report-warn.md']),
-          ),
-        ).toBe(warnReceipt.draftObjectId);
-
-        // Attempting to override a hard-blocked receipt MUST fail closed.
-        await expect(
-          applyScienceGateOverride(
-            env.context,
-            env.f.assignment,
-            blockedReceipt.id,
-            {
-              workspaceId: env.workspaceId,
-              candidateDigest: blockedReceipt.candidateDigest,
-              warningIds: ['warn:attempt'],
-              reason: 'Attempted override of blocked citation',
-            },
+            hash!,
+            occurrence!,
             fixture.db,
           ),
-        ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
+        ).rejects.toMatchObject({ code: 'not_found' });
       } finally {
         env.cleanup();
       }
-    });
+    }, 20_000);
 
     it('blocks fabricated DOI 10.9999/fake-test-doi (non-overridable draft receipt) and publishes verified DOI 10.1063/1.4812323', async () => {
       const env = await seedLiveRun(true);
@@ -733,6 +816,9 @@ suite(
             {
               offer: fakeOffer,
               files: [
+                reportManifest(
+                  `/work/employees/${env.f.assignment}/manifest.json`,
+                ),
                 {
                   path: `/work/employees/${env.f.assignment}/fake-doi-report.md`,
                   base64: Buffer.from(
@@ -747,6 +833,9 @@ suite(
             {
               offer: validOffer,
               files: [
+                reportManifest(
+                  `/work/employees/${env.f.assignment}/manifest.json`,
+                ),
                 {
                   path: `/work/employees/${env.f.assignment}/valid-doi-report.md`,
                   base64: Buffer.from(
@@ -886,20 +975,16 @@ suite(
               m.fabricatedCount === 1,
           ),
         ).toBe(true);
+        const [, hash, occurrence] = blocked.requestId.split(':');
         await expect(
-          applyScienceGateOverride(
+          restoreScienceWarningDelivery(
             env.context,
-            env.f.assignment,
-            blocked.id,
-            {
-              workspaceId: env.workspaceId,
-              candidateDigest: blocked.candidateDigest,
-              warningIds: ['warn:fake'],
-              reason: 'Blocked fabricated DOI cannot be overridden',
-            },
+            selection,
+            hash!,
+            occurrence!,
             fixture.db,
           ),
-        ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
+        ).rejects.toMatchObject({ code: 'not_found' });
       } finally {
         env.cleanup();
       }
@@ -1601,24 +1686,22 @@ suite(
         );
         await mkdir(deliveryRoot, { recursive: true });
         const fakePath = join(deliveryRoot, 'fake-doi-report.md');
-        const validPath = join(deliveryRoot, 'valid-doi-report.md');
-        await writeFile(
-          fakePath,
-          '# Silicon Analysis\nRef: https://doi.org/10.9999/fake-test-doi\n',
-          'utf8',
-        );
-        await writeFile(
-          validPath,
-          '# Silicon Analysis\nRef: https://doi.org/10.1063/1.4812323\n',
-          'utf8',
-        );
+        const validPath = join(deliveryRoot, 'valid-doi-figure.png');
+        const manifestPath = join(deliveryRoot, 'manifest.json');
+        await writeFile(fakePath, '# Silicon analysis');
+        await writeFile(validPath, png);
+        const initialManifest = (doi: string) =>
+          JSON.stringify({
+            type: 'research-figure-bundle',
+            citations: [{ doi }],
+          });
 
         const env = await seedAccountHostFixture({
           enableMaterialsPack: true,
         });
         const guestCwd = process.platform === 'linux' ? deliveryRoot : env.cwd;
         const fakeGuestPath = join(guestCwd, 'fake-doi-report.md');
-        const validGuestPath = join(guestCwd, 'valid-doi-report.md');
+        const validGuestPath = join(guestCwd, 'valid-doi-figure.png');
         const toDiskPath = (p: string) =>
           p.startsWith(`${guestCwd}/`)
             ? join(deliveryRoot, p.slice(guestCwd.length + 1))
@@ -2030,10 +2113,19 @@ suite(
 
         try {
           // 1. Fabricated DOI via real present tool -> [SCIENCE_CITATION_BLOCKED] + blocked draft receipt.
+          await writeFile(
+            manifestPath,
+            initialManifest('10.9999/fake-test-doi'),
+          );
           emitCallObservation(1, 20, 'account-host-fake-doi');
           const fakeResult = await ctx.tools.execute({
             name: 'present',
-            arguments: { files: [{ path: fakeGuestPath }] },
+            arguments: {
+              files: [
+                { path: fakeGuestPath },
+                { path: join(guestCwd, 'manifest.json') },
+              ],
+            },
             callId: ToolCallId('account-host-fake-doi'),
             agent,
             signal: lifetime.signal,
@@ -2046,10 +2138,16 @@ suite(
           expect(appended).toHaveLength(0);
 
           // 2. Valid DOI via real present tool -> acknowledged, official deliverable + v1 science bundle persisted!
+          await writeFile(manifestPath, initialManifest('10.1063/1.4812323'));
           emitCallObservation(2, 21, 'account-host-valid-doi');
           const validResult = await ctx.tools.execute({
             name: 'present',
-            arguments: { files: [{ path: validGuestPath }] },
+            arguments: {
+              files: [
+                { path: validGuestPath },
+                { path: join(guestCwd, 'manifest.json') },
+              ],
+            },
             callId: ToolCallId('account-host-valid-doi'),
             agent,
             signal: lifetime.signal,
@@ -2064,7 +2162,7 @@ suite(
             threadId: env.thread.id,
           };
           const canonicalFakePath = join(env.cwd, 'fake-doi-report.md');
-          const canonicalValidPath = join(env.cwd, 'valid-doi-report.md');
+          const canonicalValidPath = join(env.cwd, 'valid-doi-figure.png');
           await expect(
             findDEntryNativeDelivery(
               env.context,
@@ -2148,20 +2246,16 @@ suite(
           expect(blockedReceipt.deliverableVersionId).toBeNull();
           expect(blockedReceipt.draftObjectId).toBeTruthy();
 
+          const [, hash, occurrence] = blockedReceipt.requestId.split(':');
           await expect(
-            applyScienceGateOverride(
+            restoreScienceWarningDelivery(
               env.context,
-              env.employee.id,
-              blockedDraft.receiptId,
-              {
-                workspaceId: env.workspaceId,
-                candidateDigest: blockedDraft.candidateDigest,
-                warningIds: ['warn:fake'],
-                reason: 'Blocked fabricated DOI cannot be overridden',
-              },
+              selection,
+              hash!,
+              occurrence!,
               env.db,
             ),
-          ).rejects.toMatchObject({ code: 'receipt_blocked_unoverridable' });
+          ).rejects.toMatchObject({ code: 'not_found' });
           expect(
             metrics.some(
               (m) =>
@@ -2207,11 +2301,8 @@ suite(
             parentVersionId: source.versionId,
             replacesFeedbackIds: [annotation.id],
           });
-          const revised = 'valid-doi-report-v2.md';
-          await writeFile(
-            join(deliveryRoot, revised),
-            '# Revised report\nRef: https://doi.org/10.1063/1.4812323\n',
-          );
+          const revised = 'valid-doi-figure-v2.png';
+          await writeFile(join(deliveryRoot, revised), png);
           const presentRevision = async (step: number, contents: string) => {
             const callId = 'revision-' + step;
             await writeFile(join(deliveryRoot, 'manifest.json'), contents);

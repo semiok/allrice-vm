@@ -1,10 +1,16 @@
 import { posix } from 'node:path';
 import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
+import { boundedRaster } from '@allrice/storage';
 import { MATERIALS_SCIENCE_PACK_ID, UuidSchema } from '@allrice/contracts';
 import type { CapturedDEntryDeliveryFile } from './d-entry-native-delivery.ts';
 import type { DEntryNativeRunCandidate } from './d-entry-native-execution.ts';
-import { ScienceReviewBoardError } from './science-review-board.ts';
+import { ScienceReviewBoardError } from './science-review-board-error.ts';
+import {
+  isScienceRaster,
+  newerScienceVisualVersionExists,
+  scienceVisualCondition,
+} from './science-visual.ts';
 
 type Owner = Pick<
   DEntryNativeRunCandidate,
@@ -17,39 +23,50 @@ type DeliveryScope = Owner & { threadId: string };
 export async function nativeDeliveryHeads(
   tx: TransactionSql,
   scope: DeliveryScope,
-  prefix: string,
+  prefix: string | readonly string[],
   revision?: { seriesId: string; manifestPrefix: string },
 ) {
   const { organizationId, workspaceId, ownerId, threadId } = scope;
-  const prefixes = revision ? [prefix, revision.manifestPrefix] : [prefix];
+  const prefixes =
+    typeof prefix === 'string'
+      ? revision
+        ? [prefix, revision.manifestPrefix]
+        : [prefix]
+      : prefix;
+  const prefixLength = prefixes[0]?.length;
+  if (!prefixLength) return new Map<string, never>();
   const rows = await tx<
     {
       prefix: string;
       id: string;
       series_id: string;
       version: number;
+      captured_at: string;
       file_name: string;
     }[]
   >`
     with matched as (
       select distinct on (prefix)
-        left(a.request_id, ${prefix.length}) as prefix, d.series_id, d.file_name
+        left(a.request_id, ${prefixLength}) as prefix, d.series_id, d.file_name
       from allrice_deliverable_versions d
       join allrice_workbench_artifacts a on a.version_id=d.id
       where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
         and d.owner_id=${ownerId} and d.session_id=${threadId}
-        and left(a.request_id, ${prefix.length})=any(${prefixes}::text[])
+        and left(a.request_id, ${prefixLength})=any(${prefixes}::text[])
+        and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'
       order by prefix, d.version desc
     )
-    select m.prefix, v.id, v.series_id, v.version, m.file_name from matched m
+    select m.prefix, v.id, v.series_id, v.version,
+      to_char(v.created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as captured_at,
+      m.file_name from matched m
     cross join lateral (
-      select id,series_id,version from allrice_deliverable_versions
+      select id,series_id,version,created_at from allrice_deliverable_versions
       where series_id=m.series_id and organization_id=${organizationId} and workspace_id=${workspaceId}
         and owner_id=${ownerId} and session_id=${threadId}
       order by version desc limit 1
     ) v`;
   const heads = new Map(rows.map((row) => [row.prefix, row]));
-  if (revision) {
+  if (revision && typeof prefix === 'string') {
     const target = heads.get(prefix);
     if (
       (target && target.series_id !== revision.seriesId) ||
@@ -93,6 +110,9 @@ function invalid(): never {
 // With no public primary-file selector only one sibling is unambiguous.
 export function capturedScienceRevision(
   files: readonly CapturedDEntryDeliveryFile[],
+  isVisual: (file: CapturedDEntryDeliveryFile) => boolean = (file) =>
+    isScienceRaster(file.format, file.object.mediaType) &&
+    boundedRaster(file.bytes, file.object.mediaType, 'science'),
 ) {
   for (const manifest of files) {
     if (posix.basename(manifest.path).toLowerCase() !== 'manifest.json')
@@ -121,7 +141,8 @@ export function capturedScienceRevision(
       files.length !== 2 ||
       !target ||
       posix.dirname(target.path) !== posix.dirname(manifest.path) ||
-      posix.basename(target.path).toLowerCase() === 'manifest.json'
+      posix.basename(target.path).toLowerCase() === 'manifest.json' ||
+      !isVisual(target)
     )
       invalid();
     return {
@@ -152,11 +173,17 @@ export async function scienceRevisionParent(
   candidate: RevisionScope,
   revision: z.infer<typeof declaration>,
   publish: boolean,
+  // Recovery has already verified the original revision manifest and sealed
+  // objects. The submitted feedback below attests to the exact old raster.
+  allowArchivedRasterParent = false,
 ) {
   const { organizationId, workspaceId, ownerId, prompt, attempt } = candidate;
   const { seriesId, parentVersionId, replacesFeedbackIds } = revision;
   const rows = await tx<{ id: string; series_id: string; version: number }[]>`
-    select d.id, d.series_id, d.version
+    select d.id, d.series_id, (
+      select max(v.version) from allrice_deliverable_versions v
+      where v.series_id=d.series_id
+    ) as version
     from allrice_deliverable_versions d
     join allrice_chat_sessions c on c.id=d.session_id and c.owner_id=d.owner_id
       and c.archived_at is null and coalesce(c.employee_instance_id,c.employee_assignment_id)=${prompt.employeeInstanceId}
@@ -177,8 +204,8 @@ export async function scienceRevisionParent(
     where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
       and d.owner_id=${ownerId} and d.session_id=${prompt.threadId}
       and d.id=${parentVersionId} and d.series_id=${seriesId}
-      and not exists (select 1 from allrice_deliverable_versions v
-                      where v.series_id=d.series_id and v.version>d.version)
+      and ${scienceVisualCondition(tx, allowArchivedRasterParent)}
+      and not ${newerScienceVisualVersionExists(tx, parentVersionId)}
       and f.id=any(${replacesFeedbackIds}::uuid[])
     order by f.id
     ${publish ? tx`for share of d nowait for update of f nowait` : tx``}`;

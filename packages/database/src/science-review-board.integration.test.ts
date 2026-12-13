@@ -36,6 +36,7 @@ import {
   listScienceBundles,
   markScienceBundleAnnotationAddressed,
   openScienceDraftPreview,
+  reauthorizeScienceBoard,
   readScienceBundleSeries,
 } from './science-review-board.ts';
 
@@ -172,13 +173,14 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     version: number;
     parentVersionId?: string | null;
     fileName: string;
-    format?: 'zip' | 'png' | 'json';
+    format?: 'zip' | 'png' | 'json' | 'docx' | 'markdown';
     mediaType?: string;
     manifestType?: ScienceManifestType | null;
     title?: string;
     preview?: Record<string, unknown>;
     replacesFeedbackIds?: string[];
     withReceipt?: boolean;
+    legacy?: boolean;
     citationVerdict?: 'not_applicable' | 'pass' | 'warn' | 'blocked';
     citationSummary?: Record<string, unknown>;
     envLock?: Record<string, unknown>;
@@ -190,8 +192,8 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     const checksum = sha256Digest(
       `${input.seriesId}:v${input.version}:${versionId}`,
     );
-    const format = input.format ?? 'zip';
-    const mediaType = input.mediaType ?? 'application/zip';
+    const format = input.format ?? 'png';
+    const mediaType = input.mediaType ?? 'image/png';
     const createdAt = input.createdAt ?? new Date();
 
     await db`
@@ -217,9 +219,15 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
         scienceBundle: {
           manifestType: input.manifestType ?? 'research-figure-bundle',
           title: input.title ?? input.fileName,
+          ...(!input.legacy &&
+            (format === 'png' || format === 'json') && { visual: true }),
           ...(input.preview ? { preview: input.preview } : {}),
           ...(input.replacesFeedbackIds
-            ? { replacesFeedbackIds: input.replacesFeedbackIds }
+            ? {
+                replacesFeedbackIds: input.replacesFeedbackIds,
+                parentVersionId: input.parentVersionId,
+                manifestObjectId: randomUUID(),
+              }
             : {}),
         },
       };
@@ -317,7 +325,6 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     );
 
     const scienceSeriesId = randomUUID();
-    const nonScienceSeriesId = randomUUID();
 
     const v1 = await seedBundleVersion({
       organizationId: member.organizationId,
@@ -327,7 +334,9 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       runId,
       seriesId: scienceSeriesId,
       version: 1,
-      fileName: 'ncm811-cycles-v1.zip',
+      fileName: 'ncm811-cycles-v1.json',
+      format: 'json',
+      mediaType: 'application/json',
       manifestType: 'research-figure-bundle',
       title: 'NCM811 电芯循环容量保持率期刊图',
       withReceipt: false,
@@ -363,19 +372,88 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       },
     });
 
-    // Non-science deliverable in same thread must never leak into science review board.
-    await seedBundleVersion({
-      organizationId: member.organizationId,
-      workspaceId: member.workspaceId,
-      ownerId: member.user.id,
-      threadId,
-      runId,
-      seriesId: nonScienceSeriesId,
-      version: 1,
-      fileName: 'ordinary-report.zip',
-      manifestType: null,
-      withReceipt: false,
-    });
+    const nonScienceSeriesId = randomUUID();
+    // Both shape and object provenance have to qualify before ranking.
+    for (const invalid of [
+      {
+        fileName: 'ordinary.png',
+        format: 'png',
+        mediaType: 'image/png',
+        manifestType: null,
+      },
+      {
+        legacy: true,
+        fileName: 'legacy-default.png',
+        format: 'png',
+        mediaType: 'image/png',
+        manifestType: 'research-report-delivery',
+      },
+      {
+        legacy: true,
+        fileName: 'legacy-typed-companion.png',
+        format: 'png',
+        mediaType: 'image/png',
+        manifestType: 'research-figure-bundle',
+      },
+      {
+        fileName: 'report.docx',
+        format: 'docx',
+        mediaType:
+          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      },
+      { fileName: 'report.md', format: 'markdown', mediaType: 'text/markdown' },
+      { fileName: 'bad-head.zip', format: 'zip', mediaType: 'application/zip' },
+    ] as const) {
+      const isZip = invalid.format === 'zip';
+      const excluded = await seedBundleVersion({
+        organizationId: member.organizationId,
+        workspaceId: member.workspaceId,
+        ownerId: member.user.id,
+        threadId,
+        runId,
+        seriesId: isZip
+          ? scienceSeriesId
+          : invalid.fileName === 'ordinary.png'
+            ? nonScienceSeriesId
+            : randomUUID(),
+        version: isZip ? 2 : 1,
+        ...(isZip && { parentVersionId: v1.versionId }),
+        ...invalid,
+        ...((invalid.format === 'zip' ||
+          invalid.format === 'markdown' ||
+          invalid.format === 'docx') && {
+          preview: {
+            panelId: 'main',
+            figure: {
+              curves: [
+                { id: 'fake', label: 'copied', points: [{ x: 1, y: 2 }] },
+              ],
+            },
+          },
+        }),
+      });
+      await expect(
+        addScienceBundleAnnotation(
+          member.context,
+          employeeInstanceId,
+          excluded.versionId,
+          {
+            workspaceId: member.workspaceId,
+            checksum: excluded.checksum,
+            body: '不允许批注',
+            anchor: {
+              kind: 'rect',
+              panelId: 'main',
+              x0: 0,
+              y0: 0,
+              x1: 1,
+              y1: 1,
+            },
+          },
+          fixture.db,
+        ),
+      ).rejects.toMatchObject({ code: 'bundle_not_found' });
+    }
 
     const receiptCount = await fixture.db<{ total: string }[]>`
       select count(*)::text as total from allrice_science_delivery_receipts`;
@@ -388,7 +466,11 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       fixture.db,
     );
     expect(listed.bundles).toHaveLength(1);
-    expect(listed.bundles[0]!.seriesId).toBe(scienceSeriesId);
+    expect(listed.bundles[0]).toMatchObject({
+      seriesId: scienceSeriesId,
+      versionCount: 1,
+      latestVersion: 1,
+    });
     expect(listed.bundles[0]!.receiptId).toBeNull();
     expect(listed.bundles[0]!.citationVerdict).toBeNull();
     expect(listed.draftReceipts).toEqual([]);
@@ -417,6 +499,79 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       name: 'ScienceReviewBoardError',
       code: 'bundle_not_found',
     });
+    // Pre-change PNGs with only the implicit report type are recoverable
+    // when persisted revision evidence identifies them as exact visual parents.
+    const oldSeries = randomUUID();
+    const owner = {
+      organizationId: member.organizationId,
+      workspaceId: member.workspaceId,
+      ownerId: member.user.id,
+      threadId,
+      runId,
+      seriesId: oldSeries,
+    };
+    const oldFigure = await seedBundleVersion({
+      ...owner,
+      version: 1,
+      legacy: true,
+      fileName: 'legacy-parent.png',
+      manifestType: 'research-report-delivery',
+    });
+    await seedBundleVersion({
+      ...owner,
+      version: 2,
+      fileName: 'old-revision.zip',
+      format: 'zip',
+      mediaType: 'application/zip',
+      parentVersionId: oldFigure.versionId,
+      replacesFeedbackIds: [randomUUID()],
+    });
+    const history = await readScienceBundleSeries(
+      member.context,
+      employeeInstanceId,
+      oldSeries,
+      { workspaceId: member.workspaceId },
+      fixture.db,
+    );
+    expect(history.versions.map(({ versionId }) => versionId)).toEqual([
+      oldFigure.versionId,
+    ]);
+
+    const receiptIds = [randomUUID(), randomUUID()];
+    for (const [index, verdict] of ['warn', 'blocked'].entries()) {
+      await fixture.db`insert into allrice_science_delivery_receipts
+        (id,organization_id,workspace_id,owner_id,thread_id,run_id,request_id,pack_id,pack_version,
+          manifest_type,candidate_digest,input_tree_digest,output_tree_digest,citation_verdict,citation_summary,env_lock)
+        values (${receiptIds[index]!},${member.organizationId},${member.workspaceId},${member.user.id},${threadId},${runId},
+          ${'awaiting-live-disclosure-' + verdict},${MATERIALS_SCIENCE_PACK_ID},${MATERIALS_SCIENCE_PACK_VERSION},
+          'research-report-delivery',${sha256Digest('candidate')},${sha256Digest('input')},${sha256Digest('output')},
+          ${verdict},'{}','{}')`;
+    }
+    const disclosure = {
+      workspaceId: member.workspaceId,
+      employeeInstanceId,
+      versionIds: [v1.versionId],
+    };
+    const signal = new AbortController().signal;
+    expect(
+      await reauthorizeScienceBoard(
+        member.context,
+        disclosure,
+        signal,
+        fixture.db,
+      ),
+    ).toBe(true);
+    const drafts = { ...disclosure, versionIds: [], receiptIds };
+    expect(
+      await reauthorizeScienceBoard(member.context, drafts, signal, fixture.db),
+    ).toBe(true);
+    await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+    await expect(
+      reauthorizeScienceBoard(member.context, disclosure, signal, fixture.db),
+    ).rejects.toMatchObject({ code: 'bundle_not_found' });
+    await expect(
+      reauthorizeScienceBoard(member.context, drafts, signal, fixture.db),
+    ).rejects.toMatchObject({ code: 'bundle_not_found' });
   });
 
   it('enforces strict O(1) SQL budget (<= 3 queries) across 0 / 1 / 8 / 50 bundles & annotations + cursor pagination LIMIT 20', async () => {
@@ -462,11 +617,12 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     // Seed a target multi-version series to measure readScienceBundleSeries across 1 / 8 / 50 annotations
     const focusSeriesId = randomUUID();
     let parentId: string | null = null;
+    let oldestFocusVersionId = '';
     let latestFocusVersionId = '';
     let latestFocusChecksum = '';
     const baseTime = Date.now() - 100_000;
 
-    for (let v = 1; v <= 3; v += 1) {
+    for (let v = 1; v <= 21; v += 1) {
       const seeded = await seedBundleVersion({
         organizationId: member.organizationId,
         workspaceId: member.workspaceId,
@@ -476,16 +632,37 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
         seriesId: focusSeriesId,
         version: v,
         parentVersionId: parentId,
-        fileName: `focus-bundle-v${v}.zip`,
+        fileName: `focus-bundle-v${v}.png`,
         manifestType: 'research-computation-bundle',
         withReceipt: true,
         citationVerdict: 'pass',
         createdAt: new Date(baseTime + v * 1000),
       });
       parentId = seeded.versionId;
+      if (v === 1) oldestFocusVersionId = seeded.versionId;
       latestFocusVersionId = seeded.versionId;
       latestFocusChecksum = seeded.checksum;
     }
+
+    const exactHistory = await readScienceBundleSeries(
+      member.context,
+      employeeInstanceId,
+      focusSeriesId,
+      { workspaceId: member.workspaceId, versionId: oldestFocusVersionId },
+      fixture.db,
+    );
+    expect(exactHistory.versions).toHaveLength(20);
+    expect(exactHistory.versions[0]?.versionId).toBe(latestFocusVersionId);
+    expect(exactHistory.versions.at(-1)?.versionId).toBe(oldestFocusVersionId);
+    await expect(
+      readScienceBundleSeries(
+        member.context,
+        employeeInstanceId,
+        focusSeriesId,
+        { workspaceId: member.workspaceId, versionId: randomUUID() },
+        fixture.db,
+      ),
+    ).rejects.toMatchObject({ code: 'bundle_not_found' });
 
     const totalSeededSeries = [focusSeriesId];
     for (const targetSize of [1, 8, 50]) {
@@ -499,7 +676,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
           runId,
           seriesId: sid,
           version: 1,
-          fileName: `scale-series-${totalSeededSeries.length}.zip`,
+          fileName: `scale-series-${totalSeededSeries.length}.png`,
           manifestType: 'research-figure-bundle',
           withReceipt: totalSeededSeries.length % 2 === 0,
           createdAt: new Date(baseTime + (totalSeededSeries.length + 5) * 1000),
@@ -685,9 +862,25 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       runId: empA.runId,
       seriesId,
       version: 1,
-      fileName: 'xrd-rietveld-v1.zip',
+      fileName: 'xrd-rietveld-v1.png',
       manifestType: 'research-characterization-bundle',
       title: 'Si/NaCl 粉末 XRD Rietveld 全谱精修',
+      preview: {
+        panelId: 'main',
+        characterization: {
+          instrument: 'XRD',
+          xUnit: '2theta_deg',
+          raw: [
+            { x: 46.8, y: 165 },
+            { x: 47.3, y: 888 },
+            { x: 48.4, y: 140 },
+          ],
+          baseline: [],
+          fit: [],
+          residual: [],
+          peaks: [{ id: 'si-220', label: 'Si (220)', position: 47.3 }],
+        },
+      },
       withReceipt: true,
       citationVerdict: 'pass',
       citationSummary: {
@@ -1029,9 +1222,11 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     expect(draft.sourceVersion).toBe(1);
     expect(draft.targetVersion).toBe(2);
     expect(draft.draftDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
-    expect(draft.draftText).toContain('保留 v1 原文件，使用新文件名');
     expect(draft.draftText).toContain(
-      '同目录的 manifest.json 一起用一次 present 交付',
+      '保留 v1 原文件。将使用新文件名的新版图谱 PNG',
+    );
+    expect(draft.draftText).toContain(
+      '同目录的 manifest.json 一起作为顶层文件用一次 present 交付',
     );
     expect(draft.draftText).toContain('完整的 36 位 UUID');
     expect(draft.draftText).toContain(
@@ -1045,7 +1240,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     for (const id of createdIds)
       expect(draft.draftText).toContain(`[批注 ${id}]`);
     expect(draft.draftText).not.toContain(emptyAxisAnnotId);
-    expect(draft.draftText).toContain('0.410, 0.160 -> 0.550, 0.880');
+    expect(draft.draftText).toContain('0.4100, 0.1600 -> 0.5500, 0.8800');
     expect(draft.draftText).toContain('47.3 2theta_deg');
     expect(draft.draftText).toContain('请同时保留残差图例');
 
@@ -1059,11 +1254,21 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       seriesId,
       version: 2,
       parentVersionId: v1.versionId,
-      fileName: 'xrd-rietveld-v2.zip',
+      fileName: 'xrd-rietveld-v2.png',
       manifestType: 'research-characterization-bundle',
       replacesFeedbackIds: [fixedRectId],
       withReceipt: true,
     });
+
+    await expect(
+      createScienceRevisionDraft(
+        labA.context,
+        empA.employeeInstanceId,
+        v1.versionId,
+        { workspaceId: labA.workspaceId, annotationIds: [fixedRectId] },
+        fixture.db,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_annotation_state' });
 
     // Linking to self or older version rejected
     await expect(
@@ -1195,7 +1400,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       runId,
       seriesId,
       version: 1,
-      fileName: 'concurrent-fig-v1.zip',
+      fileName: 'concurrent-fig-v1.png',
       manifestType: 'research-figure-bundle',
       withReceipt: true,
     });
