@@ -2088,8 +2088,20 @@ suite(
           );
           expect(board.bundles).toHaveLength(1);
           expect(board.bundles[0]!.latestVersion).toBe(1);
-          expect(board.draftReceipts).toHaveLength(1);
-          expect(board.draftReceipts[0]!.citationVerdict).toBe('blocked');
+          expect(board.draftReceipts).toHaveLength(0);
+          const history = await listScienceBundles(
+            env.context,
+            env.employee.id,
+            {
+              workspaceId: env.workspaceId,
+              threadId: env.thread.id,
+              partition: 'blocked',
+            },
+            env.db,
+          );
+          expect(history.draftReceipts).toHaveLength(1);
+          const blockedDraft = history.draftReceipts[0]!;
+          expect(blockedDraft.citationVerdict).toBe('blocked');
 
           expect(board.bundles[0]!.citationCounts).toEqual({
             total: 1,
@@ -2113,7 +2125,7 @@ suite(
               source: expect.stringMatching(/Crossref.*OpenAlex/),
             },
           ]);
-          expect(board.draftReceipts[0]!.citationSummary).toMatchObject({
+          expect(blockedDraft.citationSummary).toMatchObject({
             total: 1,
             blocked: 1,
             items: [
@@ -2140,10 +2152,10 @@ suite(
             applyScienceGateOverride(
               env.context,
               env.employee.id,
-              board.draftReceipts[0]!.receiptId,
+              blockedDraft.receiptId,
               {
                 workspaceId: env.workspaceId,
-                candidateDigest: board.draftReceipts[0]!.candidateDigest,
+                candidateDigest: blockedDraft.candidateDigest,
                 warningIds: ['warn:fake'],
                 reason: 'Blocked fabricated DOI cannot be overridden',
               },
