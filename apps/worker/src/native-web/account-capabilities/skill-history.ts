@@ -298,7 +298,8 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     { anchor: number; turn: number; lineage?: Lineage } | undefined;
   let lastAssistantSources: readonly string[] | undefined;
   let compaction:
-    { anchor: number; turn: number; id: string; lineage?: Lineage } | undefined;
+    | { anchor: number; turn: number | null; id: string; lineage?: Lineage }
+    | undefined;
 
   function attach(
     id: string,
@@ -357,7 +358,8 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       ) {
         const proof = record.admitted;
         const admitted =
-          proof?.turn === target.turn &&
+          typeof proof?.turn === 'number' &&
+          proof.turn === target.turn &&
           Array.isArray(proof.ids) &&
           proof.ids.length > 0 &&
           proof.ids.length <= 64 &&
