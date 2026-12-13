@@ -10,7 +10,7 @@ import type {
   ToolExecutionResult,
 } from '@deepseek-ai/dsh-tools';
 import {
-  managedSkillProvider,
+  isPrincipalSkill,
   needsLiveSkillProof,
   projectSkillHistory,
   readSkillHistory,
@@ -176,10 +176,9 @@ export function installSkillLoadGuard(
         const revision =
           winner?.invocation.modelInvocable &&
           (original.managed
-            ? winner.provider === managedSkillProvider &&
+            ? isPrincipalSkill(winner) &&
               ctx.get('allricePrincipal')?.skills.observedModelRevision(name)
-            : winner.provider !== managedSkillProvider &&
-              (await localRevision(name, lookup)));
+            : !isPrincipalSkill(winner) && (await localRevision(name, lookup)));
         signal.throwIfAborted();
         if (sameContext() && revision === original.revision)
           return {
@@ -200,7 +199,7 @@ export function installSkillLoadGuard(
       const value = result.value;
       if (!value || typeof value !== 'object' || Array.isArray(value))
         return result;
-      if (value.provider === managedSkillProvider) {
+      if (isPrincipalSkill(value)) {
         // The principal provider adds the exact revision from the native body
         // read to the durable result. No second body read is needed.
         current.pending.set(exec.callId, { name });
@@ -221,13 +220,13 @@ export function installSkillLoadGuard(
         lookup: SkillLookup,
         content?: ContentBlock[],
       ) {
-        const definition = await skills!.get(name, lookup);
-        if (
-          !definition?.invocation.modelInvocable ||
-          definition.provider === managedSkillProvider
-        )
-          return;
         try {
+          const definition = await skills!.get(name, lookup);
+          if (
+            !definition?.invocation.modelInvocable ||
+            isPrincipalSkill(definition)
+          )
+            return;
           if (
             content &&
             digest(content) !==
@@ -236,6 +235,7 @@ export function installSkillLoadGuard(
             return;
           return digest(definition);
         } catch {
+          signal.throwIfAborted();
           // Native provider metadata can be opaque. Leave the tool usable.
           return;
         }

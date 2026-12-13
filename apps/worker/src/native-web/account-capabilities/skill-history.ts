@@ -3,7 +3,21 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
 
-export const managedSkillProvider = 'allrice-capabilities';
+export function isPrincipalSkill(skill: {
+  provider?: unknown;
+  resourceBase?: unknown;
+}) {
+  const resources = skill.resourceBase;
+  return (
+    skill.provider === 'allrice-capabilities' &&
+    !!resources &&
+    typeof resources === 'object' &&
+    'kind' in resources &&
+    resources.kind === 'opaque' &&
+    'description' in resources &&
+    resources.description === 'AllRice instruction-only Skill'
+  );
+}
 export const skillHistoryRecord = 'plugin:allrice/skill-history';
 const unknownSource = 'unknown';
 const managedInstructions =

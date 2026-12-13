@@ -23,7 +23,10 @@ export type NativeCapabilitySkillConfiguration = {
 };
 type Host = {
   builtin: BuiltinSkillSourcesPort;
-  personal: ReturnType<typeof createPostgresPersonalSkillPackageSource>;
+  personal: Pick<
+    ReturnType<typeof createPostgresPersonalSkillPackageSource>,
+    'listPackagePins' | 'readPackage'
+  >;
   /** Both closures and the personal source must bind the same trusted target. */
   requireCurrent(signal: AbortSignal): Promise<void>;
   readConfiguration(

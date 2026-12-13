@@ -750,7 +750,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 (message: { role: string; toolCallId?: string }) =>
                   message.role === 'tool' && message.toolCallId === callId,
               );
-              expect(result?.content[0]?.type).toBe('text');
+              expect(
+                result?.content[0]?.type,
+                JSON.stringify({
+                  callId,
+                  names: turn.nativeCalls.map(({ name }) => name),
+                  frames: turn.frames,
+                  agent:
+                    turn.armed.nativeSessionId === sessionId ? 'lead' : 'other',
+                  history: body.messages?.map(
+                    (message: {
+                      role: string;
+                      source?: { kind?: string };
+                      toolCallId?: string;
+                    }) => [
+                      message.role,
+                      message.source?.kind,
+                      message.toolCallId,
+                    ],
+                  ),
+                }),
+              ).toBe('text');
               turn.nativeResults.push({
                 isError: result.isError,
                 text: result.content[0].text,
