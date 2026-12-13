@@ -1336,6 +1336,12 @@ function workerPublicationSource(source) {
   if (start < 0 || end < start)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication');
   let section = source.slice(start, end);
+  const publish =
+    /if \(pin\)\s+await publishAccount\(proof, token, delivery, enqueue\);/u.exec(
+      section,
+    )?.[0];
+  if (!publish)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication-pg-start');
   for (const [anchor, insertion, after, phase] of [
     [
       'const id = randomUUID();',
@@ -1349,12 +1355,7 @@ function workerPublicationSource(source) {
       true,
       'claim',
     ],
-    [
-      'await publishAccount(proof, token, delivery, () => {',
-      '.publicationFrame("pg-start", pin?.id);',
-      false,
-      'pg-start',
-    ],
+    [publish, '.publicationFrame("pg-start", pin?.id);', false, 'pg-start'],
     [
       `sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');`,
       '.publicationFrame("pg-handoff", pin.id);',

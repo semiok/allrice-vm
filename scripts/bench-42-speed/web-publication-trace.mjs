@@ -8,6 +8,12 @@ const symbol = Symbol.for('allrice.bench-42.web-publication');
 const use = "globalThis[Symbol.for('allrice.bench-42.web-publication')]";
 
 export function webPublicationSource(source) {
+  const publish =
+    /if \(delivered\.pin !== undefined\)\s+await publish\(proof, token, abort\.signal, enqueue\);/u.exec(
+      source,
+    )?.[0];
+  if (!publish)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED web-publication-pg-start');
   for (const [anchor, replacement, phase] of [
     [
       'followClaims.set(id, globalThis.performance.now());',
@@ -16,29 +22,23 @@ export function webPublicationSource(source) {
         '("claim-sent", id);',
       'claim',
     ],
-    [
-      'let sent;\n                await publish(',
-      'const benchClaim = delivered.pin?.id; let sent;' +
-        use +
-        '("pg-start", benchClaim); await publish(',
-      'pg-start',
-    ],
+    [publish, use + '("pg-start", delivered.pin?.id);' + publish, 'pg-start'],
     [
       'sent = send(delivered.frame);',
       'sent = send(delivered.frame);' +
         use +
-        '("pg-handoff", benchClaim);' +
+        '("pg-handoff", delivered.pin?.id);' +
         'void sent.then(() => ' +
         use +
-        '("socket-complete", benchClaim), () => {});',
+        '("socket-complete", delivered.pin?.id), () => {});',
       'handoff',
     ],
     [
       'await sent;',
       use +
-        '("pg-end", benchClaim); await sent;' +
+        '("pg-end", delivered.pin?.id); await sent;' +
         use +
-        '("joined", benchClaim);',
+        '("joined", delivered.pin?.id);',
       'join',
     ],
   ])

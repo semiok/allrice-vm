@@ -73,10 +73,8 @@ export function createAccountUpgradeActivity(input: {
     StageAAccountControlPort,
     'readIdleSample' | 'idleSampleCurrent'
   >;
-  assertBrowserQuiet(host: DEntryAccountHostKey): void;
 }): Pick<PersonVmNativeActivityPort, 'observe' | 'assertSampleCurrent'> {
   function assertCurrent(host: DEntryAccountHostKey, revision: number) {
-    input.assertBrowserQuiet(host);
     if (!input.native.idleSampleCurrent?.(host, revision)) throw unknown();
   }
 
@@ -106,7 +104,6 @@ export function createAccountUpgradeActivity(input: {
         )
           throw unknown();
         const { key: host } = record;
-        input.assertBrowserQuiet(host);
 
         const owner = physical.leaseOwner;
         await readActivity(host, owner, signal);
@@ -188,7 +185,7 @@ export function stopAccountForUpgrade(input: {
   signal: AbortSignal;
   withBrowserFence(
     binding: PersonVmBinding,
-    work: () => Promise<void>,
+    work: (closeBrowsers: () => void) => Promise<void>,
   ): Promise<void>;
   authorize(signal: AbortSignal): Promise<void>;
   withDispatchAuthority(
@@ -198,7 +195,7 @@ export function stopAccountForUpgrade(input: {
   assertNoCommittedWake(signal: AbortSignal): Promise<void>;
 }) {
   const requestId = randomUUID();
-  return input.withBrowserFence(input.binding, () =>
+  return input.withBrowserFence(input.binding, (closeBrowsers) =>
     trackAccountUpgradeStop(input.binding, requestId, () =>
       withOwnedPersonVmAuthorityTransaction(
         getDatabase(),
@@ -224,6 +221,7 @@ export function stopAccountForUpgrade(input: {
                 // schedules. A committed legacy wake still belongs to its owner.
                 nextWakeAt: null,
                 scheduleFingerprints: [],
+                beforeStop: closeBrowsers,
                 async dispatch(physical, stop) {
                   const checking = AbortSignal.any([physical, signal]);
                   await input.assertNoCommittedWake(checking);

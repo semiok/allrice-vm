@@ -14,6 +14,7 @@ import {
   accountPublicationPeerHeader,
   bindDEntryAccountHttpPublication,
   DataAccessError,
+  DEntryAccountHostLeaseBusy,
   DEntryAccountPublicationSourceDenied,
 } from '@allrice/database';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -284,6 +285,7 @@ it.for([
   { closeCode: 4403, backpressured: false },
   { closeCode: 4403, backpressured: false, brandMedia: true },
   { closeCode: 1012, backpressured: false },
+  { closeCode: 1012, backpressured: false, leaseBusy: true },
   { closeCode: 1011, backpressured: true },
   { closeCode: 4403, backpressured: true },
   { closeCode: 4403, backpressured: true, announce: true },
@@ -302,7 +304,7 @@ it.for([
     publicationFailure: new DataAccessError('authentication_required'),
   },
 ])(
-  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia, publication failure: $publicationFailure)',
+  'relays account mux close $closeCode (backpressure: $backpressured, notice: $announce, BrandMedia: $brandMedia, publication failure: $publicationFailure, lease contention: $leaseBusy)',
   async ({
     closeCode,
     backpressured,
@@ -310,6 +312,7 @@ it.for([
     brandMedia,
     workerError,
     publicationFailure,
+    leaseBusy,
   }) => {
     let upstream;
     const f = await fixture((url, options) => {
@@ -365,6 +368,8 @@ it.for([
         },
         frame,
       });
+    if (leaseBusy)
+      f.publishAccount.mockRejectedValueOnce(new DEntryAccountHostLeaseBusy());
     worker.once('connection', (ws, request) =>
       ws.send(wrap(request, 'initial authority frame')),
     );
@@ -395,6 +400,7 @@ it.for([
       f.origin + '/api/v1/d-entry/account/admission?' + query,
     );
     expect((await initial)[0].toString()).toBe('initial authority frame');
+    if (leaseBusy) expect(f.publishAccount).toHaveBeenCalledTimes(2);
     const incoming = once(peer, 'message');
     browser.send('native prompt frame');
     expect((await incoming)[0].toString()).toBe('native prompt frame');

@@ -32,6 +32,7 @@ import {
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
   publishDEntryAccountOutput,
+  publishDEntryAccountSocketOutput,
 } from '@allrice/database';
 import { createPendingWork } from './pending-work.mjs';
 
@@ -402,6 +403,19 @@ export function createDEntryNativeGateway({
           // read as the Worker Upgrade, before the browser peer has opened.
           const accountDownlink = account ? messages(worker) : undefined;
           let accountCloseCode = 1000;
+          const publicationStop = new AbortController();
+          const publicationSignal = globalThis.AbortSignal.any([
+            abort.signal,
+            publicationStop.signal,
+          ]);
+          const publishSocket = (proof, enqueue) =>
+            publishDEntryAccountSocketOutput(
+              publish,
+              proof,
+              token,
+              publicationSignal,
+              enqueue,
+            );
           if (account)
             worker.on('message', (message, binary) => {
               // Observe the trusted Worker notice even when an earlier
@@ -428,6 +442,7 @@ export function createDEntryNativeGateway({
                 accountCloseCode = code;
               else if (account && code === 1006 && accountCloseCode === 1000)
                 accountCloseCode = 1011;
+              if (accountCloseCode !== 1000) publicationStop.abort();
               resolve();
             }),
           );
@@ -713,7 +728,7 @@ export function createDEntryNativeGateway({
                     continue;
                   let batchSent;
                   try {
-                    await publish(proof, token, abort.signal, () => {
+                    await publishSocket(proof, () => {
                       abort.signal.throwIfAborted();
                       if (
                         peer.readyState !== WebSocket.OPEN ||
@@ -790,7 +805,7 @@ export function createDEntryNativeGateway({
                 }
                 if (isDeniedFrame(delivered.frame)) continue;
                 let sent;
-                await publish(proof, token, abort.signal, () => {
+                const enqueue = () => {
                   abort.signal.throwIfAborted();
                   if (
                     peer.readyState !== WebSocket.OPEN ||
@@ -800,7 +815,10 @@ export function createDEntryNativeGateway({
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
                   sent = send(delivered.frame);
                   void sent.catch(() => {});
-                });
+                };
+                if (delivered.pin !== undefined)
+                  await publish(proof, token, abort.signal, enqueue);
+                else await publishSocket(proof, enqueue);
                 await sent;
               }
             };

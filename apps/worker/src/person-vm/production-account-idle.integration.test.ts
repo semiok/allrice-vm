@@ -2850,7 +2850,7 @@ async function openBrowser(input: {
     DEntryAccountDocument['browserPresence']
   >['assertEligible'];
   unexpected: () => Promise<never>;
-  waitForDirectory?: Promise<void>;
+  waitForDirectory?(): Promise<void>;
   waitForHandshake?: false;
   beforeScopedAuthentication?: () => Promise<void>;
   onConnected?: (connected: boolean) => void;
@@ -2881,7 +2881,7 @@ async function openBrowser(input: {
       track,
     },
     async directory() {
-      await input.waitForDirectory;
+      await input.waitForDirectory?.();
       return {
         revision: 1,
         workspace: {
@@ -3063,7 +3063,6 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         vmStore: readers.vm,
         accountStore: readers.account,
         native,
-        assertBrowserQuiet: idle.assertBrowserQuiet,
       }),
       ...(options?.confirmHost !== false && { observeOwnedStop: confirmStop }),
     });
@@ -3129,49 +3128,8 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     };
   }
 
-  it('declines live and pending browser presence, enabled schedules and a changed proof, then retains the disk without an idle window', async () => {
+  it('declines enabled schedules and a changed proof, then retains the disk without an idle window', async () => {
     const f = await setup();
-    const disconnect = f.idle.connectBrowserCarrier(f.host);
-    try {
-      const authorize = vi.fn(async () => {});
-      await expect(f.drain({ authorize })).rejects.toMatchObject({
-        code: 'VM_ACTIVE',
-      });
-      expect(authorize).not.toHaveBeenCalled();
-      expect(f.native.readIdleSample).not.toHaveBeenCalled();
-    } finally {
-      disconnect();
-    }
-    const browser = new AbortController();
-    try {
-      f.idle.observeBrowserPresence(f.host, browser.signal);
-      await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
-      expect(f.native.readIdleSample).not.toHaveBeenCalled();
-    } finally {
-      browser.abort();
-    }
-    const checking = new AbortController();
-    let finishProof!: () => void;
-    const proof = new Promise<void>((resolve) => {
-      finishProof = resolve;
-    });
-    const pending = f.idle.trackBrowserPresence(
-      f.host,
-      checking.signal,
-      checking.signal,
-      proof,
-    );
-    try {
-      await expect(f.drain()).rejects.toMatchObject({
-        code: 'ACTIVITY_UNKNOWN',
-      });
-      expect(f.native.readIdleSample).not.toHaveBeenCalled();
-    } finally {
-      checking.abort();
-      finishProof();
-      await pending;
-    }
-
     f.schedule();
     await expect(f.drain()).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
     f.disableSchedule();
@@ -3227,26 +3185,29 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     }
   });
 
-  it('declines a socket that joins and retires before the first frozen activity read', async () => {
+  it('allows upgrade drain with current browser presence and a pending heartbeat proof', async () => {
     const f = await setup();
-    let joined = false;
-    await expect(
-      f.drain({
-        async authorize() {
-          if (joined || !(await f.store.read(f.host.personId))?.leaseOwner)
-            return;
-          const disconnect = f.idle.connectBrowserCarrier(f.host);
-          disconnect();
-          joined = true;
-        },
-      }),
-    ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
-    expect(joined).toBe(true);
-    expect(f.h.log).not.toContain('native:stop');
-    expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+    const page = new AbortController();
+    const heartbeat = deferred();
+    f.idle.observeBrowserPresence(f.host, page.signal);
+    const pending = f.idle.trackBrowserPresence(
+      f.host,
+      page.signal,
+      page.signal,
+      heartbeat.promise,
+    );
+    try {
+      await f.drain();
+      expect(f.h.states.get(f.host.vmId)).toBe('stopped');
+      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+    } finally {
+      page.abort();
+      heartbeat.resolve();
+      await pending;
+    }
   });
 
-  it('leaves a real HTTP 101 browser connected before its initial directory and first keepalive', async () => {
+  it('gracefully closes an idle HTTP 101 browser before native stop and rejects a new connection during dispatch', async () => {
     const f = await setup();
     const login = await createSession(f.host.personId);
     const ready = deferred();
@@ -3261,14 +3222,38 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       async unexpected() {
         throw Error('Unexpected browser operation');
       },
-      waitForDirectory: ready.promise,
+      waitForDirectory: () => ready.promise,
+    });
+    const limit = { signal: AbortSignal.timeout(5000) };
+    const closed = once(browser.peer, 'close', limit);
+    void closed.catch(() => {});
+    const stop = f.h.native.stop.bind(f.h.native);
+    vi.spyOn(f.h.native, 'stop').mockImplementationOnce(async (...args) => {
+      expect((await closed)[0]).toBe(1012);
+      expect(f.h.states.get(f.host.vmId)).toBe('running');
+      const retry = browser.connect();
+      const [failure] = await once(retry, 'error', limit);
+      expect(failure).toMatchObject({
+        message: 'Unexpected server response: 503',
+      });
+      await expect(
+        f.account.withWriter(f.host, async () => {}),
+      ).rejects.toThrow('D_ENTRY_ACCOUNT_HOST_FENCE');
+      await stop(...args);
     });
     try {
-      await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+      await expect(
+        f.drain({ beforeDispatch: f.changeRevision }),
+      ).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
       expect(browser.peer.readyState).toBe(WebSocket.OPEN);
+      await f.drain();
+      expect(f.h.native.stop).toHaveBeenCalledOnce();
       expect(browser.track).not.toHaveBeenCalled();
-      expect(f.h.log).not.toContain('native:stop');
-      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+      expect(f.h.states.get(f.host.vmId)).toBe('stopped');
+      expect(await f.store.read(f.host.personId)).toMatchObject({
+        phase: 'stopped',
+        leaseOwner: null,
+      });
     } finally {
       ready.resolve();
       await browser.close();
@@ -3276,7 +3261,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     }
   });
 
-  it('declines drain while the real socket is checking authority before HTTP 101', async () => {
+  it('cancels a handshake already checking authority even when that check returns after drain', async () => {
     const f = await setup();
     const login = await createSession(f.host.personId);
     const checking = deferred();
@@ -3297,23 +3282,19 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       },
       waitForHandshake: false,
     });
-    const opened = once(browser.peer, 'open', {
+    const refused = once(browser.peer, 'error', {
       signal: AbortSignal.timeout(5000),
     });
-    void opened.catch(() => {});
+    void refused.catch(() => {});
     try {
-      await Promise.race([
-        checking.promise,
-        opened.then(() => {
-          throw Error('Browser was admitted before its check');
-        }),
-      ]);
-      await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
-      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+      await checking.promise;
       expect(browser.peer.readyState).toBe(WebSocket.CONNECTING);
+      await f.drain();
       admit.resolve();
-      await opened;
-      expect(browser.peer.readyState).toBe(WebSocket.OPEN);
+      expect((await refused)[0]).toMatchObject({
+        message: 'Unexpected server response: 503',
+      });
+      expect(f.h.states.get(f.host.vmId)).toBe('stopped');
     } finally {
       admit.resolve();
       await browser.close();
@@ -3356,16 +3337,16 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       async unexpected() {
         throw Error('Unexpected browser operation');
       },
-      waitForDirectory: directory.promise,
+      waitForDirectory: () => directory.promise,
       waitForHandshake: false,
     });
-    const delayed = once(browser.peer, 'open', limit);
+    const delayed = once(browser.peer, 'error', limit);
     void delayed.catch(() => {});
     const waitFor = (reached: Promise<void>) =>
       Promise.race([
         reached,
         delayed.then(() => {
-          throw Error('The delayed socket was admitted early');
+          throw Error('The delayed socket failed before the fence');
         }),
       ]);
     try {
@@ -3379,10 +3360,12 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       await closed;
       directory.resolve();
       await waitFor(disconnected.promise);
-      await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
-      expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
+      await f.drain();
       finishCheck.resolve();
-      await delayed;
+      expect((await delayed)[0]).toMatchObject({
+        message: 'Unexpected server response: 503',
+      });
+      expect(f.h.states.get(f.host.vmId)).toBe('stopped');
     } finally {
       finishAuth.resolve();
       finishCheck.resolve();
@@ -3776,9 +3759,44 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     });
   });
 
-  it('rejects live A2 and A4, and accepts exact join evidence while mutation admission is frozen', async () => {
+  it('keeps the browser connected for live A2 and A4 and accepts exact join evidence while mutation admission is frozen', async ({
+    onTestFinished,
+  }) => {
     const f = await setup();
     const { db, host, tenant } = f;
+    const login = await createSession(host.personId);
+    const readDirectory = deferred();
+    const sawLease = deferred();
+    onTestFinished(async () => {
+      await revokeSession(login.token);
+    });
+    const browser = await openBrowser({
+      host,
+      signal: vmSignal(),
+      idle: f.idle,
+      workspaceId: tenant.workspace,
+      token: login.token,
+      async assertCurrent() {},
+      async assertEligible() {},
+      async unexpected() {
+        throw Error('Unexpected browser operation');
+      },
+      async waitForDirectory() {
+        await readDirectory.promise;
+        if ((await f.store.read(host.personId))?.leaseOwner) {
+          sawLease.resolve();
+          throw new AccountAuthorityLeaseBusy();
+        }
+      },
+    });
+    onTestFinished(async () => {
+      readDirectory.resolve();
+      await browser.close();
+    });
+    const published = once(browser.peer, 'message', {
+      signal: AbortSignal.timeout(5000),
+    });
+    void published.catch(() => {});
     const op = randomUUID();
     const session = randomUUID();
     const employee = randomUUID();
@@ -3787,7 +3805,19 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
       values (${op},${host.organizationId},${tenant.workspace},${host.personId},${employee},${employee},
         ${host.vmId},${host.instanceId},${host.leaseEpoch},${host.generation},${f.jobId},${session})`;
-    await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+    await expect(
+      f.drain({
+        async authorize() {
+          if (!(await f.store.read(host.personId))?.leaseOwner) return;
+          readDirectory.resolve();
+          await sawLease.promise;
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+    expect((await published)[0].toString()).toContain(
+      'allrice-account-v1 {"type":"directory"',
+    );
+    expect(browser.peer.readyState).toBe(WebSocket.OPEN);
     expect(f.h.log).not.toContain('native:stop');
 
     await db`insert into allrice_d_entry_task_quotas (person_id) values (${host.personId})`;
@@ -3834,6 +3864,22 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     ).toEqual([
       { state: 'dispatching', no_acceptance_receipt: 'joined-without-intake' },
     ]);
+    await db`update allrice_d_entry_task_queue
+      set state='running', native_receipt_id='running-receipt', native_message_id='message',
+          native_cursor=0, no_acceptance_receipt=null, no_acceptance_retryable=null
+      where id=${ticket!.id}`;
+    await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+    await db`update allrice_d_entry_task_queue set state='uncertain'
+      where id=${ticket!.id}`;
+    await expect(f.drain()).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
+    await db`update allrice_d_entry_task_queue
+      set state='queued', claim_id=null, claim_instance_id=null, claim_epoch=null,
+          claim_generation=null, native_attempt_id=null, native_operation=null,
+          native_instance_id=null, native_epoch=null, native_generation=null,
+          native_receipt_id=null, native_message_id=null, native_cursor=null
+      where id=${ticket!.id}`;
+    await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+    expect(browser.peer.readyState).toBe(WebSocket.OPEN);
     expect(f.h.log).not.toContain('native:stop');
     expect(f.h.mounts.has(host.vmId)).toBe(true);
   });

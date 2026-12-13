@@ -48,6 +48,7 @@ import { TYPERT_REMOTE as Workspace } from '@deepseek-ai/dsh-api-workspace-contr
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
+import { awaitAccountAuthorityRead } from './account-stream-authority.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
 import { encodeResult } from './principal-page-rpc.js';
 import {
@@ -204,6 +205,10 @@ export function createStageAAccountWorkbenchOwner(input: {
   runtime: Omit<WorkbenchRuntime, 'checkWorkbenchRoute'> &
     Partial<Pick<WorkbenchRuntime, 'checkWorkbenchRoute'>>;
   openCarrier: OpenAccountNativeCarrier;
+  withPresentationWrite?<T>(
+    host: DEntryAccountHostKey,
+    write: () => Promise<T>,
+  ): Promise<T>;
   admitAttempt?: (
     context: RequestContext,
     signal: AbortSignal,
@@ -1498,7 +1503,13 @@ export function createStageAAccountWorkbenchOwner(input: {
             if (!joinsAccountPresentationWrite(request))
               return rpc(next, request, signal);
             if (retiring) throw denied();
-            return trackWrite(rpc(next, request, signal));
+            const write = () => trackWrite(rpc(next, request, signal));
+            // Rename and archive already hold the database writer. Settings
+            // use the native presentation RPC without that physical fence.
+            return request.endpoint === 'settings/mutate' &&
+              input.withPresentationWrite
+              ? input.withPresentationWrite(control.host, write)
+              : write();
           },
           ...(carrier.task.steerQueued && {
             steerQueued(next, input, signal) {
@@ -1543,7 +1554,9 @@ export function createStageAAccountWorkbenchOwner(input: {
               const current = await request.current(request.signal, {
                 observe: true,
               });
-              const snapshot = directory(current, request.signal);
+              const snapshot = awaitAccountAuthorityRead(request.signal, () =>
+                directory(current, request.signal),
+              );
               await request.publish(snapshot);
               carrier.didPublishDirectory?.(await snapshot);
             });

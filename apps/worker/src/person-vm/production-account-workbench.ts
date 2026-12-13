@@ -68,6 +68,7 @@ export function createProductionAccountWorkbench(input: {
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
   recover?: RuntimeOptions['recover'];
   restoreEgress?: RuntimeOptions['restoreEgress'];
+  upgradeInProgress?: () => boolean;
   idle: {
     idleMs: number;
     sampleIntervalMs: number;
@@ -122,6 +123,7 @@ export function createProductionAccountWorkbench(input: {
     account: input.store,
     store: input.vm.store,
     ...input.idle,
+    upgradeInProgress: input.upgradeInProgress,
     leaseTtlMs: input.vm.leaseTtlMs,
     now: input.vm.now,
     service: (): Pick<PersonVmService, 'stopIdleAccount'> => runtime.service,
@@ -135,7 +137,6 @@ export function createProductionAccountWorkbench(input: {
         vmStore: input.upgradeVmReader,
         accountStore: input.store,
         native: input.control,
-        assertBrowserQuiet: idle.assertBrowserQuiet,
       }),
     },
     {
@@ -507,6 +508,7 @@ export function createProductionAccountWorkbench(input: {
     reconnectGraceMs: input.idle.idleMs,
     waitForStartupMemory: input.waitForStartupMemory,
     trackBrowserPresence: idle.trackBrowserPresence,
+    withPresentationWrite: idle.withPresentationWrite,
     async admitAttempt(context, signal, attempt) {
       const row = await input.vm.store.read(context.actor.id, signal);
       if (row && row.organizationId !== context.organizationId)
@@ -638,6 +640,14 @@ export function createProductionAccountWorkbench(input: {
       input.lifetime.throwIfAborted();
       uninstall = installDEntryAccountWorkbench({
         ...workbench,
+        async prepare(...args) {
+          // A 1012 reload can reach the old Worker during handoff. Let the
+          // existing entry page retry instead of recording a failed start.
+          idle.assertUpgradeAdmissionOpen();
+          const prepared = await workbench.prepare!(...args);
+          idle.assertUpgradeAdmissionOpen();
+          return prepared;
+        },
         async lookup(id) {
           const document = await workbench.lookup(id);
           return document && idle.bindBrowserCarrier(document);

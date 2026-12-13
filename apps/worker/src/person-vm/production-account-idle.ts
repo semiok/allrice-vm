@@ -39,6 +39,7 @@ export function createProductionAccountIdle(input: {
   account: DEntryAccountHostStore;
   service(): Pick<PersonVmService, 'stopIdleAccount'>;
   enabled(host: DEntryAccountHostKey): boolean;
+  upgradeInProgress?: (() => boolean) | undefined;
   idleMs: number;
   sampleIntervalMs: number;
   leaseTtlMs: number;
@@ -74,13 +75,15 @@ export function createProductionAccountIdle(input: {
     settled: Promise<void>;
   };
   const pending = new Set<PendingBrowserCheck>();
-  type BrowserCarrier = Pick<DEntryAccountHostKey, 'personId' | 'vmId'>;
-  const browserCarriers = new Set<BrowserCarrier>();
-  const admittingBrowsers = new Set<BrowserCarrier>();
-  const upgradeBrowserFences = new Map<
-    string,
-    { vmId: string; connected: boolean }
-  >();
+  type BrowserBinding = Pick<DEntryAccountHostKey, 'personId' | 'vmId'>;
+  type BrowserCarrier = {
+    vmId: string;
+    connected: boolean;
+    close(): void;
+  };
+  const browserCarriers = new Map<string, Set<BrowserCarrier>>();
+  const upgradeBrowserFences = new Map<string, string>();
+  const presentationWrites = new Map<string, number>();
   const boundDocuments = new WeakMap<
     DEntryAccountDocument,
     DEntryAccountDocument
@@ -131,68 +134,52 @@ export function createProductionAccountIdle(input: {
     return present;
   }
 
-  function assertNoBrowserCarrier(binding: BrowserCarrier) {
-    const fence = upgradeBrowserFences.get(binding.personId);
-    if (
-      (fence?.vmId === binding.vmId && fence.connected) ||
-      [...browserCarriers, ...admittingBrowsers].some(
-        (connected) =>
-          connected.personId === binding.personId &&
-          connected.vmId === binding.vmId,
-      )
-    )
-      throw new PersonVmError('VM_ACTIVE');
+  function assertUpgradeAdmissionOpen(binding?: BrowserBinding) {
+    if (input.upgradeInProgress?.())
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    if (binding && upgradeBrowserFences.get(binding.personId) === binding.vmId)
+      throw new PersonVmError('LEASE_CONFLICT');
   }
 
-  function assertBrowserQuiet(host: DEntryAccountHostKey) {
-    assertNoBrowserCarrier(host);
-    if (hasBrowserPresence(host)) throw new PersonVmError('VM_ACTIVE');
-    if (
-      [...pending].some(
-        ({ host: checkingHost, checking }) =>
-          !checking.aborted && sameDEntryAccountHost(checkingHost, host),
-      )
-    )
-      throw unavailable();
-  }
-
-  /** Count the authenticated socket until it joins, including before its first
-   * keepalive. The ordinary 20-minute idle policy still uses presence proofs. */
-  function connectBrowserCarrier({ personId, vmId }: BrowserCarrier) {
-    const connection = { personId, vmId };
-    browserCarriers.add(connection);
-    const fence = upgradeBrowserFences.get(personId);
-    if (fence?.vmId === vmId) fence.connected = true;
-    return () => browserCarriers.delete(connection);
+  async function withPresentationWrite<T>(
+    binding: BrowserBinding,
+    work: () => Promise<T>,
+  ) {
+    assertUpgradeAdmissionOpen(binding);
+    const { vmId } = binding;
+    presentationWrites.set(vmId, (presentationWrites.get(vmId) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const remaining = presentationWrites.get(vmId)! - 1;
+      if (remaining) presentationWrites.set(vmId, remaining);
+      else presentationWrites.delete(vmId);
+    }
   }
 
   function bindBrowserCarrier(document: DEntryAccountDocument) {
     const existing = boundDocuments.get(document);
     if (existing) return existing;
-    let disconnect: (() => void) | undefined;
     const carrier: DEntryAccountDocument = {
       ...document,
-      async assertCurrent(...args) {
+      registerBrowserCarrier(close) {
         const { personId, vmId } = document;
-        if (upgradeBrowserFences.get(personId)?.vmId === vmId)
-          throw new PersonVmError('LEASE_CONFLICT');
-        const admission = { personId, vmId };
-        admittingBrowsers.add(admission);
-        try {
-          await document.assertCurrent(...args);
-        } finally {
-          // HTTP completes its 101 synchronously after the authority Promise
-          // chain. Keep this attempt visible until that chain has resumed.
-          setImmediate(() => admittingBrowsers.delete(admission)).unref();
-        }
-      },
-      setConnected(connected) {
-        document.setConnected?.(connected);
-        if (connected) disconnect ??= connectBrowserCarrier(document);
-        else {
-          disconnect?.();
-          disconnect = undefined;
-        }
+        assertUpgradeAdmissionOpen(document);
+        const peers =
+          browserCarriers.get(personId) ?? new Set<BrowserCarrier>();
+        const peer = { vmId, connected: false, close };
+        peers.add(peer);
+        browserCarriers.set(personId, peers);
+        return {
+          connect() {
+            assertUpgradeAdmissionOpen(document);
+            peer.connected = true;
+          },
+          [Symbol.dispose]() {
+            peers.delete(peer);
+            if (!peers.size) browserCarriers.delete(personId);
+          },
+        };
       },
     };
     // The HTTP authority compares object identity when renewing a socket.
@@ -201,20 +188,25 @@ export function createProductionAccountIdle(input: {
   }
 
   async function withUpgradeBrowserFence<T>(
-    binding: BrowserCarrier,
-    work: () => Promise<T>,
+    { personId, vmId }: BrowserBinding,
+    work: (closeBrowsers: () => void) => Promise<T>,
   ) {
-    assertNoBrowserCarrier(binding);
-    if (upgradeBrowserFences.has(binding.personId))
+    if (upgradeBrowserFences.has(personId))
       throw new PersonVmError('LEASE_CONFLICT');
-    upgradeBrowserFences.set(binding.personId, {
-      vmId: binding.vmId,
-      connected: false,
-    });
+    if (presentationWrites.has(vmId)) throw new PersonVmError('VM_ACTIVE');
+    upgradeBrowserFences.set(personId, vmId);
+    const peers = browserCarriers.get(personId) ?? [];
     try {
-      return await work();
+      // Cancel handshakes that started before the fence. Established peers
+      // stay connected until the physical stop passes its final activity check.
+      for (const peer of peers)
+        if (peer.vmId === vmId && !peer.connected) peer.close();
+      return await work(() => {
+        for (const peer of peers)
+          if (peer.vmId === vmId && peer.connected) peer.close();
+      });
     } finally {
-      upgradeBrowserFences.delete(binding.personId);
+      upgradeBrowserFences.delete(personId);
     }
   }
 
@@ -498,8 +490,8 @@ export function createProductionAccountIdle(input: {
     withIdleFence,
     observeBrowserPresence,
     trackBrowserPresence,
-    assertBrowserQuiet,
-    connectBrowserCarrier,
+    assertUpgradeAdmissionOpen,
+    withPresentationWrite,
     bindBrowserCarrier,
     withUpgradeBrowserFence,
     stopping: () => transitions.size > 0,

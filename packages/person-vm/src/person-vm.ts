@@ -157,6 +157,7 @@ type PrepareUpgradeWake = (
   nextWakeAt: string | null;
   scheduleFingerprints: readonly string[];
   dispatch: PersonVmIdleStopDispatch;
+  beforeStop?(): void;
 }>;
 
 type ScheduledStart = Readonly<{
@@ -3554,6 +3555,7 @@ export class PersonVmService
             throw new PersonVmError('ACTIVITY_UNKNOWN');
           if (!cursor) throw new PersonVmError('ACTIVITY_UNKNOWN');
           assertSample(binding, cursor, fenced);
+          wake.beforeStop?.();
           return stop(fenced);
         }),
     });
