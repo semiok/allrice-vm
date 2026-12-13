@@ -84,6 +84,7 @@ export function employeeDetailsFixture() {
       expressionStyle: 'concise',
       personalFields: ['expressionStyle'],
       canMaintainPersonal: true,
+      canManageMemory: true,
     },
     content: {
       instanceId: id(7),

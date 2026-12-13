@@ -22,7 +22,7 @@ import {
   EmployeePanelContent,
 } from '../../../src/employee-panels';
 import type { EmployeePanelsPort } from '../../../src/employee-panels-port';
-import { syntheticPanelSnapshot } from './presentation';
+import { syntheticPanelSnapshot } from './presentation-live';
 import type { ReferenceRevision } from '../../../../contracts/src/index';
 import {
   createEmployeePanelDataClient,

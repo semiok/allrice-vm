@@ -1,5 +1,5 @@
 import type postgres from 'postgres';
-import { readTaskClock } from './task-clock.ts';
+import { projectTaskClock, type TaskClockRow } from './task-clock.ts';
 type Tx = postgres.TransactionSql;
 export class MemoryWorkerAuthorityError extends Error {
   readonly code = 'identity_denied';
@@ -28,17 +28,18 @@ export async function assertMemoryWorker(
   tx: Tx,
   scope: MemoryRunScope,
   worker: MemoryWorker,
-  exclusiveRun = false,
+  lock: boolean,
 ) {
   const roots =
     await tx`select root_run_id,(cancel_requested_at is null and cancel_request_id is null and deadline_at>clock_timestamp()) live
-    from allrice_runtime_roots where root_run_id=${scope.runId} for share nowait`;
+    from allrice_runtime_roots where root_run_id=${scope.runId} ${lock ? tx`for share nowait` : tx``}`;
   if (roots.some((r) => !r.live)) return deny();
   // Roots may be absent; still take Job before Run and recheck the lease below.
-  await tx`select id from allrice_jobs
+  if (lock)
+    await tx`select id from allrice_jobs
     where id=${worker.jobId} and run_id=${scope.runId} for share`;
   const [live] =
-    await tx`select j.id from allrice_jobs j join allrice_runs r on r.id=j.run_id
+    await tx`select j.id ${lock ? tx`,er.memory_context_state` : tx``} from allrice_jobs j join allrice_runs r on r.id=j.run_id
     join allrice_employee_runs er on er.run_id=r.id
     where j.id=${worker.jobId} and j.run_id=${scope.runId} and j.organization_id=${scope.organizationId}
       and j.workspace_id=${scope.workspaceId} and j.owner_id=${scope.ownerId}
@@ -48,13 +49,18 @@ export async function assertMemoryWorker(
       and j.worker_id=${worker.workerId} and j.attempt=${worker.attempt} and j.lease_token=${worker.leaseToken}
       and j.cancel_requested_at is null and j.timeout_at>clock_timestamp() and j.lease_expires_at>clock_timestamp()
       and not exists(select 1 from allrice_runtime_run_links l where l.run_id=r.id and l.root_run_id<>r.id)
-    for share of r,j ${exclusiveRun ? tx`for no key update of er` : tx`for share of er nowait`}`;
+    ${lock ? tx`for share of r,j for no key update of er` : tx``}`;
   if (!live) return deny();
-  const clock = await readTaskClock(tx, scope.runId);
+  // Sample after the lease locks, and again at the end. Memory only needs
+  // the deadline projection, not the timeline's model/tool call counts.
+  const [row] = await tx<(TaskClockRow & { now: Date })[]>`
+    select c.*,clock_timestamp() as now from allrice_task_clocks c where c.run_id=${scope.runId}`;
+  const clock = row && projectTaskClock(row, row.now);
   if (
     clock &&
     (clock.deadlineAt.getTime() <= Date.now() ||
       (clock.remainingMs !== null && clock.remainingMs <= 0))
   )
     return deny();
+  return live.memory_context_state;
 }

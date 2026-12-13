@@ -14,7 +14,6 @@ export function syntheticPanelsOwner() {
   const lifetime = new AbortController();
   const listeners = new Set<() => void>();
   const onOpen = vi.fn();
-  const onConfirm = vi.fn(async () => {});
   let snapshot: EmployeePanelsSnapshot | null = {
     scopeKey: 'synthetic/person/employee/revision-1',
     filesUnread: 2,
@@ -33,18 +32,6 @@ export function syntheticPanelsOwner() {
       headers: {},
       refreshKey: 'synthetic',
       onOpen,
-    },
-    experience: {
-      targetKey: 'synthetic',
-      employeeName: 'Rice',
-      rows: [],
-      onReload: vi.fn(),
-      onReadDetail: vi.fn(async () => {
-        throw new Error('No synthetic detail');
-      }),
-      onConfirm,
-      onDelete: vi.fn(async () => {}),
-      onSave: vi.fn(async () => {}),
     },
     workflow: () => ({
       employeeName: 'Rice',
@@ -73,7 +60,6 @@ export function syntheticPanelsOwner() {
     binding,
     listeners,
     onOpen,
-    onConfirm,
     snapshot: () => snapshot!,
     publish(value: EmployeePanelsSnapshot | null) {
       snapshot = value;

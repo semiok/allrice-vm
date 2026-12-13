@@ -41,12 +41,7 @@ import {
   compareApprovedPanelPixels,
   readPanelPixelBrowser,
 } from './employee-panels-pixel-approvals';
-import {
-  projectPanelReferenceRegion,
-  readMemoryAvatarReferenceRegion,
-  referenceMemoryAvatarPalette,
-  referenceMemoryAvatarPaint,
-} from './employee-panels-reference-origin';
+import { projectPanelReferenceRegion } from './employee-panels-reference-origin';
 import {
   createSyntheticPanelsData,
   panelsClock,
@@ -94,17 +89,15 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
-const kinds = ['files', 'materials', 'experience', 'workflow'] as const;
+const kinds = ['files', 'materials', 'workflow'] as const;
 const names = {
   files: '交付成果',
   materials: '企业资料',
-  experience: 'Rice · 记忆',
   workflow: 'Rice · 能力',
 };
 const labels = {
   files: '交付成果',
   materials: '企业资料',
-  experience: '记忆',
   workflow: '能力',
 };
 const sessions = [
@@ -169,7 +162,6 @@ const contentReady = async (page: Page, kind: Kind, state: PanelsState) => {
         {
           files: '还没有交付成果',
           materials: '还没有企业资料',
-          experience: '还没有记忆',
           workflow: '暂无插件',
         }[kind],
         { exact: true },
@@ -580,7 +572,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     });
     let entry = launcher;
     if (page.viewportSize()!.width < 768) {
-      // On mobile (<768px), the topbar 4 entries are directly clickable while
+      // On mobile (<768px), the topbar entries are directly clickable while
       // the right sidebar is collapsed; once expanded fullscreen, switch via Start.
       const expand = page.getByRole('button', {
         name: '打开右侧边栏',
@@ -782,9 +774,9 @@ suite('installed native employee panels with synthetic business owner', () => {
     }
   });
 
-  it('uses four original entries and native tabs/close without a badge for an unknown unread count', async () => {
+  it('uses three workbench entries and native tabs/close without a badge for an unknown unread count', async () => {
     const entries = page.locator('[aria-label="工作台入口"]');
-    expect(await entries.getByRole('button').count()).toBe(4);
+    expect(await entries.getByRole('button').count()).toBe(3);
     expect(
       await entries
         .getByRole('button', { name: '交付成果，5 项新增', exact: true })
@@ -802,7 +794,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     });
     await files.waitFor({ state: 'visible' });
     expect((await evidence()).ownerBound).toBe(true);
-    expect(await entries.getByRole('button').count()).toBe(4);
+    expect(await entries.getByRole('button').count()).toBe(3);
     expect(await files.locator('span[aria-hidden="true"]').count()).toBe(0);
     for (const kind of kinds) {
       await open(kind);
@@ -825,14 +817,14 @@ suite('installed native employee panels with synthetic business owner', () => {
     ).toBe(1);
     expect(
       await entries.getByRole('button', { name: '记忆', exact: true }).count(),
-    ).toBe(1);
+    ).toBe(0);
     expect(
       await entries.getByRole('button', { name: '能力', exact: true }).count(),
     ).toBe(1);
   });
 
   it.each([390, 767])(
-    'exposes all four original entries in the mobile topbar and opens panels at %ipx',
+    'exposes all three workbench entries in the mobile topbar and opens panels at %ipx',
     async (width) => {
       await page.setViewportSize({ width, height: 1000 });
       await settle(page);
@@ -842,7 +834,7 @@ suite('installed native employee panels with synthetic business owner', () => {
         expect((await evidence()).expanded).toBe(true);
         expect(await body(page, kind).count()).toBe(1);
       }
-      // Also verify collapsing returns the 4 topbar entries and Start guide still opens.
+      // Also verify collapsing returns the three topbar entries and Start guide still opens.
       await page
         .getByRole('button', { name: '收起右侧边栏', exact: true })
         .click();
@@ -1324,7 +1316,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     await page
       .locator('[aria-label="工作台入口"]')
       .waitFor({ state: 'visible' });
-    expect((await evidence()).panelEntries).toHaveLength(4);
+    expect((await evidence()).panelEntries).toHaveLength(3);
     expect(
       (await evidence()).headerEntries.filter(
         (id) => id === 'allrice-employee-panels.header',
@@ -1335,10 +1327,10 @@ suite('installed native employee panels with synthetic business owner', () => {
       (id) => window.__allricePanelsIntegration!.evidence().sessionId === id,
       sessions[1],
     );
-    await open('experience');
+    await open('materials');
     expect((await evidence()).scopeKey).toContain(sessions[1]);
     await command('available', false);
-    await body(page, 'experience').waitFor({ state: 'hidden' });
+    await body(page, 'materials').waitFor({ state: 'hidden' });
     await page
       .locator('[aria-label="工作台入口"]')
       .waitFor({ state: 'hidden' });
@@ -1696,11 +1688,6 @@ suite('installed native employee panels with synthetic business owner', () => {
                   }),
                 });
               }
-              const memoryAvatarRegion =
-                kind === 'experience'
-                  ? (await readMemoryAvatarReferenceRegion(referencePane))
-                      .element
-                  : undefined;
               const nativeReloadReference =
                 value === 'denied' &&
                 (kind === 'files' || kind === 'materials');
@@ -1708,25 +1695,6 @@ suite('installed native employee panels with synthetic business owner', () => {
                 | { x: number; y: number; width: number; height: number }
                 | undefined;
               const expected = await (async () => {
-                if (memoryAvatarRegion) {
-                  const recolored = await referencePane.screenshot({
-                    animations: 'disabled',
-                    style: referenceMemoryAvatarPaint,
-                  });
-                  expectedPng = projectPanelReferenceRegion(
-                    toolbarReferencePng,
-                    recolored,
-                    memoryAvatarRegion,
-                  );
-                  await writeFile(
-                    join(artifacts, `${prefix}-rev2-with-employee-avatar.png`),
-                    expectedPng,
-                  );
-                  negativeCaptures.push({
-                    reason: 'rejects the old avatar palette',
-                    png: toolbarReferencePng,
-                  });
-                }
                 if (kind === 'files' && value === 'loading') {
                   // Replay the approved materials skeleton in the pinned
                   // deliverables panel, keeping its old toolbar and scope.
@@ -1971,10 +1939,6 @@ suite('installed native employee panels with synthetic business owner', () => {
                 ...(nativeReloadReference && {
                   nativeReloadReference,
                   reloadAlert,
-                }),
-                ...(memoryAvatarRegion && {
-                  memoryAvatarRegion,
-                  referenceMemoryAvatarPalette,
                 }),
                 toolbarReferenceSha256: createHash('sha256')
                   .update(toolbarReferencePng)

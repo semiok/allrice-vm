@@ -13,7 +13,7 @@ type Employee = Pick<
 >;
 type Intent =
   | { action: 'save'; pair: MemoryPair; row: MemoryRow | null }
-  | { action: 'confirm' | 'remove'; row: MemoryRow };
+  | { action: 'remove'; row: MemoryRow };
 type Listener = (source: object) => void | Promise<void>;
 export type EmployeeMemoryDraft = {
   row: MemoryRow | null;
@@ -152,7 +152,7 @@ export function createEmployeeMemoryPageWrites() {
           .then(() =>
             intent.action === 'save'
               ? client.save(intent.pair, intent.row)
-              : client[intent.action](intent.row),
+              : client.remove(intent.row),
           )
           .finally(() => prepared?.(true));
         await state.notify?.(source);

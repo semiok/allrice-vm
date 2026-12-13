@@ -395,6 +395,29 @@ export function registerEmployeeManagementBrowserCases() {
             )
             .toBe(true);
 
+          let memoryReads = 0;
+          await page.route('**/api/v1/memories/**', (route) => {
+            memoryReads++;
+            const url = new URL(route.request().url());
+            expect(url.pathname).toBe('/api/v1/memories/manage');
+            expect(url.searchParams.get('instanceId')).toBe(id(7));
+            expect(
+              route.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(id(81));
+            return route.fulfill({
+              json: {
+                schemaVersion: 2,
+                workspaceId: id(4),
+                instanceId: id(7),
+                counts: { active: 0, pending: 0 },
+                active: [],
+                pending: [],
+                collectionVersion: 'sha256:' + 'a'.repeat(64),
+                pageVersion: 'sha256:' + 'b'.repeat(64),
+                nextActiveCursor: null,
+              },
+            });
+          });
           await open('员工详情');
           const details = dialog('Rice员工详情');
           await preset(details, 'default', width);
@@ -408,6 +431,23 @@ export function registerEmployeeManagementBrowserCases() {
               (node) => getComputedStyle(node).borderTopWidth,
             ),
           ).toBe('0px');
+          const memory = details.getByRole('button', {
+            name: '员工记忆',
+            exact: true,
+          });
+          expect(await memory.getAttribute('data-variant')).toBe('outline');
+          expect(memoryReads).toBe(0);
+          await memory.click();
+          await page.getByText('还没有员工记忆', { exact: true }).waitFor();
+          expect(memoryReads).toBe(1);
+          await page
+            .getByRole('button', { name: '返回员工详情', exact: true })
+            .click();
+          await expect
+            .poll(() =>
+              memory.evaluate((node) => node === document.activeElement),
+            )
+            .toBe(true);
           const brand = details.getByRole('button', {
             name: '品牌自媒体',
             exact: true,

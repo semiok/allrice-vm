@@ -22,6 +22,7 @@ import {
 import * as client from '../core/client.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
+import { EmployeeAccessBusyError } from '../employees/employee-access-cancellation.ts';
 import { prepareRunMemoryContext } from '../run-memory-context.ts';
 import { freezeEmployeeMemoryIndexV2 } from '../employees/employee-documents.ts';
 import { ensureGeneralEmployeeInstance } from '../employees/employee-instances.ts';
@@ -164,6 +165,7 @@ suite('MET229 immutable native model facts — isolated PostgreSQL', () => {
           preparing = prepare();
           if (root) {
             // Keep the existing root NOWAIT denial; do not retry it into success.
+            expect(await preparing).toBeInstanceOf(EmployeeAccessBusyError);
             expect(await preparing).toMatchObject({
               message: 'employee_access_busy',
             });
@@ -172,12 +174,17 @@ suite('MET229 immutable native model facts — isolated PostgreSQL', () => {
           }
           await gate`select id from allrice_runs where id=${f.rootRunId} for update nowait`;
         } else {
-          await gate`select id from allrice_users where id=${f.user} for update`;
+          // Tenant locks now precede Root. Pause preparation on the employee
+          // Run after it holds Root and Job, so the receipt must wait on Root.
+          await gate`select run_id from allrice_employee_runs where run_id=${f.rootRunId} for update`;
           preparing = prepare();
           const reader = await nativeBindingWaiter(
             fixture.db,
             held!.pid as number,
           );
+          const [waiting] =
+            await fixture.db`select query from pg_stat_activity where pid=${reader}`;
+          expect(waiting!.query).toContain('allrice_employee_runs');
           writing = send();
           const writer = await nativeBindingWaiter(fixture.db, reader);
           const [blocked] =

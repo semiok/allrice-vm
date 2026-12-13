@@ -425,6 +425,17 @@ describe('specific subject hit ownership, not whole-section membership', () => {
       expect(() => assertCausalSampling(value)).toThrow('clear round cutout');
     },
   );
+  it('requires a generated row pseudo-element to have no box before excluding its paint', () => {
+    const value = blankSnapshot('round');
+    const pseudo = value.nodes[1]!.before;
+    pseudo.content = '""';
+    pseudo.display = 'none';
+    expect(() => assertCausalSampling(value)).not.toThrow();
+    pseudo.display = 'block';
+    expect(() => assertCausalSampling(value)).toThrow('standard round cutout');
+    delete pseudo.display;
+    expect(() => assertCausalSampling(value)).toThrow('standard round cutout');
+  });
   it('rejects text paint inside a purported round cutout', () => {
     const value = blankSnapshot('round'),
       blank = value.sampling.subjects[0]!.hits[0]!.blank!;

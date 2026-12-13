@@ -102,21 +102,38 @@ describe('personal pair storage contracts', () => {
   });
 });
 
-it('keeps model pair arguments strict, candidate-only and Unicode bounded', () => {
-  const pair = { summary: '🧑'.repeat(40), details: '🧑'.repeat(2000) };
+it('keeps model pair arguments strict, action-bound and Unicode bounded', () => {
+  const pair = {
+    action: 'remember',
+    summary: '🧑'.repeat(40),
+    details: '🧑'.repeat(2000),
+  };
   expect(
     RememberPersonalMemoryInputSchema.parse(JSON.parse(JSON.stringify(pair))),
   ).toEqual({ ...pair, memoryClass: 'work_note' });
   expect(
-    RememberPersonalMemoryInputSchema.parse({ summary: '一句话' }).details,
-  ).toBeNull();
+    RememberPersonalMemoryInputSchema.parse({
+      action: 'remember',
+      summary: '一句话',
+    }),
+  ).toMatchObject({ details: null });
   expect(
     RememberPersonalMemoryInputSchema.parse({
+      action: 'remember',
       summary: '一句话',
       details: ' \n ',
-    }).details,
-  ).toBeNull();
+    }),
+  ).toMatchObject({ details: null });
   for (const invalid of [
+    { summary: '旧候选' },
+    {
+      action: 'update',
+      number: 1,
+      summary: '未指定说明',
+      memoryClass: 'work_note',
+    },
+    { action: 'forget', reason: 'duplicate', number: 1 },
+    { action: 'forget', reason: 'explicit', number: 1, keepNumber: 2 },
     { ...pair, summary: pair.summary + '字' },
     { ...pair, details: pair.details + '字' },
     { ...pair, lifecycleState: 'durable' },
@@ -129,7 +146,8 @@ it('keeps model pair arguments strict, candidate-only and Unicode bounded', () =
       false,
     );
   const checkpoint = {
-    ...pair,
+    summary: pair.summary,
+    details: pair.details,
     workspaceId: id,
     employeeId: id,
     sessionId: id,

@@ -10,12 +10,16 @@ import {
   employeeMemoryPendingPageSize,
   type RequestContext,
 } from '@allrice/contracts';
-import { z } from 'zod';
+import {
+  activeMemory,
+  residentPrefix,
+} from './workspace/employee-memory-read.ts';
+import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import {
   EmployeeMemoryContractChanged,
-  EmployeeMemoryLimitReached,
+  EmployeeMemoryConflict,
   employeeMemoryScope,
   memoryPairDigest,
   ordinaryMemoryPredicate,
@@ -34,6 +38,8 @@ export type PersonalMemoryRow = {
   revision: number;
   lifecycle_state: string;
   trust_level: string;
+  metadata?: Record<string, unknown>;
+  source_label?: string;
   captured_at: Date;
   updated_at: Date;
 };
@@ -46,7 +52,10 @@ export function mapEmployeeMemoryRecord(row: PersonalMemoryRow) {
     details: row.details,
     hasDetails: row.details !== null,
     state:
-      row.lifecycle_state === 'durable' && row.trust_level === 'user_confirmed'
+      row.lifecycle_state === 'durable' &&
+      (row.trust_level === 'user_confirmed' ||
+        (row.trust_level === 'derived' &&
+          row.metadata?.memoryWriteVersion === 3))
         ? 'active'
         : 'pending',
     revision: row.revision,
@@ -71,29 +80,34 @@ export async function lockEmployeeMemoryOrder(
   await tx`select pg_advisory_xact_lock(hashtextextended(${`memory-order:${scope.organizationId}:${scope.ownerId}:${scope.instanceId}`},0))`;
 }
 
+export function collectionPredicate(
+  tx: TransactionSql,
+  scope: EmployeeMemoryScope,
+) {
+  return tx`${ordinaryMemoryPredicate(tx, scope)} and m.archived_at is null`;
+}
+export async function memoryCatalog(
+  tx: TransactionSql,
+  scope: EmployeeMemoryScope,
+) {
+  const [row] = await tx<
+    { active: number; pending: number; version: string; ordering: string }[]
+  >`
+ select count(*) filter(where ${activeMemory(tx)})::int active,count(*) filter(where (${activeMemory(tx)}) is not true)::int pending,
+ 'sha256:'||encode(sha256(convert_to(coalesce(string_agg(m.id::text||'/'||m.revision::text,',' order by m.id),''),'UTF8')),'hex') version,
+ coalesce(bit_xor(hashtextextended(m.id::text||'/'||greatest(m.updated_at,m.last_recalled_at)::text||'/'||m.captured_at::text,0)),0)::text ordering
+ from allrice_memories m where ${collectionPredicate(tx, scope)}`;
+  return row!;
+}
 export async function employeeMemoryCounts(
   tx: TransactionSql,
   scope: EmployeeMemoryScope,
 ) {
-  const [counts] = await tx<{ active: number; pending: number }[]>`
-    select count(*) filter(where m.lifecycle_state='durable' and m.trust_level='user_confirmed')::integer active,
-      count(*) filter(where not (m.lifecycle_state='durable' and m.trust_level='user_confirmed'))::integer pending
-    from allrice_memories m where ${ordinaryMemoryPredicate(tx, scope)}
-      and m.archived_at is null and (m.expires_at is null or m.expires_at>clock_timestamp())`;
-  if (counts!.active > 100) throw new EmployeeMemoryContractChanged();
-  return EmployeeMemoryCountsSchema.parse({ ...counts, maxActive: 100 });
+  const [counts] =
+    await tx`select count(*) filter(where ${activeMemory(tx)})::int active,
+ count(*) filter(where (${activeMemory(tx)}) is not true)::int pending from allrice_memories m where ${collectionPredicate(tx, scope)}`;
+  return EmployeeMemoryCountsSchema.parse(counts);
 }
-
-/** Caller holds the existing same-scope foreground serial point. Background
- * candidate producers never acquire that lock or consume an active place. */
-export async function assertEmployeeMemoryAdmission(
-  tx: TransactionSql,
-  scope: EmployeeMemoryScope,
-) {
-  const counts = await employeeMemoryCounts(tx, scope);
-  if (counts.active === 100) throw new EmployeeMemoryLimitReached();
-}
-
 type ManagedMemoryRow = PersonalMemoryRow & {
   source_type: string;
   source_label: string;
@@ -102,11 +116,11 @@ type ManagedMemoryRow = PersonalMemoryRow & {
 async function readManagedRows(
   tx: TransactionSql,
   scope: EmployeeMemoryScope,
-  memoryId?: string,
+  memoryId: string,
 ) {
   return tx<
     ManagedMemoryRow[]
-  >`select m.id,m.summary,m.details,m.revision,m.lifecycle_state,m.trust_level,m.captured_at,m.updated_at,m.source_type,m.source_label
+  >`select m.id,m.summary,m.details,m.revision,m.lifecycle_state,m.trust_level,m.captured_at,m.updated_at,m.source_type,m.source_label,m.metadata
     from allrice_memories m where ${ordinaryMemoryPredicate(tx, scope)} and m.archived_at is null
       and (m.expires_at is null or m.expires_at>clock_timestamp())
       ${memoryId ? tx`and m.id=${memoryId}` : tx``}
@@ -135,37 +149,84 @@ async function readManaged(
   tx: TransactionSql,
   scope: EmployeeMemoryScope,
   memoryId?: string,
+  query: unknown = {},
 ) {
-  const rows = await readManagedRows(tx, scope, memoryId);
   if (memoryId) {
-    if (!rows[0]) throw new DataAccessError('not_found');
+    const [row] = await readManagedRows(tx, scope, memoryId);
+    if (!row) throw new DataAccessError('not_found');
+    return { schemaVersion: 2 as const, memory: mapEmployeeMemoryRecord(row) };
+  }
+  const {
+    activeCursor,
+    pendingCursor,
+    search = '',
+    pageVersion: expected,
+  } = EmployeeMemoryPendingPageQuerySchema.parse(query);
+  const { active, pending, version, ordering } = await memoryCatalog(tx, scope);
+  const pageVersion = runtimePolicyDigest({ version, ordering, scope, search });
+  if ((activeCursor || pendingCursor) && expected !== pageVersion)
+    throw new EmployeeMemoryConflict();
+  const { prefix } = await residentPrefix(tx, scope);
+  const selected = new Set(prefix.map((row) => row.id));
+  function page(isActive: boolean, cursor?: string) {
+    const [time, id] = cursor?.split('/') ?? [];
+    const order = isActive
+      ? tx`greatest(m.updated_at,m.last_recalled_at)`
+      : tx`m.captured_at`;
+    return tx`
+ select ${isActive}::boolean as live,m.id,m.summary,m.details,m.revision,m.lifecycle_state,m.trust_level,m.captured_at,m.updated_at,m.source_label,m.metadata,
+ to_char(${order} at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') stamp
+ from allrice_memories m where ${collectionPredicate(tx, scope)}
+ and (m.expires_at is null or m.expires_at>transaction_timestamp())
+ and ${isActive ? activeMemory(tx) : tx`not (m.lifecycle_state='durable' and m.trust_level='user_confirmed') and (${activeMemory(tx)}) is not true`}
+ ${search ? tx`and (strpos(lower(m.summary),lower(${search}))>0 or strpos(lower(m.details),lower(${search}))>0)` : tx``}
+ ${cursor ? tx`and (${order},m.id)<(${time!}::text::timestamptz,${id!}::uuid)` : tx``}
+ order by ${order} desc,m.id desc limit ${employeeMemoryPendingPageSize + 1}`;
+  }
+  // One round trip for both independent keysets. Order the bounded union explicitly.
+  const both = await tx<
+    (ManagedMemoryRow & { stamp: string; live: boolean })[]
+  >`
+    (${page(true, activeCursor)}) union all (${page(false, pendingCursor)}) order by stamp desc,id desc`;
+  function project(isActive: boolean) {
+    const rows = both.filter((row) => row.live === isActive);
+    const more = rows.length > employeeMemoryPendingPageSize;
+    if (more) rows.pop();
+    const last = rows.at(-1);
     return {
-      schemaVersion: 2 as const,
-      memory: mapEmployeeMemoryRecord(rows[0]),
+      items: rows.map((row) => ({
+        ...projectEmployeeMemoryRow(row),
+        resident: selected.has(row.id),
+        sourceLabel: isActive
+          ? row.trust_level === 'user_confirmed'
+            ? '我添加'
+            : 'AI 记住'
+          : '历史草稿',
+      })),
+      cursor: more && last ? last.stamp + '/' + last.id : null,
     };
   }
-  const projected = rows.map(projectEmployeeMemoryRow);
-  const active = projected.filter((row) => row.state === 'active');
-  const pending = projected.filter((row) => row.state === 'pending');
-  if (active.length > 100) throw new EmployeeMemoryContractChanged();
+  const a = project(true),
+    b = project(false);
   return EmployeeMemoryListSchema.parse({
     schemaVersion: 2,
     workspaceId: scope.workspaceId,
     instanceId: scope.instanceId,
-    counts: { active: active.length, pending: pending.length, maxActive: 100 },
-    active,
-    pending,
+    counts: { active, pending },
+    active: a.items,
+    pending: b.items,
+    nextActiveCursor: a.cursor,
+    nextPendingCursor: b.cursor,
+    collectionVersion: version,
+    pageVersion,
   });
 }
-
 export async function listPersonalEmployeeMemories(
   context: RequestContext,
   workspaceInput: string,
   instanceInput: string,
   query: unknown = {},
 ) {
-  const { pendingCursor } = EmployeeMemoryPendingPageQuerySchema.parse(query);
-  const [capturedAt, beforeId] = pendingCursor?.split('/') ?? [];
   return getDatabase().begin(
     'isolation level repeatable read read only',
     async (tx) => {
@@ -175,56 +236,9 @@ export async function listPersonalEmployeeMemories(
         UuidSchema.parse(instanceInput),
         tx,
       );
-      const selected = tx`m.id,m.summary,m.details,m.revision,m.lifecycle_state,m.trust_level,m.captured_at,m.updated_at`;
-      const scoped = tx`${ordinaryMemoryPredicate(tx, scope)} and m.archived_at is null
-        and (m.expires_at is null or m.expires_at>transaction_timestamp())`;
-      const candidates = tx`${scoped}
-        and not (m.lifecycle_state='durable' and m.trust_level='user_confirmed')`;
-      // Hold all three projections to the same authority/expiry snapshot.
-      const active = await tx<PersonalMemoryRow[]>`
-        select ${selected} from allrice_memories m where ${scoped}
-          and m.lifecycle_state='durable' and m.trust_level='user_confirmed'
-        order by m.updated_at desc,m.id desc limit 101`;
-      if (active.length > 100) throw new EmployeeMemoryContractChanged();
-      // Detect replacements and edits between otherwise independent pages
-      // in the same scan that supplies the exact pending total.
-      const [catalog] = await tx<{ pending: number; version: string }[]>`
-        select count(*)::integer pending,
-          lpad(to_hex(coalesce(bit_xor(hashtextextended(
-            m.id::text || '/' || m.revision::text || '/' || m.captured_at::text, 0
-          )), 0)), 16, '0') version
-        from allrice_memories m
-        where ${candidates}`;
-      // Keep the cursor parameter as text on the wire. Binding it as a
-      // timestamptz makes postgres.js round it through a JavaScript Date.
-      const pending = await tx<
-        (PersonalMemoryRow & { cursor_timestamp: string })[]
-      >`
-        select ${selected},
-          to_char(m.captured_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') cursor_timestamp
-        from allrice_memories m where ${candidates}
-          ${pendingCursor ? tx`and (m.captured_at,m.id) < (${capturedAt!}::text::timestamptz,${beforeId!}::uuid)` : tx``}
-        order by m.captured_at desc,m.id desc limit ${employeeMemoryPendingPageSize + 1}`;
-      const hasMore = pending.length > employeeMemoryPendingPageSize;
-      if (hasMore) pending.pop();
-      const last = pending.at(-1);
-      return EmployeeMemoryListSchema.parse({
-        schemaVersion: 2,
-        workspaceId: scope.workspaceId,
-        instanceId: scope.instanceId,
-        counts: {
-          active: active.length,
-          pending: catalog!.pending,
-          maxActive: 100,
-        },
-        active: active.map(projectEmployeeMemoryRow),
-        pending: pending.map(projectEmployeeMemoryRow),
-        ...((hasMore || pendingCursor) && {
-          pendingCatalogVersion: catalog!.version,
-          nextPendingCursor:
-            hasMore && last ? `${last.cursor_timestamp}/${last.id}` : null,
-        }),
-      });
+      return EmployeeMemoryListSchema.parse(
+        await readManaged(tx, scope, undefined, query),
+      );
     },
   );
 }
@@ -280,6 +294,7 @@ async function readAdmin(
   instanceInput: string,
   memoryInput?: string,
   view: 'memory' | 'source' = 'memory',
+  query: unknown = {},
 ) {
   const organizationId = UuidSchema.parse(organizationInput),
     ownerId = UuidSchema.parse(ownerInput),
@@ -308,7 +323,7 @@ async function readAdmin(
     const result =
       view === 'source'
         ? await readManagedSource(tx, scope, UuidSchema.parse(memoryId))
-        : await readManaged(tx, scope, memoryId);
+        : await readManaged(tx, scope, memoryId, query);
     const returnedCount =
       'active' in result ? result.active.length + result.pending.length : 1;
     await tx`insert into allrice_audit_events(organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
@@ -325,9 +340,16 @@ export async function listAdminEmployeeMemories(
   instanceInput: string,
   query: unknown = {},
 ) {
-  z.object({}).strict().parse(query);
   return EmployeeMemoryListSchema.parse(
-    await readAdmin(context, organizationInput, ownerInput, instanceInput),
+    await readAdmin(
+      context,
+      organizationInput,
+      ownerInput,
+      instanceInput,
+      undefined,
+      'memory',
+      query,
+    ),
   );
 }
 export async function getAdminEmployeeMemory(

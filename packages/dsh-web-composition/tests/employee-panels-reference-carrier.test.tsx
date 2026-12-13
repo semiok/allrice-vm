@@ -15,7 +15,9 @@ import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots';
 import { afterEach, expect, it, vi } from 'vitest';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
-import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
+// Node tests mount the live components. Only the historical esbuild replay
+// supplies the retired stylesheet and verifies its complete CSS digest.
+vi.mock('allrice-reference:rev2-memory-css', () => ({}));
 import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { panelsRev2Head, panelsRev2Sources } from './employee-panels-baseline';
 import {
@@ -405,7 +407,7 @@ it('opens once through real synchronous retention publications, cleans up and re
   expect(b.openSession).toHaveBeenCalledTimes(2);
   expect(secondReference.binding).not.toBe(firstBinding);
   expect(secondReference.binding.session.getSnapshot().openState).toBe('open');
-  expect(b.ctx.slots.entries('sidebar.right.pane.tab')).toHaveLength(4);
+  expect(b.ctx.slots.entries('sidebar.right.pane.tab')).toHaveLength(3);
   await rebuilt.dispose();
   stop();
   expect(
@@ -515,11 +517,10 @@ it('replays an existing native tab inventory and selects each requested kind in 
     }
 });
 
-it('keeps the four real component constructors and original synthetic state props', () => {
+it('keeps the three real component constructors and original synthetic state props', () => {
   const types = {
     materials: EnterpriseMaterialsPanel,
     files: WorkbenchFilesPanel,
-    experience: EmployeeMemorySidebar,
     workflow: EmployeeCapabilitiesPanel,
   };
   for (const kind of referenceKinds) {
@@ -530,9 +531,6 @@ it('keeps the four real component constructors and original synthetic state prop
       false,
     );
   }
-  expect(renderReferenceContent('experience', 'denied', true).props.error).toBe(
-    '无权访问',
-  );
 });
 
 it('registers a callable contribution in real Cordis/slot lifetimes and releases its native session hold', async () => {
@@ -617,7 +615,7 @@ it('registers a callable contribution in real Cordis/slot lifetimes and releases
     referenceKinds.map((kind) => 'allrice-employee-panels.' + kind),
   );
   // This fixture does not provide a native conversation or remote history.
-  expect(ctx.slots.entries('sidebar.right.pane.tab')).toHaveLength(4);
+  expect(ctx.slots.entries('sidebar.right.pane.tab')).toHaveLength(3);
   const ref = window.__allricePanelsReference!;
   ref.open(['files']);
   expect(ref.evidence().activeKind).toBe('allrice-employee-panels.files');
@@ -996,16 +994,15 @@ it.each(['light', 'dark'] as const)(
 );
 
 it('withholds the registered real reference tree through inventory preparation and publishes only after final selection', async () => {
-  const b = await publicRetention(true, false, 'experience', 'empty');
+  const b = await publicRetention(true, false, 'materials', 'empty');
   const fork = b.ctx.plugin(createReferenceFixture());
   await fork;
   await b.opened.promise;
   const control = window.__allricePanelsReference!;
   const component = b.ctx.slots
     .entries('sidebar.right.pane.tab')
-    .find(
-      (entry) => entry.options.key === 'allrice-employee-panels.experience',
-    )!.component as React.ComponentType<{
+    .find((entry) => entry.options.key === 'allrice-employee-panels.materials')!
+    .component as React.ComponentType<{
     useTabInfo: () => { tab: { visible: boolean; signal: AbortSignal } };
   }>;
   const render = () =>
@@ -1021,7 +1018,7 @@ it('withholds the registered real reference tree through inventory preparation a
     expect(render()).toBe('');
   });
   control.open([...referenceKinds]);
-  expect(render()).toContain('还没有记忆');
+  expect(render()).toContain('全公司');
   await fork.dispose();
   expect(window.__allricePanelsReference).toBeUndefined();
 });

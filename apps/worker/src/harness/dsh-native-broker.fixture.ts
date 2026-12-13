@@ -313,6 +313,11 @@ export async function nativeBrokerRoundtrip(input: {
     await client.prompt(
       session,
       input.prompt ?? 'Invoke the selected native tool.',
+      [],
+      [],
+      undefined,
+      undefined,
+      input.canonicalName === 'workspace.memory.remember' && !!input.run,
     );
     if (input.expectedTerminalError) {
       await expect.poll(() => failures.length, { timeout: 15000 }).toBe(1);

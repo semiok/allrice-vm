@@ -14,8 +14,6 @@ import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src
 import { freezeEmployeeMemoryIndexV2 } from '../../../../packages/database/src/employees/employee-documents.ts';
 import {
   deleteManagedEmployeeMemory,
-  promoteManagedEmployeeMemory,
-  correctManagedEmployeeMemory,
   createCheckpointMemoryCandidate,
   createPersonalEmployeeMemory,
 } from '../../../../packages/database/src/workspace/service.ts';
@@ -63,11 +61,42 @@ suite('ordinary pair candidates through native/Worker storage', () => {
     details: '月结前不得外发\n完整说明🧑',
   };
   async function setup() {
+    const prompt = '请记住：日报按财务模板，月结前不得外发。';
+    let projection: Awaited<ReturnType<typeof freezeEmployeeMemoryIndexV2>>;
     const f = await createRunAuthorityFixture(fixture.db, {
+      memoryContextStateV2: () => projection.memoryContextStateV2,
+      async preparePrompt(transaction, who) {
+        const tx = transaction as unknown as Parameters<
+          typeof freezeEmployeeMemoryIndexV2
+        >[0];
+        await ensureGeneralEmployeeInstance(tx, who.employeeAssignmentId);
+        const [assignment] =
+          await tx`select employee_id from allrice_employee_assignments where id=${who.employeeAssignmentId}`;
+        projection = await freezeEmployeeMemoryIndexV2(
+          tx,
+          {
+            organizationId: who.organizationId,
+            workspaceId: who.workspaceId,
+            ownerId: who.userId,
+            instanceId: who.employeeAssignmentId,
+            employeeId: assignment!.employee_id as string,
+          },
+          {},
+        );
+        return {
+          systemPrompt: 'Synthetic memory policy',
+          conversation: [],
+          memories: [],
+          employeeDocuments: projection.employeeDocuments,
+          userRequest: prompt,
+        };
+      },
       toolNames: ['workspace.memory.remember'],
       allowedTools: ['workspace.memory.remember'],
     });
-    await ensureGeneralEmployeeInstance(fixture.db, f.assignment);
+    await fixture.db`update allrice_employee_runs set status='running' where run_id=${f.rootRunId}`;
+    const [job] =
+      await fixture.db`select attempt from allrice_jobs where id=${f.worker.jobId}`;
     const context = (await authenticateSession(
       (await createSession(f.user)).token,
       { organizationId: f.org, workspaceId: f.workspace },
@@ -95,11 +124,23 @@ suite('ordinary pair candidates through native/Worker storage', () => {
         grants: [],
       },
     };
-    const documents = { schemaVersion: 2 as const, user: '', memory: '' };
+    const documents = projection!.employeeDocuments;
+    const scope = {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+      ownerId: f.user,
+      sessionId: f.session,
+      runId: f.rootRunId,
+    };
     const run = (call: RiceToolCall, current = execution) =>
       executeRiceTool({
         context: current,
         employeeDocuments: documents,
+        sessionId: f.session,
+        memoryReadAuthority: {
+          scope,
+          worker: { ...f.worker, attempt: job!.attempt as number },
+        },
         capabilities: ['storage:write'],
         storageRoot: fixture.storageRoot,
         employeeId: f.employee,
@@ -111,7 +152,8 @@ suite('ordinary pair candidates through native/Worker storage', () => {
       id,
       name: 'workspace.memory.remember',
       nativeSessionId: `native-${f.session}`,
-      arguments: pair,
+      arguments: { action: 'remember', ...pair },
+      memoryAdoption: { messageId: 'adopted-prompt', sequence: 1 },
     });
     const mutation = (revision: number, currentPair = pair) => ({
       instanceId: f.assignment,
@@ -322,7 +364,7 @@ suite('ordinary pair candidates through native/Worker storage', () => {
     },
   );
 
-  it('stores the exact human pair pending via decoded native tool arguments, without a read grant', async () => {
+  it('stores the exact durable human pair via decoded native arguments without a read grant', async () => {
     const f = await setup();
     await fixture.db`update allrice_messages set content=${fixture.db.json({ text: '请记住：日报按财务模板，月结前不得外发。', citations: [] })} where id=${f.messageId}`;
     await nativeBrokerRoundtrip({
@@ -330,8 +372,8 @@ suite('ordinary pair candidates through native/Worker storage', () => {
       wireName: 'workspace_memory_remember',
       run: { id: f.execution.runId, documents: f.documents },
       prompt: '请记住：日报按财务模板，月结前不得外发。',
-      args: pair,
-      invalidArgs: { ...pair, ownerId: f.user },
+      args: { action: 'remember', ...pair },
+      invalidArgs: { action: 'remember', ...pair, ownerId: f.user },
       forbiddenToolNames: [
         'workspace_memory_read',
         'workspace_memory_search',
@@ -345,12 +387,15 @@ suite('ordinary pair candidates through native/Worker storage', () => {
         expect(properties).not.toHaveProperty('lifecycleState');
       },
       async onToolCall(call) {
+        expect(call.memoryAdoption).toMatchObject({
+          messageId: expect.any(String),
+          sequence: expect.any(Number),
+        });
         const result = await f.run(call);
-        expect(JSON.parse(result.modelContent)).toMatchObject({
-          summary: pair.summary,
-          lifecycleState: 'candidate',
-          requiresConfirmation: true,
-          notice: '已记为候选，确认后才生效',
+        expect(JSON.parse(result.modelContent)).toEqual({
+          operationKey: expect.stringMatching(/^run:v3:sha256:[a-f0-9]{64}$/),
+          status: 'applied',
+          current: true,
         });
         expect(result.modelContent).not.toContain('月结前不得外发');
         return result;
@@ -362,13 +407,13 @@ suite('ordinary pair candidates through native/Worker storage', () => {
     expect(rows[0]).toMatchObject({
       ...pair,
       content: `${pair.summary}\n${pair.details}`,
-      lifecycle_state: 'candidate',
+      lifecycle_state: 'durable',
       trust_level: 'derived',
       expires_at: null,
       source_type: 'message',
       source_id: f.messageId,
     });
-    // Current V2 admission excludes unconfirmed candidates from its index.
+    // A newly frozen index sees the durable pair. The issuing Run stays frozen.
     const projection = await freezeEmployeeMemoryIndexV2(
       fixture.db,
       {
@@ -381,104 +426,75 @@ suite('ordinary pair candidates through native/Worker storage', () => {
       {},
     );
     expect(projection.employeeDocuments.schemaVersion).toBe(2);
-    expect(projection.employeeDocuments.memory).toBe('');
-    expect(projection.memoryContextStateV2.pins).toEqual([]);
+    expect(projection.employeeDocuments.memory).toContain(pair.summary);
+    expect(projection.memoryContextStateV2.pins).toEqual([
+      expect.objectContaining({
+        number: 1,
+        id: rows[0]!.id,
+        revision: 1,
+        pairDigest: memoryPairDigest(pair),
+        hasDetails: true,
+      }),
+    ]);
+    expect(f.documents.memory).toBe('');
     expect(projection.memories).toEqual([]);
   }, 60000);
 
-  it('keeps operation identity across reclaim, rejects changed payload/old receipt, and permits a fresh same-pair proposal', async () => {
+  it('preserves operation identity across delivery, deduplicates new calls and never resurrects a deleted fact from the same source', async () => {
     const f = await setup(),
       aCall = f.call();
-    const a = JSON.parse((await f.run(aCall)).modelContent) as { id: string };
+    const a = JSON.parse((await f.run(aCall)).modelContent);
+    expect(a).toEqual({
+      operationKey: expect.any(String),
+      status: 'applied',
+      current: true,
+    });
     expect(
       JSON.parse(
-        (
-          await f.run(aCall, {
-            ...f.execution,
-            executionId: randomUUID(),
-            worker: { ...f.execution.worker, id: randomUUID() },
-          })
-        ).modelContent,
-      ).id,
-    ).toBe(a.id);
+        (await f.run(aCall, { ...f.execution, executionId: randomUUID() }))
+          .modelContent,
+      ),
+    ).toEqual(a);
     await expect(
-      f.run({ ...aCall, arguments: { ...pair, details: 'changed' } }),
-    ).rejects.toThrow();
+      f.run({
+        ...aCall,
+        arguments: { ...aCall.arguments, details: 'changed' },
+      }),
+    ).rejects.toMatchObject({ code: 'MEMORY_CONFLICT' });
+    const [memory] =
+      await fixture.db`select id from allrice_memories where owner_id=${f.user}`;
+    const id = memory!.id as string;
+    const b = JSON.parse((await f.run(f.call())).modelContent);
+    expect(b).toEqual({
+      operationKey: expect.any(String),
+      status: 'no_change',
+      current: true,
+    });
+    expect(b.operationKey).not.toBe(a.operationKey);
     const [counts] =
-      await fixture.db`select (select count(*)::int from allrice_memory_revisions where memory_id=${a.id}) revisions,
-      (select count(*)::int from allrice_employee_memory_operations where memory_id=${a.id}) operations,
-      (select count(*)::int from allrice_audit_events where resource_id=${a.id} and action='memory.create') creates`;
-    expect(counts).toEqual({ revisions: 1, operations: 1, creates: 1 });
-    const b = JSON.parse((await f.run(f.call())).modelContent) as {
-      id: string;
-    };
-    const confirmed = await promoteManagedEmployeeMemory(
-      f.context,
-      f.workspace,
-      b.id,
-      f.mutation(1),
-    );
-    const frozen = await freezeEmployeeMemoryIndexV2(
-      fixture.db,
-      {
-        organizationId: f.org,
-        workspaceId: f.workspace,
-        ownerId: f.user,
-        instanceId: f.assignment,
-        employeeId: f.employee,
-      },
-      {},
-    );
-    expect(frozen.employeeDocuments.memory).toContain(pair.summary);
-    expect(frozen.employeeDocuments.memory).not.toContain(pair.details);
-    expect(frozen.memories).toEqual([]);
-    expect(frozen.memoryContextStateV2.pins).toEqual([
-      {
-        number: 1,
-        id: b.id,
-        revision: confirmed.revision,
-        pairDigest: memoryPairDigest(pair),
-        hasDetails: true,
-      },
-    ]);
-    expect(frozen.memoryContextStateV2.pins.map((pin) => pin.id)).not.toContain(
-      a.id,
-    );
+      await fixture.db`select (select count(*)::int from allrice_memory_revisions where memory_id=${id}) revisions,
+      (select count(*)::int from allrice_employee_memory_operations where memory_id=${id}) operations,
+      (select count(*)::int from allrice_audit_events where resource_id=${id} and action='memory.create') creates`;
+    expect(counts).toEqual({ revisions: 1, operations: 2, creates: 1 });
     await deleteManagedEmployeeMemory(
       f.context,
       f.workspace,
-      a.id,
+      id,
       f.mutation(1),
     );
-    await expect(f.run(aCall)).rejects.toThrow();
-    await expect(
-      getPersonalEmployeeMemory(f.context, f.workspace, f.assignment, a.id),
-    ).rejects.toThrow('not_found');
-    const fresh = JSON.parse((await f.run(f.call())).modelContent) as {
-      id: string;
-      lifecycleState: string;
-    };
-    expect(fresh.id).not.toBe(a.id);
-    expect(fresh.id).not.toBe(b.id);
-    expect(fresh.lifecycleState).toBe('candidate');
-    const edited = await correctManagedEmployeeMemory(
-      f.context,
-      f.workspace,
-      b.id,
-      {
-        ...f.mutation(confirmed.revision),
-        ...pair,
-        reason: '本人编辑',
-      },
-    );
-    expect(edited).toMatchObject({
-      state: 'active',
-      counts: { active: 1, pending: 1 },
+    expect(JSON.parse((await f.run(aCall)).modelContent)).toEqual({
+      ...a,
+      current: false,
     });
-    const [deleted] =
-      await fixture.db`select archived_at,revision from allrice_memories where id=${a.id}`;
-    expect(deleted!.archived_at).not.toBeNull();
-    expect(deleted!.revision).toBe(2);
+    await expect(
+      getPersonalEmployeeMemory(f.context, f.workspace, f.assignment, id),
+    ).rejects.toThrow('not_found');
+    await expect(f.run(f.call())).rejects.toMatchObject({
+      code: 'MEMORY_CONFLICT',
+    });
+    expect(
+      await fixture.db`select id from allrice_memories where owner_id=${f.user} and archived_at is null`,
+    ).toHaveLength(0);
   });
 
   it('accepts V2 checkpoint pairs with idempotency and rejects retired content input', async () => {

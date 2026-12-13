@@ -4,19 +4,6 @@ export const referenceStyleBoundaryId = 'pinned-rev2-surface-style-v2';
 export const referenceDocumentSelector =
   '[data-panels-reference-document="pinned-rev2-public-slot-v1"]';
 
-// Independently render the T6 dimensions on the pinned reference markup.
-// The archived CSS and unprojected captures remain available for comparison.
-export const approvedMemoryToolbarLayout = `
-  section[aria-label="Rice · 记忆"] > header {
-    align-items: flex-start;
-    padding-block: 20px 12px;
-  }
-  section[aria-label="Rice · 记忆"] > header > div { padding-block-start: 4px; }
-  @media (max-width: 640px) {
-    section[aria-label="Rice · 记忆"] > header { padding-block-end: 8px; }
-  }
-`;
-
 export const approvedPanelToolbarLayout = `
   @scope (${referenceDocumentSelector}) {
     .workbench_files_panel_toolbar { padding: 20px 20px 12px; }
@@ -38,7 +25,6 @@ export const approvedPanelToolbarLayout = `
       padding: 0 10px;
       border-radius: 9px;
     }
-    ${approvedMemoryToolbarLayout}
   }
 `;
 

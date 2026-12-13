@@ -313,6 +313,15 @@ export async function writeEmployeePanelsReferenceCarrier(
         {
           name: 'pinned-reference-json',
           setup(plugin: PluginBuild) {
+            plugin.onResolve(
+              { filter: /^allrice-reference:rev2-memory-css$/ },
+              () => ({
+                path: resolve(
+                  root,
+                  'apps/web/app/chatflow/employee-memory-sidebar.module.css',
+                ),
+              }),
+            );
             plugin.onLoad({ filter: /\.json$/ }, ({ path }) => {
               const key = relative(root, path).replaceAll('\\', '/');
               if (!/^(apps\/web\/|packages\/(ui|contracts)\/)/.test(key))

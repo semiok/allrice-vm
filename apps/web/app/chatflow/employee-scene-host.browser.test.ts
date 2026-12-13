@@ -958,7 +958,11 @@ suite('U1 mounted employee Workflow host', () => {
               schemaVersion: 2,
               workspaceId: employeeScope(target!).workspaceId,
               instanceId: target,
-              counts: { active: 0, pending: 0, maxActive: 100 },
+              counts: { active: 0, pending: 0 },
+              nextActiveCursor: null,
+              nextPendingCursor: null,
+              collectionVersion: 'sha256:' + 'a'.repeat(64),
+              pageVersion: 'sha256:' + 'b'.repeat(64),
               active: [],
               pending: [],
             }),
@@ -1812,6 +1816,11 @@ suite('U1 mounted employee Workflow host', () => {
           const catalogReads = () =>
             f.state.reads.filter((path) => path === catalogPath).length;
           const before = catalogReads();
+          const instanceReads = () =>
+            f.state.reads.filter(
+              (path) => path === `/api/v1/employee-instances/${id(7)}`,
+            ).length;
+          const instanceBefore = instanceReads();
           f.state.instanceReadStatus = status;
           await Promise.all([
             f.page.waitForResponse(
@@ -1873,6 +1882,7 @@ suite('U1 mounted employee Workflow host', () => {
             offset: 0,
           });
           expect(catalogReads()).toBe(before);
+          expect(instanceReads()).toBe(instanceBefore + 1);
           expect(f.state.writes).toEqual([]);
           f.state.instanceReadStatus = undefined;
           await parent
@@ -1973,7 +1983,7 @@ suite('U1 mounted employee Workflow host', () => {
           .getByRole('region', { name: '基础与人设', exact: true })
           .waitFor();
         await employee
-          .getByRole('region', { name: '记忆', exact: true })
+          .getByRole('button', { name: '员工记忆', exact: true })
           .waitFor();
         expect(f.state.reads.slice(boundary)).toContain(
           `/api/v1/employee-instances/${id(17)}/content`,
@@ -2021,7 +2031,7 @@ suite('U1 mounted employee Workflow host', () => {
         await contains(employee, '流程哥');
         expect(
           await employee
-            .getByRole('region', { name: '记忆', exact: true })
+            .getByRole('button', { name: '员工记忆', exact: true })
             .count(),
         ).toBe(1);
         expect(f.state.writes).toEqual([]);
@@ -2427,7 +2437,7 @@ suite('U1 mounted employee Workflow host', () => {
         ).toBe(1);
         expect(
           await employee
-            .getByRole('region', { name: '记忆', exact: true })
+            .getByRole('button', { name: '员工记忆', exact: true })
             .count(),
         ).toBe(1);
         await employee
@@ -3097,24 +3107,16 @@ suite('U1 mounted employee Workflow host', () => {
             employeeAppearance.surfaceColor,
           );
           const memoryAppearance = await employee
-            .getByRole('region', { name: '记忆', exact: true })
-            .getByRole('button', { name: '查看', exact: true })
-            .evaluate((node) => {
-              const style = getComputedStyle(node);
-              return {
-                color: style.color,
-                linkToken: style.getPropertyValue('--ar-link').trim(),
-              };
-            });
-          expect(deliveryAppearance.linkToken).toBe(memoryAppearance.linkToken);
-          expect(deliveryAppearance.color).toBe(memoryAppearance.color);
+            .getByRole('button', { name: '员工记忆', exact: true })
+            .getAttribute('data-variant');
+          expect(memoryAppearance).toBe('outline');
           for (const name of ['执行要求', '执行流程', '经验积累', '参考资料'])
             expect(
               await employee.getByRole('tab', { name, exact: true }).count(),
             ).toBe(0);
           expect(
             await employee
-              .getByRole('region', { name: '记忆', exact: true })
+              .getByRole('button', { name: '员工记忆', exact: true })
               .count(),
           ).toBe(1);
           expect(await employee.locator('footer').count()).toBe(0);
@@ -3245,7 +3247,7 @@ suite('U1 mounted employee Workflow host', () => {
         .getByRole('region', { name: '基础与人设', exact: true })
         .waitFor();
       await employee
-        .getByRole('region', { name: '记忆', exact: true })
+        .getByRole('button', { name: '员工记忆', exact: true })
         .waitFor();
       await contains(employee.getByRole('alert'), '工作场景读取失败，请重试。');
       expect(
@@ -3383,28 +3385,38 @@ suite('U1 mounted employee Workflow host', () => {
     });
   });
 
-  async function retainPrivateMemoryDraft(f: Fixture) {
+  async function discardPrivateMemoryDraft(f: Fixture) {
+    await f.page.route(/\/login\?/, (route) => route.fulfill({ body: '登录' }));
     const employee = await f.openEmployeeDetails();
     await employee
-      .getByRole('region', { name: '记忆', exact: true })
-      .getByRole('button', { name: '查看', exact: true })
+      .getByRole('button', { name: '员工记忆', exact: true })
       .click();
-    const memory = f.page.getByRole('region', { name: '个人记忆' });
-    const add = memory.getByRole('button', { name: '新增' });
+    const memory = f.page.getByRole('dialog', {
+      name: '员工记忆',
+      exact: true,
+    });
+    const add = memory.getByRole('button', { name: '添加', exact: true });
     await add.click();
-    const editor = f.page.getByRole('form', { name: 'Rice · 新增记忆' });
-    await editor.getByLabel(/一句话/).fill('受当前登录会话约束的草稿');
-    const draftDialog = f.page.getByRole('dialog', { name: '新增记忆' });
-    await draftDialog
-      .getByRole('button', { name: '关闭', exact: true })
+    const create = f.page.getByRole('dialog', {
+      name: '新增记忆',
+      exact: true,
+    });
+    const editor = create.getByLabel('一句话', { exact: true });
+    await editor.fill('受当前登录会话约束的草稿');
+    await f.page.keyboard.press('Escape');
+    await create.getByRole('button', { name: '放弃修改', exact: true }).click();
+    await create.waitFor({ state: 'detached' });
+    await memory
+      .getByRole('button', { name: '返回员工详情', exact: true })
       .click();
-    await draftDialog.waitFor({ state: 'detached' });
+    await employee.getByRole('button', { name: '关闭', exact: true }).click();
+    await memory.waitFor({ state: 'detached' });
     return { memory, add, editor };
   }
 
-  it('withdraws the retained memory editor when employee details first receives a 401', async () => {
+  it('withdraws the closed private memory editor when employee details first receives a 401', async () => {
     await inFixture({ session: true }, async (f) => {
-      const { memory, add, editor } = await retainPrivateMemoryDraft(f);
+      const { memory, add, editor } = await discardPrivateMemoryDraft(f);
 
       f.state.instanceReadStatus = 401;
       await Promise.all([
@@ -3418,18 +3430,17 @@ suite('U1 mounted employee Workflow host', () => {
           .getByRole('button', { name: '查看Rice详情', exact: true })
           .click(),
       ]);
-      await f.page
-        .getByRole('dialog', { name: 'AI 员工详情', exact: true })
-        .getByRole('button', { name: '关闭', exact: true })
-        .click();
-      await memory
-        .getByText('登录已失效，请重新登录。', { exact: true })
-        .waitFor();
-      expect(await add.isDisabled()).toBe(true);
+      await f.page.waitForURL(
+        (url) =>
+          url.pathname === '/login' &&
+          url.searchParams.get('next') === '/chatflow',
+      );
+      expect(await memory.count()).toBe(0);
+      expect(await add.count()).toBe(0);
       expect(await editor.count()).toBe(0);
       expect(f.state.writes).toEqual([]);
     });
-  });
+  }, 20_000);
 
   it('retains the legacy sign-in redirect when editing an employee receives a 401', async () => {
     await inFixture({ session: true }, async (f) => {
@@ -3450,9 +3461,9 @@ suite('U1 mounted employee Workflow host', () => {
     });
   });
 
-  it('withdraws the retained memory editor if the historical employee Workflow audit receives a 401', async () => {
+  it('withdraws the closed private memory editor if the historical employee Workflow audit receives a 401', async () => {
     await inFixture({ session: true }, async (f) => {
-      const { memory, add, editor } = await retainPrivateMemoryDraft(f);
+      const { memory, add, editor } = await discardPrivateMemoryDraft(f);
       const instance = `**/api/v1/employee-instances/${id(17)}`;
       await f.page.route(`${instance}/content?*`, (route) =>
         route.fulfill({
@@ -3484,17 +3495,17 @@ suite('U1 mounted employee Workflow host', () => {
           .getByText('本人 Workflow · 目录与读取记录', { exact: true })
           .click(),
       ]);
-      await historical
-        .getByRole('button', { name: '关闭', exact: true })
-        .click();
-      await memory
-        .getByText('登录已失效，请重新登录。', { exact: true })
-        .waitFor();
-      expect(await add.isDisabled()).toBe(true);
+      await f.page.waitForURL(
+        (url) =>
+          url.pathname === '/login' &&
+          url.searchParams.get('next') === '/chatflow',
+      );
+      expect(await memory.count()).toBe(0);
+      expect(await add.count()).toBe(0);
       expect(await editor.count()).toBe(0);
       expect(f.state.writes).toEqual([]);
     });
-  });
+  }, 20_000);
 
   it('employee details and top directory share one catalog, return to the viewed employee, and prepare that exact employee draft', async () => {
     await inFixture({ session: true }, async (f) => {

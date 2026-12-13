@@ -210,7 +210,14 @@ export async function writeCurrentEmployeePanelsReference(artifacts: string) {
   };
   const result = await build({
     ...common,
-    entryPoints: [fileURLToPath(entry)],
+    entryPoints: [
+      fileURLToPath(
+        new URL(
+          './fixtures/employee-panels/baseline-live.tsx',
+          import.meta.url,
+        ),
+      ),
+    ],
     format: 'iife',
     platform: 'browser',
     jsx: 'automatic',

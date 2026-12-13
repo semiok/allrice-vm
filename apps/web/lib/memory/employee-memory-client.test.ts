@@ -4,7 +4,6 @@ import {
   adminEmployeeMemorySourceReader,
   employeeMemoryClient,
   MemoryAccessLost,
-  memoryFull,
   memorySaveUnknown,
   memoryUnknown,
   memorySourceReadFailed,
@@ -47,7 +46,7 @@ const ack = (
     {
       schemaVersion: 2,
       memory,
-      counts: { active: 1, pending: 0, maxActive: 100 },
+      counts: { active: 1, pending: 0 },
     },
     { status },
   );
@@ -74,15 +73,37 @@ const conflict = (reason: string, message = 'not a UI discriminator') =>
         details: {
           domain: 'employee_memory',
           reason,
-          ...(reason === 'memory_limit_reached'
-            ? { counts: { active: 100, maxActive: 100 } }
-            : {}),
         },
       },
     },
     { status: 409 },
   );
 afterEach(() => vi.unstubAllGlobals());
+
+it('checks the original reference without issuing another memory write', async () => {
+  const request = vi.fn(async () =>
+    Response.json({ status: 'applied', current: false }),
+  );
+  vi.stubGlobal('fetch', request);
+  const result = await employeeMemoryClient(target, new Map()).receipt(
+    id(89),
+    new AbortController().signal,
+  );
+  expect(result).toBe('已执行，条目后来有变化。');
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    '/api/v1/memories/check',
+    expect.objectContaining({
+      method: 'POST',
+      body: expect.any(String),
+    }),
+  );
+  const [, options] = vi.mocked(fetch).mock.calls[0]!;
+  expect(JSON.parse(String(options!.body))).toEqual({
+    workspaceId: target.workspaceId,
+    instanceId: target.instanceId,
+    reference: id(89),
+  });
+});
 
 it('treats an archived employee as lost access without treating other 409 errors as revoked', async () => {
   vi.stubGlobal(
@@ -293,7 +314,7 @@ describe('native memory across chat navigation', () => {
     const fetcher = vi.fn(async () => ack());
     vi.stubGlobal('fetch', fetcher);
     const write = (bridge: typeof first) =>
-      bridge.mutate({ action: 'confirm', row: record }, () => {}, {});
+      bridge.mutate({ action: 'save', pair, row: record }, () => {}, {});
     await expect(write(first)).rejects.toMatchObject({ name: 'AbortError' });
     expect(fetcher).not.toHaveBeenCalled();
     retire();
@@ -330,7 +351,7 @@ describe('native memory across chat navigation', () => {
     vi.stubGlobal('fetch', fetcher);
 
     const write = before.mutate(
-      { action: 'confirm', row: record },
+      { action: 'save', pair, row: record },
       () => {},
       source,
     );
@@ -346,7 +367,7 @@ describe('native memory across chat navigation', () => {
     expect(newPane).toHaveBeenCalledExactlyOnceWith(source);
     expect(oldPane).not.toHaveBeenCalled();
     await expect(
-      before.mutate({ action: 'confirm', row: record }, () => {}, source),
+      before.mutate({ action: 'save', pair, row: record }, () => {}, source),
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(fetcher).toHaveBeenCalledTimes(1);
     unsubscribe();
@@ -415,7 +436,11 @@ describe('employee memory v2 consumer operation identity', () => {
             schemaVersion: 2,
             workspaceId: id(1),
             instanceId: id(2),
-            counts: { active: 0, pending: 0, maxActive: 100 },
+            counts: { active: 0, pending: 0 },
+            nextActiveCursor: null,
+            nextPendingCursor: null,
+            pageVersion: 'sha256:' + 'a'.repeat(64),
+            collectionVersion: 'sha256:' + 'b'.repeat(64),
             active: [],
             pending: [],
           });
@@ -495,7 +520,6 @@ describe('employee memory v2 consumer operation identity', () => {
   it('uses structured memory reason and never treats unrelated 409/message text as CAS', async () => {
     const fetch = vi
       .fn()
-      .mockResolvedValueOnce(conflict('memory_limit_reached', 'cas_conflict'))
       .mockResolvedValueOnce(
         Response.json(
           {
@@ -512,9 +536,9 @@ describe('employee memory v2 consumer operation identity', () => {
       .mockResolvedValueOnce(conflict('cas_conflict'));
     vi.stubGlobal('fetch', fetch);
     const client = employeeMemoryClient(target, new Map());
-    await expect(client.confirm(record)).rejects.toThrow(memoryFull);
-    await expect(client.confirm(record)).rejects.toThrow(memoryUnknown);
-    await expect(client.confirm(record)).rejects.toThrow(
+    expect(client).not.toHaveProperty('confirm');
+    await expect(client.save(pair, record)).rejects.toThrow(memoryUnknown);
+    await expect(client.save(pair, record)).rejects.toThrow(
       '记忆已变化，请重新读取后再操作。',
     );
   });

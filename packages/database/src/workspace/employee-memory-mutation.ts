@@ -62,32 +62,42 @@ export async function insertEmployeeMemoryPair(
     confidence: number;
     lifecycleState: MemoryLifecycleState;
     memoryClass: MemoryClass;
+    supersedes?: string;
     metadata?: Record<string, JSONValue>;
   },
 ) {
   const actorId = owner(context);
   const [row] = await tx<MemoryRow[]>`
-    insert into allrice_memories(organization_id,workspace_id,employee_id,owner_id,instance_id,
+    with changed as (insert into allrice_memories(organization_id,workspace_id,employee_id,owner_id,instance_id,
       content,summary,details,visibility,source_type,source_id,trust_level,confidence,source_label,
-      lifecycle_state,memory_class,expires_at,last_verified_at,metadata)
+      lifecycle_state,memory_class,expires_at,last_verified_at,metadata,supersedes_memory_id)
     values(${scope.organizationId},${scope.workspaceId},${scope.employeeId},${scope.ownerId},${scope.instanceId},
       ${memoryPairContent(pair)},${pair.summary},${pair.details},'private',${source.sourceType},${source.sourceId},
       ${source.trust},${source.confidence},${source.sourceLabel},${source.lifecycleState},${source.memoryClass},null,
-      ${source.trust === 'user_confirmed' ? new Date() : null},${tx.json(source.metadata ?? {})}) returning *`;
+      ${source.trust === 'user_confirmed' ? new Date() : null},${tx.json(source.metadata ?? {})},${source.supersedes ?? null}) returning *),
+    revision as (${revisionFromChanged(tx, context, `created from ${source.sourceLabel}`)}),
+    audit as (insert into allrice_audit_events(
+      organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id)
+      select organization_id,workspace_id,${actorId},'memory.create','memory',id,
+        'allowed',${`explicit_${source.sourceType}_source`},${context.requestId} from changed)
+    select * from changed`;
   if (!row) throw new Error('memory creation failed');
-  await insertMemoryRevision(
-    tx,
-    context,
-    row,
-    `created from ${source.sourceLabel}`,
-  );
-  // Same original memory.create audit fields/decision, in the pair/receipt tx.
-  await tx`insert into allrice_audit_events(
-    organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id)
-    values(${context.organizationId},${scope.workspaceId},${actorId},'memory.create','memory',${row.id},
-      'allowed',${`explicit_${source.sourceType}_source`},${context.requestId})`;
   return row;
 }
+
+// Consume exactly the inserted/archived row, including DB-generated values.
+export function revisionFromChanged(
+  tx: Sql | TransactionSql,
+  context: RequestContext,
+  reason: string,
+) {
+  return tx`insert into allrice_memory_revisions
+    (organization_id,workspace_id,memory_id,revision,content,summary,details,trust_level,lifecycle_state,memory_class,
+      confidence,expires_at,reason,changed_by)
+    select organization_id,workspace_id,id,revision,content,summary,details,trust_level,lifecycle_state,memory_class,
+      confidence,expires_at,${reason},${owner(context)} from changed`;
+}
+
 export async function insertMemoryRevision(
   tx: Sql | TransactionSql,
   context: RequestContext,

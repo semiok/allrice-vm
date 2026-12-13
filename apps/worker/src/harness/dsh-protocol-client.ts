@@ -365,11 +365,13 @@ export class DshProtocolClient {
     sessionReferences: readonly SessionReferenceSnapshot[] = [],
     bootstrapReceipt?: BootstrapReceipt,
     personalScenePrompt?: readonly PersonalScenePromptPart[],
+    memoryPrompt?: boolean,
   ) {
     const result = await this.request('session/prompt', {
       sessionId,
       contentBlocks: [{ type: 'text', text }],
       images,
+      ...(memoryPrompt ? { memoryPrompt } : {}),
       ...(personalScenePrompt ? { personalScenePrompt } : {}),
       ...(bootstrapReceipt ? { bootstrapReceipt } : {}),
       ...(sessionReferences.length ? { sessionReferences } : {}),

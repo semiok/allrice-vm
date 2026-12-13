@@ -32,8 +32,6 @@ import {
   WorkbenchFilesPanel,
   prefetchEmployeeFiles,
 } from '../../../apps/web/app/chatflow/workbench-files-panel';
-import { EmployeeMemorySidebar } from '../../../apps/web/app/chatflow/employee-memory-sidebar';
-import { EmployeeMemoryManager } from '../../../apps/web/app/chatflow/employee-memory-manager';
 import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { EmployeeCapabilitiesWorkflow } from '../../../apps/web/app/chatflow/employee-capabilities-workflow';
 import {
@@ -155,17 +153,6 @@ type PublicationActions = {
 /** Exported render seam uses the real components. */
 export function EmployeePanelContent(props: EmployeePanelContentProps) {
   const { kind, snapshot } = props;
-  if (
-    kind === 'experience' &&
-    snapshot.experience &&
-    'management' in snapshot.experience
-  )
-    return (
-      <EmployeePersonalMemoryPanel
-        {...props}
-        management={snapshot.experience.management}
-      />
-    );
   if (kind === 'materials' || kind === 'files') {
     const data = snapshot[kind];
     if (snapshot.publicationManagement && data.viewerId && data.dataClient)
@@ -183,31 +170,6 @@ export function EmployeePanelContent(props: EmployeePanelContentProps) {
       );
   }
   return employeePanelView(props);
-}
-
-function EmployeePersonalMemoryPanel({
-  ctx,
-  binding,
-  sessionId,
-  snapshot: { scopeKey },
-  signal,
-  management,
-  active = true,
-}: EmployeePanelContentProps & {
-  management: React.ComponentProps<typeof EmployeeMemoryManager>;
-}) {
-  const assertCurrent = useCallback(() => {
-    assertEmployeePanelSession(ctx, sessionId);
-    assertEmployeePanelsCurrent(binding, sessionId, { scopeKey }, signal);
-  }, [ctx, binding, sessionId, scopeKey, signal]);
-  return (
-    <EmployeeMemoryManager
-      {...management}
-      active={active}
-      lifetimeSignal={signal}
-      assertCurrent={assertCurrent}
-    />
-  );
 }
 
 function EmployeePublicationPanel({
@@ -431,15 +393,6 @@ function employeePanelView(
         />
       );
     }
-    case 'experience':
-      if (!snapshot.experience || 'management' in snapshot.experience)
-        return null;
-      return (
-        <EmployeeMemorySidebar
-          {...guardEmployeePanelProps(snapshot.experience, current)}
-          active={isActive}
-        />
-      );
     case 'workflow': {
       if (!snapshot.workflow) return null;
       const props = guardEmployeePanelProps(
@@ -569,13 +522,8 @@ export function EmployeePanelBody({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const { tab } = useTabInfo();
-  const keepMemory = Boolean(
-    kind === 'experience' &&
-    snapshot?.experience &&
-    'management' in snapshot.experience,
-  );
   const [visitedScope, setVisitedScope] = useState<string | null>(() =>
-    tab.visible || keepMemory ? (snapshot?.scopeKey ?? null) : null,
+    tab.visible ? (snapshot?.scopeKey ?? null) : null,
   );
   const latestScopeKey = useRef<string | undefined>(snapshot?.scopeKey);
   latestScopeKey.current = snapshot?.scopeKey;
@@ -584,12 +532,11 @@ export function EmployeePanelBody({
       if (visitedScope !== null) setVisitedScope(null);
       return;
     }
-    if ((tab.visible || keepMemory) && visitedScope !== snapshot.scopeKey) {
+    if (tab.visible && visitedScope !== snapshot.scopeKey) {
       setVisitedScope(snapshot.scopeKey);
     }
-  }, [tab.visible, keepMemory, snapshot?.scopeKey, visitedScope]);
+  }, [tab.visible, snapshot?.scopeKey, visitedScope]);
   const attached =
-    keepMemory ||
     tab.visible ||
     Boolean(snapshot?.scopeKey && visitedScope === snapshot.scopeKey);
   const lifetime = useMemo(
@@ -631,19 +578,6 @@ export function EmployeePanelsHeader({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const filesUnread = useEmployeePanelsUnread(snapshot);
-  const experience = snapshot?.experience;
-  const memory =
-    experience && 'management' in experience
-      ? experience.management.listSource
-      : undefined;
-  const memoryPending = useSyncExternalStore(
-    memory?.subscribe ?? noUnreadSubscription,
-    () => {
-      const state = memory?.getSnapshot();
-      return state?.error ? 0 : (state?.page?.counts.pending ?? 0);
-    },
-    () => 0,
-  );
   return snapshot ? (
     <div className={`${css.surface} ${css.header}`}>
       <EmployeePanelsEntries
@@ -652,7 +586,6 @@ export function EmployeePanelsHeader({
         sessionId={sessionId}
         snapshot={snapshot}
         filesUnread={filesUnread}
-        memoryPending={memoryPending > 0}
       />
     </div>
   ) : null;
@@ -679,25 +612,20 @@ export function EmployeePanelsEntries({
   sessionId,
   snapshot,
   filesUnread = snapshot.filesUnread,
-  memoryPending = false,
 }: {
   ctx: Context;
   binding: EmployeePanelsBinding;
   sessionId: SessionIdOf;
   snapshot: EmployeePanelsSnapshot;
   filesUnread?: number | null;
-  memoryPending?: boolean;
 }) {
   return (
     <WorkbenchEntries
       counts={{
         files: filesUnread ?? 0,
         materials: 0,
-        experience: 0,
         workflow: 0,
       }}
-      experience={!!snapshot.experience}
-      memoryPending={memoryPending}
       workflow={!!snapshot.workflow}
       open={ctx.sidebarRight.isExpanded()}
       showToggle={false}
@@ -709,14 +637,6 @@ export function EmployeePanelsEntries({
       }}
       onPrefetch={(kind) => {
         if (binding.signal.aborted) return;
-        if (kind === 'experience') {
-          if (snapshot.experience && 'management' in snapshot.experience) {
-            void snapshot.experience.management.listSource
-              ?.ensure()
-              ?.catch(() => {});
-          }
-          return;
-        }
         if (kind === 'files') {
           prefetchEmployeeFiles(snapshot.files);
           return;
@@ -827,7 +747,6 @@ export function EmployeePanelsGuide({
   return (
     <div className={`${css.surface} ${css.body}`}>
       <WorkbenchStart
-        experience={!!snapshot.experience}
         workflow={!!snapshot.workflow}
         additionalEntry={
           sciencePack && (

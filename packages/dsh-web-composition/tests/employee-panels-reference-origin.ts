@@ -1,154 +1,12 @@
-import { mkdir, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
-import type { Locator, Page } from 'playwright-core';
 import type { PanelsCausalSnapshot } from './employee-panels-causal-dom';
-import { approvedMemoryToolbarLayout } from './employee-panels-reference-style';
 import { screenshotPixels } from './sidebar-pixels';
-
-const referenceMemoryAvatarSelector = 'header > span[aria-hidden="true"]';
-
-// The synthetic Rice employee's approved accent and foreground, independent of
-// the current product capture and its computed styles.
-export const referenceMemoryAvatarPalette = {
-  background: 'rgb(59, 130, 246)',
-  foreground: 'rgb(255, 255, 255)',
-};
-export const referenceMemoryAvatarPaint = `section[aria-label="Rice · 记忆"] > ${referenceMemoryAvatarSelector} {
-  background-color: ${referenceMemoryAvatarPalette.background} !important;
-  color: ${referenceMemoryAvatarPalette.foreground} !important;
-}`;
-
-// The origin diagnostics compare against the unmodified light rev2 picture.
-// Require the exact approved paint delta and keep measuring all other fields.
-const rev2LightAvatarBackground = 'rgb(229, 240, 255)';
-const rev2LightAvatarForeground = 'rgb(30, 64, 175)';
-const backgroundDefaults =
-  ' none repeat scroll 0% 0% / auto padding-box border-box';
-export const rev2LightMemoryAvatarDifferences = [
-  [
-    'styles.color',
-    referenceMemoryAvatarPalette.foreground,
-    rev2LightAvatarForeground,
-  ],
-  [
-    'styles.background',
-    referenceMemoryAvatarPalette.background + backgroundDefaults,
-    rev2LightAvatarBackground + backgroundDefaults,
-  ],
-  [
-    'styles.background-color',
-    referenceMemoryAvatarPalette.background,
-    rev2LightAvatarBackground,
-  ],
-  ...[
-    'styles.border-color',
-    'before.color',
-    'before.border-color',
-    'after.color',
-    'after.border-color',
-  ].map((field) => [
-    field,
-    referenceMemoryAvatarPalette.foreground,
-    rev2LightAvatarForeground,
-  ]),
-].map(([field, native, reference]) => ({ node: 2, field, native, reference }));
 
 export type CapturedPanelPngs = {
   frame: Buffer;
   window: Buffer;
   element: Buffer;
 };
-
-export async function readMemoryAvatarReferenceRegion(pane: Locator) {
-  const [avatar, panel] = await Promise.all([
-    pane.locator(`:scope > ${referenceMemoryAvatarSelector}`).boundingBox(),
-    pane.boundingBox(),
-  ]);
-  if (!avatar || !panel || avatar.width !== 28 || avatar.height !== 28)
-    throw Error(
-      'Revision 2 memory avatar must occupy a 28×28 reference region',
-    );
-  // A 28px avatar can start between pixels, for example at y=21.5 in
-  // the desktop panel. Include the full painted region in the PNG grid.
-  const x = Math.floor(avatar.x),
-    y = Math.floor(avatar.y);
-  const frame = {
-    x,
-    y,
-    width: Math.ceil(avatar.x + avatar.width) - x,
-    height: Math.ceil(avatar.y + avatar.height) - y,
-  };
-  return {
-    frame,
-    element: {
-      ...frame,
-      x: x - Math.floor(panel.x),
-      y: y - Math.floor(panel.y),
-    },
-  };
-}
-
-/** Produce an independent paint control while preserving the archived frames. */
-async function captureMemoryAvatarReference(
-  page: Page,
-  pane: Locator,
-  root: PanelsCausalSnapshot['root'],
-  original: Pick<CapturedPanelPngs, 'frame' | 'element'>,
-  artifactPrefix: string,
-): Promise<CapturedPanelPngs> {
-  const regions = await readMemoryAvatarReferenceRegion(pane);
-  const frame = projectPanelReferenceRegion(
-    original.frame,
-    await page.screenshot({
-      fullPage: true,
-      style: referenceMemoryAvatarPaint,
-    }),
-    regions.frame,
-  );
-  const window = cropPanelsOriginFrame(frame, root);
-  const element = projectPanelReferenceRegion(
-    original.element,
-    await pane.screenshot({
-      animations: 'disabled',
-      style: referenceMemoryAvatarPaint,
-    }),
-    regions.element,
-  );
-  await mkdir(dirname(artifactPrefix), { recursive: true });
-  await Promise.all([
-    writeFile(artifactPrefix + '-frame.png', frame),
-    writeFile(artifactPrefix + '-panel-window.png', window),
-    writeFile(artifactPrefix + '-element.png', element),
-  ]);
-  return { frame, window, element };
-}
-
-export async function captureApprovedMemoryToolbarReference(
-  page: Page,
-  pane: Locator,
-  read: (page: Page) => Promise<PanelsCausalSnapshot>,
-  artifactPrefix: string,
-) {
-  const layout = await page.addStyleTag({
-    content: approvedMemoryToolbarLayout,
-  });
-  try {
-    const value = await read(page);
-    const frame = await page.screenshot({ fullPage: true });
-    const element = await pane.screenshot({ animations: 'disabled' });
-    const pngs = await captureMemoryAvatarReference(
-      page,
-      pane,
-      value.root,
-      { frame, element },
-      artifactPrefix,
-    );
-    return { value, pngs };
-  } finally {
-    await layout.evaluate((style) => style.remove());
-  }
-}
 
 type OriginCapture = 'formalElement' | 'fullFramePanelWindow';
 type OriginPixels = Record<OriginCapture, { changedPixels: number | null }>;
@@ -354,4 +212,38 @@ export function comparePanelsOriginContent(
     );
   }
   return differences;
+}
+
+// Chromium subtracts float32 screen edges to report SVG path extents. Require
+// identical local bbox and transform (checked separately by comparePanelsOriginContent)
+// and reproduce all four native edges exactly. Never relax same-origin checks.
+export function matchesTranslatedSvgEdges(
+  native: PanelsCausalSnapshot,
+  reference: PanelsCausalSnapshot,
+  index: number,
+) {
+  const a = native.nodes[index],
+    b = reference.nodes[index];
+  if (
+    !a?.bbox ||
+    !b?.bbox ||
+    !a.matrix ||
+    !b.matrix ||
+    !['path', 'g'].includes(a.tag) ||
+    a.tag !== b.tag ||
+    reference.root.x !== 0 ||
+    reference.root.y !== 0 ||
+    (native.root.x === 0 && native.root.y === 0)
+  )
+    return false;
+  const left = Math.fround(b.rect.x + native.root.x);
+  const top = Math.fround(b.rect.y + native.root.y);
+  return (
+    left === a.rect.x &&
+    top === a.rect.y &&
+    Math.fround(b.rect.x + b.rect.width + native.root.x) - left ===
+      a.rect.width &&
+    Math.fround(b.rect.y + b.rect.height + native.root.y) - top ===
+      a.rect.height
+  );
 }

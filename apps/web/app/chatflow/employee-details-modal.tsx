@@ -40,9 +40,11 @@ import {
 import css from './employee-profile-details.module.css';
 
 interface DetailsSubview {
+  backIconLabel?: string;
   title: string;
   onBack: () => void;
   opener?: HTMLElement | null;
+  onDismiss?: () => void;
 }
 
 const SubviewContext = createContext<{
@@ -73,8 +75,10 @@ export function saveEmployeeDetailsOpener(opener?: HTMLElement) {
 }
 
 export function EmployeeDetailsSubview({
+  backIconLabel,
   title,
   onBack,
+  onDismiss,
   opener,
   children,
 }: DetailsSubview & { children: ReactNode }) {
@@ -82,9 +86,9 @@ export function EmployeeDetailsSubview({
   const setSubview = host?.setSubview;
   useLayoutEffect(() => {
     if (!setSubview) return;
-    setSubview({ title, onBack, opener });
+    setSubview({ backIconLabel, title, onBack, opener, onDismiss });
     return () => setSubview();
-  }, [setSubview, title, onBack, opener]);
+  }, [setSubview, backIconLabel, title, onBack, opener, onDismiss]);
   return host?.outlet ? createPortal(children, host.outlet) : null;
 }
 
@@ -119,7 +123,7 @@ export function EmployeeDetailsModal({
   const subviewHost = useMemo(() => ({ outlet, setSubview }), [outlet]);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
   const editing = !!onBack;
-  const dismissLayer = subview?.onBack ?? onClose;
+  const dismissLayer = subview?.onDismiss ?? subview?.onBack ?? onClose;
   const setLayer = useEmployeeDialogLayer(() => {
     if (!closeDisabled) dismissLayer();
   });
@@ -175,7 +179,7 @@ export function EmployeeDetailsModal({
           }
         >
           <DialogHeader className={css.dialogHeader}>
-            {subview ? (
+            {subview && !subview.backIconLabel ? (
               <Button
                 ref={subviewBack}
                 type="button"
@@ -186,12 +190,12 @@ export function EmployeeDetailsModal({
               >
                 返回
               </Button>
-            ) : onBack ? (
+            ) : subview || onBack ? (
               <IconButton
-                ref={dismiss}
-                aria-label="返回员工详情"
+                ref={subview ? subviewBack : dismiss}
+                aria-label={subview?.backIconLabel ?? '返回员工详情'}
                 disabled={closeDisabled}
-                onClick={onBack}
+                onClick={subview ? () => subview.onBack() : onBack}
               >
                 <IconChevronLeftOutlineRegular size={16} />
               </IconButton>
@@ -204,7 +208,7 @@ export function EmployeeDetailsModal({
                 ref={dismiss}
                 aria-label="关闭"
                 disabled={closeDisabled}
-                onClick={onClose}
+                onClick={subview?.onDismiss ?? onClose}
               >
                 <IconCloseOutlineRegular size={16} />
               </IconButton>

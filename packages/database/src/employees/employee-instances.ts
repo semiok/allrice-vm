@@ -1575,6 +1575,26 @@ export async function changeEmployeeInstanceLifecycle(
 /** Caller covers authorization and Session/message persistence in one
  * transaction. Identity → assignment → instance precede any Session lock;
  * archival cannot pass this check while a new Session or message is saved. */
+// The caller has already locked and verified the principal. Memory needs
+// the same assignment and live instance, never the full editable profile.
+export async function lockEmployeeMemoryInstance(
+  context: Identity,
+  assignmentId: string,
+  instanceId: string,
+  tx: Sql,
+) {
+  const current = await assignment(context, assignmentId, tx, true);
+  const [instance] =
+    await tx`select i.archived_at from allrice_employee_instances i
+    where i.id=${instanceId} and i.assignment_id=${current.id} and i.owner_id=${actorId(context)}
+      and i.organization_id=${context.organizationId} and i.workspace_id=${context.workspaceId}
+    for share of i`;
+  if (!instance) throw new DataAccessError('not_found');
+  if (instance.archived_at)
+    throw new EmployeeInstanceError('instance_archived');
+  return current.employee_id;
+}
+
 export async function resolveEmployeeSessionInstance(
   context: Identity,
   assignmentId: string,

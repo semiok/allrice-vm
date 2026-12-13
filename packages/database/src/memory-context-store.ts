@@ -1,3 +1,9 @@
+import {
+  loadMemoryPins,
+  prepareMemoryOrigins,
+  type SourceQualifier,
+  type SourceCheck,
+} from './memory-pins.ts';
 /** Memory-owned storage primitives, deliberately absent from the public barrel.
  * These locators/drafts are NOT authority or a proposed 271/273 API. A future
  * qualified owner transaction supplies the COMPLETE ordinary active set and
@@ -8,6 +14,8 @@ import { z } from 'zod';
 import {
   EmployeeModuleReleaseSchema,
   MemoryOrdinalInputSchema,
+  MemoryTargetInvalidatedError,
+  type MemoryIndexPin,
   MemoryOrdinalOutsideIndexError,
   PersonalMemoryPairSchema,
   RunMemoryContextV2StateSchema,
@@ -23,15 +31,11 @@ import {
 import { MemoryContextError } from './run-memory-context.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 import { MemoryRuntimeModuleOriginSchema } from './memory-runtime-binding.ts';
+import { residentPrefix } from './workspace/employee-memory-read.ts';
 import { memoryPairDigest } from './workspace/employee-memory-primitives.ts';
 
 type MemorySql = Sql | TransactionSql;
-export type MemoryContextOriginQualifier = (origin: {
-  source_type: string;
-  source_id: string | null;
-  metadata: unknown;
-}) => Promise<boolean>;
-
+export type MemoryContextOriginQualifier = SourceQualifier;
 // PostgreSQL canonicalizes UUIDs. Normalize once before scope/order/B locks and
 // stored-identity comparisons; opaque budget/native references remain exact.
 const MemoryContextStorageUuidSchema = UuidSchema.transform((value) =>
@@ -103,15 +107,45 @@ function parseState(raw: unknown, document: string) {
   return state;
 }
 
+export async function prepareMemoryContext(
+  tx: MemorySql,
+  key: MemoryContextStorageKey,
+  qualify?: SourceQualifier,
+  draftInput?:
+    MemoryContextStorageDraft | (() => Promise<MemoryContextStorageDraft>),
+  operationKey?: string,
+) {
+  const [previous] = await tx<
+    StoredRow[]
+  >`select state,document from allrice_employee_memory_contexts where organization_id=${key.organizationId} and workspace_id=${key.workspaceId}
+ and owner_id=${key.ownerId} and instance_id=${key.instanceId} and budget_ref=${key.budgetRef}`;
+  const draft = previous
+    ? undefined
+    : typeof draftInput === 'function'
+      ? await draftInput()
+      : draftInput;
+  const pins = previous
+    ? parseState(previous.state, previous.document).pins
+    : (draft?.state.pins ?? []);
+  const check = await prepareMemoryOrigins(
+    tx,
+    key,
+    pins.map((p) => p.id),
+    qualify,
+    operationKey,
+  );
+  return { check, draft };
+}
 async function lockContext(
   tx: MemorySql,
   keyInput: MemoryContextStorageKey,
   signal: AbortSignal,
+  orderHeld = false,
 ) {
   signal.throwIfAborted();
   const key = MemoryContextStorageKeySchema.parse(keyInput);
   // Preserve the existing memory mutation lock order before locking any m/r.
-  await lockEmployeeMemoryOrder(tx, key);
+  if (!orderHeld) await lockEmployeeMemoryOrder(tx, key);
   signal.throwIfAborted();
   await tx`select pg_advisory_xact_lock(hashtextextended(${JSON.stringify([
     'employee-memory-context',
@@ -147,46 +181,21 @@ async function currentPairs(
   document: string,
   signal: AbortSignal,
   issuing = false,
+  root?: string,
+  check?: SourceCheck,
   qualifyOrigin?: MemoryContextOriginQualifier,
 ) {
   signal.throwIfAborted();
-  const rows = state.pins.length
-    ? await tx<
-        {
-          id: string;
-          current_revision: number;
-          current_summary: string | null;
-          current_details: string | null;
-          revision: number;
-          summary: string | null;
-          details: string | null;
-          source_type: string;
-          source_id: string | null;
-          metadata: unknown;
-        }[]
-      >`select m.id,m.revision current_revision,m.summary current_summary,
-          m.details current_details,r.revision,r.summary,r.details,m.source_type,m.source_id,m.metadata
-        from unnest(${state.pins.map((pin) => pin.id)}::uuid[],
-          ${state.pins.map((pin) => pin.revision)}::integer[]) p(id,revision)
-        join allrice_memories m on m.id=p.id
-        join allrice_memory_revisions r on r.memory_id=m.id
-          and r.organization_id=m.organization_id and r.workspace_id=m.workspace_id
-          and r.revision=p.revision
-        where m.organization_id=${key.organizationId} and m.workspace_id=${key.workspaceId}
-          and m.owner_id=${key.ownerId} and m.instance_id=${key.instanceId}
-          and m.employee_id=${key.employeeId} and m.visibility='private'
-          and m.archived_at is null and m.lifecycle_state='durable'
-          and m.trust_level='user_confirmed'
-          and (m.expires_at is null or m.expires_at>clock_timestamp())
-        order by m.id for share of m,r`
-    : [];
+  const { rows, invalid } = await loadMemoryPins(
+    tx,
+    key,
+    state.pins,
+    root,
+    unavailable,
+    check,
+    qualifyOrigin,
+  );
   signal.throwIfAborted();
-  if (rows.length !== state.pins.length) return unavailable();
-  // Check every issued pin, including when a different ordinal is requested.
-  // The callback is bound inside this caller transaction, never guest authority.
-  if (qualifyOrigin)
-    for (const row of rows)
-      if (!(await qualifyOrigin(row))) return unavailable();
   const byId = new Map(rows.map((row) => [row.id, row]));
   const pairs = state.pins.map((pin) => {
     const row = byId.get(pin.id);
@@ -212,7 +221,7 @@ async function currentPairs(
     ? renderNativeMemoryIndexV2(pairs, state.pins) === document
     : matchesStoredNativeMemoryIndexV2(pairs, document, state.pins);
   if (!matches) return unavailable();
-  return pairs;
+  return { pairs, invalid };
 }
 
 async function validateStored(
@@ -220,6 +229,7 @@ async function validateStored(
   key: MemoryContextStorageKey,
   row: StoredRow,
   signal: AbortSignal,
+  check: SourceCheck,
   qualifyOrigin?: MemoryContextOriginQualifier,
 ) {
   const origin = MemoryContextStorageOriginSchema.safeParse({
@@ -232,13 +242,15 @@ async function validateStored(
   });
   if (!origin.success) return unavailable();
   const state = parseState(row.state, row.document);
-  const pairs = await currentPairs(
+  const { pairs, invalid } = await currentPairs(
     tx,
     key,
     state,
     row.document,
     signal,
     false,
+    'native:' + row.id,
+    check,
     qualifyOrigin,
   );
   return {
@@ -247,6 +259,7 @@ async function validateStored(
     document: row.document,
     state,
     pairs,
+    invalid,
   };
 }
 
@@ -260,20 +273,40 @@ export async function issueMemoryContextStorage(
   signal: AbortSignal,
   qualifyOrigin?: MemoryContextOriginQualifier,
 ) {
+  const { check, draft } = await prepareMemoryContext(
+    tx,
+    MemoryContextStorageKeySchema.parse(keyInput),
+    qualifyOrigin,
+    draftInput,
+  );
   const { key, row } = await lockContext(tx, keyInput, signal);
   if (row) {
-    const { id, origin, document, state } = await validateStored(
+    const { id, origin, document, state, invalid } = await validateStored(
       tx,
       key,
       row,
       signal,
+      check,
       qualifyOrigin,
     );
     signal.throwIfAborted();
-    return { id, origin, document, state };
+    return { id, origin, document, state, invalid };
   }
-  const draft =
-    typeof draftInput === 'function' ? await draftInput() : draftInput;
+  if (!draft) return unavailable();
+  if (typeof draftInput === 'function') {
+    const { prefix } = await residentPrefix(tx, key);
+    if (
+      prefix.length !== draft.state.pins.length ||
+      prefix.some(
+        (row, i) =>
+          row.id !== draft.state.pins[i]?.id ||
+          row.revision !== draft.state.pins[i]?.revision,
+      )
+    )
+      throw Object.assign(Error('resident selection changed'), {
+        code: '40001',
+      });
+  }
   const origin = MemoryContextStorageOriginSchema.parse(draft.origin);
   const state = parseState(draft.state, draft.document);
   if (state.toolReads !== 0 || state.spentBytes !== state.initial.bytes)
@@ -285,6 +318,8 @@ export async function issueMemoryContextStorage(
     draft.document,
     signal,
     true,
+    undefined,
+    check,
     qualifyOrigin,
   );
   signal.throwIfAborted();
@@ -310,18 +345,34 @@ export async function restoreMemoryContextStorage(
   keyInput: MemoryContextStorageKey,
   signal: AbortSignal,
   qualifyOrigin: MemoryContextOriginQualifier,
+  prepared?: { check: SourceCheck; orderHeld: true },
 ) {
-  const { key, row } = await lockContext(tx, keyInput, signal);
+  const check =
+    prepared?.check ??
+    (
+      await prepareMemoryContext(
+        tx,
+        MemoryContextStorageKeySchema.parse(keyInput),
+        qualifyOrigin,
+      )
+    ).check;
+  const { key, row } = await lockContext(
+    tx,
+    keyInput,
+    signal,
+    prepared?.orderHeld,
+  );
   if (!row) return unavailable();
-  const { id, origin, document, state } = await validateStored(
+  const { id, origin, document, state, invalid } = await validateStored(
     tx,
     key,
     row,
     signal,
+    check,
     qualifyOrigin,
   );
   signal.throwIfAborted();
-  return { id, origin, document, state };
+  return { id, origin, document, state, invalid };
 }
 
 /** No implicit issue, repair, reset or alternative budget key on refusal. Every
@@ -337,15 +388,22 @@ export async function readMemoryContextStorageOrdinal(
     MemoryContextStorageDraft['origin'],
     'nativeOwnerRef' | 'nativeProfileRef' | 'rootNativeSessionRef'
   >,
+  onRead?: (pin: MemoryIndexPin) => void,
 ) {
   const { number } = MemoryOrdinalInputSchema.parse(input);
+  const { check } = await prepareMemoryContext(
+    tx,
+    MemoryContextStorageKeySchema.parse(keyInput),
+    qualifyOrigin,
+  );
   const { key, row } = await lockContext(tx, keyInput, signal);
   if (!row) return unavailable();
-  const { state, pairs, origin } = await validateStored(
+  const { state, pairs, origin, invalid } = await validateStored(
     tx,
     key,
     row,
     signal,
+    check,
     qualifyOrigin,
   );
   if (
@@ -358,7 +416,7 @@ export async function readMemoryContextStorageOrdinal(
   const pair = pairs[number - 1];
   const pin = state.pins[number - 1];
   // An empty issued document never exposed an index to this Run.
-  if (state.pins.length === 0) return unavailable();
+  if (invalid.has(number)) throw new MemoryTargetInvalidatedError();
   if (!pair || !pin) throw new MemoryOrdinalOutsideIndexError();
   const text = renderPinnedMemoryDetailV2(pin, pair, row.document);
   const bytes = Buffer.byteLength(text, 'utf8');
@@ -378,5 +436,6 @@ export async function readMemoryContextStorageOrdinal(
     where organization_id=${key.organizationId} and workspace_id=${key.workspaceId}
       and owner_id=${key.ownerId} and instance_id=${key.instanceId} and id=${row.id}`;
   signal.throwIfAborted();
+  onRead?.(pin);
   return text;
 }

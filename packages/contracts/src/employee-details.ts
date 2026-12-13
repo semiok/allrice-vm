@@ -23,6 +23,7 @@ export const EmployeeDetailsProfileSchema = z
     expressionStyle: EmployeeInstanceProfileSchema.shape.expressionStyle,
     personalFields: z.array(EmployeeInstanceProfileSchema.keyof()),
     canMaintainPersonal: z.boolean(),
+    canManageMemory: z.boolean().optional(),
     // Current owner-view capabilities; never frozen as a Run's authority.
     editableFields: z.array(EmployeeInstanceProfileSchema.keyof()).optional(),
     isDefaultRice: z.boolean().optional(),

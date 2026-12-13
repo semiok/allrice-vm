@@ -1,5 +1,6 @@
 import {
   ApiErrorSchema,
+  MemoryReceiptQuerySchema,
   EmployeeMemoryDetailResponseSchema,
   EmployeeMemoryListSchema,
   EmployeeMemoryMutationInputSchema,
@@ -34,7 +35,7 @@ export type MemorySourceRead = (
   row: Pick<MemoryRow, 'id'>,
   signal: AbortSignal,
 ) => Promise<MemorySourceViewProjection>;
-type Action = 'create' | 'edit' | 'promote' | 'delete';
+type Action = 'create' | 'edit' | 'delete';
 type Identity = {
   fingerprint: string;
   key: string;
@@ -50,9 +51,6 @@ export const memorySaveUnknown = '暂时无法确认保存结果。';
 export const memoryReadFailed = '记忆读取失败，请重试。';
 export const memorySignInRequired = '登录已失效，请重新登录。';
 export const memorySourceReadFailed = '来源读取失败，请重试。';
-export const memoryFull =
-  '记忆已满（100 / 100）。删掉不再用的记忆后，才能新增或确认新的。';
-
 export class MemoryClientError extends Error {
   constructor(
     message: string,
@@ -151,11 +149,9 @@ async function rejectResponse(response: Response): Promise<never> {
     response.status < 500,
   );
   throw new MemoryClientError(
-    details?.reason === 'memory_limit_reached'
-      ? memoryFull
-      : details?.reason === 'cas_conflict'
-        ? '记忆已变化，请重新读取后再操作。'
-        : memoryUnknown,
+    details?.reason === 'cas_conflict'
+      ? '记忆已变化，请重新读取后再操作。'
+      : memoryUnknown,
     definitive,
     details?.reason,
   );
@@ -223,6 +219,11 @@ export function employeeMemoryClient(
         problem.data.error.code === 'EMPLOYEE_INSTANCE_ARCHIVED'
       )
         throw new MemoryAccessLost();
+      throw new MemoryClientError(
+        '记忆已变化，请重新读取。',
+        true,
+        'cas_conflict',
+      );
     }
     if ([401, 403, 404].includes(response.status))
       throw new MemoryAccessLost(response.status);
@@ -297,10 +298,7 @@ export function employeeMemoryClient(
           ? { ...mutation, ...pair, reason: '本人编辑' }
           : mutation;
     const url = row
-      ? path(row.id) +
-        (action === 'promote' ? '/promote' : '') +
-        '?workspaceId=' +
-        encodeURIComponent(target.workspaceId)
+      ? path(row.id) + '?workspaceId=' + encodeURIComponent(target.workspaceId)
       : '/api/v1/memories';
     const settle = options.beginWrite?.('memory:' + operation.key);
     let confirmed: boolean | 'recorded' = false;
@@ -311,6 +309,7 @@ export function employeeMemoryClient(
           action === 'edit' ? 'PATCH' : action === 'delete' ? 'DELETE' : 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify(body),
+        signal: lifetimeSignal,
       });
       if (!response.ok) await rejectResponse(response);
       if (action === 'delete') {
@@ -329,12 +328,7 @@ export function employeeMemoryClient(
         (action === 'create' && result.memory.revision !== 1) ||
         (row && result.memory.id !== row.id) ||
         (operation.cas &&
-          (action === 'edit'
-            ? result.memory.revision !== operation.cas.expectedRevision + 1
-            : result.memory.revision < operation.cas.expectedRevision ||
-              result.memory.revision > operation.cas.expectedRevision + 1)) ||
-        (action === 'promote' &&
-          result.memory.pairDigest !== operation.cas?.pairDigest) ||
+          result.memory.revision !== operation.cas.expectedRevision + 1) ||
         (pair &&
           (result.memory.summary !== pair.summary ||
             result.memory.details !== pair.details))
@@ -372,9 +366,74 @@ export function employeeMemoryClient(
     }
   }
   return {
-    async list(signal?: AbortSignal, pendingCursor?: string) {
+    async receipt(reference: string, signal: AbortSignal) {
+      const active = combineSignal(signal);
+      check(active);
+      const response = await fetch('/api/v1/memories/check', {
+        method: 'POST',
+        signal: active,
+        headers: { ...headers, 'content-type': 'application/json' },
+        body: JSON.stringify(
+          MemoryReceiptQuerySchema.parse({ ...sourceTarget, reference }),
+        ),
+      });
+      if (!response.ok) await rejectResponse(response);
+      const result = await response.json();
+      check(active);
+      if (
+        response.status !== 200 ||
+        !['applied', 'no_change'].includes(result?.status) ||
+        typeof result.current !== 'boolean'
+      )
+        return memoryUnknown;
+      if (result.status === 'no_change') return '原操作没有修改记忆。';
+      return result.current
+        ? '已执行，结果仍然有效。'
+        : '已执行，条目后来有变化。';
+    },
+    async clear(
+      collectionVersion: string,
+      idempotencyKey: string,
+      checkOnly: boolean,
+      signal: AbortSignal,
+    ) {
+      const active = combineSignal(signal);
+      check(active);
+      const response = await fetch(
+        '/api/v1/memories/clear' + (checkOnly ? '?check=1' : ''),
+        {
+          method: 'POST',
+          signal: active,
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify({
+            ...sourceTarget,
+            collectionVersion,
+            idempotencyKey,
+          }),
+        },
+      );
+      if (!response.ok) await rejectResponse(response);
+      const value = await response.json();
+      check(active);
+      if (
+        response.status !== 200 ||
+        value?.operationKey !== idempotencyKey ||
+        !['applied', 'no_change'].includes(value.status)
+      )
+        throw new MemoryClientError(memoryUnknown);
+    },
+    async list(
+      signal?: AbortSignal,
+      page?: {
+        search?: string;
+        activeCursor?: string | null;
+        pendingCursor?: string | null;
+        pageVersion?: string;
+      },
+    ) {
       const params = query();
-      if (pendingCursor) params.set('pendingCursor', pendingCursor);
+      for (const [key, value] of Object.entries(page ?? {}))
+        if (value) params.set(key, value);
       const result = EmployeeMemoryListSchema.parse(
         await read('/api/v1/memories/manage?' + params, signal),
       );
@@ -402,7 +461,6 @@ export function employeeMemoryClient(
     },
     save: (pair: MemoryPair, row: MemoryRow | null) =>
       write(row ? 'edit' : 'create', row, PersonalMemoryPairSchema.parse(pair)),
-    confirm: (row: MemoryRow) => write('promote', row),
     remove: (row: MemoryRow) => write('delete', row),
   };
 }

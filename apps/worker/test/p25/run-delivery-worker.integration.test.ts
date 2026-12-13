@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderMemoryDetailV2 } from '@allrice/contracts';
 import { readRetiredExecutionHistory } from './retired-execution-history.fixture.ts';
 import { freezeEmployeeRunExecutionBinding } from '../../../../packages/database/src/conversation/current-execution-binding.ts';
+import * as ConversationInput from '../../../../packages/database/src/conversation/conversation-input.ts';
 import * as DatabaseClient from '../../../../packages/database/src/core/client.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -84,7 +85,6 @@ import {
   getEmployeeWorkspace,
   createPersonalEmployeeMemory,
   correctPersonalEmployeeMemory,
-  promoteManagedEmployeeMemory,
   deleteManagedEmployeeMemory,
 } from '../../../../packages/database/src/workspace/service.ts';
 import { memoryPairDigest } from '../../../../packages/database/src/workspace/employee-memory.ts';
@@ -3126,68 +3126,38 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
   }, 45000);
 
   it.each([
-    {
-      label: 'SB01 original remember request',
-      prompt: '帮我记一下，我看数据的时候习惯先看表格再看文字说明',
-      requested: 'durable',
-      state: 'candidate',
-    },
-    {
-      label: 'explicit durable request',
-      prompt: '请记住：我偏好中文周报',
-      requested: 'durable',
-      state: 'candidate',
-    },
-    {
-      label: 'stable preference without a phrase signal',
-      prompt: '数据先放表格，再配文字说明，这样看起来更顺手。',
-      requested: 'candidate',
-      state: 'candidate',
-    },
-    {
-      label: 'ordinary news request downgraded',
-      prompt: '帮我查一下今天的新闻',
-      requested: 'durable',
-      state: 'candidate',
-    },
-    {
-      label: 'explicit request never promotes model candidate',
-      prompt: '请记住：我偏好中文周报',
-      requested: 'candidate',
-      state: 'candidate',
-    },
-    {
-      label: 'residual quoted remember risk',
-      prompt: '他说‘记住这个’',
-      requested: 'durable',
-      state: 'candidate',
-    },
-    {
-      label: 'user declines durable',
-      prompt: '不要记住这件事',
-      requested: 'durable',
-      state: 'candidate',
-    },
-    {
-      label: 'user declines candidate',
-      prompt: '不要记住这件事',
-      requested: 'candidate',
-      state: 'candidate',
-    },
+    [
+      'SB01 original request',
+      '帮我记一下，我看数据的时候习惯先看表格再看文字说明',
+      '看数据时先看表格再看文字说明',
+    ],
+    ['explicit preference', '请记住：我偏好中文周报', '偏好中文周报'],
+    [
+      'implicit preference',
+      '数据先放表格，再配文字说明，这样看起来更顺手。',
+      '看数据时先看表格再看文字说明',
+    ],
+    [
+      'conditional preference',
+      '周报通常先列风险，月末那周先列进度。',
+      '周报通常先列风险',
+    ],
   ] as const)(
-    'R2 stores $label through chat admission and Worker',
-    async (c) => {
-      const content = '看数据时先看表格再看文字说明';
+    'V3 stores a durable fact via real admission and Worker: %s',
+    async (label, prompt, content) => {
+      const details =
+        label === 'conditional preference' ? '月末那周先列进度。' : null;
       const f = await setup(
         async (request, count) => {
           if (count === 1) {
-            expect(JSON.stringify(request.messages)).toContain(c.prompt);
+            expect(JSON.stringify(request.messages)).toContain(prompt);
             return {
               nativeTool: {
                 name: 'workspace_memory_remember',
                 arguments: {
+                  action: 'remember',
                   summary: content,
-                  details: '完整说明：月结前不得外发。',
+                  details,
                   memoryClass: 'user_preference',
                 },
               },
@@ -3204,7 +3174,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
         ],
       );
       const broker = vi.spyOn(ToolBroker, 'executeRiceTool');
-      const task = await prepare(f, c.prompt);
+      const task = await prepare(f, prompt);
       try {
         const result = await task.run();
         const memories = await f.db`
@@ -3219,143 +3189,112 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
         );
         expect(writeIndex).toBeGreaterThanOrEqual(0);
         const invocation = broker.mock.calls[writeIndex]![0];
-        expect(invocation.userRequest).toBe(c.prompt);
+        expect(invocation.userRequest).toBe(prompt);
+        expect(invocation.call.memoryAdoption).toMatchObject({
+          messageId: expect.any(String),
+          sequence: expect.any(Number),
+        });
         expect(invocation.employeeDocuments).toMatchObject({
           schemaVersion: 2,
         });
         expect(memories).toHaveLength(1);
         const trust = 'derived';
         expect(memories[0]).toMatchObject({
-          content: '看数据时先看表格再看文字说明\n完整说明：月结前不得外发。',
+          content: details ? content + '\n' + details : content,
           summary: content,
-          details: '完整说明：月结前不得外发。',
+          details,
           employee_id: f.identity.employee,
           source_type: 'message',
           source_id: memories[0]!.user_message_id,
-          lifecycle_state: c.state,
+          lifecycle_state: 'durable',
           trust_level: trust,
           memory_class: 'user_preference',
           revision: 1,
           role: 'user',
-          source_text: c.prompt,
+          source_text: prompt,
         });
         const receipt = await broker.mock.results[writeIndex]!.value;
-        expect(JSON.parse(receipt.modelContent)).toMatchObject({
-          id: memories[0]!.id,
-          lifecycleState: c.state,
-          provenance: { trust },
+        expect(JSON.parse(receipt.modelContent)).toEqual({
+          operationKey: expect.stringMatching(/^run:v3:sha256:[a-f0-9]{64}$/),
+          current: true,
+          status: 'applied',
         });
-        expect(receipt.summary).toBe('已记为候选，确认后才生效');
-        if (c.state === 'candidate') {
-          expect(
-            broker.mock.calls.some(
-              ([input]) => input.call.name === 'workspace.memory.search',
-            ),
-          ).toBe(false);
-          const coverage = readCheckedFinalDeliveryForExecution(
-            task.workflowLease,
-            result,
+        expect(receipt.summary).toBe('applied');
+        expect(
+          broker.mock.calls.some(
+            ([input]) => input.call.name === 'workspace.memory.search',
+          ),
+        ).toBe(false);
+        const coverage = readCheckedFinalDeliveryForExecution(
+          task.workflowLease,
+          result,
+        );
+        if (coverage.coverage !== 'checked_native_v1')
+          throw Error('Missing checked memory completion');
+        await completeJob({
+          ...task.workflowLease,
+          result,
+          checkedDelivery: coverage.checkedDelivery,
+        });
+        const next = await sendChatMessage(
+          f.context,
+          f.identity.workspace,
+          f.chat.id,
+          { text: content, clientMessageId: randomUUID() },
+        );
+        const [frozen] =
+          await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${next.run!.id}`;
+        expect(frozen!.prompt_snapshot.memories).toEqual([]);
+        expect(frozen!.prompt_snapshot.employeeDocuments.memory).toContain(
+          '[1] ' + content,
+        );
+        if (details)
+          expect(frozen!.prompt_snapshot.employeeDocuments.memory).toContain(
+            details,
           );
-          if (coverage.coverage !== 'checked_native_v1')
-            throw Error('Missing checked memory completion');
-          await completeJob({
-            ...task.workflowLease,
-            result,
-            checkedDelivery: coverage.checkedDelivery,
-          });
-          const next = await sendChatMessage(
-            f.context,
-            f.identity.workspace,
-            f.chat.id,
-            { text: content, clientMessageId: randomUUID() },
-          );
-          const [frozen] =
-            await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${next.run!.id}`;
-          expect(frozen!.prompt_snapshot.memories).toEqual([]);
-          expect(frozen!.prompt_snapshot.employeeDocuments).toMatchObject({
-            schemaVersion: 2,
-            memory: '',
-          });
-          expect(frozen!.memory_context_state.pins).toEqual([]);
-          // Only the real owner confirmation admits this candidate to a later
-          // ordinary Run's index. The already frozen pending Run stays empty.
-          const promoted = await promoteManagedEmployeeMemory(
-            f.context,
-            f.identity.workspace,
-            memories[0]!.id,
-            {
-              instanceId: f.identity.assignment,
-              expectedRevision: memories[0]!.revision,
-              pairDigest: memoryPairDigest({
-                summary: content,
-                details: memories[0]!.details as string,
-              }),
-              idempotencyKey: randomUUID(),
-            },
-          );
-          const confirmedChat = await createAssignedChatSession(f.context, {
-            workspaceId: f.identity.workspace,
-            employeeAssignmentId: f.identity.assignment,
-            title: 'Synthetic confirmed memory recall',
-          });
-          const confirmedReply = await sendChatMessage(
-            f.context,
-            f.identity.workspace,
-            confirmedChat.id,
-            {
-              text: content,
-              clientMessageId: randomUUID(),
-            },
-          );
-          const [confirmed] =
-            await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${confirmedReply.run!.id}`;
-          expect(confirmed!.prompt_snapshot.memories).toEqual([]);
-          expect(confirmed!.prompt_snapshot.employeeDocuments.memory).toContain(
-            `[1] ${content}\n  说明: ${memories[0]!.details}`,
-          );
-          expect(confirmed!.memory_context_state.pins).toEqual([
-            expect.objectContaining({
-              id: memories[0]!.id,
-              revision: promoted.revision,
-              pairDigest: promoted.pairDigest,
-            }),
-          ]);
-          expect(
-            (
-              await f.db`select memory_context_state from allrice_employee_runs where run_id=${next.run!.id}`
-            )[0]!.memory_context_state.pins,
-          ).toEqual([]);
-          await deleteManagedEmployeeMemory(
-            f.context,
-            f.identity.workspace,
-            memories[0]!.id,
-            {
-              instanceId: f.identity.assignment,
-              expectedRevision: promoted.revision,
-              pairDigest: promoted.pairDigest,
-              idempotencyKey: randomUUID(),
-            },
-          );
-          const discardedChat = await createAssignedChatSession(f.context, {
-            workspaceId: f.identity.workspace,
-            employeeAssignmentId: f.identity.assignment,
-            title: 'Synthetic archived memory recall',
-          });
-          const discardedReply = await sendChatMessage(
-            f.context,
-            f.identity.workspace,
-            discardedChat.id,
-            {
-              text: content,
-              clientMessageId: randomUUID(),
-            },
-          );
-          const [discarded] =
-            await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${discardedReply.run!.id}`;
-          expect(discarded!.prompt_snapshot.memories).toEqual([]);
-          expect(discarded!.prompt_snapshot.employeeDocuments.memory).toBe('');
-          expect(discarded!.memory_context_state.pins).toEqual([]);
-        }
+        const pairDigest = memoryPairDigest({ summary: content, details });
+        expect(frozen!.memory_context_state.pins).toEqual([
+          expect.objectContaining({
+            id: memories[0]!.id,
+            revision: 1,
+            pairDigest,
+          }),
+        ]);
+        await deleteManagedEmployeeMemory(
+          f.context,
+          f.identity.workspace,
+          memories[0]!.id,
+          {
+            instanceId: f.identity.assignment,
+            expectedRevision: 1,
+            pairDigest,
+            idempotencyKey: randomUUID(),
+          },
+        );
+        expect(
+          (
+            await f.db`select memory_context_state from allrice_employee_runs where run_id=${next.run!.id}`
+          )[0]!.memory_context_state,
+        ).toEqual(frozen!.memory_context_state);
+        const discardedChat = await createAssignedChatSession(f.context, {
+          workspaceId: f.identity.workspace,
+          employeeAssignmentId: f.identity.assignment,
+          title: 'Synthetic archived memory recall',
+        });
+        const discardedReply = await sendChatMessage(
+          f.context,
+          f.identity.workspace,
+          discardedChat.id,
+          {
+            text: content,
+            clientMessageId: randomUUID(),
+          },
+        );
+        const [discarded] =
+          await f.db`select prompt_snapshot,memory_context_state from allrice_employee_runs where run_id=${discardedReply.run!.id}`;
+        expect(discarded!.prompt_snapshot.memories).toEqual([]);
+        expect(discarded!.prompt_snapshot.employeeDocuments.memory).toBe('');
+        expect(discarded!.memory_context_state.pins).toEqual([]);
       } finally {
         await task.isolation.cleanup();
       }
@@ -3363,7 +3302,180 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
     45000,
   );
 
-  it('R2 preserves database source, assignment and schema guards before memory writes', async () => {
+  it.each(['帮我查一下今天的新闻', '他说‘记住这个’', '不要记住这件事'])(
+    'V3 never synthesizes a write when the model does not request one: %s',
+    async (prompt) => {
+      const f = await setup(
+        async (request) => {
+          expect(JSON.stringify(request.messages)).toContain(prompt);
+          expect(request.tools?.map((t) => t.function.name)).toContain(
+            'workspace_memory_remember',
+          );
+          return { text: 'Synthetic completed.' };
+        },
+        false,
+        false,
+        ['workspace.memory.remember'],
+      );
+      const task = await prepare(f, prompt);
+      try {
+        await task.run();
+        expect(
+          await f.db`select id from allrice_memories where workspace_id=${f.identity.workspace}`,
+        ).toHaveLength(0);
+      } finally {
+        await task.isolation.cleanup();
+      }
+    },
+    45000,
+  );
+
+  it.each([false, true])(
+    'V3 joins the pending steering correction before its Broker write (cancel=%s)',
+    async (cancel) => {
+      const first = gate(),
+        pending = gate(),
+        writing = gate(),
+        release = gate();
+      const inputId = randomUUID(),
+        correction = '更正一下，周报按地区分组。';
+      const f = await setup(
+        async (request, count) => {
+          if (count === 1) {
+            first.release();
+            await pending.promise;
+            return {
+              nativeTool: {
+                name: 'workspace_memory_read',
+                arguments: { number: 1 },
+              },
+            };
+          }
+          if (count === 2) {
+            expect(JSON.stringify(request.messages)).toContain(correction);
+            return {
+              nativeTool: {
+                name: 'workspace_memory_remember',
+                arguments: {
+                  action: 'update',
+                  number: 1,
+                  summary: '周报按地区分组',
+                  details: null,
+                  memoryClass: 'user_preference',
+                },
+              },
+            };
+          }
+          return { text: '已处理。' };
+        },
+        false,
+        false,
+        ['workspace.memory.read', 'workspace.memory.remember'],
+      );
+      const memory = await createPersonalEmployeeMemory(f.context, {
+        workspaceId: f.identity.workspace,
+        instanceId: f.identity.assignment,
+        idempotencyKey: randomUUID(),
+        summary: '周报按产品分组',
+        details: '独立列出各产品的进展。',
+      });
+      await f.db`update allrice_memories set trust_level='derived',metadata='{"memoryWriteVersion":3}',last_verified_at=null where id=${memory.id}`;
+      const task = await prepare(f, '先看一下周报分组偏好。', true);
+      const defer = ConversationInput.deferConversationSteer;
+      vi.spyOn(ConversationInput, 'deferConversationSteer').mockImplementation(
+        async (command) => {
+          await defer(command);
+          pending.release();
+          await release.promise;
+        },
+      );
+      let write: Promise<unknown> | undefined;
+      const execute = adapter!.execute.bind(adapter);
+      vi.spyOn(adapter!, 'execute').mockImplementation((input) =>
+        execute({
+          ...input,
+          onToolCall: (call, options) => {
+            const result = input.onToolCall!(call, options);
+            if (call.name === 'workspace.memory.remember') {
+              write = result;
+              writing.release();
+            }
+            return result;
+          },
+        }),
+      );
+      const broker = vi.spyOn(ToolBroker, 'executeRiceTool');
+      const running = task.run();
+      try {
+        await Promise.race([first.promise, running]);
+        const [rt] =
+          await f.db`select thread_generation,active_turn_id from allrice_conversation_runtimes where session_id=${f.chat.id}`;
+        await sendChatMessage(f.context, f.identity.workspace, f.chat.id, {
+          text: correction,
+          clientMessageId: inputId,
+          deliveryMode: 'steer',
+          expectedTurnId: rt!.active_turn_id,
+          expectedGeneration: rt!.thread_generation,
+        });
+        await Promise.race([writing.promise, running]);
+        const command = async () =>
+          (
+            await f.db`select state,native_proof from allrice_conversation_commands where client_user_message_id=${inputId}`
+          )[0];
+        expect(await command()).toMatchObject({
+          state: 'pending',
+          native_proof: { status: 'pending', inputId },
+        });
+        expect(
+          broker.mock.calls.some(
+            ([i]) => i.call.name === 'workspace.memory.remember',
+          ),
+        ).toBe(false);
+        if (cancel) {
+          task.controller.abort();
+          await expect(write).rejects.toMatchObject({ name: 'AbortError' });
+          expect(
+            await f.db`select id from allrice_memories where id=${memory.id} and archived_at is null`,
+          ).toHaveLength(1);
+          return;
+        }
+        release.release();
+        await running;
+        const index = broker.mock.calls.findIndex(
+          ([i]) => i.call.name === 'workspace.memory.remember',
+        );
+        expect(index).toBeGreaterThanOrEqual(0);
+        const call = broker.mock.calls[index]![0].call;
+        expect(call.memoryAdoption?.inputId).toBe(inputId);
+        expect(await command()).toMatchObject({
+          state: 'consumed',
+          native_proof: {
+            ...call.memoryAdoption,
+            status: 'adopted',
+            checkpoint: 'step_user_message',
+          },
+        });
+        const receipt = JSON.parse(
+          (await broker.mock.results[index]!.value).modelContent,
+        );
+        expect(receipt.status).toBe('applied');
+        expect(
+          await f.db`select o.operation_key,m.summary from allrice_employee_memory_operations o join allrice_memories m on m.id=o.memory_id join allrice_messages s on s.id=m.source_id where s.client_message_id=${inputId}`,
+        ).toEqual([
+          { operation_key: receipt.operationKey, summary: '周报按地区分组' },
+        ]);
+      } finally {
+        pending.release();
+        release.release();
+        task.controller.abort();
+        await running.catch(() => undefined);
+        await task.isolation.cleanup();
+      }
+    },
+    45000,
+  );
+
+  it('V3 preserves database source, assignment and schema guards before memory writes', async () => {
     const f = await setup(undefined, false, false, [
       'workspace.memory.remember',
     ]);
@@ -3382,6 +3494,20 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
       const input = {
         context: task.execution.context,
         employeeDocuments: source!.prompt_snapshot.employeeDocuments,
+        sessionId: f.chat.id,
+        memoryReadAuthority: {
+          scope: {
+            organizationId: f.identity.org,
+            workspaceId: f.identity.workspace,
+            ownerId: f.identity.user,
+            sessionId: f.chat.id,
+            runId: task.runId,
+          },
+          worker: {
+            ...task.workflowLease,
+            attempt: task.execution.job.attempt,
+          },
+        },
         capabilities: ['storage:write'] as ['storage:write'],
         storageRoot: '.local/storage',
         employeeId: f.identity.employee,
@@ -3390,18 +3516,29 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
           id: randomUUID(),
           name: 'workspace.memory.remember',
           nativeSessionId: `synthetic-native-${f.chat.id}`,
-          arguments: { summary: '先看表格再看文字', details: null },
+          memoryAdoption: { messageId: 'prompt', sequence: 1 },
+          arguments: {
+            action: 'remember',
+            summary: '先看表格再看文字',
+            details: null,
+          },
         },
       };
       await expect(
         ToolBroker.executeRiceTool({
           ...input,
-          userMessageId: foreignSource!.id as string,
+          call: { ...input.call, memoryAdoption: undefined },
         }),
       ).rejects.toMatchObject({ code: 'MEMORY_HUMAN_SOURCE_REQUIRED' });
       await expect(
+        ToolBroker.executeRiceTool({
+          ...input,
+          userMessageId: foreignSource!.id as string,
+        }),
+      ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
+      await expect(
         ToolBroker.executeRiceTool({ ...input, userMessageId: randomUUID() }),
-      ).rejects.toMatchObject({ code: 'MEMORY_HUMAN_SOURCE_REQUIRED' });
+      ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
       await expect(
         ToolBroker.executeRiceTool({
           ...input,
@@ -3416,7 +3553,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
       ).rejects.toThrow();
       await f.db`update allrice_employee_assignments set active=false where id=${f.identity.assignment}`;
       await expect(ToolBroker.executeRiceTool(input)).rejects.toMatchObject({
-        code: 'authorization_denied',
+        code: 'MEMORY_CONTEXT_UNAVAILABLE',
       });
       expect(
         await f.db`select id from allrice_memories where workspace_id=${f.identity.workspace}`,
@@ -3435,7 +3572,11 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
           ? {
               nativeTool: {
                 name: 'workspace_memory_remember',
-                arguments: { summary: '我偏好中文周报', details: null },
+                arguments: {
+                  action: 'remember',
+                  summary: '我偏好中文周报',
+                  details: null,
+                },
               },
             }
           : { text: 'Synthetic completed.' };
@@ -3577,17 +3718,13 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
     {
       contamination: '请记住',
       prompt: '按本次模板整理数据',
-      state: 'candidate',
     },
     {
       contamination: '不要记住',
       prompt: '请记住：我偏好中文周报',
-      // Formerly durable via the positive phrase gate. All model writes now
-      // remain candidates; template/file text still cannot grant or deny one.
-      state: 'candidate',
     },
   ] as const)(
-    'R2 ignores template and attachment filename $contamination as human intent',
+    'V3 rejects memory writes with a template and attachment regardless of filename $contamination',
     async (c) => {
       let seedAnswer = '',
         memoryRequest = '',
@@ -3603,6 +3740,7 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
               nativeTool: {
                 name: 'workspace_memory_remember',
                 arguments: {
+                  action: 'remember',
                   summary: '我偏好中文周报',
                   details: null,
                   memoryClass: 'user_preference',
@@ -3716,23 +3854,18 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
         );
         expect(callIndex).toBeGreaterThanOrEqual(0);
         expect(broker.mock.calls[callIndex]![0].userRequest).toBe(c.prompt);
-        const receipt = await broker.mock.results[callIndex]!.value;
-        expect(JSON.parse(receipt.modelContent)).toMatchObject({
-          lifecycleState: c.state,
-          requiresConfirmation: true,
-          notice: '已记为候选，确认后才生效',
-          provenance: { sourceType: 'message', sourceId: sent.userMessage.id },
-        });
-        const stored =
-          await f.db`select lifecycle_state,trust_level,source_id,source_label,confidence::float8 confidence from allrice_memories where workspace_id=${f.identity.workspace}`;
-        expect(stored).toHaveLength(1);
-        expect(stored[0]).toMatchObject({
-          lifecycle_state: c.state,
-          trust_level: 'derived',
-          source_id: sent.userMessage.id,
-          source_label: '模型提取候选',
-          confidence: 0.8,
-        });
+        expect(
+          broker.mock.calls[callIndex]![0].call.memoryAdoption,
+        ).toBeUndefined();
+        await expect(
+          broker.mock.results[callIndex]!.value,
+        ).rejects.toMatchObject({ code: 'MEMORY_HUMAN_SOURCE_REQUIRED' });
+        expect(
+          await f.db`select id from allrice_memories where workspace_id=${f.identity.workspace}`,
+        ).toHaveLength(0);
+        expect(
+          await f.db`select operation_key from allrice_employee_memory_operations where workspace_id=${f.identity.workspace}`,
+        ).toHaveLength(0);
       } finally {
         await task.isolation.cleanup();
       }

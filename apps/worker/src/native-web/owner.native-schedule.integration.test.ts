@@ -503,6 +503,9 @@ it.skipIf(!cli).each([
     const handlerVersion = 'sealed-test-handler-v1';
     const memoryCallId = randomUUID();
     const steeredMemoryCallId = randomUUID();
+    const mixedMemoryCallId = randomUUID();
+    const afterScheduleCallId = randomUUID();
+    const publishedMemoryCalls: string[] = [];
     const memoryStarted = deferredPromptFact<NativeToolObservation>();
     const steeredMemory = deferredPromptFact<NativeToolObservation>();
     const commitMemory = deferredPromptFact<string>();
@@ -520,6 +523,8 @@ it.skipIf(!cli).each([
       cursor: number;
       observation: NonNullable<NativeToolObservation['human']>;
     }>();
+    const scheduleAttempt =
+      deferredPromptFact<Awaited<typeof selected.promise>>();
     const steered = deferredPromptFact<{
       current: NativeToolObservation['human'];
       original: Omit<NativeToolObservation['human'], 'kind'>;
@@ -540,14 +545,14 @@ it.skipIf(!cli).each([
         ) {
           if (
             request.url === '/v1/reference' &&
-            (ordinaryStreams === 0 || (fixtureMemory && ordinaryStreams === 1))
+            (ordinaryStreams === 0 || (fixtureMemory && ordinaryStreams <= 3))
           ) {
             const { sessionId, recipient } = JSON.parse(
               Buffer.concat(chunks).toString('utf8'),
             );
             if (ordinaryStreams === 0) firstRecipient = recipient;
             try {
-              await readAttempt(sessionId, ordinaryStreams === 1);
+              await readAttempt(sessionId, ordinaryStreams > 0);
             } catch (error) {
               if (ordinaryStreams === 0) selected.reject(error);
               else steered.reject(error);
@@ -676,9 +681,20 @@ it.skipIf(!cli).each([
         }
         if (kind === 'ordinary') ordinaryStreams++;
         else wires[kind].resolve();
-        const create = kind === 'ordinary' && ordinaryStreams === 1;
-        const rememberSteering =
-          fixtureMemory && kind === 'ordinary' && ordinaryStreams === 2;
+        // V3 only permits a write before other tools participate. Exercise
+        // the original and steered inputs separately, then attempt a mixed
+        // write alongside schedule_create and a later write in that turn.
+        const create =
+          kind === 'ordinary' && ordinaryStreams === (fixtureMemory ? 3 : 1);
+        const rememberId =
+          fixtureMemory && kind === 'ordinary'
+            ? [
+                memoryCallId,
+                steeredMemoryCallId,
+                undefined,
+                afterScheduleCallId,
+              ][ordinaryStreams - 1]
+            : undefined;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         response.end(
           [
@@ -694,11 +710,11 @@ it.skipIf(!cli).each([
                     after_seconds: 600,
                   }),
                 }
-              : rememberSteering
+              : rememberId
                 ? {
                     type: 'tool-call-delta',
                     index: 0,
-                    id: steeredMemoryCallId,
+                    id: rememberId,
                     name: 'mcp__allrice__memory_remember',
                     argumentsDelta: '{}',
                   }
@@ -712,7 +728,7 @@ it.skipIf(!cli).each([
                   index: i + 1,
                   id:
                     name === 'mcp__allrice__memory_remember'
-                      ? memoryCallId
+                      ? mixedMemoryCallId
                       : randomUUID(),
                   name,
                   argumentsDelta: '{}',
@@ -732,7 +748,7 @@ it.skipIf(!cli).each([
             {
               type: 'finish',
               reason: {
-                kind: create || rememberSteering ? 'tool-calls' : 'stop',
+                kind: create || rememberId ? 'tool-calls' : 'stop',
               },
             },
           ]
@@ -819,6 +835,7 @@ it.skipIf(!cli).each([
             },
             fixtureMemory
               ? async (fact, active) => {
+                  publishedMemoryCalls.push(fact.callId);
                   if (fact.callId === steeredMemoryCallId) {
                     steeredMemory.resolve(fact);
                     return 'committed-steered-fixture-call';
@@ -870,10 +887,22 @@ it.skipIf(!cli).each([
       if (afterSteer) {
         if (!attempt.observation.originalHuman)
           throw Error('Original adopted occurrence unavailable');
-        steered.resolve({
-          current: attempt.observation.human,
-          original: attempt.observation.originalHuman,
-        });
+        if (ordinaryStreams === 1)
+          steered.resolve({
+            current: attempt.observation.human,
+            original: attempt.observation.originalHuman,
+          });
+        else {
+          expect(attempt.observation.human).toEqual(
+            (await steered.promise).current,
+          );
+          if (ordinaryStreams === 2)
+            scheduleAttempt.resolve({
+              id: attempt.id,
+              cursor: attempt.cursor,
+              observation: attempt.observation.human,
+            });
+        }
         return;
       }
       selected.resolve({
@@ -1040,29 +1069,32 @@ it.skipIf(!cli).each([
       }
     }
     const tool = await checkWire(proofs.promise);
+    const schedule = fixtureMemory
+      ? await checkWire(scheduleAttempt.promise)
+      : nativeAttempt;
     const digest =
       'sha256:' +
       createHash('sha256')
         .update(JSON.stringify([humanText]))
         .digest('hex');
+    expect(nativeAttempt.observation).toMatchObject({
+      occurrence: {
+        sessionId,
+        scopeId: executionId,
+        requestId: nativeRequestId,
+        messageId: expect.any(String),
+        turn: 1,
+      },
+      digest,
+    });
     expect(tool).toMatchObject({
-      attemptId: nativeAttempt.id,
+      attemptId: schedule.id,
       callId: nativeCallId,
       name: 'schedule_create',
       dispatch: { kind: 'registry-result' },
-      human: {
-        occurrence: {
-          sessionId,
-          scopeId: executionId,
-          requestId: nativeRequestId,
-          messageId: expect.any(String),
-          turn: 1,
-        },
-        digest,
-      },
     });
-    expect(tool.human).toEqual(nativeAttempt.observation);
-    expect(tool.assistantSequence).toBeGreaterThan(nativeAttempt.cursor);
+    expect(tool.human).toEqual(schedule.observation);
+    expect(tool.assistantSequence).toBeGreaterThan(schedule.cursor);
     expect(tool.sequence).toBeGreaterThan(tool.assistantSequence);
     await checkWire(nextChange());
 
@@ -1106,6 +1138,8 @@ it.skipIf(!cli).each([
       expect(ordinaryStreams).toBeGreaterThanOrEqual(2);
     }
     if (fixtureMemory) {
+      expect(ordinaryStreams).toBe(5);
+      expect(publishedMemoryCalls).toEqual([memoryCallId, steeredMemoryCallId]);
       expect(await readFile(memoryMarker(), 'utf8')).toBe(
         'committed-private-fixture-call',
       );
@@ -1125,8 +1159,8 @@ it.skipIf(!cli).each([
     ]);
     expect(seen.find(({ callId }) => callId === handlerCallId)).toMatchObject({
       name: 'fixture_tool_evidence',
-      attemptId: nativeAttempt.id,
-      human: nativeAttempt.observation,
+      attemptId: schedule.id,
+      human: schedule.observation,
       dispatch: { kind: 'sealed-handler', version: handlerVersion },
     });
     expect(

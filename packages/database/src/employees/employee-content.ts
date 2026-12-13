@@ -1,3 +1,4 @@
+import { builtinModules } from '../builtin-modules.ts';
 import { randomUUID } from 'node:crypto';
 import {
   EmployeeContentMutationSchema,
@@ -1575,13 +1576,17 @@ export async function getEmployeeDetails(
     const instance = await getEmployeeInstance(context, instanceId, tx);
     const principal = await readContentPrincipal(context, tx);
     return EmployeeDetailsSchema.parse({
-      profile: await readDetailsProfile(
-        context,
-        target,
-        instance,
-        tx,
-        principal?.writable === true,
-      ),
+      profile: {
+        canManageMemory:
+          principal?.writable === true && builtinModules['employee-memory'],
+        ...(await readDetailsProfile(
+          context,
+          target,
+          instance,
+          tx,
+          principal?.writable === true,
+        )),
+      },
       content: await readEffectiveContent(context, target, instanceId, tx),
     });
   });

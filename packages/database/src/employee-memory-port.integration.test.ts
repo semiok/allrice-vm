@@ -224,18 +224,7 @@ suite('memory public management port: real transactions without a Run', () => {
               );
               response = new Response(null, { status: 204 });
             } else {
-              response = Response.json(
-                await port.confirm(
-                  f.context,
-                  {
-                    target,
-                    body: body as Parameters<
-                      EmployeeMemoryPort['confirm']
-                    >[1]['body'],
-                  },
-                  requestSignal(),
-                ),
-              );
+              throw new Error('Unexpected personal memory method');
             }
           }
         } catch (error) {
@@ -304,6 +293,24 @@ suite('memory public management port: real transactions without a Run', () => {
     });
     expect(JSON.stringify(audits)).not.toContain(saved.memory.summary);
     expect(JSON.stringify(audits)).not.toContain(saved.memory.details!);
+  });
+
+  it('rechecks access after a reference miss and never masks a denial at either gate', async () => {
+    const f = await setup();
+    const { port, requireCurrentAccess } = permitted();
+    const request = { ...query(f), reference: randomUUID() };
+    const check = () => port.checkReceipt(f.context, request, signal());
+    await expect(check()).resolves.toEqual({ status: 'unknown' });
+    expect(requireCurrentAccess).toHaveBeenCalledTimes(2);
+    const denied = new DataAccessError('authorization_denied');
+    requireCurrentAccess.mockRejectedValueOnce(denied);
+    await expect(check()).rejects.toBe(denied);
+    expect(requireCurrentAccess).toHaveBeenCalledTimes(3);
+    requireCurrentAccess
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(denied);
+    await expect(check()).rejects.toBe(denied);
+    expect(requireCurrentAccess).toHaveBeenCalledTimes(5);
   });
 
   it('refuses missing qualification, mixed selectors, revoked personal delivery and a revoked real login', async () => {
@@ -542,7 +549,7 @@ suite('memory public management port: real transactions without a Run', () => {
       state: 'active',
       revision: 1,
     });
-    expect(saved.counts).toEqual({ active: 1, pending: 0, maxActive: 100 });
+    expect(saved.counts).toEqual({ active: 1, pending: 0 });
     expect(
       requireCurrentAccess.mock.calls.every(
         ([, target]) => JSON.stringify(target) === JSON.stringify(query(f)),
@@ -584,7 +591,6 @@ suite('memory public management port: real transactions without a Run', () => {
     expect((await port.list(f.context, query(f), signal())).counts).toEqual({
       active: 0,
       pending: 0,
-      maxActive: 100,
     });
     const [stored] = await fixture.db`select m.revision,m.archived_at,
       (select count(*)::int from allrice_memory_revisions r where r.memory_id=m.id) revisions,
@@ -677,7 +683,6 @@ suite('memory public management port: real transactions without a Run', () => {
     expect((await port.list(f.context, query(f), signal())).counts).toEqual({
       active: 99,
       pending: 2,
-      maxActive: 100,
     });
     const commands = pending.map((row) => command(f, row));
     const results = await Promise.allSettled(
@@ -685,12 +690,7 @@ suite('memory public management port: real transactions without a Run', () => {
     );
     expect(
       results.filter((result) => result.status === 'fulfilled'),
-    ).toHaveLength(1);
-    expect(
-      results.find((result) => result.status === 'rejected'),
-    ).toMatchObject({
-      reason: { details: { reason: 'memory_limit_reached' } },
-    });
+    ).toHaveLength(2);
     const winner = results.findIndex((result) => result.status === 'fulfilled');
     const replay = await port.confirm(f.context, commands[winner]!, signal());
     expect(replay.memory).toMatchObject({
@@ -699,9 +699,8 @@ suite('memory public management port: real transactions without a Run', () => {
       revision: 2,
     });
     expect((await port.list(f.context, query(f), signal())).counts).toEqual({
-      active: 100,
-      pending: 1,
-      maxActive: 100,
+      active: 101,
+      pending: 0,
     });
   });
 
@@ -746,16 +745,16 @@ suite('memory public management port: real transactions without a Run', () => {
     expect(await snapshot(saved.memory.id)).toEqual(before);
   });
 
-  it.each(['create', 'edit', 'confirm', 'withdraw'] as const)(
+  it.each(['create', 'edit', 'draft edit', 'withdraw'] as const)(
     'retains the real client %s key and CAS through post-commit revocation, a later denial and recovery',
     async (action) => {
       const f = await setup(),
         { port: current } = permitted();
       let row: EmployeeMemoryRecord | null = null;
-      if (action === 'confirm') {
+      if (action === 'draft edit') {
         row = await seedPersonalMemoryPair(fixture.db, f.context, {
           ...query(f),
-          summary: '待确认周报偏好',
+          summary: '历史周报偏好草稿',
           details: '仅当前员工',
         });
       } else if (action !== 'create') {
@@ -787,11 +786,9 @@ suite('memory public management port: real transactions without a Run', () => {
         details: '限定为当前员工工作周报',
       };
       const invoke = () =>
-        action === 'confirm'
-          ? consumer.client.confirm(row!)
-          : action === 'withdraw'
-            ? consumer.client.remove(row!)
-            : consumer.client.save(pair, row);
+        action === 'withdraw'
+          ? consumer.client.remove(row!)
+          : consumer.client.save(pair, row);
       await expect(invoke()).rejects.toMatchObject({ definitive: false });
       expect(consumer.requests).toHaveLength(1); // No automatic retry.
       expect(consumer.writes.size).toBe(1);
@@ -815,7 +812,7 @@ suite('memory public management port: real transactions without a Run', () => {
       expect(consumer.writes.size).toBe(1); // Earlier unknown cannot be disproved.
       enabled = true;
       revoke = false;
-      if (action === 'edit' || action === 'confirm') {
+      if (action === 'edit' || action === 'draft edit') {
         row = (
           await current.detail(
             f.context,

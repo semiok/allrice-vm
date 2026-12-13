@@ -46,6 +46,16 @@ const summary: NativeSubagentSummary = {
 
 suite('workbench icon scale and workflow identity', () => {
   let browser: Browser, server: Server, origin: string;
+  it('names only current desktop dock modules in an empty pane', async () => {
+    const { desktopEmptyPane, moduleLabels } =
+      await import('./workbench-modules');
+    expect(Object.keys(moduleLabels)).toEqual([
+      'files',
+      'materials',
+      'workflow',
+    ]);
+    expect(desktopEmptyPane).toBe('打开交付成果、企业资料或能力');
+  });
   const feed = new NativeSubagentFixtureFeed();
   beforeAll(async () => {
     const require = createRequire(import.meta.url);
@@ -241,7 +251,7 @@ suite('workbench icon scale and workflow identity', () => {
         expect.soft(await focusState(agents)).toMatchObject({ ring: false });
         await page.getByRole('heading', { level: 1 }).click();
         const entries = page.getByLabel('工作台入口');
-        for (const name of ['交付成果，33 项新增', '记忆，1 项新增', '能力']) {
+        for (const name of ['交付成果，33 项新增', '企业资料', '能力']) {
           const button = entries.getByRole('button', { name, exact: true });
           await button.click();
           await page.keyboard.press('Tab');
@@ -330,7 +340,7 @@ suite('workbench icon scale and workflow identity', () => {
           const buttons = [
             agents,
             entries.getByRole('button', { name: '交付成果，33 项新增' }),
-            entries.getByRole('button', { name: '记忆，1 项新增' }),
+            entries.getByRole('button', { name: '企业资料' }),
             entries.getByRole('button', { name: '能力', exact: true }),
           ];
           const measured = [];

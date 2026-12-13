@@ -23,9 +23,9 @@ import {
 } from './employee-panels-causal-network';
 import { compareSidebarPixels } from './sidebar-pixels';
 import {
-  captureApprovedMemoryToolbarReference,
   classifyPanelsOriginEffect,
   comparePanelsOriginContent,
+  matchesTranslatedSvgEdges,
   cropPanelsOriginFrame,
   type CapturedPanelPngs,
 } from './employee-panels-reference-origin';
@@ -49,8 +49,8 @@ const expectedPngs = labels
     ['frame', 'element', 'panel-window'].map((kind) => `${label}-${kind}.png`),
   )
   .sort();
-const memory = (page: Page) =>
-  page.locator('section[aria-label="Rice · 记忆"]').filter({ visible: true });
+const workflow = (page: Page) =>
+  page.locator('section[aria-label="Rice · 能力"]').filter({ visible: true });
 const snapshot = (page: Page) =>
   page.evaluate(() => window.__allricePanelsCausalDom!.snapshot());
 const settle = (page: Page) =>
@@ -87,7 +87,7 @@ async function referenceHost(page: Page, width: number, height: number) {
   return page.evaluateHandle(
     ({ width, height, nonce }) => {
       const app = document.getElementById('root'),
-        panel = document.querySelector('section[aria-label="Rice · 记忆"]');
+        panel = document.querySelector('section[aria-label="Rice · 能力"]');
       if (
         !app ||
         app.parentNode !== document.body ||
@@ -275,16 +275,6 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
       fullFramePanelWindow: compareSidebarPixels(a.window, b.window),
       fullFrame: compareSidebarPixels(a.frame, b.frame),
     });
-    const compareWithReference = (
-      native: CapturedPanelPngs,
-      reference: Awaited<ReturnType<typeof capture>>,
-    ) => {
-      if (!reference.employeeAvatarReference)
-        throw Error(
-          'Missing reference capture with the approved avatar colors',
-        );
-      return compare(native, reference.employeeAvatarReference);
-    };
     const unchanged = (
       a: Awaited<ReturnType<typeof capture>>,
       b: Awaited<ReturnType<typeof capture>>,
@@ -325,19 +315,10 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
       });
       const window = cropPanelsOriginFrame(frame, value.root);
       await writeFile(join(out, label + '-panel-window.png'), window);
-      const element = await memory(page).screenshot({
+      const element = await workflow(page).screenshot({
         path: join(out, label + '-element.png'),
         animations: 'disabled',
       });
-      const approvedToolbar =
-        page === reference && label !== 'reference-restored'
-          ? await captureApprovedMemoryToolbarReference(
-              page,
-              memory(page),
-              snapshot,
-              join(out, 't6-memory-reference', label),
-            )
-          : null;
       const after = await snapshot(page);
       await save(label + '.json', {
         beforeCapture: value,
@@ -362,8 +343,6 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         frame,
         window,
         element,
-        employeeAvatarReference: approvedToolbar?.pngs,
-        approvedToolbarReference: approvedToolbar?.value,
       };
     }
     try {
@@ -439,14 +418,15 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
           window.__allricePanelsIntegration?.evidence().nativeInputReady ===
           true,
       );
-      await native.evaluate(() =>
-        window.__allricePanelsIntegration!.setTheme('light'),
-      );
+      await native.evaluate(() => {
+        window.__allricePanelsIntegration!.setTheme('light');
+        window.__allricePanelsIntegration!.setState('denied');
+      });
       await native
         .locator('[aria-label="工作台入口"]')
-        .getByRole('button', { name: /^记忆(?:，|$)/ })
+        .getByRole('button', { name: /^能力(?:，|$)/ })
         .click();
-      await memory(native).waitFor({ state: 'visible' });
+      await workflow(native).waitFor({ state: 'visible' });
       // Let the actual composer leave its initial model-catalog loading state
       // before taking the full-document control image.
       await native.getByText('请选择模型', { exact: true }).waitFor();
@@ -469,8 +449,8 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         causalReplayOrigin +
         '/?' +
         new URLSearchParams({
-          kind: 'experience',
-          state: 'list',
+          kind: 'workflow',
+          state: 'denied',
           theme: 'light',
           paneWidth: String(start.value.root.width),
           paneHeight: String(start.value.root.height),
@@ -491,7 +471,9 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         };
         journal.record('reference', 'route-entry', receipt);
         if (receipt.url !== replay.navigationUrl || receipt.method !== 'GET')
-          throw Error('Unprovided reference resource');
+          throw Error(
+            'Unprovided reference resource: ' + route.request().url(),
+          );
         journal.record('reference', 'route-fulfill-issued', {
           ...receipt,
           status: 200,
@@ -518,7 +500,7 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
           }),
         ),
       ]);
-      await memory(reference).waitFor({ state: 'visible' });
+      await workflow(reference).waitFor({ state: 'visible' });
       await reference.mouse.move(720, 0);
       await reference.evaluate(async () => {
         if (document.activeElement instanceof HTMLElement)
@@ -623,20 +605,15 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
           nativeValue,
           current.value,
         );
-        const approvedToolbarReference = current.approvedToolbarReference;
-        if (!approvedToolbarReference)
-          throw Error(
-            'Missing reference snapshot for the approved memory toolbar',
-          );
-        const differences = comparePanelsOriginContent(
-          nativeValue,
-          approvedToolbarReference,
+        const differences = rawDifferences.filter(
+          (entry) =>
+            entry.field !== 'local-rect' ||
+            !matchesTranslatedSvgEdges(nativeValue, current.value, entry.node),
         );
         await save(label + '-content.json', {
           native: nativeValue,
           reference: current.value,
           rawDifferences,
-          approvedToolbarReference,
           differences,
           knownRawCornerTokenDifferences: rawDifferences.filter((entry) =>
             entry.field.endsWith('.--dsw-corner-shape'),
@@ -681,12 +658,11 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         unchanged(zero, returned!, 'reference return'),
       );
       await save('comparisons.json', {
-        before: compareWithReference(start, original),
-        atZero: compareWithReference(start, zero),
-        aligned: compareWithReference(start, aligned!),
-        returned: compareWithReference(start, returned!),
-        referenceCaptures: 't6-memory-reference/',
-        note: 'Cross-side comparisons use the approved memory toolbar layout and avatar paint. Each panel window is a lossless crop of its respective full frame. The original captures remain separate.',
+        before: compare(start, original),
+        atZero: compare(start, zero),
+        aligned: compare(start, aligned!),
+        returned: compare(start, returned!),
+        note: 'Each panel window is a lossless crop of its respective full frame. The original captures remain separate.',
       });
       valid = true;
     } catch (error) {
@@ -819,17 +795,15 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         valid = false;
         failures.push(Error('Exact reverse-origin PNG inventory differs'));
       }
-      const zeroReference = zero?.employeeAvatarReference;
-      const returnedReference = returned?.employeeAvatarReference;
-      const alignedPixels =
-        start && aligned ? compareWithReference(start, aligned) : null;
+      const zeroReference = zero;
+      const returnedReference = returned;
+      const alignedPixels = start && aligned ? compare(start, aligned) : null;
       const originEffect = classifyPanelsOriginEffect(
         valid,
         {
-          atZero: start && zero ? compareWithReference(start, zero) : null,
+          atZero: start && zero ? compare(start, zero) : null,
           aligned: alignedPixels,
-          returned:
-            start && returned ? compareWithReference(start, returned) : null,
+          returned: start && returned ? compare(start, returned) : null,
         },
         {
           formalElement:
@@ -851,7 +825,7 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
         supportsReferenceOrigin: originEffect.supportsReferenceOrigin,
         originEffect,
         measuredScope:
-          'One 1440/light/list/experience panel; existing discrete sampling validity only. No whole-domain visibility, other79 pairs or product fix is proved.',
+          'One 1440/light/denied/workflow panel; existing discrete sampling validity only. No whole-domain visibility, other79 pairs or product fix is proved.',
         referenceViewport: {
           appliedStyle: viewportControl ? viewportControlStyle : null,
           evidence: archived ? viewportEvidence : null,
@@ -877,11 +851,11 @@ suite('diagnostic-only reverse reference origin; no acceptance claim', () => {
       );
     expect(valid).toBe(true);
     expect(
-      compareWithReference(start!, aligned!).formalElement.changedPixels,
+      compare(start!, aligned!).formalElement.changedPixels,
       'same-origin formal element pixels',
     ).toBe(0);
     expect(
-      compareWithReference(start!, aligned!).fullFramePanelWindow.changedPixels,
+      compare(start!, aligned!).fullFramePanelWindow.changedPixels,
       'same-origin saved full-frame panel pixels',
     ).toBe(0);
   }, 180_000);

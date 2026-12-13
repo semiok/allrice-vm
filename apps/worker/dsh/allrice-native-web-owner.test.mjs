@@ -1424,7 +1424,8 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
             .digest('hex'),
       };
       expect(
-        f.observe.attest(f.agent.session, attemptId, 4, 1, human).proofState,
+        f.observe.attest(f.agent.session, attemptId, 4, 1, human, memory)
+          .proofState,
       ).toBe('adopted');
       const faked = { id: 'short-circuit', name: tool.name, type: 'tool-call' };
       const actual = { id: 'real-body', name: tool.name, type: 'tool-call' };
@@ -1543,7 +1544,10 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
           return result;
         });
         for (let i = 0; i < 3; i++) await f.next(reader);
-        const good = { outcome: 'result', text: '{"state":"pending"}' };
+        const good = {
+          outcome: 'result',
+          text: '{"status":"applied","current":true}',
+        };
         await expect(
           invokeNative(oversized, {
             summary: '合法标题',
@@ -1574,10 +1578,12 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
           value: good.text,
         });
         const lost = invokeNative(uncertain);
+        const originalRef = randomUUID();
+        const hostUnknown = `Memory outcome is unknown. Do not retry. Check current entries in 员工记忆. Keep the original operation with reference ${originalRef}.`;
         if (staleWrite) {
           await reply(
             uncertain,
-            { outcome: 'unknown', text: 'Unconfirmed' },
+            { outcome: 'unknown', text: hostUnknown },
             () => {
               registry.delete(tool.name);
             },
@@ -1585,7 +1591,9 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
         } else await reply(uncertain, null);
         const unknown = {
           isError: false,
-          value: expect.stringContaining('Do not retry.'),
+          value: staleWrite
+            ? hostUnknown
+            : expect.stringContaining('Do not retry.'),
         };
         expect(await lost).toMatchObject(staleWrite ? unavailable : unknown);
         registry.set(tool.name, tool);

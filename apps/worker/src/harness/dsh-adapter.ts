@@ -1041,6 +1041,10 @@ export class DshHarnessAdapter implements HarnessAdapter {
             : undefined,
           onTimingPoint: (point) => timing.mark(point),
           prompt,
+          memoryPrompt:
+            callIndex === 0 &&
+            !!input.currentUserRequest &&
+            input.currentUserRequest === input.kernel.userRequest,
           personalScenePrompt:
             callIndex === 0 ? personalScenePrompt : undefined,
           bootstrapReceipt: callIndex === 0 ? bootstrapReceipt : undefined,
@@ -1749,6 +1753,7 @@ export class DshHarnessAdapter implements HarnessAdapter {
     onTimingPoint(point: DshRunTimingPoint): void;
     sessionReferences?: SessionReferenceSnapshot[];
     bootstrapReceipt?: BootstrapReceipt;
+    memoryPrompt?: boolean;
     personalScenePrompt?: PersonalScenePromptPart[];
     runtime: DshRuntime;
     prompt: string;
@@ -2490,6 +2495,7 @@ export class DshHarnessAdapter implements HarnessAdapter {
                 input.sessionReferences,
                 input.bootstrapReceipt,
                 input.personalScenePrompt,
+                input.memoryPrompt,
               )
       ).catch(async (error: unknown) => {
         await eventChain;

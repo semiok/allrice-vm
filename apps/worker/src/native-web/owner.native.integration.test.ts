@@ -1473,6 +1473,10 @@ it.skipIf(!cli)(
     const { skillName } = accountBrandMediaDescriptor;
     const grant = 'sha256:' + 'a'.repeat(64);
     const marker = 'synthetic-owned-brand-topic';
+    const publicQuery = 'synthetic-public-search';
+    const topic = { id: randomUUID(), revision: 1 };
+    const history = [{ kind: 'topic', ...topic }];
+    const revalidated = vi.fn();
     const guideTitle = '品牌自媒体使用说明';
     const answer = deferred();
     const ready = deferred<Awaited<ReturnType<typeof setupNativeWebFixture>>>();
@@ -1493,7 +1497,7 @@ it.skipIf(!cli)(
         if (request.url === '/v1/web/search') {
           expect(request.headers.authorization).toBe('Bearer ' + capability);
           const wanted = await readGuestSearch(request, signal);
-          expect(wanted.query).toBe(marker);
+          expect(wanted.query).toBe(publicQuery);
           const f = await ready.promise;
           const watch = await f.owner.observeNativeSearchCallFor(
             f.context,
@@ -1530,6 +1534,12 @@ it.skipIf(!cli)(
           }
           expect(body.command).toBe('brand-media');
           expect(enabled).toBe(true);
+          if ('history' in body.args.read.input) {
+            expect(body.args.read).toEqual({ grant, input: { history } });
+            revalidated();
+            json({ result: history });
+            return;
+          }
           expect(body.args.read).toMatchObject({
             grant,
             input: { view: 'topics' },
@@ -1538,7 +1548,7 @@ it.skipIf(!cli)(
           json({
             result: {
               view: 'topics',
-              items: [{ title: marker }],
+              items: [{ ...topic, title: marker }],
               nextCursor: null,
             },
           });
@@ -1607,11 +1617,13 @@ it.skipIf(!cli)(
             grants.mock.calls.length +
             ' grant reads',
         ).toBe(enabled ? grant : undefined);
-        expect(body.tools).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({ name: 'web_search' }),
-          ]),
-        );
+        // Managed search is admitted after loading the guide, before any
+        // protected record. A live topic source closes the transfer boundary.
+        const searchTool = expect.arrayContaining([
+          expect.objectContaining({ name: 'web_search' }),
+        ]);
+        if (enabled && step >= 4) expect(body.tools).not.toEqual(searchTool);
+        else expect(body.tools).toEqual(searchTool);
         const vocationalTool = expect.objectContaining({
           name: vocational.name,
         });
@@ -1640,7 +1652,8 @@ it.skipIf(!cli)(
             ]),
           );
           if (step === 2) expect(projected).toContain(guideTitle);
-          if (step === 3) expect(projected).toContain(marker);
+          if (step <= 3) expect(projected).not.toContain(marker);
+          if (step === 4) expect(projected).toContain(marker);
         } else {
           expect(projected).not.toContain(wire);
           expect(projected).not.toContain(marker);
@@ -1648,7 +1661,9 @@ it.skipIf(!cli)(
           expect(projected).not.toContain('allrice:brand-media');
           expect(skills).not.toContain(skillName);
         }
-        if (step === 5) expect(projected).toContain(forbiddenCallId);
+        // The rejected call stays in the native transcript. Its arguments
+        // carry protected data and must not be replayed to the model.
+        if (step === 5) expect(projected).not.toContain(forbiddenCallId);
         const tool = step <= 4;
         const chunk = tool
           ? {
@@ -1659,17 +1674,17 @@ it.skipIf(!cli)(
                 step === 1
                   ? 'skill'
                   : step === 2
-                    ? wire
+                    ? 'web_search'
                     : step === 3
-                      ? 'web_search'
+                      ? wire
                       : vocational.name,
               argumentsDelta:
                 step === 1
                   ? JSON.stringify({ name: skillName })
                   : step === 2
-                    ? '{"view":"topics"}'
+                    ? JSON.stringify({ queries: [publicQuery] })
                     : step === 3
-                      ? JSON.stringify({ queries: [marker] })
+                      ? '{"view":"topics"}'
                       : JSON.stringify({ query: marker }),
             }
           : { type: 'text-delta', index: 0, text: 'Fixture reply.' };
@@ -1761,6 +1776,14 @@ it.skipIf(!cli)(
     }
     await prompt('看看品牌自媒体选题。');
     expect(step).toBe(5);
+    expect(await f.toolOutcomes()).toContainEqual(
+      expect.objectContaining({
+        sessionId,
+        callId: forbiddenCallId,
+        isError: true,
+      }),
+    );
+    expect(revalidated).toHaveBeenCalled();
     expect(reads).toHaveBeenCalledOnce();
     expect(searches).toHaveBeenCalledOnce();
     expect(vocationalDispatch).not.toHaveBeenCalled();
@@ -2194,23 +2217,33 @@ it.skipIf(!cli)(
   },
 );
 
-it.skipIf(!cli)(
-  'runs the sealed account memory tool after the prompt ACK and fences it to the exact native occurrence',
+it.skipIf(!cli).each([false, true])(
+  'runs the sealed account memory tool after the prompt ACK and fences it to the exact native occurrence (file reference: %s)',
   { tags: [tag], timeout: 45000 },
-  async () => {
+  async (fileReference) => {
     const signal = AbortSignal.timeout(35000);
     const source = deferred<{
       f: Awaited<ReturnType<typeof setup>>;
       sessionId: string;
     }>();
     const ack = deferred();
-    const used = deferred();
+    let writes = 0;
     const outcome = deferred();
     const attempts = new Map<string, number>();
     const capability = 'm'.repeat(43);
+    const memoryCallId = randomUUID();
     const route = { provider: 'openai-codex', model: 'account-memory-fixture' };
-    const candidate = { summary: '周报先写结论', details: '按用户原话保存' };
-    const result = '候选记忆已记录，等待用户确认';
+    const candidate = {
+      action: 'remember',
+      memoryClass: 'work_note',
+      summary: '周报先写结论',
+      details: '按用户原话保存',
+    };
+    const result = JSON.stringify({
+      status: 'applied',
+      operationKey: randomUUID(),
+      current: true,
+    });
     let count = 0;
     const server = createServer((request, response) => {
       void (async () => {
@@ -2240,8 +2273,8 @@ it.skipIf(!cli)(
             expect(native?.observation).toMatchObject({
               proofState: 'adopted',
               memoryToolVersions: {
-                memory_read: 'allrice-native-employee-memory-v1',
-                memory_remember: 'allrice-native-employee-memory-v1',
+                memory_read: 'allrice-native-employee-memory-v3',
+                memory_remember: 'allrice-native-employee-memory-v3',
               },
             });
             expect(native?.recipient).toBe(body.recipient);
@@ -2273,7 +2306,7 @@ it.skipIf(!cli)(
                   expect(fact.name).toBe('mcp__allrice__memory_remember');
                   expect(fact.human.occurrence).toEqual(occurrence);
                   expect(argumentsFromTool?.value).toMatchObject(candidate);
-                  used.resolve();
+                  writes++;
                   return { outcome: 'result', text: result };
                 },
               );
@@ -2289,7 +2322,11 @@ it.skipIf(!cli)(
           String(request.headers['x-allrice-model-call-reference']),
         );
         if (attempt === 2) {
-          expect(JSON.stringify(body)).toContain(result);
+          expect(JSON.stringify(body)).toContain(
+            fileReference
+              ? '仅可使用当前唯一已采用的真人纯文本'
+              : JSON.stringify(result),
+          );
           outcome.resolve();
         }
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
@@ -2299,7 +2336,7 @@ it.skipIf(!cli)(
               ? {
                   type: 'tool-call-delta',
                   index: 0,
-                  id: randomUUID(),
+                  id: memoryCallId,
                   name: 'mcp__allrice__memory_remember',
                   argumentsDelta: JSON.stringify(candidate),
                 }
@@ -2361,11 +2398,7 @@ it.skipIf(!cli)(
       true,
     );
     await observer.ready;
-    const completed = Promise.all([
-      used.promise,
-      outcome.promise,
-      observer.settled,
-    ]);
+    const completed = Promise.all([outcome.promise, observer.settled]);
     void completed.catch(() => {});
     expect(
       await scope.invoke(
@@ -2380,7 +2413,14 @@ it.skipIf(!cli)(
                 sessionId,
                 requestId,
                 mode: 'queue',
-                content: [{ type: 'text', text: '记住，以后周报先写结论。' }],
+                content: [
+                  {
+                    type: 'text',
+                    text: fileReference
+                      ? '记住，[allrice-file:v1:file]'
+                      : '记住，以后周报先写结论。',
+                  },
+                ],
               },
             }),
         },
@@ -2392,8 +2432,16 @@ it.skipIf(!cli)(
     ack.resolve();
     await expect(waitForPromptFact(completed, signal)).resolves.toEqual([
       undefined,
-      undefined,
       'ended',
+    ]);
+    expect(writes).toBe(fileReference ? 0 : 1);
+    expect(await f.toolOutcomes()).toEqual([
+      {
+        sessionId,
+        callId: memoryCallId,
+        isError: fileReference,
+        ...(fileReference && { code: 'MEMORY_SOURCE_DENIED' }),
+      },
     ]);
   },
 );

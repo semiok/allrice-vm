@@ -607,7 +607,7 @@ function eventsFor(runId: string): ChatFlowEventEnvelope[] {
     });
     add('assistant.text.completed', {
       replyId: 'answer',
-      text: '这次记忆请求已处理。',
+      text: '周报已按要求整理。',
     });
     return events;
   }
@@ -833,7 +833,7 @@ function Fixture() {
               runId: run,
               content: {
                 text: memoryScenario
-                  ? '这次记忆请求已处理。'
+                  ? '周报已按要求整理。'
                   : '最后结论保留在这里。',
               },
             },

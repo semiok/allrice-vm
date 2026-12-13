@@ -35,6 +35,7 @@ function useAdminMemoryRead<T>(
   path: string,
   schema: { parse(value: unknown): T },
   onAccessLost: () => void,
+  onStaleCursor?: () => void,
 ) {
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<{
@@ -56,6 +57,8 @@ function useAdminMemoryRead<T>(
         });
         if ([401, 403, 404].includes(response.status))
           throw new MemoryAccessLost();
+        if (controller.signal.aborted) return;
+        if (response.status === 409 && onStaleCursor) return onStaleCursor();
         if (!response.ok) throw Error(memoryReadFailed);
         const data = schema.parse(await response.json());
         if (!controller.signal.aborted) setResult({ path, data });
@@ -71,7 +74,7 @@ function useAdminMemoryRead<T>(
       }
     })();
     return () => controller.abort();
-  }, [path, schema, attempt, onAccessLost]);
+  }, [path, schema, attempt, onAccessLost, onStaleCursor]);
   return {
     data: result?.path === path ? result.data : undefined,
     error: result?.path === path ? result.error : undefined,
@@ -124,12 +127,27 @@ function ReadableMemories(
     ownerId: props.ownerId,
     instanceId: props.instanceId,
   });
+  const [cursor, setCursor] = useState('');
+  const resetPage = useCallback(() => {
+    setSelected(null);
+    setCursor('');
+  }, []);
   const { data, error, refresh } = useAdminMemoryRead(
-    `${base}?${params}`,
+    `${base}?${params}${cursor}`,
     EmployeeMemoryListSchema,
     props.onAccessLost,
+    cursor ? resetPage : undefined,
   );
-  const validData = data?.instanceId === props.instanceId ? data : undefined;
+  const visible = (state: 'active' | 'pending') =>
+    !cursor || cursor.includes(state + 'Cursor=');
+  const validData =
+    data?.instanceId === props.instanceId
+      ? {
+          ...data,
+          nextActiveCursor: visible('active') ? data.nextActiveCursor : null,
+          nextPendingCursor: visible('pending') ? data.nextPendingCursor : null,
+        }
+      : undefined;
   const readError =
     error || (data && !validData ? memoryReadFailed : undefined);
   return (
@@ -139,23 +157,29 @@ function ReadableMemories(
           {readError} <AdminButton onClick={refresh}>重新读取</AdminButton>
         </p>
       )}
+      {cursor && (
+        <AdminButton onClick={() => setCursor('')}>返回首页</AdminButton>
+      )}
       {!data && !readError && <p role="status">正在读取记忆…</p>}
       {validData && (
         <>
-          {(['pending', 'active'] as const).map((state) => (
+          {(['pending', 'active'] as const).filter(visible).map((state) => (
             <section
               key={state}
-              aria-label={state === 'active' ? '生效中' : '待确认'}
+              aria-label={state === 'active' ? '员工记忆' : '历史草稿'}
             >
               <h4>
                 {state === 'active'
-                  ? `生效中 ${validData.counts.active} / 100`
-                  : `待确认 ${validData.counts.pending}`}
+                  ? `员工记忆 ${validData.counts.active}`
+                  : `历史草稿 ${validData.counts.pending}`}
               </h4>
               {validData[state].map((memory) => (
                 <article className={css.card} key={memory.id}>
                   <p className={css.content}>{memory.summary}</p>
                   <small>
+                    {state === 'active' &&
+                      memory.resident === false &&
+                      '已收起 · '}
                     更新于 {new Date(memory.updatedAt).toLocaleString()}
                   </small>{' '}
                   <AdminButton onClick={() => setSelected(memory)}>
@@ -165,6 +189,26 @@ function ReadableMemories(
               ))}
             </section>
           ))}
+          {(validData.nextActiveCursor || validData.nextPendingCursor) && (
+            <AdminButton
+              onClick={() =>
+                setCursor(
+                  '&' +
+                    new URLSearchParams({
+                      pageVersion: validData.pageVersion,
+                      ...(validData.nextActiveCursor && {
+                        activeCursor: validData.nextActiveCursor,
+                      }),
+                      ...(validData.nextPendingCursor && {
+                        pendingCursor: validData.nextPendingCursor,
+                      }),
+                    }),
+                )
+              }
+            >
+              下一页
+            </AdminButton>
+          )}
           {!validData.counts.active && !validData.counts.pending && (
             <p>还没有记忆</p>
           )}
@@ -226,7 +270,7 @@ function AdminMemoryDetail(props: {
       {!data && !readError && <p role="status">正在读取记忆…</p>}
       {validData && (
         <>
-          <p>{validData.memory.state === 'active' ? '生效中' : '待确认'}</p>
+          <p>{validData.memory.state === 'active' ? '员工记忆' : '历史草稿'}</p>
           <p className={css.content}>
             {validData.memory.details ?? '没有详细说明'}
           </p>

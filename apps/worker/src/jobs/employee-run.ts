@@ -3,6 +3,7 @@ import { isBoundedReferenceToolName } from '@allrice/contracts';
 import { createRunDeliveryPort } from '../final-delivery/run-delivery.js';
 import { admitsRootNativeFileRead } from '../native-file-read-admission.js';
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { createJobNativeBinding } from '../harness/native-session-binding.js';
 import { documentDeliveryGuard } from './document-delivery.js';
 import { admitEmployeeDocuments } from './employee-document-admission.js';
@@ -1429,6 +1430,7 @@ export async function executeEmployeeRun({
         estimatedInputTokens,
       });
     }
+    const pendingSteers = new Map<string, EventTarget>();
     let steerPolling = true;
     let steerLoop: Promise<void> | undefined;
     const controlFailure = new AbortController();
@@ -1805,8 +1807,25 @@ export async function executeEmployeeRun({
         onToolCall:
           tools.length > 0
             ? (call, options) =>
-                delivery.execute(call, () =>
-                  taskTool
+                delivery.execute(call, async () => {
+                  // Join only this Run's exact input before opening a Broker
+                  // transaction. PG still requires the committed adoption.
+                  if (
+                    call.name === 'workspace.memory.remember' &&
+                    call.memoryAdoption?.inputId
+                  ) {
+                    const pending = pendingSteers.get(
+                      call.memoryAdoption.inputId,
+                    );
+                    if (pending) {
+                      const active = options?.signal
+                        ? AbortSignal.any([nativeSignal, options.signal])
+                        : nativeSignal;
+                      await once(pending, 'settled', { signal: active });
+                      active.throwIfAborted();
+                    }
+                  }
+                  return taskTool
                     ? taskTool(call)
                     : executeRiceTool({
                         nativeSkills: resolved.nativeSkills,
@@ -1898,8 +1917,8 @@ export async function executeEmployeeRun({
                           ? AbortSignal.any([signal, options.signal])
                           : signal,
                         call,
-                      }),
-                )
+                      });
+                })
             : undefined,
         threadId: runtime.threadId,
         nativeBinding,
@@ -1925,6 +1944,11 @@ export async function executeEmployeeRun({
           if (steerLoop || (independentDelivery && !steerPolling)) return;
           const generation = runtime.generation;
           steerLoop = pollEmployeeConversationSteers({
+            pendingSteers: tools.some(
+              (tool) => tool.name === 'workspace.memory.remember',
+            )
+              ? pendingSteers
+              : undefined,
             ownership,
             generation: runtime.generation,
             threadId,
@@ -1956,6 +1980,10 @@ export async function executeEmployeeRun({
                       revoke: (error) => controlFailure.abort(error),
                     })
                 : undefined,
+          }).finally(() => {
+            for (const pending of pendingSteers.values())
+              pending.dispatchEvent(new Event('settled'));
+            pendingSteers.clear();
           });
           void steerLoop.catch(() => {}); // The existing finally reports it.
         },

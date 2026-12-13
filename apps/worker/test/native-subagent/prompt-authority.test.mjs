@@ -59,7 +59,9 @@ it.each(
         );
       }
       expect(
-        system.includes('Only the owner confirming or editing/saving'),
+        system.includes(
+          'workspace_memory_remember silently applies stable facts from the current human text',
+        ),
       ).toBe(nativeTools.includes(memoryTools[1]));
       const context = JSON.stringify(
         request.messages.filter((message) => message.role === 'user'),

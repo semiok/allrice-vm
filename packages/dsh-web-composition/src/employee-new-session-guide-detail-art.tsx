@@ -104,60 +104,6 @@ function MaterialsDrawing() {
   );
 }
 
-function MemoryDrawing() {
-  return (
-    <>
-      <path className={css.previewGround} d="M43 109h177m-161 8h107m15 0h20" />
-      <path
-        className={css.previewDetail}
-        d="M60 56h11m-6-5v10m128 2h13m-6-6v12"
-      />
-      <path
-        className={css.previewShade}
-        d="m68 53 51-14 12 8 49-7 9 53-54 11-13-7-43 8z"
-      />
-      <g
-        data-guide-part=""
-        className={[css.previewPart, css.memoryPages].join(' ')}
-      >
-        <path
-          className={css.previewPaper}
-          d="m68 49 48-14 15 9 47-9 8 53-50 10-15-8-42 9z"
-        />
-        <path d="m131 44 5 54m-58-1 44-10m14 8 47-9" />
-        <path
-          className={css.previewDetail}
-          d="m81 56 24-7m-22 15 27-8m-25 16 23-7m-21 15 18-6m39-25 23-5m-22 13 23-5m-21 13 20-4"
-        />
-      </g>
-      <g
-        data-guide-part=""
-        className={[css.previewPart, css.memoryBookmark].join(' ')}
-      >
-        <path
-          className={css.previewShade}
-          d="m153 39-2-19 16-2 4 36-10-5-6 8z"
-        />
-        <path d="m156 26 7-1" />
-      </g>
-      <g
-        data-guide-part=""
-        className={[
-          css.previewPart,
-          css.previewAppear,
-          css.memorySparkles,
-        ].join(' ')}
-      >
-        <path d="M119 21q1 7 7 8-6 1-7 7-1-6-7-7 6-1 7-8zM196 24v15m-7-7h15" />
-      </g>
-      <path
-        className={[css.previewDetail, css.previewTrace].join(' ')}
-        d="M49 84q-13-38 27-51m108 0q23 5 29 37"
-      />
-    </>
-  );
-}
-
 function SkillsDrawing() {
   return (
     <>
@@ -437,7 +383,6 @@ function TeamDrawing() {
 const drawings = {
   files: DeliveryDrawing,
   materials: MaterialsDrawing,
-  experience: MemoryDrawing,
   skills: SkillsDrawing,
   schedules: ScheduleDrawing,
   brand: BrandDrawing,

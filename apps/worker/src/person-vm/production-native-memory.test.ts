@@ -20,13 +20,9 @@ const target = {
 };
 const signal = new AbortController().signal;
 const receipt = {
-  id: 'candidate',
-  revision: 1,
-  pairDigest: 'digest',
-  summary: '保留本轮偏好',
-  memoryClass: 'work_note',
-  state: 'pending',
-  requiresConfirmation: true,
+  operationKey: 'key',
+  status: 'applied',
+  current: true,
 } as const;
 
 it('returns correctable Unicode bounds before invoking the native memory writer', async () => {
@@ -42,7 +38,7 @@ it('returns correctable Unicode bounds before invoking the native memory writer'
       signal,
     );
   const schema = productionNativeMemoryToolDefinitions()[1]?.parameters;
-  expect(schema).toMatchObject({
+  expect((schema as { anyOf?: unknown[] }).anyOf?.[0]).toMatchObject({
     properties: {
       summary: {
         anyOf: [
@@ -56,14 +52,22 @@ it('returns correctable Unicode bounds before invoking the native memory writer'
     },
   });
   expect(
-    await call({ summary: '😀'.repeat(41), details: '😀'.repeat(2_001) }),
+    await call({
+      action: 'remember',
+      summary: '😀'.repeat(41),
+      details: '😀'.repeat(2_001),
+    }),
   ).toMatchObject({
     outcome: 'rejected',
     code: 'TOOL_INPUT_INVALID',
     text: expect.stringMatching(/summary.*40.*details.*2000/u),
   });
   expect(remember).not.toHaveBeenCalled();
-  const corrected = { summary: '😀'.repeat(40), details: '😀'.repeat(2_000) };
+  const corrected = {
+    action: 'remember',
+    summary: '😀'.repeat(40),
+    details: '😀'.repeat(2_000),
+  };
   expect(
     await call({ ...corrected, summary: ' ' + corrected.summary + '\n' }),
   ).toEqual({
@@ -104,12 +108,12 @@ it('delivers authorized ordinal and budget corrections while keeping authorizati
       { number },
       signal,
     );
-  expect(await read(101)).toMatchObject({
+  expect(await read(0)).toMatchObject({
     outcome: 'rejected',
-    text: expect.stringContaining('1–100'),
+    text: expect.stringContaining('正整数'),
   });
   expect(readOrdinal).not.toHaveBeenCalled();
-  expect(await read(2)).toMatchObject({
+  expect(await read(101)).toMatchObject({
     outcome: 'rejected',
     code: 'MEMORY_CONTEXT_ORDINAL_OUTSIDE_INDEX',
   });
