@@ -75,7 +75,7 @@ it('checks both database splits against the complete test inventory', () => {
     ],
     additions: {
       db: [
-        'packages/database/src/native-schedule-monthly.integration.test.ts',
+        'apps/worker/src/native-web/account-subagent.integration.test.ts',
         'apps/worker/src/native-web/employee-task-queue.integration.test.ts',
         'packages/database/src/new.integration.test.ts',
       ],

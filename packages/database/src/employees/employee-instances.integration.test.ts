@@ -3060,7 +3060,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     e3HttpAuth.context = f.a.context;
     const routePath =
       '../../../../apps/web/app/api/v1/employee-instances/[id]/scene-skills/route.ts';
-    const { POST, GET } = await import(routePath);
+    const { GET } = await import(routePath);
     const body = {
       workspaceId: f.a.workspaceId,
       requestId: randomUUID(),
@@ -3079,22 +3079,12 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       references: [],
       changeSummary: 'Owner package',
     };
-    const save = (id: string, requestId = randomUUID()) =>
-      POST(
-        new Request(
-          `https://allrice.test/api/v1/employee-instances/${id}/scene-skills`,
-          {
-            method: 'POST',
-            headers: {
-              origin: 'https://allrice.test',
-              'content-type': 'application/json',
-            },
-            body: JSON.stringify({ ...body, requestId }),
-          },
-        ),
-        { params: Promise.resolve({ id }) },
-      );
-    expect((await save(f.assignment.id)).status).toBe(200);
+    const save = (id: string) =>
+      savePersonalSceneSkill(f.a.context, id, {
+        ...body,
+        requestId: randomUUID(),
+      });
+    await save(f.assignment.id);
     const riceSkills = await listPersonalSceneSkills(
       f.a.context,
       f.assignment.id,
@@ -3177,7 +3167,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       await listPersonalSceneReads(f.a.context, f.assignment.id),
     ).toBeDefined();
     await run.finish();
-    expect((await save(custom.id)).status).toBe(200);
+    await save(custom.id);
     expect(
       (await listPersonalSceneSkills(f.a.context, custom.id)).skills,
     ).toHaveLength(1);

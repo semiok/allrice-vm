@@ -40,14 +40,12 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
-const labels = ['交付成果', '企业资料', '能力'];
+const labels = ['交付成果', '企业资料'];
 const descriptions = [
   '员工交付的文件和你在对话中上传的文件',
   '公司、部门和你自己可用的参考资料',
-
-  '打开这位员工的业务工作台',
 ];
-const kinds = ['files', 'materials', 'workflow'];
+const kinds = ['files', 'materials'];
 const session = 'session-00000000-0000-4000-8000-000000000036';
 const shortTitle = '销售复盘';
 const longTitle =
@@ -126,10 +124,8 @@ suite('installed employee topbar and native Start', () => {
       `${label} must remain pointer-reachable`,
     ).toBe(true);
   };
-  const threeVisible = async () => {
-    expect(await entries().getByRole('button', { name: /记忆/ }).count()).toBe(
-      0,
-    );
+  const assertWorkbenchEntriesVisible = async () => {
+    expect(await entries().getByRole('button').count()).toBe(labels.length);
     expect(
       await page.evaluate(
         () =>
@@ -384,9 +380,8 @@ suite('installed employee topbar and native Start', () => {
         expect(await page.getByText('标准模式', { exact: true }).count()).toBe(
           0,
         );
-        await threeVisible();
+        await assertWorkbenchEntriesVisible();
         const launchers = entries().getByRole('button');
-        expect((await launchers.all()).length).toBe(3);
         expect(
           (
             await launchers.evaluateAll((nodes) =>
@@ -466,7 +461,7 @@ suite('installed employee topbar and native Start', () => {
             .count(),
         ).toBe(1);
         if (!mobile) {
-          await threeVisible();
+          await assertWorkbenchEntriesVisible();
           for (const [index, kind] of kinds.entries()) {
             await entries()
               .getByRole('button', {
@@ -479,14 +474,14 @@ suite('installed employee topbar and native Start', () => {
                 `allrice-employee-panels.${kind}`,
               kind,
             );
-            await threeVisible();
+            await assertWorkbenchEntriesVisible();
           }
         }
         await collapse();
-        await threeVisible();
+        await assertWorkbenchEntriesVisible();
         await nativeHeader(shortTitle, width);
         if (mobile) {
-          // Clicking any of the three topbar entries directly on mobile opens its pane.
+          // The mobile topbar opens the selected workbench pane directly.
           await entries()
             .getByRole('button', { name: /^企业资料(?:，|$)/ })
             .click();
@@ -496,7 +491,7 @@ suite('installed employee topbar and native Start', () => {
               'allrice-employee-panels.materials',
           );
           await collapse();
-          await threeVisible();
+          await assertWorkbenchEntriesVisible();
         }
         await openStart(); // Reopening after a selected business tab must be Start.
         await collapse();
@@ -514,7 +509,7 @@ suite('installed employee topbar and native Start', () => {
     await command('setTheme', 'light');
     await settle(page);
     await command('renameSession', shortTitle);
-    await threeVisible();
+    await assertWorkbenchEntriesVisible();
     try {
       // Inject a tall spacer inside the message scroller so scrollTop > 400 exercises real scroll lock.
       const scrolled = await page.evaluate(() => {
@@ -549,7 +544,7 @@ suite('installed employee topbar and native Start', () => {
         headerTop: 0,
         headerBorderBottom: '1px',
       });
-      await threeVisible();
+      await assertWorkbenchEntriesVisible();
       await reachable(corner(), '原生侧栏总开关');
       await shot('topbar-sticky-scrolled-390-light');
       expect(runtimeErrors).toEqual([]);

@@ -542,6 +542,13 @@ suite('installed native employee panels with synthetic business owner', () => {
       });
     }
   };
+  const openStart = async () => {
+    const guide = page.getByRole('tab', { name: /^开始/ });
+    if (await guide.isVisible()) await guide.click();
+    else
+      await page.getByRole('button', { name: '新标签页', exact: true }).click();
+    await page.getByRole('tab', { name: /^开始/, selected: true }).waitFor();
+  };
   const changeState = async (value: PanelsState) => {
     if (pending.length) {
       for (const observation of observations.values())
@@ -559,6 +566,9 @@ suite('installed native employee panels with synthetic business owner', () => {
         }
       }
     }
+    // The kept-alive catalog refetches on a new scope if it is still active.
+    // Park on Start before publishing the next fixture scope.
+    if (state !== value) await openStart();
     state = value;
     await command('setState', value);
   };
@@ -582,14 +592,7 @@ suite('installed native employee panels with synthetic business owner', () => {
             .locator('strong')
             .filter({ hasText: new RegExp(`^${labels[kind]}$`) }),
         });
-        if (!(await entry.isVisible())) {
-          const guide = page.getByRole('tab', { name: /^开始/ });
-          if (await guide.isVisible()) await guide.click();
-          else
-            await page
-              .getByRole('button', { name: '新标签页', exact: true })
-              .click();
-        }
+        if (!(await entry.isVisible())) await openStart();
       }
     }
     await Promise.all([catalogResponse(page, kind, state), entry.click()]);
@@ -863,7 +866,7 @@ suite('installed native employee panels with synthetic business owner', () => {
               return [style.height, style.borderRadius, style.backgroundColor];
             }),
           );
-        expect(cards).toHaveLength(2);
+        expect(cards).toHaveLength(3);
         expect(await status.textContent()).toBe('');
         return cards;
       };

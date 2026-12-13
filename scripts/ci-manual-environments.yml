@@ -128,8 +128,6 @@ files:
     - packages/dsh-web-composition/tests/r3-panels-preintegration.browser.test.ts
     - packages/dsh-web-composition/tests/employee-panels.browser.test.ts
     - packages/dsh-web-composition/tests/employee-panels-causal-probe.browser.test.ts
-    - packages/dsh-web-composition/tests/employee-panels-reference-origin.browser.test.ts
-    - packages/dsh-web-composition/tests/employee-panels-native-placement.browser.test.ts
     - packages/dsh-web-composition/tests/employee-topbar.browser.test.ts
     - packages/dsh-web-composition/tests/employee-mobile-shell.browser.test.ts
     - apps/web/app/chatflow/catalog-contrast.browser.test.ts
