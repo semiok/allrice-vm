@@ -378,8 +378,8 @@ export function installPrincipalSkillProvider(
           async () => {
             const decision = await next();
             if (decision.kind === 'reject') return decision;
-            const catalogInput = decision.messages.some((message) =>
-              nativeCatalog(message.source),
+            const catalogInput = decision.messages.some(
+              (message) => nativeCatalog(message.source)?.entries.length,
             );
             const snapshots = catalogInput
               ? []

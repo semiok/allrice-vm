@@ -434,15 +434,24 @@ suite(
       'first pack withdrawal',
     ] as const)(
       'guards actual provider writes after catalog verification (%s)',
-      async (state) => {
+      async (state, { onTestFinished }) => {
         const { context, identity, installed } = await prepareProduction();
         const signal = AbortSignal.timeout(15_000);
         const materialPack = state === 'first pack withdrawal';
-        if (materialPack)
+        if (materialPack) {
           await f.db`insert into allrice_organization_industry_packs
             (organization_id,pack_id,pack_version,release_digest,enabled,memory_tier_mib,revision,updated_by,reason)
             values (${identity.organizationId}, ${MATERIALS_SCIENCE_PACK_ID}, ${MATERIALS_SCIENCE_PACK_VERSION}, ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST},
               true,4096,1,${identity.personId},'first opt-out fixture')`;
+          onTestFinished(async () => {
+            await f.db.begin(async (tx) => {
+              await tx`delete from allrice_employee_module_bindings
+                where instance_id=${identity.employeeInstanceId} and module_id=${MATERIALS_SCIENCE_PACK_ID}`;
+              await tx`delete from allrice_organization_industry_packs
+                where organization_id=${identity.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+            });
+          });
+        }
         const source = nativeWebSkillSource(
           context,
           { scopeId: randomUUID(), identity, access: 'page' },

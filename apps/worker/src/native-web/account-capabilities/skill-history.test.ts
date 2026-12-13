@@ -401,6 +401,7 @@ it('keeps the live source for an admitted steer and fails closed when its origin
       ctx,
       new Map([[scopeId, { issue, active: true, abort, skills }]]),
     );
+    await ctx.inject(['skills', 'agents', 'tools'], () => {});
     const preStep = (input: ReturnType<typeof message>, step: number) =>
       ctx.waterfall(
         'agent/pre-step',

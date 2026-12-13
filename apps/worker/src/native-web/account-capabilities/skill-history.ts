@@ -1,4 +1,3 @@
-import { employeeSkillAuthorTool } from '@allrice/contracts';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -144,7 +143,8 @@ function trimCatalog(
 
 function isSkillResourceCall(name: string, args: string) {
   if (name === 'mcp__allrice__vocational_workspace_skill_read') return true;
-  if (name !== employeeSkillAuthorTool) return false;
+  // The sealed Guest reads the already-published native tool name from the journal.
+  if (name !== 'mcp__allrice__vocational_author_personal_skill') return false;
   try {
     return JSON.parse(args)?.operation === 'read_resource';
   } catch {
