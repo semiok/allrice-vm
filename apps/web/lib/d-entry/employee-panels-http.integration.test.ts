@@ -2065,11 +2065,11 @@ suite(
                 if (route.request().method() === 'GET') {
                   if (++previewReads === 1)
                     return route.fulfill({ status: 503 });
+                  if (previewReads === 4) return route.fulfill({ status: 404 });
                   return route.continue();
                 }
-                return route.fulfill({
-                  status: ++previewWrites === 1 ? 503 : 404,
-                });
+                previewWrites++;
+                return route.fulfill({ status: 503 });
               });
             },
           );
@@ -2099,13 +2099,23 @@ suite(
             .getByText('确认结果暂未返回。请先核对安装状态。', { exact: true })
             .waitFor();
           expect(await confirmation.isDisabled()).toBe(true);
-          await previewNotice
-            .getByRole('button', { name: '核对结果', exact: true })
-            .click();
-          await previewNotice.waitFor({ state: 'hidden' });
+          const checkOutcome = previewNotice.getByRole('button', {
+            name: '核对结果',
+            exact: true,
+          });
+          const [checked] = await Promise.all([
+            original.waitForResponse(
+              (response) =>
+                response.url() === browserUrl(pending.draftId) &&
+                response.request().method() === 'GET',
+            ),
+            checkOutcome.click(),
+          ]);
+          expect(await checked.json()).toMatchObject({ status: 'pending' });
+          expect(await confirmation.isDisabled()).toBe(true);
           expect(previewWrites).toBe(1);
           expect(previewReads).toBe(3);
-          await confirmation.click();
+          await checkOutcome.click();
           await pendingCard
             .getByRole('alert')
             .getByText('当前登录无权查看此技能预览。', { exact: true })

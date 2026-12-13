@@ -58,6 +58,13 @@ type ManagedGuestModelCall = {
   }[];
   readonly historicalModels?: readonly LlmResolvedModelInfo[];
   readonly lifetime?: AbortSignal;
+  prepareSkillHistory?(
+    request: GenerateOptions,
+    signal: AbortSignal,
+  ): Promise<{
+    request: GenerateOptions;
+    revoked?: AbortSignal;
+  }>;
   observeSkillLoadContext?(
     request: GenerateOptions,
     invocation?: AbortSignal,
@@ -367,6 +374,12 @@ export class GatewayLlmAdapter extends LlmAdapter {
             }),
           };
         }
+        const skill = await this.managed.prepareSkillHistory?.(options, signal);
+        if (skill) {
+          options = skill.request;
+          if (skill.revoked) signal = AbortSignal.any([signal, skill.revoked]);
+        }
+        signal.throwIfAborted();
       }
       // The gateway may remove memory-bound history against its live seal.
       // The Guest cannot use that history as a receipt still visible upstream.

@@ -210,8 +210,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         where person_id=${host.personId} and position=${position}`;
       await accept(1, acceptedMessage);
       let guestOccurrence = acceptedMessage;
+      let guestTurnStart = 0;
+      let browserTurnStart = 0;
       const invokePage = vi.fn(async (call: DEntryPageNativeCall) => {
-        if (call.args.allriceOccurrence !== guestOccurrence)
+        if (
+          call.args.allriceOccurrence !== guestOccurrence ||
+          call.args.allriceTurnStart !== guestTurnStart
+        )
           throw new RemoteError('session/not-found', 'Turn ended', {
             sessionId: SessionId(initial.nativeSessionId),
           });
@@ -319,7 +324,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               payload: {
                 args:
                   typeof input === 'string'
-                    ? { request: { sessionId: input } }
+                    ? {
+                        request: { sessionId: input },
+                        ...(endpoint === 'session/cancel' && {
+                          allriceTurnStart: browserTurnStart,
+                        }),
+                      }
                     : input,
               },
             }),
@@ -461,6 +471,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           args: {
             request: { sessionId: initial.nativeSessionId },
             allriceOccurrence: acceptedMessage,
+            allriceTurnStart: 0,
           },
         }),
         expect.any(AbortSignal),
@@ -598,6 +609,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           args: {
             request: { sessionId: member.nativeSessionId },
             allriceOccurrence: memberMessage,
+            allriceTurnStart: 0,
           },
         }),
         expect.any(AbortSignal),
@@ -606,6 +618,53 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await db`select state from allrice_d_entry_task_queue where id=${lead!.id}`,
       ).toEqual([{ state: 'running' }]);
       expect(invokePage).toHaveBeenCalledTimes(3);
+
+      const beforeSample = deferred<void>();
+      const releaseSample = deferred<void>();
+      const successor = randomUUID();
+      await db`insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+         thread_id,vm_id,native_session_id,source,request_id,login_session_id,input)
+        values (${successor},4,4,${host.personId},${host.organizationId},${member.workspaceId},
+          ${member.employeeInstanceId},${member.threadId},${host.vmId},${member.nativeSessionId},
+          'prompt',${randomUUID()},${login.id},'{}')`;
+      beforeOpen = async () => {
+        beforeSample.resolve();
+        await releaseSample.promise;
+      };
+      const lateStop = memberCancel();
+      try {
+        await beforeSample.promise;
+        await db`update allrice_d_entry_task_queue set state='succeeded',
+          claim_id=null,claim_generation=null,claim_instance_id=null,claim_epoch=null
+          where id=${delegated}`;
+        guestOccurrence = randomUUID();
+        guestTurnStart = 9;
+        await accept(4, guestOccurrence);
+      } finally {
+        beforeOpen = undefined;
+        releaseSample.resolve();
+      }
+      expect(await (await lateStop).json()).toMatchObject({
+        result: { ok: false, error: { code: 'session/not-found' } },
+      });
+      expect(invokePage).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          args: {
+            request: { sessionId: member.nativeSessionId },
+            allriceOccurrence: guestOccurrence,
+            allriceTurnStart: 0,
+          },
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(
+        await db`select state from allrice_d_entry_task_queue where id=${successor}`,
+      ).toEqual([{ state: 'running' }]);
+      browserTurnStart = guestTurnStart;
+      expect(await (await memberCancel()).json()).toMatchObject({
+        result: { ok: true, value: { accepted: true } },
+      });
       await select(initial);
 
       const archived = await post(
@@ -628,7 +687,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect((await afterArchive.text()).includes('"accepted":true')).toBe(
         false,
       );
-      expect(invokePage).toHaveBeenCalledTimes(3);
+      expect(invokePage).toHaveBeenCalledTimes(5);
       expect(await sendThroughWeb(stopped)).toMatchObject({ bytes: '' });
       const deniedArchive = await sendThroughWeb(archived, () =>
         changeAssignment(true),

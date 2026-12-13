@@ -16,6 +16,7 @@ import {
 import { z } from 'zod';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
+import { readLiveEmployeePanelIdentity } from '../employee-panels-access.ts';
 import { readOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
 import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import { skillBytesChecksum } from '../skill-bundles.ts';
@@ -474,12 +475,50 @@ export async function readEmployeeAuthoredSkillDraft(
     : row.expired
       ? 'expired'
       : 'pending';
+  const recheckImpact =
+    !archive && status === 'pending' && target.operation === 'update'
+      ? () =>
+          db.begin('isolation level repeatable read read only', async (tx) => {
+            const identity = await readLiveEmployeePanelIdentity(tx, context, {
+              workspaceId: context.workspaceId,
+              employeeInstanceId: scope.instanceId,
+              threadId: scope.threadId,
+            });
+            if (
+              identity.employeeVersionId !== scope.employeeVersionId ||
+              identity.employeeRevision !== scope.employeeRevision
+            )
+              throw new DataAccessError('authorization_denied');
+            const [current] =
+              await tx`select s.id from allrice_personal_skill_installations s
+          join allrice_employee_authored_skill_drafts d on d.id=${draftId}
+            and d.organization_id=s.organization_id and d.owner_id=s.owner_id
+          where s.id=${target.installationId} and s.organization_id=${context.organizationId}
+            and s.owner_id=${owner(context)} and s.state='installed'
+            and s.revision=${target.expectedRevision} and s.current_version_id=${target.expectedVersionId}
+            and d.workspace_id=${context.workspaceId} and d.employee_instance_id=${scope.instanceId}
+            and d.thread_id=${scope.threadId} and d.employee_version_id=${scope.employeeVersionId}
+            and d.employee_revision=${scope.employeeRevision} and d.digest=${row.digest}
+            and d.archive is not null and d.expires_at>clock_timestamp()`;
+            if (!current) throw new DataAccessError('not_found');
+            const bindings = await personalSkillUpdateImpact(
+              tx,
+              context,
+              target.installationId,
+              false,
+              true,
+            );
+            if (runtimePolicyDigest(bindings) !== target.bindingsDigest)
+              throw new DataAccessError('not_found');
+          })
+      : undefined;
   return {
     bytes: row.archive,
     digest: row.digest,
     target: preview.target,
     definitionDigest: preview.definitionDigest,
     receipt,
+    recheckImpact,
     enabledEmployeeIds: receipt
       ? z.array(UuidSchema).parse(row.enabled_employee_ids)
       : undefined,

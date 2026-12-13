@@ -1,47 +1,53 @@
 import { createHash } from 'node:crypto';
+import type {} from '@allrice/d-entry-principal/host';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { renderSkillContent } from '@deepseek-ai/dsh-skill';
 import type {
   ToolDispatchExecution,
   ToolExecutionResult,
 } from '@deepseek-ai/dsh-tools';
+import {
+  managedSkillProvider,
+  projectSkillHistory,
+  readSkillHistory,
+  readSkillLoadProof,
+  skillHistorySource,
+  type AppendSkillHistory,
+} from './skill-history.js';
 
 const digest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-type PendingLoad = {
-  name: string;
-  skillDigest: string;
-  contentDigest: string;
+type CommittedLoad = {
+  revision: string;
+  managed: boolean;
+  content: string;
+  messageId: string;
 };
-
 type TurnContext = {
-  pending: Map<string, PendingLoad>;
-  committed: Map<string, PendingLoad & { messageId: string }>;
+  pending: Map<string, { name: string; revision?: string }>;
+  committed: Map<string, CommittedLoad>;
 };
+type SkillLookup = { cwd: string; signal: AbortSignal; scope: Agent };
 const newTurnContext = (): TurnContext => ({
   pending: new Map(),
   committed: new Map(),
 });
+const repeatMessage =
+  '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。';
 
-/** Gate repeated native skill reads at dispatch. The journal proves the
- * previous read committed; the actual model request proves it is still visible. */
+/** The native result proves a successful load. The final model projection
+ * proves that its content was still supplied in this turn. */
 export function installSkillLoadGuard(
   ctx: Context,
   render: typeof renderSkillContent,
+  appendHistory?: AppendSkillHistory,
 ) {
   const turns = new WeakMap<Agent['session'], TurnContext>();
   const requests = new WeakMap<AbortSignal, GenerateOptions>();
-  let catalogGeneration = 0;
-  ctx.on(
-    'skills/change',
-    () => {
-      catalogGeneration++;
-    },
-    { global: true },
-  );
   ctx.on(
     'session/event',
     (session, event) => {
@@ -61,16 +67,18 @@ export function installSkillLoadGuard(
       ) {
         turns.set(session, newTurnContext());
       } else if (current && event.type === 'tool/result') {
-        const { message } = event.data;
+        const { message, meta } = event.data;
         const pending = current.pending.get(message.toolCallId);
         if (!pending) return;
         current.pending.delete(message.toolCallId);
-        if (
-          !message.isError &&
-          digest(message.content) === pending.contentDigest
-        )
+        if (message.isError) return;
+        const managed = readSkillLoadProof(meta, pending.name);
+        const revision = managed ?? pending.revision;
+        if (revision)
           current.committed.set(pending.name, {
-            ...pending,
+            revision,
+            managed: !!managed,
+            content: digest(message.content),
             messageId: message.id,
           });
       }
@@ -81,6 +89,42 @@ export function installSkillLoadGuard(
     observeContext(request: GenerateOptions, signal?: AbortSignal) {
       if (signal && request.sessionId && !request.purpose)
         requests.set(signal, request);
+    },
+    async prepareHistory(request: GenerateOptions, signal: AbortSignal) {
+      const id = request.sessionId as SessionId | undefined;
+      if (!id) return { request };
+      const agent = ctx.get('agents')?.get(id);
+      const session = agent?.session;
+      const events =
+        session?.snapshotEvents() ??
+        (await ctx.get('sessionController')?.inspect(id, signal))?.events;
+      if (!events) return { request };
+      const history = readSkillHistory(events);
+      const allowed = new Set<string>();
+      const principal = ctx.get('allricePrincipal')?.skills;
+      const live =
+        agent && history.inherited.size
+          ? await principal?.readCurrent(agent, signal)
+          : undefined;
+      signal.throwIfAborted();
+      for (const entry of live?.entries ?? []) {
+        if (entry.modelInvocable)
+          allowed.add(skillHistorySource(entry.name, entry.revision, 'model'));
+        if (entry.userInvocable)
+          allowed.add(skillHistorySource(entry.name, entry.revision, 'user'));
+      }
+      const projection = projectSkillHistory(
+        request,
+        history,
+        allowed,
+        session && appendHistory
+          ? (proof) => appendHistory(session, proof)
+          : undefined,
+      );
+      return {
+        request: projection.request,
+        ...(projection.exposesSkills && live && { revoked: live.changed }),
+      };
     },
     /** Called only inside the employee tool guard, with live scoped authority. */
     async execute(
@@ -103,8 +147,6 @@ export function installSkillLoadGuard(
       const { name } = args;
       let current = turns.get(agent.session);
       if (!current) {
-        // A retained session can resume after its turn/start was persisted.
-        // Seed from its first fresh native load, never from restored text.
         if (agent.status !== 'running') return next();
         current = newTurnContext();
         turns.set(agent.session, current);
@@ -112,24 +154,7 @@ export function installSkillLoadGuard(
       const skills = ctx.get('skills');
       const workingDirectory = ctx.get('workingDirectory');
       if (!skills || !workingDirectory) return next();
-      const generation = catalogGeneration;
-      const cwd = await workingDirectory.ensure(agent, signal);
-      // Scoped discovery invalidates the registry on every step. Compare
-      // the selected skill's live definition and authority revision instead.
-      const skill = await skills.get(name, { cwd, signal, scope: agent });
-      signal.throwIfAborted();
-      if (!skill?.invocation.modelInvocable) {
-        current.committed.delete(name);
-        return next();
-      }
-      let skillDigest: string;
-      try {
-        skillDigest = digest(skill);
-      } catch {
-        // Native providers may supply opaque metadata. Deduplication needs a
-        // comparable definition and must not prevent the native read.
-        return next();
-      }
+      const sameContext = () => turns.get(agent.session) === current;
       const original = current.committed.get(name);
       const visible =
         original &&
@@ -137,40 +162,83 @@ export function installSkillLoadGuard(
           (message) =>
             message.role === 'tool' && message.id === original.messageId,
         );
-      const sameContext = () =>
-        turns.get(agent.session) === current &&
-        catalogGeneration === generation;
-      if (
-        sameContext() &&
-        original?.skillDigest === skillDigest &&
-        visible &&
-        digest(visible.content) === original.contentDigest
-      ) {
-        const message =
-          '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。';
-        return {
-          isError: true,
-          error: {
-            message,
-            info: { name: 'SkillAlreadyLoaded', code: 'SKILL_ALREADY_LOADED' },
-          },
-          content: [{ type: 'text', text: message }],
+      let lookup: SkillLookup | undefined;
+      if (original && visible && digest(visible.content) === original.content) {
+        lookup = {
+          cwd: await workingDirectory.ensure(agent, signal),
+          signal,
+          scope: agent,
         };
+        const winner = (await skills.list(lookup)).find(
+          (candidate) => candidate.name === name,
+        );
+        const revision =
+          winner?.invocation.modelInvocable &&
+          (original.managed
+            ? winner.provider === managedSkillProvider &&
+              ctx.get('allricePrincipal')?.skills.observedModelRevision(name)
+            : winner.provider !== managedSkillProvider &&
+              (await localRevision(name, lookup)));
+        signal.throwIfAborted();
+        if (sameContext() && revision === original.revision)
+          return {
+            isError: true,
+            error: {
+              message: repeatMessage,
+              info: {
+                name: 'SkillAlreadyLoaded',
+                code: 'SKILL_ALREADY_LOADED',
+              },
+            },
+            content: [{ type: 'text', text: repeatMessage }],
+          };
+        current.committed.delete(name);
       }
       const result = await next();
-      if (!result.isError && sameContext()) {
-        const expected: ContentBlock[] = [
-          { type: 'text', text: render(skill) },
-        ];
-        const contentDigest = digest(expected);
-        if (contentDigest === digest(result.content))
-          current.pending.set(exec.callId, {
-            name,
-            skillDigest,
-            contentDigest,
-          });
+      if (result.isError || !sameContext()) return result;
+      const value = result.value;
+      if (!value || typeof value !== 'object' || Array.isArray(value))
+        return result;
+      if (value.provider === managedSkillProvider) {
+        // The principal provider adds the exact revision from the native body
+        // read to the durable result. No second body read is needed.
+        current.pending.set(exec.callId, { name });
+      } else {
+        lookup ??= {
+          cwd: await workingDirectory.ensure(agent, signal),
+          signal,
+          scope: agent,
+        };
+        const revision = await localRevision(name, lookup, result.content);
+        if (revision && sameContext())
+          current.pending.set(exec.callId, { name, revision });
       }
       return result;
+
+      async function localRevision(
+        name: string,
+        lookup: SkillLookup,
+        content?: ContentBlock[],
+      ) {
+        const definition = await skills!.get(name, lookup);
+        if (
+          !definition?.invocation.modelInvocable ||
+          definition.provider === managedSkillProvider
+        )
+          return;
+        try {
+          if (
+            content &&
+            digest(content) !==
+              digest([{ type: 'text', text: render(definition) }])
+          )
+            return;
+          return digest(definition);
+        } catch {
+          // Native provider metadata can be opaque. Leave the tool usable.
+          return;
+        }
+      }
     },
   };
 }

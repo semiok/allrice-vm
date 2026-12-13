@@ -4343,6 +4343,7 @@ export function applyNativeWebOwner(
                   ...(retained && { historicalModels: retained }),
                   lifetime: signal,
                   resolveCallReference,
+                  prepareSkillHistory: account?.prepareSkillHistory,
                   observeSkillLoadContext: account?.observeSkillLoadContext,
                   ...(modelAdapter.managedStream &&
                   account?.takeManagedTurnReceipt

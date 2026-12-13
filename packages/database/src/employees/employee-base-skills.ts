@@ -54,69 +54,95 @@ export async function freezeEmployeeBaseSkills(
 ) {
   assertCurrentPlatformSkillSources(original);
   const freeze = async (sql: postgres.TransactionSql) => {
-    const [record] = await sql<{ value: unknown }[]>`
+    const project = await readBaseSkillProjection(sql);
+    return project(original, moduleSkill);
+  };
+  return transaction
+    ? freeze(transaction)
+    : getDatabase().begin('isolation level repeatable read read only', freeze);
+}
+
+export async function freezeEmployeeBaseSkillSets(
+  tx: postgres.TransactionSql,
+  originals: DshNativeSkillSnapshot[][],
+) {
+  originals.forEach(assertCurrentPlatformSkillSources);
+  const project = await readBaseSkillProjection(tx);
+  return originals.map((original) => project(original));
+}
+
+async function readBaseSkillProjection(sql: postgres.TransactionSql) {
+  const [record] = await sql<{ value: unknown }[]>`
       select value from allrice_runtime_metadata where key='platform-content-catalog'`;
-    // Pre-catalog installations keep their published package. Deployment's
-    // existing content:sync populates this record; do not invent a catalog.
-    if (!record) return { nativeSkills: original, catalog: undefined };
-    const metadata = metadataSchema.parse(record.value);
-    const rows = await readExistingPlatformSkills(sql);
-    const selected: DshNativeSkillSnapshot[] = [];
-    const governance: EmployeeBaseSkillCatalog['skills'] = [];
-    const seenIds = new Set<string>(),
-      seenNames = new Set<string>();
-    for (const entry of metadata.skills) {
-      if (seenIds.has(entry.id) || seenNames.has(entry.name))
-        throw Error('base_skill_catalog_identity_conflict');
-      seenIds.add(entry.id);
-      seenNames.add(entry.name);
-      const row = rows.find((r) => r.id === entry.id);
-      if (!row || row.name !== entry.name)
-        throw Error('base_skill_catalog_source_missing');
-      // An explicit disable/rejection is respected without a content sync.
-      if (!row.enabled || row.reviewStatus !== 'reviewed') continue;
-      if (
-        row.version !== entry.version ||
-        row.checksum !== entry.checksum ||
-        row.sourceRef !== entry.sourceRef ||
-        (row.bundle?.checksum ?? undefined) !== entry.bundleChecksum ||
-        !row.reviewedByLabel
-      )
-        throw Error('base_skill_catalog_source_changed');
-      const skill = validateFrozenSkill({
-        id: row.id,
-        name: row.name,
-        description: row.description,
-        content: row.content,
-        checksum: row.checksum,
-        invocation: {
-          modelInvocable: row.modelInvocable,
-          userInvocable: row.userInvocable,
-        },
-        requiredToolRefs: row.requiredToolRefs,
-        ...(row.bundle ? { bundle: row.bundle } : {}),
-      });
-      if (
-        skill.bundle &&
-        (skill.bundle.version !== row.version ||
-          skill.bundle.license !== row.license ||
-          skill.bundle.sourceRef !== row.sourceRef ||
-          skill.bundle.reviewedBy !== row.reviewedByLabel)
-      )
-        throw Error('base_skill_bundle_governance_mismatch');
-      selected.push(skill);
-      governance.push({
-        id: row.id,
-        name: row.name,
-        version: row.version,
-        checksum: row.checksum,
-        ...(skill.bundle ? { bundleChecksum: skill.bundle.checksum } : {}),
-        source: row.source,
-        sourceRef: row.sourceRef,
-        license: row.license,
-        reviewedByLabel: row.reviewedByLabel,
-      });
-    }
+  // Pre-catalog installations keep their published package. Deployment's
+  // existing content:sync populates this record; do not invent a catalog.
+  if (!record)
+    return (
+      original: DshNativeSkillSnapshot[],
+      _moduleSkill?: DshNativeSkillSnapshot,
+    ) => ({ nativeSkills: original, catalog: undefined });
+  const metadata = metadataSchema.parse(record.value);
+  const rows = await readExistingPlatformSkills(sql);
+  const selected: DshNativeSkillSnapshot[] = [];
+  const governance: EmployeeBaseSkillCatalog['skills'] = [];
+  const seenIds = new Set<string>(),
+    seenNames = new Set<string>();
+  for (const entry of metadata.skills) {
+    if (seenIds.has(entry.id) || seenNames.has(entry.name))
+      throw Error('base_skill_catalog_identity_conflict');
+    seenIds.add(entry.id);
+    seenNames.add(entry.name);
+    const row = rows.find((r) => r.id === entry.id);
+    if (!row || row.name !== entry.name)
+      throw Error('base_skill_catalog_source_missing');
+    // An explicit disable/rejection is respected without a content sync.
+    if (!row.enabled || row.reviewStatus !== 'reviewed') continue;
+    if (
+      row.version !== entry.version ||
+      row.checksum !== entry.checksum ||
+      row.sourceRef !== entry.sourceRef ||
+      (row.bundle?.checksum ?? undefined) !== entry.bundleChecksum ||
+      !row.reviewedByLabel
+    )
+      throw Error('base_skill_catalog_source_changed');
+    const skill = validateFrozenSkill({
+      id: row.id,
+      name: row.name,
+      description: row.description,
+      content: row.content,
+      checksum: row.checksum,
+      invocation: {
+        modelInvocable: row.modelInvocable,
+        userInvocable: row.userInvocable,
+      },
+      requiredToolRefs: row.requiredToolRefs,
+      ...(row.bundle ? { bundle: row.bundle } : {}),
+    });
+    if (
+      skill.bundle &&
+      (skill.bundle.version !== row.version ||
+        skill.bundle.license !== row.license ||
+        skill.bundle.sourceRef !== row.sourceRef ||
+        skill.bundle.reviewedBy !== row.reviewedByLabel)
+    )
+      throw Error('base_skill_bundle_governance_mismatch');
+    selected.push(skill);
+    governance.push({
+      id: row.id,
+      name: row.name,
+      version: row.version,
+      checksum: row.checksum,
+      ...(skill.bundle ? { bundleChecksum: skill.bundle.checksum } : {}),
+      source: row.source,
+      sourceRef: row.sourceRef,
+      license: row.license,
+      reviewedByLabel: row.reviewedByLabel,
+    });
+  }
+  return (
+    original: DshNativeSkillSnapshot[],
+    moduleSkill?: DshNativeSkillSnapshot,
+  ) => {
     // Managed IDs follow this catalog for NEW Runs, including a disabled entry.
     // Non-catalog employee-specific Skills keep their immutable publication.
     const extras = original.filter((s) => !seenIds.has(s.id));
@@ -151,9 +177,6 @@ export async function freezeEmployeeBaseSkills(
     });
     return { nativeSkills, catalog };
   };
-  return transaction
-    ? freeze(transaction)
-    : getDatabase().begin('isolation level repeatable read read only', freeze);
 }
 
 /** The caller supplies the exact immutable module Skill from server-wiring,

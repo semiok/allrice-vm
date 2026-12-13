@@ -114,6 +114,7 @@ async function requireSkillWrite(
     threadId: scope.selection.threadId,
     assertCurrent: scope.current,
     assertWriteCurrent: scope.assertWriteCurrent,
+    assertPortalCredential: scope.assertPortalCredential,
     requireCurrentAccess,
   };
 }
@@ -401,14 +402,22 @@ export async function readEmployeePanelAuthoredSkill(
   route: DraftRoute,
 ) {
   try {
-    const { context, draftScope, draftId, assertCurrent } =
-      await authoredSkillScope(request, route);
-    const { view } = await readEmployeeAuthoredSkillDraft(
+    const {
+      context,
+      draftScope,
+      draftId,
+      assertCurrent,
+      assertPortalCredential,
+    } = await authoredSkillScope(request, route);
+    const { view, recheckImpact } = await readEmployeeAuthoredSkillDraft(
       context,
       draftScope,
       draftId,
     );
     await assertCurrent();
+    if (recheckImpact) await recheckImpact();
+    assertPortalCredential();
+    request.signal.throwIfAborted();
     return Response.json(view, { headers: workbenchFileHeaders });
   } catch (error) {
     return skillWriteError(error, 'read');

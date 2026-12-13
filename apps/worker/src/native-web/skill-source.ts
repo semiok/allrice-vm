@@ -251,9 +251,12 @@ export function nativeWebSkillSource(
       },
       requireCurrent,
     });
-    for (const pin of await personal.listPackagePins(signal)) {
-      const { definition, manifest, employeeAuthored } =
-        await personal.readPackage(pin, signal);
+    for (const {
+      pin,
+      definition,
+      manifest,
+      employeeAuthored,
+    } of await personal.observeCurrentPackages(signal)) {
       if (
         industryNames.has(definition.name) ||
         (manifest?.resources.length && !(account && employeeAuthored)) ||

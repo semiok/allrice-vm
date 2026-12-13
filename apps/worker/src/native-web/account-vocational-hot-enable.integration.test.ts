@@ -30,6 +30,7 @@ import {
   isDEntryNativeRunJournalCurrent,
   listDEntryNativeRunCandidates,
   listPersonalSkills,
+  managePersonalSkill,
   manageOfficialVocationalSkill,
   pinDEntryEmployeeSession,
   publishDEntryNativeRunTerminal,
@@ -2700,13 +2701,65 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         binding,
         signal,
       );
+      const sibling = await createChatSession(
+        context,
+        {
+          workspaceId: workspace,
+          employeeInstanceId: employee.id,
+          title: 'Team preference in a second conversation',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const nativeSibling = await fixture.owner.createRootFor(
+        context,
+        {},
+        signal,
+      );
+      if (!nativeSibling.ok) throw Error('Missing second native root');
+      const siblingId = nativeSibling.value.sessionId;
+      expect(
+        await fixtureControl(
+          'fixture-session-workspace',
+          { id: siblingId },
+          signal,
+        ),
+      ).toBe(nativeWorkspaceId);
+      const currentEmployee = await requireEmployeePanelsAccess(context, {
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+      });
+      const currentPreset = {
+        employeeRevision: currentEmployee.employeeRevision,
+        employeeVersionId: currentEmployee.employeeVersionId,
+        agentPreset: dEntryEmployeeAgentPresetId(
+          employee.id,
+          currentEmployee.employeeRevision,
+          currentEmployee.employeeVersionId,
+        ),
+      };
+      const siblingRoot = await db.begin(async (tx) => {
+        const address = { ...exact, threadId: sibling.id };
+        await claimDEntryEmployeeSessionRoot(tx, address, {
+          ...currentPreset,
+          instructions: 'Second Team conversation fixture',
+        });
+        return pinDEntryEmployeeSession(tx, {
+          ...address,
+          nativeSessionId: siblingId,
+          parentNativeSessionId: null,
+          preset: currentPreset,
+        });
+      });
+      rootsBySession.set(siblingId, siblingRoot);
       reads.length = 0;
       const loadSkill = { name: 'skill', args: { name } };
+      const derived = `核对结论 ${randomUUID()}`;
       const load = await prompt(false, false, loadSkill, {
+        receiver: siblingRoot,
         moreCalls: [loadSkill, loadSkill, loadSkill],
         reply(messages) {
           expectSkillRepeatReminder(messages);
-          return '已按技能完成核对。';
+          return derived;
         },
       });
       expect(load.result, JSON.stringify(reads)).toMatchObject({
@@ -2719,6 +2772,48 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         repeatedSkillResult,
         repeatedSkillResult,
       ]);
+      const stillAuthorized = vi.fn((messages: unknown) => {
+        const history = JSON.stringify(messages);
+        expect(history).toContain(marker);
+        expect(history).toContain(derived);
+        return '保留同一授权的上下文。';
+      });
+      await prompt(false, false, undefined, {
+        receiver: siblingRoot,
+        reply: stillAuthorized,
+      });
+      expect(stillAuthorized).toHaveBeenCalledOnce();
+      const skillSelection = {
+        workspaceId: workspace,
+        instanceId: employee.id,
+        installationId: first.skill.id,
+      };
+      const disabled = await managePersonalSkill(context, {
+        ...skillSelection,
+        operation: 'disable',
+        expectedRevision: first.skill.revision,
+        requestId: randomUUID(),
+      });
+      const afterRevoke = vi.fn((messages: unknown) => {
+        const history = JSON.stringify(messages);
+        expect(history).not.toContain(marker);
+        expect(history).not.toContain(derived);
+        expect(history).not.toContain(load.callId);
+        expect(history).toContain('请继续核对当前任务。');
+        return '已继续核对当前任务。';
+      });
+      await prompt(false, false, undefined, {
+        receiver: siblingRoot,
+        prompt: '请继续核对当前任务。',
+        reply: afterRevoke,
+      });
+      expect(afterRevoke).toHaveBeenCalledOnce();
+      await managePersonalSkill(context, {
+        ...skillSelection,
+        operation: 'enable',
+        expectedRevision: disabled.revision,
+        requestId: randomUUID(),
+      });
       const resource = await submitSkill({
         operation: 'read_resource',
         skillName: name,
@@ -2790,56 +2885,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         resourcePath: 'templates/check.txt',
       });
       expect(blocked.result?.isError).toBe(true);
-      const sibling = await createChatSession(
-        context,
-        {
-          workspaceId: workspace,
-          employeeInstanceId: employee.id,
-          title: 'Team preference in a second conversation',
-        },
-        { executionGeneration: '4.0' },
-      );
-      const nativeSibling = await fixture.owner.createRootFor(
-        context,
-        {},
-        signal,
-      );
-      if (!nativeSibling.ok) throw Error('Missing second native root');
-      const siblingId = nativeSibling.value.sessionId;
-      expect(
-        await fixtureControl(
-          'fixture-session-workspace',
-          { id: siblingId },
-          signal,
-        ),
-      ).toBe(nativeWorkspaceId);
-      const currentEmployee = await requireEmployeePanelsAccess(context, {
-        workspaceId: workspace,
-        employeeInstanceId: employee.id,
-      });
-      const currentPreset = {
-        employeeRevision: currentEmployee.employeeRevision,
-        employeeVersionId: currentEmployee.employeeVersionId,
-        agentPreset: dEntryEmployeeAgentPresetId(
-          employee.id,
-          currentEmployee.employeeRevision,
-          currentEmployee.employeeVersionId,
-        ),
-      };
-      const siblingRoot = await db.begin(async (tx) => {
-        const address = { ...exact, threadId: sibling.id };
-        await claimDEntryEmployeeSessionRoot(tx, address, {
-          ...currentPreset,
-          instructions: 'Second Team conversation fixture',
-        });
-        return pinDEntryEmployeeSession(tx, {
-          ...address,
-          nativeSessionId: siblingId,
-          parentNativeSessionId: null,
-          preset: currentPreset,
-        });
-      });
-      rootsBySession.set(siblingId, siblingRoot);
       await expect(teamControl(undefined, siblingId)).rejects.toMatchObject({
         code: 'authorization_denied',
       });

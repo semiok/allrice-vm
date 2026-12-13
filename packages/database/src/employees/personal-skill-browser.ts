@@ -9,6 +9,7 @@ import {
   PersonalSkillSourceSchema,
   UuidSchema,
   personalSkillLimits,
+  vocationalManagedTools,
   type RequestContext,
   type PersonalSkillDefinition,
   type PersonalSkillPackage,
@@ -16,17 +17,27 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
-import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
+import { readDEntryCutoverState } from '../d-entry-account-cutover.ts';
+import { readOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
 import { skillBytesChecksum } from '../skill-bundles.ts';
 import { employeeAccessTransaction } from './employee-access-cancellation.ts';
 import type { ContentTx } from './employee-content-model.ts';
 import { getEmployeeInstance } from './employee-instances.ts';
-import { readCurrentEmployeeBaseSkills } from './employee-current-skills.ts';
+import {
+  readCurrentEmployeeBaseSkills,
+  readCurrentEmployeeBaseSkillSets,
+} from './employee-current-skills.ts';
 import { assertNoOfficialSkillNameConflict } from './personal-scene-names.ts';
 import {
+  active,
+  current,
+  readSelections,
+} from './vocational-skill-selection.ts';
+import {
   personalSkillUpdateImpact,
+  requirePersonalSkillBindingTargets,
   personalSkillSourceIdentity,
 } from './personal-skill-versions.ts';
 import {
@@ -143,12 +154,17 @@ async function requireCurrentAuthoredSkillReceipt(
       runtimePolicyDigest(previous.bindings)
   )
     throw new PersonalSkillError('conflict');
-  for (const employeeInstanceId of origin.enabledEmployeeIds)
-    await requireEmployeePanelsAccess(
-      context,
-      { workspaceId: context.workspaceId, employeeInstanceId },
-      tx,
-    );
+  // The issuing panel already locked organization and person release. The
+  // selected employees share those facts but must each still be live and owned.
+  await requirePersonalSkillBindingTargets(
+    tx,
+    context,
+    origin.enabledEmployeeIds.map((instanceId) => ({
+      instanceId,
+      workspaceId: employee.workspaceId,
+    })),
+    true,
+  );
   return current;
 }
 
@@ -285,6 +301,13 @@ async function browserOperation(
       threadId: authored.threadId,
     }),
   };
+  // The packaged official catalog is immutable for this Worker release. File
+  // verification runs before the organization lock, even on the preflight path.
+  const official = authored
+    ? (
+        await readOfficialSkillSources(undefined, vocationalManagedTools)
+      ).skills.find(({ name }) => name === definition.name)
+    : undefined;
   async function commitOperation(tx: ContentTx) {
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
@@ -451,43 +474,73 @@ async function browserOperation(
         (accountOnly
           ? []
           : [{ instanceId, workspaceId: context.workspaceId }]));
-    for (const binding of targets) {
-      let bound =
-        binding.instanceId === instanceId
-          ? instance
-          : await getEmployeeInstance(
-              { ...context, workspaceId: binding.workspaceId },
-              binding.instanceId,
-              tx,
-            );
-      if (authored && binding.instanceId !== instanceId) {
-        await tx`select id from allrice_employee_assignments where id=${bound.assignmentId} for share`;
-        await tx`select id from allrice_employee_instances where id=${bound.id} for share`;
-        bound = await getEmployeeInstance(
-          { ...context, workspaceId: binding.workspaceId },
-          binding.instanceId,
-          tx,
-        );
-      }
-      if (selected.includes(binding.instanceId))
-        await requireEmployeePanelsAccess(
-          context,
-          {
-            workspaceId: context.workspaceId,
-            employeeInstanceId: binding.instanceId,
-          },
-          tx,
-        );
-      const base = await readCurrentEmployeeBaseSkills(tx, bound);
-      if (!('enabled' in binding) || binding.enabled)
-        await assertNoOfficialSkillNameConflict(
-          tx,
-          { ...context, workspaceId: binding.workspaceId },
-          binding.instanceId,
-          definition.name,
-        );
-      if (base.nativeSkills.some((s) => s.name === definition.name))
+    if (authored) {
+      const bound = await requirePersonalSkillBindingTargets(
+        tx,
+        context,
+        targets.map((binding) => ({
+          instanceId: binding.instanceId,
+          workspaceId: binding.workspaceId ?? instance.workspaceId,
+        })),
+        true,
+      );
+      const baseSets = await readCurrentEmployeeBaseSkillSets(tx, bound);
+      if (
+        baseSets.some(({ nativeSkills }) =>
+          nativeSkills.some((skill) => skill.name === definition.name),
+        )
+      )
         throw new PersonalSkillError('name_conflict');
+      if (
+        official &&
+        targets.length &&
+        (await readDEntryCutoverState(tx)) === 'new-open'
+      ) {
+        const state = current(official, await readSelections(tx, context));
+        const collisions = targets.flatMap((target) =>
+          'enabled' in target &&
+          target.enabled &&
+          active(official, state, target.instanceId)
+            ? [target.instanceId]
+            : [],
+        );
+        if (collisions.length) {
+          const bound = await tx<{ instance_id: string }[]>`
+            select b.instance_id from allrice_personal_skill_bindings b
+            join allrice_personal_skill_installations i on i.id=b.installation_id
+              and i.owner_id=b.owner_id and i.organization_id=b.organization_id and i.state='installed'
+            join allrice_personal_skill_versions v on v.id=i.current_version_id
+              and v.installation_id=i.id and v.owner_id=i.owner_id and v.organization_id=i.organization_id
+            where b.instance_id=any(${collisions}::uuid[]) and b.enabled
+              and b.organization_id=${context.organizationId} and b.owner_id=${owner(context)} and i.name=${definition.name}`;
+          if (
+            new Set(bound.map(({ instance_id }) => instance_id)).size !==
+            collisions.length
+          )
+            throw new PersonalSkillError('name_conflict');
+        }
+      }
+    } else {
+      for (const binding of targets) {
+        const bound =
+          binding.instanceId === instanceId
+            ? instance
+            : await getEmployeeInstance(
+                { ...context, workspaceId: binding.workspaceId },
+                binding.instanceId,
+                tx,
+              );
+        const base = await readCurrentEmployeeBaseSkills(tx, bound);
+        if (!('enabled' in binding) || binding.enabled)
+          await assertNoOfficialSkillNameConflict(
+            tx,
+            { ...context, workspaceId: binding.workspaceId },
+            binding.instanceId,
+            definition.name,
+          );
+        if (base.nativeSkills.some((s) => s.name === definition.name))
+          throw new PersonalSkillError('name_conflict');
+      }
     }
     const id: string = row?.id ?? randomUUID();
     const [binding] = await tx`select * from allrice_personal_skill_bindings
@@ -510,14 +563,16 @@ async function browserOperation(
           throw new PersonalSkillError('limit');
       }
     }
-    for (const employeeId of selected) {
-      const [capacity] = await tx<{ total: number; bound: boolean }[]>`
+    if (selected.length) {
+      const capacities = await tx<{ total: number; bound: boolean }[]>`
         select count(*)::int total,coalesce(bool_or(installation_id=${id}),false) bound
-        from allrice_personal_skill_bindings where instance_id=${employeeId} and enabled`;
+        from allrice_personal_skill_bindings where instance_id=any(${selected}::uuid[]) and enabled
+        group by instance_id`;
       if (
-        !capacity ||
-        (!capacity.bound &&
-          capacity.total >= personalSkillLimits.enabledPerInstance)
+        capacities.some(
+          ({ bound, total }) =>
+            !bound && total >= personalSkillLimits.enabledPerInstance,
+        )
       )
         throw new PersonalSkillError('limit');
     }
@@ -592,9 +647,10 @@ async function browserOperation(
         on conflict(instance_id,installation_id) do update set enabled=true,
           epoch=allrice_personal_skill_bindings.epoch+case when allrice_personal_skill_bindings.enabled then 0 else 1 end,updated_at=clock_timestamp()`;
     }
-    for (const employeeId of selected)
+    if (selected.length)
       await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
-        values(${context.organizationId},${context.workspaceId},${owner(context)},${employeeId},${id},true)
+        select ${context.organizationId}::uuid,${context.workspaceId}::uuid,${owner(context)}::uuid,selected.id,${id}::uuid,true
+        from unnest(${selected}::uuid[]) selected(id) order by selected.id
         on conflict(instance_id,installation_id) do update set enabled=true,revoked_at=null,
           epoch=allrice_personal_skill_bindings.epoch+1,updated_at=clock_timestamp()
         where not allrice_personal_skill_bindings.enabled`;

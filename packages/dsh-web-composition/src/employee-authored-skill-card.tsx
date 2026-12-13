@@ -227,7 +227,13 @@ export function EmployeeAuthoredSkillCard({
               result.employees.some((employee) => employee.id === id),
             ),
           );
-          setFailure(undefined);
+          // Pending means a receipt is still absent. An earlier POST can be
+          // in flight, so this observation alone cannot unlock confirmation.
+          setFailure((previous) =>
+            previous === 'unknown' && result.status === 'pending'
+              ? previous
+              : undefined,
+          );
         }
       })
       .catch(() => {

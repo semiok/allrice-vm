@@ -127,6 +127,9 @@ export interface EmployeeAccountWorkbenchPort {
   readonly accountId?: string;
   /** Retire this document on a successful logout of its exact login session. */
   confirmLogout?(expectedSessionId: string): boolean;
+  bindStopBoundary?(
+    read: (nativeSessionId: string) => number | undefined,
+  ): () => void;
   /** Read generation of the currently admitted account document. */
   queryReadAuthority?(): AbortSignal;
   subscribeQueryReadAuthority?(listener: () => void): () => void;
@@ -1783,6 +1786,30 @@ export function bindEmployeeAccountWorkbench(
           ),
         );
         bindEmployeeAccountPanels(native, port, selection);
+        const bindStopBoundary = port.bindStopBoundary;
+        if (bindStopBoundary)
+          native.effect(() =>
+            bindStopBoundary((id) => {
+              const view = selection.getSnapshot();
+              if (
+                !view ||
+                view.signal.aborted ||
+                view.root.target.nativeSessionId !== id
+              )
+                return;
+              const binding = native.sessions.binding(
+                id as Parameters<typeof native.sessions.binding>[0],
+              );
+              const boundary = binding?.eventSource
+                .getSnapshot()
+                .entries.findLast(
+                  ({ event, type }) =>
+                    type === 'event' &&
+                    (event.type === 'turn/start' || event.type === 'turn/end'),
+                )?.event;
+              if (boundary?.type === 'turn/start') return boundary.seq;
+            }),
+          );
         bindEmployeeAccountTaskQueue(
           native,
           port.loginSessionId,

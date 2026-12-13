@@ -1884,7 +1884,8 @@ export function createProductionAccountCarrier(
       const target = selection;
       const loginId = context.sessionId;
       const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(payload);
-      const { request } = stopTurnInput.parse(args);
+      const { allriceTurnStart, ...nativeArgs } = args;
+      const { request } = stopTurnInput.parse(nativeArgs);
       stopRequestId.parse(rpcId);
       if (
         request.sessionId !== target.nativeSessionId ||
@@ -1896,6 +1897,17 @@ export function createProductionAccountCarrier(
         context.workspaceId !== target.workspaceId
       )
         throw denied();
+      const boundary = z
+        .number()
+        .int()
+        .nonnegative()
+        .safeParse(allriceTurnStart);
+      if (!boundary.success)
+        throw new RemoteError(
+          'session/not-found',
+          'The current turn could not be confirmed. Refresh the session status.',
+          { sessionId: request.sessionId },
+        );
       signal.throwIfAborted();
       if (admittedStops.has(rpcId))
         throw new RemoteError(
@@ -2012,6 +2024,7 @@ export function createProductionAccountCarrier(
                 args: {
                   request: { sessionId: request.sessionId },
                   allriceOccurrence: messageId,
+                  allriceTurnStart: boundary.data,
                 },
               },
               current,

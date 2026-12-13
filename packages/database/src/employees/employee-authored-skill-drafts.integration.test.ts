@@ -226,6 +226,110 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ]);
     });
 
+    it('refuses a staged update preview if a different workspace loses access before delivery', async () => {
+      const { db, context, session, runId, insertWitness, buildInput } =
+        await seedScenario();
+      const { organizationId, workspaceId, personId, employeeInstanceId } =
+        session;
+      const otherWorkspace = randomUUID();
+      const otherEmployee = randomUUID();
+      const otherVersion = randomUUID();
+      const otherInstance = randomUUID();
+      const installation = randomUUID();
+      const skillVersion = randomUUID();
+      const skill = buildInput('cross-workspace-author');
+      const source = {
+        kind: 'employee_authored',
+        employeeInstanceId,
+        employeeName: 'Author',
+        draftId: randomUUID(),
+        objectId: randomUUID(),
+        fileName: 'SKILL.md',
+        originalChecksum: skill.definitionDigest,
+        byteLength: skill.archive.byteLength,
+      };
+      const definition = {
+        name: skill.name,
+        description: skill.description,
+        card: skill.card,
+        content: 'Fixture body',
+        checksum: skill.definitionDigest,
+        invocation: { modelInvocable: true, userInvocable: true },
+      };
+      await db.begin(async (tx) => {
+        await tx`update allrice_memberships set workspace_id=${workspaceId}
+          where organization_id=${organizationId} and user_id=${personId} and workspace_id is null`;
+        await tx`insert into allrice_workspaces(id,organization_id,slug,name)
+          values(${otherWorkspace},${organizationId},'other','Private other workspace')`;
+        await tx`insert into allrice_memberships(organization_id,workspace_id,user_id,role)
+          values(${organizationId},${otherWorkspace},${personId},'member')`;
+        await tx`insert into allrice_employees(id,organization_id,workspace_id,employee_key,name)
+          values(${otherEmployee},${organizationId},${otherWorkspace},'other','Cross workspace employee')`;
+        await tx`insert into allrice_employee_versions(id,organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,
+          description,manifest,provider_snapshot,skill_version_ids,config_checksum)
+          select ${otherVersion},organization_id,${otherWorkspace},${otherEmployee},1,name,model,system_prompt,capabilities,
+            description,manifest,provider_snapshot,skill_version_ids,config_checksum
+          from allrice_employee_versions where id=${session.preset.employeeVersionId}`;
+        await tx`insert into allrice_employee_assignments(id,organization_id,workspace_id,employee_id,employee_version_id,user_id,active)
+          values(${otherInstance},${organizationId},${otherWorkspace},${otherEmployee},${otherVersion},${personId},true)`;
+        await tx`insert into allrice_employee_instances(id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,profile)
+          values(${otherInstance},${organizationId},${otherWorkspace},${personId},${otherInstance},'general',${otherVersion},${tx.json({ name: 'Cross workspace employee' })})`;
+        await tx`insert into allrice_personal_skill_installations(id,organization_id,owner_id,name,state,current_version_id)
+          values(${installation},${organizationId},${personId},${skill.name},'installed',${skillVersion})`;
+        await tx`insert into allrice_personal_skill_versions(id,organization_id,owner_id,installation_id,version,source,original_text,definition,definition_checksum)
+          values(${skillVersion},${organizationId},${personId},${installation},1,${tx.json(source)},'Fixture body',${tx.json(definition)},${runtimePolicyDigest(definition)})`;
+        await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
+          values(${organizationId},${otherWorkspace},${personId},${otherInstance},${installation},true)`;
+      });
+      const callId = randomUUID();
+      const witnessId = await insertWitness(callId);
+      const draft = await db.begin((tx) =>
+        stageEmployeeAuthoredSkill(
+          tx,
+          context,
+          session,
+          { runId, witnessId, callId },
+          {
+            ...skill,
+            operation: 'update',
+            installationId: installation,
+            changeSummary: '核对更多字段',
+            card: { ...skill.card, version: '1.1.0' },
+          },
+          new AbortController().signal,
+          { officialSkillNames: new Set() },
+        ),
+      );
+      const nextLogin = await createSession(personId);
+      const current = (await authenticateSession(nextLogin.token, {
+        organizationId,
+        workspaceId,
+      }))!;
+      const preview = await readEmployeeAuthoredSkillDraft(
+        current,
+        {
+          instanceId: employeeInstanceId,
+          threadId: session.threadId,
+          employeeVersionId: session.preset.employeeVersionId,
+          employeeRevision: session.preset.employeeRevision,
+        },
+        draft,
+      );
+      expect(preview.view.otherWorkspaceBindings).toEqual([
+        expect.objectContaining({
+          workspaceLabel: 'Private other workspace',
+          employeeLabel: 'Cross workspace employee',
+        }),
+      ]);
+      if (!preview.recheckImpact)
+        throw Error('Missing update preview egress check');
+      await expect(preview.recheckImpact()).resolves.toBeUndefined();
+      await db`delete from allrice_memberships where organization_id=${organizationId} and user_id=${personId} and workspace_id=${otherWorkspace}`;
+      await expect(preview.recheckImpact()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+    });
+
     it('never performs disk readOfficialSkillSources while holding the authored-skill-drafts advisory lock', async () => {
       const scenario = await seedScenario();
       const { db, context, session, runId, insertWitness, buildInput } =

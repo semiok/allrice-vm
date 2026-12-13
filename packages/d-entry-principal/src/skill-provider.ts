@@ -13,12 +13,14 @@ import {
   type PrincipalScopeCommand,
   type PrincipalSkillRead,
   type PrincipalSkillResult,
+  type PrincipalSkillSummary,
   type ScopeFrame,
 } from './types.js';
 
 type SkillNotice = Extract<ScopeFrame, { type: 'skill-read' | 'skill-cancel' }>;
 
 export class PrincipalSkillClient {
+  private changes = new AbortController();
   private readonly reads = new Map<
     string,
     (result: PrincipalSkillResult) => void
@@ -29,6 +31,10 @@ export class PrincipalSkillClient {
     private readonly send: (notice: SkillNotice) => void,
     private readonly invalidate: () => void,
   ) {}
+
+  revisionSignal() {
+    return AbortSignal.any([this.lifetime, this.changes.signal]);
+  }
 
   async read(command: PrincipalSkillRead, signal?: AbortSignal) {
     const active = signal
@@ -85,8 +91,11 @@ export class PrincipalSkillClient {
       { type: 'skill-result' | 'skills-changed' }
     >,
   ) {
-    if (command.type === 'skills-changed') this.invalidate();
-    else this.reads.get(command.id)?.(command.result);
+    if (command.type === 'skills-changed') {
+      this.changes.abort(new Error('Principal skill catalog changed'));
+      this.changes = new AbortController();
+      this.invalidate();
+    } else this.reads.get(command.id)?.(command.result);
   }
 }
 
@@ -101,6 +110,8 @@ const opaque = {
   kind: 'opaque' as const,
   description: 'AllRice instruction-only Skill',
 };
+
+type LoadedSkill = { revision: string; content: string };
 
 function sourceScope(message: {
   source: { kind: string };
@@ -132,7 +143,17 @@ export function installPrincipalSkillProvider(
   scopes: ReadonlyMap<string, Scope>,
 ) {
   const current = new AsyncLocalStorage<
-    { scope: Scope; signal: AbortSignal; page: boolean } | undefined
+    | {
+        scope: Scope;
+        signal: AbortSignal;
+        page: boolean;
+        loads: Map<string, LoadedSkill>;
+        catalog?: {
+          entries: readonly PrincipalSkillSummary[];
+          changed: AbortSignal;
+        };
+      }
+    | undefined
   >();
   const turns = new WeakMap<Agent, { turn: number; scope: Scope }>();
   let registry: SkillProviderControl | undefined;
@@ -150,6 +171,7 @@ export function installPrincipalSkillProvider(
     next: () => T,
     page = false,
     agent?: Agent,
+    loads = new Map<string, LoadedSkill>(),
   ): Promise<Awaited<T>> => {
     // Native pre-step and skill lookup key their catalog by the exact Agent.
     // Logins using that Agent take turns. A page lookup can resolve either
@@ -166,7 +188,7 @@ export function installPrincipalSkillProvider(
       invalidate();
       const accepted = bound(scope);
       return await current.run(
-        accepted && { scope: accepted, signal, page },
+        accepted && { scope: accepted, signal, page, loads },
         next,
       );
     } finally {
@@ -195,7 +217,11 @@ export function installPrincipalSkillProvider(
         return {
           name: 'allrice-capabilities',
           async list({ signal }) {
+            const claim = current.getStore();
+            const changed = claim?.scope.skills.revisionSignal();
             const result = await read({ kind: 'list' }, signal);
+            if (claim && changed && result?.kind === 'catalog')
+              claim.catalog = { entries: result.entries, changed };
             // The native model catalog updates only for a complete observation.
             // A successful Worker reply is complete within this discovery turn.
             return {
@@ -238,6 +264,7 @@ export function installPrincipalSkillProvider(
             );
             if (content !== undefined) {
               const { name, description, whenToUse, invocation } = candidate;
+              claim.loads.set(name, { revision: candidate.locator, content });
               return {
                 name,
                 description,
@@ -256,7 +283,7 @@ export function installPrincipalSkillProvider(
     );
     target.on(
       'agent/pre-step',
-      ({ agent, messages, turn, signal }, next) => {
+      async ({ agent, messages, turn, signal }, next) => {
         if (turns.get(agent)?.turn !== turn) turns.delete(agent);
         if (messages.length) {
           const inputs = messages.filter(
@@ -271,33 +298,93 @@ export function installPrincipalSkillProvider(
           else if (inputs.length) turns.delete(agent);
         }
         const claimed = turns.get(agent);
-        return run(
+        const loads = new Map<string, LoadedSkill>();
+        const decision = await run(
           claimed?.turn === turn ? claimed.scope : undefined,
           signal,
           next,
           false,
           agent,
+          loads,
         );
+        if (decision.kind === 'reject' || !loads.size) return decision;
+        return {
+          ...decision,
+          messages: decision.messages.map((message) => {
+            const fact = message.source;
+            if (
+              fact.kind !== 'skill-invocation' ||
+              !('name' in fact) ||
+              typeof fact.name !== 'string'
+            )
+              return message;
+            const loaded = loads.get(fact.name);
+            return loaded
+              ? {
+                  ...message,
+                  source: { ...fact, allriceSkillRevision: loaded.revision },
+                }
+              : message;
+          }),
+        };
       },
       { prepend: true },
     );
     target.on(
       'tools/execute',
-      (exec, next) => {
+      async (exec, next) => {
         if (exec.name !== 'skill') return next();
         const agent = exec.agent;
-        return run(
+        const loads = new Map<string, LoadedSkill>();
+        const result = await run(
           agent ? turns.get(agent)?.scope : undefined,
           exec.signal,
           next,
           false,
           agent,
+          loads,
         );
+        const value = !result.isError ? result.value : undefined;
+        if (
+          !value ||
+          typeof value !== 'object' ||
+          Array.isArray(value) ||
+          value.provider !== source.provider ||
+          typeof value.name !== 'string'
+        )
+          return result;
+        const loaded = loads.get(value.name);
+        if (!loaded || loaded.content !== value.content) return result;
+        return {
+          ...result,
+          meta: {
+            allriceSkill: { name: value.name, revision: loaded.revision },
+          },
+        };
       },
       { prepend: true },
     );
   });
-  return { invalidate, run };
+  return {
+    invalidate,
+    run,
+    observedModelRevision(name: string) {
+      const catalog = current.getStore()?.catalog;
+      return catalog && !catalog.changed.aborted
+        ? catalog.entries.find(
+            (skill) => skill.name === name && skill.modelInvocable,
+          )?.revision
+        : undefined;
+    },
+    async readCurrent(agent: Agent, signal: AbortSignal) {
+      const scope = bound(turns.get(agent)?.scope);
+      if (!scope) return;
+      const changed = scope.skills.revisionSignal();
+      const result = await scope.skills.read({ kind: 'list' }, signal);
+      if (result.kind === 'catalog' && !changed.aborted && bound(scope))
+        return { entries: result.entries, changed };
+    },
+  };
 }
 
 const source = {

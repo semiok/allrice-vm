@@ -64,6 +64,7 @@ import {
 } from './account-capabilities/team-lease.js';
 import type { AccountScheduleWrite } from './account-host/wire.js';
 import { installSkillLoadGuard } from './account-capabilities/skill-load.js';
+import type { AppendSkillHistory } from './account-capabilities/skill-history.js';
 import {
   accountDisclosurePolicy,
   brandMediaCompactionPolicy,
@@ -3963,6 +3964,7 @@ export async function installAccountEmployeeTools(
     teamReturnHistory?(agent: Agent): ActiveAccountTeamReturn | undefined;
     subagents?: SubagentAuthority;
     plugins: PresetDefinition['plugins'];
+    appendSkillHistory?: AppendSkillHistory;
     linux: Pick<AccountGuest, 'run'>;
     writes: AccountEmployeeWriteObservation;
     readCurrent: ReadCurrent;
@@ -3991,6 +3993,7 @@ export async function installAccountEmployeeTools(
   const skillLoads = installSkillLoadGuard(
     ctx,
     input.modules.renderSkillContent,
+    input.appendSkillHistory,
   );
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,
@@ -4043,6 +4046,7 @@ export async function installAccountEmployeeTools(
     admitMemoryTools: registry.admitMemoryTools,
     admitScienceProxyTool: registry.admitScienceProxyTool,
     prepareTeamModelRequest,
+    prepareSkillHistory: skillLoads.prepareHistory,
     observeSkillLoadContext: skillLoads.observeContext,
     hasManagedWebSearch: registry.hasManagedWebSearch,
     hasScienceProxy: registry.hasScienceProxy,
