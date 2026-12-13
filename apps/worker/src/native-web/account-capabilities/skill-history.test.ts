@@ -31,6 +31,58 @@ import {
   skillHistorySource,
 } from './skill-history.js';
 import { installSkillLoadGuard } from './skill-load.js';
+import { accountEmployeeToolUnavailable } from './native-proof.js';
+
+it('keeps a native catalog denial and drops unproven results that carry other text', () => {
+  const session = Session.create(SessionId('catalog-denial-fixture'));
+  const model = { provider: 'fixture', model: 'local' };
+  const denial = 'Error: ' + accountEmployeeToolUnavailable;
+  const messages = [denial, denial + ' protected catalog value'].flatMap(
+    (text, index) => {
+      const turn = index + 1;
+      const callId = ToolCallId('catalog-denial-' + turn);
+      const call = createAssistantMessage({
+        source: model,
+        content: [
+          {
+            type: 'tool-call',
+            id: callId,
+            name: 'list_agents',
+            arguments: '{}',
+          },
+        ],
+      });
+      const result = createToolResultMessage({
+        callId,
+        isError: true,
+        content: [{ type: 'text', text }],
+      });
+      session.append('turn/start', { turn });
+      session.append('step/start', { turn, step: 1 });
+      session.append(
+        'assistant/message',
+        { message: call, turn, step: 1, stream: [] },
+        { surfaceOp: 'append' },
+      );
+      session.append(
+        'tool/result',
+        { message: result, turn, step: 1 },
+        { surfaceOp: 'append' },
+      );
+      session.append('step/end', { turn, step: 1 });
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+      return [call, result];
+    },
+  );
+  const history = readSkillHistory(session.snapshotEvents());
+  const projected = projectSkillHistory(
+    { ...model, messages },
+    history,
+    new Set(),
+    undefined,
+  );
+  expect(projected.request.messages).toEqual(messages.slice(0, 2));
+});
 
 it('preserves same-version Skill lineage through native pruning, reminders, questions and compaction', () => {
   const session = Session.create(SessionId('native-skill-history-fixture'));

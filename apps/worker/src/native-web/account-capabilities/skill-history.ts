@@ -2,6 +2,7 @@ import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
+import { accountEmployeeToolUnavailable } from './native-proof.js';
 import {
   isNativeCompactionRecord,
   isNativeTurnAdvisory,
@@ -474,9 +475,16 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         const nativeCall = nativeCalls.get(message.toolCallId);
         const catalogDigest = catalogReceipts.get(message.toolCallId);
         catalogReceipts.delete(message.toolCallId);
+        const fixedDenial =
+          message.isError &&
+          message.content.length === 1 &&
+          message.content[0]?.type === 'text' &&
+          message.content[0].text ===
+            'Error: ' + accountEmployeeToolUnavailable;
         const unprovenCatalog =
           nativeCall &&
           isCatalogRead(nativeCall.name) &&
+          !fixedDenial &&
           catalogDigest !== skillContentDigest(message.content);
         const own =
           name || (resource && !message.isError)
