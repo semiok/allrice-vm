@@ -517,16 +517,6 @@ export const baseline: readonly BaselineEntry[] = [
     sites: [String.raw`/^(?:运营|财务|科研|程序员)：\s*/u`],
   },
   {
-    file: 'apps/web/app/chatflow/user-question-composer.tsx',
-    owner: 'recommendedLabel',
-    kind: 'display',
-    use: '提问卡选项末尾的“（推荐）”改成推荐样式，只影响展示',
-    sites: [
-      String.raw`replace(/\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i)`,
-      String.raw`test(/\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i)`,
-    ],
-  },
-  {
     file: 'apps/web/app/chatflow/user-question-receipt.tsx',
     owner: 'receiptLabel',
     kind: 'display',

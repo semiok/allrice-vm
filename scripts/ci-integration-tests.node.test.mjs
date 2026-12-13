@@ -20,16 +20,14 @@ import { auditInstances, inventory } from './ci-integration-tests.mjs';
 import {
   shardArtifact,
   verifyDatabasePartitions,
-  verifyLayoutPartitions,
   verifyMixedPartitions,
   verifyStandalonePartitions,
   verifyValidationPartitions,
 } from './ci-shard-evidence.mjs';
 import {
   dispatchShard,
-  layoutFile,
-  layoutShards,
   postgresShard,
+  postgresShards,
   standaloneShard,
   standaloneShards,
   validationShard,
@@ -78,6 +76,7 @@ it('checks both database splits against the complete test inventory', () => {
     additions: {
       db: [
         'packages/database/src/native-schedule-monthly.integration.test.ts',
+        'apps/worker/src/native-web/employee-task-queue.integration.test.ts',
         'packages/database/src/new.integration.test.ts',
       ],
     },
@@ -86,9 +85,10 @@ it('checks both database splits against the complete test inventory', () => {
     [
       'tenant-workbench-browser',
       'db',
-      ['postgres', 'postgres-b'],
+      postgresShards,
       inventory.additions.db,
       postgresShard,
+      postgresShards,
     ],
     [
       'developer-bootstrap',
@@ -121,7 +121,10 @@ it('checks both database splits against the complete test inventory', () => {
     verifyDatabasePartitions(gate, 1, originals, inventory);
     const last =
       originals[
-        shardArtifact(gate, names[1], 1) + '/' + group + '-fixture/batch.json'
+        shardArtifact(gate, names.at(-1), 1) +
+          '/' +
+          group +
+          '-fixture/batch.json'
       ];
     last.expected = files.filter((file) => assign(file) === names[0]);
     assert.throws(
@@ -137,7 +140,7 @@ it('attributes matrix test plans only to shards that can run the command', () =>
     entry.file.endsWith('/theme.browser.test.ts'),
   );
   assert.deepEqual(theme?.plannedBy, [
-    'tenant-workbench-mixed / mixed: Verify tenant workspace and composer ownership in Chromium (companion files)',
+    'tenant-workbench-shards / companions: Verify tenant workspace and composer ownership in Chromium (companion files)',
   ]);
   const heavy = plan.entries.find((entry) =>
     entry.file.endsWith('/run-delivery-worker.integration.test.ts'),
@@ -154,27 +157,28 @@ it('attributes matrix test plans only to shards that can run the command', () =>
   );
 });
 
-it('requires the mixed runner to retain both browser and database batches', () => {
-  const artifact = shardArtifact('tenant-workbench-browser', 'mixed', 1);
-  const planned = [
-    ['companions.ts'],
-    ['brand.ts'],
-    ['db-browser.ts'],
-    ['http-only.ts'],
-  ];
-  const names = planned.map((_, index) => 'explicit-' + index);
-  const evidence = Object.fromEntries(
-    names.map((name, index) => [
-      artifact + '/' + name + '/batch.json',
-      { expected: planned[index], partial: false },
-    ]),
-  );
-  evidence[artifact + '/shard-manifest.json'] = { batches: names };
-  verifyMixedPartitions(1, evidence, planned);
-  names.shift();
+it('requires the browser and database batches on their own runners', () => {
+  const plan = {
+    mixed: [['db-browser.ts'], ['http-only.ts']],
+    companions: [['browser.ts'], ['brand.ts']],
+  };
+  const evidence = {};
+  for (const [shard, batches] of Object.entries(plan)) {
+    const artifact = shardArtifact('tenant-workbench-browser', shard, 1);
+    const names = batches.map((_, index) => 'explicit-' + index);
+    evidence[artifact + '/shard-manifest.json'] = { batches: names };
+    for (const [index, name] of names.entries())
+      evidence[artifact + '/' + name + '/batch.json'] = {
+        expected: batches[index],
+        partial: false,
+      };
+  }
+  verifyMixedPartitions(1, evidence, plan);
+  const companion = shardArtifact('tenant-workbench-browser', 'companions', 1);
+  evidence[companion + '/shard-manifest.json'].batches.pop();
   assert.throws(
-    () => verifyMixedPartitions(1, evidence, planned),
-    /Incomplete mixed browser batches/,
+    () => verifyMixedPartitions(1, evidence, plan),
+    /Incomplete companions browser batches/,
   );
 });
 
@@ -237,40 +241,6 @@ it('requires both standalone partitions and all three original explicit batches'
     () => verifyStandalonePartitions(1, evidence, plan),
     /Incomplete standalone-a browser batches/,
   );
-});
-
-it('requires complementary layout cases and an identical collected inventory', () => {
-  const files = {};
-  const suite =
-    'MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)';
-  const batches = layoutShards.map((shard, index) => {
-    const artifact = shardArtifact('tenant-workbench-browser', shard, 1);
-    files[artifact + '/shard-manifest.json'] = { batches: ['layout-123'] };
-    files[artifact + '/layout-123/batch.json'] = {
-      expected: [layoutFile],
-      layout: shard,
-      partial: true,
-    };
-    const instances = ['MET247 keeps the draft', 'restores the transcript'].map(
-      (title, i) => ({
-        id: String(i),
-        name: suite + ' > ' + title,
-        selectionName: suite + ' ' + title,
-        state: index === i ? 'passed' : 'skipped',
-        disposition: index === i ? 'executed' : 'filtered',
-      }),
-    );
-    files[artifact + '/layout-123/batch.json.instances.json'] = { instances };
-    return instances;
-  });
-  verifyLayoutPartitions(1, files);
-  batches[1][0].state = 'passed';
-  assert.throws(
-    () => verifyLayoutPartitions(1, files),
-    /Incorrect layout case/,
-  );
-  batches[1].shift();
-  assert.throws(() => verifyLayoutPartitions(1, files), /disagree on/);
 });
 
 const roots = [];
@@ -453,36 +423,6 @@ async function execute(root, group, args = [], env = {}, timeout = 20000) {
     stop();
   }
 }
-
-it(
-  'collects complementary layout runs through the actual Vitest reporter',
-  { timeout: 30_000 },
-  async () => {
-    const root = fixture({
-      [layoutFile]: `import {describe,it} from 'vitest';
-      describe('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
-        it('MET247 keeps the draft', () => {});
-        it('restores the transcript', () => {});
-      });`,
-    });
-    for (const shard of layoutShards) {
-      const run = await execute(root, 'layout', [], {
-        ALLRICE_CI_SHARD: shard,
-        ALLRICE_RUN_BROWSER_INTEGRATION: '1',
-      });
-      assert.equal(run.status, 0, run.stdout + run.stderr);
-    }
-    const results = receipts(root).map(
-      (receipt) => instances(receipt).instances,
-    );
-    const selected = results.flatMap((items) =>
-      items.filter((item) => item.responsible),
-    );
-    assert.equal(selected.length, 2);
-    assert.equal(new Set(selected.map((item) => item.id)).size, 2);
-    assert(selected.every((item) => item.state === 'passed'));
-  },
-);
 
 it('pauses Bridge-tagged leaves and preserves shared coverage in the same file', async () => {
   const root = fixture(

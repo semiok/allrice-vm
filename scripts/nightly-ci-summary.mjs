@@ -10,6 +10,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  currentBrowserPartitionStep,
   integrationShards,
   inspectShardCollections,
   shardArtifact,
@@ -268,7 +269,9 @@ export function summarize({
         if (
           gate === 'tenant-workbench-browser' &&
           job?.steps?.some(
-            (step) => step.name === standaloneBrowserPartitionStep,
+            (step) =>
+              step.name === standaloneBrowserPartitionStep ||
+              step.name === currentBrowserPartitionStep,
           )
         ) {
           const inventory = collection?.files['inventory.json'];

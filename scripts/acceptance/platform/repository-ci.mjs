@@ -57,13 +57,15 @@ function snapshot() {
   ).toString('utf8');
   if (!workspace.startsWith('packages:\n  - apps/*\n  - packages/*\n'))
     throw Error('CI_WORKSPACE_PLAN_CHANGED');
+  // The paused Bridge workspace remains part of the source and lock digests.
+  // CI's shared build does not produce its standalone application output.
   const buildPlan = files
     .filter((f) => /^(apps|packages)\/[^/]+\/package\.json$/.test(f.path))
     .map((f) => {
       const p = JSON.parse(
         Buffer.from(f.contentBase64, 'base64').toString('utf8'),
       );
-      return p.scripts?.build
+      return p.scripts?.build && p.name !== '@allrice/rice-bridge'
         ? {
             identity: {
               name: p.name,

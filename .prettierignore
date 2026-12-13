@@ -33,8 +33,6 @@ apps/web/app/chatflow/dsh-upstream/files/
 apps/web/app/chatflow/dsh-upstream/document/
 apps/web/app/chatflow/dsh-upstream/settings/
 
-apps/web/app/chatflow/dsh-upstream/turn-navigation/
-
 apps/web/app/chatflow/dsh-upstream/feedback/
 
 # Pinned official conversation grouping; verified with recorded compatibility patches.

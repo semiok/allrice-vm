@@ -11,12 +11,10 @@
 - 迁移 `0108_tenant_feedback_inbox.sql` 扩展既有 `allrice_run_feedback`，保留旧评价入口兼容。新增 UUID 版本令牌、分类和处理记录；旧 reviewed 状态迁移为 resolved。
 - 租户路由 `/api/v1/sessions/:id/message-feedback` 核对当前成员、会话所有权、工作区与真实助手回复，使用版本比较处理并发和撤回后重建。
 - 平台路由 `/api/v1/admin/tenant-feedback` 独立校验平台管理员；处理记录并发更新失败返回 409，不覆盖较新的反馈。
-- 固定官方 WebUI `0.1.7-rc.1`，组件、样式、controller 与适配补丁登记在 `upstream.json` 的 `message-feedback` 中，`pnpm dsh-ui:verify --source <DSH checkout>` 可重放校验。
+- 现用文案与共享消息样式助手登记在 `upstream.json` 的 `message-feedback` 中。可用 `pnpm dsh-ui:verify --source <DSH checkout>` 重放来源校验。
 
 ## 验证
 
 `message-feedback.integration.test.ts` 覆盖真实 PostgreSQL 租户隔离、成员撤销、首次并发、版本冲突、删除重建、旧入口、后台筛选与处理，确认评价不增加任务。
 
-`workbench-layout.browser.test.ts` 在 Chromium 中覆盖悬停、复制、原生反馈对话框、失败保留、撤回和后台处理；成果栏覆盖只读预览、聊天入口与标签/分栏状态保持。既有 P07 Chromium/PostgreSQL 夹具继续验证 Diff、版本变更与无意外写入。
-
-长会话回归同时核对轮次导航：观察器在完整消息子树挂载后绑定 DOM 引用，历史消息共用时间格式器，避免新增消息操作栏放大重复格式化开销。
+`tenant-feedback.browser.test.ts` 验证后台在 Chromium 中读取对应问答、提交带版本的处理记录并回读。现用文件预览与精确下载由 `native-document-preview.browser.test.ts` 和正式交付 Chromium/PostgreSQL 夹具覆盖。

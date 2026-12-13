@@ -11,7 +11,7 @@ import {
 } from '@allrice/contracts';
 import type { Attachment, RunView } from './chatflow-types';
 import css from './native-subagent-directory.module.css';
-import { ChatComposerInput } from './chat-composer';
+import { ChatComposerInput } from './native-subagent-composer-input';
 import { useAttachments } from './use-attachments';
 import { AttachmentPreviewDialog } from './attachment-preview-dialog';
 import { MessageImageGallery } from './attachment-components';
@@ -416,7 +416,6 @@ export function NativeSubagentControls({
             busy={sending || !!sendReason}
             composerInput={textarea}
             composing={composing}
-            imageOnly
             pendingAttachments={attachments.pendingAttachments}
             onOpenAttachment={attachments.setAttachmentPreview}
             onRemoveAttachment={attachments.removePendingAttachment}

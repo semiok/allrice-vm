@@ -352,6 +352,13 @@ describe('immutable CI material capture and final production inventory', () => {
           scripts: { build: 'next build' },
         }),
       );
+      file(
+        'apps/rice-bridge/package.json',
+        JSON.stringify({
+          name: '@allrice/rice-bridge',
+          scripts: { build: 'tsc -p tsconfig.build.json' },
+        }),
+      );
       git('add', '.');
       git('commit', '-qm', 'fixture');
       const sha = git('rev-parse', 'HEAD'),
@@ -412,6 +419,14 @@ describe('immutable CI material capture and final production inventory', () => {
       expect(capture.dependencyConfigurationDigest).toBe(
         repositoryDependencyDigest(archive.files),
       );
+      expect(
+        capture.packages.map(({ name }: { name: string }) => name),
+      ).toEqual([
+        '@allrice/contracts',
+        '@allrice/d-entry-principal',
+        '@allrice/dsh-native-history-source',
+        '@allrice/web',
+      ]);
       const readReceipt = () =>
         RepositoryCiReceiptSchema.parse(
           JSON.parse(readFileSync(receiptPath, 'utf8')),

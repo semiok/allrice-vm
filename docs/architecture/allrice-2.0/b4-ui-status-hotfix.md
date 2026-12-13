@@ -51,8 +51,8 @@ six cases for presence, expiry, future/null timestamps, tenant/owner isolation,
 revocation and authenticated heartbeat recovery. Unit tests also cover the
 shared feature gate, historical panel mounting, presentation and refresh races.
 
-Run `pnpm exec tsx scripts/acceptance/ui/b4-status-regression.ts` after building
-Web. It uses an isolated disposable schema and browser profile, a real signed
+The [historical 3.x browser gate](https://github.com/semiok/allrice-vm/blob/786d27ddde477044bfd7406ca81fc3f3d08b3070/scripts/acceptance/ui/b4-status-regression.ts)
+ran after building Web. It uses an isolated disposable schema and browser profile, a real signed
 synthetic portal and real API responses. Two Sessions contain eight historical
 assistant Run IDs. It verifies session switching/reload/polling, no disabled
 local-command requests, no unexpected HTTP or console errors, actual heartbeat

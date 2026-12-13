@@ -4,6 +4,11 @@ import { createServer, type Server } from 'node:http';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import {
+  OfficeRenderResponseSchema,
+  WorkbenchDeliverableSchema,
+} from '@allrice/contracts';
+import { officePreview } from '@allrice/office-runtime';
+import {
   afterAll,
   beforeAll,
   describe,
@@ -24,16 +29,43 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
+function pixelGeometry(expected: object): object;
+function pixelGeometry(expected: unknown): unknown;
+function pixelGeometry(expected: unknown): unknown {
+  if (typeof expected === 'number') {
+    return {
+      expectedPx: expected,
+      asymmetricMatch: (actual: unknown) =>
+        typeof actual === 'number' && Math.abs(actual - expected) <= 0.5,
+    };
+  }
+  if (Array.isArray(expected)) return expected.map(pixelGeometry);
+  if (expected !== null && typeof expected === 'object') {
+    return Object.fromEntries(
+      Object.entries(expected).map(([key, value]) => [
+        key,
+        pixelGeometry(value),
+      ]),
+    );
+  }
+  return expected;
+}
+
 const encode = (s: string | Buffer) => Buffer.from(s).toString('base64');
-function pdf() {
+function pdf(pageCount = 1) {
   const text = 'BT /F1 16 Tf 30 350 Td (Native PDF selectable text) Tj ET';
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    `<< /Type /Pages /Kids [${Array.from({ length: pageCount }, (_, page) => `${page ? 4 + page * 2 : 3} 0 R`).join(' ')}] /Count ${pageCount} >>`,
     '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
     `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
   ];
+  for (let page = 1; page < pageCount; page++)
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents ${5 + page * 2} 0 R >>`,
+      `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
+    );
   let result = '%PDF-1.4\n';
   const offsets = [0];
   objects.forEach((object, index) => {
@@ -41,12 +73,12 @@ function pdf() {
     result += `${index + 1} 0 obj\n${object}\nendobj\n`;
   });
   const xref = Buffer.byteLength(result);
-  result += `xref\n0 6\n0000000000 65535 f \n${offsets
+  result += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets
     .slice(1)
     .map((n) => String(n).padStart(10, '0') + ' 00000 n ')
     .join(
       '\n',
-    )}\ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+    )}\ntrailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
   return { kind: 'pdf', base64: encode(result) };
 }
 suite('DSH native document previews', () => {
@@ -200,6 +232,49 @@ suite('DSH native document previews', () => {
     );
     return { page, errors };
   }
+  function mountDelivery(
+    name: string,
+    width: number,
+    mediaType: string,
+    fixturePreview: (page: Page) => Promise<unknown>,
+    theme: 'light' | 'dark' = 'light',
+  ) {
+    const file = WorkbenchDeliverableSchema.parse({
+      objectId: '00000000-0000-4000-8000-000000009691',
+      workspaceId: '00000000-0000-4000-8000-000000000004',
+      fileName: name,
+      mediaType,
+      checksum: 'sha256:' + 'a'.repeat(64),
+      sizeBytes: 1024,
+      createdAt: '2026-12-01T00:00:00.000Z',
+      ownedByMe: true,
+      canMaintain: true,
+      revision: 1,
+      sharing: { scope: 'personal', departmentIds: [], departmentNames: [] },
+      category: 'upload',
+      sessionIds: [],
+      artifact: null,
+      isReference: false,
+      reference: null,
+      origin: 'user-upload',
+      sources: [],
+      favorite: false,
+    });
+    return mount([{ name, deliverable: file }], width, async (page) => {
+      if (theme === 'dark')
+        await page.addInitScript(() => {
+          document.addEventListener('DOMContentLoaded', () => {
+            document.documentElement.dataset.theme = 'dark';
+            document.body.toggleAttribute('data-ds-dark-theme', true);
+            document.body.style.colorScheme = 'dark';
+          });
+        });
+      const preview = await fixturePreview(page);
+      await page.route(`**/api/v1/files/${file.objectId}/preview?**`, (route) =>
+        route.fulfill({ json: preview }),
+      );
+    });
+  }
   async function loadedImage(page: Page) {
     await expect
       .poll(
@@ -309,6 +384,840 @@ suite('DSH native document previews', () => {
         }
       });
     }
+
+  const deliveryFormats = [
+    ['md', 'text/markdown'],
+    [
+      'docx',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    ],
+    [
+      'pptx',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    ],
+    ['pdf', 'application/pdf'],
+    [
+      'xlsx',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    ],
+    ['png', 'image/png'],
+  ] as const;
+
+  async function readingPreview(
+    kind: (typeof deliveryFormats)[number][0],
+    page: Page,
+  ) {
+    if (kind === 'md')
+      return {
+        kind: 'text',
+        mediaType: 'text/markdown',
+        text:
+          '# 交付成果阅读验收\n\n' +
+          '## 原生阅读正文\n\n保留文件身份与正文。\n\n'.repeat(24),
+      };
+    if (kind === 'xlsx') {
+      const ExcelJS = createRequire(resolve('apps/worker/package.json'))(
+        'exceljs',
+      );
+      const book = new ExcelJS.Workbook();
+      book
+        .addWorksheet('销售明细')
+        .addRows(
+          Array.from({ length: 80 }, (_, index) => [
+            `项目 ${index + 1}`,
+            index * 123,
+          ]),
+        );
+      book.addWorksheet('汇总').addRow(['合计', 388680]);
+      return {
+        kind: 'spreadsheet',
+        format: 'xlsx',
+        base64: Buffer.from(await book.xlsx.writeBuffer()).toString('base64'),
+      };
+    }
+    if (kind === 'png') {
+      const base64 = await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 480;
+        canvas.height = 220;
+        const context = canvas.getContext('2d')!;
+        context.fillStyle = '#3970d9';
+        context.fillRect(40, 50, 240, 120);
+        return canvas.toDataURL('image/png').split(',')[1]!;
+      });
+      return { kind: 'image', mediaType: 'image/png', base64 };
+    }
+    return {
+      ...pdf(8),
+      converted: kind !== 'pdf',
+      missingFonts: kind === 'docx' ? ['Noto Sans CJK SC'] : [],
+    };
+  }
+
+  for (const width of [1440, 390])
+    for (const theme of ['light', 'dark'] as const)
+      it.each(deliveryFormats)(
+        `MET247 native delivery paper fits and reaches the footer for %s at ${width}px ${theme}`,
+        async (kind, mediaType) => {
+          const name = `阅读验收.${kind}`;
+          const { page, errors } = await mountDelivery(
+            name,
+            width,
+            mediaType,
+            (page) => readingPreview(kind, page),
+            theme,
+          );
+          try {
+            const detail = page.getByRole('region', { name, exact: true });
+            const toolbar = detail.locator('header[aria-label="文件操作"]');
+            const reading = detail.locator('[class*="deliveryReadingArea"]');
+            const preview = reading.locator('[class*="deliveryPreview"]');
+            const footer = detail.locator('footer');
+            const pdfKind =
+              kind === 'docx' || kind === 'pptx' || kind === 'pdf';
+            const image = kind === 'png';
+            if (kind === 'md')
+              await preview
+                .getByRole('heading', { name: '交付成果阅读验收', exact: true })
+                .waitFor();
+            else if (kind === 'xlsx') {
+              await preview.getByText('销售明细', { exact: true }).waitFor();
+              await preview.getByText('汇总', { exact: true }).waitFor();
+            } else if (image) await loadedImage(page);
+            else
+              await preview
+                .getByText('Native PDF selectable text', { exact: true })
+                .first()
+                .waitFor();
+
+            const canvas = pdfKind
+              ? preview.locator('[data-pdf-preview]')
+              : preview;
+            const expectedBackground = pdfKind
+              ? theme === 'dark'
+                ? 'rgb(21, 21, 23)'
+                : 'rgb(235, 238, 242)'
+              : theme === 'dark'
+                ? 'rgb(15, 15, 15)'
+                : 'rgb(245, 245, 245)';
+            expect(
+              await canvas.evaluate(
+                (node) => getComputedStyle(node).backgroundColor,
+              ),
+            ).toBe(expectedBackground);
+            const paper =
+              kind === 'md'
+                ? preview.getByRole('region', { name: '文件正文', exact: true })
+                : preview
+                    .locator(
+                      kind === 'xlsx'
+                        ? '[data-excel-preview]'
+                        : '[data-document-zoom-surface]',
+                    )
+                    .first();
+            await paper.waitFor();
+            if (!pdfKind)
+              expect(
+                await paper.evaluate(
+                  (node) => getComputedStyle(node).backgroundColor,
+                ),
+              ).toBe('rgb(255, 255, 255)');
+            const topInset = width === 390 ? 8 : 12;
+            const inset = pdfKind ? 6 : topInset;
+            const geometry = await paper.evaluate((node, image) => {
+              const host = image
+                ? node.closest('[data-image-preview]')!
+                : (node.closest('[data-pdf-preview]') ?? node.parentElement!);
+              const style = getComputedStyle(host);
+              const box = host.getBoundingClientRect();
+              const paper = node.getBoundingClientRect();
+              const left = parseFloat(style.paddingLeft),
+                right = parseFloat(style.paddingRight);
+              const top = parseFloat(style.paddingTop),
+                bottom = parseFloat(style.paddingBottom);
+              const centred = Math.max(
+                0,
+                (host.clientWidth - left - right - paper.width) / 2,
+              );
+              return {
+                padding: [top, right, bottom, left],
+                left: paper.left - box.left - left - centred,
+                right:
+                  box.left + host.clientWidth - paper.right - right - centred,
+                top:
+                  paper.top -
+                  box.top -
+                  top -
+                  (image
+                    ? Math.max(
+                        0,
+                        (host.clientHeight - top - bottom - paper.height) / 2,
+                      )
+                    : 0),
+              };
+            }, image);
+            expect(geometry.padding).toEqual(
+              image ? [inset, 8, inset, 8] : [topInset, inset, inset, inset],
+            );
+            expect(geometry).toMatchObject(
+              pixelGeometry({ left: 0, right: 0, top: 0 }),
+            );
+            if (image) {
+              const outerInset = await preview
+                .locator(':scope > div')
+                .evaluate((node) =>
+                  parseFloat(getComputedStyle(node).paddingLeft),
+                );
+              expect(outerInset + geometry.padding[3]!).toBe(inset);
+              const element = preview.locator('[data-image-preview] img');
+              const displayed = (await element.boundingBox())!.width;
+              const intrinsic = await element.evaluate(
+                (node) => (node as HTMLImageElement).naturalWidth,
+              );
+              expect(
+                await preview
+                  .getByRole('button', { name: '选择缩放比例', exact: true })
+                  .textContent(),
+              ).toBe(`${Math.round((displayed / intrinsic) * 100)}%`);
+            }
+            if (kind === 'xlsx') {
+              const card = (await paper.boundingBox())!;
+              const canvas = (await preview.boundingBox())!;
+              expect(
+                Math.abs(card.width - (canvas.width - inset * 2)),
+              ).toBeLessThanOrEqual(0.5);
+            }
+
+            const area = (await reading.boundingBox())!;
+            const previewBox = (await preview.boundingBox())!;
+            const heading = (await toolbar.boundingBox())!;
+            const headingInset = pdfKind ? 0 : heading.height;
+            expect(area.height).toBeGreaterThan(headingInset);
+            expect(Math.abs(previewBox.y - area.y - headingInset)).toBeLessThan(
+              1,
+            );
+            if (kind !== 'md')
+              expect(
+                Math.abs(previewBox.height - (area.height - headingInset)),
+              ).toBeLessThan(1);
+            else
+              expect(previewBox.height).toBeGreaterThanOrEqual(
+                area.height - headingInset - 1,
+              );
+            expect((await footer.boundingBox())!.y).toBeGreaterThanOrEqual(
+              area.y + area.height - 1,
+            );
+            if (pdfKind) {
+              const lastPage = preview.locator('[data-pdf-page="8"]');
+              await lastPage.waitFor({ state: 'attached' });
+              expect(
+                await lastPage
+                  .locator('[data-document-zoom-surface]')
+                  .isHidden(),
+              ).toBe(true);
+              await lastPage.scrollIntoViewIfNeeded();
+              await lastPage
+                .getByText('Native PDF selectable text', { exact: true })
+                .waitFor();
+            }
+            await footer.scrollIntoViewIfNeeded();
+            const footerBox = (await footer.boundingBox())!;
+            expect(footerBox.y + footerBox.height).toBeLessThanOrEqual(
+              area.y + area.height + 1,
+            );
+            expect(errors).toEqual([]);
+          } finally {
+            await page.close();
+          }
+        },
+      );
+
+  it.each([
+    ['xlsx', 'long', 1440],
+    ['csv', 'long', 1440],
+    ['xlsx', 'fit', 1440],
+    ['csv', 'fit', 1440],
+    ['xlsx', 'long', 390],
+    ['csv', 'long', 390],
+  ] as const)(
+    'MET247 ExcelBody private scroll contract chains %s %s at %ipx to delivery actions',
+    async (format, length, width) => {
+      const rows = Array.from(
+        { length: length === 'long' ? 120 : 2 },
+        (_, row) =>
+          Array.from(
+            { length: length === 'long' ? 12 : 2 },
+            (_, col) => `R${row + 1}C${col + 1}`,
+          ),
+      );
+      let base64: string;
+      if (format === 'xlsx') {
+        const ExcelJS = createRequire(resolve('apps/worker/package.json'))(
+          'exceljs',
+        );
+        const book = new ExcelJS.Workbook();
+        book.addWorksheet('滚动验收').addRows(rows);
+        base64 = Buffer.from(await book.xlsx.writeBuffer()).toString('base64');
+      } else {
+        base64 = Buffer.from(
+          rows.map((row) => row.join(',')).join('\n'),
+        ).toString('base64');
+      }
+      const name = `滚动验收.${format}`;
+      const { page, errors } = await mountDelivery(
+        name,
+        width,
+        format === 'xlsx'
+          ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          : 'text/csv',
+        async () => ({ kind: 'spreadsheet', format, base64 }),
+      );
+      const evidence = createFailureEvidence({
+        file: import.meta.url,
+        test: `MET247 Excel wheel ${format}/${length}/${width}`,
+      });
+      evidence.observePage(page);
+      try {
+        const detail = page.getByRole('region', { name, exact: true });
+        const reading = detail.locator('[class*="deliveryReadingArea"]');
+        const footer = detail.locator('footer');
+        const preview = detail.locator('[data-excel-preview]');
+        const grid = preview.locator('.fortune-sheet-container');
+        const hit = grid.locator('.fortune-cell-area');
+        await hit.waitFor();
+        // Deliberately independent of the adapter's selector constants: DSH
+        // DOM drift must fail this mounted contract, never silently skip it.
+        expect(await preview.count()).toBe(1);
+        expect(await grid.count()).toBe(1);
+        const x = grid.locator('.luckysheet-scrollbar-x');
+        const y = grid.locator('.luckysheet-scrollbar-y');
+        expect(await x.count()).toBe(1);
+        expect(await y.count()).toBe(1);
+        const remaining = () =>
+          y.evaluate(
+            (node) => node.scrollHeight - node.clientHeight - node.scrollTop,
+          );
+        if (length === 'long')
+          await expect.poll(remaining).toBeGreaterThan(100);
+        else await expect.poll(remaining).toBe(0);
+        const pointAtTable = async () => {
+          const a = (await hit.boundingBox())!,
+            b = (await reading.boundingBox())!;
+          const top = Math.max(a.y, b.y),
+            bottom = Math.min(a.y + a.height, b.y + b.height);
+          expect(bottom - top).toBeGreaterThan(20);
+          await page.mouse.move(
+            a.x + Math.min(100, a.width / 2),
+            top + Math.min(80, (bottom - top) / 2),
+          );
+        };
+        const initialOuter = await reading.evaluate((node) => node.scrollTop);
+        await pointAtTable();
+        await page.mouse.wheel(0, 180);
+        if (length === 'long') {
+          await expect
+            .poll(() => y.evaluate((node) => node.scrollTop))
+            .toBeGreaterThan(0);
+          expect(await reading.evaluate((node) => node.scrollTop)).toEqual(
+            initialOuter,
+          );
+          await page.mouse.wheel(0, 100_000);
+          await expect.poll(remaining).toBeLessThanOrEqual(0.5);
+          expect(await reading.evaluate((node) => node.scrollTop)).toEqual(
+            initialOuter,
+          );
+        } else {
+          await expect
+            .poll(() => reading.evaluate((node) => node.scrollTop))
+            .toBeGreaterThan(initialOuter);
+          expect(await y.evaluate((node) => node.scrollTop)).toEqual(0);
+        }
+        // The next real wheel stays over the table. No click/scrollIntoView or
+        // programmatic outer scrolling is allowed to make the footer visible.
+        await pointAtTable();
+        await page.mouse.wheel(0, 1000);
+        await expect
+          .poll(async () => {
+            const a = (await reading.boundingBox())!,
+              b = (await footer.boundingBox())!;
+            return b.y >= a.y - 0.5 && b.y + b.height <= a.y + a.height + 0.5;
+          })
+          .toBe(true);
+        for (const name of ['引用到对话', '下载']) {
+          expect(
+            await footer
+              .getByRole('button', { name, exact: true })
+              .evaluate((node) => {
+                const r = node.getBoundingClientRect();
+                return node.contains(
+                  document.elementFromPoint(
+                    r.x + r.width / 2,
+                    r.y + r.height / 2,
+                  ),
+                );
+              }),
+          ).toBe(true);
+        }
+        const bottomOuter = await reading.evaluate((node) => node.scrollTop);
+        expect(bottomOuter).toBeGreaterThan(initialOuter);
+        await pointAtTable();
+        if (length === 'long') {
+          await page.mouse.wheel(0, -100_000);
+          await expect
+            .poll(() => y.evaluate((node) => node.scrollTop))
+            .toEqual(0);
+          expect(await reading.evaluate((node) => node.scrollTop)).toEqual(
+            bottomOuter,
+          );
+        }
+        await page.mouse.wheel(0, -1000);
+        await expect
+          .poll(() => reading.evaluate((node) => node.scrollTop))
+          .toEqual(0);
+        await pointAtTable();
+        // This exception must leave modified wheels at the original grid
+        // handler. Excel's existing buttons remain the zoom entry point.
+        const zoom = preview.locator('.fortune-zoom-ratio');
+        const scale = await zoom.innerText();
+        for (const modifier of ['Control', 'Meta']) {
+          await page.keyboard.down(modifier);
+          await page.mouse.wheel(0, -120);
+          await page.keyboard.up(modifier);
+          expect(await zoom.innerText()).toBe(scale);
+        }
+        expect(await page.evaluate(() => window.visualViewport!.scale)).toBe(1);
+        await preview
+          .getByRole('button', { name: '放大', exact: true })
+          .click();
+        await expect.poll(() => zoom.innerText()).not.toBe(scale);
+        await preview
+          .getByRole('button', { name: '缩小', exact: true })
+          .click();
+        await expect.poll(() => zoom.innerText()).toBe(scale);
+        expect(errors).toEqual([]);
+      } catch (error) {
+        await evidence.capture(error);
+        throw error;
+      } finally {
+        evidence.dispose();
+        await page.close();
+      }
+    },
+    30_000,
+  );
+  it.each([
+    ['image-fit', 1440],
+    ['image-tall', 1440],
+    ['image-tall', 390],
+    ['pdf', 1440],
+    ['docx', 1440],
+    ['pptx', 1440],
+  ] as const)(
+    'MET247 native wheel chaining reaches delivery footer for %s at %ipx',
+    async (kind, width) => {
+      const image = kind.startsWith('image');
+      const name = `滚动验收.${image ? 'png' : kind}`;
+      const { page, errors } = await mountDelivery(
+        name,
+        width,
+        image ? 'image/png' : 'application/pdf',
+        async (page) => {
+          if (!image) return { ...pdf(4), converted: kind !== 'pdf' };
+          const base64 = await page.evaluate((tall) => {
+            const canvas = document.createElement('canvas');
+            canvas.width = 600;
+            canvas.height = tall ? 2400 : 100;
+            const ctx = canvas.getContext('2d')!;
+            ctx.fillStyle = '#3970d9';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            return canvas.toDataURL('image/png').split(',')[1]!;
+          }, kind === 'image-tall');
+          return { kind: 'image', mediaType: 'image/png', base64 };
+        },
+      );
+      const evidence = createFailureEvidence({
+        file: import.meta.url,
+        test: `MET247 document wheel ${kind}/${width}`,
+      });
+      evidence.observePage(page);
+      try {
+        const detail = page.getByRole('region', { name, exact: true });
+        const reading = detail.locator('[class*="deliveryReadingArea"]');
+        const footer = detail.locator('footer');
+        const frame = detail.locator('[data-document-zoom-frame]');
+        if (kind.startsWith('image')) {
+          await expect
+            .poll(() =>
+              detail
+                .locator('[data-image-preview] img')
+                .evaluate((n) => (n as HTMLImageElement).naturalWidth),
+            )
+            .toBe(600);
+        } else {
+          await detail
+            .getByText('Native PDF selectable text', { exact: true })
+            .first()
+            .waitFor();
+        }
+        if (kind === 'image-tall') {
+          // Keep the fractional edge beyond the geometry matcher's tolerance,
+          // even when platform metrics give the reading area an integer height.
+          await reading.evaluate((node) => {
+            if (node.getBoundingClientRect().height % 1 === 0)
+              (node as HTMLElement).style.marginBlockEnd = '0.25px';
+          });
+        }
+        const inner = detail.locator('[data-document-zoom-scrollport]');
+
+        if (kind.startsWith('image')) {
+          const geometry = await detail.evaluate((node) => {
+            const rect = (selector: string) =>
+              node.querySelector(selector)!.getBoundingClientRect().toJSON();
+            const frame = node.querySelector<HTMLElement>(
+              '[data-document-zoom-frame]',
+            )!;
+            const parent = frame.parentElement!;
+            const parentStyle = getComputedStyle(parent);
+            return {
+              supported: CSS.supports('height', 'round(down, 100%, 1px)'),
+              inner: rect('[data-document-zoom-scrollport]'),
+              frame: frame.getBoundingClientRect().toJSON(),
+              parent: parent.getBoundingClientRect().toJSON(),
+              insetLeft:
+                parseFloat(parentStyle.borderLeftWidth) +
+                parseFloat(parentStyle.paddingLeft),
+              insetRight:
+                parseFloat(parentStyle.borderRightWidth) +
+                parseFloat(parentStyle.paddingRight),
+              host: rect('[class*="deliveryViewport"]'),
+              reading: rect('[class*="deliveryReadingArea"]'),
+              toolbar: rect('header[aria-label="文件操作"]'),
+            };
+          });
+
+          expect(geometry.supported).toBe(true);
+          expect(geometry.inner.height).toEqual(
+            pixelGeometry(Math.floor(geometry.frame.height)),
+          );
+          expect(geometry.frame.height - geometry.inner.height).toBeLessThan(1);
+          expect(geometry.parent).toEqual(pixelGeometry(geometry.host));
+          // The native frame fills its parent's content box, including when
+          // the image canvas gives that parent inline padding.
+          expect(geometry.frame.x).toEqual(
+            pixelGeometry(geometry.parent.x + geometry.insetLeft),
+          );
+          expect(geometry.frame.right).toEqual(
+            pixelGeometry(geometry.parent.right - geometry.insetRight),
+          );
+          expect(geometry.frame.width).toEqual(
+            pixelGeometry(
+              geometry.parent.width - geometry.insetLeft - geometry.insetRight,
+            ),
+          );
+          expect(geometry.reading.x).toEqual(pixelGeometry(geometry.host.x));
+          expect(geometry.reading.y).toEqual(pixelGeometry(geometry.toolbar.y));
+          expect(geometry.toolbar.bottom).toEqual(
+            pixelGeometry(geometry.host.y),
+          );
+          expect(geometry.reading.bottom).toEqual(
+            pixelGeometry(geometry.host.bottom),
+          );
+          for (const key of ['y', 'height'] as const)
+            expect(geometry.frame[key]).toEqual(
+              pixelGeometry(geometry.host[key]),
+            );
+          // Platforms with non-overlay scrollbars reserve width in the reader.
+          expect(geometry.host.right).toBeLessThanOrEqual(
+            geometry.reading.right,
+          );
+          for (const key of ['x', 'y', 'width'] as const)
+            expect(geometry.inner[key]).toEqual(
+              pixelGeometry(geometry.frame[key]),
+            );
+          // The real long-image cases retain the fractional outer viewport
+          // that exposed the failure; only the inner viewport is rounded.
+          if (kind === 'image-tall')
+            expect(geometry.frame.height % 1).toBeGreaterThan(0);
+        }
+        const hit = inner;
+        const box = (await hit.boundingBox())!;
+        await page.mouse.move(
+          box.x + box.width / 2,
+          box.y + Math.min(box.height / 2, 180),
+        );
+        const initialOuter = await reading.evaluate((node) => node.scrollTop);
+
+        await page.mouse.wheel(0, 180);
+        if (kind === 'image-fit') {
+          await expect
+            .poll(() => reading.evaluate((n) => n.scrollTop))
+            .toBeGreaterThan(initialOuter);
+          expect(await inner.evaluate((n) => n.scrollTop)).toEqual(
+            pixelGeometry(0),
+          );
+        } else {
+          await expect
+            .poll(() => inner.evaluate((n) => n.scrollTop))
+            .toBeGreaterThan(0);
+          expect(await reading.evaluate((n) => n.scrollTop)).toEqual(
+            pixelGeometry(initialOuter),
+          );
+        }
+
+        // Use actual browser wheel input, not scrollIntoView or a footer click
+        // that could auto-scroll and hide the original regression.
+
+        await page.mouse.wheel(0, 100_000);
+        await expect
+          .poll(() =>
+            inner.evaluate(
+              (n) => n.scrollHeight - n.clientHeight - n.scrollTop,
+            ),
+          )
+          .toBeLessThanOrEqual(1);
+
+        if (kind === 'image-tall') {
+          // Keep the existing separator before the next independent gesture.
+          // The d6 first failures show this interval alone does not repair the
+          // fractional inner boundary; no additional wheel input is added.
+          // https://chromium.googlesource.com/chromium/src/+/HEAD/content/browser/renderer_host/input/mouse_wheel_phase_handler.h
+          await page.waitForTimeout(550);
+        }
+
+        await page.mouse.wheel(0, 1000);
+
+        await expect
+          .poll(async () => {
+            const a = (await reading.boundingBox())!,
+              b = (await footer.boundingBox())!;
+            return b.y >= a.y - 0.5 && b.y + b.height <= a.y + a.height + 0.5;
+          })
+          .toBe(true);
+        for (const name of ['引用到对话', '下载', '收藏']) {
+          const button = footer.getByRole('button', { name, exact: true });
+          expect(
+            await button.evaluate((n) => {
+              const r = n.getBoundingClientRect();
+              return n.contains(
+                document.elementFromPoint(
+                  r.x + r.width / 2,
+                  r.y + r.height / 2,
+                ),
+              );
+            }),
+          ).toBe(true);
+        }
+        expect(await footer.innerText()).toContain('我的上传');
+        expect(await footer.innerText()).toContain('来自对话');
+        if (kind.startsWith('image')) {
+          await inner.evaluate((n) => {
+            n.scrollTop = 0;
+          });
+          const visible = (await hit.boundingBox())!;
+          const outer = (await reading.boundingBox())!;
+          const top = Math.max(visible.y, outer.y);
+          const bottom = Math.min(
+            visible.y + visible.height,
+            outer.y + outer.height,
+          );
+          expect(bottom - top).toBeGreaterThan(0);
+          await page.mouse.move(
+            visible.x + visible.width / 2,
+            top + (bottom - top) / 3,
+          );
+          await page.waitForTimeout(550);
+          await page.mouse.wheel(0, -1000);
+          await expect
+            .poll(() => reading.evaluate((n) => n.scrollTop))
+            .toEqual(pixelGeometry(0));
+        }
+        {
+          await reading.evaluate((n) => {
+            n.scrollTop = 0;
+          });
+          await inner.evaluate((n) => {
+            n.scrollTop = 0;
+          });
+          const b = (await inner.boundingBox())!;
+          await page.mouse.move(
+            b.x + b.width / 2,
+            b.y + Math.min(140, b.height / 2),
+          );
+          const scale = () =>
+            frame.evaluate((n) =>
+              Number(n.style.getPropertyValue('--document-zoom')),
+            );
+          for (const modifier of ['Control', 'Meta']) {
+            const before = await scale();
+            await page.keyboard.down(modifier);
+            await page.mouse.wheel(0, -120);
+            await page.keyboard.up(modifier);
+            await expect.poll(scale).toBeGreaterThan(before);
+          }
+          expect(await page.evaluate(() => window.visualViewport!.scale)).toBe(
+            1,
+          );
+          await detail
+            .getByRole('button', { name: '选择缩放比例', exact: true })
+            .click();
+          await page
+            .getByRole('menuitem', { name: '200%', exact: true })
+            .click();
+          await expect
+            .poll(() =>
+              inner.evaluate((node) => node.scrollWidth - node.clientWidth),
+            )
+            .toBeGreaterThan(0);
+          await inner.evaluate((n) => {
+            n.scrollLeft = 0;
+            n.scrollTop = 0;
+          });
+          // Start on blank document space so native PDF text selection keeps
+          // its own pointer behavior while image/PDF/Office overflow can pan.
+          await page.mouse.move(b.x + 150, b.y + 70);
+          await page.mouse.down();
+          await page.mouse.move(b.x + 90, b.y + 35, { steps: 5 });
+          await page.mouse.up();
+          await expect
+            .poll(() => inner.evaluate((n) => n.scrollLeft))
+            .toBeGreaterThan(0);
+        }
+        expect(errors).toEqual([]);
+      } catch (error) {
+        await evidence.capture(error);
+        throw error;
+      } finally {
+        evidence.dispose();
+        await page.close();
+      }
+    },
+    30000,
+  );
+  it
+    .skipIf(!process.env.ALLRICE_OFFICE_PREVIEW_DIR)
+    .each(['docx', 'xlsx', 'pptx'])(
+    'MET160 real %s renderer output opens in native zoom viewport',
+    { tags: ['manual:ALLRICE_OFFICE_PREVIEW_DIR'], timeout: 25_000 },
+    async (format) => {
+      const rendered = OfficeRenderResponseSchema.parse(
+        JSON.parse(
+          await readFile(
+            join(process.env.ALLRICE_OFFICE_PREVIEW_DIR!, `${format}.json`),
+            'utf8',
+          ),
+        ),
+      );
+      const { page: browserPage, errors } = await mount([
+        { name: `renderer.${format}`, preview: officePreview(rendered) },
+      ]);
+      try {
+        const preview = browserPage.getByRole('region', {
+          name: 'Office 文档预览',
+        });
+        const page = preview.getByRole('img', { name: 'Office 文档第 1 页' });
+        await page.waitFor();
+        await expect
+          .poll(() =>
+            page.evaluate((element: HTMLImageElement) => element.naturalWidth),
+          )
+          .toBeGreaterThan(500);
+        await preview
+          .locator('[data-document-zoom-frame]')
+          .scrollIntoViewIfNeeded();
+        const frame = await preview
+          .locator('[data-document-zoom-mode]')
+          .boundingBox();
+        expect(frame).not.toBeNull();
+        await browserPage.mouse.move(
+          frame!.x + frame!.width / 2,
+          frame!.y + frame!.height - 20,
+        );
+        await preview.getByRole('button', { name: '选择缩放比例' }).click();
+        await browserPage
+          .getByRole('menuitem', { name: '150%', exact: true })
+          .click();
+        await expect
+          .poll(() =>
+            preview.getByRole('button', { name: '选择缩放比例' }).innerText(),
+          )
+          .toContain('150%');
+        await preview.getByRole('button', { name: '选择缩放比例' }).click();
+        await browserPage
+          .getByRole('menuitem', { name: '适应宽度', exact: true })
+          .click();
+        await preview
+          .locator('[data-document-zoom-scrollport]')
+          .evaluate((element) => {
+            element.scrollTop = 0;
+            element.scrollLeft = 0;
+          });
+        await preview.evaluate((element) =>
+          element.scrollIntoView({ block: 'start' }),
+        );
+
+        if (rendered.pages.length > 1) {
+          await preview
+            .getByRole('img', { name: 'Office 文档第 2 页' })
+            .scrollIntoViewIfNeeded();
+        }
+      } finally {
+        expect(errors).toEqual([]);
+        await browserPage.close();
+      }
+    },
+  );
+
+  it('shows Office pages and actual formula errors without confusing rendering with layout approval', async () => {
+    const png =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aXioAAAAASUVORK5CYII=';
+    const office = {
+      kind: 'office',
+      checksum: `sha256:${'a'.repeat(64)}`,
+      format: 'xlsx',
+      pageCount: 3,
+      pages: [
+        { number: 1, base64: png },
+        { number: 2, base64: png },
+      ],
+      formulaCount: 2,
+      formulaErrorCount: 1,
+      formulas: [
+        { sheet: '明细', cell: 'C2', formula: 'B2*2', type: 'n', value: 60 },
+        {
+          sheet: '明细',
+          cell: 'D2',
+          formula: '1/0',
+          type: 'e',
+          value: '#DIV/0!',
+        },
+      ],
+    };
+    const { page: browserPage, errors } = await mount([
+      { name: 'formula.xlsx', preview: office },
+    ]);
+    try {
+      const preview = browserPage.getByRole('region', {
+        name: 'Office 文档预览',
+      });
+      await preview.waitFor();
+      expect(await preview.innerText()).toContain('发现 1 个公式错误');
+      expect(await preview.innerText()).toContain('展示前 2 页');
+      await preview.locator('summary').click();
+      expect(await preview.innerText()).toContain('#DIV/0!');
+      expect(await preview.innerText()).toContain('60');
+      await preview.getByRole('img', { name: 'Office 文档第 2 页' }).waitFor();
+      expect(
+        await preview.getByRole('button', { name: /上一页|下一页/ }).count(),
+      ).toBe(0);
+      expect(
+        await preview.locator('[data-document-zoom-scrollport]').count(),
+      ).toBe(1);
+      expect(await preview.innerText()).not.toContain('请检查分页');
+    } finally {
+      expect(errors).toEqual([]);
+      await browserPage.close();
+    }
+  });
 
   it('keeps missing fonts in the native toolbar notice without blocking the PDF', async () => {
     const { page, errors } = await mount(

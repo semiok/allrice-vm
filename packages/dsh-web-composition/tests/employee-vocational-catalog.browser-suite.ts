@@ -680,6 +680,29 @@ export function registerVocationalCatalogTests() {
             | undefined;
           let lostSkillReplays = 0;
           const repository = 'https://github.com/example/translation-review';
+          let industryPacks: MeIndustryPacksResponse['packs'] = [];
+          let emptyIndustryReads = 0;
+          let publishedIndustryReads = 0;
+          await page.route('**/api/v1/me/industry-packs?*', async (route) => {
+            const request = route.request();
+            expect(request.method()).toBe('GET');
+            expect(new URL(request.url()).searchParams.get('workspaceId')).toBe(
+              target.workspaceId,
+            );
+            expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
+              target.personId,
+            );
+            if (!industryPacks.length) emptyIndustryReads++;
+            else publishedIndustryReads++;
+            return route.fulfill({
+              json: {
+                organizationId: target.organizationId,
+                workspaceId: target.workspaceId,
+                viewerId: target.personId,
+                packs: industryPacks,
+              } satisfies MeIndustryPacksResponse,
+            });
+          });
           const queueUrl = '**/api/v1/me/native-task-queue?*';
           let holdQueue = false;
           let queueReadsDuringFailure = 0;
@@ -2393,6 +2416,7 @@ export function registerVocationalCatalogTests() {
           await shelf
             .getByText('暂无已发布的行业能力。', { exact: true })
             .waitFor();
+          expect(emptyIndustryReads).toBeGreaterThan(0);
           expect(
             await shelf.getByRole('tablist', { name: '行业能力包' }).count(),
           ).toBe(0);
@@ -2464,6 +2488,7 @@ export function registerVocationalCatalogTests() {
             .click();
 
           // Exercise the release through the installed catalog and native composer.
+          await shelf.waitFor({ state: 'hidden' });
           const release = materialsSciencePackRelease;
           const { catalog, releaseDigest, volumes } = release;
           // The native @ menu also searches the active employee's files.
@@ -2484,49 +2509,68 @@ export function registerVocationalCatalogTests() {
               });
             },
           );
-          await page.route('**/api/v1/me/industry-packs?*', async (route) => {
-            expect(route.request().method()).toBe('GET');
-            return route.fulfill({
-              json: {
-                organizationId: target.organizationId,
-                workspaceId: target.workspaceId,
-                viewerId: target.personId,
-                packs: [
-                  {
-                    packId: release.packId,
-                    displayName: release.displayName,
-                    shortName: release.shortName,
-                    description: release.description,
-                    contentVersion: release.contentVersion,
-                    contractVersion: release.contractVersion,
-                    catalog,
-                    releaseDigest,
-                    memoryTierMiB: release.defaultMemoryTierMiB,
-                    volumes: [...volumes],
-                    revision: 1,
-                    volumeHealth: 'pending_host_probe',
-                    canManage: false,
-                    employees: [
-                      {
-                        instanceId: target.employeeInstanceId,
-                        enabled: true,
-                        optedOut: false,
-                        bindingRevision: null,
-                        revokedAt: null,
-                      },
-                    ],
-                  },
-                ],
-              } satisfies MeIndustryPacksResponse,
-            });
-          });
+          industryPacks = [
+            {
+              packId: release.packId,
+              displayName: release.displayName,
+              shortName: release.shortName,
+              description: release.description,
+              contentVersion: release.contentVersion,
+              contractVersion: release.contractVersion,
+              catalog,
+              releaseDigest,
+              memoryTierMiB: release.defaultMemoryTierMiB,
+              volumes: [...volumes],
+              revision: 1,
+              volumeHealth: 'pending_host_probe',
+              canManage: false,
+              employees: [
+                {
+                  instanceId: target.employeeInstanceId,
+                  enabled: true,
+                  optedOut: false,
+                  bindingRevision: null,
+                  revokedAt: null,
+                },
+              ],
+            },
+          ];
 
-          await openCatalog(page);
+          await stale();
+          const industryReply = page.waitForResponse(
+            (response) =>
+              response.ok() &&
+              new URL(response.url()).pathname === '/api/v1/me/industry-packs',
+          );
           await page.evaluate(() =>
             window.dispatchEvent(new Event('allrice:industry-pack-changed')),
           );
+          await openCatalog(page);
+          expect(
+            await industryReply.then((response) => response.json()),
+          ).toMatchObject({
+            packs: [{ packId: release.packId }],
+          });
+          await expect.poll(() => publishedIndustryReads).toBeGreaterThan(0);
           const industry = page.getByRole('tab', { name: /^行业能力 1/ });
-          await industry.click();
+          try {
+            await industry.click();
+          } catch (error) {
+            await writeFile(
+              join(out, 'failed-industry-publication.json'),
+              JSON.stringify(
+                {
+                  emptyIndustryReads,
+                  publishedIndustryReads,
+                  text: await shelf.innerText(),
+                  errors,
+                },
+                null,
+                2,
+              ),
+            );
+            throw error;
+          }
           const groupFilters = shelf.getByRole('group', {
             name: '行业内容分类筛选',
           });

@@ -12,7 +12,6 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { readBrandMediaResponse, mayBeScopeDenial } from './frontend-request';
-import type { BrandMediaClientScope } from './frontend-wiring';
 import css from './frontend-module-entry.module.css';
 
 export const brandMediaModuleEntrySchema = z.object({
@@ -24,6 +23,15 @@ export const brandMediaModuleEntrySchema = z.object({
 const catalogSchema = z.object({
   modules: z.array(brandMediaModuleEntrySchema),
 });
+
+type BrandMediaClientScope = {
+  workspaceId: string;
+  instanceId: string;
+  organizationId: string;
+  ownerId: string;
+  headers: Record<string, string>;
+  panelThreadId?: string;
+};
 
 export function createBrandMediaModuleClient(
   scope: BrandMediaClientScope,

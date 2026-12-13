@@ -4,10 +4,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
   dispatchShard,
-  layoutFile,
-  layoutPattern,
-  layoutShards,
   postgresShard,
+  postgresShards,
   standaloneShard,
   standaloneShards,
   validationShard,
@@ -17,12 +15,11 @@ import {
 export const integrationShards = {
   validate: validationShards,
   'tenant-workbench-browser': [
-    ...layoutShards,
+    'companions',
     ...standaloneShards,
     'mixed',
     'tenant-admin',
-    'postgres',
-    'postgres-b',
+    ...postgresShards,
   ],
   'developer-bootstrap': [
     'setup',
@@ -34,8 +31,21 @@ export const integrationShards = {
 };
 export const standaloneBrowserPartitionStep =
   'Verify complete browser partitions including both standalone shards';
+export const currentBrowserPartitionStep =
+  'Verify complete browser and three PostgreSQL partitions';
+const twoStandaloneBrowserShards = [
+  'layout-a',
+  'layout-b',
+  'standalone-a',
+  'standalone-b',
+  'mixed',
+  'tenant-admin',
+  'postgres',
+  'postgres-b',
+];
 const previousBrowserShards = [
-  ...layoutShards,
+  'layout-a',
+  'layout-b',
   'standalone',
   'companions',
   'mixed',
@@ -54,10 +64,12 @@ export function shardsForGate(gate, job) {
     return undefined;
   }
   if (gate === 'tenant-workbench-browser') {
-    if (names.includes(standaloneBrowserPartitionStep))
+    if (names.includes(currentBrowserPartitionStep))
       return integrationShards[gate];
+    if (names.includes(standaloneBrowserPartitionStep))
+      return twoStandaloneBrowserShards;
     if (names.includes('Verify complete browser and PostgreSQL partitions'))
-      return integrationShards[gate]
+      return twoStandaloneBrowserShards
         .filter((shard) => shard !== 'standalone-b')
         .map((shard) => (shard === 'standalone-a' ? 'standalone' : shard));
     if (names.includes('Verify complete browser partitions'))
@@ -162,63 +174,12 @@ export function verifyValidationPartitions(attempt, files, inventory) {
   }
 }
 
-export function verifyLayoutPartitions(attempt, files) {
-  let original;
-  for (const shard of layoutShards) {
-    const [prefix, ...extra] = batchesForShard(
-      'tenant-workbench-browser',
-      shard,
-      attempt,
-      files,
-    );
-    const batch = files[prefix + 'batch.json'];
-    const instances = files[prefix + 'batch.json.instances.json']?.instances;
-    if (
-      extra.length ||
-      !batch?.partial ||
-      batch.layout !== shard ||
-      batch.expected?.length !== 1 ||
-      batch.expected[0] !== layoutFile ||
-      !Array.isArray(instances)
-    )
-      throw Error('Missing layout partition: ' + shard);
-    const pattern = new RegExp(layoutPattern(shard));
-    let executed = 0;
-    const collected = instances
-      .map(({ id, name, selectionName, state, disposition }) => {
-        if (typeof selectionName !== 'string')
-          throw Error('Missing layout selection name: ' + name);
-        const selected = pattern.test(selectionName);
-        if (
-          (selected && disposition === 'filtered') ||
-          (!selected && state === 'passed')
-        )
-          throw Error('Incorrect layout case selection: ' + name);
-        if (state === 'passed') {
-          executed++;
-        }
-        // A platform/manual skip in its own shard must remain a skip when filtered.
-        return JSON.stringify([id, name, selectionName]);
-      })
-      .sort();
-    if (
-      !executed ||
-      new Set(collected).size !== collected.length ||
-      (original && JSON.stringify(original) !== JSON.stringify(collected))
-    )
-      throw Error('Layout shards disagree on the collected cases');
-    original = collected;
-  }
-}
-
 export function verifyDatabasePartitions(gate, attempt, files, inventory) {
   const postgres = gate === 'tenant-workbench-browser';
   const group = postgres ? 'db' : 'dispatch';
   const partitionFor = postgres ? postgresShard : dispatchShard;
   const planned = postgres ? inventory.additions.db : inventory.files;
-  const shards = postgres
-    ? ['postgres', 'postgres-b']
-    : ['dispatch', 'dispatch-b'];
+  const shards = postgres ? postgresShards : ['dispatch', 'dispatch-b'];
   for (const shard of shards) {
     const batches = batchesForShard(gate, shard, attempt, files)
       .map((prefix) => files[prefix + 'batch.json'])
@@ -253,10 +214,13 @@ function verifyBrowserBatches(attempt, files, shard, planned) {
   return batches;
 }
 
-export function verifyMixedPartitions(attempt, files, planned) {
-  if (!Array.isArray(planned) || planned.length < 3)
+export function verifyMixedPartitions(attempt, files, inventory) {
+  if (!Array.isArray(inventory.mixed) || inventory.mixed.length < 2)
     throw Error('Missing mixed browser plan');
-  verifyBrowserBatches(attempt, files, 'mixed', planned);
+  if (!Array.isArray(inventory.companions) || inventory.companions.length < 2)
+    throw Error('Missing browser companions plan');
+  verifyBrowserBatches(attempt, files, 'mixed', inventory.mixed);
+  verifyBrowserBatches(attempt, files, 'companions', inventory.companions);
 }
 
 export function verifyStandalonePartitions(attempt, files, inventory) {
@@ -390,8 +354,7 @@ if (
       verifyValidationPartitions(Number(attempt), files, inventory.files);
     } else {
       if (gate === 'tenant-workbench-browser') {
-        verifyLayoutPartitions(Number(attempt), files);
-        verifyMixedPartitions(Number(attempt), files, inventory.mixed);
+        verifyMixedPartitions(Number(attempt), files, inventory);
         verifyStandalonePartitions(Number(attempt), files, inventory);
       }
       verifyDatabasePartitions(gate, Number(attempt), files, inventory);

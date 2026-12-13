@@ -26,24 +26,28 @@ export async function verifyDeliveryBrowser(input: {
     write: false,
     outdir: '/unused-delivery-facts',
     platform: 'browser',
-    format: 'iife',
+    format: 'esm',
+    splitting: true,
+    entryNames: 'app',
     jsx: 'automatic',
     loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
     define: { 'process.env.NODE_ENV': '"development"' },
   });
+  const assets = new Map<string, Uint8Array>(
+    built.outputFiles.map((file: { path: string; contents: Uint8Array }) => [
+      file.path.slice(file.path.lastIndexOf('/')),
+      file.contents,
+    ]),
+  );
   const server = createServer((req, res) => {
     const url = new URL(req.url!, 'http://127.0.0.1');
-    if (url.pathname === '/app.js' || url.pathname === '/app.css') {
-      const extension = url.pathname.endsWith('.css') ? '.css' : '.js';
+    const asset = assets.get(url.pathname);
+    if (asset) {
       res.setHeader(
         'content-type',
-        extension === '.css' ? 'text/css' : 'text/javascript',
+        url.pathname.endsWith('.css') ? 'text/css' : 'text/javascript',
       );
-      res.end(
-        built.outputFiles.find((f: { path: string }) =>
-          f.path.endsWith(extension),
-        )?.contents ?? '',
-      );
+      res.end(Buffer.from(asset));
     } else if (url.pathname === '/') {
       res.setHeader('content-type', 'text/html; charset=utf-8');
       const config = JSON.stringify({
@@ -55,7 +59,7 @@ export async function verifyDeliveryBrowser(input: {
         },
       }).replaceAll('<', '\\u003c');
       res.end(
-        `<div id="root"></div><script id="fixture-input" type="application/json">${config}</script><link rel="stylesheet" href="/app.css"><script src="/app.js"></script>`,
+        `<div id="root"></div><script id="fixture-input" type="application/json">${config}</script><link rel="stylesheet" href="/app.css"><script type="module" src="/app.js"></script>`,
       );
     } else
       void input

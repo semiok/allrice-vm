@@ -56,9 +56,9 @@ ZIP 不超过 8 MB，沿用 Bridge 已有的有界归档读写组件（共享 `@
 
 `personal-skill-intent.test.ts` 使用真实验收原话检查多句、文件名引号、标点、临时使用与长期安装边界。`personal-skills.integration.test.ts` 使用独立 PostgreSQL schema 和合成账号，覆盖真实附件/Broker/原生解析、跨账号隔离、冻结、重复写入、撤权、旧历史、平台同名与配发撤回。
 
-`allrice-model-errors-native.test.mjs` 以真实固定 DSH 运行时和 loopback 模型传输验证原生加载、斜杠、再绑定及撤权后的模型/压缩边界。`workbench-layout.browser.test.ts` 验证桌面和手机设置已移除该菜单、旧链接安全回到个人偏好且不发起技能写入。历史技能交付的 Dev 验收另行记录真实用户模型任务和准确加载收据，不能用上述确定性测试替代。
+`allrice-model-errors-native.test.mjs` 以真实固定 DSH 运行时和 loopback 模型传输验证原生加载、斜杠、再绑定及撤权后的模型/压缩边界。`employee-vocational-catalog.browser-suite.ts` 在原生员工工作台核对技能目录、实例范围与启用回执。历史技能交付的 Dev 验收另行记录真实用户模型任务和准确加载收据，不能用上述确定性测试替代。
 
-PR2 增加同一隔离 PostgreSQL 链路的 ZIP 选择、取消、配额/物理字节回收、重复副本复用、私有资源和脚本冻结验证；`composer-isolation.browser.test.ts` 覆盖真实上传控件的桌面/手机 ZIP 请求；原生 Broker 往返检查覆盖安装参数联合类型与固定 Python 脚本。历史平台脚本与 Bridge 归档回归一并保留。
+PR2 增加同一隔离 PostgreSQL 链路的 ZIP 选择、取消、配额/物理字节回收、重复副本复用、私有资源和脚本冻结验证；`account-personal-skill.integration.test.ts` 核对原生账号宿主的个人 ZIP 路径。原生 Broker 往返检查覆盖安装参数联合类型与固定 Python 脚本。历史平台脚本与 Bridge 归档回归一并保留。
 
 PR3 使用公开 HTTP 夹具验证固定提交、错误来源、限流/超时、资源边界和不携带授权；真实 Broker/原生解析/独立 PostgreSQL 测试覆盖多候选、分支移动、未知存储写入结果、无联网重用和来源授权混淆。原生 schema 往返与桌面/手机来源展示均纳入提交前检查。Dev 另行使用真实公开来源与普通隔离账号，核对实际冻结版本及新会话采用，不把模拟网络测试当成实际交付。
 

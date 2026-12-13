@@ -23,7 +23,7 @@
 ## 验证与回退
 
 - `pnpm exec vitest run apps/web`：411 项通过。普通命令跳过有独立环境门禁的测试，浏览器套件按下一条单独执行，不计作已通过。
-- `ALLRICE_RUN_BROWSER_INTEGRATION=1 pnpm exec vitest run --maxWorkers=1 --testTimeout=30000 apps/web/app/chatflow/workbench-layout.browser.test.ts apps/web/app/chatflow/composer-isolation.browser.test.ts`：22 项真实 Chromium 测试通过，其中 8 项工作台、14 项原有输入隔离。新版浏览器 CI 单独启用此门禁，不依赖生产数据库、Bridge 或模型账号。
+- 当时的 3.x 工作台套件通过 22 项真实 Chromium 测试，其中 8 项工作台、14 项输入隔离。当前入口由 4.0 原生浏览器门禁覆盖。[历史工作台套件](https://github.com/semiok/allrice-vm/blob/786d27ddde477044bfd7406ca81fc3f3d08b3070/apps/web/app/chatflow/workbench-layout.browser.test.ts) · [历史输入套件](https://github.com/semiok/allrice-vm/blob/786d27ddde477044bfd7406ca81fc3f3d08b3070/apps/web/app/chatflow/composer-isolation.browser.test.ts)
 - `pnpm build`、`pnpm typecheck`、`pnpm lint`、`pnpm format:check`、`pnpm dsh:verify` 通过。
 - 回退为撤销本 PR 的代码提交，无数据库迁移；忽略/删除当前用户本地 `allrice:workbench-layout:v1:*` 布尔偏好即可恢复初始布局。原有 `ALLRICE_WORKBENCH_ENABLED` 发布门禁不变；本 PR 不修改 Dev/Prod 环境变量。
 - PR 采用 MET-150 `codex/met150-chat-budget-results` 为前置分支，让差异只包含 UX01-A。不能直接将旧 main 覆盖当前 Dev；待前置修复合并后再调整本 PR 的合并基线。此记录不代表已合并、已部署或 MET-147 整单完成。

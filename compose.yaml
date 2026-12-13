@@ -48,19 +48,15 @@ services:
     restart: 'no'
 
   web:
-    networks: [default, office]
     build:
       context: .
       dockerfile: infra/docker/Dockerfile.web
     depends_on:
       migrate:
         condition: service_completed_successfully
-      office-renderer:
-        condition: service_healthy
     environment:
       ALLRICE_ENV: ${ALLRICE_ENV:-production}
       ALLRICE_DSH_NATIVE_ARTIFACT_ID: ${ALLRICE_DSH_NATIVE_ARTIFACT_ID:-}
-      ALLRICE_OFFICE_RENDERER_URL: http://office-renderer:3112
       ALLRICE_EXPERIENCE_REVIEW_ENABLED: ${ALLRICE_EXPERIENCE_REVIEW_ENABLED:-1}
       ALLRICE_WORKBENCH_ENABLED: ${ALLRICE_WORKBENCH_ENABLED:-1}
       ALLRICE_ASSISTANTS_ENABLED: ${ALLRICE_ASSISTANTS_ENABLED:-1}
