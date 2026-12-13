@@ -1278,11 +1278,13 @@ export function EmployeeNativeDelivery({
     resolution?.key === deliveryKey &&
     // A collapsed tab can retain its navigation revision and cached bytes.
     // Each visible period needs its own successful occurrence resolution.
-    resolution.visibleScope === signal &&
-    resolution.revision === scopeRevision
+    resolution.visibleScope === signal
       ? resolution
       : undefined;
-  if (filesScope?.signal.aborted || current?.denied)
+  if (
+    filesScope?.signal.aborted ||
+    (current && (current.denied || current.revision !== scopeRevision))
+  )
     return <WorkbenchToastNotice>无权访问</WorkbenchToastNotice>;
   return (
     <div className={`${css.surface} ${css.body}`}>

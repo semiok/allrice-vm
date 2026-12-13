@@ -517,14 +517,15 @@ suite('DSH native document previews', () => {
     const allow = deferred();
     const revoke = deferred();
     const details = deferred();
-    let resolutions = 0;
+    const resolutions: URLSearchParams[] = [];
     let previewCalls = 0;
     const { page, errors } = await mount(
       [{ name: file.fileName, deliverable: file, retainedDeliveryTab: true }],
       1440,
       async (page) => {
         await page.route('**/deliverables/native?**', async (route) => {
-          const visit = ++resolutions;
+          resolutions.push(new URL(route.request().url()).searchParams);
+          const visit = resolutions.length;
           if (visit === 2) await allow.promise;
           if (visit === 3) {
             await revoke.promise;
@@ -563,7 +564,7 @@ suite('DSH native document previews', () => {
         await page.getByRole('button', { name: '收起预览' }).click();
         await reader.waitFor({ state: 'detached' });
         await page.getByRole('button', { name: '重新打开预览' }).click();
-        await expect.poll(() => resolutions).toBe(visit);
+        await expect.poll(() => resolutions.length).toBe(visit);
         expect(await reader.count()).toBe(0);
       };
       await firstPage.waitFor();
@@ -577,11 +578,155 @@ suite('DSH native document previews', () => {
       await page.getByText('无权访问', { exact: true }).waitFor();
       expect(await reader.count()).toBe(0);
       expect(previewCalls).toBe(1);
+      const digest = (coordinates: readonly (string | number)[]) =>
+        createHash('sha256').update(JSON.stringify(coordinates)).digest('hex');
+      expect(
+        resolutions.map((query) => [
+          query.get('coordinate'),
+          query.get('occurrence'),
+        ]),
+      ).toEqual(
+        Array.from({ length: 3 }, () => [
+          digest([
+            'session-00000000-0000-4000-8000-000000000009',
+            `/work/${file.fileName}`,
+          ]),
+          digest([1, 1, 'present', 0]),
+        ]),
+      );
       expect(errors).toEqual([]);
     } finally {
       allow.resolve();
       revoke.resolve();
       details.resolve();
+      await page.close();
+    }
+  });
+
+  it('shows the access notice when a resolved delivery loses preview authority', async () => {
+    const [, mediaType] = deliveryFormats[1];
+    const file = deliveryFile('预览授权撤回.docx', mediaType);
+    const denyPreview = deferred();
+    const { page, errors } = await mount(
+      [{ name: file.fileName, deliverable: file, retainedDeliveryTab: true }],
+      1440,
+      async (page) => {
+        await page.route('**/deliverables/native?**', (route) =>
+          route.fulfill({
+            json: {
+              objectId: file.objectId,
+              previewFile: { fileName: file.fileName, mediaType },
+            },
+          }),
+        );
+        await page.route('**/deliverables?**', (route) =>
+          route.fulfill({
+            json: {
+              files: [file],
+              employees: [],
+              nextCursor: null,
+              quotableFileIds: [],
+            },
+          }),
+        );
+        await page.route(
+          `**/deliverables/${file.objectId}/preview?**`,
+          async (route) => {
+            await denyPreview.promise;
+            await route.fulfill({
+              status: 403,
+              headers: { 'x-allrice-panel-access-loss': 'item' },
+              json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
+            });
+          },
+        );
+      },
+    );
+    const reader = page.locator(`[data-document-id="${file.objectId}"]`);
+    try {
+      await reader.waitFor();
+      denyPreview.resolve();
+      await page.getByText('无权访问', { exact: true }).waitFor();
+      expect(await reader.count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      denyPreview.resolve();
+      await page.close();
+    }
+  });
+
+  it('rechecks an ordinary delivery on both panel reopen and cached list selection', async () => {
+    const [, mediaType] = deliveryFormats[1];
+    const file = deliveryFile('普通成果目录报告.docx', mediaType);
+    const allow = deferred();
+    const deny = deferred();
+    let details = 0;
+    let previews = 0;
+    const { page, errors } = await mount(
+      [{ name: file.fileName, deliverable: file, ordinaryDeliveryPanel: true }],
+      1440,
+      async (page) => {
+        await page.route('**/deliverables?**', async (route) => {
+          if (new URL(route.request().url()).searchParams.has('objectId')) {
+            const visit = ++details;
+            if (visit === 2) await allow.promise;
+            if (visit === 3) {
+              await deny.promise;
+              await route.fulfill({
+                status: 403,
+                headers: { 'x-allrice-panel-access-loss': 'item' },
+                json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
+              });
+              return;
+            }
+          }
+          await route.fulfill({
+            json: {
+              files: [file],
+              employees: [],
+              nextCursor: null,
+              quotableFileIds: [],
+            },
+          });
+        });
+        await page.route(
+          `**/deliverables/${file.objectId}/preview?**`,
+          (route) => {
+            previews++;
+            return route.fulfill({ json: { ...pdf(), converted: true } });
+          },
+        );
+      },
+    );
+    const row = page.getByRole('button', { name: file.fileName, exact: true });
+    const reader = page.locator(`[data-document-id="${file.objectId}"]`);
+    const text = page.getByText('Native PDF selectable text', { exact: true });
+    try {
+      await row.click();
+      await text.waitFor();
+      expect([details, previews]).toEqual([1, 1]);
+      await page.getByRole('button', { name: '收起交付面板' }).click();
+      await page.getByRole('button', { name: '重新打开交付面板' }).click();
+      await expect.poll(() => details).toBe(2);
+      expect(await reader.count()).toBe(0);
+      expect(await text.count()).toBe(0);
+      allow.resolve();
+      await text.waitFor();
+      expect(previews).toBe(1);
+
+      await page.getByRole('button', { name: '‹ 交付成果' }).click();
+      await row.click();
+      await expect.poll(() => details).toBe(3);
+      expect(await reader.count()).toBe(0);
+      expect(await text.count()).toBe(0);
+      deny.resolve();
+      await page.getByText('无权访问', { exact: true }).waitFor();
+      expect(await text.count()).toBe(0);
+      expect(previews).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      allow.resolve();
+      deny.resolve();
       await page.close();
     }
   });

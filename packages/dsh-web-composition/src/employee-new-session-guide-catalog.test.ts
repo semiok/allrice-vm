@@ -173,6 +173,11 @@ it('uses installation for the card and the live scoped BrandMedia grant for acti
   await vi.waitFor(() =>
     expect(observeBrandMediaGrant).toHaveBeenCalledTimes(1),
   );
+  expect(observeBrandMediaGrant).toHaveBeenCalledWith(
+    expect.objectContaining({ loginSessionId: 'login' }),
+    expect.any(AbortSignal),
+    expect.any(Function),
+  );
   expect(installed).toEqual([true]);
   expect(allowed).toEqual([false, false]);
   observer.resolve();

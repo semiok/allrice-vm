@@ -198,10 +198,12 @@ suite('mobile employee shell in the installed native profile', () => {
           .locator('[data-dockkit-strip]:visible')
           .waitFor({ state: 'hidden' });
         await reachable(corner);
-        if (mobile)
-          await expect
-            .poll(() => corner.evaluate((n) => n === document.activeElement))
-            .toBe(true);
+        if (mobile) {
+          await settle();
+          expect(
+            await corner.evaluate((n) => n === document.activeElement),
+          ).toBe(true);
+        }
       };
       try {
         await page.addInitScript((clock) => {

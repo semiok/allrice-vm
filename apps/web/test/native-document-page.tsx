@@ -9,6 +9,7 @@ import {
   WorkspaceFilePreview,
 } from '../app/chatflow/workspace-file-preview';
 import { createEmployeePanelsHttpClient } from '../lib/chatflow/employee-panel-data-http';
+import { WorkbenchFilesPanel } from '../app/chatflow/workbench-files-panel';
 import { DocumentToolbar } from '../app/chatflow/document-reader';
 import { NativeDocumentPreview } from '../app/chatflow/native-document-preview';
 import { NativeHtmlPreview } from '../app/chatflow/native-html-preview';
@@ -110,6 +111,62 @@ function NativeDeliveryTab({ file }: { file: WorkbenchDeliverable }) {
   );
 }
 
+function OrdinaryDeliveryPanel({ file }: { file: WorkbenchDeliverable }) {
+  const [open, setOpen] = useState(false);
+  const [visible, setVisible] = useState(true);
+  const [queryScope] = useState(() => {
+    const { signal } = new AbortController();
+    const document = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'ordinary-delivery',
+        organizationId: 'fixture-org',
+        personId: 'fixture-viewer',
+      },
+      signal,
+    );
+    return document.openWorkspaceScope(
+      { workspaceId: file.workspaceId, moduleId: 'workbench-files' },
+      signal,
+    );
+  });
+  const common = {
+    workspaceId: file.workspaceId,
+    dataClient: nativePanel,
+    queryScope,
+    active: visible,
+  };
+  return (
+    <section>
+      <button type="button" onClick={() => setVisible((value) => !value)}>
+        {visible ? '收起交付面板' : '重新打开交付面板'}
+      </button>
+      <div hidden={!visible}>
+        {open ? (
+          <WorkbenchDeliverablePreview
+            {...common}
+            scope="ordinary-delivery"
+            objectId={file.objectId}
+            initialDeliverable={file}
+            tenantHeaders={{}}
+            onBack={() => setOpen(false)}
+          />
+        ) : (
+          <WorkbenchFilesPanel
+            {...common}
+            ownerKey="ordinary-delivery"
+            sessionId={null}
+            headers={{}}
+            refreshKey="1"
+            readOnly
+            onOpen={() => setOpen(true)}
+            onUse={() => {}}
+          />
+        )}
+      </div>
+    </section>
+  );
+}
+
 function Page() {
   const [items, setItems] = useState<
     {
@@ -124,6 +181,7 @@ function Page() {
       deliverable?: WorkbenchDeliverable;
       resolvedDelivery?: boolean;
       retainedDeliveryTab?: boolean;
+      ordinaryDeliveryPanel?: boolean;
     }[]
   >([]);
   Object.assign(window, { setPreviewItems: setItems });
@@ -133,6 +191,8 @@ function Page() {
         const file = item.deliverable;
         if (file && item.retainedDeliveryTab)
           return <NativeDeliveryTab key={file.objectId} file={file} />;
+        if (file && item.ordinaryDeliveryPanel)
+          return <OrdinaryDeliveryPanel key={file.objectId} file={file} />;
         if (file && item.resolvedDelivery)
           return (
             <WorkbenchDeliverablePreview

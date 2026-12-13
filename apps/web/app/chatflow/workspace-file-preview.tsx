@@ -152,6 +152,10 @@ export function WorkbenchDeliverablePreview(props: {
   const key = `${props.scope}/${props.objectId}`;
   const [deniedKey, setDeniedKey] = useState<string | null>(null);
   const denied = deniedKey === key;
+  const resolved =
+    props.resolvedPreviewRevision === denialRevision
+      ? props.resolvedPreviewFile
+      : undefined;
 
   const forgetPreview = useCallback(
     (cause?: unknown) => {
@@ -210,16 +214,13 @@ export function WorkbenchDeliverablePreview(props: {
     expectedSeedRevision,
   ]);
 
-  const detailQuery = useWorkbenchQuery<DeliverableDetailCacheEntry>(
-    {
+  const detailRead = useMemo(
+    () => ({
       resource: WORKBENCH_FILE_DETAIL_RESOURCE,
       params: [props.objectId],
       staleTime: WORKBENCH_LIST_STALE_MS,
       gcTime: WORKBENCH_LIST_GC_MS,
-      initialData: initialSeed,
-      initialDataUpdatedAt: initialSeed ? 0 : undefined,
-      enabled: props.active && !denied,
-      async read(signal) {
+      async read(signal: AbortSignal): Promise<DeliverableDetailCacheEntry> {
         try {
           const catalog = await data.listDeliverables(
             { workspaceId: props.workspaceId, objectId: props.objectId },
@@ -251,25 +252,77 @@ export function WorkbenchDeliverablePreview(props: {
           throw cause;
         }
       },
+    }),
+    [data, props.objectId, props.viewerId, props.workspaceId, queryScope],
+  );
+  const [retry, setRetry] = useState(0);
+  const visit = useMemo(
+    () => ({ key, revision: denialRevision }),
+    [key, denialRevision, detailRead, props.active, retry],
+  );
+  const [admission, setAdmission] = useState<{
+    visit: typeof visit;
+    accepted: boolean;
+  }>();
+  const currentAdmission = admission?.visit === visit ? admission : undefined;
+  const canPreview =
+    props.active && (!!resolved || currentAdmission?.accepted === true);
+  const detailQuery = useWorkbenchQuery<DeliverableDetailCacheEntry>(
+    {
+      ...detailRead,
+      initialData: initialSeed,
+      initialDataUpdatedAt: initialSeed ? 0 : undefined,
+      enabled: canPreview && !denied,
     },
     undefined,
     queryScope,
   );
 
   useEffect(() => {
-    if (detailQuery.error && accessDenied(detailQuery.error)) {
+    if (!denied && detailQuery.error && accessDenied(detailQuery.error)) {
       forgetPreview(detailQuery.error);
     }
-  }, [detailQuery.error, forgetPreview]);
+  }, [denied, detailQuery.error, forgetPreview]);
 
   const wasActive = useRef(props.active);
   useEffect(() => {
     const reopened = props.active && !wasActive.current;
     wasActive.current = props.active;
-    if (reopened && !denied && !detailQuery.error) {
+    if (reopened && resolved && !denied && !detailQuery.error) {
       void detailQuery.refetch().catch(() => {});
     }
-  }, [props.active, denied, detailQuery.error, detailQuery.refetch]);
+  }, [props.active, resolved, denied, detailQuery.error, detailQuery.refetch]);
+
+  useEffect(() => {
+    if (!props.active || resolved || denied || scopeAborted) return;
+    let live = true;
+    const current = () =>
+      live &&
+      !queryScope.signal.aborted &&
+      queryScope.denialRevision === visit.revision;
+    async function authorize() {
+      // The ordinary directory can seed detail data before opening a file.
+      // A fresh exact read authorizes this visit before it mounts cached bytes.
+      await queryScope.cancel(detailRead.resource, ...detailRead.params);
+      if (!current()) return;
+      await queryScope.fetch({ ...detailRead, staleTime: 0 });
+      if (current()) setAdmission({ visit, accepted: true });
+    }
+    void authorize().catch(() => {
+      if (current()) setAdmission({ visit, accepted: false });
+    });
+    return () => {
+      live = false;
+    };
+  }, [
+    props.active,
+    resolved,
+    denied,
+    scopeAborted,
+    queryScope,
+    detailRead,
+    visit,
+  ]);
 
   useEffect(() => {
     if (!props.active) return;
@@ -311,17 +364,18 @@ export function WorkbenchDeliverablePreview(props: {
 
   const reloadMetadata = useCallback(() => {
     setDeniedKey(null);
-    void detailQuery.refetch().catch(() => {});
-  }, [detailQuery.refetch]);
+    if (resolved) void detailQuery.refetch().catch(() => {});
+    else setRetry((value) => value + 1);
+  }, [resolved, detailQuery.refetch]);
 
-  const metadataError = !!detailQuery.error && !accessDenied(detailQuery.error);
-  const snapshot = scopeAborted || denied ? undefined : detailQuery.data;
-  const resolved =
-    props.resolvedPreviewRevision === denialRevision
-      ? props.resolvedPreviewFile
-      : undefined;
+  const metadataError =
+    currentAdmission?.accepted === false ||
+    (!!detailQuery.error && !accessDenied(detailQuery.error));
+  const snapshot =
+    canPreview && !scopeAborted && !denied ? detailQuery.data : undefined;
   const fileName = resolved?.fileName ?? snapshot?.file.fileName;
 
+  if (!props.active) return null;
   if (
     scopeAborted ||
     denied ||

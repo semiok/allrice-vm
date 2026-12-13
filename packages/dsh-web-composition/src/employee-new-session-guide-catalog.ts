@@ -146,7 +146,7 @@ export function watchGuideBrandMedia(
         return;
       let revoked = false;
       await observeBrandMediaGrant(
-        { scope, grant, signal: attempt },
+        { scope, grant, signal: attempt, loginSessionId },
         attempt,
         () => {
           revoked = true;
