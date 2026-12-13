@@ -166,9 +166,10 @@
 }
 
 @media (width < 768px) {
-  /* Both the native #root Host and the web #app Host mount this profile. */
-  .workbenchShell:global(html),
-  .workbenchShell:global(body) {
+  /* Lock the native host only while the mobile sidebar covers the page. */
+  .workbenchShell:global(
+    body:has(div:not([data-sidebar-collapsed]) > [data-shell-bottom])
+  ) {
     overflow: hidden;
     overscroll-behavior: none;
   }
