@@ -459,6 +459,9 @@ export function createScienceReviewBoardHandlers(
             workspaceId,
             employeeInstanceId,
             requireRelease: Boolean(query.requestId),
+            versionIds: result.bundles.map(
+              ({ latestVersionId }) => latestVersionId,
+            ),
           },
           request.signal,
         );
@@ -668,7 +671,15 @@ export function createScienceReviewBoardHandlers(
         );
         const canWrite = await (
           dependencies.reauthorizeBoard ?? reauthorizeScienceBoard
-        )(context, { workspaceId, employeeInstanceId }, request.signal);
+        )(
+          context,
+          {
+            workspaceId,
+            employeeInstanceId,
+            versionIds: result.versions.map(({ versionId }) => versionId),
+          },
+          request.signal,
+        );
         return applyHeaders(Response.json({ ...result, canWrite }));
       } catch (error) {
         return mapScienceReviewBoardError(error);

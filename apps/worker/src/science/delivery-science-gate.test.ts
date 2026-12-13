@@ -183,6 +183,8 @@ describe('delivery-science-gate', () => {
       '/work/research-record/references.json',
       Buffer.from(
         JSON.stringify({
+          citations: [],
+          context: 'x'.repeat(2 * 1024 * 1024),
           references: [
             { title: 'Research source', doi: '10.1038/s41586-020-2649-2' },
             {

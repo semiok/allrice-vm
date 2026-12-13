@@ -36,6 +36,7 @@ import {
   listScienceBundles,
   markScienceBundleAnnotationAddressed,
   openScienceDraftPreview,
+  reauthorizeScienceBoard,
   readScienceBundleSeries,
 } from './science-review-board.ts';
 
@@ -535,6 +536,25 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     expect(history.versions.map(({ versionId }) => versionId)).toEqual([
       oldFigure.versionId,
     ]);
+
+    const disclosure = {
+      workspaceId: member.workspaceId,
+      employeeInstanceId,
+      versionIds: [v1.versionId],
+    };
+    const signal = new AbortController().signal;
+    expect(
+      await reauthorizeScienceBoard(
+        member.context,
+        disclosure,
+        signal,
+        fixture.db,
+      ),
+    ).toBe(true);
+    await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+    await expect(
+      reauthorizeScienceBoard(member.context, disclosure, signal, fixture.db),
+    ).rejects.toMatchObject({ code: 'bundle_not_found' });
   });
 
   it('enforces strict O(1) SQL budget (<= 3 queries) across 0 / 1 / 8 / 50 bundles & annotations + cursor pagination LIMIT 20', async () => {
@@ -828,6 +848,22 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       fileName: 'xrd-rietveld-v1.png',
       manifestType: 'research-characterization-bundle',
       title: 'Si/NaCl 粉末 XRD Rietveld 全谱精修',
+      preview: {
+        panelId: 'main',
+        characterization: {
+          instrument: 'XRD',
+          xUnit: '2theta_deg',
+          raw: [
+            { x: 46.8, y: 165 },
+            { x: 47.3, y: 888 },
+            { x: 48.4, y: 140 },
+          ],
+          baseline: [],
+          fit: [],
+          residual: [],
+          peaks: [{ id: 'si-220', label: 'Si (220)', position: 47.3 }],
+        },
+      },
       withReceipt: true,
       citationVerdict: 'pass',
       citationSummary: {
@@ -1206,6 +1242,16 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       replacesFeedbackIds: [fixedRectId],
       withReceipt: true,
     });
+
+    await expect(
+      createScienceRevisionDraft(
+        labA.context,
+        empA.employeeInstanceId,
+        v1.versionId,
+        { workspaceId: labA.workspaceId, annotationIds: [fixedRectId] },
+        fixture.db,
+      ),
+    ).rejects.toMatchObject({ code: 'invalid_annotation_state' });
 
     // Linking to self or older version rejected
     await expect(

@@ -694,6 +694,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
 
   async function prepareRevision(
     env: Awaited<ReturnType<typeof prepareDeliveryContext>>,
+    legacyParent = false,
   ) {
     const { db } = fixture;
     const signal = new AbortController().signal;
@@ -747,13 +748,15 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         {
           evaluateScienceGate: async ({ files }) => ({
             ...makeEvaluation(verdict),
-            visualFiles: files
-              .filter(({ format }) => format === 'png')
-              .map(({ object }) => ({
-                objectId: object.id,
-                checksum: object.checksum,
-                manifestType: 'research-figure-bundle' as const,
-              })),
+            ...(!(legacyParent && seq === 20) && {
+              visualFiles: files
+                .filter(({ format }) => format === 'png')
+                .map(({ object }) => ({
+                  objectId: object.id,
+                  checksum: object.checksum,
+                  manifestType: 'research-figure-bundle' as const,
+                })),
+            }),
           }),
         },
       );
@@ -762,30 +765,45 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     const nextPath = '/work/si_band_v2.png';
     const first = await publish(env, 20, firstPath);
     const parentVersionId = first.versionIds[0]!;
+    const annotationBody = '调整坐标范围';
+    const anchor = {
+      kind: 'rect' as const,
+      panelId: 'main',
+      x0: 0.1,
+      y0: 0.1,
+      x1: 0.5,
+      y1: 0.5,
+    };
     const annotate = (id: string, checksum: string) =>
       addScienceBundleAnnotation(
         env.context,
         employeeInstanceId,
         id,
-        {
-          workspaceId,
-          checksum,
-          anchor: {
-            kind: 'rect',
-            panelId: 'main',
-            x0: 0.1,
-            y0: 0.1,
-            x1: 0.5,
-            y1: 0.5,
-          },
-          body: '调整坐标范围',
-        },
+        { workspaceId, checksum, anchor, body: annotationBody },
         db,
       );
-    const { seriesId, annotation } = await annotate(
-      parentVersionId,
-      first.receipts[0]!.candidateDigest,
-    );
+    const checksum = first.receipts[0]!.candidateDigest;
+    const { seriesId, annotation } = legacyParent
+      ? await (async () => {
+          // This row was accepted by the pre-redesign board using batch-level
+          // provenance. Its immutable version has no object-level visual flag.
+          const id = randomUUID();
+          const [parent] = await db<{ series_id: string }[]>`
+            select series_id from allrice_deliverable_versions where id=${parentVersionId}`;
+          const comment = {
+            kind: 'science_annotation_v1',
+            id,
+            anchor,
+            body: annotationBody,
+            createdAt: new Date().toISOString(),
+          };
+          await db`insert into allrice_artifact_feedback
+            (id,organization_id,workspace_id,actor_id,artifact_id,checksum,revision,comments,state,submitted_at)
+            values (${id},${env.owner.organizationId},${workspaceId},${env.owner.personId},
+              ${parentVersionId},${checksum},1,${db.json([comment])},'submitted',clock_timestamp())`;
+          return { seriesId: parent!.series_id, annotation: { id } };
+        })()
+      : await annotate(parentVersionId, checksum);
     const read = () =>
       readScienceBundleSeries(
         env.context,
@@ -1666,6 +1684,193 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       expect(new Set(replayCounts).size, String(replayCounts)).toBe(1);
     } finally {
       env.cleanup();
+    }
+  });
+
+  it.each([false, true])(
+    'restores the newest exact warning revision of a legacy raster under either open order (reverse=%s)',
+    async (reverse) => {
+      const env = await prepareDeliveryContext();
+      const { db } = fixture;
+      try {
+        const {
+          publish,
+          declaration,
+          workspaceId,
+          employeeInstanceId,
+          nextPath,
+          read,
+          list,
+        } = await prepareRevision(env, true);
+        const selection = {
+          workspaceId,
+          employeeInstanceId,
+          threadId: env.f.session,
+        };
+        expect((await list()).bundles).toEqual([]);
+        const warnings = [];
+        for (const [index, clock] of [
+          '2026-08-06T00:00:00.123456Z',
+          '2026-08-06T00:00:00.123457Z',
+        ].entries()) {
+          const archived = await publish(
+            env,
+            60 + index,
+            nextPath,
+            declaration,
+            undefined,
+            'blocked',
+          );
+          const [target, manifest] = archived.receipts;
+          expect(target?.draftObjectId).toBeTruthy();
+          expect(manifest?.draftObjectId).toBeTruthy();
+          for (const receipt of [target!, manifest!]) {
+            const draft = receipt.citationSummary.draftDelivery!;
+            const summary = {
+              ...makeEvaluation('warn').citationSummary,
+              draftDelivery:
+                receipt === target
+                  ? {
+                      ...draft,
+                      revision: {
+                        ...declaration,
+                        manifestObjectId: manifest!.draftObjectId!,
+                        manifestChecksum: manifest!.candidateDigest,
+                      },
+                    }
+                  : draft,
+            };
+            await db`update allrice_science_delivery_receipts set citation_verdict='warn',
+              citation_summary=${db.json(summary)},created_at=${clock}::text::timestamptz
+              where id=${receipt.id}`;
+          }
+          warnings.push(target!);
+        }
+        const [, prefix] = warnings[0]!.requestId.split(':');
+        for (const warning of reverse ? warnings.slice().reverse() : warnings) {
+          const [, , occurrence] = warning.requestId.split(':');
+          await restoreScienceWarningDelivery(
+            env.context,
+            selection,
+            prefix!,
+            occurrence!,
+            db,
+          );
+          expect(
+            await findDEntryNativeDelivery(
+              env.context,
+              selection,
+              prefix!,
+              occurrence!,
+            ),
+          ).toBe(warning.draftObjectId);
+        }
+        const current = await resolveDEntryNativeDelivery(
+          env.context,
+          selection,
+          prefix!,
+        );
+        expect(current.objectId).toBe(warnings[1]!.draftObjectId);
+        const versionId = current.scienceBundle?.versionId;
+        expect(versionId).toBeTruthy();
+        expect((await read()).versions).toMatchObject([
+          {
+            version: 2,
+            versionId,
+            parentVersionId: declaration.parentVersionId,
+            replacesFeedbackIds: declaration.replacesFeedbackIds,
+          },
+          {
+            version: 1,
+            versionId: declaration.parentVersionId,
+            annotations: [{ state: 'addressed', resultVersionId: versionId }],
+          },
+        ]);
+        for (const warning of warnings) {
+          expect(
+            await getScienceDeliveryReceipt(
+              env.context,
+              { workspaceId, employeeInstanceId, receiptId: warning.id },
+              db,
+            ),
+          ).toMatchObject({
+            citationVerdict: 'warn',
+            draftObjectId: warning.draftObjectId,
+            override: null,
+          });
+        }
+        expect(
+          await db`select id from allrice_audit_events where reason='science_revision_manifest'
+          and resource_id=any(${declaration.replacesFeedbackIds}::uuid[])`,
+        ).toHaveLength(1);
+      } finally {
+        env.cleanup();
+      }
+    },
+  );
+
+  it('releases workspace quota before retrying an ordinary warning with a locked storage row', async () => {
+    const env = await prepareDeliveryContext();
+    const { db } = fixture;
+    const holder = await db.reserve();
+    const retryKey = 'd-entry-native-delivery.publish:55P03:retrying';
+    const retryCount = () => transactionRetryCounts()[retryKey] ?? 0;
+    const before = retryCount();
+    const signal = new AbortController().signal;
+    let attempts = 0;
+    let held = false;
+    try {
+      const result = await publishCapturedDEntryDelivery(
+        env.candidate,
+        {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: 'warn-row-lock',
+          callSequence: 36,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+          files: [
+            {
+              path: '/work/warn-row-lock.md',
+              base64: Buffer.from('# report').toString('base64'),
+            },
+          ],
+        },
+        env.storage,
+        (tx) =>
+          assertDEntryNativeDeliveryRun(tx, env.candidate, env.owner, signal),
+        signal,
+        db,
+        async () => {
+          if (++attempts === 1) {
+            await holder`begin`;
+            held = true;
+            const locked =
+              await holder`select id from allrice_storage_objects where owner_id=${env.owner.personId}
+              and workspace_id=${env.owner.workspaceId} and category='exports' and state='pending' for update`;
+            expect(locked).toHaveLength(1);
+          } else {
+            expect(retryCount()).toBe(before + 1);
+            const [row] = await holder`select pg_try_advisory_xact_lock(
+              hashtextextended(${env.owner.organizationId + ':' + env.owner.workspaceId},42)) as free`;
+            expect(row?.free).toBe(true);
+            await holder`commit`;
+            held = false;
+          }
+        },
+        { evaluateScienceGate: async () => makeEvaluation('warn') },
+      );
+      expect(attempts).toBe(2);
+      expect(result).toMatchObject({ outcome: 'published', verdict: 'warn' });
+      expect(result.receipts).toHaveLength(1);
+    } finally {
+      try {
+        if (held) await holder`rollback`;
+      } finally {
+        holder.release();
+        env.cleanup();
+      }
     }
   });
 

@@ -26,6 +26,8 @@ import {
 
 const MAX_ENV_LOCK_JSON_BYTES = 16_384;
 const MAX_TEXT_SCAN_BYTES = 2 * 1024 * 1024;
+// Native present bounds each file at 8,000,000 bytes before this worker runs.
+const MAX_NATIVE_JSON_BYTES = 8_000_000;
 const MAX_ZIP_ENTRIES = 64;
 const SHA256_DIGEST = /^sha256:[a-f0-9]{64}$/;
 const SECRET_KEY_PATTERN =
@@ -135,8 +137,11 @@ function sanitizeEnvLockObject(raw: unknown): Record<string, unknown> {
   return { truncated: true, digest: `sha256:${sha256(serialized)}` };
 }
 
-function parseJsonSafe(bytes: Uint8Array): unknown {
-  if (bytes.byteLength > MAX_TEXT_SCAN_BYTES) return null;
+function parseJsonSafe(
+  bytes: Uint8Array,
+  maximum = MAX_TEXT_SCAN_BYTES,
+): unknown {
+  if (bytes.byteLength > maximum) return null;
   try {
     return JSON.parse(Buffer.from(bytes).toString('utf8')) as unknown;
   } catch {
@@ -193,9 +198,9 @@ function extractStructuredCitationsFromJson(
     list = data;
   } else {
     const obj = data as Record<string, unknown>;
-    const candidate = obj.citations ?? obj.references ?? obj.bibliography;
-    if (!Array.isArray(candidate)) return [];
-    list = candidate;
+    list = [obj.citations, obj.references, obj.bibliography]
+      .filter(Array.isArray)
+      .flat();
   }
 
   const extracted: CitationVerificationInput[] = [];
@@ -441,9 +446,12 @@ function hasReportReferences(raw: unknown): boolean {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry))
         return false;
       const reference = entry as Record<string, unknown>;
-      return [reference.doi, reference.url, reference.title].some(
-        (field) => typeof field === 'string' && field.trim() !== '',
-      );
+      return [
+        reference.doi,
+        reference.DOI,
+        reference.url,
+        reference.title,
+      ].some((field) => typeof field === 'string' && field.trim() !== '');
     })
   );
 }
@@ -505,7 +513,7 @@ export async function extractScienceDeliveryArtifacts(
 
         const memberBase = posix.basename(rel);
         if (memberBase === 'manifest.json') {
-          const parsed = parseJsonSafe(member.bytes);
+          const parsed = parseJsonSafe(member.bytes, MAX_NATIVE_JSON_BYTES);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             const obj = parsed as Record<string, unknown>;
             const rawType = obj.type ?? obj.manifestType;
@@ -536,7 +544,7 @@ export async function extractScienceDeliveryArtifacts(
           const parsed = parseJsonSafe(member.bytes);
           envLock = { ...envLock, ...sanitizeEnvLockObject(parsed) };
         } else if (DEDICATED_CITATION_JSON_FILES.has(memberBase)) {
-          const parsed = parseJsonSafe(member.bytes);
+          const parsed = parseJsonSafe(member.bytes, MAX_NATIVE_JSON_BYTES);
           if (memberBase === 'references.json' && hasReportReferences(parsed))
             archiveHasReferences = true;
           structuredCitations.push(
@@ -578,7 +586,7 @@ export async function extractScienceDeliveryArtifacts(
     }
 
     if (ext === '.json') {
-      const parsed = parseJsonSafe(file.bytes);
+      const parsed = parseJsonSafe(file.bytes, MAX_NATIVE_JSON_BYTES);
       if (
         base === 'manifest.json' &&
         parsed &&

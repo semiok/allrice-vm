@@ -322,6 +322,7 @@ export async function publishCapturedDEntryDelivery(
   async function authorize(tx: TransactionSql) {
     signal.throwIfAborted();
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
+    await tx`set local lock_timeout = '500ms'`;
     await current(tx);
     signal.throwIfAborted();
   }
@@ -448,6 +449,7 @@ export async function publishCapturedDEntryDelivery(
           checksum: object.checksum,
         }));
       if (
+        newObjects.length > 0 &&
         quota.remainder !== null &&
         newObjects.reduce((total, object) => total + object.size_bytes, 0) >
           Number(quota.remainder)
@@ -494,7 +496,6 @@ export async function publishCapturedDEntryDelivery(
     async (tx) => {
       await authorize(tx);
       if (revision && pending.length) {
-        await tx`set local lock_timeout = '500ms'`;
         const pack = await readEmployeeMaterialsSciencePackState(
           {
             organizationId,

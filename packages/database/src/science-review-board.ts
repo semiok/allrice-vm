@@ -76,6 +76,8 @@ import {
   ScienceComputationPreviewSchema,
   ScienceFigurePreviewSchema,
   SciencePlotAxesSchema,
+  hasScienceCurves,
+  newerScienceVisualVersionExists,
   scienceVisualCondition,
   type ScienceBundlePreview,
 } from './science-visual.ts';
@@ -479,6 +481,7 @@ type ReadAuthorityRow = {
   instance_id: string | null;
   org_pack_enabled: boolean;
   employee_opted_out: boolean;
+  versions_available: boolean;
 };
 
 type BundleListRow = {
@@ -950,10 +953,30 @@ function readBoardAuthorityQuery(
     workspaceId,
     employeeInstanceId,
   }: BoardReadScope,
+  versionIds: readonly string[] = [],
 ) {
+  const versionsAvailable = versionIds.length
+    ? sql`not exists (
+    select 1 from unnest(${versionIds}::uuid[]) as requested(id)
+    where not exists (
+      select 1 from allrice_deliverable_versions v
+      join allrice_chat_sessions c on c.id=v.session_id
+        and c.organization_id=v.organization_id and c.workspace_id=v.workspace_id and c.owner_id=v.owner_id
+        and coalesce(c.employee_instance_id,c.employee_assignment_id)=${employeeInstanceId}
+        and c.archived_at is null
+      join allrice_storage_objects o on o.id=v.object_id
+        and o.organization_id=v.organization_id and o.workspace_id=v.workspace_id
+        and o.state='ready' and o.deleted_at is null
+        and (o.retention_until is null or o.retention_until>clock_timestamp())
+      where v.id=requested.id and v.organization_id=${organizationId}
+        and v.workspace_id=${workspaceId} and v.owner_id=${viewerId}
+    )
+  )`
+    : sql`true`;
   return sql<ReadAuthorityRow[]>`
     select
       s.id as session_id,
+      ${versionsAvailable} as versions_available,
       (o.id is not null and w.id is not null and exists (
         select 1
         from allrice_memberships m
@@ -1036,6 +1059,8 @@ function assertReadBoardAuthority(row: ReadAuthorityRow | undefined) {
   if (!row.instance_id) throw new DataAccessError('not_found');
   if (!row.org_pack_enabled || row.employee_opted_out)
     throw new ScienceReviewBoardError('pack_not_enabled');
+  if (!row.versions_available)
+    throw new ScienceReviewBoardError('bundle_not_found');
   return row;
 }
 
@@ -1044,13 +1069,18 @@ async function requireReadBoardAuthority(
   context: RequestContext,
   workspaceId: string,
   employeeInstanceId: string,
+  versionIds?: readonly string[],
 ) {
   const { sessionId, ...scope } = boardReadScope(
     context,
     workspaceId,
     employeeInstanceId,
   );
-  const [row] = await readBoardAuthorityQuery(sql, { ...scope, sessionId });
+  const [row] = await readBoardAuthorityQuery(
+    sql,
+    { ...scope, sessionId },
+    versionIds,
+  );
   return { ...scope, writable: assertReadBoardAuthority(row).writable };
 }
 
@@ -1061,31 +1091,42 @@ export async function reauthorizeScienceBoard(
     workspaceId: string;
     employeeInstanceId: string;
     requireRelease?: boolean;
+    versionIds?: readonly string[];
   },
   signal: AbortSignal,
   database: Db = getDatabase(),
 ) {
-  const auth = await withQueuedDatabaseRead(signal, () =>
-    requireReadBoardAuthority(
-      database,
-      context,
-      input.workspaceId,
-      input.employeeInstanceId,
-    ),
+  const scope = boardReadScope(
+    context,
+    input.workspaceId,
+    input.employeeInstanceId,
   );
-  if (
-    input.requireRelease &&
-    !(
-      await readDEntryOrganizationRelease(
-        { organizationId: auth.organizationId, personId: auth.viewerId },
-        database,
-        false,
-      )
-    ).released
-  )
-    throw new DataAccessError('authorization_denied');
-  signal.throwIfAborted();
-  return auth.writable;
+  return withQueuedDatabaseRead(signal, async () => {
+    const authority = readBoardAuthorityQuery(
+      database,
+      scope,
+      input.versionIds,
+    );
+    if (!input.requireRelease) {
+      const [row] = await authority;
+      return assertReadBoardAuthority(row).writable;
+    }
+    const [row] = await database<
+      (ReadAuthorityRow & { value: string | null; eligible: boolean })[]
+    >`
+      with authority as (${authority}),
+      release as (${dEntryOrganizationReleaseQuery(database, scope.organizationId, false)})
+      select authority.*, release.* from authority cross join release`;
+    const authorized = assertReadBoardAuthority(row);
+    if (
+      !resolveDEntryOrganizationRelease(row, {
+        organizationId: scope.organizationId,
+        personId: scope.viewerId,
+      }).released
+    )
+      throw new DataAccessError('authorization_denied');
+    return authorized.writable;
+  });
 }
 
 const MAX_SCIENCE_RASTER_BYTES = 8_000_000;
@@ -2279,6 +2320,8 @@ export async function addScienceBundleAnnotation(
         version_id: string;
         series_id: string;
         object_checksum: string;
+        object_id: string;
+        media_type: string;
         provenance: unknown;
         receipt_manifest_type: string | null;
       }[]
@@ -2287,6 +2330,8 @@ export async function addScienceBundleAnnotation(
         d.id as version_id,
         d.series_id,
         o.checksum as object_checksum,
+        o.id as object_id,
+        o.media_type,
         a.provenance,
         r.manifest_type as receipt_manifest_type
       from allrice_deliverable_versions d
@@ -2326,11 +2371,20 @@ export async function addScienceBundleAnnotation(
         and ${scienceVisualCondition(tx)}
       for update of d`;
 
-    if (
-      !target ||
-      !resolveManifestType(target.receipt_manifest_type, target.provenance)
-    ) {
-      throw new ScienceReviewBoardError('bundle_not_found');
+    if (!target) throw new ScienceReviewBoardError('bundle_not_found');
+    const manifestType = resolveManifestType(
+      target.receipt_manifest_type,
+      target.provenance,
+    );
+    if (!manifestType) throw new ScienceReviewBoardError('bundle_not_found');
+    if (input.anchor.kind === 'axis_range' || input.anchor.kind === 'peak') {
+      const preview = parseBundlePreview(
+        target.provenance,
+        target.object_id,
+        target.media_type,
+      );
+      if (!hasScienceCurves(manifestType, preview))
+        throw new ScienceReviewBoardError('invalid_annotation_state');
     }
 
     if (target.object_checksum !== input.checksum) {
@@ -2722,6 +2776,7 @@ export async function createScienceRevisionDraft(
           series_id: string;
           version: number;
           next_version: number;
+          is_superseded: boolean;
           file_name: string;
           object_checksum: string;
           provenance: unknown;
@@ -2735,6 +2790,7 @@ export async function createScienceRevisionDraft(
           d.version,
           (select max(v.version) + 1 from allrice_deliverable_versions v
             where v.series_id = d.series_id) as next_version,
+          ${newerScienceVisualVersionExists(tx, versionId)} as is_superseded,
           d.file_name,
           o.checksum as object_checksum,
           a.provenance,
@@ -2793,6 +2849,8 @@ export async function createScienceRevisionDraft(
         limit 1`;
 
       if (!versionRow) throw new ScienceReviewBoardError('bundle_not_found');
+      if (versionRow.is_superseded)
+        throw new ScienceReviewBoardError('invalid_annotation_state');
 
       // SQL 3: Verify all requested annotation IDs exist and belong to this version & actor.
       const feedbackRows = await tx<FeedbackRow[]>`

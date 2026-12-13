@@ -1059,6 +1059,66 @@ async function readRevisionEvidence(
   };
 }
 
+// Under the workspace quota lock, decline an older occurrence only if a
+// later warning still has its original visual bytes and matching manifest.
+async function hasNewerArchivedScienceRevision(
+  tx: postgres.TransactionSql,
+  receipt: ReceiptRow & { captured_at: string },
+  draft: ScienceGateDraftDeliveryMeta,
+  revision: z.infer<typeof ScienceRevisionSchema>,
+  nativeSessionId: string,
+) {
+  const feedback = tx.json(revision.replacesFeedbackIds);
+  const [newer] = await tx`
+    select later.id
+    from allrice_science_delivery_receipts later
+    join allrice_run_events step on step.run_id=later.run_id
+      and step.organization_id=later.organization_id and step.workspace_id=later.workspace_id
+      and step.id::text=later.citation_summary #>> '{draftDelivery,executionId}'
+      and step.event_type='step.started' and step.payload->>'sessionId'=${nativeSessionId}
+    join allrice_storage_objects raster on raster.id=later.draft_object_id
+      and raster.organization_id=later.organization_id and raster.workspace_id=later.workspace_id
+      and raster.owner_id=later.owner_id and raster.category='exports' and raster.visibility='private'
+      and raster.immutable and raster.state='ready' and raster.deleted_at is null
+      and (raster.retention_until is null or raster.retention_until>clock_timestamp())
+      and raster.checksum=later.candidate_digest and raster.media_type=${draft.mediaType}
+      and raster.size_bytes::text=later.citation_summary #>> '{draftDelivery,sizeBytes}'
+    join allrice_science_delivery_receipts manifest
+      on manifest.organization_id=later.organization_id and manifest.workspace_id=later.workspace_id
+      and manifest.owner_id=later.owner_id and manifest.thread_id=later.thread_id and manifest.run_id=later.run_id
+      and manifest.draft_object_id::text=later.citation_summary #>> '{draftDelivery,revision,manifestObjectId}'
+      and manifest.candidate_digest=later.citation_summary #>> '{draftDelivery,revision,manifestChecksum}'
+      and manifest.citation_verdict='warn'
+      and manifest.citation_summary #>> '{draftDelivery,companionManifest}'='true'
+      and manifest.citation_summary #>> '{draftDelivery,executionId}'=later.citation_summary #>> '{draftDelivery,executionId}'
+    join allrice_storage_objects companion on companion.id=manifest.draft_object_id
+      and companion.organization_id=later.organization_id and companion.workspace_id=later.workspace_id
+      and companion.owner_id=later.owner_id and companion.category='exports' and companion.visibility='private'
+      and companion.immutable and companion.state='ready' and companion.deleted_at is null
+      and (companion.retention_until is null or companion.retention_until>clock_timestamp())
+      and companion.checksum=manifest.candidate_digest and companion.media_type='application/json'
+    where later.organization_id=${receipt.organization_id} and later.workspace_id=${receipt.workspace_id}
+      and later.owner_id=${receipt.owner_id} and later.thread_id=${receipt.thread_id}
+      and later.pack_id=${receipt.pack_id} and later.citation_verdict='warn'
+      and later.deliverable_version_id is null
+      and (later.created_at,later.id)>(${receipt.captured_at}::text::timestamptz,${receipt.id}::uuid)
+      and left(later.request_id,${draft.requestPrefix.length})=${draft.requestPrefix}
+      and later.citation_summary #>> '{draftDelivery,requestPrefix}'=${draft.requestPrefix}
+      and later.citation_summary #>> '{draftDelivery,path}'=${draft.path}
+      and later.citation_summary #>> '{draftDelivery,format}'=${draft.format}
+      and later.citation_summary #>> '{draftDelivery,mediaType}'=${draft.mediaType}
+      and later.citation_summary #>> '{draftDelivery,revision,seriesId}'=${revision.seriesId}
+      and later.citation_summary #>> '{draftDelivery,revision,parentVersionId}'=${revision.parentVersionId}
+      and (later.citation_summary #> '{draftDelivery,revision,replacesFeedbackIds}') @> ${feedback}::jsonb
+      and (later.citation_summary #> '{draftDelivery,revision,replacesFeedbackIds}') <@ ${feedback}::jsonb
+      and later.citation_summary->>'blockedCount'='0'
+      and not (later.citation_summary ? 'blockedError')
+      and not jsonb_path_exists(later.citation_summary,
+        '$.entries[*] ? (@.status == "blocked_retracted" || @.status == "blocked_fabricated")')
+    limit 1`;
+  return Boolean(newer);
+}
+
 /** Link an archived warning to its original delivery occurrence on first open.
  * The original receipt is retained and no human approval is manufactured.
  */
@@ -1303,25 +1363,36 @@ export async function restoreScienceWarningDelivery(
           draftMeta,
           visualRevision,
         );
-        const heads = await nativeDeliveryHeads(
-          tx,
-          scope,
-          requestPrefix,
-          evidence,
-        );
-        previous = await scienceRevisionParent(
-          tx,
-          {
-            ...scope,
-            prompt: { threadId, employeeInstanceId },
-            attempt: { sessionId: evidence.sessionId },
-          },
-          visualRevision,
-          true,
-        );
-        previousFileName = heads.get(requestPrefix)?.file_name;
-        attachedRevision = visualRevision;
-        detachedHistory = false;
+        if (
+          !(await hasNewerArchivedScienceRevision(
+            tx,
+            receipt,
+            draftMeta,
+            visualRevision,
+            evidence.sessionId,
+          ))
+        ) {
+          const heads = await nativeDeliveryHeads(
+            tx,
+            scope,
+            requestPrefix,
+            evidence,
+          );
+          previous = await scienceRevisionParent(
+            tx,
+            {
+              ...scope,
+              prompt: { threadId, employeeInstanceId },
+              attempt: { sessionId: evidence.sessionId },
+            },
+            visualRevision,
+            true,
+            true,
+          );
+          previousFileName = heads.get(requestPrefix)?.file_name;
+          attachedRevision = visualRevision;
+          detachedHistory = false;
+        }
       } catch (error) {
         if (
           !(

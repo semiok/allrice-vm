@@ -6,7 +6,11 @@ import { MATERIALS_SCIENCE_PACK_ID, UuidSchema } from '@allrice/contracts';
 import type { CapturedDEntryDeliveryFile } from './d-entry-native-delivery.ts';
 import type { DEntryNativeRunCandidate } from './d-entry-native-execution.ts';
 import { ScienceReviewBoardError } from './science-review-board-error.ts';
-import { isScienceRaster, scienceVisualCondition } from './science-visual.ts';
+import {
+  isScienceRaster,
+  newerScienceVisualVersionExists,
+  scienceVisualCondition,
+} from './science-visual.ts';
 
 type Owner = Pick<
   DEntryNativeRunCandidate,
@@ -169,6 +173,9 @@ export async function scienceRevisionParent(
   candidate: RevisionScope,
   revision: z.infer<typeof declaration>,
   publish: boolean,
+  // Recovery has already verified the original revision manifest and sealed
+  // objects. The submitted feedback below attests to the exact old raster.
+  allowArchivedRasterParent = false,
 ) {
   const { organizationId, workspaceId, ownerId, prompt, attempt } = candidate;
   const { seriesId, parentVersionId, replacesFeedbackIds } = revision;
@@ -197,25 +204,8 @@ export async function scienceRevisionParent(
     where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
       and d.owner_id=${ownerId} and d.session_id=${prompt.threadId}
       and d.id=${parentVersionId} and d.series_id=${seriesId}
-      and ${scienceVisualCondition(tx)}
-      and not exists (
-        select 1
-        from allrice_deliverable_versions d
-        join allrice_storage_objects o on o.id=d.object_id
-          and o.state='ready' and o.deleted_at is null
-          and (o.retention_until is null or o.retention_until>clock_timestamp())
-        left join allrice_workbench_artifacts a on a.version_id=d.id
-        left join allrice_science_delivery_receipts r on r.deliverable_version_id=d.id
-          and r.organization_id=d.organization_id and r.workspace_id=d.workspace_id
-          and r.owner_id=d.owner_id and r.thread_id=d.session_id and r.candidate_digest=o.checksum
-        where d.series_id=${seriesId}
-          and d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
-          and d.owner_id=${ownerId} and d.session_id=${prompt.threadId}
-          and d.version > (
-            select v.version from allrice_deliverable_versions v where v.id=${parentVersionId}
-          )
-          and ${scienceVisualCondition(tx)}
-      )
+      and ${scienceVisualCondition(tx, allowArchivedRasterParent)}
+      and not ${newerScienceVisualVersionExists(tx, parentVersionId)}
       and f.id=any(${replacesFeedbackIds}::uuid[])
     order by f.id
     ${publish ? tx`for share of d nowait for update of f nowait` : tx``}`;

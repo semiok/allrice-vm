@@ -649,7 +649,6 @@ export function createScienceReviewBoardCache() {
   function responseFailure(
     response: Response,
     scopeKey: ScienceReviewBoardScopeKey,
-    epoch: number,
     grant: AbortSignal,
   ) {
     const accessLoss = response.headers.get('x-allrice-panel-access-loss');
@@ -664,8 +663,7 @@ export function createScienceReviewBoardCache() {
       );
       const missing = response.status === 404;
       if (denied || missing) {
-        if (grant.aborted || (!denied && epoch !== scopeEpoch))
-          throw new DOMException('Scope stale', 'AbortError');
+        if (grant.aborted) throw new DOMException('Scope stale', 'AbortError');
         throw withdraw(scopeKey, error);
       }
       throw error;
@@ -711,12 +709,7 @@ export function createScienceReviewBoardCache() {
         waiters: 0,
         promise: (async () => {
           const response = await loader(controller.signal);
-          const failure = responseFailure(
-            response,
-            scopeKey,
-            capturedEpoch,
-            grant,
-          );
+          const failure = responseFailure(response, scopeKey, grant);
           if (failure) await failure;
           controller.signal.throwIfAborted();
           const parsed = await parseResponse(response);
@@ -964,12 +957,7 @@ export function createScienceReviewBoardCache() {
       const linkedSignal = AbortSignal.any([signal, controller.signal]);
       try {
         const response = await execute(linkedSignal);
-        const failure = responseFailure(
-          response,
-          scopeKey,
-          capturedEpoch,
-          grant,
-        );
+        const failure = responseFailure(response, scopeKey, grant);
         if (failure) await failure;
         const parsed = await parseBody(response);
         if (

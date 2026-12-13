@@ -1620,6 +1620,9 @@ function L1CitationPopover({
             {summary.archiveWarningCount} 个归档无法检查
           </p>
         ) : null}
+        {summary.total > summary.items.length && (
+          <p className={css.l1PopoverDesc}>部分引用的核验明细未列出</p>
+        )}
         {verified.length > 0 && (
           <details className={css.l1Verified}>
             <summary>已通过（{summary.verified}）</summary>
@@ -1958,8 +1961,12 @@ function DockedAnnotationComposer({
           options={[
             { value: 'rect', label: '矩形' },
             { value: 'ellipse', label: '椭圆' },
-            { value: 'axis_range', label: '坐标区间' },
-            { value: 'peak', label: '特征峰' },
+            ...(!isRasterOnly(version)
+              ? ([
+                  { value: 'axis_range', label: '坐标区间' },
+                  { value: 'peak', label: '特征峰' },
+                ] as const)
+              : []),
           ]}
         />
       </div>
@@ -2943,7 +2950,12 @@ function ScienceReviewBoardContent({
   };
 
   const handleInsertRevisionDraft = async () => {
-    if (!activeVersion || checkedAnnotationIds.length === 0 || !canWrite)
+    if (
+      !activeVersion ||
+      activeVersion.versionId !== latestVersion?.versionId ||
+      checkedAnnotationIds.length === 0 ||
+      !canWrite
+    )
       return;
     const action = beginActionController();
     setBusyAction('revision-draft');
@@ -3519,6 +3531,7 @@ function ScienceReviewBoardContent({
             icon={<IconSendOutlineRegular size={14} />}
             disabled={
               !canWrite ||
+              activeVersion.versionId !== latestVersion?.versionId ||
               checkedAnnotationIds.length === 0 ||
               busyAction === 'revision-draft'
             }

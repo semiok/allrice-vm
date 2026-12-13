@@ -159,7 +159,10 @@ export function isScienceRaster(format: string, mediaType: string) {
 // deliveries need per-object figure metadata or a recorded board revision
 // identifying this exact object as its main file or parent. Legacy receipt
 // manifest types apply to the entire batch and do not qualify a raster.
-export function scienceVisualCondition(sql: Sql | TransactionSql) {
+export function scienceVisualCondition(
+  sql: Sql | TransactionSql,
+  allowArchivedRasterParent = false,
+) {
   return sql`
     a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
     and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'
@@ -175,7 +178,8 @@ export function scienceVisualCondition(sql: Sql | TransactionSql) {
         and (
           a.provenance #>> '{scienceBundle,visual}' = 'true'
           or (a.provenance #>> '{scienceBundle,visual}' is null and (
-            nullif(a.provenance #>> '{scienceBundle,preview,panelId}', '') is not null
+            ${allowArchivedRasterParent}
+            or nullif(a.provenance #>> '{scienceBundle,preview,panelId}', '') is not null
             or (
               a.provenance #>> '{scienceBundle,parentVersionId}' = d.parent_version_id::text
               and a.provenance #>> '{scienceBundle,manifestObjectId}' is not null
@@ -207,4 +211,27 @@ export function scienceVisualCondition(sql: Sql | TransactionSql) {
         )
       )
     )`;
+}
+
+/** Only a live visual version supersedes the current one, including for drafts. */
+export function newerScienceVisualVersionExists(
+  sql: Sql | TransactionSql,
+  parentVersionId: string,
+) {
+  return sql`exists (
+    select 1
+    from allrice_deliverable_versions parent
+    join allrice_deliverable_versions d on d.series_id=parent.series_id
+      and d.organization_id=parent.organization_id and d.workspace_id=parent.workspace_id
+      and d.owner_id=parent.owner_id and d.session_id=parent.session_id
+      and d.version>parent.version
+    join allrice_storage_objects o on o.id=d.object_id
+      and o.state='ready' and o.deleted_at is null
+      and (o.retention_until is null or o.retention_until>clock_timestamp())
+    left join allrice_workbench_artifacts a on a.version_id=d.id
+    left join allrice_science_delivery_receipts r on r.deliverable_version_id=d.id
+      and r.organization_id=d.organization_id and r.workspace_id=d.workspace_id
+      and r.owner_id=d.owner_id and r.thread_id=d.session_id and r.candidate_digest=o.checksum
+    where parent.id=${parentVersionId} and ${scienceVisualCondition(sql)}
+  )`;
 }

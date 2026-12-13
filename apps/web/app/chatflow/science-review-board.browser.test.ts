@@ -1311,18 +1311,39 @@ integration(
         );
         await page.mouse.up();
         const comment = '请核对静态图框选区域的标注。';
+        const annotationForm = page.getByRole('region', {
+          name: '新建锚定批注表单',
+        });
+        await annotationForm.waitFor();
+        expect(
+          await annotationForm.getByText('坐标区间', { exact: true }).count(),
+        ).toBe(0);
+        expect(
+          await annotationForm.getByText('特征峰', { exact: true }).count(),
+        ).toBe(0);
         await page.getByRole('textbox', { name: '修订意见内容' }).fill(comment);
         await page.getByRole('button', { name: '保存标注' }).click();
         await page.getByText(comment, { exact: true }).waitFor();
+        const draftButton = page.getByRole('button', {
+          name: '填入对话草稿（零误发）',
+        });
+        expect(await draftButton.isDisabled()).toBe(true);
+        await page.getByRole('button', { name: 'v2', exact: true }).click();
+        await page.getByRole('button', { name: '坐标表单' }).click();
+        const latestComment = '请核对最新静态图中的同一标注区域。';
         await page
-          .getByRole('button', { name: '填入对话草稿（零误发）' })
-          .click();
+          .getByRole('textbox', { name: '修订意见内容' })
+          .fill(latestComment);
+        await page.getByRole('button', { name: '保存标注' }).click();
+        await page.getByText(latestComment, { exact: true }).waitFor();
+        await draftButton.click();
         await expect
           .poll(() => page.getByTestId('native-composer-input').inputValue())
-          .toContain(comment);
+          .toContain(latestComment);
         expect(
           await page.getByTestId('composer-submit-count').textContent(),
         ).toContain('自动发送次数：0');
+        await page.getByRole('button', { name: 'v1', exact: true }).click();
 
         for (const width of [1280, 390]) {
           for (const theme of ['light', 'dark'] as const) {

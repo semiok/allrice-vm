@@ -24,6 +24,7 @@ import {
   createRuntimeFixtureDatabase,
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
+import { setMeIndustryPackEmployees } from '../../../../packages/database/src/science-pack.ts';
 import { sciencePackHandlers } from '../../lib/d-entry/science-pack-http';
 import { organizationAdministrationHttp } from '../../lib/organization-administration/http';
 import { tenantAdministrationHttp } from '../../lib/tenant-administration/http';
@@ -802,6 +803,47 @@ integration(
           expect(
             await memberPage.getByLabel('草稿发送统计').textContent(),
           ).toBe(JSON.stringify({ submitCount: 0, runCount: 0 }));
+
+          await queryInput.fill('pymatgen');
+          await listbox
+            .locator('[role="option"]')
+            .filter({ hasText: 'pymatgen' })
+            .first()
+            .click();
+          await memberPage
+            .getByLabel('已插入科研引用芯片')
+            .getByText(/pymatgen/)
+            .waitFor();
+          const send = memberPage.getByRole('button', { name: '手动发送' });
+          const statistics = memberPage.getByLabel('草稿发送统计');
+          await send.click();
+          await expect
+            .poll(() => statistics.textContent())
+            .toBe(JSON.stringify({ submitCount: 1, runCount: 1 }));
+          const toggleScience = (enabled: boolean) =>
+            setMeIndustryPackEmployees(
+              memberUser.context,
+              MATERIALS_SCIENCE_PACK_ID,
+              {
+                workspaceId: memberUser.workspaceId,
+                employeeIds: [employeeA.id],
+                enabled,
+              },
+              fixture.db,
+            );
+          await toggleScience(false);
+          try {
+            await send.click();
+            await memberPage
+              .getByRole('alert')
+              .filter({ hasText: '当前员工已停用材料科研行业包' })
+              .waitFor();
+            expect(await statistics.textContent()).toBe(
+              JSON.stringify({ submitCount: 1, runCount: 1 }),
+            );
+          } finally {
+            await toggleScience(true);
+          }
 
           // Switch to opted-out Employee B -> @材料科研 disappears immediately!
           await queryInput.fill('');

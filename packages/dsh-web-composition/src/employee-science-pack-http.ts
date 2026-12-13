@@ -36,8 +36,9 @@ interface CachedEntry {
 }
 
 const inflight = new Map<
-  string,
+  string | symbol | AbortSignal,
   {
+    seq: number;
     controller: AbortController;
     waiters: number;
     promise: Promise<MeIndustryPacksResponse>;
@@ -88,14 +89,10 @@ export function bindSciencePackQueryHub(
       switchIndustryPackScope(null);
       return;
     }
-    for (const key of new Set([...cachedEntries.keys(), ...inflight.keys()])) {
-      const [, workspaceId, , , employeeInstanceId] = key.split(':');
-      if (hub.document.isDenied({ workspaceId, employeeInstanceId })) {
-        cachedEntries.delete(key);
-        const pending = inflight.get(key);
-        inflight.delete(key);
-        pending?.controller.abort();
-      }
+    if (!currentScope) return;
+    const [, workspaceId, , , employeeInstanceId] = currentScope.split(':');
+    if (hub.document.isDenied({ workspaceId, employeeInstanceId })) {
+      switchIndustryPackScope(null);
     }
   });
   if (typeof window !== 'undefined') {
@@ -272,7 +269,7 @@ export function findEnabledSciencePack(
 export async function readScopedIndustryPacks(
   scope: SciencePackClientScope,
   signal: AbortSignal,
-  options?: { bypassCache?: boolean },
+  options?: { bypassCache?: boolean; authorizationAttempt?: AbortSignal },
 ): Promise<MeIndustryPacksResponse> {
   signal.throwIfAborted();
   const key = sciencePackScopeKey(scope);
@@ -285,16 +282,14 @@ export async function readScopedIndustryPacks(
 
   const capturedEpoch = scopeEpoch;
   const capturedWriteEpoch = writeEpoch;
-  // A force read is an authorization fence for sends and explicit refreshes.
-  // A GET started earlier may have captured a superseded grant at the server.
-  let pending = inflight.get(key);
-  if (options?.bypassCache && pending) {
-    inflight.delete(key);
-    pending.controller.abort();
-    pending = undefined;
-  }
+  // A fresh authority read never joins a view's older GET. Native DSH
+  // passes one signal to every reference serializer within a send attempt.
+  const requestKey = options?.bypassCache
+    ? (options.authorizationAttempt ?? Symbol())
+    : key;
+  let pending = inflight.get(requestKey);
   if (pending?.controller.signal.aborted) {
-    inflight.delete(key);
+    inflight.delete(requestKey);
     pending = undefined;
   }
   if (!pending) {
@@ -302,6 +297,7 @@ export async function readScopedIndustryPacks(
     latestSeqByKey.set(key, seq);
     const controller = new AbortController();
     const entry = {
+      seq,
       controller,
       waiters: 0,
       promise: (async () => {
@@ -353,10 +349,14 @@ export async function readScopedIndustryPacks(
         ) {
           throw new DOMException('Scope stale', 'AbortError');
         }
-        // Only the newest sequence updates the shared cache; earlier concurrent
-        // same-scope reads still resolve cleanly for their own waiters without
-        // aborting Vocational loads or in-flight message serialization.
+        // Later reads own the cache. Concurrent sends keep their own requests
+        // until the server confirms withdrawal for this employee.
         if (latestSeqByKey.get(key) === seq) {
+          if (!findEnabledSciencePack(parsed.packs, scope.employeeInstanceId)) {
+            for (const older of inflight.values()) {
+              if (older.seq < seq) older.controller.abort();
+            }
+          }
           const cached: CachedEntry = {
             scope: key,
             value: parsed,
@@ -370,10 +370,10 @@ export async function readScopedIndustryPacks(
         }
         return parsed;
       })().finally(() => {
-        if (inflight.get(key) === entry) inflight.delete(key);
+        if (inflight.get(requestKey) === entry) inflight.delete(requestKey);
       }),
     };
-    inflight.set(key, entry);
+    inflight.set(requestKey, entry);
     pending = entry;
   }
 
@@ -384,7 +384,7 @@ export async function readScopedIndustryPacks(
     released = true;
     pending.waiters = Math.max(0, pending.waiters - 1);
     if (pending.waiters === 0 && abortReason !== undefined) {
-      if (inflight.get(key) === pending) inflight.delete(key);
+      if (inflight.get(requestKey) === pending) inflight.delete(requestKey);
       pending.controller.abort(abortReason);
     }
   };
