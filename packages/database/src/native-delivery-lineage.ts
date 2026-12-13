@@ -19,33 +19,42 @@ type DeliveryScope = Owner & { threadId: string };
 export async function nativeDeliveryHeads(
   tx: TransactionSql,
   scope: DeliveryScope,
-  prefix: string,
+  prefix: string | readonly string[],
   revision?: { seriesId: string; manifestPrefix: string },
 ) {
   const { organizationId, workspaceId, ownerId, threadId } = scope;
-  const prefixes = revision ? [prefix, revision.manifestPrefix] : [prefix];
+  const prefixes =
+    typeof prefix === 'string'
+      ? revision
+        ? [prefix, revision.manifestPrefix]
+        : [prefix]
+      : prefix;
+  const prefixLength = prefixes[0]?.length;
+  if (!prefixLength) return new Map<string, never>();
   const rows = await tx<
     {
       prefix: string;
       id: string;
       series_id: string;
       version: number;
-      created_at: Date;
+      captured_at: string;
       file_name: string;
     }[]
   >`
     with matched as (
       select distinct on (prefix)
-        left(a.request_id, ${prefix.length}) as prefix, d.series_id, d.file_name
+        left(a.request_id, ${prefixLength}) as prefix, d.series_id, d.file_name
       from allrice_deliverable_versions d
       join allrice_workbench_artifacts a on a.version_id=d.id
       where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
         and d.owner_id=${ownerId} and d.session_id=${threadId}
-        and left(a.request_id, ${prefix.length})=any(${prefixes}::text[])
+        and left(a.request_id, ${prefixLength})=any(${prefixes}::text[])
         and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'
       order by prefix, d.version desc
     )
-    select m.prefix, v.id, v.series_id, v.version, v.created_at, m.file_name from matched m
+    select m.prefix, v.id, v.series_id, v.version,
+      to_char(v.created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as captured_at,
+      m.file_name from matched m
     cross join lateral (
       select id,series_id,version,created_at from allrice_deliverable_versions
       where series_id=m.series_id and organization_id=${organizationId} and workspace_id=${workspaceId}
@@ -53,7 +62,7 @@ export async function nativeDeliveryHeads(
       order by version desc limit 1
     ) v`;
   const heads = new Map(rows.map((row) => [row.prefix, row]));
-  if (revision) {
+  if (revision && typeof prefix === 'string') {
     const target = heads.get(prefix);
     if (
       (target && target.series_id !== revision.seriesId) ||

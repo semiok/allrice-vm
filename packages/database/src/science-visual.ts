@@ -156,9 +156,9 @@ export function isScienceRaster(format: string, mediaType: string) {
 
 // d: version, o: storage object, a: artifact, r: matching citation receipt.
 // New native deliveries explicitly identify the visual file. Older raster
-// deliveries need recorded figure metadata, an explicit bundle type, or a
-// committed board revision that identifies the exact legacy parent. The
-// previously implicit report type by itself did not establish a source.
+// deliveries need per-object figure metadata or a recorded board revision
+// identifying this exact object as its main file or parent. Legacy receipt
+// manifest types apply to the entire batch and do not qualify a raster.
 export function scienceVisualCondition(sql: Sql | TransactionSql) {
   return sql`
     a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
@@ -175,9 +175,12 @@ export function scienceVisualCondition(sql: Sql | TransactionSql) {
         and (
           a.provenance #>> '{scienceBundle,visual}' = 'true'
           or (a.provenance #>> '{scienceBundle,visual}' is null and (
-            jsonb_typeof(a.provenance #> '{scienceBundle,preview}') = 'object'
-            or coalesce(a.provenance #>> '{scienceBundle,manifestType}', r.manifest_type)
-                <> 'research-report-delivery'
+            nullif(a.provenance #>> '{scienceBundle,preview,panelId}', '') is not null
+            or (
+              a.provenance #>> '{scienceBundle,parentVersionId}' = d.parent_version_id::text
+              and a.provenance #>> '{scienceBundle,manifestObjectId}' is not null
+              and jsonb_path_exists(a.provenance, '$.scienceBundle.replacesFeedbackIds[*]')
+            )
             or exists (
               select 1 from allrice_deliverable_versions revision
               join allrice_workbench_artifacts evidence on evidence.version_id=revision.id

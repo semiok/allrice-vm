@@ -430,18 +430,19 @@ interface ExtractedDeliveryArtifacts {
   }[];
 }
 
-// The native science delivery contract uses references.json with a top-level
-// references array. The filename alone and unstructured text are insufficient.
+// The native science delivery contract uses structured references.json.
+// A malformed DOI still declares a source so L1 can reject it explicitly.
 function hasReportReferences(raw: unknown): boolean {
   if (!raw || typeof raw !== 'object' || !('references' in raw)) return false;
+  const { references } = raw;
   return (
-    Array.isArray(raw.references) &&
-    raw.references.every((item) => {
-      if (!item || typeof item !== 'object' || Array.isArray(item))
+    Array.isArray(references) &&
+    references.some((entry: unknown) => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry))
         return false;
-      return (
-        (typeof item.doi === 'string' && normalizeDoi(item.doi).valid) ||
-        (typeof item.title === 'string' && item.title.trim().length > 0)
+      const reference = entry as Record<string, unknown>;
+      return [reference.doi, reference.url, reference.title].some(
+        (field) => typeof field === 'string' && field.trim() !== '',
       );
     })
   );
@@ -457,7 +458,7 @@ export async function extractScienceDeliveryArtifacts(
 ): Promise<ExtractedDeliveryArtifacts> {
   let manifestType: ScienceManifestType | undefined;
   let archiveManifestType: ScienceManifestType | undefined;
-  const referenceDeclarations: CapturedDEntryDeliveryFile[] = [];
+  let hasTopLevelReferences = false;
   let archiveHasReferences = false;
   const manifests: {
     file: CapturedDEntryDeliveryFile;
@@ -588,11 +589,21 @@ export async function extractScienceDeliveryArtifacts(
         const parsedType = ScienceManifestTypeSchema.safeParse(
           obj.type ?? obj.manifestType,
         );
-        if (parsedType.success) {
-          manifestType ??= parsedType.data;
+        const isRevision =
+          'seriesId' in obj &&
+          'parentVersionId' in obj &&
+          Array.isArray(obj.replacesFeedbackIds) &&
+          obj.replacesFeedbackIds.length > 0;
+        const type = parsedType.success
+          ? parsedType.data
+          : isRevision
+            ? 'research-report-delivery'
+            : undefined;
+        if (type) {
+          manifestType ??= type;
           manifests.push({
             file,
-            type: parsedType.data,
+            type,
             entries: Array.isArray(obj.files) ? obj.files : undefined,
           });
         }
@@ -617,7 +628,7 @@ export async function extractScienceDeliveryArtifacts(
         envLock = { ...envLock, ...sanitizeEnvLockObject(parsed) };
       } else if (DEDICATED_CITATION_JSON_FILES.has(base)) {
         if (base === 'references.json' && hasReportReferences(parsed))
-          referenceDeclarations.push(file);
+          hasTopLevelReferences = true;
         structuredCitations.push(
           ...extractStructuredCitationsFromJson(parsed, file.path, {
             allowRootArray: true,
@@ -697,12 +708,7 @@ export async function extractScienceDeliveryArtifacts(
     const type =
       sources.length === 1
         ? sources[0]!.type
-        : sources.length === 0 &&
-            file === files[0] &&
-            referenceDeclarations.some(
-              (references) =>
-                posix.dirname(references.path) === posix.dirname(file.path),
-            )
+        : sources.length === 0 && file === files[0] && hasTopLevelReferences
           ? 'research-report-delivery'
           : undefined;
     if (type)
@@ -733,7 +739,7 @@ export async function extractScienceDeliveryArtifacts(
     manifestType:
       manifestType ??
       archiveManifestType ??
-      (referenceDeclarations.length || archiveHasReferences
+      (hasTopLevelReferences || archiveHasReferences
         ? 'research-report-delivery'
         : undefined),
     visualFiles,
@@ -742,7 +748,9 @@ export async function extractScienceDeliveryArtifacts(
     envLock,
     citations: mergeDeduplicatedCitations(
       structuredCitations,
-      fallbackTextCitations,
+      hasTopLevelReferences || archiveHasReferences
+        ? []
+        : fallbackTextCitations,
     ),
     archiveWarnings,
   };

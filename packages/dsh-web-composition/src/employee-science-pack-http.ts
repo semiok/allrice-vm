@@ -285,7 +285,14 @@ export async function readScopedIndustryPacks(
 
   const capturedEpoch = scopeEpoch;
   const capturedWriteEpoch = writeEpoch;
+  // A force read is an authorization fence for sends and explicit refreshes.
+  // A GET started earlier may have captured a superseded grant at the server.
   let pending = inflight.get(key);
+  if (options?.bypassCache && pending) {
+    inflight.delete(key);
+    pending.controller.abort();
+    pending = undefined;
+  }
   if (pending?.controller.signal.aborted) {
     inflight.delete(key);
     pending = undefined;

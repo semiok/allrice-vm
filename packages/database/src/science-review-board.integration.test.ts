@@ -179,6 +179,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     preview?: Record<string, unknown>;
     replacesFeedbackIds?: string[];
     withReceipt?: boolean;
+    legacy?: boolean;
     citationVerdict?: 'not_applicable' | 'pass' | 'warn' | 'blocked';
     citationSummary?: Record<string, unknown>;
     envLock?: Record<string, unknown>;
@@ -217,7 +218,8 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
         scienceBundle: {
           manifestType: input.manifestType ?? 'research-figure-bundle',
           title: input.title ?? input.fileName,
-          ...(format === 'json' && { visual: true }),
+          ...(!input.legacy &&
+            (format === 'png' || format === 'json') && { visual: true }),
           ...(input.preview ? { preview: input.preview } : {}),
           ...(input.replacesFeedbackIds
             ? {
@@ -379,10 +381,18 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
         manifestType: null,
       },
       {
+        legacy: true,
         fileName: 'legacy-default.png',
         format: 'png',
         mediaType: 'image/png',
         manifestType: 'research-report-delivery',
+      },
+      {
+        legacy: true,
+        fileName: 'legacy-typed-companion.png',
+        format: 'png',
+        mediaType: 'image/png',
+        manifestType: 'research-figure-bundle',
       },
       {
         fileName: 'report.docx',
@@ -502,6 +512,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     const oldFigure = await seedBundleVersion({
       ...owner,
       version: 1,
+      legacy: true,
       fileName: 'legacy-parent.png',
       manifestType: 'research-report-delivery',
     });
@@ -569,11 +580,12 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     // Seed a target multi-version series to measure readScienceBundleSeries across 1 / 8 / 50 annotations
     const focusSeriesId = randomUUID();
     let parentId: string | null = null;
+    let oldestFocusVersionId = '';
     let latestFocusVersionId = '';
     let latestFocusChecksum = '';
     const baseTime = Date.now() - 100_000;
 
-    for (let v = 1; v <= 3; v += 1) {
+    for (let v = 1; v <= 21; v += 1) {
       const seeded = await seedBundleVersion({
         organizationId: member.organizationId,
         workspaceId: member.workspaceId,
@@ -590,9 +602,30 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
         createdAt: new Date(baseTime + v * 1000),
       });
       parentId = seeded.versionId;
+      if (v === 1) oldestFocusVersionId = seeded.versionId;
       latestFocusVersionId = seeded.versionId;
       latestFocusChecksum = seeded.checksum;
     }
+
+    const exactHistory = await readScienceBundleSeries(
+      member.context,
+      employeeInstanceId,
+      focusSeriesId,
+      { workspaceId: member.workspaceId, versionId: oldestFocusVersionId },
+      fixture.db,
+    );
+    expect(exactHistory.versions).toHaveLength(20);
+    expect(exactHistory.versions[0]?.versionId).toBe(latestFocusVersionId);
+    expect(exactHistory.versions.at(-1)?.versionId).toBe(oldestFocusVersionId);
+    await expect(
+      readScienceBundleSeries(
+        member.context,
+        employeeInstanceId,
+        focusSeriesId,
+        { workspaceId: member.workspaceId, versionId: randomUUID() },
+        fixture.db,
+      ),
+    ).rejects.toMatchObject({ code: 'bundle_not_found' });
 
     const totalSeededSeries = [focusSeriesId];
     for (const targetSize of [1, 8, 50]) {
@@ -1154,7 +1187,7 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     for (const id of createdIds)
       expect(draft.draftText).toContain(`[批注 ${id}]`);
     expect(draft.draftText).not.toContain(emptyAxisAnnotId);
-    expect(draft.draftText).toContain('0.410, 0.160 -> 0.550, 0.880');
+    expect(draft.draftText).toContain('0.4100, 0.1600 -> 0.5500, 0.8800');
     expect(draft.draftText).toContain('47.3 2theta_deg');
     expect(draft.draftText).toContain('请同时保留残差图例');
 

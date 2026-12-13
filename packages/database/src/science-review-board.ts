@@ -130,7 +130,7 @@ export const ScienceCitationSummaryViewSchema = z
     warn: z.number().int().nonnegative(),
     blocked: z.number().int().nonnegative(),
     warningIds: z.array(z.string().min(1).max(120)).max(50).optional(),
-    items: z.array(ScienceCitationItemSchema).max(100),
+    items: z.array(ScienceCitationItemSchema).max(200),
     archiveWarningCount: z.number().int().nonnegative().optional(),
   })
   .strict();
@@ -795,7 +795,7 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
     items: [
       ...items.filter(({ verdict }) => verdict !== 'verified'),
       ...items.filter(({ verdict }) => verdict === 'verified'),
-    ].slice(0, 100),
+    ].slice(0, 200),
     ...(archiveWarningCount && { archiveWarningCount }),
   });
 }
@@ -896,7 +896,7 @@ function sha256Hex(value: string): string {
 function formatAnchorForPrompt(anchor: ScienceAnnotationAnchor): string {
   switch (anchor.kind) {
     case 'rect': {
-      const base = `rect(${anchor.panelId}) [${anchor.x0.toFixed(3)}, ${anchor.y0.toFixed(3)} -> ${anchor.x1.toFixed(3)}, ${anchor.y1.toFixed(3)}]`;
+      const base = `rect(${anchor.panelId}) [${anchor.x0.toFixed(4)}, ${anchor.y0.toFixed(4)} -> ${anchor.x1.toFixed(4)}, ${anchor.y1.toFixed(4)}]`;
       if (anchor.axisBounds) {
         const b = anchor.axisBounds;
         return `${base} (axis x:[${b.xMin}, ${b.xMax}], y:[${b.yMin}, ${b.yMax}])`;
@@ -904,7 +904,7 @@ function formatAnchorForPrompt(anchor: ScienceAnnotationAnchor): string {
       return base;
     }
     case 'ellipse':
-      return `ellipse(${anchor.panelId}) center=(${anchor.cx.toFixed(3)}, ${anchor.cy.toFixed(3)}) r=(${anchor.rx.toFixed(3)}, ${anchor.ry.toFixed(3)})`;
+      return `ellipse(${anchor.panelId}) center=(${anchor.cx.toFixed(4)}, ${anchor.cy.toFixed(4)}) r=(${anchor.rx.toFixed(4)}, ${anchor.ry.toFixed(4)})`;
     case 'axis_range':
       return `axis_range(${anchor.panelId}) [${anchor.xWindow[0]}, ${anchor.xWindow[1]}] ${anchor.unit}${anchor.peakId ? ` peak=${anchor.peakId}` : ''}`;
     case 'peak':
@@ -1052,6 +1052,40 @@ async function requireReadBoardAuthority(
   );
   const [row] = await readBoardAuthorityQuery(sql, { ...scope, sessionId });
   return { ...scope, writable: assertReadBoardAuthority(row).writable };
+}
+
+/** Requalify at the response boundary, outside the board snapshot. */
+export async function reauthorizeScienceBoard(
+  context: RequestContext,
+  input: {
+    workspaceId: string;
+    employeeInstanceId: string;
+    requireRelease?: boolean;
+  },
+  signal: AbortSignal,
+  database: Db = getDatabase(),
+) {
+  const auth = await withQueuedDatabaseRead(signal, () =>
+    requireReadBoardAuthority(
+      database,
+      context,
+      input.workspaceId,
+      input.employeeInstanceId,
+    ),
+  );
+  if (
+    input.requireRelease &&
+    !(
+      await readDEntryOrganizationRelease(
+        { organizationId: auth.organizationId, personId: auth.viewerId },
+        database,
+        false,
+      )
+    ).released
+  )
+    throw new DataAccessError('authorization_denied');
+  signal.throwIfAborted();
+  return auth.writable;
 }
 
 const MAX_SCIENCE_RASTER_BYTES = 8_000_000;
@@ -1684,6 +1718,19 @@ export async function listScienceBundles(
             )
           order by created_at desc, series_id desc
           limit ${limit + 1}
+        ), feedback_counts as (
+          select
+            sv.series_id,
+            count(*) filter (where f.state <> 'addressed')::int as open_count,
+            count(*) filter (where f.state = 'addressed')::int as addressed_count
+          from latest_series ls
+          join science_versions sv on sv.series_id = ls.series_id
+          join allrice_artifact_feedback f
+            on f.organization_id = ${auth.organizationId}
+            and f.workspace_id = ${auth.workspaceId}
+            and f.artifact_id = sv.version_id
+            and f.actor_id = ${auth.viewerId}
+          group by sv.series_id
         )
         select
           ls.*,
@@ -1691,20 +1738,7 @@ export async function listScienceBundles(
           coalesce(fb.open_count, 0)::int as open_annotation_count,
           coalesce(fb.addressed_count, 0)::int as addressed_annotation_count
         from latest_series ls
-        left join lateral (
-          select
-            count(*) filter (where f.state <> 'addressed')::int as open_count,
-            count(*) filter (where f.state = 'addressed')::int as addressed_count
-          from allrice_deliverable_versions dv
-          join allrice_artifact_feedback f
-            on f.organization_id = dv.organization_id
-            and f.workspace_id = dv.workspace_id
-            and f.artifact_id = dv.id
-            and f.actor_id = ${auth.viewerId}
-          where dv.organization_id = ${auth.organizationId}
-            and dv.workspace_id = ${auth.workspaceId}
-            and dv.series_id = ls.series_id
-        ) fb on true
+        left join feedback_counts fb on fb.series_id = ls.series_id
         order by ls.created_at desc, ls.series_id desc`
         : [];
 
@@ -1926,7 +1960,7 @@ export async function readScienceBundleSeries(
   context: RequestContext,
   employeeInstanceInput: string,
   seriesIdInput: string,
-  options: { workspaceId: string; threadId?: string },
+  options: { workspaceId: string; threadId?: string; versionId?: string },
   database: Db = getDatabase(),
 ): Promise<ReadScienceBundleSeriesResponse> {
   const employeeInstanceId = UuidSchema.parse(
@@ -1938,6 +1972,9 @@ export async function readScienceBundleSeries(
     ? UuidSchema.parse(options.threadId).toLowerCase()
     : null;
 
+  const requestedVersion = options.versionId
+    ? UuidSchema.parse(options.versionId).toLowerCase()
+    : null;
   const { auth, versionRows, feedbackRows } = await database.begin(
     'isolation level repeatable read read only',
     async (tx) => {
@@ -2050,13 +2087,16 @@ export async function readScienceBundleSeries(
           and d.series_id = ${seriesId}
           and (${threadId}::uuid is null or d.session_id = ${threadId})
           and ${scienceVisualCondition(tx)}
-        order by d.version desc, d.id desc
+        order by (d.id = ${requestedVersion}::uuid) desc nulls last, d.version desc, d.id desc
         limit ${MAX_SERIES_VERSIONS}`;
 
-      if (!versionRows.length) {
+      if (
+        !versionRows.length ||
+        (requestedVersion && versionRows[0]?.version_id !== requestedVersion)
+      ) {
         throw new ScienceReviewBoardError('bundle_not_found');
       }
-
+      versionRows.sort((left, right) => right.version - left.version);
       const versionIds = versionRows.map((row) => row.version_id);
 
       // SQL 3: Batch read all normalized annotations for the loaded versions.

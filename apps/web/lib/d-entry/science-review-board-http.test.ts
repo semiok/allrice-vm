@@ -312,6 +312,30 @@ describe('science-review-board-http handlers', () => {
     expect(listBundles).not.toHaveBeenCalled();
   });
 
+  it('withdraws a completed list when its live access changes before disclosure', async () => {
+    const listBundles = vi.fn().mockResolvedValue({
+      bundles: [{ title: 'PRIVATE RESULT' }],
+    });
+    const reauthorizeBoard = vi.fn(async () => {
+      expect(listBundles).toHaveBeenCalledTimes(1);
+      throw new ScienceReviewBoardError('pack_not_enabled');
+    });
+    const handlers = createScienceReviewBoardHandlers({
+      memberContext: async () => memberContext(),
+      listBundles,
+      reauthorizeBoard,
+    });
+    const response = await handlers.listBundles(
+      new Request(`https://allrice.example.test/bundles?workspaceId=${WS_ID}`, {
+        headers: validIdentityHeaders(),
+      }),
+      { params: Promise.resolve({ panelEmployeeInstanceId: EMP_ID }) },
+    );
+    expect(reauthorizeBoard).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(403);
+    expect(await response.text()).not.toContain('PRIVATE RESULT');
+  });
+
   it('routes valid GET list, GET series, POST annotation, PATCH addressed, and POST revision-draft cleanly', async () => {
     const listBundles = vi.fn().mockResolvedValue({
       organizationId: ORG_ID,
@@ -424,6 +448,7 @@ describe('science-review-board-http handlers', () => {
       memberContext: async () => memberContext(),
       listBundles,
       readSeries,
+      reauthorizeBoard: async () => true,
       addAnnotation,
       markAnnotationAddressed,
       createRevisionDraft,
@@ -596,6 +621,7 @@ describe('science-review-board-http handlers', () => {
     const handlers = createScienceReviewBoardHandlers({
       memberContext: async () => memberContext(),
       listBundles,
+      reauthorizeBoard: async () => true,
       addAnnotation,
     });
 

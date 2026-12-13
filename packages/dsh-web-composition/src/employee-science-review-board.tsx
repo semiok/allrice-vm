@@ -754,19 +754,20 @@ function usePlotDrag(input: {
       setDrag(null);
       const x0 = clampNormalized(Math.min(drag.startU, u));
       const y0 = clampNormalized(Math.min(drag.startV, v));
-      const rawX1 = clampNormalized(Math.max(drag.startU, u));
-      const rawY1 = clampNormalized(Math.max(drag.startV, v));
-      if (rawX1 - x0 < 0.02 && rawY1 - y0 < 0.02) return;
-      const x1 = clampNormalized(Math.min(1, Math.max(x0 + 0.03, rawX1)));
-      const y1 = clampNormalized(Math.min(1, Math.max(y0 + 0.03, rawY1)));
+      const x1 = clampNormalized(Math.max(drag.startU, u));
+      const y1 = clampNormalized(Math.max(drag.startV, v));
+      if (x1 <= x0 || y1 <= y0) return;
       if (drawTool === 'ellipse') {
+        const rx = clampNormalized((x1 - x0) / 2);
+        const ry = clampNormalized((y1 - y0) / 2);
+        if (!rx || !ry) return;
         onFinishAnchor({
           kind: 'ellipse',
           panelId,
           cx: clampNormalized((x0 + x1) / 2),
           cy: clampNormalized((y0 + y1) / 2),
-          rx: clampNormalized((x1 - x0) / 2),
-          ry: clampNormalized((y1 - y0) / 2),
+          rx,
+          ry,
         });
       } else {
         onFinishAnchor({
@@ -2584,6 +2585,8 @@ function ScienceReviewBoardContent({
   ]);
 
   // Load full series when a published bundle series is selected.
+  const requestedVersion =
+    selectedSeriesId === initialSeriesId ? initialVersionId : undefined;
   useEffect(() => {
     if (!selectedSeriesId) {
       setSeriesData(null);
@@ -2597,6 +2600,7 @@ function ScienceReviewBoardContent({
       controller.signal,
       {
         ...(threadId ? { threadId } : {}),
+        versionId: requestedVersion,
         bypassCache: warm || reloadNonce > 0,
       },
     );
@@ -2640,6 +2644,7 @@ function ScienceReviewBoardContent({
     cache,
     scopeKey,
     selectedSeriesId,
+    requestedVersion,
     threadId,
     warm,
     reloadNonce,
@@ -2665,9 +2670,9 @@ function ScienceReviewBoardContent({
     if (!sortedVersions.length) return undefined;
     return (
       sortedVersions.find((v) => v.versionId === activeVersionId) ??
-      latestVersion
+      (requestedVersion === activeVersionId ? undefined : latestVersion)
     );
-  }, [sortedVersions, activeVersionId, latestVersion]);
+  }, [sortedVersions, activeVersionId, latestVersion, requestedVersion]);
 
   const firstPeakId =
     activeVersion?.preview.characterization?.peaks[0]?.id ?? null;
@@ -3625,6 +3630,8 @@ export function bindEmployeeScienceReviewBoard(
   function syncScope(refresh = false) {
     const signal = workbench.queryReadAuthority?.();
     if (signal !== readAuthority) {
+      packController?.abort();
+      packController = undefined;
       readAuthority?.removeEventListener('abort', onAuthorityAbort);
       readAuthority = signal;
       signal?.addEventListener('abort', onAuthorityAbort, { once: true });
@@ -3645,6 +3652,10 @@ export function bindEmployeeScienceReviewBoard(
       packKey = key;
       sharedScienceReviewBoardCache.switchScope(key);
       switchIndustryPackScope(key);
+    }
+    if (refresh) {
+      packController?.abort();
+      packController = undefined;
     }
     if (
       !pScope ||

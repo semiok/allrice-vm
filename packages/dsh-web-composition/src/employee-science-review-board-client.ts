@@ -208,7 +208,7 @@ const ScienceCitationSummaryClientSchema = z
     warn: z.number().int().nonnegative(),
     blocked: z.number().int().nonnegative(),
     warningIds: z.array(z.string().min(1).max(120)).max(50).optional(),
-    items: z.array(ScienceCitationItemClientSchema).max(100),
+    items: z.array(ScienceCitationItemClientSchema).max(200),
     archiveWarningCount: z.number().int().nonnegative().optional(),
   })
   .strict();
@@ -586,8 +586,7 @@ export function createScienceReviewBoardCache() {
   ) {
     if (currentScope !== scopeKey) return error;
     abortAndClear(null);
-    if (error.status === 401 || error.status === 403 || error.accessLoss)
-      for (const listener of accessListeners) listener(scopeKey, error);
+    for (const listener of accessListeners) listener(scopeKey, error);
     return error;
   }
 
@@ -652,7 +651,6 @@ export function createScienceReviewBoardCache() {
     scopeKey: ScienceReviewBoardScopeKey,
     epoch: number,
     grant: AbortSignal,
-    missingClearsScope = true,
   ) {
     const accessLoss = response.headers.get('x-allrice-panel-access-loss');
     const denied =
@@ -664,7 +662,7 @@ export function createScienceReviewBoardCache() {
         accessLoss,
         message,
       );
-      const missing = missingClearsScope && response.status === 404;
+      const missing = response.status === 404;
       if (denied || missing) {
         if (grant.aborted || (!denied && epoch !== scopeEpoch))
           throw new DOMException('Scope stale', 'AbortError');
@@ -682,7 +680,6 @@ export function createScienceReviewBoardCache() {
     options: { bypassCache?: boolean } | undefined,
     loader: (attemptSignal: AbortSignal) => Promise<Response>,
     parseResponse: (response: Response) => Promise<T>,
-    missingClearsScope = true,
   ): Promise<T> {
     signal.throwIfAborted();
     const scopeKey = scienceReviewBoardScopeKey(scope);
@@ -719,7 +716,6 @@ export function createScienceReviewBoardCache() {
             scopeKey,
             capturedEpoch,
             grant,
-            missingClearsScope,
           );
           if (failure) await failure;
           controller.signal.throwIfAborted();
@@ -884,10 +880,15 @@ export function createScienceReviewBoardCache() {
       scope: ScienceReviewBoardScope,
       seriesId: string,
       signal: AbortSignal,
-      options?: { threadId?: string; bypassCache?: boolean },
+      options?: {
+        threadId?: string;
+        versionId?: string;
+        bypassCache?: boolean;
+      },
     ): Promise<ScienceBundleSeriesClientResponse> {
       const params = new URLSearchParams({ workspaceId: scope.workspaceId });
       if (options?.threadId) params.set('threadId', options.threadId);
+      if (options?.versionId) params.set('versionId', options.versionId);
       const queryStr = params.toString();
 
       return runScopedRead(
@@ -943,8 +944,6 @@ export function createScienceReviewBoardCache() {
             throw Error('此静态图当前无法预览。');
           return blob;
         },
-        // Missing bytes are local to the image; explicit withdrawal still evicts the board.
-        false,
       );
     },
 

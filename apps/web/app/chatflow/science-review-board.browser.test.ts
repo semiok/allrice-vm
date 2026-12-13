@@ -1543,14 +1543,21 @@ integration(
         const restoredResponse = await restore;
         expect(restoredResponse.status()).toBe(200);
         const restored = await restoredResponse.json();
-        const row = page.getByRole('button', { name: '去评审板查看' });
-        await row.waitFor();
+        expect(restored.scienceBundle).toBeUndefined();
+        await page.getByRole('button', { name: '交付成果' }).waitFor();
+        expect(
+          await page.getByRole('button', { name: '去评审板查看' }).count(),
+        ).toBe(0);
         expect(await page.getByText('此版本待核验。').count()).toBe(0);
-        await row.click();
-        const image = page.getByRole('img', {
-          name: /NaCl_XRD.*高分辨率静态渲染图/,
-        });
+        const image = page.getByRole('img', { name: /NaCl_XRD（2）\.png/ });
         await image.waitFor();
+        await vi.waitFor(async () =>
+          expect(
+            await image.evaluate(
+              (node) => (node as HTMLImageElement).naturalWidth,
+            ),
+          ).toBe(12),
+        );
         const bytes = await image.evaluate(async (node) =>
           Array.from(
             new Uint8Array(
@@ -1562,8 +1569,11 @@ integration(
         const [receipt] =
           await fixture.db`select deliverable_version_id, draft_object_id, citation_verdict
           from allrice_science_delivery_receipts where id=${candidateId}`;
+        const [version] =
+          await fixture.db`select id from allrice_deliverable_versions where object_id=${restored.objectId}`;
+        expect(version?.id).toBeTruthy();
         expect(receipt).toEqual({
-          deliverable_version_id: restored.scienceBundle.versionId,
+          deliverable_version_id: version?.id,
           draft_object_id: restored.objectId,
           citation_verdict: 'warn',
         });

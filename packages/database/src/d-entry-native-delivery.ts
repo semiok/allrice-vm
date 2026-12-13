@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
-import type { TransactionSql } from 'postgres';
+import type { JSONValue, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import {
   makeObjectKey,
@@ -22,12 +22,13 @@ import {
   scienceRevisionParent,
 } from './native-delivery-lineage.ts';
 import { scienceVisualCondition } from './science-visual.ts';
-import { allocateWorkbenchFileName } from './workbench-file-name.ts';
+import { allocateWorkbenchFileNames } from './workbench-file-name.ts';
 import {
   ScienceGateEvaluationSchema,
   readCommittedScienceDeliveryReceipts,
   readEmployeeMaterialsSciencePackState,
-  recordScienceDeliveryReceipt,
+  recordScienceDeliveryReceipts,
+  type RecordScienceDeliveryReceiptInput,
   type ScienceDeliveryReceiptDetail,
   type ScienceGateBlockedError,
   type ScienceGateEvaluation,
@@ -324,9 +325,10 @@ export async function publishCapturedDEntryDelivery(
     await current(tx);
     signal.throwIfAborted();
   }
-  async function readReservation(tx: TransactionSql, object: StorageObject) {
-    const [row] = await tx<
+  async function readReservations(tx: TransactionSql) {
+    const rows = await tx<
       {
+        id: string;
         state: string;
         checksum: string;
         object_key: string;
@@ -336,79 +338,97 @@ export async function publishCapturedDEntryDelivery(
         immutable: boolean;
       }[]
     >`
-      select state, checksum, object_key, size_bytes, media_type, visibility, immutable
+      select id, state, checksum, object_key, size_bytes, media_type, visibility, immutable
       from allrice_storage_objects
-      where id=${object.id} and organization_id=${organizationId} and workspace_id=${workspaceId}
+      where id=any(${files.map(({ object }) => object.id)}::uuid[])
+        and organization_id=${organizationId} and workspace_id=${workspaceId}
         and owner_id=${ownerId} and category='exports' and deleted_at is null
-      for update
-    `;
-    if (
-      row &&
-      (row.checksum !== object.checksum ||
-        row.object_key !== object.key ||
-        Number(row.size_bytes) !== object.sizeBytes ||
-        row.media_type !== object.mediaType ||
-        row.visibility !== 'private' ||
-        !row.immutable)
-    )
-      throw new DataAccessError('not_found');
-    return row;
+      order by id for update`;
+    const reservations = new Map(rows.map((row) => [row.id, row]));
+    for (const { object } of files) {
+      const row = reservations.get(object.id);
+      if (
+        row &&
+        ((row.state !== 'ready' && row.state !== 'pending') ||
+          row.checksum !== object.checksum ||
+          row.object_key !== object.key ||
+          Number(row.size_bytes) !== object.sizeBytes ||
+          row.media_type !== object.mediaType ||
+          row.visibility !== 'private' ||
+          !row.immutable)
+      )
+        throw new DataAccessError('not_found');
+    }
+    return reservations;
   }
-  async function readCommittedFileOutcome(
+  async function readCommittedOutcomes(
     tx: TransactionSql,
-    file: (typeof files)[number],
-  ): Promise<{
-    versionId: string | null;
-    receipt: ScienceDeliveryReceiptDetail | null;
-  }> {
-    const [versionRow] = await tx<{ id: string }[]>`
-      select d.id
+    ready: typeof files,
+  ) {
+    const outcomes = new Map<
+      string,
+      {
+        versionId: string | null;
+        receipt: ScienceDeliveryReceiptDetail | null;
+      }
+    >();
+    if (!ready.length) return outcomes;
+    const versions = await tx<
+      { id: string; object_id: string; request_id: string }[]
+    >`
+      select d.id,d.object_id,a.request_id
       from allrice_deliverable_versions d
       join allrice_workbench_artifacts a on a.version_id=d.id
-      where d.object_id=${file.object.id} and d.session_id=${prompt.threadId}
-        and d.organization_id=${organizationId}
-        and d.workspace_id=${workspaceId} and d.owner_id=${ownerId}
-        and a.request_id=${file.requestId}`;
-    const existingReceiptMap = await readCommittedScienceDeliveryReceipts(
+      where d.object_id=any(${ready.map(({ object }) => object.id)}::uuid[])
+        and d.session_id=${prompt.threadId}
+        and d.organization_id=${organizationId} and d.workspace_id=${workspaceId} and d.owner_id=${ownerId}`;
+    const byObject = new Map(versions.map((row) => [row.object_id, row]));
+    const receipts = await readCommittedScienceDeliveryReceipts(
       {
         organizationId,
         workspaceId,
         ownerId,
         runId,
-        requestIds: [file.requestId],
+        requestIds: ready.map(({ requestId }) => requestId),
       },
       tx,
     );
-    const existingReceipt = existingReceiptMap.get(file.requestId) ?? null;
-    if (existingReceipt) {
-      if (existingReceipt.candidateDigest !== file.object.checksum) {
+    for (const file of ready) {
+      const version = byObject.get(file.object.id);
+      const versionId =
+        version?.request_id === file.requestId ? version.id : null;
+      const receipt = receipts.get(file.requestId) ?? null;
+      if (receipt) {
+        if (
+          receipt.candidateDigest !== file.object.checksum ||
+          (receipt.citationVerdict === 'blocked' &&
+            (receipt.deliverableVersionId || versionId)) ||
+          (receipt.deliverableVersionId === null &&
+            receipt.draftObjectId !== file.object.id)
+        )
+          throw new DataAccessError('not_found');
+      } else if (!versionId) {
         throw new DataAccessError('not_found');
       }
-      if (
-        existingReceipt.citationVerdict === 'blocked' &&
-        (existingReceipt.deliverableVersionId !== null || versionRow)
-      ) {
-        throw new DataAccessError('not_found');
-      }
-      if (
-        existingReceipt.deliverableVersionId === null &&
-        existingReceipt.draftObjectId !== file.object.id
-      ) {
-        throw new DataAccessError('not_found');
-      }
-      return {
-        versionId: versionRow?.id ?? existingReceipt.deliverableVersionId,
-        receipt: existingReceipt,
-      };
+      outcomes.set(file.requestId, {
+        versionId: versionId ?? receipt?.deliverableVersionId ?? null,
+        receipt,
+      });
     }
-    if (!versionRow) throw new DataAccessError('not_found');
-    return { versionId: versionRow.id, receipt: null };
+    return outcomes;
   }
   const pending = await withRetryableTransaction(
     db,
     async (tx) => {
       await authorize(tx);
-      const writes: typeof files = [];
+      const reservations = await readReservations(tx);
+      const ready = files.filter(
+        ({ object }) => reservations.get(object.id)?.state === 'ready',
+      );
+      await readCommittedOutcomes(tx, ready);
+      const writes = files.filter(
+        ({ object }) => reservations.get(object.id)?.state !== 'ready',
+      );
       const [quota] = await tx<{ remainder: string | null }[]>`
         select q.limit_bytes - coalesce(sum(o.size_bytes) filter (where o.state <> 'deleted'), 0) as remainder
         from allrice_workspaces w
@@ -418,29 +438,38 @@ export async function publishCapturedDEntryDelivery(
         group by q.limit_bytes
       `;
       if (!quota) throw new DataAccessError('not_found');
-      let remainder =
-        quota.remainder === null ? Infinity : Number(quota.remainder);
-      for (const file of files) {
-        const { object } = file;
-        const previous = await readReservation(tx, object);
-        if (previous?.state === 'ready') {
-          await readCommittedFileOutcome(tx, file);
-          continue;
-        }
-        if (!previous) {
-          remainder -= object.sizeBytes;
-          if (remainder < 0) throw new DataAccessError('quota_exceeded');
-          await tx`insert into allrice_storage_objects
-            (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable)
-            values (${object.id}, ${organizationId}, ${workspaceId}, ${ownerId}, ${object.key}, 'exports', ${object.mediaType}, ${object.sizeBytes}, ${object.checksum}, 'private', true)`;
-          await tx`insert into allrice_audit_events
-            (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
-            values (${organizationId}, ${workspaceId}, ${ownerId}, 'artifact.native_delivery.reserve', 'storage_object', ${object.id}, 'allowed', 'native_present')`;
-        } else {
-          await tx`update allrice_storage_objects set updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
-        }
-        writes.push(file);
+      const newObjects = writes
+        .filter(({ object }) => !reservations.has(object.id))
+        .map(({ object }) => ({
+          id: object.id,
+          object_key: object.key,
+          media_type: object.mediaType,
+          size_bytes: object.sizeBytes,
+          checksum: object.checksum,
+        }));
+      if (
+        quota.remainder !== null &&
+        newObjects.reduce((total, object) => total + object.size_bytes, 0) >
+          Number(quota.remainder)
+      )
+        throw new DataAccessError('quota_exceeded');
+      if (newObjects.length) {
+        await tx`insert into allrice_storage_objects
+          (id, organization_id, workspace_id, owner_id, object_key, category, media_type, size_bytes, checksum, visibility, immutable)
+          select id, ${organizationId}, ${workspaceId}, ${ownerId}, object_key, 'exports', media_type, size_bytes, checksum, 'private', true
+          from jsonb_populate_recordset(null::allrice_storage_objects, ${tx.json(newObjects)}::jsonb) order by id`;
+        await tx`insert into allrice_audit_events
+          (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason)
+          select ${organizationId}, ${workspaceId}, ${ownerId}, 'artifact.native_delivery.reserve',
+            'storage_object', object_id, 'allowed', 'native_present'
+          from unnest(${newObjects.map(({ id }) => id)}::uuid[]) as object_id order by object_id`;
       }
+      const existing = writes.filter(({ object }) =>
+        reservations.has(object.id),
+      );
+      if (existing.length)
+        await tx`update allrice_storage_objects set updated_at=clock_timestamp()
+        where id=any(${existing.map(({ object }) => object.id)}::uuid[]) and state='pending'`;
       if (revision && writes.length) {
         if (writes.length !== files.length)
           throw new ScienceReviewBoardError('invalid_annotation_state');
@@ -479,8 +508,23 @@ export async function publishCapturedDEntryDelivery(
         if (!pack.enabled)
           throw new ScienceReviewBoardError('invalid_annotation_state');
       }
+      const reservations = await readReservations(tx);
+      if (files.some(({ object }) => !reservations.has(object.id)))
+        throw new DataAccessError('not_found');
+      const ready = files.filter(
+        ({ object }) => reservations.get(object.id)?.state === 'ready',
+      );
+      const committed = await readCommittedOutcomes(tx, ready);
+      const writing = files.filter(
+        ({ object }) => reservations.get(object.id)?.state === 'pending',
+      );
+      if (ready.length + writing.length !== files.length)
+        throw new DataAccessError('not_found');
+
+      const blocked = scienceEvaluation?.verdict === 'blocked';
+      const publishing = blocked ? [] : writing;
       const revisionHeads =
-        revision && pending.length
+        revision && publishing.length
           ? await nativeDeliveryHeads(
               tx,
               scope,
@@ -488,150 +532,78 @@ export async function publishCapturedDEntryDelivery(
               revisionPaths,
             )
           : undefined;
-      const versionIds: string[] = [];
-      const newlyPublished: Pick<
-        CapturedDEntryDeliveryFile,
-        'object' | 'path'
-      >[] = [];
-      const receipts: ScienceDeliveryReceiptDetail[] = [];
-      for (const file of files) {
-        const { object, prefix, requestId, path, format } = file;
-        const reservation = await readReservation(tx, object);
-        if (!reservation) throw new DataAccessError('not_found');
-        if (reservation.state === 'ready') {
-          // Trust committed PG state deterministically even if upstream
-          // citation verdict drifted between attempts (e.g. 429 -> 200 or
-          // 200 -> 429 after a lost delivery-ack).
-          const committed = await readCommittedFileOutcome(tx, file);
-          if (committed.versionId) versionIds.push(committed.versionId);
-          if (committed.receipt) {
-            receipts.push(committed.receipt);
-          } else if (
-            scienceEvaluation &&
-            committed.versionId &&
-            (scienceEvaluation.verdict === 'pass' ||
-              scienceEvaluation.verdict === 'not_applicable')
-          ) {
-            const receipt = await recordScienceDeliveryReceipt(tx, {
-              organizationId,
-              workspaceId,
-              ownerId,
-              threadId: prompt.threadId,
-              runId,
-              requestId,
-              packId: scienceEvaluation.packId,
-              packVersion: scienceEvaluation.packVersion,
-              manifestType: scienceEvaluation.manifestType,
-              candidateDigest: object.checksum,
-              inputTreeDigest: scienceEvaluation.inputTreeDigest,
-              outputTreeDigest: scienceEvaluation.outputTreeDigest,
-              deliverableVersionId: committed.versionId,
-              draftObjectId: null,
-              citationVerdict: scienceEvaluation.verdict,
-              citationSummary: scienceEvaluation.citationSummary,
-              envLock: scienceEvaluation.envLock,
-            });
-            receipts.push(receipt);
-          }
-          continue;
-        }
-        const revisionForFile =
-          revision?.target === file ? revision.provenance : undefined;
-        const companionManifest =
-          scienceEvaluation &&
-          posix.basename(path).toLowerCase() === 'manifest.json' &&
-          files.some(
-            (sibling) =>
-              posix.dirname(sibling.path) === posix.dirname(path) &&
-              posix.basename(sibling.path).toLowerCase() !== 'manifest.json',
-          );
-        if (scienceEvaluation?.verdict === 'blocked') {
-          const draftSummary = {
-            ...scienceEvaluation.citationSummary,
-            draftDelivery: {
-              path,
-              fileName: posix.basename(path),
-              format,
-              mediaType: object.mediaType,
-              requestPrefix: prefix,
-              executionId: candidate.executionId,
-              sizeBytes: object.sizeBytes,
-              ...(companionManifest && { companionManifest: true as const }),
-            },
-          };
-          if (reservation.state !== 'pending')
-            throw new DataAccessError('not_found');
-          await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
-          const receipt = await recordScienceDeliveryReceipt(tx, {
-            organizationId,
-            workspaceId,
-            ownerId,
-            threadId: prompt.threadId,
-            runId,
-            requestId,
-            packId: scienceEvaluation.packId,
-            packVersion: scienceEvaluation.packVersion,
-            manifestType: scienceEvaluation.manifestType,
-            candidateDigest: object.checksum,
-            inputTreeDigest: scienceEvaluation.inputTreeDigest,
-            outputTreeDigest: scienceEvaluation.outputTreeDigest,
-            deliverableVersionId: null,
-            draftObjectId: object.id,
-            citationVerdict: 'blocked',
-            citationSummary: draftSummary,
-            envLock: scienceEvaluation.envLock,
-          });
-          await tx`insert into allrice_audit_events
-            (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason, metadata)
-            values (
-              ${organizationId},
-              ${workspaceId},
-              ${ownerId},
-              'science.citation_gate.blocked',
-              'science_delivery_receipt',
-              ${receipt.id},
-              'denied',
-              'citation_l1_blocked',
-              ${tx.json({
-                runId,
-                threadId: prompt.threadId,
-                draftObjectId: object.id,
-                candidateDigest: object.checksum,
-                verdict: 'blocked',
-                blockedCount: scienceEvaluation.citationSummary.blockedCount,
-                warnCount: scienceEvaluation.citationSummary.warnCount,
-              })}
-            )`;
-          receipts.push(receipt);
-          continue;
-        }
-        if (reservation.state !== 'pending')
-          throw new DataAccessError('not_found');
-        const matched = (
-          revisionHeads ?? (await nativeDeliveryHeads(tx, scope, prefix))
-        ).get(prefix);
-        const previous = revisionForFile
-          ? await scienceRevisionParent(tx, candidate, revisionForFile, true)
-          : matched;
-        const fileName =
-          matched?.file_name ??
-          (await allocateWorkbenchFileName(
-            tx,
-            candidate,
-            object.id,
-            posix.basename(path),
-          ));
-        const versionId = randomUUID();
-        await tx`insert into allrice_deliverable_versions
-          (id, organization_id, workspace_id, owner_id, object_id, series_id, version, parent_version_id, session_id, file_name, format)
-          values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${object.id}, ${previous?.series_id ?? randomUUID()}, ${(previous?.version ?? 0) + 1}, ${previous?.id ?? null}, ${prompt.threadId}, ${fileName}, ${format})`;
+      const heads =
+        revisionHeads ??
+        (await nativeDeliveryHeads(
+          tx,
+          scope,
+          publishing.map(({ prefix }) => prefix),
+        ));
+      const names = await allocateWorkbenchFileNames(
+        tx,
+        scope,
+        publishing
+          .filter(({ prefix }) => !heads.has(prefix))
+          .map(({ object, path }) => ({
+            objectId: object.id,
+            requested: posix.basename(path),
+          })),
+        [...heads.values()].map(({ file_name }) => file_name),
+      );
+      const initialParent =
+        revision && publishing.length
+          ? await scienceRevisionParent(
+              tx,
+              candidate,
+              revision.provenance,
+              true,
+            )
+          : undefined;
+      const runningHeads = new Map<string, NonNullable<typeof initialParent>>();
+      const versions = publishing.map((file) => {
+        const match = heads.get(file.prefix);
+        const lineage = revision?.target === file ? initialParent : match;
+        const previous = lineage
+          ? (runningHeads.get(lineage.series_id) ?? lineage)
+          : undefined;
+        const id = randomUUID();
+        const seriesId = previous?.series_id ?? randomUUID();
+        const version = (previous?.version ?? 0) + 1;
+        runningHeads.set(seriesId, { id, series_id: seriesId, version });
+        return {
+          id,
+          object_id: file.object.id,
+          series_id: seriesId,
+          version,
+          parent_version_id: previous?.id ?? null,
+          file_name: match?.file_name ?? names.get(file.object.id)!,
+          format: file.format,
+        };
+      });
+      const versionsByObject = new Map(
+        versions.map((row) => [row.object_id, row.id]),
+      );
+      const companionManifest = ({ path }: CapturedDEntryDeliveryFile) =>
+        posix.basename(path).toLowerCase() === 'manifest.json' &&
+        files.some(
+          (sibling) =>
+            posix.dirname(sibling.path) === posix.dirname(path) &&
+            posix.basename(sibling.path).toLowerCase() !== 'manifest.json',
+        );
+      const artifacts = publishing.map((file) => {
         const visual = visualFile(file);
-        const provenance = scienceEvaluation
-          ? {
-              kind: 'tool_result',
-              runId,
-              operationId: null,
-              stepId: candidate.executionId,
+        return {
+          version_id: versionsByObject.get(file.object.id)!,
+          request_id: file.requestId,
+          request_digest:
+            'sha256:' +
+            sha256(JSON.stringify([file.requestId, file.object.checksum])),
+          provenance: {
+            kind: 'tool_result',
+            runId,
+            operationId: null,
+            stepId: candidate.executionId,
+            ...(scienceEvaluation && {
               scienceBundle: {
                 packId: scienceEvaluation.packId,
                 packVersion: scienceEvaluation.packVersion,
@@ -642,31 +614,52 @@ export async function publishCapturedDEntryDelivery(
                   visual: Boolean(visual),
                 }),
                 ...(visual?.preview && { preview: visual.preview }),
-                ...revisionForFile,
-                ...(companionManifest && { companionManifest: true }),
+                ...(revision?.target === file && revision.provenance),
+                ...(companionManifest(file) && { companionManifest: true }),
               },
-            }
-          : {
-              kind: 'tool_result',
-              runId,
-              operationId: null,
-              stepId: candidate.executionId,
-            };
+            }),
+          },
+        };
+      });
+      if (versions.length) {
+        await tx`insert into allrice_deliverable_versions
+          (id, organization_id, workspace_id, owner_id, object_id, series_id, version, parent_version_id, session_id, file_name, format)
+          select id, ${organizationId}, ${workspaceId}, ${ownerId}, object_id, series_id,
+            version, parent_version_id, ${prompt.threadId}, file_name, format
+          from jsonb_populate_recordset(null::allrice_deliverable_versions, ${tx.json(versions)}::jsonb)
+          order by id`;
         await tx`insert into allrice_workbench_artifacts
           (version_id, organization_id, workspace_id, owner_id, run_id, kind, provenance, request_id, request_digest)
-          values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${runId}, 'file', ${tx.json(provenance)}, ${requestId}, ${'sha256:' + sha256(JSON.stringify([requestId, object.checksum]))})`;
-        await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp() where id=${object.id} and state='pending'`;
-        if (revisionForFile)
-          await addressScienceRevision(
-            tx,
-            candidate,
-            revisionForFile,
-            versionId,
-          );
-        versionIds.push(versionId);
-        newlyPublished.push({ object, path });
-        if (scienceEvaluation) {
-          const receipt = await recordScienceDeliveryReceipt(tx, {
+          select version_id, ${organizationId}, ${workspaceId}, ${ownerId}, ${runId}, 'file',
+            provenance, request_id, request_digest
+          from jsonb_populate_recordset(null::allrice_workbench_artifacts, ${tx.json(artifacts as unknown as JSONValue)}::jsonb)
+          order by version_id`;
+      }
+      if (writing.length)
+        await tx`update allrice_storage_objects
+        set state='ready',updated_at=clock_timestamp()
+        where id=any(${writing.map(({ object }) => object.id)}::uuid[]) and state='pending'`;
+      if (revision && initialParent)
+        await addressScienceRevision(
+          tx,
+          candidate,
+          revision.provenance,
+          versionsByObject.get(revision.target.object.id)!,
+        );
+
+      const inputs: RecordScienceDeliveryReceiptInput[] = [];
+      if (scienceEvaluation) {
+        for (const file of files) {
+          const existing = committed.get(file.requestId);
+          if (
+            existing?.receipt ||
+            (existing && (blocked || scienceEvaluation.verdict === 'warn'))
+          )
+            continue;
+          const { object, prefix, requestId, path, format } = file;
+          const versionId =
+            existing?.versionId ?? versionsByObject.get(object.id) ?? null;
+          inputs.push({
             organizationId,
             workspaceId,
             ownerId,
@@ -680,14 +673,58 @@ export async function publishCapturedDEntryDelivery(
             inputTreeDigest: scienceEvaluation.inputTreeDigest,
             outputTreeDigest: scienceEvaluation.outputTreeDigest,
             deliverableVersionId: versionId,
-            draftObjectId: null,
+            draftObjectId: blocked ? object.id : null,
             citationVerdict: scienceEvaluation.verdict,
-            citationSummary: scienceEvaluation.citationSummary,
             envLock: scienceEvaluation.envLock,
+            citationSummary: {
+              ...scienceEvaluation.citationSummary,
+              ...(blocked && {
+                draftDelivery: {
+                  path,
+                  fileName: posix.basename(path),
+                  format,
+                  mediaType: object.mediaType,
+                  requestPrefix: prefix,
+                  executionId: candidate.executionId,
+                  sizeBytes: object.sizeBytes,
+                  ...(companionManifest(file) && {
+                    companionManifest: true as const,
+                  }),
+                },
+              }),
+            },
           });
-          receipts.push(receipt);
         }
       }
+      const recorded = await recordScienceDeliveryReceipts(tx, inputs);
+      if (blocked && recorded.length)
+        await tx`insert into allrice_audit_events
+        (organization_id, workspace_id, actor_id, action, resource_type, resource_id, decision, reason, metadata)
+        select organization_id,workspace_id,owner_id,'science.citation_gate.blocked','science_delivery_receipt',id,
+          'denied','citation_l1_blocked',jsonb_build_object(
+            'runId',run_id,'threadId',thread_id,'draftObjectId',draft_object_id,
+            'candidateDigest',candidate_digest,'verdict',citation_verdict,
+            'blockedCount',citation_summary->'blockedCount','warnCount',citation_summary->'warnCount')
+        from allrice_science_delivery_receipts
+        where id=any(${recorded.map(({ id }) => id)}::uuid[]) order by id`;
+      const recordedByRequest = new Map(
+        recorded.map((row) => [row.requestId, row]),
+      );
+      const receipts = files.flatMap(({ requestId }) => {
+        const receipt =
+          committed.get(requestId)?.receipt ?? recordedByRequest.get(requestId);
+        return receipt ? [receipt] : [];
+      });
+      const versionIds = files.flatMap(({ requestId, object }) => {
+        const versionId =
+          committed.get(requestId)?.versionId ??
+          versionsByObject.get(object.id);
+        return versionId ? [versionId] : [];
+      });
+      const newlyPublished = publishing.map(({ object, path }) => ({
+        object,
+        path,
+      }));
       // This check is deliberately after the writes and still before COMMIT.
       // A native call that canceled during publication cannot acquire a receipt.
       await current(tx);

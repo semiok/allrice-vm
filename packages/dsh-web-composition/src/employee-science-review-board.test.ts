@@ -325,6 +325,97 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
     expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeUndefined();
   });
 
+  it('partitions the exact version cache and clears derived snapshots on a missing raster', async () => {
+    const cache = createScienceReviewBoardCache();
+    const scope = makeScope();
+    const signal = new AbortController().signal;
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input) => {
+        const url = new URL(String(input), 'https://example.test');
+        if (url.pathname.includes('/rasters/'))
+          return new Response(null, { status: 404 });
+        const exact = url.searchParams.get('versionId') === VER_2;
+        return Response.json({
+          organizationId: ORG_A,
+          workspaceId: WS_A,
+          viewerId: VIEWER_A,
+          employeeInstanceId: EMP_A,
+          canWrite: true,
+          seriesId: SERIES_ID,
+          manifestType: 'research-figure-bundle',
+          title: 'Series',
+          versions: [
+            makeVersion(exact ? { versionId: VER_2, version: 2 } : {}),
+          ],
+        });
+      });
+    const lost = vi.fn();
+    const unsubscribe = cache.subscribeAccessLoss(lost);
+    try {
+      const previous = await cache.readSeries(scope, SERIES_ID, signal);
+      const exact = await cache.readSeries(scope, SERIES_ID, signal, {
+        versionId: VER_2,
+      });
+      expect(previous.versions[0]?.versionId).toBe(VER_1);
+      expect(exact.versions[0]?.versionId).toBe(VER_2);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const authority = cache.getBoardAuthority();
+      await expect(
+        cache.readRaster(scope, `/science/rasters/${OBJ_ID}`, signal),
+      ).rejects.toMatchObject({ status: 404 });
+      expect(authority.aborted).toBe(true);
+      expect(cache.getScopeKey()).toBeNull();
+      expect(lost).toHaveBeenCalledWith(
+        scienceReviewBoardScopeKey(scope),
+        expect.objectContaining({ status: 404 }),
+      );
+      await cache.readSeries(scope, SERIES_ID, signal, { versionId: VER_2 });
+      expect(fetch).toHaveBeenCalledTimes(4);
+    } finally {
+      unsubscribe();
+      fetch.mockRestore();
+    }
+  });
+
+  it('does not reuse or repopulate from a pack read started before a forced authority check', async () => {
+    switchIndustryPackScope(null);
+    const scope = { ...makeScope(), personId: VIEWER_A };
+    const previous = Promise.withResolvers<Response>();
+    const fetch = vi
+      .spyOn(globalThis, 'fetch')
+      .mockReturnValueOnce(previous.promise)
+      .mockResolvedValueOnce(new Response(null, { status: 403 }));
+    try {
+      const cachedLookup = readScopedIndustryPacks(
+        scope,
+        new AbortController().signal,
+      );
+      const discarded = expect(cachedLookup).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      await expect(
+        readScopedIndustryPacks(scope, new AbortController().signal, {
+          bypassCache: true,
+        }),
+      ).rejects.toMatchObject({ status: 403 });
+      previous.resolve(
+        Response.json({
+          organizationId: ORG_A,
+          workspaceId: WS_A,
+          viewerId: VIEWER_A,
+          packs: [],
+        }),
+      );
+      await discarded;
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(peekCachedIndustryPacks(scope)).toBeUndefined();
+    } finally {
+      switchIndustryPackScope(null);
+      fetch.mockRestore();
+    }
+  });
+
   it('honors a withdrawal when ordinary invalidation races the error body', async () => {
     const cache = createScienceReviewBoardCache();
     const scope = makeScope();
@@ -811,7 +902,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       expect(renderPane()).not.toContain('当前员工未启用材料科研能力包');
       expect(renderPane()).toContain('正在加载科研评审板…');
       // Populate industry pack + science bundles cache for scopeA
-      const waitForPack = (bypassCache = false) =>
+      const waitForPack = () =>
         readScopedIndustryPacks(
           {
             organizationId: ORG_A,
@@ -821,7 +912,6 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
             loginSessionId: 'session-alpha',
           },
           new AbortController().signal,
-          { bypassCache },
         );
       await waitForPack();
       expect(packReads).toBe(1);
@@ -836,20 +926,22 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       packResponse = 'failed';
       directoryListener!();
       expect(renderPane()).toContain('data-slot="science-review-board"');
-      await expect(waitForPack(true)).rejects.toMatchObject({ status: 503 });
+      expect(packReads).toBe(2);
       expect(renderPane()).toContain('data-slot="science-review-board"');
       expect(renderPane()).not.toContain('正在加载科研评审板…');
 
       packResponse = 'disabled';
       directoryListener!();
       expect(renderPane()).toContain('data-slot="science-review-board"');
-      await waitForPack(true);
-      expect(renderPane()).toContain('当前员工未启用材料科研能力包');
+      await vi.waitFor(() =>
+        expect(renderPane()).toContain('当前员工未启用材料科研能力包'),
+      );
       expect(sharedScienceReviewBoardCache.getScopeKey()).toBeNull();
       packResponse = 'enabled';
       directoryListener!();
-      await waitForPack(true);
-      expect(renderPane()).toContain('data-slot="science-review-board"');
+      await vi.waitFor(() =>
+        expect(renderPane()).toContain('data-slot="science-review-board"'),
+      );
       expect(packReads).toBe(4);
 
       // Trigger read-authority abort -> BOTH caches clear immediately!

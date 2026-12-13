@@ -627,15 +627,7 @@ export interface RecordScienceDeliveryReceiptInput {
   envLock: Record<string, unknown>;
 }
 
-/**
- * Records an immutable L1 science delivery receipt inside an already-open short
- * PG transaction (STRICT D3: all external verification must finish beforehand).
- * Uses targetless ON CONFLICT DO NOTHING + same-transaction read-back (D4.5).
- */
-export async function recordScienceDeliveryReceipt(
-  tx: postgres.TransactionSql,
-  rawInput: RecordScienceDeliveryReceiptInput,
-): Promise<ScienceDeliveryReceiptDetail> {
+function receiptInsertRecord(rawInput: RecordScienceDeliveryReceiptInput) {
   const organizationId = UuidSchema.parse(
     rawInput.organizationId,
   ).toLowerCase();
@@ -680,126 +672,90 @@ export async function recordScienceDeliveryReceipt(
     throw new ScienceCitationGateError('receipt_draft_missing');
   }
 
-  const [inserted] = await tx<ReceiptRow[]>`
+  return {
+    id,
+    organization_id: organizationId,
+    workspace_id: workspaceId,
+    owner_id: ownerId,
+    thread_id: threadId,
+    run_id: runId,
+    request_id: requestId,
+    pack_id: packId,
+    pack_version: packVersion,
+    manifest_type: manifestType,
+    candidate_digest: candidateDigest,
+    input_tree_digest: inputTreeDigest,
+    output_tree_digest: outputTreeDigest,
+    deliverable_version_id: deliverableVersionId,
+    draft_object_id: draftObjectId,
+    citation_verdict: citationVerdict,
+    citation_summary: citationSummary,
+    env_lock: envLock,
+  };
+}
+
+/** Atomically record a batch of receipts under the caller's workspace lock.
+ * A targetless conflict is resolved by an exact scoped read-back. */
+export async function recordScienceDeliveryReceipts(
+  tx: postgres.TransactionSql,
+  input: readonly RecordScienceDeliveryReceiptInput[],
+): Promise<ScienceDeliveryReceiptDetail[]> {
+  if (!input.length) return [];
+  const records = input.map(receiptInsertRecord);
+  const json = (data: typeof records) =>
+    tx.json(data as unknown as postgres.JSONValue);
+  const inserted = await tx<ReceiptRow[]>`
     insert into allrice_science_delivery_receipts (
-      id,
-      organization_id,
-      workspace_id,
-      owner_id,
-      thread_id,
-      run_id,
-      request_id,
-      pack_id,
-      pack_version,
-      manifest_type,
-      candidate_digest,
-      input_tree_digest,
-      output_tree_digest,
-      deliverable_version_id,
-      draft_object_id,
-      citation_verdict,
-      citation_summary,
-      env_lock
+      id, organization_id, workspace_id, owner_id, thread_id, run_id,
+      request_id, pack_id, pack_version, manifest_type, candidate_digest,
+      input_tree_digest, output_tree_digest, deliverable_version_id,
+      draft_object_id, citation_verdict, citation_summary, env_lock
     )
-    values (
-      ${id},
-      ${organizationId},
-      ${workspaceId},
-      ${ownerId},
-      ${threadId},
-      ${runId},
-      ${requestId},
-      ${packId},
-      ${packVersion},
-      ${manifestType},
-      ${candidateDigest},
-      ${inputTreeDigest},
-      ${outputTreeDigest},
-      ${deliverableVersionId},
-      ${draftObjectId},
-      ${citationVerdict},
-      ${tx.json(citationSummary as unknown as postgres.JSONValue)},
-      ${tx.json(envLock as unknown as postgres.JSONValue)}
-    )
-    on conflict do nothing
-    returning
-      id,
-      organization_id,
-      workspace_id,
-      owner_id,
-      thread_id,
-      run_id,
-      request_id,
-      pack_id,
-      pack_version,
-      manifest_type,
-      candidate_digest,
-      input_tree_digest,
-      output_tree_digest,
-      deliverable_version_id,
-      draft_object_id,
-      citation_verdict,
-      citation_summary,
-      env_lock,
-      created_at`;
-
-  if (inserted) return toReceiptDetail(inserted, null);
-
-  // Targetless ON CONFLICT DO NOTHING collided -> same-transaction read-back verification (D4.5).
-  const [existing] = await tx<ReceiptWithOverrideRow[]>`
-    select
-      r.id,
-      r.organization_id,
-      r.workspace_id,
-      r.owner_id,
-      r.thread_id,
-      r.run_id,
-      r.request_id,
-      r.pack_id,
-      r.pack_version,
-      r.manifest_type,
-      r.candidate_digest,
-      r.input_tree_digest,
-      r.output_tree_digest,
-      r.deliverable_version_id,
-      r.draft_object_id,
-      r.citation_verdict,
-      r.citation_summary,
-      r.env_lock,
-      r.created_at,
-      o.id as override_id,
-      o.actor_id as override_actor_id,
-      o.warning_ids as override_warning_ids,
-      o.reason as override_reason,
-      o.published_version_id as override_published_version_id,
-      o.created_at as override_created_at
-    from allrice_science_delivery_receipts r
-    left join allrice_science_gate_overrides o
-      on o.organization_id = r.organization_id
-      and o.workspace_id = r.workspace_id
-      and o.receipt_id = r.id
-      and o.candidate_digest = r.candidate_digest
-    where r.organization_id = ${organizationId}
-      and r.workspace_id = ${workspaceId}
-      and r.run_id = ${runId}
-      and r.request_id = ${requestId}`;
-
-  if (
-    !existing ||
-    existing.owner_id !== ownerId ||
-    existing.thread_id !== threadId ||
-    existing.pack_id !== packId ||
-    existing.pack_version !== packVersion ||
-    existing.manifest_type !== manifestType ||
-    existing.candidate_digest !== candidateDigest ||
-    existing.citation_verdict !== citationVerdict ||
-    (draftObjectId !== null && existing.draft_object_id !== draftObjectId) ||
-    (deliverableVersionId !== null &&
-      existing.deliverable_version_id !== deliverableVersionId)
-  ) {
-    throw new ScienceCitationGateError('override_conflict');
+    select id, organization_id, workspace_id, owner_id, thread_id, run_id,
+      request_id, pack_id, pack_version, manifest_type, candidate_digest,
+      input_tree_digest, output_tree_digest, deliverable_version_id,
+      draft_object_id, citation_verdict, citation_summary, env_lock
+    from jsonb_populate_recordset(null::allrice_science_delivery_receipts, ${json(records)}::jsonb)
+    order by id on conflict do nothing returning *`;
+  const byId = new Map(
+    inserted.map((row) => [row.id, toReceiptDetail(row, null)]),
+  );
+  const unresolved = records.filter(({ id }) => !byId.has(id));
+  if (unresolved.length) {
+    const existing = await tx<
+      (ReceiptWithOverrideRow & { attempted_id: string })[]
+    >`
+      select r.*, attempted.id as attempted_id,
+        o.id as override_id, o.actor_id as override_actor_id,
+        o.warning_ids as override_warning_ids, o.reason as override_reason,
+        o.published_version_id as override_published_version_id,
+        o.created_at as override_created_at
+      from jsonb_populate_recordset(null::allrice_science_delivery_receipts, ${json(unresolved)}::jsonb) attempted
+      join allrice_science_delivery_receipts r
+        on r.organization_id=attempted.organization_id and r.workspace_id=attempted.workspace_id
+        and r.owner_id=attempted.owner_id and r.thread_id=attempted.thread_id
+        and r.run_id=attempted.run_id and r.request_id=attempted.request_id
+        and r.pack_id=attempted.pack_id and r.pack_version=attempted.pack_version
+        and r.manifest_type=attempted.manifest_type and r.candidate_digest=attempted.candidate_digest
+        and r.citation_verdict=attempted.citation_verdict
+        and (attempted.draft_object_id is null or r.draft_object_id=attempted.draft_object_id)
+        and (attempted.deliverable_version_id is null or r.deliverable_version_id=attempted.deliverable_version_id)
+      left join allrice_science_gate_overrides o
+        on o.organization_id=r.organization_id and o.workspace_id=r.workspace_id
+        and o.receipt_id=r.id and o.candidate_digest=r.candidate_digest`;
+    if (existing.length !== unresolved.length)
+      throw new ScienceCitationGateError('override_conflict');
+    for (const row of existing)
+      byId.set(row.attempted_id, toReceiptDetailFromJoined(row));
   }
-  return toReceiptDetailFromJoined(existing);
+  return records.map(({ id }) => byId.get(id)!);
+}
+
+export async function recordScienceDeliveryReceipt(
+  tx: postgres.TransactionSql,
+  input: RecordScienceDeliveryReceiptInput,
+): Promise<ScienceDeliveryReceiptDetail> {
+  return (await recordScienceDeliveryReceipts(tx, [input]))[0]!;
 }
 
 /**
@@ -1218,8 +1174,9 @@ export async function restoreScienceWarningDelivery(
     }
 
     // Lock 5: receipt row (FOR UPDATE) + owning chat session bound to employeeInstanceId (FOR SHARE).
-    const receipts = await tx<ReceiptRow[]>`
-      select * from allrice_science_delivery_receipts
+    const receipts = await tx<(ReceiptRow & { captured_at: string })[]>`
+      select *, to_char(created_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as captured_at
+      from allrice_science_delivery_receipts
       where organization_id = ${organizationId}
         and workspace_id = ${workspaceId}
         and owner_id = ${ownerId}
@@ -1332,7 +1289,7 @@ export async function restoreScienceWarningDelivery(
       const matched = (await nativeDeliveryHeads(tx, scope, requestPrefix)).get(
         requestPrefix,
       );
-      if (matched && matched.created_at < receipt.created_at) {
+      if (matched && matched.captured_at < receipt.captured_at) {
         previous = matched;
         previousFileName = matched.file_name;
       } else {
@@ -1407,7 +1364,7 @@ export async function restoreScienceWarningDelivery(
         session_id,
         file_name,
         format,
-        change_summary
+        created_at
       )
       values (
         ${versionId},
@@ -1421,7 +1378,7 @@ export async function restoreScienceWarningDelivery(
         ${receipt.thread_id},
         ${fileName},
         ${draftMeta.format},
-        ${null}
+        ${receipt.captured_at}::text::timestamptz
       )`;
 
     const requestDigest =

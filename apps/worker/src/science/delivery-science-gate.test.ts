@@ -180,16 +180,30 @@ describe('delivery-science-gate', () => {
       extracted.visualFiles[0]?.preview?.figure?.curves[0]?.points,
     ).toHaveLength(2);
     const references = makeFile(
-      '/work/references.json',
+      '/work/research-record/references.json',
       Buffer.from(
         JSON.stringify({
           references: [
             { title: 'Research source', doi: '10.1038/s41586-020-2649-2' },
+            {
+              doi: '10.1000/URL-only',
+              url: 'https://doi.org/10.1000/URL-only',
+            },
+            { title: 'Unresolved source', doi: 'invalid-doi' },
+            null,
           ],
         }),
       ),
       'json',
     );
+    const unstructured = makeFile(
+      '/work/references.json',
+      Buffer.from(JSON.stringify({ references: ['assets/logo.png'] })),
+      'json',
+    );
+    expect(
+      await extractScienceDeliveryArtifacts([image, unstructured], signal),
+    ).toMatchObject({ manifestType: undefined, visualFiles: [] });
     const otherImage = makeFile('/work/companion.png', png, 'png');
     expect(
       await extractScienceDeliveryArtifacts(
@@ -199,6 +213,44 @@ describe('delivery-science-gate', () => {
     ).toMatchObject({
       manifestType: 'research-report-delivery',
       visualFiles: [{ objectId: image.object.id }],
+      citations: expect.arrayContaining([
+        expect.objectContaining({ doi: '10.1038/s41586-020-2649-2' }),
+        expect.objectContaining({ doi: 'invalid-doi' }),
+      ]),
+    });
+    const reportNotes = makeFile(
+      '/work/report.md',
+      Buffer.from(
+        'An incidental DOI in report text: https://doi.org/10.1000/unlisted',
+      ),
+      'markdown',
+    );
+    expect(
+      (
+        await extractScienceDeliveryArtifacts(
+          [image, references, reportNotes],
+          signal,
+        )
+      ).citations,
+    ).not.toContainEqual(expect.objectContaining({ doi: '10.1000/unlisted' }));
+    const revisionManifest = makeFile(
+      '/work/manifest.json',
+      Buffer.from(
+        JSON.stringify({
+          seriesId: '88888888-8888-4888-8888-888888888888',
+          parentVersionId: '99999999-9999-4999-8999-999999999999',
+          replacesFeedbackIds: ['bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'],
+          references: [{ doi: '10.1000/revision' }],
+        }),
+      ),
+      'json',
+    );
+    expect(
+      await extractScienceDeliveryArtifacts([image, revisionManifest], signal),
+    ).toMatchObject({
+      manifestType: 'research-report-delivery',
+      visualFiles: [{ objectId: image.object.id }],
+      citations: [expect.objectContaining({ doi: '10.1000/revision' })],
     });
     expect(
       (await extractScienceDeliveryArtifacts([ordinary, references], signal))

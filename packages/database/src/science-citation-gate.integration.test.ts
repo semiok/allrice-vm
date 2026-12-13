@@ -1495,6 +1495,180 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     }
   });
 
+  it.each([false, true])(
+    'uses original capture order regardless of warning recovery order (reverse=%s)',
+    async (reverse) => {
+      const env = await prepareDeliveryContext();
+      const { db } = fixture;
+      try {
+        const signal = new AbortController().signal;
+        const selection = {
+          workspaceId: env.owner.workspaceId,
+          employeeInstanceId: env.owner.employeeInstanceId,
+          threadId: env.f.session,
+        };
+        const archived = [];
+        for (const [index, clock] of [
+          '2026-08-01T00:00:00.123456Z',
+          '2026-08-01T00:00:00.123457Z',
+        ].entries()) {
+          const capture = await publishCapturedDEntryDelivery(
+            env.candidate,
+            {
+              ticket: randomUUID(),
+              sessionId: env.rootSessionId,
+              turn: 1,
+              callId: `archived-${index}`,
+              callSequence: 61 + index,
+              attemptId: env.attempt.attemptId,
+              cursor: env.attempt.cursor,
+              files: [
+                {
+                  path: '/work/same-historical-report.md',
+                  base64: Buffer.from(`# Research report ${index}`).toString(
+                    'base64',
+                  ),
+                },
+              ],
+            },
+            env.storage,
+            (tx) =>
+              assertDEntryNativeDeliveryRun(
+                tx,
+                env.candidate,
+                env.owner,
+                signal,
+              ),
+            signal,
+            db,
+            undefined,
+            { evaluateScienceGate: async () => makeEvaluation('blocked') },
+          );
+          const receipt = capture.receipts[0]!;
+          const citationSummary = {
+            ...makeEvaluation('warn').citationSummary,
+            draftDelivery: receipt.citationSummary.draftDelivery,
+          };
+          await db`update allrice_science_delivery_receipts set citation_verdict='warn',
+          citation_summary=${db.json(citationSummary)}, created_at=${clock}::text::timestamptz
+          where id=${receipt.id}`;
+          archived.push(receipt);
+        }
+        const [, prefix] = archived[0]!.requestId.split(':');
+        for (const receipt of reverse ? [...archived].reverse() : archived) {
+          const [, , occurrence] = receipt.requestId.split(':');
+          await restoreScienceWarningDelivery(
+            env.context,
+            selection,
+            prefix!,
+            occurrence!,
+            db,
+          );
+          expect(
+            await findDEntryNativeDelivery(
+              env.context,
+              selection,
+              prefix!,
+              occurrence!,
+            ),
+          ).toBe(receipt.draftObjectId);
+        }
+        expect(
+          await findDEntryNativeDelivery(env.context, selection, prefix!),
+        ).toBe(archived[1]!.draftObjectId);
+        const rows = await db`
+        select d.object_id, d.created_at = r.created_at as original_time, r.citation_verdict
+        from allrice_science_delivery_receipts r
+        join allrice_deliverable_versions d on d.id=r.deliverable_version_id
+        where r.id=any(${archived.map(({ id }) => id)}::uuid[]) order by r.created_at`;
+        expect(rows).toEqual(
+          archived.map(({ draftObjectId }) => ({
+            object_id: draftObjectId,
+            original_time: true,
+            citation_verdict: 'warn',
+          })),
+        );
+      } finally {
+        env.cleanup();
+      }
+    },
+  );
+
+  it('keeps warning publication and immutable receipt replay at a fixed SQL statement count for 1, 4 and 8 files', async () => {
+    const env = await prepareDeliveryContext();
+    const { db } = fixture;
+    const counter = createCountingDatabase(db);
+    try {
+      const signal = new AbortController().signal;
+      const publicationCounts = [];
+      const replayCounts = [];
+      for (const size of [1, 4, 8]) {
+        const capture = {
+          ticket: randomUUID(),
+          sessionId: env.rootSessionId,
+          turn: 1,
+          callId: `warn-budget-${size}`,
+          callSequence: 120 + size,
+          attemptId: env.attempt.attemptId,
+          cursor: env.attempt.cursor,
+          files: Array.from({ length: size }, (_, index) => ({
+            path: `/work/subdir-${index}/shared-basename-${size}.md`,
+            base64: Buffer.from(`# Warn report ${size} file ${index}`).toString(
+              'base64',
+            ),
+          })),
+        };
+        const evaluateScienceGate = vi.fn(async () => makeEvaluation('warn'));
+        const publish = () =>
+          publishCapturedDEntryDelivery(
+            env.candidate,
+            capture,
+            env.storage,
+            (tx) =>
+              assertDEntryNativeDeliveryRun(
+                tx,
+                env.candidate,
+                env.owner,
+                signal,
+              ),
+            signal,
+            counter.db,
+            undefined,
+            { evaluateScienceGate },
+          );
+        counter.reset();
+        const first = await publish();
+        publicationCounts.push(counter.getCount());
+        expect(first.outcome).toBe('published');
+        expect(first.versionIds).toHaveLength(size);
+        expect(
+          first.receipts.map(
+            ({ deliverableVersionId }) => deliverableVersionId,
+          ),
+        ).toEqual(first.versionIds);
+        const names = await db<{ file_name: string }[]>`
+          select file_name from allrice_deliverable_versions where id=any(${first.versionIds}::uuid[])`;
+        expect(new Set(names.map(({ file_name }) => file_name)).size).toBe(
+          size,
+        );
+        counter.reset();
+        const replay = await publish();
+        replayCounts.push(counter.getCount());
+        expect(replay.versionIds).toEqual(first.versionIds);
+        expect(replay.receipts.map(({ id }) => id)).toEqual(
+          first.receipts.map(({ id }) => id),
+        );
+        expect(evaluateScienceGate).toHaveBeenCalledTimes(1);
+      }
+      expect(new Set(publicationCounts).size, String(publicationCounts)).toBe(
+        1,
+      );
+      expect(new Set(replayCounts).size, String(replayCounts)).toBe(1);
+    } finally {
+      env.cleanup();
+    }
+  });
+
   it('does not fabricate a contradictory pass receipt when retrying a pre-pack deliverable after pack enablement (P1-1)', async () => {
     const env = await prepareDeliveryContext({ enablePack: false });
     try {
