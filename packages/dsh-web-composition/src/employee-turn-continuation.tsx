@@ -1,13 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client';
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
+import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
-import { useSyncExternalStore } from 'react';
+import { useState, useSyncExternalStore } from 'react';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
 } from './employee-account-workbench';
+import css from './employee-turn-continuation.module.css';
 
 const tail = 'conversation.chat.turnTail';
 const continuableErrors = new Set(['PI_AI_ERROR', 'SERVER', 'TRANSPORT']);
@@ -48,6 +50,7 @@ export function bindEmployeeTurnContinuation(
       const idle = useSession(sessionIdle);
       const latest = useChat((chat) => chat.timeline.turnOrder.at(-1));
       const canPrompt = useAccess('session/prompt');
+      const [notice, setNotice] = useState('');
       const current = () =>
         view &&
         idleView === view &&
@@ -57,28 +60,41 @@ export function bindEmployeeTurnContinuation(
       if (!idle || latest !== turn.turn || !canPrompt || !current())
         return null;
 
+      function stageDraft() {
+        if (!current()) return;
+        const binding = native.sessions.binding(sessionId);
+        if (!binding || !sessionIdle(binding.session.getSnapshot())) return;
+        const result = native.conversation.input.requestDraftInitialization(
+          binding,
+          { prompt: continuationDraft, clearPreviousDraft: false },
+        );
+        if (result === 'applied') {
+          setNotice('');
+          native.conversation.input.for(binding.ctx).focus();
+        } else {
+          setNotice(
+            result === 'preserved'
+              ? '当前对话已有草稿，原输入已保留。'
+              : '输入框暂不可编辑，请稍后再试。',
+          );
+        }
+      }
+
       return (
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            if (!current()) return;
-            const binding = native.sessions.binding(sessionId);
-            if (!binding || !sessionIdle(binding.session.getSnapshot())) return;
-            const result = native.conversation.input.requestDraftInitialization(
-              binding,
-              { prompt: continuationDraft, clearPreviousDraft: false },
-            );
-            const input = native.conversation.input.for(binding.ctx);
-            if (result === 'applied') input.focus();
-            else if (result === 'preserved')
-              input.notify('info', '当前对话已有草稿，原输入已保留。');
-            else input.notify('info', '输入框暂不可编辑，请稍后再试。');
-          }}
-        >
-          填入续办草稿
-        </Button>
+        <div className={css.actions}>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            startIcon={<IconEditOutlineRegular size={14} />}
+            onClick={stageDraft}
+          >
+            填入续办草稿
+          </Button>
+          <span role="status" className={css.notice}>
+            {notice}
+          </span>
+        </div>
       );
     }
 

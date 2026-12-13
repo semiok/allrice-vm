@@ -29,6 +29,19 @@
   min-height: 0;
 }
 
+/* Keep every native terminal error code on the first line's text rhythm. */
+.workbenchShell
+  :global([data-chat-flow-kind='turn-error'] [role='status'] > code) {
+  line-height: inherit;
+}
+
+/* The native notice and input card share a width, including their padding. */
+.workbenchShell
+  :global([data-composer-seat] [role='status']:has(+ [data-composer-card])) {
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+
 .workbenchShell:global(html[data-ar-viewport-shrunk])
   :global(:is(#app, #root)) {
   /* The keyboard can pan the visual viewport within the layout viewport.

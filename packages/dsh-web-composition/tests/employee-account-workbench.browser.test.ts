@@ -242,6 +242,7 @@ declare global {
       selections: { threadId: string; at: number }[];
       setTheme(mode: 'light' | 'dark'): void;
       clearDraft(): void;
+      notifyComposer(text: string): void;
       seedDraftReference(label: string): boolean;
       openMain(): void;
       openFiles(): void;

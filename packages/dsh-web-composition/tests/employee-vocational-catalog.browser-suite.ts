@@ -87,6 +87,7 @@ async function capture(
     gridSelector?: string;
     dialogWidth?: number;
     hoverInstalled?: Locator;
+    verify?(): Promise<void>;
   } = {},
 ) {
   for (const width of [1440, 1280, 390]) {
@@ -165,6 +166,7 @@ async function capture(
         expect(box.x + box.width).toBeLessThanOrEqual(width - 16);
       }
       await expectPickerAlignment(locator);
+      await options.verify?.();
       await page.screenshot({
         path: join(out, name + '-' + width + '-' + theme + '.png'),
         animations: 'disabled',
@@ -1070,9 +1072,62 @@ export function registerVocationalCatalogTests() {
           const continued = await draft.innerText();
           await continueDraft.click();
           expect(await draft.innerText()).toBe(continued);
-          await capture(page, continueDraft, out, 'continuation');
+          const failureRow = page.locator(
+            '[data-chat-flow-kind="turn-error"] [role="status"]',
+          );
+          const inlineNotice = page
+            .locator('[data-chat-flow-kind="turn-tail"]')
+            .getByRole('status');
+          await capture(page, continueDraft, out, 'continuation', {
+            verify: async () => {
+              await expect
+                .poll(() => inlineNotice.textContent())
+                .toBe('当前对话已有草稿，原输入已保留。');
+              const row = (await failureRow.boundingBox())!;
+              const action = (await continueDraft.boundingBox())!;
+              const notice = (await inlineNotice.boundingBox())!;
+              expect(action.x).toBeCloseTo(row.x, 0);
+              expect(action.width).toBeLessThan(row.width / 2);
+              expect(notice.x + notice.width).toBeLessThanOrEqual(
+                row.x + row.width + 0.5,
+              );
+              expect(
+                await page
+                  .locator('[data-composer-seat]')
+                  .getByText('当前对话已有草稿，原输入已保留。')
+                  .count(),
+              ).toBe(0);
+              expect(
+                await failureRow
+                  .locator('code')
+                  .evaluate(
+                    (code) =>
+                      getComputedStyle(code).lineHeight ===
+                      getComputedStyle(code.parentElement!).lineHeight,
+                  ),
+              ).toBe(true);
+            },
+          });
           expect(nativePrompts).toBe(promptsBeforeContinuation);
           expect(await readFile(continuationProbe, 'utf8')).toBe('1');
+          const composerMessage = '另一条原生输入提示也和输入框对齐。';
+          await page.evaluate(
+            (text) => window.__a6Observed!.notifyComposer(text),
+            composerMessage,
+          );
+          const composerNotice = page
+            .locator('[data-composer-seat]')
+            .getByText(composerMessage, { exact: true });
+          await capture(page, composerNotice, out, 'native-composer-notice', {
+            verify: async () => {
+              const card = (await page
+                .locator('[data-composer-card]')
+                .boundingBox())!;
+              const notice = (await composerNotice.boundingBox())!;
+              expect(notice.x).toBeCloseTo(card.x, 0);
+              expect(notice.width).toBeCloseTo(card.width, 0);
+            },
+          });
           await draft.fill('请保留这段原输入。');
           const originalSession = await vi.waitFor(async () => {
             const session = await readSession();
