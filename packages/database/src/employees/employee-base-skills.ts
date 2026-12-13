@@ -71,16 +71,21 @@ export async function freezeEmployeeBaseSkillSets(
   return originals.map((original) => project(original));
 }
 
-async function readBaseSkillProjection(sql: postgres.TransactionSql) {
+async function readBaseSkillProjection(sql: postgres.TransactionSql): Promise<
+  (
+    original: DshNativeSkillSnapshot[],
+    moduleSkill?: DshNativeSkillSnapshot,
+  ) => {
+    nativeSkills: DshNativeSkillSnapshot[];
+    catalog: EmployeeBaseSkillCatalog | undefined;
+  }
+> {
   const [record] = await sql<{ value: unknown }[]>`
       select value from allrice_runtime_metadata where key='platform-content-catalog'`;
   // Pre-catalog installations keep their published package. Deployment's
   // existing content:sync populates this record; do not invent a catalog.
   if (!record)
-    return (
-      original: DshNativeSkillSnapshot[],
-      _moduleSkill?: DshNativeSkillSnapshot,
-    ) => ({ nativeSkills: original, catalog: undefined });
+    return (original) => ({ nativeSkills: original, catalog: undefined });
   const metadata = metadataSchema.parse(record.value);
   const rows = await readExistingPlatformSkills(sql);
   const selected: DshNativeSkillSnapshot[] = [];
