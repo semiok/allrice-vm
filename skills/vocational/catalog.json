@@ -173,8 +173,8 @@
       "tier": "preinstalled",
       "version": "1.2.2",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:fb87aa99420892168e471d93516a2e8cf0f71c083154959f1546dd14363fb844",
-      "contentChecksum": "sha256:85ca4e0673f292ee7b52ec6267e8ad2f0eb1b75bdfe8311cf929b8fe4732023c",
+      "sourceChecksum": "sha256:43a02eda61eb1c39513400d226988320c97d0c9823aa1cc3e735a064381d5cd3",
+      "contentChecksum": "sha256:dcf52e2af2f556d0de2299943a43307a7e5d788509839591f3fb1b0d617b9a2e",
       "resources": [],
       "directory": "skills/vocational/research-synthesis"
     },

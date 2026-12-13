@@ -88,6 +88,11 @@ it('opens every published vocational package with the actual rc.2 personal Skill
   const brandBody = await readOfficialSkillBody(brand!, selected.read);
   for (const { path } of brand!.resources)
     expect(brandBody).toContain(`<skill-resource path="${path}">`);
+  const synthesis = skills.find(({ name }) => name === 'research-synthesis')!;
+  const synthesisBody = await readOfficialSkillBody(synthesis, selected.read);
+  expect(synthesisBody).toContain(
+    'For a formal scholarly literature review, follow the formal research delivery contract in `scientific-analysis` when it is listed',
+  );
 }, 15_000);
 
 it('validates all seven real managed packages and requires their complete tool sets', async () => {
@@ -145,7 +150,8 @@ it('validates all seven real managed packages and requires their complete tool s
     '日常问答、简短概念查询和普通办公按原需求作答',
     '交稿前 30 秒物理直觉自检',
     '10 秒学术摘要',
-    'references.json',
+    '首版主图批和含引用的 DOCX 报告批各自带 `references.json`',
+    '主件沿用被修订成果的类型',
     '300 dpi',
     '8192 px',
     '不追加用户未要求的成果',

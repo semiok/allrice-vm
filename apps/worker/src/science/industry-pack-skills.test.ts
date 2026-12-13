@@ -144,8 +144,9 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
         '日常问答、概念查询、普通办公及用户限定的单件任务按原范围完成',
         '原生 `present` 的独立矢量副件用 PDF',
         '300 dpi，单边不超过 8192 px',
-        '首版主图批附 `references.json`',
-        '同目录主图与 `manifest.json`，不加第三件',
+        '首版主图批和含引用的 DOCX 报告批各自带 `references.json`',
+        '同目录修订主件与 `manifest.json`，不加第三件',
+        '主件沿用被修订成果的类型',
       ])
         expect(skill.content, skill.name).toContain(instruction);
       expect(skill.content).toContain(

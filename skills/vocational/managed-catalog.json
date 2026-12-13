@@ -90,8 +90,8 @@
       "resources": [
         {
           "path": "references/delivery.md",
-          "bytes": 6468,
-          "checksum": "sha256:d85fed975c3dd508837fe3cd9897f17219515288b92dbc118725d5d6cbb50eee"
+          "bytes": 6863,
+          "checksum": "sha256:ff1ed1aa5f3935f09d004646378f19e50b42fe3b63ce87c3719c5546a49498f9"
         },
         {
           "path": "references/workflow.md",

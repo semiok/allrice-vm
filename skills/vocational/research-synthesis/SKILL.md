@@ -16,7 +16,7 @@ AllRice 配置。先综合用户给的资料。只在有明确证据缺口且会
 - A blocked address, denied access or authentication error does not call for browser research or repeated reads. Report the unavailable source; search for accessible evidence only when it can still satisfy the request, explicitly distinguishing substitutes and search results from the unread source.
 - Use multiple channels only when they contribute relevant evidence. Comparing several web sources does not require a WeChat search, and a WeChat comparison does not require a general web search by default.
 - Compare publication date, event date, primary evidence, and source independence. Reposts of the same original claim are not independent corroboration. Explain material conflicts and unresolved gaps.
-- Stop when the requested comparison or verification is supported. Produce a concise synthesis with Markdown links next to the claims they support; do not create a file unless requested.
+- Stop when the requested comparison or verification is supported. For a formal scholarly literature review, follow the formal research delivery contract in `scientific-analysis` when it is listed in the current session's callable skill catalog. Otherwise use the supported deliverables requested by the user and report any capability limits. For ordinary source comparisons and fact checks, give a concise Markdown synthesis with claim-level links and create files only when requested.
 
 ## Rules
 
