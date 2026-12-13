@@ -92,10 +92,14 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
 
 const noSources: readonly string[] = [];
 export const scheduleContentFields = ['title', 'prompt'] as const;
-export const isCatalogRead = (name: string) =>
-  name === 'list_agents' ||
-  name === 'schedule_list' ||
-  name === 'schedule_update';
+const catalogArgumentHelp = new Map([
+  ['list_agents', 'scope 只能是 children 或 descendants，也可以省略。'],
+  ['schedule_list', 'schedule_list 不需要参数，请传入空对象。'],
+  [
+    'schedule_update',
+    'id 必须是当前提醒的字符串 ID。title 和 prompt 若提供必须是字符串，最多指定一种定时方式。',
+  ],
+]);
 type StoredContent = { digest: string; sources: readonly string[] };
 
 function jsonObject(value: unknown): Record<string, unknown> | undefined {
@@ -283,6 +287,10 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
   >();
   const loads = new Map<string, Load | Resource>();
   const catalogReceipts = new Map<string, string>();
+  const catalogCorrections = new Map<
+    string,
+    { callId: string; text: string }
+  >();
   const nativeCalls = new Map<string, { name: string; arguments: string }>();
   const schedules = new Map<
     string,
@@ -494,6 +502,30 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         const nativeCall = nativeCalls.get(message.toolCallId);
         const catalogDigest = catalogReceipts.get(message.toolCallId);
         catalogReceipts.delete(message.toolCallId);
+        const sequence =
+          event.sourceEventSeqs?.length === 1
+            ? event.sourceEventSeqs[0]
+            : undefined;
+        const executed = sequence === undefined ? undefined : events[sequence];
+        const exactCall =
+          nativeCall &&
+          executed?.type === 'tool/call' &&
+          executed.data.callId === message.toolCallId &&
+          executed.data.name === nativeCall.name &&
+          executed.data.arguments === nativeCall.arguments &&
+          executed.data.step === event.data.step &&
+          executed.data.turn === event.data.turn;
+        const correction =
+          exactCall &&
+          message.isError &&
+          event.data.error?.name === 'ToolArgsError' &&
+          event.data.error.code === 'INVALID_ARGS' &&
+          catalogArgumentHelp.get(nativeCall.name);
+        if (correction)
+          catalogCorrections.set(message.id, {
+            callId: message.toolCallId,
+            text: '参数无效（INVALID_ARGS）。' + correction,
+          });
         const fixedDenial =
           message.isError &&
           message.content.length === 1 &&
@@ -502,7 +534,8 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             'Error: ' + accountEmployeeToolUnavailable;
         const unprovenCatalog =
           nativeCall &&
-          isCatalogRead(nativeCall.name) &&
+          catalogArgumentHelp.has(nativeCall.name) &&
+          !correction &&
           !fixedDenial &&
           catalogDigest !== skillContentDigest(message.content);
         const own =
@@ -518,6 +551,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         const call = byCall.get(message.toolCallId);
         if (
           call &&
+          exactCall &&
           !message.isError &&
           nativeCall &&
           (nativeCall.name === 'schedule_create' ||
@@ -525,43 +559,31 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           message.content.length === 1 &&
           message.content[0]?.type === 'text'
         ) {
-          const [sequence] = event.sourceEventSeqs ?? [];
-          const executed =
-            sequence === undefined ? undefined : events[sequence];
-          if (
-            executed?.type === 'tool/call' &&
-            executed.data.callId === message.toolCallId &&
-            executed.data.name === nativeCall.name &&
-            executed.data.step === event.data.step &&
-            executed.data.turn === event.data.turn
-          ) {
-            try {
-              const written = nativeScheduleView(
-                jsonObject(message.content[0].text),
-              );
-              const args = jsonObject(nativeCall.arguments);
-              if (
-                written &&
-                args &&
-                (nativeCall.name === 'schedule_create' ||
-                  args.id === written.id)
-              ) {
-                const fields = schedules.get(written.id) ?? {};
-                for (const field of scheduleContentFields) {
-                  if (!scheduleArgumentMatches(args[field], written[field]))
-                    continue;
-                  const digest = skillContentDigest(written[field]);
-                  if (fields[field]?.digest !== digest)
-                    fields[field] = {
-                      digest,
-                      sources: call.sources,
-                    };
-                }
-                schedules.set(written.id, fields);
+          try {
+            const written = nativeScheduleView(
+              jsonObject(message.content[0].text),
+            );
+            const args = jsonObject(nativeCall.arguments);
+            if (
+              written &&
+              args &&
+              (nativeCall.name === 'schedule_create' || args.id === written.id)
+            ) {
+              const fields = schedules.get(written.id) ?? {};
+              for (const field of scheduleContentFields) {
+                if (!scheduleArgumentMatches(args[field], written[field]))
+                  continue;
+                const digest = skillContentDigest(written[field]);
+                if (fields[field]?.digest !== digest)
+                  fields[field] = {
+                    digest,
+                    sources: call.sources,
+                  };
               }
-            } catch {
-              // No payload proof is minted from an unparseable receipt.
+              schedules.set(written.id, fields);
             }
+          } catch {
+            // No payload proof is minted from an unparseable receipt.
           }
         }
         const lineage = {
@@ -644,6 +666,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     compaction,
     schedules,
     labels,
+    catalogCorrections,
   };
 }
 
@@ -697,10 +720,21 @@ export function projectSkillHistory(
     )
       return inherited;
   }
-  const visible = (message: Message) =>
-    (admissionsFor(message)?.ordinary ?? sourcesFor(message)).every((source) =>
-      allowed.has(source),
+  const correctionFor = (message: Message) =>
+    message.role === 'tool' && message.id
+      ? history.catalogCorrections.get(message.id)
+      : undefined;
+  function visible(message: Message) {
+    const correction = correctionFor(message);
+    return (
+      (!correction ||
+        (message.role === 'tool' &&
+          correction.callId === message.toolCallId)) &&
+      (admissionsFor(message)?.ordinary ?? sourcesFor(message)).every(
+        (source) => allowed.has(source),
+      )
     );
+  }
   // A provider can reuse a call ID on a later assistant message. Pair each
   // result with its preceding occurrence before dropping either side.
   type Pair = { blocked: boolean };
@@ -762,7 +796,17 @@ export function projectSkillHistory(
       );
       if (!content.length) continue;
       messages.push({ ...message, content });
-    } else messages.push(message);
+    } else {
+      const correction = correctionFor(message);
+      if (correction && message.role === 'tool') {
+        projected = true;
+        messages.push({
+          ...message,
+          isError: true,
+          content: [{ type: 'text', text: correction.text }],
+        });
+      } else messages.push(message);
+    }
     const admitted = admissionsFor(message);
     for (const source of sourcesFor(message)) {
       // The Host proves the native occurrence for this turn. Keep the input's

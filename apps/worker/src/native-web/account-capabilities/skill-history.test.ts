@@ -33,47 +33,76 @@ import {
 import { installSkillLoadGuard } from './skill-load.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
 
-it('keeps a native catalog denial and drops unproven results that carry other text', () => {
+it('preserves native catalog denials and sanitizes exact argument errors', () => {
   const session = Session.create(SessionId('catalog-denial-fixture'));
   const model = { provider: 'fixture', model: 'local' };
   const denial = 'Error: ' + accountEmployeeToolUnavailable;
-  const messages = [denial, denial + ' protected catalog value'].flatMap(
-    (text, index) => {
-      const turn = index + 1;
-      const callId = ToolCallId('catalog-denial-' + turn);
-      const call = createAssistantMessage({
-        source: model,
-        content: [
-          {
-            type: 'tool-call',
-            id: callId,
-            name: 'list_agents',
-            arguments: '{}',
-          },
-        ],
-      });
-      const result = createToolResultMessage({
-        callId,
-        isError: true,
-        content: [{ type: 'text', text }],
-      });
-      session.append('turn/start', { turn });
-      session.append('step/start', { turn, step: 1 });
-      session.append(
-        'assistant/message',
-        { message: call, turn, step: 1, stream: [] },
-        { surfaceOp: 'append' },
-      );
-      session.append(
-        'tool/result',
-        { message: result, turn, step: 1 },
-        { surfaceOp: 'append' },
-      );
-      session.append('step/end', { turn, step: 1 });
-      session.append('turn/end', { turn, reason: { kind: 'completed' } });
-      return [call, result];
+  const messages = [
+    { text: denial },
+    { text: denial + ' protected catalog value' },
+    {
+      text: 'Error: invalid arguments: protected argument',
+      linked: true,
+      typed: true,
     },
-  );
+    { text: 'Unlinked argument error', typed: true },
+    { text: 'Different failure with INVALID_ARGS', linked: true },
+  ].flatMap(({ text, linked, typed }, index) => {
+    const turn = index + 1;
+    const callId = ToolCallId('catalog-denial-' + turn);
+    const rawArgs = '{"scope":"unsupported"}';
+    const call = createAssistantMessage({
+      source: model,
+      content: [
+        {
+          type: 'tool-call',
+          id: callId,
+          name: 'list_agents',
+          arguments: rawArgs,
+        },
+      ],
+    });
+    const result = createToolResultMessage({
+      callId,
+      isError: true,
+      content: [{ type: 'text', text }],
+    });
+    session.append('turn/start', { turn });
+    session.append('step/start', { turn, step: 1 });
+    session.append(
+      'assistant/message',
+      { message: call, turn, step: 1, stream: [] },
+      { surfaceOp: 'append' },
+    );
+    const executed = session.append('tool/call', {
+      name: 'list_agents',
+      turn,
+      step: 1,
+      callId,
+      arguments: rawArgs,
+    });
+    session.append(
+      'tool/result',
+      {
+        message: result,
+        turn,
+        step: 1,
+        ...(index > 1 && {
+          error: {
+            name: typed ? 'ToolArgsError' : 'Error',
+            code: 'INVALID_ARGS',
+          },
+        }),
+      },
+      {
+        surfaceOp: 'append',
+        ...(linked && { sourceEventSeqs: [executed.seq] }),
+      },
+    );
+    session.append('step/end', { turn, step: 1 });
+    session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    return [call, result];
+  });
   const history = readSkillHistory(session.snapshotEvents());
   const projected = projectSkillHistory(
     { ...model, messages },
@@ -81,7 +110,19 @@ it('keeps a native catalog denial and drops unproven results that carry other te
     new Set(),
     undefined,
   );
-  expect(projected.request.messages).toEqual(messages.slice(0, 2));
+  expect(projected.request.messages).toEqual([
+    ...messages.slice(0, 2),
+    messages[4],
+    {
+      ...messages[5],
+      content: [
+        {
+          type: 'text',
+          text: '参数无效（INVALID_ARGS）。scope 只能是 children 或 descendants，也可以省略。',
+        },
+      ],
+    },
+  ]);
 });
 
 it('preserves same-version Skill lineage through native pruning, reminders, questions and compaction', () => {

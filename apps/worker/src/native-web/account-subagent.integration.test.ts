@@ -307,8 +307,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const restoredReply = '热重装最终答案：4';
       const waitingForChild = '已收到热重装子级中继。';
       const storedLabel = '受技能来源保护的子级标签 ' + randomUUID();
+      const invalidScope = 'invalid-catalog-scope';
       let checkCatalog:
-        { callId: string; started: boolean; allowed: boolean } | undefined;
+        | { callId: string; started: boolean; allowed: boolean; invalid?: true }
+        | undefined;
       const ordinaryReply = '普通对话已完成。';
       const compactedSummary = '保留批号 A52 和观察值 37。';
       let parallelListId: string | undefined;
@@ -877,7 +879,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (checkCatalog) {
                 if (!checkCatalog.started) {
                   checkCatalog.started = true;
-                  chunks = [toolCall('list_agents', {}, checkCatalog.callId)];
+                  chunks = [
+                    toolCall(
+                      'list_agents',
+                      checkCatalog.invalid ? { scope: invalidScope } : {},
+                      checkCatalog.callId,
+                    ),
+                  ];
                 } else {
                   const catalog = input.messages.find(
                     (message) =>
@@ -887,13 +895,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   try {
                     expect(catalog).toMatchObject({
                       role: 'tool',
-                      isError: false,
+                      isError: checkCatalog.invalid === true,
                     });
                     const content = JSON.stringify(catalog?.content);
-                    expect(content).toContain(reinstallation.childId);
-                    expect(content.includes(storedLabel), content).toBe(
-                      checkCatalog.allowed,
-                    );
+                    if (checkCatalog.invalid) {
+                      expect(content).toContain('INVALID_ARGS');
+                      expect(content).toContain(
+                        'scope 只能是 children 或 descendants',
+                      );
+                      expect(content).not.toContain(invalidScope);
+                    } else {
+                      expect(content).toContain(reinstallation.childId);
+                      expect(content.includes(storedLabel), content).toBe(
+                        checkCatalog.allowed,
+                      );
+                    }
                   } catch (cause) {
                     error.reject(cause);
                     throw cause;
@@ -1541,6 +1557,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       reinstallation.active = false;
       checkCatalog = { callId: randomUUID(), started: false, allowed: true };
       await prompt('读取仍符合当前技能权限的子级目录。');
+      checkCatalog = {
+        callId: randomUUID(),
+        started: false,
+        allowed: false,
+        invalid: true,
+      };
+      await prompt('用错误的范围读取子级目录并核对修正提示。');
       await changeMarket('disable');
       checkCatalog = { callId: randomUUID(), started: false, allowed: false };
       await prompt('撤销技能授权后再次读取子级目录。');
