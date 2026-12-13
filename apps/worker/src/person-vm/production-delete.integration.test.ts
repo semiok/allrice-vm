@@ -731,6 +731,7 @@ suite(
           expect(await f.openTicket()).toBe(replacementTicket);
           expect(await f.status(originalTicket)).toEqual(expiredTicket);
           replacement.resume.resolve();
+          expect(await replacement.finished.promise).toBe(true);
           const binding = await f.ready(replacementTicket);
           expect(binding.vmId).not.toBe(predecessor.vmId);
           expect(binding.leaseEpoch).toBe(1);
