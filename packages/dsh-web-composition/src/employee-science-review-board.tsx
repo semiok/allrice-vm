@@ -2351,7 +2351,7 @@ function ScienceDraftPreview({
   scope: ScienceReviewBoardScope;
   draft: ScienceDraftReceiptClient;
   cache: ScienceReviewBoardCache;
-  onError(error: unknown): void;
+  onError(error: unknown, previewKey: string): void;
 }) {
   const [preview, setPreview] = useState<
     { url: string } | { text: string } | null
@@ -2382,7 +2382,8 @@ function ScienceDraftPreview({
         }
       })
       .catch((error) => {
-        if (!controller.signal.aborted) onError(error);
+        if (!controller.signal.aborted)
+          onError(error, `${draft.receiptId}:${draft.candidateDigest}`);
       });
     return () => {
       controller.abort();
@@ -2514,6 +2515,9 @@ function ScienceReviewBoardContent({
     body?: string;
   } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [unavailablePreviews, setUnavailablePreviews] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
 
   const abortAllActions = useCallback(() => {
     for (const controller of actionControllersRef.current) {
@@ -2556,7 +2560,7 @@ function ScienceReviewBoardContent({
     }
   }, [initialSeriesId, initialVersionId]);
 
-  const handleClientError = useCallback((err: unknown) => {
+  const handleClientError = useCallback((err: unknown, previewKey?: string) => {
     if (err instanceof DOMException && err.name === 'AbortError') return;
     if (err instanceof ScienceReviewBoardClientError) {
       const scopeRevoked =
@@ -2572,6 +2576,7 @@ function ScienceReviewBoardContent({
         setSelectedSeriesId(null);
         setSeriesData(null);
         setComposerDraft(null);
+        setUnavailablePreviews(new Set());
         onAccessLostRef.current?.(
           err.accessLoss ?? (err.status === 401 ? 'login' : 'employee'),
         );
@@ -2587,6 +2592,15 @@ function ScienceReviewBoardContent({
         setSelectedSeriesId(null);
         setSeriesData(null);
         setComposerDraft(null);
+        if (previewKey) {
+          // Reload the authorized list without retrying the unreadable digest.
+          setUnavailablePreviews((previous) =>
+            new Set(previous).add(previewKey),
+          );
+          setLoadingList(true);
+          setReloadNonce((n) => n + 1);
+          return;
+        }
       }
       setBoardError(err.message);
       return;
@@ -2823,6 +2837,10 @@ function ScienceReviewBoardContent({
         : null,
     [draftReceipts, history, selectedDraftReceiptId],
   );
+  const selectedPreviewKey = selectedDraftReceipt
+    ? `${selectedDraftReceipt.receiptId}:${selectedDraftReceipt.candidateDigest}`
+    : '';
+  const previewUnavailable = unavailablePreviews.has(selectedPreviewKey);
 
   const safeRasterUrl = useMemo(() => {
     if (!activeVersion || !activeVersion.preview.rasterObjectId)
@@ -3464,9 +3482,9 @@ function ScienceReviewBoardContent({
             {selectedDraftReceipt.citationVerdict === 'warn' &&
             !selectedDraftReceipt.override &&
             canWrite ? (
-              selectedDraftReceipt.preview ? (
+              selectedDraftReceipt.preview && !previewUnavailable ? (
                 <ScienceDraftPreview
-                  key={`${selectedDraftReceipt.receiptId}:${selectedDraftReceipt.candidateDigest}`}
+                  key={selectedPreviewKey}
                   scope={scopeRef.current}
                   draft={selectedDraftReceipt}
                   cache={cache}
@@ -3474,7 +3492,9 @@ function ScienceReviewBoardContent({
                 />
               ) : (
                 <p role="status" className={css.emptyBody}>
-                  此回执没有可预览的候选文件。
+                  {previewUnavailable
+                    ? '此候选文件当前无法预览。'
+                    : '此回执没有可预览的候选文件。'}
                 </p>
               )
             ) : null}
