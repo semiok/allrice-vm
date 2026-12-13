@@ -269,11 +269,14 @@ async function browserOperation(
     (authored && (!requireCurrentAccess || accountOnly))
   )
     throw new DataAccessError('authorization_denied');
-  const selected = authored
+  const enabledEmployeeIds = authored
     ? EmployeeAuthoredSkillConfirmSchema.parse({
         enabledEmployeeIds: authored.enabledEmployeeIds,
       }).enabledEmployeeIds.sort()
     : [];
+  const selected = [
+    ...new Set(enabledEmployeeIds.map((id) => id.toLowerCase())),
+  ];
   const manifest = PersonalSkillPackageSchema.parse(input.resourceManifest);
   const definitionChecksum = runtimePolicyDigest(definition);
   const packageChecksum = packageVersionChecksum(definitionChecksum, manifest);
@@ -297,7 +300,7 @@ async function browserOperation(
     target: input.target,
     ...(accountOnly && { accountOnly: true }),
     ...(authored && {
-      enabledEmployeeIds: selected,
+      enabledEmployeeIds,
       threadId: authored.threadId,
     }),
   };
@@ -355,7 +358,7 @@ async function browserOperation(
             ...authored,
             instanceId,
             requestId,
-            enabledEmployeeIds: selected,
+            enabledEmployeeIds,
           },
           result.skill,
         );

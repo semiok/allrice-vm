@@ -174,7 +174,11 @@ export async function requirePersonalSkillBindingTargets(
 ) {
   if (!targets.length) return [];
   const workspaceIds = [
-    ...new Set(targets.map(({ workspaceId }) => workspaceId)),
+    ...new Set(
+      targets.map(({ workspaceId }) =>
+        UuidSchema.parse(workspaceId).toLowerCase(),
+      ),
+    ),
   ].sort();
   // The writer already holds the organization, person and current login.
   // Use sorted NOWAIT reads for the additional workspace and assignment rows.

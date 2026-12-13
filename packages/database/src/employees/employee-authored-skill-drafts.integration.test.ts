@@ -368,10 +368,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const started = performance.now();
           await db.begin(async (tx) => {
             await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-content:${organizationId}`},0))`;
+            const selected = targets.slice(0, size);
+            if (selected[0])
+              selected.push({
+                instanceId: selected[0].instanceId.toUpperCase(),
+                workspaceId: workspaceId.toUpperCase(),
+              });
             const scope = await requirePersonalSkillBindingTargets(
               tx,
               context,
-              targets.slice(0, size),
+              selected,
               true,
             );
             expect(scope).toHaveLength(size);

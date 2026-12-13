@@ -1007,7 +1007,10 @@ export async function readCurrentEmployeeBindingTargets(
   const personId = actorId(context);
   const keys = targets.map(
     ({ instanceId, workspaceId }) =>
-      [UuidSchema.parse(instanceId), UuidSchema.parse(workspaceId)] as const,
+      [
+        UuidSchema.parse(instanceId).toLowerCase(),
+        UuidSchema.parse(workspaceId).toLowerCase(),
+      ] as const,
   );
   const ids = [...new Set(keys.map(([id]) => id))].sort();
   const workspaceIds = [
