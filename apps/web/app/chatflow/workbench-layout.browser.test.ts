@@ -19461,9 +19461,21 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     30000,
   );
 
+  it.each(['response', 'module', 'inner'])(
+    'MET247 keeps the purpose when only the download edge is visible at %s',
+    (phase) =>
+      checkMaterialPurpose(
+        phase === 'response',
+        phase === 'inner' ? 'clipped' : true,
+        true,
+      ),
+    30000,
+  );
+
   async function checkMaterialPurpose(
     scrollBeforeResponse: boolean,
     leaveDownload: boolean | 'clipped' = false,
+    edgeOnly = false,
   ) {
     const clipped = leaveDownload === 'clipped';
     const f = await materialFixture(
@@ -19551,6 +19563,19 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         .elementHandle())!;
       const focused = () =>
         original.evaluate((n) => n === document.activeElement);
+      const checkEdge = async (limit: number) => {
+        const button = (await original.boundingBox())!;
+        expect(Math.abs(limit - button.y - 5)).toBeLessThanOrEqual(1);
+        expect(button.y + button.height / 2).toBeGreaterThan(limit);
+        expect(
+          await original.evaluate((n) => {
+            const r = n.getBoundingClientRect();
+            const hit = (y: number) =>
+              n.contains(document.elementFromPoint(r.x + r.width / 2, y));
+            return [hit(r.y + 1), hit(r.y + r.height / 2)];
+          }),
+        ).toEqual([true, false]);
+      };
       const scrollPurpose = async () => {
         if (!leaveDownload) {
           await area.evaluate((n) => {
@@ -19590,7 +19615,10 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             current.x + current.width / 2,
             current.y + current.height / 2,
           );
-          const target = bottom - current.height - 8;
+          const moved = (await waiting.boundingBox())!;
+          const target = edgeOnly
+            ? moved.y + moved.height - 5
+            : bottom - current.height - 8;
           await f.page.mouse.wheel(0, current.y - target);
           await expect
             .poll(async () =>
@@ -19601,7 +19629,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           const clip = (await waiting.boundingBox())!;
           expect(hidden.y).toBeGreaterThanOrEqual(box.y);
           expect(hidden.y + hidden.height).toBeLessThanOrEqual(bottom);
-          expect(hidden.y).toBeGreaterThanOrEqual(clip.y + clip.height);
+          if (edgeOnly) await checkEdge(clip.y + clip.height);
+          else expect(hidden.y).toBeGreaterThanOrEqual(clip.y + clip.height);
           expect(
             await original.evaluate((n) => {
               const r = n.getBoundingClientRect();
@@ -19617,9 +19646,15 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           return;
         }
         await f.page.mouse.move(145, 340);
-        await f.page.mouse.wheel(0, 12 - offset);
-        await expect.poll(() => area.evaluate((n) => n.scrollTop)).toBe(12);
-        expect((await original.boundingBox())!.y).toBeGreaterThan(bottom);
+        const delta = edgeOnly
+          ? Math.round(action.y - (bottom - 5))
+          : 12 - offset;
+        await f.page.mouse.wheel(0, delta);
+        await expect
+          .poll(() => area.evaluate((n) => n.scrollTop))
+          .toBe(edgeOnly ? offset + delta : 12);
+        if (edgeOnly) await checkEdge(bottom);
+        else expect((await original.boundingBox())!.y).toBeGreaterThan(bottom);
         expect(await focused()).toBe(true);
       };
       if (scrollBeforeResponse) await scrollPurpose();
@@ -19766,6 +19801,13 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     'outer wheel',
     'outer drag',
     'footer drag',
+    'upper tail',
+    'upper edge',
+    'upper gap',
+    'lower edge',
+    'lower gap',
+    'footer clamp',
+    'footer room',
   ] as const;
   type ImageCase = (typeof imageCases)[number];
 
@@ -19807,6 +19849,18 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       await tools.getByRole('button', { name: '收藏', exact: true }).click();
       await metadata.waitFor();
     }
+    const clearUpper = mode.startsWith('upper ');
+    const paired = clearUpper || mode.startsWith('lower ');
+    const button = tools.getByRole('button', { name: '下载', exact: true });
+    const focused = () => button.evaluate((n) => n === document.activeElement);
+    if (clearUpper) {
+      // Return to Download before scrolling while both notices are present.
+      await panel
+        .getByRole('button', { name: '‹ 交付成果', exact: true })
+        .focus();
+      await page.keyboard.press('Tab');
+      expect(await focused()).toBe(true);
+    }
     const clipped = late ? metadata : download;
     const original = (await clipped.elementHandle())!;
     const tail = () =>
@@ -19820,31 +19874,48 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
           ),
         };
       });
-    // Leave just 12px of the first notice above the image.
-    const edge = (await panel
-      .locator('[class*="deliveryReadingArea"]')
-      .boundingBox())!.y;
+    const area = panel.locator('[class*="deliveryReadingArea"]');
+    const edge = (await area.boundingBox())!.y;
+    const bottom = (await tail()).bottom;
+    let remaining = 12;
+    if (paired && !mode.endsWith('tail')) {
+      const gap = (await metadata.boundingBox())!.y - bottom;
+      expect(gap).toBeGreaterThan(0);
+      remaining = mode.endsWith('edge') ? 0 : -Math.round(gap / 2);
+    }
     await page.mouse.move(150, 560);
-    await page.mouse.wheel(0, Math.round((await tail()).bottom - edge - 12));
+    await page.mouse.wheel(0, Math.round(bottom - edge - remaining));
     await port.locator('header').waitFor({ state: 'attached' });
     const before = await tail();
     const bar = (await tools.boundingBox())!;
     expect(bar.y + bar.height).toBeLessThanOrEqual(edge);
     expect(before.top).toBeLessThan(edge);
-    expect(Math.abs(before.bottom - edge - 12)).toBeLessThanOrEqual(1);
-    expect(before.hit).toBe(true);
+    expect(Math.abs(before.bottom - edge - remaining)).toBeLessThanOrEqual(1);
+    expect(before.hit).toBe(remaining > 0);
+    const outer = await area.evaluate((n) => n.scrollTop);
+    const retry = metadata.getByRole('button', { name: '重新加载' });
     const y = await marker();
-    if (mode === 'clear tail') {
-      expect(
-        await tools
-          .getByRole('button', { name: '下载', exact: true })
-          .evaluate((n) => n === document.activeElement),
-      ).toBe(true);
+    if (mode === 'clear tail' || clearUpper) {
+      expect(await focused()).toBe(true);
+      const lower = clearUpper ? await metadata.elementHandle() : null;
+      if (clearUpper) expect(await centerHit(retry)).toBe(true);
+      const originalY = (await lower?.boundingBox())?.y;
       const saved = page.waitForEvent('download');
       await page.keyboard.press('Enter');
       await download.waitFor({ state: 'detached' });
       const file = await saved;
       expect(Math.abs((await marker()) - y)).toBeLessThanOrEqual(1);
+      if (clearUpper) {
+        expect(originalY!).toBeGreaterThanOrEqual(edge);
+        expect(await metadata.evaluate((n, old) => n === old, lower)).toBe(
+          true,
+        );
+        expect(
+          Math.abs((await metadata.boundingBox())!.y - originalY!),
+        ).toBeLessThanOrEqual(1);
+        expect(await centerHit(retry)).toBe(true);
+        expect(await area.evaluate((n) => n.scrollTop)).toBe(outer);
+      }
       return file;
     }
     if (late) {
@@ -19859,7 +19930,6 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       expect(lower.y + lower.height).toBeLessThanOrEqual(
         edge + (await port.evaluate((n) => n.clientHeight)),
       );
-      const retry = metadata.getByRole('button', { name: '重新加载' });
       expect(await centerHit(retry)).toBe(true);
       await retry.click();
       await metadata.waitFor({ state: 'detached' });
@@ -19867,10 +19937,11 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         .getByRole('button', { name: '取消收藏', exact: true })
         .waitFor();
       expect(await port.evaluate((n) => n.scrollTop)).toBe(offset);
-      await marker();
+      expect(await marker()).toBeLessThan(y);
+      expect(await area.evaluate((n) => n.scrollTop)).toBe(outer);
     }
     const retained = await tail();
-    expect(retained.hit).toBe(true);
+    expect(retained.hit).toBe(remaining > 0);
     expect(Math.abs(retained.bottom - before.bottom)).toBeLessThanOrEqual(1);
     return null;
   }
@@ -19901,7 +19972,8 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     const scale = await zoom();
     expect(Number(scale)).toBeGreaterThan(0);
     const top = () => port.evaluate((n) => n.scrollTop);
-    const atFooter = mode === 'pinned' || mode === 'away';
+    const reverse = mode === 'footer clamp' || mode === 'footer room';
+    const atFooter = mode === 'pinned' || mode === 'away' || reverse;
     // The 600 and 1900 labels on the same marked PNG.
     const marker = async (y = 640) => {
       expect(await port.evaluate((n, old) => n === old, original)).toBe(true);
@@ -19933,7 +20005,9 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     if (
       mode === 'clear tail' ||
       mode === 'above tail' ||
-      mode === 'complete retry'
+      mode === 'complete retry' ||
+      mode.startsWith('upper ') ||
+      mode.startsWith('lower ')
     )
       return checkImageAlertTail(page, panel, mode, marker, fail);
     const footer = panel.locator('footer').getByRole('button', action);
@@ -20033,6 +20107,7 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     const room = () =>
       port.evaluate((n) => n.scrollHeight - n.clientHeight - n.scrollTop);
     if (atFooter) {
+      const notice = (await top()) - offset;
       await wheelToImageFooter(page, port);
       await expect.poll(() => centerHit(footer)).toBe(true);
       if (mode === 'away') {
@@ -20043,8 +20118,33 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         expect(await room()).toBeGreaterThan(150);
         expect(await centerHit(footer)).toBe(true);
       }
+      if (reverse) {
+        // Keep the footer exposed while dragging back up inside the image.
+        const target = mode === 'footer clamp' ? 20 : notice + 30;
+        expectedOuter = await outer();
+        expect(expectedOuter).toBeGreaterThan(0);
+        for (const dy of [160, (await top()) - target - 160]) {
+          expect(dy).toBeGreaterThan(0);
+          expect(80 + dy).toBeLessThan(844);
+          await page.mouse.move(150, 80);
+          await page.mouse.down();
+          await page.mouse.move(150, 80 + dy);
+          await page.mouse.up();
+        }
+        expect(await top()).toBe(target);
+        expect(await outer()).toBe(expectedOuter);
+        expect(await centerHit(footer)).toBe(true);
+        const box = (await alert.boundingBox())!;
+        expect(box.y + box.height).toBeLessThanOrEqual(
+          (await area.boundingBox())!.y,
+        );
+        if (mode === 'footer clamp') {
+          expect(target).toBeLessThan(box.height);
+          expectedOuter -= notice - target;
+        }
+      }
     }
-    const label = atFooter ? 1940 : 640;
+    const label = atFooter && !reverse ? 1940 : 640;
     const retry = await marker(label);
     if (nested) {
       expect(await outer()).toBe(expectedOuter);
@@ -20060,6 +20160,16 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
     else await page.keyboard.press('Enter');
     await alert.waitFor({ state: 'detached' });
     const file = await saved;
+    if (mode === 'footer clamp') {
+      await inner.waitFor({ state: 'detached' });
+      expect(await top()).toBe(0);
+      expect(await area.locator('header').count()).toBe(1);
+    }
+    if (mode === 'footer room') {
+      expect(await top()).toBe(30);
+      expect(await inner.count()).toBe(1);
+    }
+    if (reverse) expect(await outer()).toBe(expectedOuter);
     const cleared = await marker(label);
     if (visible) {
       expect(await top()).toBe(offset);
@@ -20170,14 +20280,22 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             'download',
             'favorite',
             'error',
-            ...(imageCase === 'complete retry' ? ['metadata'] : []),
+            ...(imageCase === 'complete retry' || imageCase.startsWith('lower ')
+              ? ['metadata']
+              : []),
           ]);
           return;
         }
         const bytes = await readFile((await result.path())!);
         expect(bytes.equals(Buffer.from(base64, 'base64'))).toBe(true);
         expect(downloads).toEqual([file.fileName]);
-        expect(calls).toEqual(['metadata', 'preview', 'download', 'download']);
+        expect(calls).toEqual([
+          'metadata',
+          'preview',
+          'download',
+          ...(imageCase.startsWith('upper ') ? ['favorite', 'error'] : []),
+          'download',
+        ]);
         return;
       }
       await retainedPdfReader({ ...f, panel });
@@ -23385,9 +23503,55 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         .poll(() => host.evaluate((e) => getComputedStyle(e).transform))
         .toBe('none');
       expect(f.state.artifactReads).toBe(1);
-      await f.page
-        .getByRole('button', { name: '关闭工作台', exact: true })
-        .click();
+      // Visibility can change before the browser dispatches the two closing
+      // events. Reopening then can cancel the previous transitions.
+      const closing = await f.page.evaluateHandle(() => {
+        const targets = new Map([
+          [
+            document.querySelector('#artifact-workbench')!,
+            '--allrice-workbench-offset',
+          ],
+          [document.querySelector('main')!, 'grid-template-columns'],
+        ]);
+        const controller = new AbortController();
+        const result = new Promise<string>((resolve) => {
+          const started = new Set<string>();
+          const pending = new Set(targets.values());
+          const timer = window.setTimeout(() => {
+            resolve('Dock close timeout: ' + [...pending].join(', '));
+          }, 2000);
+          controller.signal.onabort = () => clearTimeout(timer);
+          const observe = (event: TransitionEvent) => {
+            const name = event.propertyName;
+            if (targets.get(event.target as Element) !== name) return;
+            if (event.type === 'transitioncancel')
+              resolve('Dock close canceled: ' + name);
+            if (event.type === 'transitionstart') started.add(name);
+            if (event.type === 'transitionend' && started.has(name)) {
+              pending.delete(name);
+              if (!pending.size) resolve('closed');
+            }
+          };
+          for (const type of [
+            'transitionstart',
+            'transitionend',
+            'transitioncancel',
+          ] as const)
+            document.addEventListener(type, observe, {
+              signal: controller.signal,
+            });
+        });
+        return { controller, result };
+      });
+      try {
+        await f.page
+          .getByRole('button', { name: '关闭工作台', exact: true })
+          .click();
+        expect(await closing.evaluate((state) => state.result)).toBe('closed');
+      } finally {
+        await closing.evaluate((state) => state.controller.abort());
+        await closing.dispose();
+      }
       expect(await f.panel.count()).toBe(0);
       await expect
         .poll(() =>

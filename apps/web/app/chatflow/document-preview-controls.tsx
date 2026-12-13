@@ -62,11 +62,13 @@ export class DocumentReadingArea extends Component<
     const area = this.area.current;
     if (!area || !action || !this.footerHost?.contains(action)) return;
     const rect = action.getBoundingClientRect();
-    // The module loader can scroll independently inside the reading area.
+    // A sliver can still be visible after the user scrolled the action's
+    // center out of either the reading area or the nested loader.
+    const center = rect.top + rect.height / 2;
     for (const port of [area, this.state.pending]) {
       if (!port) continue;
       const top = port.getBoundingClientRect().top + port.clientTop;
-      if (rect.top >= top + port.clientHeight || rect.bottom <= top) {
+      if (center >= top + port.clientHeight || center < top) {
         this.offscreenAction = action;
         break;
       }
@@ -119,7 +121,8 @@ export class DocumentReadingArea extends Component<
       if (this.host.getBoundingClientRect().bottom > edge) {
         // Keep the toolbar or a fully visible retry in the normal flow.
         clipped = this.lastAlertAbove(edge);
-        if (!clipped || clipped.bottom <= edge) return null;
+        // Even a fully hidden upper notice can move a visible one below it.
+        if (!clipped) return null;
       }
       const surface = image.querySelector('[data-image-preview] img');
       if (!surface) return null;
@@ -217,7 +220,14 @@ export class DocumentReadingArea extends Component<
             clipped && host.contains(clipped.alert)
               ? clipped.alert.getBoundingClientRect().bottom - clipped.bottom
               : before.surface.getBoundingClientRect().top - before.y;
-          if (delta) image.scrollTop += delta;
+          if (delta) {
+            const top = image.scrollTop + delta;
+            image.scrollTop = top;
+            // At zero the heading moves back out. The outer reader can
+            // absorb only the part the image couldn't scroll back.
+            if (top < 0 && this.area.current)
+              this.area.current.scrollTop += top;
+          }
         }
         return;
       }
