@@ -1049,10 +1049,11 @@ export function EmployeeNativeDelivery({
     fileName?: string;
   }>();
   useEffect(() => {
-    const address = visibleNativeDelivery(ctx, tab.contentId);
+    const address = nativeDeliveryAddress(ctx, tab.contentId);
+    const coords = address && visibleNativeDelivery(ctx, tab.contentId)?.coords;
     const exact =
       exactDeliveryAddress(tab.contentId) ??
-      (address?.coords && { sessionId: address.sessionId, ...address.coords });
+      (address && coords && { sessionId: address.sessionId, ...coords });
     if (
       !tab.visible ||
       (!address && !exact) ||
@@ -1074,6 +1075,19 @@ export function EmployeeNativeDelivery({
     };
     const load = async () => {
       assertCurrent();
+      if (!exact && address && !loginSessionId) {
+        // Older panel bindings can open an archived file by path. The
+        // authenticated employee workbench always requires an occurrence.
+        const coordinate = await deliveryDigest([sessionId, address.path]);
+        assertCurrent();
+        const { objectId } = await data.resolveNativeDelivery(
+          { workspaceId, coordinate },
+          active,
+        );
+        assertCurrent();
+        setResolution({ signal, revision, objectId });
+        return;
+      }
       if (!exact) {
         setResolution({
           signal,

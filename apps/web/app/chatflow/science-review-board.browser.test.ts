@@ -1239,11 +1239,18 @@ integration(
         await link.click();
         const response = await preview;
         expect(response.ok()).toBe(true);
-        expect(await response.body()).toEqual(candidateBytes);
         const image = page.getByRole('img', { name: 'NaCl_XRD.png' });
         await image.waitFor();
         const blobUrl = await image.getAttribute('src');
         expect(blobUrl).toMatch(/^blob:/);
+        // Read the exact object URL that the browser preview consumes. The
+        // locked Chromium's DevTools response probe can lose a consumed body.
+        expect(
+          await image.evaluate(async (element) => {
+            const blob = await fetch((element as HTMLImageElement).src);
+            return Array.from(new Uint8Array(await blob.arrayBuffer()));
+          }),
+        ).toEqual([...candidateBytes]);
         expect(
           await page.getByText('待核验候选预览 · 未正式交付').isVisible(),
         ).toBe(true);
