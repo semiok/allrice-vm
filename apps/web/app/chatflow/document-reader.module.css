@@ -32,8 +32,12 @@
 .identity > svg {
   flex: none;
 }
+.deliveryToolbar,
+.backBar {
+  --document-side-inset: var(--ar-space-5);
+}
 .deliveryToolbar {
-  padding: 8px 20px;
+  padding: 8px var(--document-side-inset);
   border-bottom: 0;
 }
 .deliveryToolbar .identity {
@@ -74,23 +78,24 @@
   flex: none;
 }
 .backBar {
+  display: flex;
   flex: none;
+  align-items: center;
   padding-block: 2px 1px;
+  padding-inline: calc(
+    var(--document-back-inset, var(--document-side-inset)) - var(--ar-space-2)
+  );
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-base);
+}
+.backBar > button[data-slot='workbench-button'] {
+  /* The chevron artwork has 4px more left whitespace than the file glyph. */
+  padding-inline-start: var(--ar-space-1);
 }
 @media (pointer: coarse) {
   .backBar {
     padding-block: 0;
   }
-}
-.back.back {
-  padding-inline: 10px;
-  width: 100%;
-  justify-content: flex-start;
-  border-radius: var(--dsw-radius-sm);
-  color: var(--dsw-alias-label-secondary);
-  font: var(--ar-font-caption);
 }
 .toolbar .download {
   display: inline-flex;
@@ -204,6 +209,10 @@
   font: var(--ar-font-caption);
 }
 @media (max-width: 600px) {
+  .deliveryToolbar,
+  .backBar {
+    --document-side-inset: var(--ar-space-2);
+  }
   .toolbar {
     gap: 4px;
     padding: 7px 8px;

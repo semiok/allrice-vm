@@ -88,6 +88,23 @@
   white-space: nowrap;
 }
 
+.button.backButton {
+  --ar-workbench-hover: transparent;
+  flex: none;
+  inline-size: fit-content;
+  max-inline-size: 100%;
+  gap: var(--ar-space-1);
+  padding-inline: var(--ar-space-2);
+  border-radius: var(--dsw-radius-sm);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-label);
+  white-space: nowrap;
+}
+
+.button.backButton:is(:hover, :active):not([data-disabled]) {
+  color: var(--dsw-alias-label-primary);
+}
+
 :global([data-ds-dark-theme]) .button[data-variant='default'] {
   --ar-workbench-edge: var(--dsw-static-neutral-bluish-600);
 }

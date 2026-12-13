@@ -27,6 +27,7 @@ import { officeFormat } from '@allrice/office-runtime';
 import { generateNativeOfficeExport } from '../../office/native.js';
 import { generateOfficePdfExport } from '../../office/pdf.js';
 import { checkOfficeExport } from '../../office/quality.js';
+import { warmPublishedOfficePreview } from '../../office/published-preview.js';
 import {
   officeDeliveryReceipt as projectOfficeDeliveryReceipt,
   officeDeliveryResultFields,
@@ -81,18 +82,28 @@ export async function exportDEntryWorkspaceData(
     [{ content }],
     db,
   );
-  return db.begin((tx) =>
+  let created = false;
+  const artifact = await db.begin((tx) =>
     publishDEntryNativeData(
       tx,
       authority,
       'workspace.export.create',
       storage,
       async () => content,
-      undefined,
+      async () => {
+        created = true;
+      },
       undefined,
       true,
     ),
   );
+  if (created)
+    warmPublishedOfficePreview(
+      artifact.version.fileName,
+      artifact.object,
+      storage,
+    );
+  return artifact;
 }
 
 function requiresOfficeQuality(request: string | undefined, format: string) {
@@ -452,6 +463,15 @@ export async function createControlledWorkspaceExport(
         throw error;
       }
     })();
+    if (
+      !localQualityOnly &&
+      !('officeReceiptReplayed' in artifact && artifact.officeReceiptReplayed)
+    )
+      warmPublishedOfficePreview(
+        artifact.version.fileName,
+        artifact.object,
+        storage,
+      );
     // Replay quality is the original exact-object receipt, never fresh checks.
     const resultFields = {
       ...officeResult,
@@ -539,6 +559,8 @@ export async function createControlledWorkspaceExport(
       ...(typeof changeSummary === 'string' ? { changeSummary } : {}),
       object,
     });
+    if (!localQualityOnly)
+      warmPublishedOfficePreview(registered.fileName, object, storage);
     return {
       modelContent: JSON.stringify({
         ...officeResult,

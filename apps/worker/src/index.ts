@@ -29,6 +29,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { closeOfficePreviewRuntime } from '@allrice/office-runtime/preview';
 import { createNativeRunDiagnosticsHttpHandler } from './native-run-diagnostics-http.js';
 import { createDEntryHttpHandler, dEntryHttpDefaults } from './d-entry/http.js';
 import { createDEntryAccountWorkbenchHandlers } from './d-entry/account-workbench-http.js';
@@ -996,6 +997,9 @@ function shutdown(signal: string) {
   const previewClosing = startWorkerShutdownTask(() =>
     cloudPreviewTransport?.close(),
   );
+  const officePreviewClosing = startWorkerShutdownTask(
+    closeOfficePreviewRuntime,
+  );
   // stop() fences further once ticks/consumer admission synchronously, then
   // drains the current tick, public Schedule/SDK/root, both backends and writes.
   const nativeClosing = nativeScheduleControls.map((control) =>
@@ -1075,6 +1079,7 @@ function shutdown(signal: string) {
           },
         },
         { name: 'preview', run: () => previewClosing },
+        { name: 'office_preview', run: () => officePreviewClosing },
         { name: 'readiness', run: () => readinessClosing },
         { name: 'mcp_discovery', run: () => mcpDiscoveryTask },
         { name: 'cloud_recovery', run: () => cloudRecoveryTask },

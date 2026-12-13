@@ -1,7 +1,7 @@
 'use client';
 
 import type { ReactNode, Ref } from 'react';
-import { Badge, Button, IconButton } from '@allrice/ui/workbench';
+import { BackButton, Badge, Button, IconButton } from '@allrice/ui/workbench';
 import {
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
@@ -147,17 +147,14 @@ export function EmployeeCapabilityDetailsHeader({
           : css.detailHeader
       }
     >
-      <IconButton
-        type="button"
-        variant="ghost"
+      <BackButton
         className={css.back}
         aria-label={backLabel}
+        startIcon={<IconChevronLeftOutlineRegular size={16} />}
         disabled={disabled}
         onClick={onBack}
         data-modal-autofocus
-      >
-        <IconChevronLeftOutlineRegular size={16} />
-      </IconButton>
+      />
       <div className={css.title}>
         <h2 ref={titleRef} tabIndex={-1}>
           {title}

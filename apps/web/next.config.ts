@@ -10,6 +10,7 @@ const nextConfig: NextConfig = {
     proxyClientMaxBodySize: 70_100_000,
   },
   serverExternalPackages: [
+    '@allrice/office-runtime',
     '@deepseek-ai/dsh-office-to-pdf',
     '@deepseek-ai/libreoffice-kit',
     '@deepseek-ai/cordis',

@@ -18,6 +18,7 @@
   overflow-wrap: anywhere;
 }
 .panel {
+  --document-back-inset: var(--ar-space-5);
   height: 100%;
   overflow: auto;
   color: var(--dsw-alias-label-primary);
@@ -31,19 +32,6 @@
   padding: 10px 20px;
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   font-weight: 500;
-}
-.panel .back {
-  display: flex;
-  align-items: center;
-  margin: 12px 20px 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 0;
-  color: var(--dsw-alias-label-secondary);
-  background: transparent;
-  font: inherit;
-  font-size: 12px;
-  cursor: pointer;
 }
 .body {
   padding: 0 20px 24px;

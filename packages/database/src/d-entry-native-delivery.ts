@@ -136,6 +136,10 @@ export interface CapturedDEntryDeliveryFile {
 }
 
 export interface PublishCapturedDEntryDeliveryOptions {
+  /** Optional detached work for new official files, invoked only after COMMIT. */
+  onPublished?: (
+    file: Pick<CapturedDEntryDeliveryFile, 'object' | 'path'>,
+  ) => void;
   /**
    * Out-of-transaction pre-publication science gate evaluator (strict D3).
    * Called strictly BEFORE any PG transaction opens. Returning null/undefined
@@ -477,6 +481,10 @@ export async function publishCapturedDEntryDelivery(
             )
           : undefined;
       const versionIds: string[] = [];
+      const newlyPublished: Pick<
+        CapturedDEntryDeliveryFile,
+        'object' | 'path'
+      >[] = [];
       const receipts: ScienceDeliveryReceiptDetail[] = [];
       for (const file of files) {
         const { object, prefix, requestId, path, format } = file;
@@ -644,6 +652,7 @@ export async function publishCapturedDEntryDelivery(
             versionId,
           );
         versionIds.push(versionId);
+        newlyPublished.push({ object, path });
         if (scienceEvaluation) {
           const receipt = await recordScienceDeliveryReceipt(tx, {
             organizationId,
@@ -671,7 +680,7 @@ export async function publishCapturedDEntryDelivery(
       // A native call that canceled during publication cannot acquire a receipt.
       await current(tx);
       signal.throwIfAborted();
-      return { versionIds, receipts };
+      return { versionIds, receipts, newlyPublished };
     },
     {
       site: 'd-entry-native-delivery.publish',
@@ -734,6 +743,13 @@ export async function publishCapturedDEntryDelivery(
     (scienceEvaluation ? scienceEvaluation.verdict : null);
   const committedVerdict: 'not_applicable' | 'pass' | 'warn' | null =
     rawVerdict === 'blocked' ? null : rawVerdict;
+  for (const file of finalized.newlyPublished) {
+    try {
+      options?.onPublished?.(file);
+    } catch {
+      // Speculative work cannot change an already committed publication outcome.
+    }
+  }
   return {
     outcome: 'published',
     verdict: committedVerdict,

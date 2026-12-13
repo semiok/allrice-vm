@@ -28,7 +28,7 @@ vi.mock('@allrice/database', async (original) => ({
 vi.mock('../../../../../../../lib/storage/runtime', () => ({
   getStorageAdapter: () => ({}),
 }));
-vi.mock('@allrice/office-runtime/preview', () => ({
+vi.mock('../../../../../../../lib/runtime/node-office-preview', () => ({
   previewOfficePdf: ports.office,
 }));
 import {

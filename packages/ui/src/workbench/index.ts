@@ -1,6 +1,7 @@
 'use client';
 
 export {
+  BackButton,
   Badge,
   Button,
   IconButton,

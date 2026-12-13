@@ -39,7 +39,7 @@ import { runClaimedJob } from '../../apps/worker/src/job-runner.ts';
 import { generateDeliverable } from '../../apps/worker/src/deliverable-generator.ts';
 import * as nativeOffice from '../../apps/worker/src/office/native.ts';
 import * as officeQuality from '../../apps/worker/src/office/quality.ts';
-import * as officePreview from '../../packages/office-runtime/src/preview.ts';
+import * as officePreview from '../../apps/web/lib/runtime/node-office-preview.ts';
 import { artifactHttp } from '../../apps/web/lib/runtime/artifact-http.ts';
 import { GET as downloadFile } from '../../apps/web/app/api/v1/files/[id]/download/route.ts';
 import { verifyDeliveryBrowser } from './delivery-facts-browser.fixture.ts';

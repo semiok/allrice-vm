@@ -15,6 +15,7 @@ const ports = vi.hoisted(() => ({
   content: vi.fn(),
   native: vi.fn(),
   quality: vi.fn(),
+  warmPreview: vi.fn(),
 }));
 vi.mock('@allrice/database', async (original) => {
   const { ArtifactPublicationRollbackError, ArtifactPublicationParentError } =
@@ -49,6 +50,9 @@ vi.mock('../../office/pdf.js', () => ({
 }));
 vi.mock('../../office/quality.js', () => ({
   checkOfficeExport: ports.quality,
+}));
+vi.mock('../../office/published-preview.js', () => ({
+  warmPublishedOfficePreview: ports.warmPreview,
 }));
 import { createWorkspaceExport } from './delivery.js';
 
@@ -202,6 +206,34 @@ describe('Office receipts through existing publication ports', () => {
       cloudQualityAllowed: false,
     });
   });
+  it.each([
+    ['docx', true],
+    ['pptx', true],
+    ['docx', false],
+    ['pptx', false],
+  ] as const)(
+    'publishes local-only %s without service pre-conversion, workbench=%s',
+    async (format, workbench) => {
+      const f = setup('native', workbench);
+      const fileName = 'local.' + format;
+      f.args.format = format;
+      f.args.fileName = fileName;
+      ports.native.mockResolvedValue({
+        ...f.generated,
+        mediaType: officeMediaTypes[format],
+        extension: '.' + format,
+        cloudQualityAllowed: false,
+      });
+      ports.quality.mockResolvedValue({
+        bytes: final,
+        warnings: [],
+        quality: { status: 'unavailable', reason: '局部渲染不可用' },
+      });
+      await expect(invoke(f)).resolves.toMatchObject({ itemCount: 1 });
+      expect(workbench ? ports.publish : ports.register).toHaveBeenCalledOnce();
+      expect(ports.warmPreview).not.toHaveBeenCalled();
+    },
+  );
   it.each([false, true])(
     'does not upgrade a cached publication, missing receipt=%s',
     async (missing) => {
@@ -236,6 +268,7 @@ describe('Office receipts through existing publication ports', () => {
       expect(result.quality).toEqual(missing ? undefined : old.quality);
       expect(result.warnings).toEqual(missing ? [] : old.warnings);
       expect(result.fileName).toBe('historical-original.xlsx');
+      expect(ports.warmPreview).not.toHaveBeenCalled();
     },
   );
   it('rejects final-byte mismatch before every storage/publication port and confirms only this attempt', async () => {

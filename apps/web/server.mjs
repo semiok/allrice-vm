@@ -472,12 +472,19 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       ? '[AllRice Web] HTTP ready; upgrades disabled'
       : '[AllRice Web] HTTP ready; Bridge WSS is explicitly opt-in',
   );
+  const officePreview = import('@allrice/office-runtime/preview').catch(() => {
+    console.warn('[office-preview] runtime unavailable at startup');
+  });
+  void officePreview.then((office) => office?.warmOfficePreviewRuntime());
   let stopping = false;
   for (const signal of ['SIGTERM', 'SIGINT'])
     process.once(signal, () => {
       if (stopping) return;
       stopping = true;
-      void runtime.close().then(
+      void Promise.all([
+        runtime.close(),
+        officePreview.then((office) => office?.closeOfficePreviewRuntime()),
+      ]).then(
         () => process.exit(0),
         () => process.exit(1),
       );

@@ -11,7 +11,7 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   readArtifactBytes: ports.read,
 }));
-vi.mock('@allrice/office-runtime/preview', () => ({
+vi.mock('./node-office-preview', () => ({
   previewOfficePdf: ports.office,
 }));
 vi.mock('../storage/runtime', () => ({
