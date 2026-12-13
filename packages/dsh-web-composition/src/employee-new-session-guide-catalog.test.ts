@@ -95,7 +95,13 @@ it('uses installation for the card and the live scoped BrandMedia grant for acti
     revision: 1,
     employee: { revision: 1, versionId: 'version' },
   };
-  const window = new EventTarget();
+  const requestAnimationFrame = vi
+    .fn<(callback: FrameRequestCallback) => number>()
+    .mockReturnValue(1);
+  const window = Object.assign(new EventTarget(), {
+    requestAnimationFrame,
+    cancelAnimationFrame: vi.fn(),
+  });
   vi.stubGlobal('window', window);
   vi.stubGlobal('document', new EventTarget());
   function bindings(employeeId?: string) {
@@ -125,19 +131,26 @@ it('uses installation for the card and the live scoped BrandMedia grant for acti
   }
   const first = Promise.withResolvers<ReturnType<typeof bindings>>();
   const observer = Promise.withResolvers<void>();
+  const nextObserver = Promise.withResolvers<void>();
   let revoke: (() => void) | undefined;
   vi.mocked(readBrandMediaBindingShelf)
     .mockReturnValueOnce(first.promise)
     .mockResolvedValueOnce(bindings('employee'))
+    .mockResolvedValueOnce(bindings('employee'))
     .mockResolvedValueOnce(bindings('other'))
     .mockResolvedValueOnce(bindings());
-  vi.mocked(readEmployeePluginGrant).mockResolvedValueOnce(grant);
-  vi.mocked(observeBrandMediaGrant).mockImplementation(
-    (_scope, _signal, invalidate) => {
+  vi.mocked(readEmployeePluginGrant)
+    .mockResolvedValueOnce(grant)
+    .mockResolvedValueOnce(grant);
+  vi.mocked(observeBrandMediaGrant)
+    .mockImplementationOnce((_scope, _signal, invalidate) => {
       revoke = invalidate;
       return observer.promise;
-    },
-  );
+    })
+    .mockImplementationOnce((_scope, _signal, invalidate) => {
+      revoke = invalidate;
+      return nextObserver.promise;
+    });
   const controller = new AbortController();
   const installed: boolean[] = [];
   const allowed: boolean[] = [];
@@ -163,17 +176,28 @@ it('uses installation for the card and the live scoped BrandMedia grant for acti
   expect(installed).toEqual([true]);
   expect(allowed).toEqual([false, false]);
   observer.resolve();
-  await vi.waitFor(() => expect(allowed.at(-1)).toBe(true));
+  await Promise.resolve();
+  revoke!();
+  requestAnimationFrame.mock.lastCall?.[0](0);
+  expect(allowed).not.toContain(true);
+  window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
+  await vi.waitFor(() =>
+    expect(observeBrandMediaGrant).toHaveBeenCalledTimes(2),
+  );
+  nextObserver.resolve();
+  await Promise.resolve();
+  requestAnimationFrame.mock.lastCall?.[0](0);
+  expect(allowed.at(-1)).toBe(true);
   revoke!();
   expect(allowed.at(-1)).toBe(false);
   window.dispatchEvent(new Event(employeePluginDirectoryChanged));
-  await vi.waitFor(() => expect(installed).toEqual([true, true]));
-  expect(readBrandMediaBindingShelf).toHaveBeenCalledTimes(3);
-  expect(readEmployeePluginGrant).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(installed).toEqual([true, true, true]));
+  expect(readBrandMediaBindingShelf).toHaveBeenCalledTimes(4);
+  expect(readEmployeePluginGrant).toHaveBeenCalledTimes(2);
   window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
   await vi.waitFor(() => expect(installed.at(-1)).toBe(false));
-  expect(observeBrandMediaGrant).toHaveBeenCalledTimes(1);
+  expect(observeBrandMediaGrant).toHaveBeenCalledTimes(2);
   controller.abort();
   window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
-  expect(readBrandMediaBindingShelf).toHaveBeenCalledTimes(4);
+  expect(readBrandMediaBindingShelf).toHaveBeenCalledTimes(5);
 });

@@ -104,15 +104,15 @@ export function EmployeeProfileResetDialog({
                 人设重置后，记忆、技能和工作场景依然保留。
               </DialogDescription>
               {pending ? (
-                <div className={css.loading} role="status" aria-busy="true">
+                <StatusNotice className={css.loading} aria-busy="true">
                   <span className={css.spinner} aria-hidden="true" />
-                  <StatusNotice>正在恢复…</StatusNotice>
-                </div>
+                  正在恢复…
+                </StatusNotice>
               ) : phase === 'rejected' ? (
-                <div className={css.error} role="alert">
+                <StatusNotice className={css.error} tone="danger">
                   <IconWarningOutlineRegular size={16} aria-hidden="true" />
-                  <StatusNotice tone="danger">恢复失败，请重试。</StatusNotice>
-                </div>
+                  恢复失败，请重试。
+                </StatusNotice>
               ) : null}
             </>
           )}

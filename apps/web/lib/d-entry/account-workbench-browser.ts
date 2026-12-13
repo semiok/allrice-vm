@@ -1414,8 +1414,6 @@ export function createAccountWorkbenchBrowser(
     if (!openingThread) onSelectionStarted(options.signal);
     const { threadId } = selection;
     if (!options.create && threadId) {
-      // A cold catalog can lag behind an acknowledged, still-current root.
-      if (!catalogFocus && hostOwns(selection)) return threadId;
       await waitForCatalogFocus(
         syncCatalogSelection(selection),
         options.signal,

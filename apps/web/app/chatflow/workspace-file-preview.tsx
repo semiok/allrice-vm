@@ -536,7 +536,8 @@ export function WorkspaceFilePreview(props: {
       enabled: previewActive,
       async read(signal) {
         try {
-          preloadNativePdfPreview(props.title, props.mediaType);
+          if (props.resolvedDelivery)
+            preloadNativePdfPreview(props.title, props.mediaType);
           const raw = props.dataClient
             ? await data.previewDeliverable(
                 {
