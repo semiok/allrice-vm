@@ -1,5 +1,4 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { createElement } from 'react';
 import { ChatSessionSchema } from '@allrice/contracts';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
@@ -7,9 +6,6 @@ import type {} from '@deepseek-ai/dsh-client-ui-theme/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client';
 import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
-import { employeeSkillHostCopy } from '../../../apps/web/app/chatflow/employee-skill-host-copy';
-import { readDEntryEmployeeSkills } from '../../../apps/web/app/chatflow/employee-skills-api';
-import type { EmployeeSkillWriteStore } from '../../../apps/web/app/chatflow/employee-skills-host';
 import {
   employeeChoice,
   sessionEmployeeKey,
@@ -58,10 +54,7 @@ import {
   type EmployeePluginCarrierOwner,
 } from './employee-plugin-carrier';
 import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
-import {
-  bindEmployeeBrandMedia,
-  EmployeeBrandMediaLauncher,
-} from './employee-brand-media';
+import { bindEmployeeBrandMedia } from './employee-brand-media';
 
 import {
   rememberNativeTitle,
@@ -1096,77 +1089,6 @@ export function installEmployeeProductOwner(ctx: Context) {
         sessionId: activeThreadId,
         headers: requestHeaders,
       };
-      const skillWrites: EmployeeSkillWriteStore = new Map();
-      const employeeName = employee.currentVersion.manifest.name;
-      const workflow: EmployeePanelsSnapshot['workflow'] = ({
-        signal: tabSignal,
-      }) => {
-        const scopeKey = panels.getSnapshot()?.scopeKey ?? ownerKey;
-        const root = activeNativeSession;
-        const selectedThread = activeThreadId;
-        const brandMedia =
-          root &&
-          registeredSelection(root) &&
-          resolvePluginSelection?.(
-            root as Parameters<EmployeePluginCarrierOwner['resolveScope']>[0],
-          );
-        const skillScope = {
-          scopeId: scopeKey,
-          workspaceId: selection.workspaceId,
-          instanceId: selection.employeeInstanceId,
-          headers: requestHeaders,
-        };
-        return {
-          employeeName,
-          scopeKey,
-          onRead() {},
-          showSkills: true,
-          children: null,
-          pluginAction:
-            brandMedia && brandMedia.scope.threadId === selectedThread
-              ? createElement(EmployeeBrandMediaLauncher, {
-                  key: scopeKey,
-                  selection: brandMedia,
-                  active: tabSignal,
-                  carrier: () => ctx.get('allriceEmployeePluginCarrier'),
-                })
-              : undefined,
-          skillsHost: {
-            scope: skillScope,
-            ownerView: true,
-            employeeName,
-            writes: skillWrites,
-            copy: employeeSkillHostCopy,
-            backLabel: '返回能力列表',
-            // Configuration is available independently of the Guest registry.
-            readOnlyCatalog: async (caller) => {
-              const active = AbortSignal.any([signal, tabSignal, caller]);
-              const assertCurrent = () => {
-                active.throwIfAborted();
-                if (
-                  !root ||
-                  panelSelection(root)?.selection.threadId !== selectedThread ||
-                  panels.getSnapshot()?.scopeKey !== scopeKey
-                )
-                  throw new DOMException(
-                    'Employee panel retired',
-                    'AbortError',
-                  );
-              };
-              assertCurrent();
-              const skills = await readDEntryEmployeeSkills(
-                skillScope,
-                { threadId: selectedThread, expectedViewerId: viewerId },
-                active,
-              );
-              assertCurrent();
-              return skills;
-            },
-            scopeSignal: signal,
-            lifetimeSignal: tabSignal,
-          },
-        };
-      };
       const initial: EmployeePanelsSnapshot = {
         scopeKey: ownerKey,
         publicationManagement: {
@@ -1176,7 +1098,6 @@ export function installEmployeeProductOwner(ctx: Context) {
         },
         filesUnread: null,
         filesUnreadSource: unread,
-        workflow,
         materials: { ...common, readOnly: true },
         files: {
           ...common,
@@ -1184,7 +1105,7 @@ export function installEmployeeProductOwner(ctx: Context) {
           refreshKey: ownerKey,
           currentEmployee: {
             id: selection.employeeInstanceId,
-            name: employeeName,
+            name: employee.currentVersion.manifest.name,
           },
           onRead() {
             if (signal!.aborted) return;

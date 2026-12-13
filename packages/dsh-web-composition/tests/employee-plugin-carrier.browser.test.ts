@@ -77,6 +77,7 @@ suite('employee plugin carrier on the installed rc.2 Host', () => {
         write: false,
         format: 'cjs',
         platform: 'browser',
+        outdir: directory,
         jsx: 'automatic',
         external: [
           'react',
@@ -85,11 +86,20 @@ suite('employee plugin carrier on the installed rc.2 Host', () => {
         ],
       });
       const client = join(directory, 'client.js');
+      const javascript = bundle.outputFiles.find((file) =>
+        file.path.endsWith('.js'),
+      )!.text;
+      const css =
+        bundle.outputFiles.find((file) => file.path.endsWith('.css'))?.text ??
+        '';
       await writeFile(
         client,
         `window.__ModuleLoader__.load({id:'@allrice/composition-test-fixture',factory:(require)=>{
 const module={exports:{}},exports=module.exports;
-${bundle.outputFiles[0]!.text}
+const style = document.createElement('style');
+style.textContent = ${JSON.stringify(css)};
+document.head.append(style);
+${javascript}
 return module.exports.createCarrierProbe(require);
 }});`,
       );
@@ -312,37 +322,10 @@ return module.exports.createCarrierProbe(require);
     const launcher = workbench.getByRole('button', {
       name: '打开 品牌自媒体',
     });
-    const openCapability = async () => {
-      if (await launcher.isVisible()) return;
-      const expand = workbench.getByRole('button', {
-        name: '打开右侧边栏',
-        exact: true,
-      });
-      if (width < 768 && !(await expand.isVisible())) {
-        const entry = workbench.getByRole('button').filter({
-          has: workbench.locator('strong').filter({ hasText: /^能力$/ }),
-        });
-        if (!(await entry.isVisible())) {
-          const guide = workbench.getByRole('tab', { name: /^开始/ });
-          if (await guide.isVisible()) await guide.click();
-          else
-            await workbench
-              .getByRole('button', { name: '新标签页', exact: true })
-              .click();
-        }
-        await entry.click();
-      } else {
-        await workbench
-          .getByLabel('工作台入口')
-          .getByRole('button', { name: '能力', exact: true })
-          .click();
-      }
-      await workbench.getByRole('tab', { name: /^能力/ }).waitFor();
-      await launcher.waitFor();
-    };
+    const waitForBrandLauncher = () => launcher.waitFor();
     const openPanel = async () => {
       if (brand) {
-        await openCapability();
+        await waitForBrandLauncher();
         await launcher.click();
       } else await frame.evaluate(() => window.__carrierProbe!.open());
       await panel.waitFor();
@@ -358,7 +341,7 @@ return module.exports.createCarrierProbe(require);
       editor,
       panel,
       launcher,
-      openCapability,
+      waitForBrandLauncher,
       openPanel,
       inspect,
       prompts,
@@ -789,7 +772,7 @@ return module.exports.createCarrierProbe(require);
     }
   }, 55_000);
 
-  it('withdraws the launch action from an already open Capability Dock', async () => {
+  it('withdraws the BrandMedia launcher when its live authority is lost', async () => {
     const api = await startBrandMediaBrowserApi();
     const view = await openWorkbench(1440, 'light', processSession, api).catch(
       async (error) => {
@@ -798,7 +781,7 @@ return module.exports.createCarrierProbe(require);
       },
     );
     try {
-      await view.openCapability();
+      await view.waitForBrandLauncher();
       expect(await view.launcher.isVisible()).toBe(true);
       api.interrupt();
       await view.launcher.waitFor({ state: 'detached', timeout: 2_000 });
@@ -832,7 +815,7 @@ return module.exports.createCarrierProbe(require);
         panel,
         editor,
         launcher,
-        openCapability,
+        waitForBrandLauncher,
         workbench,
       } = await openWorkbench(width, theme, processSession, api).catch(
         async (error) => {
@@ -841,7 +824,7 @@ return module.exports.createCarrierProbe(require);
         },
       );
       try {
-        await openCapability();
+        await waitForBrandLauncher();
         await launcher.focus();
         await page.keyboard.press('Enter');
         const back = panel.getByRole('button', {

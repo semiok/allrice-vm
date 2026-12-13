@@ -21,8 +21,6 @@ describe('EmployeeProfileDetails', () => {
         onPreview: () => {},
         sceneContent: <p>AUTHORIZED_SCENE_SLOT</p>,
         memoryEntry: <p>OWNER_MEMORY_SLOT</p>,
-        workflowContent: <p>OLD_FILE_READER</p>,
-        workflowReadContent: <p>OLD_READ_AUDIT</p>,
       };
       const html = renderToStaticMarkup(<EmployeeProfileDetails {...props} />);
       for (const text of [
@@ -127,13 +125,9 @@ describe('EmployeeProfileDetails', () => {
           onPreview={() => {}}
           onEdit={() => {}}
           onPrepare={() => {}}
-          workflowContent={<p>本人文件入口</p>}
-          workflowReadContent={<p>本人读取入口</p>}
         />,
       );
-      expect(html.includes('本人读取入口')).toBe(
-        view === 'personal' && kind === 'custom',
-      );
+      expect(html).not.toContain('本人读取入口');
       if (view === 'shared') {
         expect(html).not.toContain('表达偏好');
         expect(html).not.toContain('简洁，结论优先');
@@ -143,7 +137,7 @@ describe('EmployeeProfileDetails', () => {
         expect(html).toContain('编辑');
         expect(html).toContain('AI 新增');
         expect(html).toContain('AI 调整');
-        expect(html).toContain('本人文件入口');
+        expect(html).not.toContain('本人文件入口');
       } else {
         expect(html).not.toContain('AI 新增');
         expect(html).not.toContain('AI 调整');
@@ -165,8 +159,6 @@ describe('EmployeeProfileDetails', () => {
       onPreview: () => {},
       onEdit: () => {},
       onPrepare: () => {},
-      workflowContent: <p>本人文件入口</p>,
-      workflowReadContent: <p>本人读取入口</p>,
     };
     const html = renderToStaticMarkup(<EmployeeProfileDetails {...props} />);
     expect(html).toContain('>编辑<');

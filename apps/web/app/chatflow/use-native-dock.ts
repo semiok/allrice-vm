@@ -44,6 +44,14 @@ export function useNativeDock(
       title: guideTitle,
     })).create(scope);
     instance.actions.open(scope);
+    const saved = instance.getSnapshot().bySession[scope]!.layout;
+    // Retire old persisted Workflow tabs through the same native dock action.
+    for (const tab of Object.values(saved.tabs))
+      if (
+        tab.kind === 'workflow' ||
+        tab.kind === 'allrice-employee-panels.workflow'
+      )
+        instance.actions.closeTab(scope, tab.id);
     instance.actions.setExpanded(scope, true);
     return instance;
   });

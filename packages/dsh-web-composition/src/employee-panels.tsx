@@ -32,8 +32,6 @@ import {
   WorkbenchFilesPanel,
   prefetchEmployeeFiles,
 } from '../../../apps/web/app/chatflow/workbench-files-panel';
-import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
-import { EmployeeCapabilitiesWorkflow } from '../../../apps/web/app/chatflow/employee-capabilities-workflow';
 import {
   WorkbenchEntries,
   WorkbenchGuideAction,
@@ -60,7 +58,6 @@ import {
   assertEmployeePanelsCurrent,
   assertEmployeePanelSession,
   employeePanelKinds,
-  employeePanelsActions,
   employeePanelsSnapshot,
   guardEmployeePanelProps,
   subscribeEmployeePanels,
@@ -274,16 +271,6 @@ function EmployeePublicationPanel({
   );
 }
 
-let cachedDeniedAbortSignal: AbortSignal | undefined;
-function getDeniedAbortSignal(): AbortSignal {
-  if (!cachedDeniedAbortSignal) {
-    const controller = new AbortController();
-    controller.abort();
-    cachedDeniedAbortSignal = controller.signal;
-  }
-  return cachedDeniedAbortSignal;
-}
-
 function employeePanelView(
   {
     binding,
@@ -393,119 +380,6 @@ function employeePanelView(
         />
       );
     }
-    case 'workflow': {
-      if (!snapshot.workflow) return null;
-      const props = guardEmployeePanelProps(
-        snapshot.workflow(
-          employeePanelsActions(ctx, binding, sessionId, snapshot, signal),
-        ),
-        current,
-      );
-      const selection = snapshot.publicationManagement;
-      const { viewerId, workspaceId, headers } = snapshot.files;
-      const workflowQuery = (() => {
-        const queries = ctx.get?.('allriceWorkbenchQueries');
-        if (!selection?.threadId || !queries || signal.aborted)
-          return { queryScope: undefined, denied: false };
-        const scopeTarget = {
-          workspaceId,
-          employeeInstanceId: selection.employeeInstanceId,
-          moduleId: 'employee',
-        };
-        if (queries.document.isDenied(scopeTarget))
-          return { queryScope: undefined, denied: true };
-        try {
-          return {
-            queryScope: queries.openEmployeeScope(
-              workspaceId,
-              selection.employeeInstanceId,
-              'employee',
-            ),
-            denied: false,
-          };
-        } catch {
-          return {
-            queryScope: undefined,
-            denied: queries.document.isDenied(scopeTarget),
-          };
-        }
-      })();
-      return (
-        <EmployeeCapabilitiesPanel
-          {...props}
-          active={isActive}
-          workflow={
-            selection?.threadId && viewerId ? (
-              <EmployeeCapabilitiesWorkflow
-                key={selection.threadId}
-                active={isActive}
-                organizationId={selection.organizationId}
-                scopeId={snapshot.scopeKey}
-                workspaceId={workspaceId}
-                viewerId={viewerId}
-                instanceId={selection.employeeInstanceId}
-                nativeThreadId={selection.threadId}
-                employeeName={props.employeeName}
-                headers={{
-                  ...headers,
-                  'x-allrice-expected-viewer-id': viewerId,
-                }}
-                signal={workflowQuery.denied ? getDeniedAbortSignal() : signal}
-                ownerSignal={binding.signal}
-                queryScope={workflowQuery.queryScope}
-                onStart={async (scene, requireCurrent) => {
-                  current();
-                  const native = ctx.sessions.binding(sessionId);
-                  if (
-                    !native ||
-                    native.session.getSnapshot().openState !== 'open'
-                  )
-                    throw Error('当前对话未就绪，请稍后重试。');
-                  const frontmatter = scene.personal
-                    ? scene.value.frontmatter
-                    : undefined;
-                  if (
-                    !frontmatter?.invocation.userInvocable ||
-                    scene.value.resources.length
-                  )
-                    throw Error('这个工作场景当前无法在 4.0 对话中使用。');
-                  const catalog = await ctx.remote.skills.list(
-                    { sessionId },
-                    signal,
-                  );
-                  current();
-                  if (
-                    !catalog.ok ||
-                    !catalog.value.skills.some(
-                      (skill) => skill.name === frontmatter.name,
-                    ) ||
-                    ctx.sessions.binding(sessionId) !== native
-                  )
-                    throw Error('工作场景尚未同步到当前对话，请稍后重试。');
-                  await requireCurrent();
-                  current();
-                  if (ctx.sessions.binding(sessionId) !== native)
-                    throw Error('当前会话已切换，请重新打开工作场景。');
-                  const outcome =
-                    ctx.conversation.input.requestDraftInitialization(native, {
-                      prompt: `/${frontmatter.name} `,
-                      clearPreviousDraft: false,
-                    });
-                  if (outcome !== 'applied')
-                    throw Error(
-                      '当前输入框已有草稿或正在提交，请先处理后再使用。',
-                    );
-                }}
-                onDeliveries={() => {
-                  current();
-                  ctx.sidebarRight.openTab(employeePanelKinds.files);
-                }}
-              />
-            ) : undefined
-          }
-        />
-      );
-    }
   }
 }
 
@@ -578,6 +452,13 @@ export function EmployeePanelsHeader({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const filesUnread = useEmployeePanelsUnread(snapshot);
+  useEffect(() => {
+    // The native store is adopted during render, after the selection signal.
+    const sidebar = ctx.sidebarRight;
+    for (const tab of sidebar.tabsIn(sessionId))
+      if (tab.kind === 'allrice-employee-panels.workflow')
+        sidebar.closeIn(sessionId, tab.id);
+  }, [ctx, sessionId]);
   return snapshot ? (
     <div className={`${css.surface} ${css.header}`}>
       <EmployeePanelsEntries
@@ -624,9 +505,7 @@ export function EmployeePanelsEntries({
       counts={{
         files: filesUnread ?? 0,
         materials: 0,
-        workflow: 0,
       }}
-      workflow={!!snapshot.workflow}
       open={ctx.sidebarRight.isExpanded()}
       showToggle={false}
       onToggle={() => ctx.sidebarRight.toggleExpanded()}
@@ -747,7 +626,6 @@ export function EmployeePanelsGuide({
   return (
     <div className={`${css.surface} ${css.body}`}>
       <WorkbenchStart
-        workflow={!!snapshot.workflow}
         additionalEntry={
           sciencePack && (
             <EmployeeScienceReviewEntry
@@ -1429,14 +1307,7 @@ export function apply(ctx: Context) {
               ),
             ),
           );
-        if (kind === 'workflow')
-          scope.inject(
-            ['sessions', 'remote', 'remote.skills', 'conversation'],
-            (workflowScope) => {
-              registerBody(workflowScope);
-            },
-          );
-        else registerBody(scope);
+        registerBody(scope);
       }
       scope.slots.inject('conversation.session.header.actions', () =>
         scope.slots.register(
@@ -1522,7 +1393,6 @@ export {
 } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 
 export type {
-  EmployeePanelsActions,
   EmployeePanelsBinding,
   EmployeePanelsPort,
   EmployeePanelsReference,

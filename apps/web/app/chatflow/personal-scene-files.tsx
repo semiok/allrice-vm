@@ -3,18 +3,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
-  PersonalSceneFileSchema,
-  PersonalSceneFilePreviewSchema,
   PersonalSceneFileHistorySchema,
   PersonalSceneSkillSaveReceiptSchema,
-  SavePersonalSceneSkillSchema,
   PersonalSceneRestorePreviewSchema,
   RestorePersonalSceneFileSchema,
-  type PersonalSceneFile,
   type PersonalSceneFileHistory,
   type PersonalSceneFilePreview,
   type EmployeeContentReference,
-  type SavePersonalSceneSkill,
   type RestorePersonalSceneFile,
   type PersonalSceneRestorePreview,
 } from '@allrice/contracts';
@@ -31,13 +26,12 @@ type Props = {
 type Receipt = ReturnType<typeof PersonalSceneSkillSaveReceiptSchema.parse> & {
   requestId: string;
 };
-type PendingWrite = SavePersonalSceneSkill | RestorePersonalSceneFile;
 /** Owned by the existing employee-details dialog, never global or persistent.
  * Only a matching viewer/workspace/instance may recover a pending request. */
 export type PersonalSceneFileWriteStore = Map<
   string,
   {
-    input?: PendingWrite;
+    input?: RestorePersonalSceneFile;
     receipt?: Receipt;
   }
 >;
@@ -281,14 +275,11 @@ function FilePanel(props: Props) {
   const key = writeKey(props);
   const recovered = props.writes.get(key);
   const [open, setOpen] = useState(false);
-  const [file, setFile] = useState<PersonalSceneFile | null>(null);
-  const [preview, setPreview] = useState<
-    PersonalSceneFilePreview | PersonalSceneRestorePreview | null
-  >(null);
+  const [preview, setPreview] = useState<PersonalSceneRestorePreview | null>(
+    null,
+  );
   const [restoreRef, setRestoreRef] = useState<string | null>(
-    recovered?.input && 'restoreContentRef' in recovered.input
-      ? recovered.input.restoreContentRef
-      : null,
+    recovered?.input?.restoreContentRef ?? null,
   );
   const [history, setHistory] = useState<PersonalSceneFileHistory | null>(null);
   const [summary, setSummary] = useState('');
@@ -299,11 +290,12 @@ function FilePanel(props: Props) {
   const [receipt, setReceipt] = useState<Receipt | null>(
     recovered?.receipt ?? null,
   );
-  const pending = useRef<PendingWrite | null>(recovered?.input ?? null);
+  const pending = useRef<RestorePersonalSceneFile | null>(
+    recovered?.input ?? null,
+  );
   const reading = useRef<AbortController | null>(null);
   const historyReading = useRef<AbortController | null>(null);
   const mounted = useRef(true);
-  const sourceInput = useRef<HTMLInputElement>(null);
   const base = `/api/v1/employee-instances/${encodeURIComponent(props.instanceId)}/scene-skills`;
   const historyUrl = `${base}/files?workspaceId=${encodeURIComponent(props.workspaceId)}`;
   useEffect(() => {
@@ -348,78 +340,6 @@ function FilePanel(props: Props) {
     }
   }
 
-  async function prepare(nextFile: PersonalSceneFile) {
-    reading.current?.abort();
-    const controller = new AbortController();
-    reading.current = controller;
-    setBusy(true);
-    setError('');
-    setPreview(null);
-    setReceipt(null);
-    try {
-      const next = PersonalSceneFilePreviewSchema.parse(
-        await personalSceneJson(`${base}/files`, props.headers, {
-          method: 'POST',
-          signal: controller.signal,
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({
-            workspaceId: props.workspaceId,
-            file: nextFile,
-          }),
-        }),
-      );
-      if (
-        next.instanceId !== props.instanceId ||
-        next.file.scene.id !== nextFile.scene.id
-      )
-        throw Error('target_changed');
-      if (!controller.signal.aborted && mounted.current) setPreview(next);
-    } catch (cause) {
-      if (!controller.signal.aborted && mounted.current)
-        setError(
-          cause instanceof PersonalSceneHttpError
-            ? cause.message
-            : '文件预览失败，请重新读取。',
-        );
-    } finally {
-      if (!controller.signal.aborted && mounted.current) setBusy(false);
-    }
-  }
-
-  async function upload(input: HTMLInputElement) {
-    const selected = input.files?.[0];
-    if (!selected || busy || uncertain) return;
-    pending.current = null;
-    props.writes.delete(key);
-    setFile(null);
-    setRestoreRef(null);
-    setPreview(null);
-    setReceipt(null);
-    setError('');
-    setBusy(true);
-    try {
-      const next = PersonalSceneFileSchema.parse(
-        JSON.parse(
-          new TextDecoder('utf-8', { fatal: true }).decode(
-            await selected.arrayBuffer(),
-          ),
-        ),
-      );
-      if (!mounted.current) return;
-      setFile(next);
-      setSummary(`导入 ${next.scene.name} Workflow 文件`);
-      await prepare(next);
-    } catch {
-      if (mounted.current)
-        setError(
-          '请选择 Workflow 打包工具生成的完整 JSON 文件。文件内容不符合包格式，请修正后重新导入。',
-        );
-    } finally {
-      input.value = '';
-      if (mounted.current) setBusy(false);
-    }
-  }
-
   async function prepareRestore(contentRef: string) {
     if (busy || uncertain) return;
     reading.current?.abort();
@@ -428,7 +348,6 @@ function FilePanel(props: Props) {
     pending.current = null;
     props.writes.delete(key);
     setRestoreRef(contentRef);
-    setFile(null);
     setPreview(null);
     setReceipt(null);
     setError('');
@@ -473,36 +392,19 @@ function FilePanel(props: Props) {
       return;
     let next = pending.current;
     if (!next) {
-      if (!preview) return;
-      if ('restoreContentRef' in preview) {
-        if (!('skillPackage' in preview.file.procedure)) return;
-        const bundle = preview.file.procedure.skillPackage.bundle;
-        next = RestorePersonalSceneFileSchema.parse({
-          workspaceId: props.workspaceId,
-          requestId: crypto.randomUUID(),
-          expectedRevision: preview.expectedRevision,
-          expectedContentRef: preview.expectedContentRef,
-          restoreContentRef: preview.restoreContentRef,
-          sceneId: preview.file.scene.id,
-          contentChecksum: bundle.contentChecksum,
-          bundleChecksum: bundle.checksum,
-          changeSummary: summary,
-        });
-      } else
-        next = SavePersonalSceneSkillSchema.parse({
-          workspaceId: props.workspaceId,
-          requestId: crypto.randomUUID(),
-          expectedRevision: preview.expectedRevision,
-          expectedContentRef: preview.expectedContentRef,
-          scene: {
-            id: preview.file.scene.id,
-            name: preview.file.scene.name,
-            appliesWhen: preview.file.scene.appliesWhen,
-          },
-          procedure: preview.file.procedure,
-          references: preview.file.references,
-          changeSummary: summary,
-        });
+      if (!preview || !('skillPackage' in preview.file.procedure)) return;
+      const bundle = preview.file.procedure.skillPackage.bundle;
+      next = RestorePersonalSceneFileSchema.parse({
+        workspaceId: props.workspaceId,
+        requestId: crypto.randomUUID(),
+        expectedRevision: preview.expectedRevision,
+        expectedContentRef: preview.expectedContentRef,
+        restoreContentRef: preview.restoreContentRef,
+        sceneId: preview.file.scene.id,
+        contentChecksum: bundle.contentChecksum,
+        bundleChecksum: bundle.checksum,
+        changeSummary: summary,
+      });
     }
     const known = props.writes.get(key)?.receipt;
     if (known?.requestId === next.requestId) {
@@ -518,32 +420,22 @@ function FilePanel(props: Props) {
     setBusy(true);
     setError('');
     try {
-      const restoring = 'restoreContentRef' in next;
       const result = (await personalSceneJson(
-        restoring ? `${base}/restore` : base,
+        `${base}/restore`,
         props.headers,
         {
-          method: restoring ? 'PUT' : 'POST',
+          method: 'PUT',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify(next),
         },
       )) as { receipt?: unknown };
       const saved = PersonalSceneSkillSaveReceiptSchema.parse(result?.receipt);
-      const bundle =
-        'procedure' in next && 'skillPackage' in next.procedure
-          ? next.procedure.skillPackage.bundle
-          : null;
       if (
         saved.instanceId !== props.instanceId ||
-        saved.sceneId !== ('scene' in next ? next.scene.id : next.sceneId) ||
-        saved.contentChecksum !==
-          ('contentChecksum' in next
-            ? next.contentChecksum
-            : bundle?.contentChecksum) ||
-        saved.bundleChecksum !==
-          ('bundleChecksum' in next ? next.bundleChecksum : bundle?.checksum) ||
-        ('restoreContentRef' in next &&
-          saved.contentRef === next.restoreContentRef) ||
+        saved.sceneId !== next.sceneId ||
+        saved.contentChecksum !== next.contentChecksum ||
+        saved.bundleChecksum !== next.bundleChecksum ||
+        saved.contentRef === next.restoreContentRef ||
         saved.revision <= next.expectedRevision
       )
         throw Error('receipt_mismatch');
@@ -603,30 +495,6 @@ function FilePanel(props: Props) {
       <summary>本人 Workflow · 文件与修改记录</summary>
       {open && (
         <div className={css.body}>
-          <p className={css.hint}>
-            在自己的编辑器修改，使用 Workflow 打包工具生成
-            JSON，导入后核对并保存。包内脚本只作为文件资源保存。
-          </p>
-          <div>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={busy || uncertain}
-              onClick={() => sourceInput.current?.click()}
-            >
-              导入 Workflow 文件
-            </Button>
-            <input
-              ref={sourceInput}
-              aria-label="导入 Workflow 文件"
-              type="file"
-              hidden
-              accept=".json,application/json"
-              disabled={busy || uncertain}
-              onChange={(event) => void upload(event.currentTarget)}
-            />
-          </div>
           {busy && (
             <p role="status">
               {pending.current
@@ -641,12 +509,7 @@ function FilePanel(props: Props) {
           )}
           {uncertain && !preview && pending.current && (
             <section aria-label="待核对的原保存请求" className={css.history}>
-              <strong>
-                尚未取得明确回执：
-                {'scene' in pending.current
-                  ? pending.current.scene.name
-                  : '恢复历史 Workflow'}
-              </strong>
+              <strong>尚未取得明确回执：恢复历史 Workflow</strong>
               <p>{pending.current.changeSummary}</p>
               <p className={css.hint}>
                 保留了原请求和入参。请重试同一次保存，核对服务端的准确回执。
@@ -658,12 +521,10 @@ function FilePanel(props: Props) {
           )}
           {preview && (
             <>
-              {'restoreContentRef' in preview && (
-                <p>
-                  恢复来源：修订 {preview.restoreRevision}
-                  。确认后追加新的当前修订，保留原记录和来源引用。
-                </p>
-              )}
+              <p>
+                恢复来源：修订 {preview.restoreRevision}
+                。确认后追加新的当前修订，保留原记录和来源引用。
+              </p>
               <PersonalSceneFileDiff preview={preview} />
               {!receipt && (
                 <label>
@@ -683,19 +544,10 @@ function FilePanel(props: Props) {
                   onClick={() => void save()}
                   disabled={busy || (!uncertain && !summary.trim())}
                 >
-                  {uncertain
-                    ? '重试同一次保存'
-                    : 'restoreContentRef' in preview
-                      ? '确认恢复并生效'
-                      : '确认修改并生效'}
+                  {uncertain ? '重试同一次保存' : '确认恢复并生效'}
                 </Button>
               )}
             </>
-          )}
-          {file && !preview && !busy && !uncertain && (
-            <Button variant="outline" onClick={() => void prepare(file)}>
-              重新预览当前目标
-            </Button>
           )}
           {restoreRef && !preview && !busy && !uncertain && !receipt && (
             <Button

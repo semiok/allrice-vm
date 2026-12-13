@@ -272,8 +272,7 @@ function Page() {
                 }
               />
               <WorkbenchEntries
-                counts={{ files: 33, materials: 0, workflow: 0 }}
-                workflow={icons && !query.has('no-workflow')}
+                counts={{ files: 33, materials: 0 }}
                 open={icons && selected !== null}
                 selected={selected}
                 onOpen={icons ? setSelected : () => {}}
@@ -334,10 +333,7 @@ function Page() {
         )}
         {icons && !childView && (
           <section aria-label="图标工作台">
-            <WorkbenchStart
-              workflow={!query.has('no-workflow')}
-              onOpen={setSelected}
-            />
+            <WorkbenchStart onOpen={setSelected} />
             <output aria-label="当前工作台模块">
               {selected ? moduleLabels[selected] : '未选择'}
             </output>

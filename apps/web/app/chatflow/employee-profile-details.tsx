@@ -151,9 +151,7 @@ export function EmployeeProfileDetails({
   details,
   onPreview,
   view = 'personal',
-  workflowContent,
   flatPersona = false,
-  workflowReadContent,
   memoryEntry,
   sceneContent,
   onEdit,
@@ -162,9 +160,7 @@ export function EmployeeProfileDetails({
   details: EmployeeDetails;
   onPreview: (reference: ReferenceSelection) => void;
   view?: 'personal' | 'shared';
-  workflowContent?: ReactNode;
   flatPersona?: boolean;
-  workflowReadContent?: ReactNode;
   memoryEntry?: ReactNode;
   sceneContent?: ReactNode;
   onEdit?: () => void;
@@ -256,8 +252,6 @@ export function EmployeeProfileDetails({
         memoryEntry={view === 'personal' ? memoryEntry : undefined}
         editAction={editAction}
       />
-      {view === 'personal' && profile.kind === 'custom' && workflowReadContent}
-      {personal && workflowContent}
       <section className={css.workArea} aria-label="工作场景与内容">
         <aside className={css.sceneRail} aria-label="工作场景导航">
           <h4>工作场景</h4>

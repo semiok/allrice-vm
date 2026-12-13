@@ -12,11 +12,9 @@ import {
   listPersonalSceneSkills,
   getPersonalSceneSkill,
   getPersonalSceneSkillResource,
-  savePersonalSceneSkill,
 } from '@allrice/database';
 import { getRequestContext } from '../../../../../../lib/identity/session';
 import { employeeHubErrorResponse } from '../../../../../../lib/employeehub/responses';
-import { sameOriginBrowserWrite } from '../../../../../../lib/identity/request-origin';
 
 export const runtime = 'nodejs';
 export async function GET(
@@ -83,36 +81,6 @@ export async function GET(
         'X-Content-Type-Options': 'nosniff',
       },
     });
-  } catch (error) {
-    const response = employeeHubErrorResponse(error);
-    response.headers.set('Cache-Control', 'private, no-store');
-    return response;
-  }
-}
-
-export async function POST(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> },
-) {
-  try {
-    if (!sameOriginBrowserWrite(request))
-      throw new DataAccessError('authorization_denied');
-    const context = await getRequestContext(request);
-    if (!context) throw new DataAccessError('authentication_required');
-    const receipt = await savePersonalSceneSkill(
-      context,
-      (await params).id,
-      await request.json(),
-    );
-    return Response.json(
-      { receipt },
-      {
-        headers: {
-          'Cache-Control': 'private, no-store',
-          'X-Content-Type-Options': 'nosniff',
-        },
-      },
-    );
   } catch (error) {
     const response = employeeHubErrorResponse(error);
     response.headers.set('Cache-Control', 'private, no-store');

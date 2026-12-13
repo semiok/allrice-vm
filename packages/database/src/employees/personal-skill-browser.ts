@@ -24,7 +24,7 @@ import { employeeAccessTransaction } from './employee-access-cancellation.ts';
 import type { ContentTx } from './employee-content-model.ts';
 import { getEmployeeInstance } from './employee-instances.ts';
 import { readCurrentEmployeeBaseSkills } from './employee-current-skills.ts';
-import { assertOrdinarySkillSceneName } from './personal-scene-names.ts';
+import { assertNoOfficialSkillNameConflict } from './personal-scene-names.ts';
 import {
   personalSkillUpdateImpact,
   personalSkillSourceIdentity,
@@ -469,7 +469,7 @@ async function browserOperation(
         );
       const base = await readCurrentEmployeeBaseSkills(tx, bound);
       if (!('enabled' in binding) || binding.enabled)
-        await assertOrdinarySkillSceneName(
+        await assertNoOfficialSkillNameConflict(
           tx,
           { ...context, workspaceId: binding.workspaceId },
           binding.instanceId,

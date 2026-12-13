@@ -13,7 +13,6 @@ import {
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconChevronDownOutlineRegular,
-  IconChecklistOutlineRegular,
   IconPlusOutlineRegular,
   IconSearchOutlineRegular,
   IconSkillOutlineRegular,
@@ -45,7 +44,6 @@ import {
   type EmployeeSkillWriteStore,
 } from '../../../apps/web/app/chatflow/employee-skills-host';
 import type { EmployeeSkillsView } from '../../../apps/web/app/chatflow/employee-skills-section';
-import { watchEmployeeWorkflowChanges } from '../../../apps/web/app/chatflow/use-employee-scene-catalog';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -53,8 +51,6 @@ import type {
 } from './employee-account-workbench';
 import {
   readVocationalCatalog,
-  readVocationalWorkflow,
-  readVocationalWorkflows,
   verifyVocationalPanelAccess,
   vocationalSkillHeaders,
   vocationalWriteSchema,
@@ -63,7 +59,6 @@ import {
   type VocationalCatalog,
   type VocationalSkillScope,
   type VocationalSkillWrite,
-  type VocationalWorkflowRef,
 } from './employee-vocational-skills-http';
 import type { EmployeeApplicationPluginChange } from '@allrice/contracts/employee-application-plugin';
 import {
@@ -121,15 +116,11 @@ export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
 
 const sections = [
   ['skills', '通用技能'],
-  ['workflows', '工作流程'],
   ['plugins', '应用插件'],
   ['solutions', '行业能力'],
   ['employees', '员工启停'],
 ] as const;
 type Section = (typeof sections)[number][0];
-type PublishedWorkflows = ReadonlyArray<
-  Awaited<ReturnType<typeof readVocationalWorkflows>>[number]
->;
 type ShelfEmployee = {
   id: string;
   name: string;
@@ -139,13 +130,18 @@ type SelectedEmployeeState = {
   employeeId: string;
   selectedId: string;
 };
-type EmployeeGroupKey = 'skills' | 'workflows' | 'plugins' | 'solutions';
+type EmployeeGroupKey = 'skills' | 'plugins' | 'solutions';
 
 export function bindEmployeeVocationalSkills(
   ctx: Context,
   workbench: EmployeeAccountWorkbenchPort,
   selection: EmployeeAccountSelection,
-  options?: { onPrefetchReady?: (prefetch: (() => void) | undefined) => void },
+  options?: {
+    onPrefetchReady?: (prefetch: (() => void) | undefined) => void;
+    onNavigateReady?: (
+      navigate?: (root: EmployeeAccountActiveRoot, packId: string) => boolean,
+    ) => void;
+  },
 ) {
   const cache = new VocationalPanelCache({
     queryHub: ctx.get?.('allriceWorkbenchQueries'),
@@ -217,14 +213,9 @@ export function bindEmployeeVocationalSkills(
           () => cache.invalidate('subagent'),
           true,
         );
-        const stopWorkflows = watchEmployeeWorkflowChanges(
-          { ...scope, viewerId: scope.personId },
-          cache.workflowsChanged,
-        );
         stopWatchingCatalogue = () => {
           stopTeam();
           stopSubagent();
-          stopWorkflows();
         };
       }
     }
@@ -275,7 +266,13 @@ export function bindEmployeeVocationalSkills(
         : employees[0]?.id);
     return { employees, owned, employeeId };
   }
+  let pendingIndustry:
+    { root: EmployeeAccountActiveRoot; packId: string } | undefined;
   function Panel() {
+    const [industryEntry] = useState(() => pendingIndustry);
+    useEffect(() => {
+      if (pendingIndustry === industryEntry) pendingIndustry = undefined;
+    }, [industryEntry]);
     const view = useSyncExternalStore(
       selection.subscribe,
       selection.getSnapshot,
@@ -391,6 +388,9 @@ export function bindEmployeeVocationalSkills(
           scope.workspaceId,
           owned ? viewKeys.get(owned) : scope.employeeInstanceId,
         ])}
+        initialPackId={
+          industryEntry?.root === owned ? industryEntry?.packId : undefined
+        }
         scope={scope}
         scopeSignal={scopeSignal}
         cache={cache}
@@ -476,6 +476,12 @@ export function bindEmployeeVocationalSkills(
       .catch(() => {});
   };
   options?.onPrefetchReady?.(prefetchCatalog);
+  options?.onNavigateReady?.((root, packId) => {
+    if (root.signal.aborted || selection.getSnapshot() !== root) return false;
+    pendingIndustry = { root, packId };
+    ctx.layout.selectPanel(vocationalSkillsPanel);
+    return true;
+  });
   const stopTrackingEmployee = selection.subscribe(() => {
     const current = selection.getSnapshot();
     if (!current || current.signal.aborted) return;
@@ -489,6 +495,7 @@ export function bindEmployeeVocationalSkills(
   });
   return () => {
     options?.onPrefetchReady?.(undefined);
+    options?.onNavigateReady?.();
     stopTrackingDirectory();
     stopWatchingCatalogue?.();
     window.removeEventListener(employeePluginDirectoryChanged, clearBrandMedia);
@@ -640,7 +647,6 @@ type CardDetail = Readonly<{
   version?: string | number | null;
   installationId?: string;
   official?: OfficialSkillView;
-  workflow?: VocationalWorkflowRef;
   examples?: string[];
 }>;
 
@@ -672,6 +678,7 @@ function tabLabel(label: string, count: number | undefined) {
 }
 
 function VocationalView({
+  initialPackId,
   scope,
   scopeSignal,
   cache,
@@ -687,6 +694,7 @@ function VocationalView({
   stageDraft,
   useNativeSkill,
 }: {
+  initialPackId?: string;
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   cache: VocationalPanelCache;
@@ -711,10 +719,11 @@ function VocationalView({
   ) => Promise<boolean>;
 }) {
   const abort = useRef<AbortController | null>(null);
-  const [section, setSection] = useState<Section>('skills');
+  const [section, setSection] = useState<Section>(
+    initialPackId ? 'solutions' : 'skills',
+  );
   const [filters, setFilters] = useState({
     skills: 'all',
-    workflows: 'all',
     plugins: 'all',
   });
   const [loadPlugins, setLoadPlugins] = useState(
@@ -724,11 +733,6 @@ function VocationalView({
       recovery.brand.size > 0,
   );
   const [pluginRead, setPluginRead] = useState(0);
-  const [workflowItems, setPublishedWorkflows] = useState<PublishedWorkflows>();
-  const workflowsReceivedAt = useRef(0);
-  const [workflowRead, setWorkflowRead] = useState(0);
-  const [workflowFailure, setWorkflowFailure] = useState<'retry' | 'error'>();
-  const withdrawnWorkflows = useRef(new Map<string, symbol>());
   const [catalog, setCatalog] = useState(() =>
     cache.get<VocationalCatalog>(scope, 'skills'),
   );
@@ -766,14 +770,6 @@ function VocationalView({
     cache.subscribe,
     cache.skillRevision,
   );
-  const workflowRevision = useSyncExternalStore(
-    cache.subscribe,
-    cache.workflowRevision,
-  );
-  useSyncExternalStore(cache.subscribe, cache.withdrawalRevision);
-  const publishedWorkflows = workflowItems?.filter(
-    ({ ref }) => !cache.workflowWithdrawn(scope, JSON.stringify(ref)),
-  );
   const [catalogRead, setCatalogRead] = useState(0);
   const [industryRead, setIndustryRead] = useState(0);
   const invalidateSkills = () => cache.invalidate('skills');
@@ -781,22 +777,7 @@ function VocationalView({
     setReadBusy(true);
     cache.skillsChanged();
   };
-  const [selectedDetail, setSelection] = useState<CardDetail>();
-  const selection =
-    selectedDetail?.workflow &&
-    cache.workflowWithdrawn(scope, JSON.stringify(selectedDetail.workflow))
-      ? undefined
-      : selectedDetail;
-  const [workflowBody, setWorkflowBody] = useState<string>();
-  const [workflowError, setWorkflowError] = useState<'changed' | 'retry'>();
-  const [workflowRetry, setWorkflowRetry] = useState(0);
-  useEffect(() => {
-    if (selectedDetail && !selection) {
-      setSelection(undefined);
-      setWorkflowBody(undefined);
-      setWorkflowError(undefined);
-    }
-  }, [selectedDetail, selection]);
+  const [selection, setSelection] = useState<CardDetail>();
   const [uninstallRevision, setUninstallRevision] = useState<number>();
   const [skillEditing, setSkillEditing] = useState<{
     revision: number;
@@ -806,7 +787,7 @@ function VocationalView({
     id: string;
     mode: 'details' | 'manage';
   }>();
-  const [workflowContinuation, setWorkflowContinuation] = useState<{
+  const [skillExample, setSkillExample] = useState<{
     id: string;
     example: string;
   }>();
@@ -964,112 +945,13 @@ function VocationalView({
           setSelection(undefined);
           setUninstallRevision(undefined);
           setSkillEditing(undefined);
-          setWorkflowContinuation(undefined);
+          setSkillExample(undefined);
           setLoadFailed(panelReadRetryable(error) ? 'retry' : 'error');
           setReadBusy(false);
         },
       );
     return () => read.abort();
   }, [cache, scope, scopeSignal, skillRevision, catalogRead]);
-
-  useEffect(() => {
-    if (!scope.threadId) return;
-    const read = new AbortController();
-    const signal = AbortSignal.any([read.signal, scopeSignal]);
-    const withdrawnAtStart = new Map(withdrawnWorkflows.current);
-    const settle = (items: PublishedWorkflows) => {
-      if (signal.aborted) return;
-      workflowsReceivedAt.current = Date.now();
-      const visibleItems = items.filter(({ ref }) => {
-        const key = JSON.stringify(ref);
-        const withdrawn = withdrawnWorkflows.current.get(key);
-        if (!withdrawn) return true;
-        if (withdrawn !== withdrawnAtStart.get(key)) return false;
-        withdrawnWorkflows.current.delete(key);
-        return true;
-      });
-      setPublishedWorkflows(visibleItems);
-      setSelection((current) =>
-        current?.workflow &&
-        !visibleItems.some(
-          ({ id, ref }) =>
-            id === current.id &&
-            JSON.stringify(ref) === JSON.stringify(current.workflow),
-        )
-          ? undefined
-          : current,
-      );
-    };
-    setWorkflowFailure(undefined);
-    void cache
-      .load(
-        scope,
-        'workflows',
-        signal,
-        (active) => readVocationalWorkflows(scope, active),
-        // Each open view needs a current source read. Its result survives
-        // category switches inside this view, including the initial prefetch.
-        { variant: id, store: false },
-      )
-      .then(settle, (error) => {
-        if (
-          signal.aborted ||
-          cache.blocked(scope) ||
-          (error instanceof DOMException && error.name === 'AbortError')
-        )
-          return;
-        if (!panelReadRetryable(error)) {
-          setPublishedWorkflows(undefined);
-          setSelection((current) => (current?.workflow ? undefined : current));
-          setWorkflowBody(undefined);
-        }
-        setWorkflowFailure(panelReadRetryable(error) ? 'retry' : 'error');
-      });
-    return () => read.abort();
-  }, [cache, scope, scopeSignal, id, workflowRead, workflowRevision]);
-
-  const workflow = selection?.workflow;
-  useEffect(() => {
-    if (!workflow) return;
-    const read = new AbortController();
-    const signal = AbortSignal.any([read.signal, scopeSignal]);
-    void cache
-      .load(
-        scope,
-        'workflows',
-        signal,
-        (active) => readVocationalWorkflow(scope, workflow, active),
-        { detail: JSON.stringify(workflow) },
-      )
-      .then(
-        (text) => {
-          if (!signal.aborted) setWorkflowBody(text);
-        },
-        (error) => {
-          if (signal.aborted) return;
-          const status = panelReadStatus(error);
-          if (status === 404 && !panelReadAccessLoss(error)) {
-            const removed = JSON.stringify(workflow);
-            withdrawnWorkflows.current.set(removed, Symbol());
-            setPublishedWorkflows((items) =>
-              items?.filter(({ ref }) => JSON.stringify(ref) !== removed),
-            );
-            setWorkflowBody(undefined);
-            setSelection(undefined);
-            return;
-          }
-          if (panelReadDenied(error)) {
-            setPublishedWorkflows(undefined);
-            setWorkflowBody(undefined);
-            setSelection(undefined);
-            setWorkflowFailure('error');
-            return;
-          }
-          setWorkflowError(panelReadRetryable(error) ? 'retry' : 'changed');
-        },
-      );
-    return () => read.abort();
-  }, [cache, scope, scopeSignal, workflow, workflowRetry]);
 
   const manageable = catalog
     ? [
@@ -1202,7 +1084,7 @@ function VocationalView({
       if (input?.operation === 'uninstall') {
         setUninstallRevision(undefined);
         setSelection(undefined);
-        setWorkflowContinuation(undefined);
+        setSkillExample(undefined);
       }
       refresh();
       return true;
@@ -1436,7 +1318,7 @@ function VocationalView({
     installationId: item.id,
     state: item.state,
   }));
-  const officialSkills = officialCards('skills');
+  const officialSkills = (catalog?.official ?? []).map(officialCard);
   const allSkills: CardDetail[] = independentVocationalEntries(
     [
       ...officialSkills,
@@ -1455,28 +1337,8 @@ function VocationalView({
     industryPackages,
     'skills',
   );
-  const workflows: CardDetail[] = independentVocationalEntries(
-    [
-      ...officialCards('workflows'),
-      ...(publishedWorkflows ?? []).map((item) => ({
-        id: item.id,
-        title: item.name,
-        description: item.description,
-        version: item.version,
-        source: item.ref.source === 'personal' ? '个人' : '已发布',
-        category: item.ref.source === 'personal' ? '个人流程' : '已发布流程',
-        workflow: item.ref,
-      })),
-    ],
-    industryPackages,
-    'workflows',
-  );
   const counts: Record<Section, number | undefined> = {
     skills: catalog ? allSkills.length : undefined,
-    workflows:
-      catalog && (!scope.threadId || publishedWorkflows)
-        ? workflows.length
-        : undefined,
     plugins: plugins.length,
     solutions: industryPackages.length,
     employees: employees.length,
@@ -1491,13 +1353,11 @@ function VocationalView({
   }
 
   function selectDetails(item: CardDetail, launcher?: HTMLElement) {
+    setSkillExample(undefined);
     rememberDialogOpener(launcher);
-    setWorkflowBody(undefined);
-    setWorkflowError(undefined);
     setNotice('');
     setUninstallRevision(undefined);
     setSkillEditing(undefined);
-    setWorkflowContinuation(undefined);
     setSelection(item);
   }
 
@@ -1524,12 +1384,7 @@ function VocationalView({
     const candidate = manageable.find(({ id }) => id === item.installationId);
     // r1-exempt(own-text): 研究与证据是官方技能目录的固定分类，只选卡片图标。
     const research = item.category === '研究与证据';
-    const Icon =
-      section === 'workflows'
-        ? IconChecklistOutlineRegular
-        : research
-          ? IconSearchOutlineRegular
-          : IconSkillOutlineRegular;
+    const Icon = research ? IconSearchOutlineRegular : IconSkillOutlineRegular;
     const state = candidate?.state ?? item.state;
     const meta = [item.source, item.version].filter(Boolean).join(' · ');
     return (
@@ -1566,17 +1421,6 @@ function VocationalView({
     );
   }
 
-  function isOfficialWorkflow(item: OfficialSkillView) {
-    // r1-exempt(own-text): 工作流程是仓库官方技能目录定义的固定分类。
-    return item.category === '工作流程';
-  }
-
-  function officialCards(tab: 'skills' | 'workflows'): CardDetail[] {
-    return (catalog?.official ?? [])
-      .filter((item) => isOfficialWorkflow(item) === (tab === 'workflows'))
-      .map(officialCard);
-  }
-
   function officialCard(item: OfficialSkillView): CardDetail {
     return {
       id: 'official:' + item.id,
@@ -1590,30 +1434,6 @@ function VocationalView({
       version: item.version,
       official: item,
     };
-  }
-
-  function reloadWorkflows() {
-    setWorkflowRead((read) => read + 1);
-  }
-
-  function workflowFeedback() {
-    if (workflowFailure)
-      return (
-        <div className={css.empty}>
-          <p role="alert">暂时无法读取已发布的工作流程。</p>
-          {workflowFailure === 'retry' && (
-            <Button type="button" variant="outline" onClick={reloadWorkflows}>
-              重试
-            </Button>
-          )}
-        </div>
-      );
-    if (publishedWorkflows === undefined)
-      return (
-        <p role="status" className={css.empty}>
-          正在读取已发布的工作流程…
-        </p>
-      );
   }
 
   function catalogFeedback() {
@@ -1638,7 +1458,7 @@ function VocationalView({
   }
 
   function groupedDirectory<T>(
-    key: 'skills' | 'workflows' | 'plugins',
+    key: 'skills' | 'plugins',
     label: string,
     entries: readonly T[],
     isInstalled: (item: T) => boolean,
@@ -1646,8 +1466,7 @@ function VocationalView({
     render: (item: T) => ReactNode,
     mine?: readonly T[],
   ) {
-    const all =
-      key === 'skills' ? '全部' : key === 'workflows' ? '全部流程' : '全部插件';
+    const all = key === 'skills' ? '全部' : '全部插件';
     const quick = [
       { id: 'all', label: all, entries },
       {
@@ -1724,6 +1543,7 @@ function VocationalView({
       return (
         <EmployeeVocationalIndustry
           packages={industryPackages}
+          initialPackId={initialPackId}
           employees={employees}
           activeEmployeeId={scope.employeeInstanceId}
           loading={industry.loading}
@@ -1748,31 +1568,6 @@ function VocationalView({
           )}
         </>
       );
-    if (section === 'workflows') {
-      const publishedFeedback = scope.threadId ? workflowFeedback() : undefined;
-      return (
-        <>
-          {workflows.length > 0 &&
-            groupedDirectory(
-              'workflows',
-              '工作流程筛选',
-              workflows,
-              ({ state }) => state === 'builtin' || state === 'installed',
-              ({ category }) => category ?? '工作流程',
-              cardFor,
-            )}
-          {(!catalog || loadFailed) && catalogFeedback()}
-          {publishedFeedback}
-          {catalog && !publishedFeedback && workflows.length === 0 && (
-            <p className={css.empty}>
-              {scope.threadId
-                ? '当前员工暂无已发布的工作流程。'
-                : '打开员工对话后可查看这一页。'}
-            </p>
-          )}
-        </>
-      );
-    }
     if (!catalog) return catalogFeedback();
     if (section === 'skills')
       return (
@@ -1795,7 +1590,7 @@ function VocationalView({
       );
 
     const installedRows = installed.flatMap((item) => {
-      const detail = [...allSkills, ...workflows].find(
+      const detail = allSkills.find(
         ({ installationId }) => installationId === item.id,
       );
       return detail ? [{ item, detail, title: detail.title }] : [];
@@ -1815,10 +1610,6 @@ function VocationalView({
       usedLabels.add(label);
       return { item, detail, label };
     });
-    const workflowRows = skillRows.filter(
-      ({ item }) => 'tier' in item && isOfficialWorkflow(item),
-    );
-    const generalRows = skillRows.filter((row) => !workflowRows.includes(row));
     const activePlugins = plugins.filter(({ installed }) => installed);
 
     if (!activeEmployee)
@@ -1843,8 +1634,7 @@ function VocationalView({
             ({ id, revision }) => id === employee.id && revision !== undefined,
           ),
       );
-      const generalEnabled = generalRows.filter(enabledFor).length;
-      const workflowEnabled = workflowRows.filter(enabledFor).length;
+      const generalEnabled = skillRows.filter(enabledFor).length;
       const pluginEnabled = employeePlugins.filter(
         ({ choice }) => choice.checked,
       ).length;
@@ -1856,11 +1646,10 @@ function VocationalView({
         employeePlugins,
         pluginsReady,
         generalEnabled,
-        workflowEnabled,
         pluginEnabled,
         solutionEnabled,
         totalCount: pluginsReady
-          ? generalEnabled + workflowEnabled + pluginEnabled + solutionEnabled
+          ? generalEnabled + pluginEnabled + solutionEnabled
           : '—',
       };
     }
@@ -1909,7 +1698,7 @@ function VocationalView({
     }
 
     function renderSkillGroup(
-      groupKey: 'skills' | 'workflows',
+      groupKey: 'skills',
       title: string,
       rows: typeof skillRows,
       employee: ShelfEmployee,
@@ -2000,7 +1789,6 @@ function VocationalView({
               employeePlugins,
               pluginsReady,
               generalEnabled,
-              workflowEnabled,
               pluginEnabled,
               solutionEnabled,
             } = employeeSummaryData(employee);
@@ -2036,8 +1824,8 @@ function VocationalView({
                     <div className={css.employeeIdentityText}>
                       <h2>{employee.name}</h2>
                       <span className={css.employeeSummary}>
-                        已启用：技能 {generalEnabled} · 流程 {workflowEnabled} ·
-                        插件 {pluginsReady ? pluginEnabled : '—'}
+                        已启用：技能 {generalEnabled} · 插件{' '}
+                        {pluginsReady ? pluginEnabled : '—'}
                         {industryPackages.length > 0 &&
                           ` · 行业 ${solutionEnabled}`}
                       </span>
@@ -2090,16 +1878,9 @@ function VocationalView({
                   {renderSkillGroup(
                     'skills',
                     '通用技能',
-                    generalRows,
+                    skillRows,
                     employee,
                     generalEnabled,
-                  )}
-                  {renderSkillGroup(
-                    'workflows',
-                    '工作流程',
-                    workflowRows,
-                    employee,
-                    workflowEnabled,
                   )}
                   {renderEmployeeGroup(
                     'plugins',
@@ -2252,12 +2033,6 @@ function VocationalView({
             if (!next || next === section) return;
             if (next === 'skills' && catalog && !readingCatalog)
               setCatalogRead((read) => read + 1);
-            if (
-              next === 'workflows' &&
-              (publishedWorkflows || workflowFailure) &&
-              Date.now() - workflowsReceivedAt.current >= cache.freshMs
-            )
-              setWorkflowRead((read) => read + 1);
             if (next === 'plugins' || next === 'employees') {
               setLoadPlugins(true);
               setPluginRead((read) => read + 1);
@@ -2403,8 +2178,8 @@ function VocationalView({
 
   function closeSkillDetails() {
     if (pending) return;
+    setSkillExample(undefined);
     setSkillEditing(undefined);
-    setWorkflowContinuation(undefined);
     setSelection(undefined);
     setUninstallRevision(undefined);
   }
@@ -2506,7 +2281,7 @@ function VocationalView({
         onClose={closeSkillDetails}
         onDetails={() => {
           setSkillEditing(undefined);
-          setWorkflowContinuation(undefined);
+          setSkillExample(undefined);
         }}
         onChange={(ids, enabled) =>
           setSkillEditing(
@@ -2564,9 +2339,7 @@ function VocationalView({
   }
 
   function details() {
-    const detail = selection?.workflow
-      ? selection
-      : [...allSkills, ...workflows].find(({ id }) => id === selection?.id);
+    const detail = allSkills.find(({ id }) => id === selection?.id);
     if (!detail) return null;
     if (skillEditing && skill) return manageQuick(skill, detail.title);
     if (uninstallRevision !== undefined && skill) {
@@ -2612,49 +2385,9 @@ function VocationalView({
         </EmployeeVocationalDialog>
       );
     }
-    if (detail.official && isOfficialWorkflow(detail.official))
-      return workflowDetails(detail, detail.official);
-    if (detail.slug) return skillDetails(detail, detail.slug);
-    return (
-      <EmployeeVocationalDialog
-        returnFocus={returnFocus}
-        title={detail.title}
-        description={['工作流程', detail.source, detail.version]
-          .filter(Boolean)
-          .join(' · ')}
-        onClose={closeSkillDetails}
-      >
-        <p>{detail.description}</p>
-        {detail.workflow &&
-          (workflowError ? (
-            <>
-              <StatusNotice tone="danger">
-                {workflowError === 'changed'
-                  ? '工作流程版本或权限已变化。'
-                  : '暂时无法读取此版本。'}
-              </StatusNotice>
-              <Button
-                variant="outline"
-                onClick={() => {
-                  setWorkflowError(undefined);
-                  if (workflowError === 'changed') {
-                    setSelection(undefined);
-                    setPublishedWorkflows(undefined);
-                    reloadWorkflows();
-                  } else setWorkflowRetry((counter) => counter + 1);
-                }}
-              >
-                {workflowError === 'changed' ? '刷新工作流程' : '重试'}
-              </Button>
-            </>
-          ) : workflowBody === undefined ? (
-            <p role="status">正在读取工作流程…</p>
-          ) : (
-            <div className={css.workflowBody}>{workflowBody}</div>
-          ))}
-        {writeFeedback()}
-      </EmployeeVocationalDialog>
-    );
+    if (detail.official?.details.workflowSteps?.length)
+      return guidedSkillDetails(detail, detail.official);
+    return detail.slug ? skillDetails(detail, detail.slug) : null;
   }
 
   function skillDetails(item: CardDetail, slug: string) {
@@ -2749,17 +2482,17 @@ function VocationalView({
     );
   }
 
-  function workflowDetails(detail: CardDetail, item: OfficialSkillView) {
+  function guidedSkillDetails(detail: CardDetail, item: OfficialSkillView) {
     const current = skill && 'tier' in skill ? skill : undefined;
     const enabled =
       current?.enabledEmployeeIds.includes(scope.employeeInstanceId) === true;
     const disabled = busy || !catalog?.canManage || !current || !!uncertain;
     const continuation =
-      workflowContinuation?.id === item.id ? workflowContinuation : undefined;
+      skillExample?.id === item.id ? skillExample : undefined;
     function stage(example = '') {
       if (!current || disabled) return;
       if (!enabled) {
-        setWorkflowContinuation({ id: item.id, example });
+        setSkillExample({ id: item.id, example });
         if (current.state === 'uninstalled') configureSkill(current);
         return;
       }
@@ -2770,7 +2503,7 @@ function VocationalView({
         blocked={pending}
         returnFocus={returnFocus}
         title={item.title}
-        description={`工作流程 · AllRice 官方 · ${item.version} · /${item.name}`}
+        description={`通用技能 · AllRice 官方 · ${item.version} · /${item.name}`}
         size="wide"
         onClose={closeSkillDetails}
         footer={
@@ -2792,7 +2525,7 @@ function VocationalView({
         <p>{item.details.whatItDoes}</p>
         {item.details.workflowSteps?.length ? (
           <>
-            <h3>流程步骤</h3>
+            <h3>执行步骤</h3>
             <ol className={css.workflowSteps}>
               {item.details.workflowSteps.map(
                 ({ text, confirmation }, index) => (
@@ -2837,7 +2570,7 @@ function VocationalView({
         )}
         {continuation && (
           <StatusNotice>
-            {enabled ? '已可以使用。' : '请先给当前员工启用这项工作流程。'}
+            {enabled ? '已可以使用。' : '请先给当前员工启用这项技能。'}
             {continuation.example && `待填入：${continuation.example}`}
           </StatusNotice>
         )}

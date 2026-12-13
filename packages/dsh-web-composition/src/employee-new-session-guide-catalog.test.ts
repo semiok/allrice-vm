@@ -1,18 +1,27 @@
-import { brandMediaRelease } from '@allrice/contracts';
+import {
+  brandMediaModule,
+  brandMediaRelease,
+  MATERIALS_SCIENCE_PACK_ID,
+} from '@allrice/contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { observeBrandMediaGrant } from './employee-brand-media';
+import { readBrandMediaBindingShelf } from './employee-brand-media-shelf';
 import {
   canShowNewSessionGuide,
   newSessionGuidePages,
   watchGuideBrandMedia,
 } from './employee-new-session-guide-catalog';
 import {
+  employeePluginDirectoryChanged,
   employeePluginGrantChanged,
   readEmployeePluginGrant,
 } from './employee-plugin-carrier-http';
 import type * as pluginDirectory from './employee-plugin-carrier-http';
 
 vi.mock('./employee-brand-media', () => ({ observeBrandMediaGrant: vi.fn() }));
+vi.mock('./employee-brand-media-shelf', () => ({
+  readBrandMediaBindingShelf: vi.fn(),
+}));
 vi.mock('./employee-plugin-carrier-http', async (load) => ({
   ...(await load<typeof pluginDirectory>()),
   readEmployeePluginGrant: vi.fn(),
@@ -51,32 +60,29 @@ it('shows the guide only before the first turn of the open native session', () =
   }
 });
 
-it('keeps the guide and derives panels from allowed capabilities in product order', () => {
-  expect(newSessionGuidePages([], false, false)).toEqual(['guide']);
-  expect(newSessionGuidePages([], true, false)).toEqual(['apps', 'guide']);
-  expect(newSessionGuidePages([], false, true)).toEqual(['apps', 'guide']);
-  expect(newSessionGuidePages([], true, true)).toEqual(['apps', 'guide']);
-  const packs = [
-    {
-      id: 'test',
-      releaseRevision: '1',
-      title: '材料包',
-      description: '',
-      open: vi.fn(),
-    },
-  ];
-  expect(newSessionGuidePages(packs, false, false)).toEqual([
-    'industry',
-    'guide',
-  ]);
-  expect(newSessionGuidePages(packs, true, true)).toEqual([
-    'industry',
-    'apps',
-    'guide',
-  ]);
-});
+const packs = [
+  {
+    id: MATERIALS_SCIENCE_PACK_ID,
+    releaseRevision: '1',
+    title: '材料包',
+    description: '',
+    open: vi.fn(),
+  },
+];
 
-it('requires a current installed grant and removes revoked or stale BrandMedia results', async () => {
+it.each([
+  { industry: [], installed: false, pages: ['guide'] },
+  { industry: packs, installed: false, pages: ['industry', 'guide'] },
+  { industry: [], installed: true, pages: ['apps', 'guide'] },
+  { industry: packs, installed: true, pages: ['industry', 'apps', 'guide'] },
+])(
+  'projects the four independent card combinations: $pages',
+  ({ industry, installed, pages }) => {
+    expect(newSessionGuidePages(industry, installed)).toEqual(pages);
+  },
+);
+
+it('uses installation for the card and the live scoped BrandMedia grant for actions', async () => {
   const scope = {
     organizationId: 'org',
     workspaceId: 'space',
@@ -92,13 +98,40 @@ it('requires a current installed grant and removes revoked or stale BrandMedia r
   const window = new EventTarget();
   vi.stubGlobal('window', window);
   vi.stubGlobal('document', new EventTarget());
-  const first = Promise.withResolvers<typeof grant>();
+  function bindings(employeeId?: string) {
+    return new Map(
+      ['employee', 'other'].map((instanceId) => [
+        instanceId,
+        {
+          descriptor: brandMediaModule,
+          binding:
+            instanceId === employeeId
+              ? {
+                  organizationId: scope.organizationId,
+                  workspaceId: scope.workspaceId,
+                  ownerId: scope.personId,
+                  instanceId,
+                  release: brandMediaRelease,
+                  revision: 1,
+                  enabledAt: '2026-12-13T12:00:00.000Z',
+                  revokedAt: null,
+                }
+              : null,
+          available: instanceId !== employeeId,
+          enabled: instanceId === employeeId,
+        },
+      ]),
+    );
+  }
+  const first = Promise.withResolvers<ReturnType<typeof bindings>>();
   const observer = Promise.withResolvers<void>();
   let revoke: (() => void) | undefined;
-  vi.mocked(readEmployeePluginGrant)
+  vi.mocked(readBrandMediaBindingShelf)
     .mockReturnValueOnce(first.promise)
-    .mockResolvedValueOnce(grant)
-    .mockResolvedValueOnce({ ...grant, employee: undefined });
+    .mockResolvedValueOnce(bindings('employee'))
+    .mockResolvedValueOnce(bindings('other'))
+    .mockResolvedValueOnce(bindings());
+  vi.mocked(readEmployeePluginGrant).mockResolvedValueOnce(grant);
   vi.mocked(observeBrandMediaGrant).mockImplementation(
     (_scope, _signal, invalidate) => {
       revoke = invalidate;
@@ -106,30 +139,41 @@ it('requires a current installed grant and removes revoked or stale BrandMedia r
     },
   );
   const controller = new AbortController();
-  const values: boolean[] = [];
-  watchGuideBrandMedia(scope, controller.signal, (value) => values.push(value));
+  const installed: boolean[] = [];
+  const allowed: boolean[] = [];
+  watchGuideBrandMedia(
+    scope,
+    'login',
+    { getIds: () => ['other'], subscribe: () => () => {} },
+    controller.signal,
+    (value) => installed.push(value),
+    (value) => allowed.push(value),
+  );
   window.dispatchEvent(
     new Event(
       employeePluginGrantChanged({ ...scope, employeeInstanceId: 'other' }),
     ),
   );
-  expect(readEmployeePluginGrant).toHaveBeenCalledTimes(1);
+  expect(readBrandMediaBindingShelf).toHaveBeenCalledTimes(1);
   window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
-  first.resolve(grant);
+  first.resolve(bindings());
   await vi.waitFor(() =>
     expect(observeBrandMediaGrant).toHaveBeenCalledTimes(1),
   );
-  expect(values).toEqual([false, false]);
+  expect(installed).toEqual([true]);
+  expect(allowed).toEqual([false, false]);
   observer.resolve();
-  await vi.waitFor(() => expect(values.at(-1)).toBe(true));
+  await vi.waitFor(() => expect(allowed.at(-1)).toBe(true));
   revoke!();
-  expect(values.at(-1)).toBe(false);
+  expect(allowed.at(-1)).toBe(false);
+  window.dispatchEvent(new Event(employeePluginDirectoryChanged));
+  await vi.waitFor(() => expect(installed).toEqual([true, true]));
+  expect(readBrandMediaBindingShelf).toHaveBeenCalledTimes(3);
+  expect(readEmployeePluginGrant).toHaveBeenCalledTimes(1);
   window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
-  await vi.waitFor(() =>
-    expect(readEmployeePluginGrant).toHaveBeenCalledTimes(3),
-  );
+  await vi.waitFor(() => expect(installed.at(-1)).toBe(false));
   expect(observeBrandMediaGrant).toHaveBeenCalledTimes(1);
   controller.abort();
   window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
-  expect(readEmployeePluginGrant).toHaveBeenCalledTimes(3);
+  expect(readBrandMediaBindingShelf).toHaveBeenCalledTimes(4);
 });

@@ -13,7 +13,6 @@ const mocks = vi.hoisted(() => ({
     managedNames: new Set<string>(),
     read: vi.fn(),
   })),
-  readDEntryWorkflowSkills: vi.fn(async () => [] as unknown[]),
   readOfficialSkillBody: vi.fn(async () => ''),
   requireCurrentWorkspaceWriteAuthority: vi.fn(async () => {}),
   requireDEntryNativeIdentity: vi.fn(),
@@ -40,7 +39,6 @@ vi.mock('@allrice/database', async (original) => {
       readPackage: mocks.personalReadPackage,
     }),
     readActiveOfficialSkills: mocks.readActiveOfficialSkills,
-    readDEntryWorkflowSkills: mocks.readDEntryWorkflowSkills,
     readOfficialSkillBody: mocks.readOfficialSkillBody,
     requireCurrentWorkspaceWriteAuthority:
       mocks.requireCurrentWorkspaceWriteAuthority,
@@ -108,7 +106,6 @@ beforeEach(() => {
   mocks.packStateSpy.mockReset();
   mocks.personalListPins.mockReset().mockResolvedValue([]);
   mocks.personalReadPackage.mockReset();
-  mocks.readDEntryWorkflowSkills.mockReset().mockResolvedValue([]);
   mocks.requireDEntryNativeIdentity.mockResolvedValue(identity);
   vm.assertCurrentBinding.mockReset().mockResolvedValue(undefined);
 });
@@ -162,7 +159,7 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
       entries: [],
     });
 
-    // 4. Colliding personal skill & workflow named "mat-ase-structures" must NOT erase enabled industry skills.
+    // 4. Colliding personal skill named "mat-ase-structures" must NOT erase enabled industry skills.
     mocks.personalListPins.mockResolvedValue([{ id: 'pin-collision' }]);
     mocks.personalReadPackage.mockResolvedValue({
       definition: {
@@ -174,16 +171,6 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
       manifest: null,
       employeeAuthored: false,
     });
-    mocks.readDEntryWorkflowSkills.mockResolvedValue([
-      {
-        name: 'mat-pymatgen-analysis',
-        description: 'Colliding workflow skill',
-        revision: 'sha256:' + 'a'.repeat(64),
-        userInvocable: true,
-        modelInvocable: true,
-        content: '# workflow colliding body',
-      },
-    ]);
     const collisionCatalog = await accountSource.read({ kind: 'list' }, signal);
     expect(collisionCatalog.kind).toBe('catalog');
     if (collisionCatalog.kind !== 'catalog') throw Error('Expected catalog');
@@ -200,7 +187,6 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
 
     // When pack is disabled, the personal skill with the same name is NOT blocked.
     mocks.packState = { enabled: false };
-    mocks.readDEntryWorkflowSkills.mockResolvedValue([]);
     const disabledWithPersonal = await accountSource.read(
       { kind: 'list' },
       signal,

@@ -1,4 +1,4 @@
-import { assertOrdinarySkillSceneName } from './personal-scene-names.ts';
+import { assertNoOfficialSkillNameConflict } from './personal-scene-names.ts';
 import type { PersonalSkillWriteAuthority } from './personal-skill-browser.ts';
 import { randomUUID } from 'node:crypto';
 import {
@@ -720,7 +720,7 @@ export async function installPersonalSkillFromChat(
         )
       )
         throw new PersonalSkillError('name_conflict');
-      await assertOrdinarySkillSceneName(
+      await assertNoOfficialSkillNameConflict(
         tx,
         scope,
         instance.id,
@@ -925,7 +925,12 @@ async function manageSkillBinding(
           if (base.nativeSkills.some(({ name }) => name === row.name))
             throw new PersonalSkillError('name_conflict');
         }
-        await assertOrdinarySkillSceneName(tx, context, instance.id, row.name);
+        await assertNoOfficialSkillNameConflict(
+          tx,
+          context,
+          instance.id,
+          row.name,
+        );
         await assertBindingCapacity(tx, instance.id, !!binding?.enabled);
       }
       if (!binding)

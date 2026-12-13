@@ -7,7 +7,6 @@ import {
   createBuiltinSkillSourcesPort,
   createPostgresPersonalSkillPackageSource,
   getDatabase,
-  readDEntryWorkflowSkills,
   readActiveOfficialSkills,
   readEmployeeMaterialsSciencePackState,
   readOfficialSkillBody,
@@ -18,7 +17,6 @@ import {
   withQueuedDatabaseRead,
 } from '@allrice/database';
 import {
-  PRINCIPAL_SKILL_FRAME_MAX_BYTES,
   type DEntryScopeIssue,
   type PrincipalSkillRead,
   type PrincipalSkillResult,
@@ -271,28 +269,6 @@ export function nativeWebSkillSource(
         ...definition.invocation,
         content: definition.content,
       });
-    }
-    const workflows = await readDEntryWorkflowSkills(
-      context,
-      identity.employeeInstanceId,
-      signal,
-    );
-    // Keep catalog and exact body readers on the same bounded selection. A
-    // large optional Workflow must never hide an existing, unrelated Skill.
-    const encodedSize = (entry: Skill) =>
-      Buffer.byteLength(JSON.stringify({ ...entry, content: undefined })) + 1;
-    let bytes =
-      Buffer.byteLength('{"kind":"catalog","entries":[]}') +
-      found.reduce((total, entry) => total + encodedSize(entry), 0);
-    for (const workflow of workflows) {
-      if (
-        industryNames.has(workflow.name) ||
-        (!workflow.userInvocable && !workflow.modelInvocable)
-      )
-        continue;
-      bytes += encodedSize(workflow);
-      if (bytes > PRINCIPAL_SKILL_FRAME_MAX_BYTES) break;
-      found.push(workflow);
     }
     const counts = new Map<string, number>();
     for (const entry of found)

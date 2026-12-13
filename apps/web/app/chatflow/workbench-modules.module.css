@@ -45,10 +45,6 @@
 .materials {
   color: light-dark(#b64e73, #e48aa7);
 }
-.workflow,
-.iconButton.workflow {
-  color: light-dark(#249552, #69cf8b);
-}
 .schedule {
   color: light-dark(#579494, #8cc9c9);
 }
@@ -154,9 +150,6 @@
 }
 .tile.files {
   background: light-dark(#fff0cb, #b688272b);
-}
-.tile.workflow {
-  background: light-dark(#e5f6eb, #3cae622b);
 }
 .chevron {
   display: flex;

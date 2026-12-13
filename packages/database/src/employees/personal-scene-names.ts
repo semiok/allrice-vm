@@ -78,22 +78,17 @@ export async function readEnabledPersonalSkillNames(
       ))`;
 }
 
-export async function assertOrdinarySkillSceneName(
+export async function assertNoOfficialSkillNameConflict(
   sql: ContentSql,
   context: ContentIdentity,
   instanceId: string,
   name: string,
 ) {
   if (
-    (await readPersonalSceneNames(sql, context, instanceId)).some(
-      (scene) => scene.name === name,
-    ) ||
-    ((await activeOfficialSkillNames(sql, context, instanceId)).includes(
-      name,
-    ) &&
-      !(await readEnabledPersonalSkillNames(sql, context, instanceId)).some(
-        (skill) => skill.name === name,
-      ))
+    (await activeOfficialSkillNames(sql, context, instanceId)).includes(name) &&
+    !(await readEnabledPersonalSkillNames(sql, context, instanceId)).some(
+      (skill) => skill.name === name,
+    )
   )
     throw new PersonalSkillError('name_conflict');
 }
@@ -115,32 +110,31 @@ export async function assertPersonalSceneNames(
       throw new EmployeeContentError('version_conflict');
   }
   await assertPersonalSceneNamespace(tx, context, instance, names, {
-    includeOfficial: true,
+    forWrite: true,
   });
 }
 
-/** Current catalogs can change after an author saves. Check the native names
- * again at discovery/load rather than letting DSH silently choose a winner.
- * The caller supplies only currently authorized scenes; exact historical reads
- * retain their content address and do not re-enter today's command namespace. */
+/** Retained catalogs keep their original scene and platform name checks.
+ * Only a new or restored revision competes with ordinary skills on write. */
 export async function assertPersonalSceneNamespace(
   tx: ContentSql,
   context: ContentIdentity,
   instance: EmployeeInstance,
   names: readonly { sceneId: string; name: string }[],
-  { includeOfficial = false } = {},
+  { forWrite = false } = {},
 ) {
   if (!names.length) return;
   const base = await readCurrentEmployeeBaseSkills(tx, instance);
-  const ordinary = await readEnabledPersonalSkillNames(
-    tx,
-    context,
-    instance.id,
-  );
   const occupied = new Map<string, string | null>(
-    [...base.nativeSkills, ...ordinary].map((skill) => [skill.name, null]),
+    base.nativeSkills.map((skill) => [skill.name, null]),
   );
-  if (includeOfficial) {
+  if (forWrite) {
+    const ordinary = await readEnabledPersonalSkillNames(
+      tx,
+      context,
+      instance.id,
+    );
+    for (const { name } of ordinary) occupied.set(name, null);
     const official = await activeOfficialSkillNames(tx, context, instance.id);
     const retained = await readPersonalSceneNames(tx, context, instance.id);
     for (const name of official) {

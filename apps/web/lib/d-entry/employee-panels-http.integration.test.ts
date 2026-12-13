@@ -30,7 +30,6 @@ import {
   employeeSkillAuthorRef,
   EmployeeAuthoredSkillConfirmResultSchema,
   OfficialSkillViewSchema,
-  PersonalSceneSkillSchema,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
   makeObjectKey,
@@ -50,7 +49,6 @@ import {
   requireDEntryNativeIdentity,
   requireEmployeePanelsAccess,
   runtimePolicyDigest,
-  savePersonalSceneSkill,
   stageEmployeeAuthoredSkill,
   updateDEntryReleasePolicy,
   type BuiltinModuleId,
@@ -60,8 +58,6 @@ import {
   POST as addCapabilityModule,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/modules/route';
 import { GET as readCapabilityBrandMedia } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/brand-media/route';
-import { GET as readCapabilityWorkflows } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/route';
-import { PATCH as activateWorkflow } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/capabilities/workflows/[sceneId]/route';
 import { GET as readCapabilityScenes } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/scene-skills/route';
 import { GET as readEmployeeSkills } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/route';
 import {
@@ -105,7 +101,6 @@ import {
   employeeManifestChecksum,
 } from '../../../../packages/database/src/employees/employee-config.ts';
 import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
-import { sceneSkillFixture } from '../../../../packages/database/src/employees/employee-scene-skills.fixture.ts';
 import {
   claimReferenceProcessing,
   finishReferenceProcessing,
@@ -235,12 +230,11 @@ suite(
       'GET deliverables/:objectId/download': 'downloadDeliverable',
       'GET write-receipts/:requestId': 'readWriteReceipt',
     };
-    const readShelf: Record<string, typeof readCapabilityWorkflows> = {
+    const readShelf: Record<string, typeof readCapabilityScenes> = {
       'GET skills': readEmployeeSkills,
       'GET vocational-skills': readVocationalSkills,
       'HEAD vocational-skills': readVocationalSkills,
       'POST vocational-skills': changeVocationalSkill,
-      'GET capabilities/workflows': readCapabilityWorkflows,
       'GET scene-skills': readCapabilityScenes,
       'GET team-task-plugin': readTeamTaskPlugin,
       'POST team-task-plugin': changeTeamTaskPlugin,
@@ -629,14 +623,14 @@ suite(
       return id;
     }
 
-    it('measures the real skill, workflow and plugin panel reads and writes', async () => {
+    it('measures the real skill and plugin panel reads and writes', async () => {
       const owner = await person();
       await release(owner);
       const instance = await createEmployeeInstance(owner.context, {
         workspaceId: owner.selection.workspaceId,
         expectedOwnerId: owner.context.actor.id,
         requestId: randomUUID(),
-        profile: { name: '职业技能与流程验收' },
+        profile: { name: '职业技能验收' },
       });
       const { workspaceId, id: panelEmployeeInstanceId } = instance;
       const thread = await createChatSession(
@@ -644,47 +638,9 @@ suite(
         { workspaceId, employeeInstanceId: panelEmployeeInstanceId },
         { executionGeneration: '4.0' },
       );
-      const sceneId = randomUUID();
-      const payload = sceneSkillFixture();
-      const saved = await savePersonalSceneSkill(
-        owner.context,
-        panelEmployeeInstanceId,
-        {
-          workspaceId,
-          requestId: randomUUID(),
-          expectedRevision: 0,
-          expectedContentRef: null,
-          scene: { id: sceneId, name: '归档复核', appliesWhen: '有归档待复核' },
-          procedure: { kind: 'procedure', title: '复核步骤', ...payload },
-          references: [],
-          changeSummary: '读取和变更计数基线',
-        },
-        f.db,
-      );
-      const siblingId = randomUUID();
-      await savePersonalSceneSkill(
-        owner.context,
-        panelEmployeeInstanceId,
-        {
-          workspaceId,
-          requestId: randomUUID(),
-          expectedRevision: saved.revision,
-          expectedContentRef: null,
-          scene: {
-            id: siblingId,
-            name: '第二条流程',
-            appliesWhen: '校验精确读',
-          },
-          procedure: { kind: 'procedure', title: '第二条流程步骤', ...payload },
-          references: [],
-          changeSummary: '验证详情查询不会读取其他工作流包',
-        },
-        f.db,
-      );
       const params = Promise.resolve({
         panelEmployeeInstanceId,
         id: panelEmployeeInstanceId,
-        sceneId,
       });
       const headers = {
         origin: base,
@@ -753,8 +709,6 @@ suite(
           const maxQueries: Record<string, number> = {
             'general-skills': 32,
             'vocational-skills': 40,
-            'workflow-detail': 60,
-            'workflow-shelf': 90,
             'team-task-read': 28,
             'subagent-read': 31,
             'brand-media-shelf': 8,
@@ -769,9 +723,6 @@ suite(
           expect(metrics.loginReads, label).toBeLessThanOrEqual(
             managedWrite ? 3 : 2,
           );
-          if (label === 'workflow-detail')
-            expect(metrics.packageVerify).toBe(1);
-          if (label === 'workflow-shelf') expect(metrics.packageVerify).toBe(2);
           if (label === 'vocational-skills') {
             expect(metrics.assetOpens).toBe(2);
             expect(metrics.packageVerify).toBe(0);
@@ -993,83 +944,6 @@ suite(
       } finally {
         await f.db`delete from allrice_settings where id=${cutover!.id}`;
       }
-      expect(
-        await measure(
-          'workflow-shelf',
-          panel + '/scene-skills?shelf=1',
-          readCapabilityScenes,
-        ),
-      ).toMatchObject({
-        source: 'personal',
-        skills: expect.arrayContaining(
-          [{ sceneId }, { sceneId: siblingId }].map((entry) =>
-            expect.objectContaining(entry),
-          ),
-        ),
-      });
-      const detail = PersonalSceneSkillSchema.parse(
-        await measure(
-          'workflow-detail',
-          panel + '/capabilities/workflows?sceneId=' + sceneId,
-          readCapabilityWorkflows,
-        ),
-      );
-      expect(detail).toMatchObject({ sceneId, content: payload.body });
-      let proofs = 0;
-      const expiredDetail = await expirePortalDuring(
-        panel + '/capabilities/workflows?sceneId=' + sceneId,
-        readCapabilityWorkflows,
-        (sql) => /with layers as/.test(sql) && ++proofs === 2,
-      );
-      expect(expiredDetail).not.toContain(payload.body);
-      const workflowPath = panel + '/capabilities/workflows/' + sceneId;
-      const detailPath = panel + '/capabilities/workflows?sceneId=' + sceneId;
-      const loggedOutDetail = await readDuringConcurrentChange(
-        detailPath,
-        readCapabilityWorkflows,
-        2,
-        revokeLogin,
-      );
-      expect(loggedOutDetail.status).toBe(401);
-      expect(await loggedOutDetail.json()).not.toHaveProperty('content');
-      try {
-        const archivedDetail = await readDuringConcurrentChange(
-          detailPath,
-          readCapabilityWorkflows,
-          2,
-          () => f.db`update allrice_chat_sessions
-            set archived_at=clock_timestamp() where id=${thread.id}`,
-        );
-        expect([403, 404]).toContain(archivedDetail.status);
-        expect(await archivedDetail.json()).not.toHaveProperty('content');
-      } finally {
-        await f.db`update allrice_chat_sessions set archived_at=null
-          where id=${thread.id}`;
-      }
-      const disableWorkflow = post(
-        {
-          workspaceId,
-          requestId: randomUUID(),
-          expectedRevision: detail.revision,
-          expectedContentRef: detail.contentRef,
-          enabled: false,
-        },
-        'PATCH',
-      );
-      await expirePortalDuring(
-        workflowPath,
-        activateWorkflow,
-        (sql) => /insert into allrice_employee_content_requests/i.test(sql),
-        disableWorkflow,
-      );
-      expect(
-        await measure(
-          'workflow-disable',
-          workflowPath,
-          activateWorkflow,
-          disableWorkflow,
-        ),
-      ).toMatchObject({ sceneId, enabled: false });
       for (const [plugin, read, change] of [
         ['team-task', readTeamTaskPlugin, changeTeamTaskPlugin],
         ['subagent', readSubagentPlugin, changeSubagentPlugin],
@@ -1230,7 +1104,7 @@ suite(
       expect(await withdrawnWorkspace.json()).not.toHaveProperty('bindings');
     });
 
-    it('serves the workflow snapshot only to its current Cookie, employee and 4.0 thread', async () => {
+    it('serves the retained scene catalog only to its current Cookie, employee and 4.0 thread', async () => {
       const owner = await person();
       const outsider = await person();
       await release(owner, outsider);
@@ -1245,7 +1119,7 @@ suite(
         caller.options.fetch(
           '/api/v1/d-entry/panels/' +
             owner.selection.employeeInstanceId +
-            '/capabilities/workflows?' +
+            '/scene-skills?' +
             new URLSearchParams({
               workspaceId: owner.selection.workspaceId,
               threadId,
@@ -1261,8 +1135,9 @@ suite(
       expect(current.status).toBe(200);
       expect(current.headers.get('cache-control')).toBe('private, no-store');
       expect(await current.json()).toMatchObject({
-        instance: { id: owner.selection.employeeInstanceId },
-        catalog: { instanceId: owner.selection.employeeInstanceId, skills: [] },
+        source: 'published',
+        instanceId: owner.selection.employeeInstanceId,
+        skills: [],
       });
       expect(
         (await read(owner, thread.id, outsider.context.sessionId)).status,
@@ -1277,112 +1152,6 @@ suite(
       expect(await withdrawn.json()).not.toHaveProperty('catalog');
     });
 
-    it('projects one real shelf catalog and rejects a source withdrawn after the workflow body snapshot', async () => {
-      const owner = await person();
-      await release(owner);
-      const instance = await createEmployeeInstance(owner.context, {
-        workspaceId: owner.selection.workspaceId,
-        expectedOwnerId: owner.context.actor.id,
-        requestId: randomUUID(),
-        profile: { name: '流程授权核对' },
-      });
-      const thread = await createChatSession(
-        owner.context,
-        {
-          workspaceId: instance.workspaceId,
-          employeeInstanceId: instance.id,
-        },
-        { executionGeneration: '4.0' },
-      );
-      const sceneId = randomUUID();
-      const payload = sceneSkillFixture();
-      await savePersonalSceneSkill(
-        owner.context,
-        instance.id,
-        {
-          workspaceId: instance.workspaceId,
-          requestId: randomUUID(),
-          expectedRevision: 0,
-          expectedContentRef: null,
-          scene: { id: sceneId, name: '复核归档', appliesWhen: '有归档待复核' },
-          procedure: { kind: 'procedure', title: '核对方法', ...payload },
-          references: [],
-          changeSummary: '流程读边界验收',
-        },
-        f.db,
-      );
-      const path = `/api/v1/d-entry/panels/${instance.id}/`;
-      const read = (suffix: string) =>
-        owner.options.fetch(
-          path +
-            suffix +
-            `&workspaceId=${instance.workspaceId}&threadId=${thread.id}`,
-          {
-            headers: {
-              'x-allrice-expected-viewer-id': owner.context.actor.id,
-              'x-allrice-expected-session-id': owner.context.sessionId,
-            },
-          },
-        );
-      const queries: string[] = [];
-      const debug = f.db.options.debug;
-      f.db.options.debug = (_connection, sql) => queries.push(sql);
-      try {
-        const summary = await read('scene-skills?shelf=1');
-        expect(summary.status).toBe(200);
-        expect(await summary.json()).toMatchObject({
-          source: 'personal',
-          skills: [{ sceneId, name: '复核归档' }],
-        });
-        expect(
-          queries.filter((sql) =>
-            /select content,digest from allrice_company_asset_revisions/.test(
-              sql,
-            ),
-          ),
-        ).toHaveLength(1);
-        expect(
-          queries.some((sql) =>
-            /\bfor (share|update|no key update)\b/i.test(sql),
-          ),
-        ).toBe(false);
-        console.info(
-          'VOCATIONAL_WORKFLOW_SHELF_READ',
-          JSON.stringify({
-            queries: queries.length,
-            packageVerificationQueries: 1,
-            explicitRowLocks: 0,
-          }),
-        );
-      } finally {
-        f.db.options.debug = debug;
-      }
-      const current = await read(`capabilities/workflows?sceneId=${sceneId}`);
-      expect(current.status).toBe(200);
-      const body = PersonalSceneSkillSchema.parse(await current.json());
-      expect(body.content).toBe(payload.body);
-      const procedure = body.sources.find(
-        ({ reference }) => reference.sourceKind === 'procedure',
-      );
-      if (!procedure) throw new Error('Missing the workflow procedure');
-      const cookie = cookieBridge.read;
-      let reads = 0;
-      cookieBridge.read = async () => {
-        const original = await cookie();
-        if (++reads === 2)
-          await f.db`update allrice_company_assets set state='withdrawn', revision=revision+1
-            where id=${procedure.reference.contentId}`;
-        return original;
-      };
-      try {
-        const denied = await read(`capabilities/workflows?sceneId=${sceneId}`);
-        expect(reads).toBe(3);
-        expect(denied.status).toBe(403);
-        expect(await denied.json()).not.toHaveProperty('content');
-      } finally {
-        cookieBridge.read = cookie;
-      }
-    });
     const signal = () => new AbortController().signal;
     async function bindDirectoryThread(
       p: Awaited<ReturnType<typeof person>>,
@@ -1611,14 +1380,11 @@ suite(
         const debug = f.db.options.debug;
         f.db.options.debug = (_connection, sql) => queries.push(sql);
         try {
-          const [catalogRead, workflowRead] = await Promise.all([
+          const [catalogRead] = await Promise.all([
             replyFor('GET', '/vocational-skills'),
-            replyFor('GET', '/scene-skills'),
             open(),
           ]);
-          expect([catalogRead.status(), workflowRead.status()]).toEqual([
-            200, 200,
-          ]);
+          expect(catalogRead.status()).toBe(200);
         } finally {
           f.db.options.debug = debug;
         }
@@ -1644,14 +1410,16 @@ suite(
           }),
         );
         expect(counts('GET', 'vocational-skills')).toBe(1);
-        expect(counts('GET', 'scene-skills')).toBe(1);
+        expect(counts('GET', 'scene-skills')).toBe(0);
         expect(counts('GET', 'skills')).toBe(0);
         expect(counts('HEAD', 'vocational-skills')).toBe(0);
         expect(inventoryReads).toBe(1);
         expect(exactVersionReads).toBe(0);
 
         const beforeTabs = requests.length;
-        await sections.getByRole('tab', { name: /^工作流程/ }).click();
+        expect(
+          await sections.getByRole('tab', { name: /^工作流程/ }).count(),
+        ).toBe(0);
         await sections.getByRole('tab', { name: /^通用技能/ }).click();
         await filter.getByRole('tab', { name: /^已安装/ }).click();
         await filter.getByRole('tab', { name: /^我的添加/ }).click();

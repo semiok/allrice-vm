@@ -1,31 +1,17 @@
 import type { ComponentProps } from 'react';
 import type { WorkbenchDeliverable } from '@allrice/contracts';
-import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import type { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import type { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
-import type { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 
 import type { ReferencePublicationScope } from '../../../apps/web/app/chatflow/reference-publication-dialog';
 
 type Materials = ComponentProps<typeof EnterpriseMaterialsPanel>;
 type Files = ComponentProps<typeof WorkbenchFilesPanel>;
-type Capabilities = ComponentProps<typeof EmployeeCapabilitiesPanel>;
 
 /** Existing server-authorized selection/revision; never a filesystem path. */
 export type EmployeePanelsReference =
   Parameters<Materials['onUse']>[0] | Parameters<Files['onUse']>[0];
-
-export interface EmployeePanelsActions {
-  /** Resolver belongs to the authenticated capability owner. It must return
-   * an actual native main registration, not a URL or management fallback. */
-  openMain(
-    resolve: (
-      signal: AbortSignal,
-    ) => MainPanelId | null | Promise<MainPanelId | null>,
-  ): Promise<void>;
-  readonly signal: AbortSignal;
-}
 
 /** UI props only. Business schemas, requests, permissions and writes retain
  * their original owners. The capability owner composes the real sections. */
@@ -52,11 +38,6 @@ export interface EmployeePanelsSnapshot {
     readonly initialDeliverableDenialRevision?: number;
     close(): void;
   };
-  /** Pure props composition. Existing controllers/providers remain in the
-   * authenticated owner; do not create hooks or a second catalog here. */
-  readonly workflow?: (
-    actions: EmployeePanelsActions,
-  ) => Omit<Capabilities, 'active'>;
 }
 
 export interface EmployeePanelsPort {

@@ -1,6 +1,6 @@
 import css from './employee-new-session-guide.module.css';
 
-// The seven illustrations trace the geometry of the approved secondary art.
+// These illustrations reuse the approved secondary art.
 
 function DeliveryDrawing() {
   return (
@@ -387,6 +387,7 @@ const drawings = {
   schedules: ScheduleDrawing,
   brand: BrandDrawing,
   team: TeamDrawing,
+  subagent: SkillsDrawing,
 };
 
 export function NewSessionGuideDetailArt({

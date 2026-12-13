@@ -4,8 +4,7 @@ import {
   PersonalSceneFilePanel,
   type PersonalSceneFileWriteStore,
 } from '../app/chatflow/personal-scene-files';
-import { EmployeeDetailsDialog } from '../app/chatflow/employee-details-dialog';
-import { employeeDetailsFixture } from './employee-details-fixture';
+import { EmployeeDetailsModal } from '../app/chatflow/employee-details-modal';
 import '../app/dsh-upstream/design-platform.css';
 import '../app/dsh-upstream/base.css';
 import '../../../packages/ui/src/tokens.css';
@@ -23,6 +22,15 @@ function Page() {
     : other
       ? 'viewer-B'
       : 'viewer-A';
+  const history = (
+    <PersonalSceneFilePanel
+      scopeId={scopeId}
+      instanceId={id(other ? 2 : 1)}
+      workspaceId={id(10)}
+      headers={{}}
+      writes={writes.current}
+    />
+  );
   return (
     <main
       style={{
@@ -45,24 +53,21 @@ function Page() {
           <button type="button" onClick={() => setDetailsOpen(true)}>
             打开员工详情
           </button>
-          <EmployeeDetailsDialog
-            open={detailsOpen}
-            scopeId={scopeId}
-            instanceId={id(other ? 2 : 1)}
-            employeeId={employeeDetailsFixture().content.employeeId}
-            workspaceId={id(10)}
-            headers={{}}
-            onClose={() => setDetailsOpen(false)}
-          />
+          {detailsOpen && (
+            <EmployeeDetailsModal
+              ariaLabel="历史修改记录"
+              title="历史修改记录"
+              closeDisabled={false}
+              focusEditor={false}
+              size="wide"
+              onClose={() => setDetailsOpen(false)}
+            >
+              {history}
+            </EmployeeDetailsModal>
+          )}
         </>
       ) : (
-        <PersonalSceneFilePanel
-          scopeId={scopeId}
-          instanceId={id(other ? 2 : 1)}
-          workspaceId={id(10)}
-          headers={{}}
-          writes={writes.current}
-        />
+        history
       )}
     </main>
   );

@@ -25,14 +25,12 @@ import {
 
 import {
   ConversationRuntimeError,
-  DataAccessError,
   workbenchEnabled,
   getDatabase,
   readWorkAutomation,
   acquireConversationRuntime,
   admitModelExecution,
   assertProviderAvailable,
-  assertEmployeeChatHumanSource,
   appendJobEvent,
   createTaskProgressRuntime,
   completeRouteDecision,
@@ -55,8 +53,6 @@ import {
   assertEmployeeContentContext,
   assertNativeRunAuthority,
   loadEmployeeRuntimeScene,
-  loadPersonalRuntimeSceneSkill,
-  listPersonalRuntimeSceneSkills,
   loadEmployeeRuntimeReferenceContext,
   executeEmployeeReferenceTool,
   readEmployeeReferenceCitations,
@@ -441,21 +437,6 @@ export async function executeEmployeeRun({
       },
     };
   }
-  const personalSceneRead = async <T>(read: () => Promise<T>): Promise<T> => {
-    try {
-      return await read();
-    } catch (error) {
-      if (
-        error instanceof EmployeeRuntimeContentError ||
-        (error instanceof DataAccessError &&
-          (error.code === 'not_found' || error.code === 'authorization_denied'))
-      ) {
-        const unavailable = new EmployeeRuntimeContentError();
-        throw new HandlerError(unavailable.code, unavailable.message, false);
-      }
-      throw error;
-    }
-  };
   const hasBrandMediaGrant =
     resolved.executionSnapshot?.schemaVersion === 2 &&
     !!resolved.executionSnapshot.modules?.some(
@@ -468,33 +449,6 @@ export async function executeEmployeeRun({
         ...(hasBrandMediaGrant ? { brandMedia: true as const } : {}),
         nativeContextKey: contentRuntime.nativeContextKey,
         scenes: contentRuntime.scenes,
-        ...(contentRuntime.snapshot.personalScenes
-          ? {
-              personalScenes: {
-                list: () =>
-                  personalSceneRead(() =>
-                    listPersonalRuntimeSceneSkills(
-                      contentScope,
-                      contentRuntime!.generationId,
-                      workflowLease,
-                    ),
-                  ),
-                load: async (sceneId: string) => {
-                  const loaded = await personalSceneRead(() =>
-                    loadPersonalRuntimeSceneSkill(
-                      contentScope,
-                      contentRuntime!.generationId,
-                      { sceneId },
-                      workflowLease,
-                    ),
-                  );
-                  if (!('skill' in loaded))
-                    throw new EmployeeRuntimeContentError();
-                  return loaded.skill;
-                },
-              },
-            }
-          : {}),
         loadScene: async (selection: {
           sceneId: string;
           sceneDigest: string;
@@ -708,7 +662,6 @@ export async function executeEmployeeRun({
     resolved,
     commonContent: contentRuntime?.sources,
     hasContentScenes: !!contentRuntime?.scenes.length,
-    personalScenes: contentRuntime?.snapshot.personalScenes,
     companyMaterials: companyInputBindings,
     workAutomation: workAutomation.settings,
   };
@@ -1558,29 +1511,6 @@ export async function executeEmployeeRun({
           });
       },
     });
-    let personalScenePromptSource;
-    if (contentRuntime?.snapshot.personalScenes) {
-      let humanText: string | undefined;
-      try {
-        await assertEmployeeChatHumanSource({
-          context: execution.context,
-          userMessageId,
-        });
-        humanText = resolved.currentUserRequest;
-      } catch (error) {
-        // Internal producers persist role=user too. Keep their input as
-        // context, with all existing execution/read gates still in force.
-        if (
-          !(error instanceof DataAccessError) ||
-          error.code !== 'authorization_denied'
-        )
-          throw error;
-      }
-      personalScenePromptSource = {
-        kernelUserRequest: routedKernel.userRequest,
-        humanText,
-      };
-    }
     const nativeFileRead =
       tools.some((tool) => tool.name === 'workspace.file.read') &&
       (await admitsRootNativeFileRead({
@@ -1721,7 +1651,6 @@ export async function executeEmployeeRun({
           : {}),
         kernel: routedKernel,
         currentUserRequest: resolved.currentUserRequest,
-        personalScenePromptSource,
         nativeSkills:
           repairTask || repositoryReviewTask ? [] : resolved.nativeSkills,
         baseSkillCatalog:
@@ -1822,25 +1751,6 @@ export async function executeEmployeeRun({
                                       }
                                     : undefined,
                                 ),
-                            }
-                          : {}),
-                        ...(contentRuntime?.snapshot.personalScenes
-                          ? {
-                              readPersonalSceneResource: async (
-                                contentRef: string,
-                                path: string,
-                              ) => {
-                                const loaded =
-                                  await loadPersonalRuntimeSceneSkill(
-                                    contentScope,
-                                    contentRuntime!.generationId,
-                                    { contentRef, resourcePath: path },
-                                    workflowLease,
-                                  );
-                                if (!('resource' in loaded))
-                                  throw new EmployeeRuntimeContentError();
-                                return loaded.resource;
-                              },
                             }
                           : {}),
                         localMcp: executionSnapshot.localMcp,

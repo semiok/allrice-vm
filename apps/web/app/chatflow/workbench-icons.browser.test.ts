@@ -44,17 +44,13 @@ const summary: NativeSubagentSummary = {
   ],
 };
 
-suite('workbench icon scale and workflow identity', () => {
+suite('workbench icon scale and supported modules', () => {
   let browser: Browser, server: Server, origin: string;
   it('names only current desktop dock modules in an empty pane', async () => {
     const { desktopEmptyPane, moduleLabels } =
       await import('./workbench-modules');
-    expect(Object.keys(moduleLabels)).toEqual([
-      'files',
-      'materials',
-      'workflow',
-    ]);
-    expect(desktopEmptyPane).toBe('打开交付成果、企业资料或能力');
+    expect(Object.keys(moduleLabels)).toEqual(['files', 'materials']);
+    expect(desktopEmptyPane).toBe('打开交付成果或企业资料');
   });
   const feed = new NativeSubagentFixtureFeed();
   beforeAll(async () => {
@@ -251,7 +247,7 @@ suite('workbench icon scale and workflow identity', () => {
         expect.soft(await focusState(agents)).toMatchObject({ ring: false });
         await page.getByRole('heading', { level: 1 }).click();
         const entries = page.getByLabel('工作台入口');
-        for (const name of ['交付成果，33 项新增', '企业资料', '能力']) {
+        for (const name of ['交付成果，33 项新增', '企业资料']) {
           const button = entries.getByRole('button', { name, exact: true });
           await button.click();
           await page.keyboard.press('Tab');
@@ -325,7 +321,7 @@ suite('workbench icon scale and workflow identity', () => {
 
   for (const width of [1440, 390])
     for (const theme of ['light', 'dark'] as const)
-      it(`“图标一样大，工作流改绿色路线”：${width}px ${theme}`, async () => {
+      it(`工作台与子智能体图标尺寸：${width}px ${theme}`, async () => {
         const page = await browser.newPage({
           viewport: { width, height: 900 },
           reducedMotion: 'reduce',
@@ -341,7 +337,6 @@ suite('workbench icon scale and workflow identity', () => {
             agents,
             entries.getByRole('button', { name: '交付成果，33 项新增' }),
             entries.getByRole('button', { name: '企业资料' }),
-            entries.getByRole('button', { name: '能力', exact: true }),
           ];
           const measured = [];
           for (const button of buttons) {
@@ -358,30 +353,22 @@ suite('workbench icon scale and workflow identity', () => {
           expect(
             Math.max(measured[0]!.width, measured[0]!.height),
           ).toBeLessThanOrEqual(largestPeer);
-          for (const size of [measured[0]!, measured[3]!]) {
+          for (const size of [measured[0]!]) {
             expect(Math.min(size.width, size.height)).toBeGreaterThanOrEqual(
               15,
             );
             expect(Math.max(size.width, size.height)).toBeLessThanOrEqual(20);
           }
-          const green =
-            theme === 'light' ? 'rgb(36, 149, 82)' : 'rgb(105, 207, 139)';
-          expect(
-            await buttons[3]!
-              .locator('svg')
-              .evaluate((node) => getComputedStyle(node).color),
-          ).toBe(green);
           const guide = page.getByLabel('图标工作台');
-          const workflowCard = guide.getByRole('button', { name: /能力/ });
           expect(
-            (await workflowCard.locator('svg').first().boundingBox())!.width,
+            await guide.getByRole('button', { name: /能力/ }).count(),
+          ).toBe(0);
+          const materialsCard = guide.getByRole('button', {
+            name: /^企业资料/,
+          });
+          expect(
+            (await materialsCard.locator('svg').first().boundingBox())!.width,
           ).toBe(27);
-          expect(
-            await workflowCard
-              .locator('svg')
-              .first()
-              .evaluate((node) => getComputedStyle(node).color),
-          ).toBe(green);
           await agents.click();
           await page.getByRole('treeitem', { name: '核对数据摘要' }).waitFor();
           expect(await agents.getAttribute('aria-expanded')).toBe('true');
@@ -391,18 +378,18 @@ suite('workbench icon scale and workflow identity', () => {
               .count(),
           ).toBe(0);
           await page.keyboard.press('Escape');
-          await buttons[3]!.click();
+          await buttons[2]!.click();
           expect(await page.getByLabel('当前工作台模块').innerText()).toBe(
-            '能力',
+            '企业资料',
           );
-          expect(await buttons[3]!.getAttribute('aria-pressed')).toBe('true');
+          expect(await buttons[2]!.getAttribute('aria-pressed')).toBe('true');
           await buttons[1]!.click();
           expect(await page.getByLabel('当前工作台模块').innerText()).toBe(
             '交付成果',
           );
-          await workflowCard.click();
+          await materialsCard.click();
           expect(await page.getByLabel('当前工作台模块').innerText()).toBe(
-            '能力',
+            '企业资料',
           );
           const directory = join(tmpdir(), 'allrice-met214-icons');
           mkdirSync(directory, { recursive: true });
@@ -411,15 +398,10 @@ suite('workbench icon scale and workflow identity', () => {
           });
           writeFileSync(
             join(directory, `${width}-${theme}.json`),
-            JSON.stringify({ measured, green }),
+            JSON.stringify({ measured }),
           );
           console.info(
-            `${width}px ${theme}: ${JSON.stringify(measured)}; workflow ${green}; evidence ${directory}`,
-          );
-          await page.goto(`${origin}/?icons&no-workflow&theme=${theme}`);
-          await page.getByLabel('图标工作台').waitFor();
-          expect(await page.getByRole('button', { name: /能力/ }).count()).toBe(
-            0,
+            `${width}px ${theme}: ${JSON.stringify(measured)}; evidence ${directory}`,
           );
         } finally {
           await page.close();

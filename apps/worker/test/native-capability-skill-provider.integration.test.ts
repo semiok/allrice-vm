@@ -16,7 +16,6 @@ import {
   requireDEntryNativeIdentity,
   closeDEntryAuthorityFeeds,
   runtimePolicyDigest,
-  setPersonalSceneActivation,
 } from '@allrice/database';
 import { createFileArchive } from '@allrice/file-archives';
 import { Context } from '@deepseek-ai/cordis';
@@ -456,7 +455,7 @@ suite(
           undefined,
           true,
         );
-        const { receipt: imported } = await confirmPersonalSceneSource(
+        await confirmPersonalSceneSource(
           context,
           identity.employeeInstanceId,
           {
@@ -505,6 +504,12 @@ suite(
             value: {
               skills: expect.arrayContaining([
                 expect.objectContaining({ name: visible.name }),
+              ]),
+            },
+          });
+          expect(await list()).toMatchObject({
+            value: {
+              skills: expect.not.arrayContaining([
                 expect.objectContaining({ name: workflowName }),
               ]),
             },
@@ -514,35 +519,6 @@ suite(
             changes.emit('changed'),
           );
           close.push(async () => off?.());
-          const workflowChange = once(changes, 'changed', { signal });
-          await setPersonalSceneActivation(
-            context,
-            identity.employeeInstanceId,
-            imported.sceneId,
-            {
-              workspaceId: identity.workspaceId,
-              requestId: randomUUID(),
-              enabled: false,
-              expectedRevision: imported.revision,
-              expectedContentRef: imported.contentRef,
-            },
-            async (candidate, tx) => {
-              await requireEmployeePanelsAccess(
-                candidate,
-                {
-                  workspaceId: identity.workspaceId,
-                  employeeInstanceId: identity.employeeInstanceId,
-                },
-                tx,
-              );
-            },
-          );
-          await workflowChange;
-          expect(await list()).toMatchObject({
-            value: {
-              skills: [expect.objectContaining({ name: visible.name })],
-            },
-          });
           const changed = once(changes, 'changed', { signal });
           await f.db`update allrice_personal_skill_bindings set enabled=false,epoch=epoch+1
             where installation_id=${installed.installationId}`;

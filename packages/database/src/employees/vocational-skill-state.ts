@@ -43,11 +43,7 @@ import {
 } from './employee-instances.ts';
 import { type ContentSql, type ContentTx } from './employee-content-model.ts';
 import { PersonalSkillError, owner } from './personal-skill-model.ts';
-import {
-  readEnabledPersonalSkillNames,
-  readPersonalSceneNames,
-} from './personal-scene-names.ts';
-import { readDEntryWorkflowSkills } from './d-entry-workflow-skills.ts';
+import { readEnabledPersonalSkillNames } from './personal-scene-names.ts';
 import {
   active,
   current,
@@ -91,24 +87,17 @@ async function invocableSkillNames(
   tx: ContentSql,
   context: ContentIdentity & Pick<RequestContext, 'requestId'>,
   instanceId: string,
-  signal: AbortSignal,
 ) {
-  const [ordinary, scenes] = await Promise.allSettled([
-    readEnabledPersonalSkillNames(tx, context, instanceId, true),
-    readDEntryWorkflowSkills(context, instanceId, signal, undefined, tx),
-  ]);
-  if (ordinary.status === 'rejected') throw ordinary.reason;
-  if (scenes.status === 'rejected') throw scenes.reason;
-  return new Set([
-    ...ordinary.value.map(({ name }) => name),
-    ...scenes.value.flatMap(({ name, userInvocable, modelInvocable }) =>
-      userInvocable || modelInvocable ? [name] : [],
-    ),
-  ]);
+  const personal = await readEnabledPersonalSkillNames(
+    tx,
+    context,
+    instanceId,
+    true,
+  );
+  return new Set(personal.map(({ name }) => name));
 }
 
 async function employeeSkillNames(context: RequestContext, tx: ContentSql) {
-  const signal = new AbortController().signal;
   if (!context.workspaceId) throw new DataAccessError('authorization_denied');
   const employees = await listEmployeeInstances(
     context,
@@ -119,7 +108,7 @@ async function employeeSkillNames(context: RequestContext, tx: ContentSql) {
     await Promise.all(
       employees.map(
         async ({ id }) =>
-          [id, await invocableSkillNames(tx, context, id, signal)] as const,
+          [id, await invocableSkillNames(tx, context, id)] as const,
       ),
     ),
   );
@@ -141,7 +130,7 @@ export async function getOfficialVocationalSkills(
 }
 
 /** Catalog files are opened before the shared SQL snapshot. The names query
- * selects potential collisions. It never grants access to a workflow. */
+ * selects potential collisions with ordinary personal skills. */
 export async function prepareOfficialVocationalSkillShelf(
   registeredTools?: ReadonlySet<string>,
   signal?: AbortSignal,
@@ -176,30 +165,6 @@ export async function prepareOfficialVocationalSkillShelf(
             or v.definition#>>'{invocation,modelInvocable}'='true')`;
       for (const { instance_id, name } of ordinary)
         occupied.get(instance_id)!.add(name);
-      const candidates = await tx<{ instance_id: string }[]>`
-        select distinct s.instance_id
-        from allrice_employee_content_sets s
-        join allrice_employee_content_revisions r on r.id=s.active_revision_id and r.set_id=s.id
-        cross join lateral jsonb_array_elements(r.manifest->'scenes') scene
-        cross join lateral jsonb_array_elements(scene->'references') ref
-        join allrice_company_asset_revisions a on a.id=(ref->>'revisionId')::uuid
-          and a.asset_id=(ref->>'contentId')::uuid and a.organization_id=s.organization_id
-        where s.instance_id=any(${ids}::uuid[]) and s.organization_id=${context.organizationId}
-          and s.workspace_id=${context.workspaceId} and s.owner_id=${context.actor.id}
-          and s.scope='personal' and ref->>'sourceKind'='procedure'
-          and a.content#>>'{skillPackage,frontmatter,name}'=any(${names}::text[])`;
-      for (const { instance_id } of candidates) {
-        const workflows = await readDEntryWorkflowSkills(
-          context,
-          instance_id,
-          signal ?? new AbortController().signal,
-          undefined,
-          tx,
-        );
-        for (const workflow of workflows)
-          if (workflow.userInvocable || workflow.modelInvocable)
-            occupied.get(instance_id)!.add(workflow.name);
-      }
     }
     return skills.map((source) =>
       project(source, current(source, states), occupied),
@@ -243,12 +208,12 @@ async function readActiveOfficialSkillState(
   signal.throwIfAborted();
   const select = async (transaction: ContentTx) => {
     if ((await readDEntryCutoverState(transaction)) !== 'new-open') return null;
+    await getEmployeeInstance(context, instanceId, transaction);
     const states = await readSelections(transaction, context);
     const occupied = await invocableSkillNames(
       transaction,
       context,
       instanceId,
-      signal,
     );
     return { states, occupied };
   };
@@ -420,11 +385,12 @@ export async function manageOfficialVocationalSkill(
     )
       throw new PersonalSkillError('conflict');
     if (args.operation === 'enable' && args.instanceId) {
-      const [personal, scenes] = await Promise.all([
-        readEnabledPersonalSkillNames(tx, context, args.instanceId),
-        readPersonalSceneNames(tx, context, args.instanceId),
-      ]);
-      if ([...personal, ...scenes].some(({ name }) => name === source.name))
+      const personal = await readEnabledPersonalSkillNames(
+        tx,
+        context,
+        args.instanceId,
+      );
+      if (personal.some(({ name }) => name === source.name))
         throw new PersonalSkillError('name_conflict');
     }
     if (args.operation === 'install' || args.operation === 'enable')

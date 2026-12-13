@@ -54,6 +54,7 @@ import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
+import { watchGuideIndustry } from './employee-new-session-guide-catalog';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
 import { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
@@ -1710,6 +1711,9 @@ export function bindEmployeeAccountWorkbench(
             employeeFor(id)?.currentVersion.manifest.appearance?.accentColor,
         );
       }
+      let navigateVocationalSkills:
+        | ((root: EmployeeAccountActiveRoot, packId: string) => boolean)
+        | undefined;
       let prefetchVocationalSkillsRef: (() => void) | undefined;
       bindEmployeeSidebar(native, {
         ...port.sidebar,
@@ -1730,12 +1734,16 @@ export function bindEmployeeAccountWorkbench(
           ),
         }),
       });
-      if (port.loginSessionId) {
+      const loginSessionId = port.loginSessionId;
+      if (loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
           ctx.effect(() =>
             bindEmployeeVocationalSkills(ctx, port, selection, {
               onPrefetchReady(prefetch) {
                 prefetchVocationalSkillsRef = prefetch;
+              },
+              onNavigateReady(navigate) {
+                navigateVocationalSkills = navigate;
               },
             }),
           ),
@@ -1744,6 +1752,32 @@ export function bindEmployeeAccountWorkbench(
           ctx.effect(() =>
             bindEmployeeNewSessionGuide(ctx, selection, employeeName, {
               teamTasks: teamDock,
+              loginSessionId,
+              brandEmployees: {
+                getIds(scope) {
+                  const workspace = port.getDirectory()?.workspace;
+                  if (
+                    workspace?.workspaceId !== scope.workspaceId ||
+                    workspace.organizationId !== scope.organizationId ||
+                    workspace.viewerId !== scope.personId
+                  )
+                    return [];
+                  return employeeChoices(workspace).flatMap(({ instanceId }) =>
+                    instanceId ? [instanceId] : [],
+                  );
+                },
+                subscribe: (listener) => port.subscribeDirectory(listener),
+              },
+              watchIndustry(scope, signal, publish) {
+                const root = selection.getSnapshot();
+                if (!root) return;
+                watchGuideIndustry(
+                  { ...scope, loginSessionId },
+                  signal,
+                  publish,
+                  (packId) => navigateVocationalSkills?.(root, packId) ?? false,
+                );
+              },
             }),
           ),
         );

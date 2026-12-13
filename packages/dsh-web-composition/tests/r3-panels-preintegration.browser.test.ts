@@ -28,7 +28,7 @@ const organizationId = uid(4);
 const threadId = uid(7);
 const nativeSessionId = 'session-00000000-0000-4000-8000-000000000036';
 const employeeName = '虚拟哥';
-const labels = ['交付成果', '企业资料', '能力'];
+const labels = ['交付成果', '企业资料'];
 const messages = '请核对三条销售记录，计算合计，并简要说明结果。';
 
 interface FixtureWorkbench {
@@ -87,67 +87,6 @@ async function fixtureApis(page: Page, requests: string[]) {
     expect(url.searchParams.get('threadId')).toBe(threadId);
     const key = url.pathname.slice(prefix.length);
     if (key === 'skills') return route.fulfill({ json: sample.skills });
-    if (key === 'capabilities/workflows' && method === 'GET') {
-      expect(url.searchParams.get('workspaceId')).toBe(panelsWorkspace);
-      expect(url.searchParams.has('sceneId')).toBe(false);
-      const employeeId = uid(5);
-      const source = { kind: 'tenant_version', employeeVersionId: uid(6) };
-      const digest = 'sha256:' + 'a'.repeat(64);
-      return route.fulfill({
-        json: {
-          instance: {
-            id: panelsEmployee,
-            organizationId,
-            workspaceId: panelsWorkspace,
-            assignmentId: employeeId,
-            ownerId: panelsViewer,
-            kind: 'custom',
-            revision: 1,
-            profile: {},
-            source,
-            creationSource: source,
-            createdAt: panelsClock,
-            updatedAt: panelsClock,
-            archivedAt: null,
-          },
-          details: {
-            profile: {
-              instanceId: panelsEmployee,
-              revision: 1,
-              source,
-              kind: 'custom',
-              name: employeeName,
-              description: '合成员工',
-              personalFields: [],
-              canMaintainPersonal: true,
-              identity: {
-                role: '助手',
-                mission: '工作',
-                workStyle: '事实',
-                behaviorRules: [],
-                safetyBoundaries: [],
-              },
-            },
-            content: {
-              instanceId: panelsEmployee,
-              employeeId,
-              platform: { revisionId: null, digest, requirements: [] },
-              layers: [],
-              common: [],
-              scenes: [],
-              sources: [],
-              validation: {
-                valid: true,
-                issues: [],
-                semanticConsistency: 'not_proven',
-                dependencyDigest: digest,
-              },
-            },
-          },
-          catalog: { instanceId: panelsEmployee, revision: 1, skills: [] },
-        },
-      });
-    }
     if (key === 'materials') {
       const search = url.searchParams.get('query') ?? '';
       const references = sample.catalog.references.filter((row) =>
@@ -452,7 +391,7 @@ suite('R3 preintegration through the installed workbench', () => {
   );
 
   it.each([1440, 390])(
-    'opens three data panes and native settings, and keeps both references at %ipx',
+    'opens both data panes and native settings, and keeps both references at %ipx',
     async (width) => {
       const mobile = width === 390;
       const context = await browser.newContext({
@@ -577,20 +516,6 @@ suite('R3 preintegration through the installed workbench', () => {
         expect(requests.filter((path) => path.includes('/memories'))).toEqual(
           [],
         );
-        await open('能力');
-        const capability = page.getByRole('region', {
-          name: `${employeeName} · 能力`,
-          exact: true,
-        });
-        await capability
-          .getByRole('button', { name: /销售数据分析/ })
-          .waitFor();
-        await capability
-          .getByRole('button', { name: '添加场景', exact: true })
-          .waitFor();
-        await capability.getByText('还没有场景', { exact: true }).waitFor();
-        await shot('capability');
-
         await open('企业资料');
         await materials.getByText(material.fileName, { exact: true }).waitFor();
         if (mobile) await hideRight.click();
