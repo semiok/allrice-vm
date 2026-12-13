@@ -61,9 +61,9 @@
 }
 
 .button[data-variant='installed'] {
-  --ar-workbench-fill: var(--dsw-alias-button-ghost-active-fill);
-  --ar-workbench-hover: var(--dsw-alias-button-ghost-active-hover);
-  --ar-workbench-edge: transparent;
+  --ar-workbench-fill: var(--dsw-alias-bg-layer-1);
+  --ar-workbench-hover: var(--dsw-alias-interactive-bg-active);
+  --ar-workbench-edge: var(--dsw-alias-border-l2);
 }
 
 .button[data-variant='default'] {

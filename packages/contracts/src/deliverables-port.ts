@@ -72,6 +72,15 @@ export const DeliverableFavoriteResultProjectionSchema = z
 export const DeliverableUploadResultProjectionSchema = z
   .object({ objectId: UuidSchema })
   .strict();
+export const NativeDeliveryResolutionSchema =
+  DeliverableUploadResultProjectionSchema.extend({
+    scienceBundle: z
+      .strictObject({
+        seriesId: UuidSchema,
+        versionId: UuidSchema,
+      })
+      .optional(),
+  });
 export const DeliverableObjectQueryProjectionSchema = z
   .object({ objectId: UuidSchema })
   .strict();

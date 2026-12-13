@@ -32,6 +32,7 @@ import {
   bindEmployeePanelsHttp,
   type EmployeePanelsSnapshot,
 } from './employee-panels';
+import { sharedScienceReviewBoardCache } from './employee-science-review-board-client';
 import { bindEmployeeSettings } from './employee-settings-port';
 
 export function bindEmployeeAccountPanels(
@@ -85,12 +86,25 @@ export function bindEmployeeAccountPanels(
     view: EmployeeAccountActiveRoot,
     level: 'login' | 'workspace' | 'employee' | 'item',
   ) {
-    if (signal.aborted || view.signal.aborted || level === 'item') return;
+    if (signal.aborted || view.signal.aborted) return;
     if (level === 'login') {
       requireSignIn();
       return;
     }
-    const { workspaceId, employeeInstanceId } = view.root.target;
+    const { organizationId, workspaceId, employeeInstanceId, personId } =
+      view.root.target;
+    if (level === 'item') {
+      // Item-level replies do not identify which projections used the resource.
+      if (selected === view)
+        sharedScienceReviewBoardCache.evictDeniedResource({
+          organizationId,
+          workspaceId,
+          employeeInstanceId,
+          viewerId: personId,
+          loginSessionId,
+        });
+      return;
+    }
     const document = ctx.get?.('allriceWorkbenchQueries')?.document;
     document?.denyScope(level, { workspaceId, employeeInstanceId });
     if (!snapshot || selected !== view) return;

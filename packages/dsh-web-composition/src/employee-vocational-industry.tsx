@@ -67,6 +67,9 @@ type IndustryMember = Readonly<{
   meta?: string;
   details?: ReactNode;
   draftPrompt?: string;
+  examplePrompt?: string;
+  unavailable?: string;
+  requiresLocalVolume?: boolean;
   action?: ReactNode;
 }>;
 
@@ -102,6 +105,36 @@ function shortDigest(digest: string) {
     : digest;
 }
 
+const examplePrompts: Readonly<Partial<Record<string, string>>> = {
+  qe: '请用 Quantum ESPRESSO 为硅原胞准备 SCF 输入，分别安排截断能和 k 点网格收敛测试。',
+  lammps:
+    '请用 LAMMPS 准备 FCC 铝超胞，列出体积应变、单位和 EAM 势文件的核对步骤。',
+  pymatgen:
+    '请用 pymatgen 与 ASE 标准化我提供的 CIF 并构建 2×2×2 超胞，回读核对元素和周期性。',
+  gsas2:
+    '请用 GSAS-II 检查我提供的粉末 XRD 数据，列出峰位、物相候选和分阶段精修计划。',
+  spectra: '请对我提供的拉曼谱做基线校正和峰拟合，输出残差图与峰位表。',
+  pycalphad:
+    '请用 pycalphad 和 Al-Zn TDB 按成分扫描平衡相分数，并核对成分守恒。',
+  'impedance-py':
+    '请用 impedance.py 对我提供的 EIS 数据做 Lin-KK 检验，保留 20% 频点复验拟合。',
+  'sssp-ref': '请从 SSSP 参考集中核对硅的 UPF 赝势版本、摘要和推荐截止能。',
+  'cod-snapshot':
+    '请在 COD 离线快照中查找与我提供的 XRD 峰位相符的 CIF，列出物相候选和来源。',
+  'oqmd-alexandria':
+    '请用 OQMD 与 Alexandria 核对给定材料的形成能和结构，标明方法差异与缺失值。',
+  'materials-tdb':
+    '请核对 Al-Zn TDB 的成分范围、单位和相名，选一个温度复核系联线。',
+  'mp-proxy':
+    '请通过 Materials Project 宿主代理检索我给出的材料，列出材料编号和公开数据出处。',
+  'mace-mp0-small':
+    '请用 MACE-MP-0 small 对给定无机结构进行单点能量和受力推断，注明权重版本。',
+  'mattersim-1m':
+    '请用 MatterSim-v1 1M 对我提供的晶体做初步结构松弛，报告收敛状态和最大受力。',
+  chgnet:
+    '请对我提供的电池正极结构用 CHGNet 做受限步数松弛，记录最大受力和权重版本。',
+};
+
 function mapPackToVocationalPackage(
   pack: MeIndustryPackView,
 ): VocationalIndustryPackage {
@@ -109,13 +142,27 @@ function mapPackToVocationalPackage(
     .filter((entry) => entry.enabled)
     .map((entry) => entry.instanceId);
 
+  function localResourceStatus(artifactId: string | undefined) {
+    if (!artifactId) return undefined;
+    if (pack.volumeHealth === 'degraded_missing_disk')
+      return '环境盘未就绪，暂时无法带入对话。';
+    if (!pack.volumes.some((volume) => volume.artifactId === artifactId))
+      return '需要的环境或资源待挂载。';
+  }
+
   const members: IndustryMember[] = [
     ...pack.catalog.software.map((item) => ({
       id: `software:${item.id}`,
       kind: 'software' as const,
       title: `${item.name} ${item.version}`,
       description: item.summary,
-      meta: `环境 ${item.envArtifactId} · ${item.memoryHintMiB} MiB · 随所属行业包统一启停`,
+      meta: `${item.memoryHintMiB} MiB 档 · ${item.license}`,
+      draftPrompt: `请参考 ${item.name} ${item.version}，结合我提供的材料说明分析步骤和环境要求。`,
+      examplePrompt: examplePrompts[item.id],
+      requiresLocalVolume: item.requiresLocalVolume,
+      unavailable: localResourceStatus(
+        item.requiresLocalVolume ? item.envArtifactId : undefined,
+      ),
       details: (
         <dl className={css.industryMeta}>
           <dt>软件版本</dt>
@@ -136,7 +183,13 @@ function mapPackToVocationalPackage(
       kind: 'datasets' as const,
       title: item.name,
       description: item.summary,
-      meta: `${item.mode === 'local-ro' ? '离线只读盘' : '宿主代理'} · ${item.license} · 随所属行业包统一启停`,
+      meta: `${item.mode === 'local-ro' ? '离线只读盘' : '宿主代理'} · ${item.license}`,
+      draftPrompt: `请参考 ${item.name}（${item.version}），核对相关数据并注明来源与适用范围。`,
+      examplePrompt: examplePrompts[item.id],
+      requiresLocalVolume: item.requiresLocalVolume,
+      unavailable: localResourceStatus(
+        item.requiresLocalVolume ? item.volumeArtifactId : undefined,
+      ),
       details: (
         <dl className={css.industryMeta}>
           <dt>版本</dt>
@@ -169,7 +222,16 @@ function mapPackToVocationalPackage(
       kind: 'models' as const,
       title: `${item.name} ${item.version}`,
       description: item.summary,
-      meta: `${item.memoryHintMiB} MiB 档 · ${item.license} · 随所属行业包统一启停`,
+      meta: `${item.memoryHintMiB} MiB 档 · ${item.license}`,
+      draftPrompt: `请参考 ${item.name} ${item.version}，说明它对我提供的结构是否适用，并核对权重与计算条件。`,
+      examplePrompt: examplePrompts[item.id],
+      requiresLocalVolume: true,
+      // The shared weights disk for MACE and CHGNet requires this separate runtime.
+      unavailable:
+        localResourceStatus(item.volumeArtifactId) ??
+        (item.volumeArtifactId === 'materials-phase1-models'
+          ? localResourceStatus('chem-mlip-cpu')
+          : undefined),
       details: (
         <dl className={css.industryMeta}>
           <dt>模型版本</dt>
@@ -192,7 +254,7 @@ function mapPackToVocationalPackage(
       kind: 'scienceSkills' as const,
       title: item.title,
       description: item.summary,
-      meta: `${item.category} · 随所属行业包统一启停`,
+      meta: item.category,
       draftPrompt: item.exampleTask,
       details: (
         <dl className={css.industryMeta}>
@@ -214,7 +276,7 @@ function mapPackToVocationalPackage(
       kind: 'qualityRules' as const,
       title: item.name,
       description: item.summary,
-      meta: `${item.level} · 随所属行业包统一启停`,
+      meta: item.level,
       details: (
         <dl className={css.industryMeta}>
           <dt>规则级别</dt>
@@ -229,7 +291,7 @@ function mapPackToVocationalPackage(
       kind: 'examples' as const,
       title: item.title,
       description: item.summary,
-      meta: `${item.matId} · 点击详情可一键回填草稿 · 随所属行业包统一启停`,
+      meta: item.matId,
       draftPrompt: item.draftPrompt,
       details: (
         <dl className={css.industryMeta}>
@@ -510,10 +572,39 @@ export function EmployeeVocationalIndustry({
   const detail = selectedPack?.members.find(
     ({ id, kind }) => id === opened?.id && kind === opened?.kind,
   );
-  const activeEmployeeEnabled =
-    !activeEmployeeId ||
-    !selectedPack ||
-    selectedPack.enabledEmployeeIds.includes(activeEmployeeId);
+  const isReference =
+    detail?.kind === 'software' ||
+    detail?.kind === 'datasets' ||
+    detail?.kind === 'models';
+  const checksAtStartup =
+    isReference &&
+    selectedPack?.volumeHealth === 'pending_host_probe' &&
+    detail?.requiresLocalVolume;
+  let draftUnavailable = detail?.unavailable;
+  if (detail?.draftPrompt) {
+    if (!stageDraft || !activeEmployeeId)
+      draftUnavailable = '请先打开员工对话。';
+    else if (!selectedPack?.enabledEmployeeIds.includes(activeEmployeeId))
+      draftUnavailable = '为当前员工启用后，可带入对话。';
+    else if (
+      !isReference &&
+      selectedPack.volumeHealth === 'degraded_missing_disk'
+    )
+      draftUnavailable = '环境盘未就绪，暂时无法带入对话。';
+  }
+
+  function applyDraft(text: string) {
+    if (draftUnavailable) return;
+    const prompt = checksAtStartup
+      ? `请先核对所需的只读资源是否已挂载且版本匹配。若资源不可用，请停在预检并说明缺少哪些资源。\n\n${text}`
+      : text;
+    if (stageDraft?.(prompt)) {
+      setDraftNotice(undefined);
+      setOpened(undefined);
+    } else {
+      setDraftNotice('当前对话有草稿或正在提交，原输入已保留。');
+    }
+  }
 
   return (
     <>
@@ -592,6 +683,7 @@ export function EmployeeVocationalIndustry({
                   </dl>
                 )}
                 <VocationalEmployeePicker
+                  collapsible
                   choices={employees.map(({ id: empId, name }) => ({
                     id: empId,
                     label: name,
@@ -636,7 +728,9 @@ export function EmployeeVocationalIndustry({
                 >
                   <Button
                     type="button"
-                    variant={activeGroup === 'all' ? 'default' : 'outline'}
+                    variant="outline"
+                    className={css.industryFilter}
+                    aria-pressed={activeGroup === 'all'}
                     onClick={() => setActiveGroup('all')}
                   >
                     全部内容 {current.members.length}
@@ -645,7 +739,9 @@ export function EmployeeVocationalIndustry({
                     <Button
                       key={title}
                       type="button"
-                      variant={activeGroup === title ? 'default' : 'outline'}
+                      variant="outline"
+                      className={css.industryFilter}
+                      aria-pressed={activeGroup === title}
                       onClick={() => setActiveGroup(title)}
                     >
                       {title} {entries.length}
@@ -661,7 +757,7 @@ export function EmployeeVocationalIndustry({
                     title={member.title}
                     description={member.description}
                     icon={memberIcon(member.kind)}
-                    meta={member.meta ?? '随所属行业包统一启停'}
+                    meta={member.meta}
                     onDetails={(launcher) => {
                       opener.current = launcher;
                       setDraftNotice(undefined);
@@ -691,33 +787,40 @@ export function EmployeeVocationalIndustry({
           }}
           footer={
             detail.action ??
-            (detail.draftPrompt && stageDraft ? (
+            (detail.draftPrompt && (isReference || stageDraft) ? (
               <Button
                 type="button"
-                disabled={
-                  selectedPack?.volumeHealth === 'degraded_missing_disk' ||
-                  !activeEmployeeEnabled
-                }
-                onClick={() => {
-                  const applied = stageDraft(detail.draftPrompt!);
-                  if (applied) {
-                    setDraftNotice(undefined);
-                    setOpened(undefined);
-                  } else {
-                    setDraftNotice('当前对话有草稿或正在提交，原输入已保留。');
-                  }
-                }}
+                disabled={Boolean(draftUnavailable)}
+                onClick={() => applyDraft(detail.draftPrompt!)}
               >
-                用这个例子
+                {isReference ? '引用到对话' : '用这个例子'}
               </Button>
             ) : undefined)
           }
         >
           <p>{detail.description}</p>
           {detail.details}
-          {detail.draftPrompt && !activeEmployeeEnabled && (
-            <StatusNotice>为当前员工启用后，可带入对话。</StatusNotice>
+          {detail.examplePrompt && (
+            <section className={css.workflowExamples} aria-label="示例任务">
+              <strong>示例任务</strong>
+              <Button
+                type="button"
+                variant="outline"
+                className={css.workflowExample}
+                disabled={Boolean(draftUnavailable)}
+                onClick={() => applyDraft(detail.examplePrompt!)}
+              >
+                <span>{detail.examplePrompt}</span>
+              </Button>
+            </section>
           )}
+          {draftUnavailable ? (
+            <StatusNotice>{draftUnavailable}</StatusNotice>
+          ) : checksAtStartup ? (
+            <StatusNotice>
+              所需资源会在员工环境启动时验封。草稿会先核对挂载和版本。
+            </StatusNotice>
+          ) : null}
           {draftNotice && (
             <StatusNotice tone="danger">{draftNotice}</StatusNotice>
           )}

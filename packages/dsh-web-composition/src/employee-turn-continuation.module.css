@@ -1,0 +1,15 @@
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: var(--ar-space-2);
+  row-gap: var(--ar-space-1);
+  min-inline-size: 0;
+}
+
+.notice {
+  min-inline-size: 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-caption);
+  overflow-wrap: anywhere;
+}

@@ -122,7 +122,12 @@ export function EmployeeVocationalDialog({
             }
           />
         </DialogHeader>
-        <DialogBody className={css.dialogContent}>{children}</DialogBody>
+        <DialogBody
+          className={css.dialogContent}
+          data-without-footer={!footer || undefined}
+        >
+          {children}
+        </DialogBody>
         {footer && (
           <DialogFooter
             className={pluginDetail ? css.pluginDetailFooter : undefined}

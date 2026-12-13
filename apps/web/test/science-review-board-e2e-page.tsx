@@ -11,14 +11,16 @@ import {
 } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
-import { Badge } from '@allrice/ui/workbench';
+import { Badge, createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import {
   EmployeeNativeDelivery,
+  EmployeePanelsGuide,
   NativeDeliveryVersionAction,
 } from '../../../packages/dsh-web-composition/src/employee-panels';
 import type { EmployeePanelsBinding } from '../../../packages/dsh-web-composition/src/employee-panels-port';
 import {
   bindEmployeeScienceReviewBoard,
+  buildScienceRasterUrl,
   insertScienceRevisionDraftText,
   ScienceReviewBoardView,
 } from '../../../packages/dsh-web-composition/src/employee-science-review-board';
@@ -35,6 +37,10 @@ type HarnessBootstrap = {
   threadId: string;
   employees: Array<{ id: string; name: string; enabled: boolean }>;
   candidatePath: string;
+  formalDelivery: {
+    objectId: string;
+    scienceBundle: { seriesId: string; versionId: string };
+  };
 };
 
 function readBootstrap(): HarnessBootstrap {
@@ -52,6 +58,13 @@ function ScienceReviewBoardE2EApp() {
     bootstrap.employees[0]?.id ?? '',
   );
   const [composerDraft, setComposerDraft] = useState('');
+  const [boardVisible, setBoardVisible] = useState(true);
+  const multipleTabs = location.search === '?board-tabs';
+  const [tabIndex, setTabIndex] = useState(0);
+  const [tabLifetimes] = useState(() => [
+    new AbortController(),
+    new AbortController(),
+  ]);
   const [submitCount, setSubmitCount] = useState(0);
   const [accessLossEvents, setAccessLossEvents] = useState<string[]>([]);
   const composerRef = useRef<HTMLInputElement | null>(null);
@@ -111,6 +124,23 @@ function ScienceReviewBoardE2EApp() {
                 {emp.name}
               </Button>
             ))}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setBoardVisible(!boardVisible)}
+            >
+              切换侧栏
+            </Button>
+            {multipleTabs && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setTabIndex((index) => 1 - index)}
+              >
+                切换评审标签页
+              </Button>
+            )}
           </div>
         </header>
 
@@ -161,15 +191,24 @@ function ScienceReviewBoardE2EApp() {
       </section>
 
       <aside className="e2e-board-pane" aria-label="右侧科研评审板容器">
-        <ScienceReviewBoardView
-          scope={scope}
-          cache={cache}
-          threadId={bootstrap.threadId}
-          onInsertDraft={handleInsertDraft}
-          onAccessLost={(reason) => {
-            setAccessLossEvents((prev) => [...prev, reason ?? 'lost']);
-          }}
-        />
+        {boardVisible && (
+          <ScienceReviewBoardView
+            scope={scope}
+            cache={cache}
+            threadId={bootstrap.threadId}
+            deliveryTabId={multipleTabs ? String(tabIndex) : undefined}
+            tabLifetime={
+              multipleTabs ? tabLifetimes[tabIndex]?.signal : undefined
+            }
+            rasterUrlResolver={(version) =>
+              buildScienceRasterUrl(scope, version.preview.rasterObjectId)
+            }
+            onInsertDraft={handleInsertDraft}
+            onAccessLost={(reason) => {
+              setAccessLossEvents((prev) => [...prev, reason ?? 'lost']);
+            }}
+          />
+        )}
       </aside>
     </div>
   );
@@ -177,7 +216,7 @@ function ScienceReviewBoardE2EApp() {
 
 // Mount the registered pane as well as the inner board tested by the main harness.
 // Only the DSH slot host and tab visibility are simulated here.
-function bindPackPane(actions = false) {
+function bindPackPane(actions: false | 'pending' | 'formal' = false) {
   const bootstrap = readBootstrap();
   const sessionId = 'science-pane';
   const { signal } = new AbortController();
@@ -195,9 +234,21 @@ function bindPackPane(actions = false) {
     },
   };
   let Pane!: ComponentType<Record<string, unknown>>;
-  let Header!: typeof Pane;
   let openResource: (id: string) => void = () => {};
+  const documentQueries = createWorkbenchQueryDocument(
+    {
+      documentGeneration: bootstrap.loginSessionId,
+      organizationId: bootstrap.organizationId,
+      personId: bootstrap.viewerId,
+    },
+    signal,
+  );
+  const services = new Map<string, unknown>([
+    ['allriceWorkbenchQueries', { document: documentQueries }],
+  ]);
   const native = {
+    get: (key: string) => services.get(key),
+    provide: (key: string, value: unknown) => services.set(key, value),
     locale: {
       subscribe: () => () => {},
       resolveText: ({ zh }: { zh: string }) => zh,
@@ -242,7 +293,6 @@ function bindPackPane(actions = false) {
       inject: (_: string, fn: () => void) => fn(),
       register: ({ name }: { name: string }, component: typeof Pane) => {
         if (name === 'sidebar.right.pane.tab') Pane = component;
-        if (name === 'conversation.session.header.actions') Header = component;
         return () => {};
       },
     },
@@ -271,6 +321,7 @@ function bindPackPane(actions = false) {
             occurrence?: string;
           }) => {
             if (!occurrence) throw Error('路径匹配误选了旧版本');
+            if (actions === 'formal') return bootstrap.formalDelivery;
             throw Object.assign(Error('未归档'), { status: 404 });
           },
         },
@@ -283,15 +334,18 @@ function bindPackPane(actions = false) {
     return function PackActions() {
       const [address, setAddress] = useState('');
       const [showFile, setShowFile] = useState(false);
+      const [tabInstance, setTabInstance] = useState(0);
       openResource = setAddress;
       const tabProps = {
         sessionId,
         useTabInfo: () => ({
           tab: {
             visible: Boolean(address),
+            id: `science-pane-tab-${tabInstance}`,
             contentId: address,
             signal,
-            navigation: { revision: address },
+            navigation: { revision: 1 },
+            actions: { openResource },
           },
         }),
       };
@@ -301,11 +355,21 @@ function bindPackPane(actions = false) {
             onClick={() => {
               setShowFile(!showFile);
               setAddress('');
+              setTabInstance((id) => id + 1);
             }}
           >
             切换交付卡片
           </Button>
-          {showFile ? (
+          {actions === 'formal' && (
+            <Button
+              onClick={() =>
+                documentQueries.denyScope('employee', view.root.target)
+              }
+            >
+              模拟交付侧栏确认撤权
+            </Button>
+          )}
+          {showFile && (
             <NativeDeliveryVersionAction
               {...({
                 ctx: native,
@@ -317,8 +381,6 @@ function bindPackPane(actions = false) {
                 typeof NativeDeliveryVersionAction
               >)}
             />
-          ) : (
-            <Header sessionId={sessionId} />
           )}
           {address.startsWith('dsh-resource://allrice-science-bundle/') ? (
             <Pane {...tabProps} />
@@ -331,6 +393,17 @@ function bindPackPane(actions = false) {
               } as unknown as React.ComponentProps<
                 typeof EmployeeNativeDelivery
               >)}
+            />
+          ) : actions === 'formal' && !showFile ? (
+            <EmployeePanelsGuide
+              {...({
+                ...tabProps,
+                useTabInfo: () => ({
+                  tab: { ...tabProps.useTabInfo().tab, visible: true },
+                }),
+                ctx: native,
+                binding,
+              } as unknown as React.ComponentProps<typeof EmployeePanelsGuide>)}
             />
           ) : null}
         </>
@@ -362,8 +435,10 @@ if (mount) {
     location.search === '?pack-slot'
       ? bindPackPane()
       : location.search === '?pack-actions'
-        ? bindPackPane(true)
-        : ScienceReviewBoardE2EApp;
+        ? bindPackPane('pending')
+        : location.search === '?formal-actions'
+          ? bindPackPane('formal')
+          : ScienceReviewBoardE2EApp;
   createRoot(mount).render(
     <StrictMode>
       <App />

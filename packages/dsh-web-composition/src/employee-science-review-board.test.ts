@@ -1,7 +1,6 @@
 import { createElement, type ComponentType } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { IconChecklistOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { materialsSciencePackRelease } from '@allrice/contracts';
 import {
   bindEmployeeScienceReviewBoard,
@@ -250,6 +249,151 @@ describe('employee-science-review-board pure guards & helpers', () => {
 });
 
 describe('createScienceReviewBoardCache scope isolation & access-loss clearing (D3 / S1)', () => {
+  it('keeps live tab selections independent and clears them on resource withdrawal', () => {
+    const cache = createScienceReviewBoardCache();
+    const scope = makeScope();
+    const key = scienceReviewBoardScopeKey(scope);
+    cache.switchScope(key);
+    const a = new AbortController();
+    const b = new AbortController();
+    const data = {
+      ...scope,
+      canWrite: true,
+      bundles: [],
+      draftReceipts: [],
+      nextCursor: null,
+    };
+    const view = {
+      authority: cache.getBoardAuthority(),
+      listData: data,
+      bundles: [],
+      draftReceipts: [],
+      nextCursor: null,
+      warnCursor: null,
+      history: null,
+      historyOpen: false,
+      selectedSeriesId: SERIES_ID,
+      selectedDraftReceiptId: null,
+      seriesData: null,
+      activeVersionId: VER_1,
+      compareVersionId: null,
+      compareMode: 'single' as const,
+      followRequest: false,
+    };
+    cache.rememberBoardView(key, 'delivery-a', view, a.signal);
+    cache.rememberBoardView(
+      key,
+      'delivery-b',
+      {
+        ...view,
+        activeVersionId: VER_2,
+        compareVersionId: VER_1,
+        compareMode: 'side_by_side',
+      },
+      b.signal,
+    );
+    const staleRead = cache.getScopeSignal();
+    cache.invalidate();
+    expect(staleRead.aborted).toBe(true);
+    cache.rememberBoardView(
+      key,
+      'delivery-a',
+      { ...view, activeVersionId: VER_2 },
+      a.signal,
+    );
+    expect(
+      cache.peekBoardView(key, 'delivery-a', a.signal)?.activeVersionId,
+    ).toBe(VER_2);
+    expect(cache.peekBoardView(key, 'delivery-b', b.signal)?.compareMode).toBe(
+      'side_by_side',
+    );
+
+    a.abort();
+    expect(cache.peekBoardView(key, 'delivery-a', a.signal)).toBeUndefined();
+    expect(
+      cache.peekBoardView(key, 'delivery-a', new AbortController().signal),
+    ).toBeUndefined();
+    expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeDefined();
+
+    const inFlight = cache.getScopeSignal();
+    cache.evictDeniedResource(scope);
+    expect(inFlight.aborted).toBe(true);
+    expect(view.authority.aborted).toBe(true);
+    expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeUndefined();
+    cache.switchScope(key);
+    cache.rememberBoardView(key, 'delivery-b', view, b.signal);
+    expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeUndefined();
+  });
+
+  it('honors a withdrawal when ordinary invalidation races the error body', async () => {
+    const cache = createScienceReviewBoardCache();
+    const scope = makeScope();
+    cache.switchScope(scienceReviewBoardScopeKey(scope));
+    const grant = cache.getBoardAuthority();
+    const withdrawal = new Response(null, {
+      status: 403,
+      headers: { 'x-allrice-panel-access-loss': 'item' },
+    });
+    const body = Promise.withResolvers<{ message: string }>();
+    const decode = vi.spyOn(withdrawal, 'json').mockReturnValue(body.promise);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(withdrawal);
+    try {
+      const pending = cache.listBundles(scope, new AbortController().signal);
+      const rejected = expect(pending).rejects.toMatchObject({
+        status: 403,
+        accessLoss: 'item',
+      });
+      await vi.waitFor(() => expect(decode).toHaveBeenCalledTimes(1));
+      cache.invalidate();
+      body.resolve({ message: '已撤销文件访问' });
+      await rejected;
+      expect(grant.aborted).toBe(true);
+      expect(cache.getScopeKey()).toBeNull();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
+  it('delivers a late withdrawal even if the other parallel read already failed', async () => {
+    const cache = createScienceReviewBoardCache();
+    const scope = makeScope();
+    const signal = new AbortController().signal;
+    const withdrawn = vi.fn();
+    const off = cache.subscribeAccessLoss(withdrawn);
+    let deny!: (response: Response) => void;
+    const delayed = new Promise<Response>((resolve) => {
+      deny = resolve;
+    });
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation((input) =>
+        String(input).includes('requestId')
+          ? delayed
+          : Promise.resolve(new Response(null, { status: 500 })),
+      );
+    try {
+      const list = cache.listBundles(scope, signal);
+      const exact = cache.listBundles(scope, signal, {
+        threadId: OBJ_ID,
+        requestId: 'delivery',
+      });
+      await expect(Promise.all([list, exact])).rejects.toMatchObject({
+        status: 500,
+      });
+      expect(withdrawn).not.toHaveBeenCalled();
+      deny(new Response(null, { status: 403 }));
+      await expect(exact).rejects.toMatchObject({ status: 403 });
+      expect(withdrawn).toHaveBeenCalledExactlyOnceWith(
+        scienceReviewBoardScopeKey(scope),
+        expect.objectContaining({ status: 403 }),
+      );
+      expect(cache.getScopeKey()).toBeNull();
+    } finally {
+      off();
+      fetchMock.mockRestore();
+    }
+  });
+
   it('deduplicates in-flight reads, clears cache on scope switch, and evicts immediately on 403/access-loss', async () => {
     const cache = createScienceReviewBoardCache();
     const scopeA = makeScope();
@@ -647,7 +791,6 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       );
       expect(registeredSlots.map((s) => s.meta.name).sort()).toEqual([
         'conversation.input.dock',
-        'conversation.session.header.actions',
         'sidebar.right.pane.tab',
       ]);
 
@@ -692,18 +835,6 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       );
 
       expect(renderPane()).toContain('data-slot="science-review-board"');
-      const HeaderAction = registeredSlots.find(
-        (slot) => slot.meta.name === 'conversation.session.header.actions',
-      )!.component;
-      const header = renderToStaticMarkup(
-        createElement(HeaderAction, { sessionId: 'native-sess-1' }),
-      );
-      expect(header).toContain('aria-label="打开科研评审板"');
-      expect(header).toContain(
-        renderToStaticMarkup(
-          createElement(IconChecklistOutlineRegular, { size: 16 }),
-        ),
-      );
 
       // Join the exact in-flight request issued by the slot, without timing sleeps.
       packResponse = 'failed';

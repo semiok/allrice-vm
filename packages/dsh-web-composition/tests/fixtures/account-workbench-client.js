@@ -66,6 +66,7 @@ window.__ModuleLoader__.load({
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           setTheme: (mode) => ctx.theme.setTheme(mode),
           clearDraft: () => visibleInput().setDraft(''),
+          notifyComposer: (text) => visibleInput().notify('info', text),
           seedDraftReference(label) {
             const input = visibleInput();
             const { draft, draftRev } = input.state.getSnapshot();

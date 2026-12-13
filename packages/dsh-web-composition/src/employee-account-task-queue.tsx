@@ -5,10 +5,17 @@ import type {
   PropsRuntime,
 } from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
-import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+} from 'react';
 import { NativeTaskQueueStatus } from '../../../apps/web/app/chatflow/4.0/native-task-queue-status';
 import { useNativeTaskQueue } from '../../../apps/web/lib/d-entry/use-native-task-queue';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
+import { bindEmployeeTurnContinuation } from './employee-turn-continuation';
 
 const dock = 'conversation.input.dock';
 const CANCELLED_TASK_PROMPT_CODE = 'gateway/cancelled';
@@ -316,6 +323,9 @@ export function bindEmployeeAccountTaskQueue(
 ) {
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
   bindCancelledQueuedPromptConvergence(ctx, refreshers);
+  const publishIdleQueue = bindEmployeeTurnContinuation(ctx, selection, (id) =>
+    refreshers.get(id)?.refreshNow(),
+  );
 
   function Queue({
     sessionId,
@@ -357,6 +367,30 @@ export function bindEmployeeAccountTaskQueue(
     );
 
     const { refreshNow, scheduleEnqueueBurst, cancelEnqueueBurst } = queue;
+    useLayoutEffect(() => {
+      if (
+        active &&
+        !active.signal.aborted &&
+        !running &&
+        pendingSubmissions.length === 0 &&
+        queue.idleReadStartedAt !== null &&
+        !queue.cancelling &&
+        !queue.editing &&
+        !queue.skipping &&
+        !queue.steering
+      )
+        return publishIdleQueue(active, queue.idleReadStartedAt);
+    }, [
+      active,
+      running,
+      pendingSubmissions.length,
+      queue.idleReadStartedAt,
+      queue.cancelling,
+      queue.editing,
+      queue.skipping,
+      queue.steering,
+    ]);
+
     useEffect(() => {
       if (!target) return;
       const handle: SessionTaskQueueRefreshHandle = {

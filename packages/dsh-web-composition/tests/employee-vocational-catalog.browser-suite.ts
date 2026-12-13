@@ -86,10 +86,12 @@ async function capture(
     columns?: number;
     gridSelector?: string;
     dialogWidth?: number;
+    hoverInstalled?: Locator;
+    verify?(): Promise<void>;
   } = {},
 ) {
-  for (const width of [1440, 390]) {
-    const height = width === 1440 ? 900 : 844;
+  for (const width of [1440, 1280, 390]) {
+    const height = width === 390 ? 844 : 900;
     await page.setViewportSize({ width, height });
     for (const theme of ['light', 'dark'] as const) {
       await page.evaluate(
@@ -102,6 +104,26 @@ async function capture(
       );
       await locator.waitFor();
       await page.mouse.move(0, 0);
+      if (options.hoverInstalled) {
+        const card = options.hoverInstalled;
+        await card.hover({ position: { x: 12, y: 16 } });
+        const button = card.getByRole('button', {
+          name: '已安装',
+          exact: true,
+        });
+        await expect
+          .poll(() =>
+            button.evaluate((node) => {
+              const style = getComputedStyle(node, '::before');
+              return (
+                style.borderBottomWidth === '1px' &&
+                style.backgroundColor !==
+                  getComputedStyle(node.closest('article')!).backgroundColor
+              );
+            }),
+          )
+          .toBe(true);
+      }
       await page.evaluate(async () => {
         await document.fonts.ready;
         await new Promise<void>((done) =>
@@ -111,12 +133,16 @@ async function capture(
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth),
       ).toBe(width);
-      expect(
-        await page
-          .locator('section[aria-label="职业技能"]')
-          .evaluate((element) => element.scrollWidth - element.clientWidth),
-      ).toBeLessThanOrEqual(0);
+      const vocational = page.locator('section[aria-label="职业技能"]');
+      if (await vocational.count())
+        expect(
+          await vocational.evaluate(
+            (element) => element.scrollWidth - element.clientWidth,
+          ),
+        ).toBeLessThanOrEqual(0);
       if (options.columns !== undefined) {
+        const columns =
+          width === 390 ? 1 : width === 1280 ? 2 : options.columns;
         const grid = locator.locator(
           options.gridSelector ?? '[data-slot="workbench-capability-grid"]',
         );
@@ -129,7 +155,7 @@ async function capture(
                 getComputedStyle(element).gridTemplateColumns.split(' ').length,
             ),
           ),
-        ).toEqual(Array(count).fill(width === 390 ? 1 : options.columns));
+        ).toEqual(Array(count).fill(columns));
       }
       if (options.dialogWidth !== undefined) {
         const box = (await locator.boundingBox())!;
@@ -140,6 +166,7 @@ async function capture(
         expect(box.x + box.width).toBeLessThanOrEqual(width - 16);
       }
       await expectPickerAlignment(locator);
+      await options.verify?.();
       await page.screenshot({
         path: join(out, name + '-' + width + '-' + theme + '.png'),
         animations: 'disabled',
@@ -233,9 +260,16 @@ export function registerVocationalCatalogTests() {
         const second = sidebar.getByRole('tab', { name: '验收行业包二 0' });
         const summary = page.getByRole('region', { name: '验收行业包一' });
         const picker = summary.getByRole('region', { name: '按员工启用' });
+        const expand = (pack: Locator) =>
+          pack.getByRole('button', { name: /^按员工启用 / });
         const all = picker.getByRole('checkbox', { name: '全选', exact: true });
         const records = page.locator('[aria-label="夹具写入"]');
         await first.waitFor();
+        expect(await expand(summary).getAttribute('aria-expanded')).toBe(
+          'false',
+        );
+        expect(await all.isVisible()).toBe(false);
+        await expand(summary).click();
         expect(
           await summary.getByText('配套环境', { exact: true }).count(),
         ).toBe(1);
@@ -254,12 +288,18 @@ export function registerVocationalCatalogTests() {
         expect(await all.isChecked()).toBe(true);
         await first.press('ArrowDown');
         expect(await second.getAttribute('aria-selected')).toBe('true');
+        const secondPack = page.getByRole('region', { name: '验收行业包二' });
+        await expand(secondPack).click();
         expect(
           await page
             .getByRole('switch', { name: '策划员工' })
             .getAttribute('aria-checked'),
         ).toBe('false');
         await second.press('ArrowUp');
+        expect(await expand(summary).getAttribute('aria-expanded')).toBe(
+          'false',
+        );
+        await expand(summary).click();
         expect(await all.isChecked()).toBe(true);
         await all.click();
         await expect.poll(() => all.isChecked()).toBe(false);
@@ -273,7 +313,7 @@ export function registerVocationalCatalogTests() {
         const grid = page
           .getByRole('region', { name: '通用技能', exact: true })
           .locator('[data-slot="workbench-capability-grid"]');
-        for (const width of [1440, 960, 390]) {
+        for (const width of [1440, 1280, 960, 390]) {
           await page.setViewportSize({ width, height: 900 });
           for (const dark of [false, true]) {
             await page.evaluate(
@@ -286,11 +326,30 @@ export function registerVocationalCatalogTests() {
                 (node) =>
                   getComputedStyle(node).gridTemplateColumns.split(' ').length,
               ),
-            ).toBe(width === 1440 ? 3 : width === 960 ? 2 : 1);
+            ).toBe(width >= 1280 ? 3 : width === 960 ? 2 : 1);
             expect(
               await page.evaluate(() => document.documentElement.scrollWidth),
             ).toBe(width);
+            const header = (await expand(summary).boundingBox())!;
+            const checkbox = (await all.boundingBox())!;
+            const checkboxText = (await picker
+              .getByText('全选', { exact: true })
+              .boundingBox())!;
+            const rows = picker.getByRole('listitem');
+            const firstRow = (await rows.first().boundingBox())!;
+            expect(checkbox.x).toBeGreaterThan(header.x + header.width / 2);
+            expect(checkboxText.x + checkboxText.width).toBeCloseTo(
+              header.x + header.width,
+              0,
+            );
+            expect(checkbox.y).toBeGreaterThanOrEqual(header.y + header.height);
+            expect(checkbox.y + checkbox.height).toBeLessThan(firstRow.y);
             await expectPickerAlignment(summary);
+            expect(
+              await rows.evaluateAll((nodes) =>
+                nodes.map((node) => node.getBoundingClientRect().height),
+              ),
+            ).toEqual([36, 36]);
             if (width !== 960)
               await page.screenshot({
                 path: join(
@@ -400,6 +459,20 @@ export function registerVocationalCatalogTests() {
             deviceScaleFactor: 1,
           });
           await login.close();
+          let nativePrompts = 0;
+          page.on('request', (request) => {
+            if (
+              request.method() === 'POST' &&
+              new URL(request.url()).pathname === '/api/session/prompt'
+            )
+              nativePrompts++;
+          });
+          page.on('websocket', (socket) =>
+            socket.on('framesent', ({ payload }) => {
+              if (payload.toString().includes('session/prompt'))
+                nativePrompts++;
+            }),
+          );
           page.setDefaultTimeout(7000);
           const errors: string[] = [];
           page.on('pageerror', (error) =>
@@ -607,11 +680,31 @@ export function registerVocationalCatalogTests() {
             | undefined;
           let lostSkillReplays = 0;
           const repository = 'https://github.com/example/translation-review';
-          await page.route('**/api/v1/me/native-task-queue?*', (route) =>
-            route.fulfill({
-              json: { tasks: [], activeLimit: 4, nextCursor: null },
-            }),
-          );
+          const queueUrl = '**/api/v1/me/native-task-queue?*';
+          let holdQueue = false;
+          let queueReadsDuringFailure = 0;
+          let continuationIdle = false;
+          let releaseOldQueue!: () => void;
+          let releaseNewQueue!: () => void;
+          const oldQueue = new Promise<void>((resolve) => {
+            releaseOldQueue = resolve;
+          });
+          const newQueue = new Promise<void>((resolve) => {
+            releaseNewQueue = resolve;
+          });
+          await page.route(queueUrl, async (route) => {
+            const read = holdQueue ? ++queueReadsDuringFailure : 0;
+            if (read === 1) await oldQueue;
+            if (read === 2) await newQueue;
+            await route.fulfill({
+              json: {
+                tasks: [],
+                activeLimit: 4,
+                nextCursor: null,
+                continuationIdle: read < 2 || continuationIdle,
+              },
+            });
+          });
           await page.route(
             '**/api/v1/employee-instances/*/modules?*',
             async (route) => {
@@ -955,6 +1048,117 @@ export function registerVocationalCatalogTests() {
           const draft = page.locator(
             '[data-composer-input][contenteditable="true"]',
           );
+          async function clearDraft() {
+            await draft.press('ControlOrMeta+a');
+            await draft.press('Backspace');
+            await expect
+              .poll(async () => (await draft.innerText()).trim())
+              .toBe('');
+          }
+          const continuationProbe = join(
+            host.root,
+            'fixture-plugin/continuation-model-calls.txt',
+          );
+          await writeFile(continuationProbe, '0');
+          holdQueue = true;
+          await expect.poll(() => queueReadsDuringFailure).toBe(1);
+          await draft.fill('验证模型中断。');
+          await page
+            .getByRole('button', { name: '发送消息', exact: true })
+            .click();
+          const continueDraft = page.getByRole('button', {
+            name: '填入续办草稿',
+          });
+          await page.getByText('PI_AI_ERROR', { exact: true }).waitFor();
+          releaseOldQueue();
+          await expect.poll(() => queueReadsDuringFailure).toBe(2);
+          expect(await continueDraft.count()).toBe(0);
+          const unsettled = page.waitForResponse(queueUrl);
+          releaseNewQueue();
+          expect((await (await unsettled).json()).continuationIdle).toBe(false);
+          expect(await continueDraft.count()).toBe(0);
+          continuationIdle = true;
+          try {
+            await continueDraft.waitFor();
+          } catch (cause) {
+            const chat = await page
+              .locator('[data-conversation-content]')
+              .innerText();
+            throw new Error(
+              `No continuation action after ${nativePrompts} native prompts. ${chat}\n${errors.join('\n')}`,
+              { cause },
+            );
+          }
+          const promptsBeforeContinuation = nativePrompts;
+          expect(await readFile(continuationProbe, 'utf8')).toBe('1');
+          await draft.fill('请保留这段原输入。');
+          await continueDraft.click();
+          await page.getByText('当前对话已有草稿，原输入已保留。').waitFor();
+          expect(await draft.innerText()).toBe('请保留这段原输入。');
+          await clearDraft();
+          await continueDraft.dblclick();
+          await expect
+            .poll(() => draft.innerText())
+            .toMatch(/^请接着处理上一轮中断的任务。/);
+          const continued = await draft.innerText();
+          await continueDraft.click();
+          expect(await draft.innerText()).toBe(continued);
+          const failureRow = page.locator(
+            '[data-chat-flow-kind="turn-error"] [role="status"]',
+          );
+          const inlineNotice = page
+            .locator('[data-chat-flow-kind="turn-tail"]')
+            .getByRole('status');
+          await capture(page, continueDraft, out, 'continuation', {
+            verify: async () => {
+              await expect
+                .poll(() => inlineNotice.textContent())
+                .toBe('当前对话已有草稿，原输入已保留。');
+              const row = (await failureRow.boundingBox())!;
+              const action = (await continueDraft.boundingBox())!;
+              const notice = (await inlineNotice.boundingBox())!;
+              expect(action.x).toBeCloseTo(row.x, 0);
+              expect(action.width).toBeLessThan(row.width / 2);
+              expect(notice.x + notice.width).toBeLessThanOrEqual(
+                row.x + row.width + 0.5,
+              );
+              expect(
+                await page
+                  .locator('[data-composer-seat]')
+                  .getByText('当前对话已有草稿，原输入已保留。')
+                  .count(),
+              ).toBe(0);
+              expect(
+                await failureRow
+                  .locator('code')
+                  .evaluate(
+                    (code) =>
+                      getComputedStyle(code).lineHeight ===
+                      getComputedStyle(code.parentElement!).lineHeight,
+                  ),
+              ).toBe(true);
+            },
+          });
+          expect(nativePrompts).toBe(promptsBeforeContinuation);
+          expect(await readFile(continuationProbe, 'utf8')).toBe('1');
+          const composerMessage = '另一条原生输入提示也和输入框对齐。';
+          await page.evaluate(
+            (text) => window.__a6Observed!.notifyComposer(text),
+            composerMessage,
+          );
+          const composerNotice = page
+            .locator('[data-composer-seat]')
+            .getByText(composerMessage, { exact: true });
+          await capture(page, composerNotice, out, 'native-composer-notice', {
+            verify: async () => {
+              const card = (await page
+                .locator('[data-composer-card]')
+                .boundingBox())!;
+              const notice = (await composerNotice.boundingBox())!;
+              expect(notice.x).toBeCloseTo(card.x, 0);
+              expect(notice.width).toBeCloseTo(card.width, 0);
+            },
+          });
           await draft.fill('请保留这段原输入。');
           const originalSession = await vi.waitFor(async () => {
             const session = await readSession();
@@ -1456,7 +1660,7 @@ export function registerVocationalCatalogTests() {
             await select(/^应用插件 /);
             expect(brandShelfReads).toBe(beforeBatch + 1);
             await media
-              .getByText('已安装 · 启用状态待确认', { exact: true })
+              .getByText(`AllRice 官方 · ${brandMediaRelease.contentVersion}`)
               .waitFor();
             await detail('品牌自媒体').click();
             expect(
@@ -1479,6 +1683,9 @@ export function registerVocationalCatalogTests() {
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
           await capture(page, shelf, out, 'plugins', { columns: 3 });
+          await capture(page, shelf, out, 'plugins-installed-hover', {
+            hoverInstalled: media,
+          });
           await detail('品牌自媒体').click();
           await capture(page, plugin, out, 'plugin-detail', {
             dialogWidth: 432,
@@ -1531,7 +1738,9 @@ export function registerVocationalCatalogTests() {
           );
           await page.keyboard.press('Escape');
           await plugin.waitFor({ state: 'hidden' });
-          await media.getByText(/已安装 · 未启用/).waitFor();
+          await media
+            .getByText(`AllRice 官方 · ${brandMediaRelease.contentVersion}`)
+            .waitFor();
           expect(
             await media
               .getByRole('button', { name: '打开面板', exact: true })
@@ -1539,11 +1748,14 @@ export function registerVocationalCatalogTests() {
           ).toBe(0);
           const configure = dialog('团队任务');
           const child = card('子智能体');
-          await child.getByText(/已启 1 位员工/).waitFor();
+          await child.getByText(/^DSH 原生 · \d/).waitFor();
           await child
             .getByRole('button', { name: '已安装', exact: true })
             .click();
           const childManage = dialog('子智能体');
+          expect(
+            await childManage.getByRole('switch', { checked: true }).count(),
+          ).toBe(1);
           await childManage
             .getByRole('button', { name: '保存', exact: true })
             .waitFor();
@@ -1782,6 +1994,8 @@ export function registerVocationalCatalogTests() {
           expect(employeeGridHeights.length).toBeGreaterThanOrEqual(4);
           for (const h of employeeGridHeights) {
             expect(h).toBeCloseTo(employeeGridHeights[0]!, 0);
+            expect(h).toBeGreaterThanOrEqual(36);
+            expect(h).toBeLessThanOrEqual(38);
           }
           await page.setViewportSize({ width: 1160, height: 900 });
           await expect
@@ -1795,7 +2009,7 @@ export function registerVocationalCatalogTests() {
                 ),
             )
             .toBe(2);
-          await page.setViewportSize({ width: 1440, height: 500 });
+          await page.setViewportSize({ width: 1440, height: 420 });
           const empSticky = await shelf.evaluate((el) => {
             el.scrollTop = el.scrollHeight;
             const pageBox = el.getBoundingClientRect();
@@ -1872,17 +2086,19 @@ export function registerVocationalCatalogTests() {
           expect(
             await page.evaluate(() => document.documentElement.scrollWidth),
           ).toBe(390);
-          expect(
-            await employeeTabs.evaluate((el) => ({
-              position: getComputedStyle(el).position,
-              flexDirection: getComputedStyle(el).flexDirection,
-              orientation: el.getAttribute('data-orientation'),
-            })),
-          ).toEqual({
-            position: 'static',
-            flexDirection: 'row',
-            orientation: 'horizontal',
-          });
+          await expect
+            .poll(() =>
+              employeeTabs.evaluate((el) => ({
+                position: getComputedStyle(el).position,
+                flexDirection: getComputedStyle(el).flexDirection,
+                orientation: el.getAttribute('data-orientation'),
+              })),
+            )
+            .toEqual({
+              position: 'static',
+              flexDirection: 'row',
+              orientation: 'horizontal',
+            });
           await page.mouse.move(0, 0);
           await page.screenshot({
             path: join(out, 'employee-collapsed-390-dark.png'),
@@ -2223,7 +2439,7 @@ export function registerVocationalCatalogTests() {
           expect(await readSession()).toEqual(originalSession);
           await openCatalog(page);
           await card('前端设计')
-            .getByText(/已安装 · 未启用/)
+            .getByText(/^官方技能 · \d/)
             .waitFor();
           expect(await add.count()).toBe(0);
           expect(
@@ -2288,7 +2504,7 @@ export function registerVocationalCatalogTests() {
                     memoryTierMiB: release.defaultMemoryTierMiB,
                     volumes: [...volumes],
                     revision: 1,
-                    volumeHealth: 'mounted',
+                    volumeHealth: 'pending_host_probe',
                     canManage: false,
                     employees: [
                       {
@@ -2311,6 +2527,40 @@ export function registerVocationalCatalogTests() {
           );
           const industry = page.getByRole('tab', { name: /^行业能力 1/ });
           await industry.click();
+          const groupFilters = shelf.getByRole('group', {
+            name: '行业内容分类筛选',
+          });
+          await groupFilters
+            .getByRole('button', { name: /^全部内容 / })
+            .waitFor();
+          const heights = await groupFilters
+            .getByRole('button')
+            .evaluateAll((items) =>
+              items.map((item) => item.getBoundingClientRect().height),
+            );
+          expect(new Set(heights).size).toBe(1);
+          const packPicker = shelf.getByRole('region', {
+            name: '按员工启用',
+            exact: true,
+          });
+          const packToggle = packPicker.getByRole('button', {
+            name: /^按员工启用 /,
+          });
+          expect(await packToggle.getAttribute('aria-expanded')).toBe('false');
+          await capture(page, shelf, out, 'materials-overview', { columns: 3 });
+          await packToggle.click();
+          await capture(page, shelf, out, 'materials-employee-picker');
+          await packToggle.click();
+          const quality = catalog.qualityRules[0]!.name;
+          await detail(quality).click();
+          const rule = dialog(quality);
+          expect(
+            await rule
+              .locator('[data-without-footer]')
+              .evaluate((node) => getComputedStyle(node).paddingBlockEnd),
+          ).toBe('20px');
+          await capture(page, rule, out, 'materials-quality-rule');
+          await rule.getByRole('button', { name: '关闭', exact: true }).click();
           const model = catalog.models.find((item) => item.id === 'chgnet')!;
           const name = model.name + ' ' + model.version;
           await detail(name).click();
@@ -2330,9 +2580,10 @@ export function registerVocationalCatalogTests() {
             .waitFor();
           expect(
             await modelDialog
-              .getByRole('button', { name: '用这个例子' })
-              .count(),
-          ).toBe(0);
+              .getByRole('button', { name: '引用到对话' })
+              .isDisabled(),
+          ).toBe(true);
+          await modelDialog.getByText('需要的环境或资源待挂载。').waitFor();
           const modelText = await modelDialog.innerText();
           if (process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR)
             await capture(page, modelDialog, out, model.id);
@@ -2342,12 +2593,59 @@ export function registerVocationalCatalogTests() {
           await shelf
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
-          async function clearDraft() {
-            await draft.press('ControlOrMeta+a');
-            await draft.press('Backspace');
-            await expect
-              .poll(async () => (await draft.innerText()).trim())
-              .toBe('');
+          for (const [title, task] of [
+            ['pymatgen + ASE 2026.10.24 / 3.30.0', '请用 pymatgen'],
+            ['SSSP 赝势与材料基础参考集', '请从 SSSP 参考集中'],
+            ['MatterSim-v1 1M 1.2.2', '请用 MatterSim'],
+          ] as const) {
+            if (title !== 'pymatgen + ASE 2026.10.24 / 3.30.0')
+              await clearDraft();
+            await openCatalog(page);
+            await industry.click();
+            await detail(title).click();
+            const surface = dialog(title);
+            const quote = surface.getByRole('button', { name: '引用到对话' });
+            const example = surface.getByRole('button', { name: task });
+            expect(await quote.isEnabled()).toBe(true);
+            expect(await example.isEnabled()).toBe(true);
+            await surface
+              .getByText(
+                '所需资源会在员工环境启动时验封。草稿会先核对挂载和版本。',
+              )
+              .waitFor();
+            if (title.startsWith('pymatgen')) {
+              await quote.click();
+              await surface
+                .getByText('当前对话有草稿或正在提交，原输入已保留。')
+                .waitFor();
+              await surface
+                .getByRole('button', { name: '关闭', exact: true })
+                .click();
+              await shelf
+                .getByRole('button', { name: '返回聊天', exact: true })
+                .click();
+              expect(await draft.innerText()).toBe('请保留这段原输入。');
+              await clearDraft();
+              await openCatalog(page);
+              await industry.click();
+              await detail(title).click();
+            }
+            await capture(
+              page,
+              surface,
+              out,
+              `materials-reference-${title.split(' ')[0]}`,
+            );
+            if (title.startsWith('MatterSim')) {
+              await quote.click();
+              await expect
+                .poll(() => draft.innerText())
+                .toContain('请参考 MatterSim');
+            } else {
+              await example.click();
+              await expect.poll(() => draft.innerText()).toContain(task);
+            }
+            expect(await draft.innerText()).toMatch(/^请先核对所需的只读资源/);
           }
           const drafts: string[] = [];
           const mentions: string[] = [];

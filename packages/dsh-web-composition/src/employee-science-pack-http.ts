@@ -178,6 +178,7 @@ export function invalidateIndustryPackCache() {
 
 export function peekCachedIndustryPacks(
   scope: SciencePackClientScope,
+  allowStale = false,
 ): MeIndustryPacksResponse | undefined {
   if (
     boundQueryHub &&
@@ -192,20 +193,15 @@ export function peekCachedIndustryPacks(
   const key = sciencePackScopeKey(scope);
   if (currentScope !== key) return undefined;
   const entry = cachedEntries.get(key);
-  if (entry) {
-    if (Date.now() - entry.receivedAt >= CACHE_TTL_MS) {
-      cachedEntries.delete(key);
-    } else {
-      return entry.value;
-    }
-  }
+  if (entry && (allowStale || Date.now() - entry.receivedAt < CACHE_TTL_MS))
+    return entry.value;
   const queryScope = openIndustryPackQueryScope(scope);
   if (queryScope && !queryScope.signal.aborted) {
     const cached = queryScope.getData<CachedEntry>('industry-packs');
     if (
       cached &&
       cached.scope === key &&
-      Date.now() - cached.receivedAt < CACHE_TTL_MS
+      (allowStale || Date.now() - cached.receivedAt < CACHE_TTL_MS)
     ) {
       return cached.value;
     }

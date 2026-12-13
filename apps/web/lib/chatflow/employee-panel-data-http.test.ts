@@ -246,6 +246,38 @@ it.each([403, 404])(
   },
 );
 
+it('reports an item withdrawal during delivery publication to its owner', async () => {
+  const f = fixture();
+  const onAccessLoss = vi.fn();
+  const client = createEmployeePanelsHttpClient(f.selection, {
+    fetch: f.fetcher,
+    onAccessLoss,
+  });
+  f.fetcher.mockResolvedValueOnce(
+    new Response(null, {
+      status: 404,
+      headers: { 'x-allrice-panel-access-loss': 'item' },
+    }),
+  );
+  await expect(
+    client.publishFile(
+      {
+        workspaceId: f.workspaceId,
+        origin: 'file',
+        objectId: f.objectId,
+        requestId: randomUUID(),
+        audience: { scope: 'personal', departmentIds: [] },
+        purpose: '',
+      },
+      f.signal,
+    ),
+  ).rejects.toMatchObject({
+    operation: 'publish-file',
+    cause: { status: 404 },
+  });
+  expect(onAccessLoss).toHaveBeenCalledExactlyOnceWith('item');
+});
+
 it.each([401, 403, 404])(
   'drops pending materials on %i and fences a prior owner',
   async (status) => {

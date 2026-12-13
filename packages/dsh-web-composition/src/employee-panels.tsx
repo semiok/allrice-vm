@@ -9,7 +9,10 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  IconChecklistOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PropsRuntime,
   SessionIdOf,
@@ -35,6 +38,7 @@ import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employ
 import { EmployeeCapabilitiesWorkflow } from '../../../apps/web/app/chatflow/employee-capabilities-workflow';
 import {
   WorkbenchEntries,
+  WorkbenchGuideAction,
   WorkbenchStart,
   moduleLabels,
 } from '../../../apps/web/app/chatflow/workbench-modules';
@@ -50,6 +54,7 @@ import {
 } from '../../../apps/web/app/chatflow/use-workbench-panel-query-scope';
 import {
   ReferencePublicationQuerySchema,
+  type NativeDeliveryResolutionSchema,
   type ReferenceSearchCursorSchema,
 } from '@allrice/contracts';
 import type { z } from 'zod';
@@ -776,7 +781,36 @@ export function EmployeePanelsEntries({
   );
 }
 
-/** Native guide tab/chrome remain the owner; reuse the existing four cards. */
+function EmployeeScienceReviewEntry({
+  pack,
+  sessionId,
+  visible,
+  destination,
+  open,
+}: {
+  pack: Context['allriceScienceReviewPack'];
+  sessionId: SessionIdOf;
+  visible: boolean;
+  destination?: { seriesId: string; versionId: string };
+  open: () => void;
+}) {
+  if (!pack.useEnabled(sessionId, visible)) return null;
+  return destination ? (
+    <div className={css.deliveryReviewAction}>
+      <Button type="button" variant="outline" size="sm" onClick={open}>
+        科研评审板中查看
+      </Button>
+    </div>
+  ) : (
+    <WorkbenchGuideAction
+      icon={<IconChecklistOutlineRegular size={27} />}
+      title="科研评审板"
+      description="查看科研产物、标注图表并核验待办"
+      onClick={open}
+    />
+  );
+}
+
 export function EmployeePanelsGuide({
   ctx,
   binding,
@@ -788,12 +822,35 @@ export function EmployeePanelsGuide({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const { tab } = useTabInfo();
+  const sciencePack = ctx.get?.('allriceScienceReviewPack');
   if (!snapshot || !tab.visible) return null;
   return (
     <div className={`${css.surface} ${css.body}`}>
       <WorkbenchStart
         experience={!!snapshot.experience}
         workflow={!!snapshot.workflow}
+        additionalEntry={
+          sciencePack && (
+            <EmployeeScienceReviewEntry
+              pack={sciencePack}
+              sessionId={sessionId}
+              visible={tab.visible}
+              open={() => {
+                assertEmployeePanelSession(ctx, sessionId);
+                assertEmployeePanelsCurrent(
+                  binding,
+                  sessionId,
+                  snapshot,
+                  tab.signal,
+                );
+                tab.actions.openResource(
+                  formatScienceBundleResourceAddress({ sessionId }),
+                  { replaceTab: true },
+                );
+              }}
+            />
+          )
+        }
         onOpen={(kind) => {
           assertEmployeePanelSession(ctx, sessionId);
           assertEmployeePanelsCurrent(binding, sessionId, snapshot, tab.signal);
@@ -1004,6 +1061,7 @@ export function EmployeeNativeDelivery({
   const snapshot = useOwner(binding, sessionId);
   const { tab } = useTabInfo();
   const visit = tab.navigation.revision;
+  const sciencePack = ctx.get?.('allriceScienceReviewPack');
   const data = snapshot?.files.dataClient;
   const filesScope = snapshot?.files.queryScope;
   const scopeRevision = useSyncExternalStore(
@@ -1047,6 +1105,9 @@ export function EmployeeNativeDelivery({
     revision?: number;
     requestId?: string;
     fileName?: string;
+    scienceBundle?: z.infer<
+      typeof NativeDeliveryResolutionSchema
+    >['scienceBundle'];
   }>();
   useEffect(() => {
     const address = nativeDeliveryAddress(ctx, tab.contentId);
@@ -1162,12 +1223,12 @@ export function EmployeeNativeDelivery({
       const coordinate = await deliveryDigest([sessionId, path]);
       assertCurrent();
       try {
-        const { objectId } = await data.resolveNativeDelivery(
+        const delivery = await data.resolveNativeDelivery(
           { workspaceId, coordinate, occurrence },
           active,
         );
         assertCurrent();
-        setResolution({ signal, revision, objectId });
+        setResolution({ signal, revision, ...delivery });
       } catch (cause) {
         if (
           getWorkbenchErrorStatus(cause) !== 404 ||
@@ -1290,20 +1351,47 @@ export function EmployeeNativeDelivery({
   return (
     <div className={`${css.surface} ${css.body}`}>
       {current?.objectId ? (
-        <EmployeePanelContent
-          ctx={ctx}
-          binding={binding}
-          sessionId={sessionId}
-          signal={signal}
-          kind="files"
-          snapshot={{
-            ...snapshot,
-            filePreview: {
-              objectId: current.objectId,
-              close: tab.actions.close,
-            },
-          }}
-        />
+        <div className={css.deliveryPreview}>
+          {sciencePack && current.scienceBundle && (
+            <EmployeeScienceReviewEntry
+              pack={sciencePack}
+              sessionId={sessionId}
+              visible={tab.visible}
+              destination={current.scienceBundle}
+              open={() => {
+                assertEmployeePanelSession(ctx, sessionId);
+                assertEmployeePanelsCurrent(
+                  binding,
+                  sessionId,
+                  snapshot,
+                  signal,
+                );
+                tab.actions.openResource(
+                  formatScienceBundleResourceAddress({
+                    sessionId,
+                    ...current.scienceBundle,
+                  }),
+                );
+              }}
+            />
+          )}
+          <div className={css.deliveryPreviewFile}>
+            <EmployeePanelContent
+              ctx={ctx}
+              binding={binding}
+              sessionId={sessionId}
+              signal={signal}
+              kind="files"
+              snapshot={{
+                ...snapshot,
+                filePreview: {
+                  objectId: current.objectId,
+                  close: tab.actions.close,
+                },
+              }}
+            />
+          </div>
+        </div>
       ) : current?.requestId ? (
         <>
           <strong>{current.fileName}</strong>

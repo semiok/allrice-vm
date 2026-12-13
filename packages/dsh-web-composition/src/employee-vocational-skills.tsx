@@ -535,6 +535,7 @@ function VocationalPage({
       <div className={css.back}>
         <Button
           variant="outline"
+          className={css.backButton}
           startIcon={<IconChevronLeftOutlineRegular size={16} />}
           onClick={back}
         >
@@ -1529,30 +1530,8 @@ function VocationalView({
         : research
           ? IconSearchOutlineRegular
           : IconSkillOutlineRegular;
-    const enabled =
-      candidate &&
-      enabledEmployeesFor(candidate).filter((id) =>
-        employees.some((employee) => employee.id === id),
-      ).length;
     const state = candidate?.state ?? item.state;
-    const builtinEnabled =
-      state === 'builtin' ? builtinEmployeeCount(item) : undefined;
-    const lifecycleMeta =
-      state === 'builtin'
-        ? builtinEnabled === undefined
-          ? '平台内置 · 当前员工'
-          : builtinEnabled === employees.length
-            ? '基础内置 · 全员'
-            : `基础内置 · 已启 ${builtinEnabled} 位员工`
-        : state === 'installed'
-          ? enabled
-            ? `已启 ${enabled} 位员工`
-            : '已安装 · 未启用'
-          : [item.source, item.version].filter(Boolean).join(' · ');
-    const meta =
-      state === 'installed' && !item.official
-        ? `${item.source} · ${lifecycleMeta}`
-        : lifecycleMeta;
+    const meta = [item.source, item.version].filter(Boolean).join(' · ');
     return (
       <EmployeeVocationalCatalogCard
         key={item.id}

@@ -203,15 +203,14 @@ suite('mobile employee shell in the installed native profile', () => {
           name: '打开科研评审板',
           exact: true,
         });
+        expect(await board.count()).toBe(0);
         const actions = card.getByRole('button', {
           name: /^(科研评审板|查看详情)$/,
         });
         expect(await actions.count()).toBe(2);
         await reachable(catalog);
-        await reachable(board);
         await reachable(corner);
         if (mobile) {
-          expect((await board.boundingBox())!.width).toBe(26);
           const titleBox = (await page
             .getByRole('navigation', { name: '会话层级' })
             .getByText(/^核对销售记录/)

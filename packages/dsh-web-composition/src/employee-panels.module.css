@@ -65,6 +65,22 @@
   position: relative;
 }
 
+.deliveryPreview {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.deliveryReviewAction {
+  align-self: flex-end;
+  padding: var(--ar-space-2) var(--ar-space-3);
+}
+
+.deliveryPreviewFile {
+  flex: 1;
+  min-height: 0;
+}
+
 .publicationNotice {
   position: sticky;
   bottom: var(--ar-space-3);

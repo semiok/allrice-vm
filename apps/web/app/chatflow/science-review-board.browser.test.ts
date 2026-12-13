@@ -89,6 +89,10 @@ integration(
     const previewFailureThreadId = randomUUID();
     const candidatePath = '/work/NaCl_XRD.png';
     const candidateId = randomUUID();
+    let rasterObjectId: string;
+    let rasterVersionId: string;
+    const rasterSeriesId = randomUUID();
+    let structuredRasterObjectId: string;
     const candidateBytes = Buffer.from(
       'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jvWQAAAAASUVORK5CYII=',
       'base64',
@@ -194,6 +198,7 @@ integration(
         | 'research-computation-bundle'
         | 'research-characterization-bundle';
       preview: Record<string, unknown>;
+      mediaType?: 'image/png';
       createdAt: string;
       receipt?: {
         verdict: 'pass' | 'warn' | 'blocked' | 'not_applicable';
@@ -211,7 +216,7 @@ integration(
            size_bytes, checksum, visibility, immutable, state, created_at)
         values
           (${objectId}, ${memberUser.organizationId}, ${memberUser.workspaceId},
-           ${memberUser.user.id}, 'exports', ${`sci-e2e/${objectId}`}, 'application/json',
+           ${memberUser.user.id}, 'exports', ${`sci-e2e/${objectId}`}, ${input.mediaType ?? 'application/json'},
            1024, ${checksum}, 'private', true, 'ready', ${input.createdAt})`;
 
       await db`
@@ -258,7 +263,7 @@ integration(
              ${db.json(input.receipt.summary as never)}, ${db.json({ env: 'materials-phase1-native' } as never)},
              ${input.createdAt})`;
       }
-      return { versionId, checksum };
+      return { versionId, objectId, checksum };
     }
 
     async function seedPngCandidate(input: {
@@ -409,6 +414,7 @@ integration(
         fileName: 'lifepo4_rate_v1.json',
         title: 'LiFePO4 倍率充放电曲线',
         manifestType: 'research-figure-bundle',
+        mediaType: 'image/png',
         createdAt: '2026-12-11T08:00:00.000Z',
         preview: {
           panelId: 'fig-rate-main',
@@ -712,16 +718,20 @@ integration(
         },
       });
 
-      await seedVersion({
-        seriesId: randomUUID(),
+      structuredRasterObjectId = figV1.objectId;
+      const raster = await seedVersion({
+        seriesId: rasterSeriesId,
         version: 1,
         runId,
         fileName: 'NaCl_XRD.png',
         title: '同名旧版 NaCl_XRD.png',
         manifestType: 'research-figure-bundle',
-        preview: {},
+        preview: { panelId: 'nacl-xrd' },
+        mediaType: 'image/png',
         createdAt: '2026-12-11T07:00:00.000Z',
       });
+      rasterObjectId = raster.objectId;
+      rasterVersionId = raster.versionId;
       await seedPngCandidate({
         threadId,
         runId,
@@ -1060,6 +1070,13 @@ integration(
               path === '/preview-failure' ? previewFailureThreadId : threadId,
             employees: [empEnabled, empOptedOut],
             candidatePath,
+            formalDelivery: {
+              objectId: rasterObjectId,
+              scienceBundle: {
+                seriesId: rasterSeriesId,
+                versionId: rasterVersionId,
+              },
+            },
           });
           const shellCss = `
             html, body, #root { margin: 0; padding: 0; height: 100%; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: var(--dsw-font-s-14); }
@@ -1127,6 +1144,273 @@ integration(
       if (fixture) await fixture.close();
       expect(failures).toEqual([]);
     }, 30_000);
+
+    it('annotates a raster-only delivery and restores the last selection while revalidating', async () => {
+      const page = await browser.newPage({
+        viewport: { width: 1280, height: 900 },
+      });
+      let release!: () => void;
+      const heldList = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let holdList = false;
+      let rasterRevoked = false;
+      let comparison: 'rasters' | 'mixed' | undefined;
+      const listUrl = '**/science/bundles?*';
+      try {
+        await page.context().addCookies([
+          {
+            name: 'fixture_session',
+            value: memberUser.session.token,
+            url: origin,
+          },
+        ]);
+        for (const objectId of [rasterObjectId, structuredRasterObjectId]) {
+          await page.route(
+            `**/deliverables/${objectId}/download?*`,
+            (route) => {
+              expect(
+                route.request().headers()['x-allrice-expected-viewer-id'],
+              ).toBe(memberUser.user.id);
+              if (rasterRevoked) return route.fulfill({ status: 403 });
+              return route.fulfill({
+                contentType: 'image/png',
+                path: 'apps/web/lib/runtime/fixtures/met166-cjk-chart.png',
+              });
+            },
+          );
+        }
+        const otherRasterId = randomUUID();
+        const otherVersionId = randomUUID();
+        await page.route(
+          `**/deliverables/${otherRasterId}/download?*`,
+          (route) =>
+            route.fulfill({ contentType: 'image/png', body: grayscalePng(3) }),
+        );
+        await page.route(
+          `**/science/bundles/${rasterSeriesId}?*`,
+          async (route) => {
+            if (!comparison) return route.continue();
+            const response = await route.fetch();
+            const payload = await response.json();
+            const original = payload.versions[0];
+            const newer = {
+              ...original,
+              version: 2,
+              versionId: otherVersionId,
+              parentVersionId: rasterVersionId,
+              title: '独立第二版',
+              annotations: [],
+              preview: {
+                ...original.preview,
+                rasterObjectId: otherRasterId,
+                ...(comparison === 'mixed' && {
+                  figure: {
+                    curves: [
+                      { id: 'curve', label: '曲线', points: [{ x: 1, y: 2 }] },
+                    ],
+                  },
+                }),
+              },
+            };
+            return route.fulfill({
+              response,
+              json: { ...payload, versions: [original, newer] },
+            });
+          },
+        );
+        await page.route(listUrl, async (route) => {
+          if (holdList) await heldList;
+          await route.continue();
+        });
+        await page.goto(origin);
+        await page
+          .getByRole('button', { name: /LiFePO4 倍率充放电曲线 · v2/ })
+          .click();
+        await page.getByRole('button', { name: 'v1', exact: true }).click();
+        await page.getByRole('button', { name: '查看高分静态图' }).click();
+        await page
+          .getByRole('img', { name: /LiFePO4.*高分辨率静态渲染图/ })
+          .waitFor();
+        await page.getByRole('button', { name: '切回交互图谱' }).click();
+        await page.getByRole('img', { name: /LiFePO4.*科学图谱/ }).waitFor();
+        await page
+          .getByRole('button', { name: /同名旧版 NaCl_XRD.png · v1/ })
+          .click();
+        const canvas = page.getByRole('region', { name: '科学可视化画布' });
+        const raster = canvas.getByRole('img', { name: /高分辨率静态渲染图/ });
+        await raster.waitFor();
+        expect(
+          await canvas
+            .getByRole('button', { name: /切回交互图谱|查看高分静态图/ })
+            .count(),
+        ).toBe(0);
+        const overlay = canvas.locator('svg[data-drawing]');
+        await overlay.waitFor();
+        await page.getByRole('button', { name: '矩形框选' }).click();
+        await raster.scrollIntoViewIfNeeded();
+        const box = (await raster.boundingBox())!;
+        const overlayBox = (await overlay.boundingBox())!;
+        for (const edge of ['x', 'y', 'width', 'height'] as const)
+          expect(Math.abs(overlayBox[edge] - box[edge])).toBeLessThanOrEqual(
+            0.5,
+          );
+        await page.mouse.move(
+          box.x + box.width * 0.2,
+          box.y + box.height * 0.25,
+        );
+        await page.mouse.down();
+        await page.mouse.move(
+          box.x + box.width * 0.5,
+          box.y + box.height * 0.55,
+        );
+        await page.mouse.up();
+        const comment = '请核对静态图框选区域的标注。';
+        await page.getByRole('textbox', { name: '修订意见内容' }).fill(comment);
+        await page.getByRole('button', { name: '保存标注' }).click();
+        await page.getByText(comment, { exact: true }).waitFor();
+        await page
+          .getByRole('button', { name: '填入对话草稿（零误发）' })
+          .click();
+        await expect
+          .poll(() => page.getByTestId('native-composer-input').inputValue())
+          .toContain(comment);
+        expect(
+          await page.getByTestId('composer-submit-count').textContent(),
+        ).toContain('自动发送次数：0');
+
+        for (const width of [1280, 390]) {
+          for (const theme of ['light', 'dark'] as const) {
+            await page.setViewportSize({
+              width,
+              height: width === 390 ? 844 : 900,
+            });
+            await raster.scrollIntoViewIfNeeded();
+            await assertNoOverflowAndCapture(page, {
+              width,
+              height: width === 390 ? 844 : 900,
+              theme,
+              fileName: `prc2-raster-${width}-${theme}.png`,
+            });
+          }
+        }
+        const toggle = page.getByRole('button', { name: '切换侧栏' });
+        await toggle.click();
+        await canvas.waitFor({ state: 'detached' });
+        holdList = true;
+        const refresh = page.waitForRequest(listUrl);
+        await toggle.click();
+        await refresh;
+        expect(
+          await canvas
+            .getByRole('heading', { name: /同名旧版 NaCl_XRD/ })
+            .isVisible(),
+        ).toBe(true);
+        expect(await page.getByText('正在加载科研产物…').count()).toBe(0);
+        const refreshed = page.waitForResponse(listUrl);
+        holdList = false;
+        release();
+        expect((await refreshed).ok()).toBe(true);
+        const manual = page.waitForResponse(listUrl);
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        expect((await manual).ok()).toBe(true);
+        await raster.waitFor();
+        comparison = 'rasters';
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await page.getByRole('button', { name: 'v2', exact: true }).click();
+        await page.getByRole('tab', { name: '并排对比' }).click();
+        const olderImage = canvas.getByRole('img', {
+          name: /同名旧版.*高分辨率静态渲染图/,
+        });
+        const newerImage = canvas.getByRole('img', {
+          name: /独立第二版.*高分辨率静态渲染图/,
+        });
+        await expect
+          .poll(() =>
+            olderImage.evaluate((img: HTMLImageElement) => img.naturalWidth),
+          )
+          .toBeGreaterThan(3);
+        await expect
+          .poll(() =>
+            newerImage.evaluate((img: HTMLImageElement) => img.naturalWidth),
+          )
+          .toBe(3);
+        comparison = 'mixed';
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await canvas
+          .getByRole('img', { name: /独立第二版.*科学图谱/ })
+          .waitFor();
+        await olderImage.waitFor();
+        comparison = undefined;
+        await page.getByRole('button', { name: 'v1', exact: true }).click();
+        await toggle.click();
+        await canvas.waitFor({ state: 'detached' });
+        rasterRevoked = true;
+        await toggle.click();
+        await expect
+          .poll(() => page.getByTestId('access-loss-count').textContent())
+          .toContain('：1');
+        await canvas.waitFor({ state: 'detached' });
+        expect(
+          await page.getByRole('button', { name: /同名旧版 NaCl_XRD/ }).count(),
+        ).toBe(0);
+      } finally {
+        release();
+        await page.close();
+      }
+    }, 30_000);
+
+    it(
+      'restores each live board tab while its list revalidates',
+      { timeout: 15_000 },
+      async () => {
+        const page = await browser.newPage();
+        const listUrl = '**/science/bundles?*';
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        try {
+          await page.context().addCookies([
+            {
+              name: 'fixture_session',
+              value: memberUser.session.token,
+              url: origin,
+            },
+          ]);
+          await page.goto(`${origin}/?board-tabs`);
+          const toggle = page.getByRole('button', { name: '切换评审标签页' });
+          const figure = page.getByRole('button', {
+            name: /LiFePO4 倍率充放电曲线 · v2/,
+          });
+          await figure.click();
+          await page.getByRole('button', { name: 'v1', exact: true }).click();
+          const selectedFigure = page.getByRole('heading', {
+            name: /LiFePO4 倍率充放电曲线 · v1/,
+          });
+          await selectedFigure.waitFor();
+          await toggle.click();
+          await page
+            .getByRole('button', { name: /Si 多晶 XRD Rietveld 拟合 · v1/ })
+            .click();
+          await page
+            .getByRole('heading', { name: /Si 多晶 XRD Rietveld 拟合 · v1/ })
+            .waitFor();
+          await page.route(listUrl, async (route) => {
+            await held;
+            await route.continue();
+          });
+          const refresh = page.waitForRequest(listUrl);
+          await toggle.click();
+          await refresh;
+          expect(await selectedFigure.isVisible()).toBe(true);
+          expect(await page.getByText('正在加载科研产物…').count()).toBe(0);
+        } finally {
+          release();
+          await page.close();
+        }
+      },
+    );
 
     it('distinguishes pending, opted out and failed pack reads when reopening the DSH pane after cache expiry', async () => {
       const packs = await listMeIndustryPacks(
@@ -1259,10 +1543,13 @@ integration(
             revoke(url);
           };
         });
+        const initialPack = page.waitForResponse((response) =>
+          response.url().includes('/api/v1/me/industry-packs?'),
+        );
         await page.goto(`${origin}/?pack-actions`);
-        const header = page.getByRole('button', { name: '打开科研评审板' });
         const toggle = page.getByRole('button', { name: '切换交付卡片' });
-        await header.waitFor();
+        await initialPack;
+        await toggle.waitFor();
         expect(reads).toBe(1);
         await page.clock.setFixedTime(new Date(now + 30_000));
         await toggle.click();
@@ -1342,13 +1629,14 @@ integration(
         expect(await image.isVisible()).toBe(true);
         await page.clock.setFixedTime(new Date(now + 60_000));
         await toggle.click();
-        await header.waitFor();
-        expect(reads).toBe(3);
-        expect(
-          await page.evaluate(
-            () => (window as Window & { revoked?: string[] }).revoked,
-          ),
-        ).toContain(blobUrl);
+        expect(reads).toBe(2);
+        await expect
+          .poll(() =>
+            page.evaluate(
+              () => (window as Window & { revoked?: string[] }).revoked,
+            ),
+          )
+          .toContain(blobUrl);
         const earlierExactReads = exactReads;
         optedOut = true;
         await page.clock.setFixedTime(new Date(now + 90_000));
@@ -1357,11 +1645,102 @@ integration(
         await page.getByText('文件尚未归档到交付成果。').waitFor();
         expect(await link.count()).toBe(0);
         expect(exactReads).toBe(earlierExactReads);
-        expect(reads).toBe(4);
+        expect(reads).toBe(3);
       } finally {
         await page.close();
       }
     });
+
+    it(
+      'opens the board from the right guide and the exact formal delivery, and clears on another panel withdrawal',
+      { timeout: 25_000 },
+      async () => {
+        const page = await browser.newPage({
+          viewport: { width: 1280, height: 900 },
+        });
+        page.setDefaultTimeout(7_000);
+        try {
+          const packs = await listMeIndustryPacks(
+            memberUser.context,
+            memberUser.workspaceId,
+            {},
+            fixture.db,
+          );
+          await page.route('**/api/v1/me/industry-packs?*', (route) =>
+            route.fulfill({ json: packs }),
+          );
+          await page.context().addCookies([
+            {
+              name: 'fixture_session',
+              value: memberUser.session.token,
+              url: origin,
+            },
+          ]);
+          await page.route(
+            `**/deliverables/${rasterObjectId}/download?*`,
+            (route) =>
+              route.fulfill({
+                contentType: 'image/png',
+                path: 'apps/web/lib/runtime/fixtures/met166-cjk-chart.png',
+              }),
+          );
+          await page.goto(`${origin}/?formal-actions`);
+          const guide = page.getByRole('button', {
+            name: /科研评审板.*查看科研产物/,
+          });
+          await guide.waitFor();
+          for (const width of [1280, 390])
+            for (const theme of ['light', 'dark'] as const)
+              await assertNoOverflowAndCapture(page, {
+                width,
+                height: width === 390 ? 844 : 900,
+                theme,
+                fileName: `prc2-guide-${width}-${theme}.png`,
+              });
+          await guide.click();
+          await page
+            .getByRole('button', { name: /同名旧版 NaCl_XRD.png · v1/ })
+            .waitFor();
+
+          await page.getByRole('button', { name: '切换交付卡片' }).click();
+          await page
+            .getByRole('button', { name: '查看详情', exact: true })
+            .click();
+          const exactRead = page.waitForResponse(
+            `**/science/bundles/${rasterSeriesId}?*`,
+          );
+          await page.getByRole('button', { name: '科研评审板中查看' }).click();
+          expect((await exactRead).ok()).toBe(true);
+          const image = page.getByRole('img', {
+            name: /同名旧版 NaCl_XRD.png.*高分辨率静态渲染图/,
+          });
+          await image.waitFor();
+          await page
+            .getByRole('button', { name: /LiFePO4 倍率充放电曲线 · v2/ })
+            .click();
+          await image.waitFor({ state: 'detached' });
+          const toggle = page.getByRole('button', { name: '切换交付卡片' });
+          await toggle.click();
+          await toggle.click();
+          await page
+            .getByRole('button', { name: '查看详情', exact: true })
+            .click();
+          await page.getByRole('button', { name: '科研评审板中查看' }).click();
+          await image.waitFor();
+          await page
+            .getByRole('button', { name: '模拟交付侧栏确认撤权' })
+            .click();
+          await image.waitFor({ state: 'detached' });
+          expect(
+            await page
+              .getByRole('button', { name: /同名旧版 NaCl_XRD.png · v1/ })
+              .count(),
+          ).toBe(0);
+        } finally {
+          await page.close();
+        }
+      },
+    );
 
     it(
       'keeps the review board usable when the first candidate exceeds the preview pixel limit',
@@ -1441,16 +1820,12 @@ integration(
           await page.route('**/api/v1/me/industry-packs?*', (route) =>
             route.fulfill({ json: packs }),
           );
-          await page.goto(`${origin}/preview-failure?pack-actions`);
-          const [response] = await Promise.all([
-            page.waitForResponse(
-              (res) => res.url().includes(`/${oversizedId}/preview?`),
-              { timeout: 5_000 },
-            ),
-            page
-              .getByRole('button', { name: '打开科研评审板' })
-              .click({ timeout: 5_000 }),
-          ]);
+          const preview = page.waitForResponse(
+            (res) => res.url().includes(`/${oversizedId}/preview?`),
+            { timeout: 5_000 },
+          );
+          await page.goto(`${origin}/preview-failure`);
+          const response = await preview;
           expect(response.status()).toBe(404);
           const deniedBytes = await page.request.get(response.url(), {
             headers: await response.request().allHeaders(),

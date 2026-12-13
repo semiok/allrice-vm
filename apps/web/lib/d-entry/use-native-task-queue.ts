@@ -44,6 +44,7 @@ export type UseNativeTaskQueueOptions = Readonly<{
 
 type Result = {
   view: DEntryTaskQueueView | null;
+  idleReadStartedAt: number | null;
   error: {
     kind: 'cancel' | 'edit' | 'skip' | 'steer' | 'permission';
     message: string;
@@ -62,6 +63,7 @@ type Result = {
 
 const empty: Result = {
   view: null,
+  idleReadStartedAt: null,
   error: null,
   notice: null,
   readFailed: false,
@@ -190,6 +192,7 @@ export function useNativeTaskQueue(
       clearBurst();
       show({
         view: null,
+        idleReadStartedAt: null,
         notice: null,
         readFailed: false,
         error: {
@@ -240,6 +243,7 @@ export function useNativeTaskQueue(
       if (!afterMutation && mutating) return undefined;
       dirty = false;
       const requestVersion = version;
+      const readStartedAt = performance.now();
       pending = (async () => {
         try {
           const first = await readPage();
@@ -273,6 +277,9 @@ export function useNativeTaskQueue(
               );
             show({
               view: { ...first.view, tasks, nextCursor },
+              idleReadStartedAt: first.view.continuationIdle
+                ? readStartedAt
+                : null,
               readFailed: false,
               ...(clearStaleValidation && { error: null }),
               ...(first.skipSettled && {
@@ -282,7 +289,7 @@ export function useNativeTaskQueue(
           }
         } catch {
           if (permitted && requestVersion === version)
-            show({ readFailed: true });
+            show({ readFailed: true, idleReadStartedAt: null });
         } finally {
           pending = undefined;
         }
@@ -424,6 +431,7 @@ export function useNativeTaskQueue(
       version++;
       show({
         editing: id,
+        idleReadStartedAt: null,
         error: null,
         notice: null,
       });
@@ -497,6 +505,7 @@ export function useNativeTaskQueue(
       version++;
       show({
         steering: id,
+        idleReadStartedAt: null,
         error: null,
         notice: null,
       });
@@ -589,6 +598,7 @@ export function useNativeTaskQueue(
       show({
         cancelling: skipping ? null : id,
         skipping: skipping ? id : null,
+        idleReadStartedAt: null,
         error: null,
         notice: null,
       });

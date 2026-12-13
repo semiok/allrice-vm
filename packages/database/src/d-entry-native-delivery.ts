@@ -4,6 +4,7 @@ import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
 import {
   makeObjectKey,
+  ScienceManifestTypeSchema,
   type DeliveryFormat,
   type RequestContext,
   type StorageObject,
@@ -743,7 +744,7 @@ export async function publishCapturedDEntryDelivery(
 }
 
 /** The panel caller first qualifies the current employee and owned thread. */
-export async function findDEntryNativeDelivery(
+export async function resolveDEntryNativeDelivery(
   context: RequestContext,
   selection: {
     workspaceId: string;
@@ -765,8 +766,18 @@ export async function findDEntryNativeDelivery(
     occurrence === undefined
       ? sql``
       : sql`and a.request_id=${prefix + z.hash('sha256').parse(occurrence)}`;
-  const [object] = await sql<{ object_id: string }[]>`
-    select v.object_id from allrice_deliverable_versions v
+  const [object] = await sql<
+    {
+      object_id: string;
+      series_id: string;
+      version_id: string;
+      science_type: string | null;
+    }[]
+  >`
+    select v.object_id, v.series_id, v.id as version_id,
+      case when a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
+        then a.provenance #>> '{scienceBundle,manifestType}' end as science_type
+    from allrice_deliverable_versions v
     join allrice_workbench_artifacts a on a.version_id=v.id
     join allrice_chat_sessions s on s.id=v.session_id and s.organization_id=v.organization_id
       and s.workspace_id=v.workspace_id and s.owner_id=v.owner_id
@@ -787,7 +798,21 @@ export async function findDEntryNativeDelivery(
     order by v.version desc limit 1
   `;
   if (!object) throw new DataAccessError('not_found');
-  return object.object_id;
+  return {
+    objectId: object.object_id,
+    ...(ScienceManifestTypeSchema.safeParse(object.science_type).success && {
+      scienceBundle: {
+        seriesId: object.series_id,
+        versionId: object.version_id,
+      },
+    }),
+  };
+}
+
+export async function findDEntryNativeDelivery(
+  ...args: Parameters<typeof resolveDEntryNativeDelivery>
+) {
+  return (await resolveDEntryNativeDelivery(...args)).objectId;
 }
 
 /** Abandoned reservations are never served. Claim only expired pending rows

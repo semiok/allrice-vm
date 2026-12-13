@@ -1283,6 +1283,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
       attempt.calls.delete(exec.callId);
       attempt.dispatched.add(exec.callId);
       let sealedVersion;
+      let vocationalDispatched = false;
       if (nativeToolBodyClaims.has(exec.token)) return next();
       const vocational = publishedVocationalTools.has(definition);
       let inputRejection;
@@ -1332,6 +1333,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
           } catch {
             return false;
           }
+          vocationalDispatched = true;
           return observer
             .publishMemoryCall(
               {
@@ -1423,7 +1425,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
       // DSH accepts structured failures from tools/execute. The relocated
       // Guest owner can project the authorized receipt without loading DSH.
       if (
-        inputRejection &&
+        (inputRejection || (vocational && sealedVersion)) &&
         result.isError &&
         result.error.message ===
           (vocational ? vocationalCallUnavailable : memoryCallUnavailable) &&
@@ -1437,6 +1439,16 @@ export function observeNativePrompts(scope, lifetime, capture) {
         observers.has(observer.id) &&
         (vocational || currentMemoryTools(attempt.memoryToolWitness))
       ) {
+        if (!inputRejection) {
+          const text = vocationalDispatched
+            ? '暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。'
+            : '本次职业工具调用未通过执行前校验，请核对后再试。';
+          return {
+            ...result,
+            error: { ...result.error, message: text },
+            content: [{ type: 'text', text: 'Error: ' + text }],
+          };
+        }
         const { code, text } = inputRejection;
         return {
           ...result,
