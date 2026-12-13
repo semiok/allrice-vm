@@ -21,7 +21,7 @@ import {
 } from './employee-memory-primitives.ts';
 import {
   insertEmployeeMemoryPair,
-  insertMemoryRevision,
+  revisionFromChanged,
   type MemoryRow,
 } from './employee-memory-mutation.ts';
 import { activeMemory, residentRows } from './employee-memory-read.ts';
@@ -346,22 +346,19 @@ export async function applyMemoryAction(
   let result = old;
   if (old) {
     const [archived] = await tx<
-      MemoryRow[]
-    >`update allrice_memories set archived_at=clock_timestamp(),updated_at=clock_timestamp(),revision=revision+1 where id=${old.id} and revision=${old.revision} and archived_at is null returning *`;
+      (MemoryRow & { clear_key: string | null })[]
+    >`with changed as (
+      update allrice_memories set archived_at=clock_timestamp(),updated_at=clock_timestamp(),revision=revision+1
+      where id=${old.id} and revision=${old.revision} and archived_at is null returning *
+    ), revision as (${revisionFromChanged(tx, context, 'assistant ' + action.action)})
+    select changed.*, (${lastClear(tx, s)}) clear_key from changed`;
     if (!archived) throw new EmployeeMemoryConflict();
-    await insertMemoryRevision(
-      tx,
-      context,
-      archived,
-      'assistant ' + action.action,
-    );
-    const [clear] = await lastClear(tx, s);
     Object.assign(receipt, {
       archivedMemoryId: old.id,
       oldRevision: old.revision,
       oldDigest: target!.pairDigest,
       archiveRevision: archived.revision,
-      clearKey: clear?.operation_key ?? null,
+      clearKey: archived.clear_key,
     });
     result = archived;
     if (action.action === 'forget')

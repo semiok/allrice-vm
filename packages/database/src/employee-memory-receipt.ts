@@ -10,7 +10,7 @@ import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
 import { checkNativeMemoryEffect } from './employee-memory-runtime.ts';
 import { locateNativeMemoryTool } from './memory-runtime-workflow.ts';
 import { prepareMemoryOrigins, retryMemorySource } from './memory-pins.ts';
-import { employeeMemoryScope } from './workspace/employee-memory.ts';
+import { employeeMemoryAccess } from './workspace/employee-memory.ts';
 import {
   operationScope,
   originalOperation,
@@ -54,7 +54,7 @@ export async function checkMemoryReceipt(
     getDatabase(),
     async (tx) => {
       await tx`select set_config('statement_timeout','5s',true),set_config('lock_timeout','2s',true)`;
-      const s = await employeeMemoryScope(
+      const { scope: s, principal } = await employeeMemoryAccess(
         context,
         workspaceId,
         instanceId,
@@ -70,9 +70,17 @@ export async function checkMemoryReceipt(
       // A miss here is just a preflight. If a writer commits before we get both
       // locks, originalOperation must restart before acquiring new source locks.
       const check = op
-        ? await prepareMemoryOrigins(tx, s, [], undefined, reference, {
-            messageId: op.source_id,
-          })
+        ? await prepareMemoryOrigins(
+            tx,
+            s,
+            [],
+            undefined,
+            reference,
+            {
+              messageId: op.source_id,
+            },
+            principal,
+          )
         : retryMemorySource;
       await lockEmployeeMemoryOrder(tx, s);
       const effect = await originalOperation(

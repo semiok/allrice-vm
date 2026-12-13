@@ -74,7 +74,7 @@ import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 import { MemoryContextError } from './run-memory-context.ts';
 import {
   EmployeeMemoryContractChanged,
-  employeeMemoryScope,
+  employeeMemoryAccess,
   memoryContentDigest,
   type EmployeeMemoryScope,
 } from './workspace/employee-memory.ts';
@@ -280,6 +280,7 @@ export function nativeMemoryOperationKey(source: NativeMemorySource) {
 }
 
 type BoundMemory = {
+  principal: Awaited<ReturnType<typeof employeeMemoryAccess>>['principal'];
   tx: Sql;
   active: AbortSignal;
   scope: EmployeeMemoryScope;
@@ -316,7 +317,7 @@ async function caller<T>(
       await tx`set local lock_timeout = '2000ms'`;
       await tx`set local statement_timeout = '3000ms'`;
     }
-    const scope = await employeeMemoryScope(
+    const { scope, principal } = await employeeMemoryAccess(
       context,
       target.workspaceId,
       target.employeeInstanceId,
@@ -341,7 +342,15 @@ async function caller<T>(
     const sources = bindCallerSourceQueries(tx, scope, active);
     let failure: { error: unknown } | null = null;
     try {
-      return await work({ tx, active, scope, reads, sources, current });
+      return await work({
+        tx,
+        active,
+        scope,
+        principal,
+        reads,
+        sources,
+        current,
+      });
     } catch (error) {
       failure = { error };
       throw error;
@@ -374,7 +383,7 @@ function qualifier(bound: BoundMemory, signal: AbortSignal) {
       const x = nativeMemorySource(row.metadata);
       return x ? [x] : [];
     });
-    if (!stored.length) return;
+    if (!stored.length) return bound.principal;
     const keys = new Map(
       stored.map((x) => [
         x.nativeCall.callRef,
@@ -394,6 +403,7 @@ function qualifier(bound: BoundMemory, signal: AbortSignal) {
         row,
         signal,
       );
+    return bound.principal;
   };
 }
 async function executionFor(

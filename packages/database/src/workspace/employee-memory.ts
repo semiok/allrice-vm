@@ -114,12 +114,18 @@ export async function lockMemoryPrincipal(
   return readContentPrincipal(who, tx);
 }
 export async function employeeMemoryScope(
+  ...args: Parameters<typeof employeeMemoryAccess>
+): Promise<EmployeeMemoryScope> {
+  return (await employeeMemoryAccess(...args)).scope;
+}
+
+export async function employeeMemoryAccess(
   context: EmployeeMemoryIdentity,
   workspaceId: string,
   instanceId: string,
   tx: Sql,
   lock: boolean | 'read' = false,
-): Promise<EmployeeMemoryScope> {
+) {
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   const who = { ...context, workspaceId: UuidSchema.parse(workspaceId) };
@@ -159,13 +165,14 @@ export async function employeeMemoryScope(
       tx,
       false,
     );
-  return {
+  const scope: EmployeeMemoryScope = {
     organizationId: context.organizationId,
     workspaceId: who.workspaceId,
     ownerId: context.actor.id,
     instanceId,
     employeeId: row.employee_id,
   };
+  return { scope, principal: { ...principal, workspaceId: who.workspaceId } };
 }
 
 /** Authority for model reads comes from the Run/Session row, not tool args or

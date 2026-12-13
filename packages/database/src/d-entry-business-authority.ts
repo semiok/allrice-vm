@@ -256,46 +256,32 @@ export function dEntryBusinessRootDigest(root: DEntryEmployeeSessionBinding) {
   );
 }
 
-export async function readDEntryBusinessMemoryRoot(
-  tx: ReturnType<typeof getDatabase> | TransactionSql,
+export function projectDEntryBusinessMemoryRoot(
   identity: DEntryIdentity,
-  runId: string,
-): Promise<
-  (DEntryHistoryRootPin & { session: DEntryEmployeeSessionBinding }) | null
-> {
-  const [row] = await tx<{ origin: RunOrigin }[]>`
-    select b.origin from allrice_d_entry_business_run_origins b
-    join allrice_runs r on r.id=b.run_id
-    where r.id=${UuidSchema.parse(runId)} and r.organization_id=${identity.organizationId}
-      and r.workspace_id=${identity.workspaceId} and r.owner_id=${identity.personId}`;
-  if (!row) return null;
-  const { session, rootNativeSessionId } = row.origin.employee;
+  origin: RunOrigin | null,
+  current: DEntryEmployeeSessionBinding | null,
+): (DEntryHistoryRootPin & { session: DEntryEmployeeSessionBinding }) | null {
+  if (!origin) return null;
+  const { session, rootNativeSessionId } = origin.employee;
   if (
-    row.origin.source.kind !== 'human' ||
+    origin.source.kind !== 'human' ||
     session.nativeSessionId !== rootNativeSessionId ||
     session.employeeInstanceId !== identity.employeeInstanceId ||
     session.threadId !== identity.threadId
   )
     return deny();
-  const current = await readDEntryEmployeeSessionOrigin(
-    { ...session, nativeSessionId: rootNativeSessionId },
-    tx,
-  );
   if (
     !current ||
-    !sameOrigin(
-      { ...row.origin.employee, session: current.binding },
-      row.origin.employee,
-    )
+    !sameOrigin({ ...origin.employee, session: current }, origin.employee)
   )
     return deny();
   return {
     identity,
-    session: current.binding,
-    vmId: current.binding.vmId,
+    session: current,
+    vmId: current.vmId,
     rootNativeSessionId,
-    rootOriginDigest: dEntryBusinessRootDigest(current.binding),
-    rootBindingRef: current.binding.preset.agentPreset,
+    rootOriginDigest: dEntryBusinessRootDigest(current),
+    rootBindingRef: current.preset.agentPreset,
   };
 }
 

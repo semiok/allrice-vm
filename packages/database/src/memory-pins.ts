@@ -39,7 +39,7 @@ type Caller = { messageId: string; sessionId?: string };
 export type SourceQualifier = (
   rows: Origin[],
   roots: ReadonlyMap<string, unknown>,
-) => Promise<void>;
+) => Promise<LockedPrincipal | void>;
 
 export async function lockOrigins(
   tx: Tx,
@@ -101,7 +101,8 @@ export async function lockOrigins(
   if (caller && !allowed.has('caller:' + caller.messageId))
     throw new DataAccessError('authorization_denied');
   // The native reader consumes the locked roots and then locks Runs; files last.
-  if (qualify && rows.length) await qualify(rows, roots);
+  const qualified =
+    qualify && rows.length ? await qualify(rows, roots) : undefined;
   const files = [
     ...new Set(
       rows.flatMap((r) =>
@@ -110,11 +111,13 @@ export async function lockOrigins(
     ),
   ];
   if (files.length) {
-    // Broker already locked this owner in the same workspace and transaction.
-    if (lockedPrincipal && lockedPrincipal.workspaceId !== s.workspaceId)
+    // The native caller and Broker lock the owner before the instance and
+    // source sessions. Reuse that transaction's principal for file policies.
+    const held = lockedPrincipal ?? qualified;
+    if (held && held.workspaceId !== s.workspaceId)
       throw new DataAccessError('authorization_denied');
     const principal =
-      lockedPrincipal ??
+      held ??
       (await readContentPrincipal(
         {
           organizationId: s.organizationId,

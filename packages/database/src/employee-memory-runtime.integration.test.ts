@@ -1563,40 +1563,89 @@ suite(
       },
     );
 
+    async function pinFile(f: MissingProducerOwnerContractFixture) {
+      const id = randomUUID();
+      await createStorageMetadata(f.context, {
+        id,
+        workspaceId: f.scope.workspaceId,
+        category: 'uploads',
+        mediaType: 'text/plain',
+        sizeBytes: 1,
+        checksum: `sha256:${'f'.repeat(64)}`,
+        visibility: 'private',
+        retentionUntil: null,
+        immutable: false,
+      });
+      await markStorageReady(f.context, id);
+      await database.db.begin((tx) =>
+        insertEmployeeMemoryPair(
+          tx,
+          f.context,
+          f.scope,
+          { summary: 'Pinned file source', details: 'Confirmed file detail' },
+          {
+            sourceType: 'file',
+            sourceId: id,
+            sourceLabel: 'Previously confirmed',
+            trust: 'user_confirmed',
+            confidence: 1,
+            lifecycleState: 'durable',
+            memoryClass: 'work_note',
+          },
+        ),
+      );
+      return id;
+    }
+
+    it('reuses the locked principal for mixed file and native updates and records both revisions', async () => {
+      const f = await writing();
+      const initial = await f.remember({
+        summary: 'Weekly status',
+        details: null,
+      });
+      await pinFile(f);
+      await newIndex(f);
+      const target = (await f.state())!.state.pins.find(
+        (p) => p.id === initial.id,
+      )!;
+      const call = await f.secondCall();
+      const t = await traceMemory(database.db);
+      try {
+        const updated = await t.measure('native-mixed-update', 2, () =>
+          f.remember(
+            {
+              action: 'update',
+              number: target.number,
+              summary: 'Weekly risks',
+              details: null,
+              memoryClass: 'user_preference',
+            },
+            live(),
+            call,
+          ),
+        );
+        expect(updated.status).toBe('applied');
+        expect(
+          t.queries().filter((q) => q.includes('from allrice_organizations')),
+        ).toHaveLength(1);
+        const revisions =
+          await database.db`select memory_id,revision,summary from allrice_memory_revisions
+          where memory_id in (${initial.id},${updated.id}) order by revision,summary`;
+        expect(revisions).toEqual([
+          { memory_id: updated.id, revision: 1, summary: 'Weekly risks' },
+          { memory_id: initial.id, revision: 1, summary: 'Weekly status' },
+          { memory_id: initial.id, revision: 2, summary: 'Weekly status' },
+        ]);
+      } finally {
+        await t.close();
+      }
+    });
+
     it.each(['issue', 'restore'] as const)(
       'refuses %s disclosure when a file source has expired without changing the memory row',
       async (phase) => {
         const f = await setup();
-        const id = randomUUID();
-        await createStorageMetadata(f.context, {
-          id,
-          workspaceId: f.scope.workspaceId,
-          category: 'uploads',
-          mediaType: 'text/plain',
-          sizeBytes: 1,
-          checksum: `sha256:${'f'.repeat(64)}`,
-          visibility: 'private',
-          retentionUntil: null,
-          immutable: false,
-        });
-        await markStorageReady(f.context, id);
-        await database.db.begin((tx) =>
-          insertEmployeeMemoryPair(
-            tx,
-            f.context,
-            f.scope,
-            { summary: 'Pinned file source', details: 'Confirmed file detail' },
-            {
-              sourceType: 'file',
-              sourceId: id,
-              sourceLabel: 'Previously confirmed',
-              trust: 'user_confirmed',
-              confidence: 1,
-              lifecycleState: 'durable',
-              memoryClass: 'work_note',
-            },
-          ),
-        );
+        const id = await pinFile(f);
         if (phase === 'restore') {
           const document = await f.issue();
           expect(document).toContain(
