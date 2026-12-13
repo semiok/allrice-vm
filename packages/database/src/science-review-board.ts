@@ -27,6 +27,7 @@
  *   6. allrice_artifact_feedback (FOR UPDATE on patch / targetless INSERT on create)
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import type postgres from 'postgres';
 import { z } from 'zod';
 import {
@@ -36,19 +37,35 @@ import {
   ScienceManifestTypeSchema,
   TimestampSchema,
   UuidSchema,
+  makeObjectKey,
   type RequestContext,
   type ScienceAnnotationAnchor,
   type ScienceManifestType,
+  type StorageObject,
+  type StoragePort,
 } from '@allrice/contracts';
-import { getDatabase } from './core/client.ts';
+import { createAuthorizedFileResource } from './authorized-file-resource.ts';
+import { getDatabase, withQueuedDatabaseRead } from './core/client.ts';
+import {
+  dEntryOrganizationReleaseQuery,
+  readDEntryOrganizationRelease,
+  resolveDEntryOrganizationRelease,
+} from './d-entry-release-policy.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { DataAccessError } from './data.ts';
+import { CreateScienceRevisionDraftInputSchema } from './native-delivery-lineage.ts';
+import {
+  ScienceCitationSummarySchema,
+  ScienceGateDraftDeliveryMetaSchema,
+} from './science-citation-gate.ts';
 
 type Db = ReturnType<typeof getDatabase>;
 type Sql = Db | postgres.TransactionSql;
 
 const MAX_LIST_LIMIT = 20;
 const MAX_SERIES_VERSIONS = 20;
+const DigestSchema = z.hash('sha256', { enc: 'hex' });
+const CandidateDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const MAX_ANNOTATIONS_PER_VERSION = 100;
 const MAX_SERIES_ANNOTATIONS = 200;
 
@@ -326,6 +343,13 @@ export type ScienceBundleListItem = z.infer<typeof ScienceBundleListItemSchema>;
 export const ScienceDraftReceiptListItemSchema = z
   .object({
     receiptId: UuidSchema,
+    requestId: z.string().min(1).max(255).optional(),
+    preview: z
+      .strictObject({
+        fileName: z.string().min(1).max(255),
+        mediaType: z.enum(['image/png', 'text/markdown', 'text/csv']),
+      })
+      .optional(),
     threadId: UuidSchema,
     runId: UuidSchema,
     packVersion: z.string().regex(/^\d+\.\d+\.\d+$/),
@@ -361,6 +385,11 @@ export const ScienceBundleCursorSchema = z
   .strict();
 export type ScienceBundleCursor = z.infer<typeof ScienceBundleCursorSchema>;
 
+export const ScienceDraftCursorSchema = z.strictObject({
+  createdAt: TimestampSchema,
+  receiptId: UuidSchema.toLowerCase(),
+});
+
 export const ListScienceBundlesQuerySchema = z
   .object({
     workspaceId: UuidSchema.transform((v) => v.toLowerCase()),
@@ -368,8 +397,21 @@ export const ListScienceBundlesQuerySchema = z
     manifestType: ScienceManifestTypeSchema.optional(),
     limit: z.number().int().min(1).max(MAX_LIST_LIMIT).optional(),
     cursor: ScienceBundleCursorSchema.optional(),
+    partition: z.enum(['published', 'warn', 'blocked']).optional(),
+    draftCursor: ScienceDraftCursorSchema.optional(),
+    requestId: z.string().min(1).max(255).optional(),
   })
-  .strict();
+  .strict()
+  .refine((query) =>
+    query.requestId !== undefined
+      ? !!query.threadId &&
+        !query.cursor &&
+        !query.draftCursor &&
+        !query.partition
+      : query.partition === 'warn' || query.partition === 'blocked'
+        ? !query.cursor
+        : !query.draftCursor,
+  );
 export type ListScienceBundlesQuery = z.infer<
   typeof ListScienceBundlesQuerySchema
 >;
@@ -384,6 +426,7 @@ export const ListScienceBundlesResponseSchema = z
     bundles: z.array(ScienceBundleListItemSchema),
     draftReceipts: z.array(ScienceDraftReceiptListItemSchema),
     nextCursor: ScienceBundleCursorSchema.nullable(),
+    nextDraftCursor: ScienceDraftCursorSchema.nullable().optional(),
   })
   .strict();
 export type ListScienceBundlesResponse = z.infer<
@@ -494,16 +537,7 @@ export type MarkScienceAnnotationAddressedResponse = z.infer<
   typeof MarkScienceAnnotationAddressedResponseSchema
 >;
 
-export const CreateScienceRevisionDraftInputSchema = z
-  .object({
-    workspaceId: UuidSchema.transform((v) => v.toLowerCase()),
-    annotationIds: z
-      .array(UuidSchema.transform((v) => v.toLowerCase()))
-      .min(1)
-      .max(20),
-    extraNote: z.string().trim().max(1000).optional(),
-  })
-  .strict();
+export { CreateScienceRevisionDraftInputSchema };
 export type CreateScienceRevisionDraftInput = z.infer<
   typeof CreateScienceRevisionDraftInputSchema
 >;
@@ -579,6 +613,8 @@ type BundleListRow = {
 
 type DraftReceiptRow = {
   receipt_id: string;
+  request_id: string;
+  cursor_created_at: string;
   thread_id: string;
   run_id: string;
   pack_version: string;
@@ -698,6 +734,56 @@ const citationSources = Object.entries({
   semanticScholar: 'Semantic Scholar',
 });
 
+const titleEntities: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  alpha: 'α',
+  beta: 'β',
+  gamma: 'γ',
+  minus: '−',
+  times: '×',
+};
+
+function citationTitleText(value: string) {
+  return value
+    .replace(/&(#x[\da-f]+|#\d+|[a-z]+);/gi, (entity, key: string) => {
+      if (key[0] !== '#')
+        return Object.hasOwn(titleEntities, key) ? titleEntities[key]! : entity;
+      const hex = key[1]?.toLowerCase() === 'x';
+      const code = Number.parseInt(key.slice(hex ? 2 : 1), hex ? 16 : 10);
+      return code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff)
+        ? String.fromCodePoint(code)
+        : entity;
+    })
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    .replace(
+      /<(script|style|(?:mml:)?annotation(?:-xml)?)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi,
+      '',
+    )
+    .replace(
+      /<(sub|sup)\b[^>]*>([0-9+−-]+)<\/\1\s*>/gi,
+      (_, tag: string, text: string) => {
+        const digits =
+          tag.toLowerCase() === 'sub' ? '₀₁₂₃₄₅₆₇₈₉₊₋₋' : '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻';
+        return Array.from(
+          text,
+          (char) => digits['0123456789+−-'.indexOf(char)],
+        ).join('');
+      },
+    )
+    .replace(
+      /<\/?[a-z][\w.:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^'"<>])*)?\s*\/?>/gi,
+      '',
+    )
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 400);
+}
+
 function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
   const obj = asRecord(raw);
   const rawItems =
@@ -739,11 +825,11 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
               .join(' · ')
           : '';
     const retractedAt = entry.retractedAt ?? entry.retractionDate;
+    const title =
+      typeof entry.title === 'string' ? citationTitleText(entry.title) : '';
     const parsed = ScienceCitationItemSchema.safeParse({
       doi: rawDoi.slice(0, 256),
-      ...(typeof entry.title === 'string' && entry.title.trim()
-        ? { title: entry.title.trim().slice(0, 400) }
-        : {}),
+      ...(title ? { title } : {}),
       verdict,
       source:
         typeof entry.source === 'string' && entry.source.trim()
@@ -917,18 +1003,11 @@ function formatAnchorForPrompt(anchor: ScienceAnnotationAnchor): string {
  * active user, org/workspace membership, employee instance ownership, and
  * materials-science whole-pack enablement (org enabled && employee not opted out).
  */
-async function requireReadBoardAuthority(
-  sql: Sql,
+function boardReadScope(
   context: RequestContext,
   workspaceId: string,
   employeeInstanceId: string,
-): Promise<{
-  organizationId: string;
-  workspaceId: string;
-  viewerId: string;
-  employeeInstanceId: string;
-  writable: boolean;
-}> {
+) {
   if (context.actor.type !== 'user' || !context.sessionId)
     throw new DataAccessError('authentication_required');
   if (
@@ -937,11 +1016,28 @@ async function requireReadBoardAuthority(
   )
     throw new DataAccessError('authorization_denied');
 
-  const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
-  const viewerId = UuidSchema.parse(context.actor.id).toLowerCase();
-  const sessionId = UuidSchema.parse(context.sessionId).toLowerCase();
+  return {
+    organizationId: UuidSchema.parse(context.organizationId).toLowerCase(),
+    viewerId: UuidSchema.parse(context.actor.id).toLowerCase(),
+    sessionId: UuidSchema.parse(context.sessionId).toLowerCase(),
+    workspaceId,
+    employeeInstanceId,
+  };
+}
 
-  const [row] = await sql<ReadAuthorityRow[]>`
+type BoardReadScope = ReturnType<typeof boardReadScope>;
+
+function readBoardAuthorityQuery(
+  sql: Sql,
+  {
+    organizationId,
+    viewerId,
+    sessionId,
+    workspaceId,
+    employeeInstanceId,
+  }: BoardReadScope,
+) {
+  return sql<ReadAuthorityRow[]>`
     select
       s.id as session_id,
       (o.id is not null and w.id is not null and exists (
@@ -1017,20 +1113,292 @@ async function requireReadBoardAuthority(
       and s.revoked_at is null
       and s.expires_at > clock_timestamp()
     limit 1`;
+}
 
+function assertReadBoardAuthority(row: ReadAuthorityRow | undefined) {
   if (!row) throw new DataAccessError('authentication_required');
   if (!row.workspace_authorized)
     throw new DataAccessError('authorization_denied');
   if (!row.instance_id) throw new DataAccessError('not_found');
   if (!row.org_pack_enabled || row.employee_opted_out)
     throw new ScienceReviewBoardError('pack_not_enabled');
+  return row;
+}
 
-  return {
-    organizationId,
+async function requireReadBoardAuthority(
+  sql: Sql,
+  context: RequestContext,
+  workspaceId: string,
+  employeeInstanceId: string,
+) {
+  const { sessionId, ...scope } = boardReadScope(
+    context,
     workspaceId,
-    viewerId,
     employeeInstanceId,
-    writable: Boolean(row.writable),
+  );
+  const [row] = await readBoardAuthorityQuery(sql, { ...scope, sessionId });
+  return { ...scope, writable: assertReadBoardAuthority(row).writable };
+}
+
+const DraftPreviewInputSchema = z.strictObject({
+  workspaceId: UuidSchema.toLowerCase(),
+  employeeInstanceId: UuidSchema.toLowerCase(),
+  threadId: UuidSchema.toLowerCase(),
+  receiptId: UuidSchema.toLowerCase(),
+  candidateDigest: CandidateDigestSchema,
+});
+
+const draftPreviewFormats = {
+  '.png': { format: 'png', mediaType: 'image/png', maximum: 8_000_000 },
+  '.md': {
+    format: 'markdown',
+    mediaType: 'text/markdown',
+    maximum: 2 * 1024 * 1024,
+  },
+  '.markdown': {
+    format: 'markdown',
+    mediaType: 'text/markdown',
+    maximum: 2 * 1024 * 1024,
+  },
+  '.csv': { format: 'text', mediaType: 'text/csv', maximum: 2 * 1024 * 1024 },
+} as const;
+
+function draftPreviewMetadata(summary: unknown) {
+  const parsed = ScienceGateDraftDeliveryMetaSchema.safeParse(
+    asRecord(summary).draftDelivery,
+  );
+  if (!parsed.success || parsed.data.companionManifest) return;
+  const draft = parsed.data;
+  const ext = posix.extname(draft.fileName).toLowerCase();
+  const allowed = draftPreviewFormats[ext as keyof typeof draftPreviewFormats];
+  if (
+    !allowed ||
+    draft.mediaType !== allowed.mediaType ||
+    draft.format !== allowed.format ||
+    draft.sizeBytes > allowed.maximum ||
+    !draft.path.startsWith('/work/') ||
+    posix.basename(draft.path) !== draft.fileName ||
+    Array.from(draft.fileName).some(
+      (char) => char < ' ' || char === '\u007f' || char === '\\',
+    )
+  )
+    return;
+  return { ...draft, mediaType: allowed.mediaType, maximum: allowed.maximum };
+}
+
+function draftPreviewMissing(): never {
+  throw new ScienceReviewBoardError('bundle_not_found');
+}
+
+/** A candidate is scoped to the exact receipt/digest. Each qualification is
+ * one SQL statement with the same policy facts and parser as the lock-free
+ * readDEntryOrganizationRelease. Storage never runs inside that transaction. */
+export async function openScienceDraftPreview(
+  context: RequestContext,
+  rawInput: unknown,
+  storage: Pick<StoragePort, 'get'>,
+  signal: AbortSignal,
+  database: Db = getDatabase(),
+) {
+  const input = DraftPreviewInputSchema.parse(rawInput);
+  const { threadId, receiptId, candidateDigest } = input;
+  const scope = boardReadScope(
+    context,
+    input.workspaceId,
+    input.employeeInstanceId,
+  );
+  const { organizationId, workspaceId, viewerId, employeeInstanceId } = scope;
+  const target = { organizationId, personId: viewerId };
+
+  async function readSnapshot(active: AbortSignal) {
+    return withQueuedDatabaseRead(active, () =>
+      database.begin(
+        'isolation level repeatable read read only',
+        async (tx) => {
+          const [row] = await tx<
+            (ReadAuthorityRow & {
+              value: string | null;
+              eligible: boolean;
+              request_id: string | null;
+              citation_summary: unknown;
+              object_id: string | null;
+              object_key: string | null;
+              media_type: string | null;
+              size_bytes: string | null;
+              retention_until: Date | null;
+            })[]
+          >`
+          with authority as (${readBoardAuthorityQuery(tx, scope)}),
+          release as (${dEntryOrganizationReleaseQuery(tx, organizationId, false)})
+          select a.*, release.*, candidate.*
+          from authority a
+          cross join release
+          left join lateral (
+            select r.request_id, r.citation_summary, o.id as object_id, o.object_key,
+                   o.media_type, o.size_bytes, o.retention_until
+            from allrice_science_delivery_receipts r
+            join allrice_chat_sessions cs
+              on cs.id = r.thread_id
+              and cs.organization_id = r.organization_id
+              and cs.workspace_id = r.workspace_id
+              and cs.owner_id = r.owner_id
+              and coalesce(cs.employee_instance_id, cs.employee_assignment_id) = ${employeeInstanceId}
+              and cs.execution_generation = '4.0'
+              and cs.archived_at is null
+            join allrice_storage_objects o
+              on o.id = r.draft_object_id
+              and o.organization_id = r.organization_id
+              and o.workspace_id = r.workspace_id
+              and o.owner_id = r.owner_id
+              and o.category = 'exports'
+              and o.state = 'ready' and o.visibility = 'private' and o.immutable
+              and o.deleted_at is null
+              and (o.retention_until is null or o.retention_until > clock_timestamp())
+              and o.checksum = r.candidate_digest
+            where r.id = ${receiptId}
+              and r.organization_id = ${organizationId}
+              and r.workspace_id = ${workspaceId}
+              and r.owner_id = ${viewerId}
+              and r.thread_id = ${threadId}
+              and r.pack_id = ${MATERIALS_SCIENCE_PACK_ID}
+              and r.citation_verdict = 'warn'
+              and r.candidate_digest = ${candidateDigest}
+              and r.deliverable_version_id is null
+              and r.citation_summary #>> '{draftDelivery,companionManifest}' is distinct from 'true'
+              and not exists (
+                select 1 from allrice_science_gate_overrides ov
+                where ov.organization_id = r.organization_id and ov.workspace_id = r.workspace_id
+                  and ov.receipt_id = r.id and ov.candidate_digest = r.candidate_digest
+              )
+              and not exists (
+                select 1 from allrice_deliverable_versions v where v.object_id = o.id
+              )
+              and (
+                not (r.citation_summary->'draftDelivery' ? 'revision')
+                or exists (
+                  select 1
+                  from allrice_storage_objects m
+                  join allrice_science_delivery_receipts mr
+                    on mr.organization_id = m.organization_id and mr.workspace_id = m.workspace_id
+                    and mr.draft_object_id = m.id and mr.candidate_digest = m.checksum
+                  where m.id = case
+                    when pg_input_is_valid(r.citation_summary #>> '{draftDelivery,revision,manifestObjectId}', 'uuid')
+                    then (r.citation_summary #>> '{draftDelivery,revision,manifestObjectId}')::uuid
+                  end
+                    and m.organization_id = r.organization_id and m.workspace_id = r.workspace_id
+                    and m.owner_id = r.owner_id and m.category = 'exports'
+                    and m.state = 'ready' and m.visibility = 'private' and m.immutable
+                    and m.deleted_at is null
+                    and (m.retention_until is null or m.retention_until > clock_timestamp())
+                    and m.checksum = r.citation_summary #>> '{draftDelivery,revision,manifestChecksum}'
+                    and mr.owner_id = r.owner_id and mr.thread_id = r.thread_id and mr.run_id = r.run_id
+                    and mr.citation_verdict = 'warn' and mr.deliverable_version_id is null
+                    and mr.citation_summary #>> '{draftDelivery,companionManifest}' = 'true'
+                    and mr.citation_summary #>> '{draftDelivery,executionId}' =
+                        r.citation_summary #>> '{draftDelivery,executionId}'
+                )
+              )
+          ) candidate on a.writable and a.instance_id is not null
+            and a.org_pack_enabled and not a.employee_opted_out and release.eligible`;
+          const auth = assertReadBoardAuthority(row);
+          if (
+            !auth.writable ||
+            !resolveDEntryOrganizationRelease(row, target).released
+          )
+            throw new DataAccessError('authorization_denied');
+          if (!row?.object_id || !row.object_key || !row.request_id)
+            draftPreviewMissing();
+          const summary = ScienceCitationSummarySchema.safeParse(
+            row.citation_summary,
+          );
+          const draft = draftPreviewMetadata(row.citation_summary);
+          const sizeBytes = Number(row.size_bytes);
+          if (
+            !summary.success ||
+            summary.data.blockedError ||
+            summary.data.blockedCount !== 0 ||
+            summary.data.entries.some(({ status }) =>
+              status.startsWith('blocked_'),
+            ) ||
+            !summary.data.warningIds.length ||
+            !draft ||
+            draft.mediaType !== row.media_type ||
+            draft.sizeBytes !== sizeBytes ||
+            !row.request_id.startsWith(draft.requestPrefix) ||
+            !/^dsh-delivery:[a-f0-9]{64}:$/.test(draft.requestPrefix) ||
+            !DigestSchema.safeParse(
+              row.request_id.slice(draft.requestPrefix.length),
+            ).success ||
+            row.object_key !==
+              makeObjectKey({
+                organizationId,
+                workspaceId,
+                ownerId: viewerId,
+                category: 'exports',
+                objectId: row.object_id,
+              })
+          )
+            draftPreviewMissing();
+          const object: StorageObject = {
+            id: row.object_id,
+            organizationId,
+            workspaceId,
+            ownerId: viewerId,
+            key: row.object_key,
+            checksum: candidateDigest,
+            mediaType: draft.mediaType,
+            sizeBytes,
+            immutable: true,
+            retentionUntil: row.retention_until?.toISOString() ?? null,
+            deletedAt: null,
+          };
+          return {
+            object,
+            fileName: draft.fileName,
+            maximum: draft.maximum,
+            requestId: row.request_id,
+          };
+        },
+      ),
+    );
+  }
+
+  const initial = await readSnapshot(signal);
+  async function reauthorize(active: AbortSignal) {
+    const current = await readSnapshot(active);
+    if (
+      current.object.id !== initial.object.id ||
+      current.object.key !== initial.object.key ||
+      current.object.sizeBytes !== initial.object.sizeBytes ||
+      current.object.mediaType !== initial.object.mediaType ||
+      current.fileName !== initial.fileName ||
+      current.requestId !== initial.requestId
+    )
+      draftPreviewMissing();
+    return current.object;
+  }
+  let opening = true;
+  const stream = await createAuthorizedFileResource({
+    checksum: candidateDigest,
+    sizeBytes: initial.object.sizeBytes,
+    signal,
+    recheck(active) {
+      if (!opening) return reauthorize(active);
+      // The first snapshot is the open admission. Recheck after storage opens,
+      // at verified EOF, and immediately before the HTTP response.
+      opening = false;
+      return Promise.resolve(initial.object);
+    },
+    openSource: (_active, object) => storage.get(object),
+    changed: () => new ScienceReviewBoardError('bundle_not_found'),
+  })(signal);
+  return {
+    fileName: initial.fileName,
+    mediaType: initial.object.mediaType,
+    sizeBytes: initial.object.sizeBytes,
+    maximum: initial.maximum,
+    open: async () => stream,
+    reauthorize,
   };
 }
 
@@ -1157,6 +1525,13 @@ export async function listScienceBundles(
   const manifestType = query.manifestType ?? null;
   const cursorCreatedAt = query.cursor?.createdAt ?? null;
   const cursorSeriesId = query.cursor?.seriesId.toLowerCase() ?? null;
+  const draftCursorAt = query.draftCursor?.createdAt ?? null;
+  const draftCursorId = query.draftCursor?.receiptId ?? null;
+  const requestId = query.requestId ?? null;
+  const readPublished =
+    !requestId && (!query.partition || query.partition === 'published');
+  const readDrafts = query.partition !== 'published' && !query.cursor;
+  const draftVerdict = query.partition === 'blocked' ? 'blocked' : 'warn';
 
   const { auth, bundleRows, draftRows } = await database.begin(
     'isolation level repeatable read read only',
@@ -1169,8 +1544,21 @@ export async function listScienceBundles(
         employeeInstanceId,
       );
 
-      // SQL 2: Cursor-paginated science bundle series (LIMIT limit + 1) + lateral feedback counts.
-      const bundleRows = await tx<BundleListRow[]>`
+      if (
+        requestId &&
+        !(
+          await readDEntryOrganizationRelease(
+            { organizationId: auth.organizationId, personId: auth.viewerId },
+            tx,
+            false,
+          )
+        ).released
+      )
+        throw new DataAccessError('authorization_denied');
+
+      // Cursor-paginated formal series (LIMIT limit + 1) + lateral feedback counts.
+      const bundleRows = readPublished
+        ? await tx<BundleListRow[]>`
         with science_versions as (
           select
             d.id as version_id,
@@ -1286,14 +1674,16 @@ export async function listScienceBundles(
             and dv.workspace_id = ${auth.workspaceId}
             and dv.series_id = ls.series_id
         ) fb on true
-        order by ls.created_at desc, ls.series_id desc`;
+        order by ls.created_at desc, ls.series_id desc`
+        : [];
 
-      // SQL 3 (first page only): Pending draft receipts (warn / blocked, deliverable_version_id IS NULL).
-      const draftRows = cursorCreatedAt
-        ? []
-        : await tx<DraftReceiptRow[]>`
+      // Pending warnings and blocked history advance independent cursors.
+      const draftRows = readDrafts
+        ? await tx<DraftReceiptRow[]>`
             select
               r.id as receipt_id,
+              r.request_id,
+              to_char(r.created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_created_at,
               r.thread_id,
               r.run_id,
               r.pack_version,
@@ -1336,12 +1726,26 @@ export async function listScienceBundles(
               and r.workspace_id = ${auth.workspaceId}
               and r.owner_id = ${auth.viewerId}
               and r.deliverable_version_id is null
-              and r.citation_verdict in ('warn', 'blocked')
+              and r.citation_verdict = ${draftVerdict}
               and r.citation_summary #>> '{draftDelivery,companionManifest}' is distinct from 'true'
               and (${threadId}::uuid is null or r.thread_id = ${threadId})
               and (${manifestType}::text is null or r.manifest_type = ${manifestType})
+              and (${draftCursorAt}::text is null
+                or (r.created_at, r.id) < (${draftCursorAt}::text::timestamptz, ${draftCursorId}::uuid))
+              ${
+                requestId
+                  ? tx`and r.request_id = ${requestId}
+                and cs.execution_generation = '4.0' and ov.id is null`
+                  : tx``
+              }
             order by r.created_at desc, r.id desc
-            limit ${MAX_LIST_LIMIT}`;
+            limit ${requestId ? 2 : limit + 1}`
+        : [];
+
+      // Request IDs are unique within a Run. Ambiguous retained rows never
+      // select one candidate from multiple Runs.
+      if (requestId && draftRows.length > 1)
+        throw new ScienceReviewBoardError('bundle_not_found');
 
       return { auth, bundleRows, draftRows };
     },
@@ -1403,7 +1807,16 @@ export async function listScienceBundles(
         }
       : null;
 
-  const draftReceipts: ScienceDraftReceiptListItem[] = draftRows.map((row) => {
+  const draftPage = draftRows.slice(0, limit);
+  const draftTail = draftPage.at(-1);
+  const nextDraftCursor =
+    !requestId && draftRows.length > limit && draftTail
+      ? {
+          createdAt: draftTail.cursor_created_at,
+          receiptId: draftTail.receipt_id,
+        }
+      : null;
+  const draftReceipts: ScienceDraftReceiptListItem[] = draftPage.map((row) => {
     const manifestTypeValue = ScienceManifestTypeSchema.parse(
       row.manifest_type,
     );
@@ -1415,8 +1828,19 @@ export async function listScienceBundles(
       typeof summaryObj.title === 'string' && summaryObj.title.trim()
         ? summaryObj.title.trim()
         : manifestTypeValue;
+    const preview =
+      citationVerdict === 'warn' &&
+      !row.override_id &&
+      row.draft_object_id &&
+      auth.writable
+        ? draftPreviewMetadata(row.citation_summary)
+        : undefined;
     return ScienceDraftReceiptListItemSchema.parse({
       receiptId: row.receipt_id.toLowerCase(),
+      requestId: row.request_id,
+      ...(preview && {
+        preview: { fileName: preview.fileName, mediaType: preview.mediaType },
+      }),
       threadId: row.thread_id.toLowerCase(),
       runId: row.run_id.toLowerCase(),
       packVersion: row.pack_version,
@@ -1458,6 +1882,7 @@ export async function listScienceBundles(
     bundles,
     draftReceipts,
     nextCursor,
+    nextDraftCursor,
   });
 }
 

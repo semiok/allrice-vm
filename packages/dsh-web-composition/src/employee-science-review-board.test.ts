@@ -13,9 +13,7 @@ import {
   insertScienceRevisionDraftText,
   isSafeDoiHref,
   isSafeSameOriginRasterUrl,
-  matchScienceDeliverableBundle,
   parseScienceBundleResourceAddress,
-  parseSciencePresentedCoordinates,
   SCIENCE_REVIEW_BOARD_TAB,
 } from './employee-science-review-board';
 import {
@@ -234,70 +232,13 @@ describe('employee-science-review-board pure guards & helpers', () => {
     expect(initSpy).toHaveBeenCalledWith('修订草稿 B');
   });
 
-  it('scopes deliverable actions strictly to science bundles with deep-link coordinates and safe raster URLs (P1-1 / P2-1)', () => {
+  it('round-trips the full pending request ID and scopes raster URLs', () => {
+    const requestId = `dsh-delivery:${'a'.repeat(64)}:${'b'.repeat(64)}`;
     expect(
-      parseSciencePresentedCoordinates(
-        '/api/present.open?sessionId=sess-1&seq=4&index=2',
-        'sess-1',
+      parseScienceBundleResourceAddress(
+        formatScienceBundleResourceAddress({ sessionId: 'sess-1', requestId }),
       ),
-    ).toEqual({ sequence: 4, index: 2 });
-    expect(
-      parseSciencePresentedCoordinates(
-        '/api/present.open?sessionId=sess-other&seq=4&index=2',
-        'sess-1',
-      ),
-    ).toBeNull();
-    expect(
-      parseSciencePresentedCoordinates(
-        'https://evil.test/api/present.open?sessionId=sess-1&seq=4&index=2',
-        'sess-1',
-      ),
-    ).toBeNull();
-
-    const bundleItem: ScienceBundleListItemClient = {
-      seriesId: SERIES_ID,
-      latestVersionId: VER_2,
-      latestVersion: 2,
-      versionCount: 2,
-      threadId: THREAD_ID,
-      objectId: OBJ_ID,
-      fileName: 'fig2-band-gap.json',
-      title: 'Band Gap Figure',
-      format: 'json',
-      mediaType: 'application/json',
-      sizeBytes: 2048,
-      checksum: CHECKSUM,
-      manifestType: 'research-figure-bundle',
-      citationVerdict: 'pass',
-      citationCounts: { total: 1, verified: 1, warn: 0, blocked: 0 },
-      receiptId: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
-      openAnnotationCount: 0,
-      addressedAnnotationCount: 0,
-      createdAt: '2026-12-11T00:00:00.000Z',
-    };
-
-    // Non-science files never match
-    expect(
-      matchScienceDeliverableBundle({
-        filePath: '/work/notes.md',
-        bundles: [bundleItem],
-      }),
-    ).toBeNull();
-    expect(
-      matchScienceDeliverableBundle({
-        filePath: '/work/summary.pdf',
-        bundles: [bundleItem],
-      }),
-    ).toBeNull();
-
-    // Exact science bundle file resolves to (seriesId, latestVersionId)
-    expect(
-      matchScienceDeliverableBundle({
-        filePath: '/work/out/fig2-band-gap.json',
-        bundles: [bundleItem],
-      }),
-    ).toEqual({ seriesId: SERIES_ID, versionId: VER_2 });
-
+    ).toMatchObject({ sessionId: 'sess-1', requestId });
     // Raster URL helper produces safe same-origin authenticated panel download route
     const rasterUrl = buildScienceRasterUrl(makeScope(), OBJ_ID);
     expect(rasterUrl).toBe(
@@ -537,7 +478,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
     }
   });
 
-  it('registers DSH public slots via bindEmployeeScienceReviewBoard, renders deliverable action with available:false for science files only, and evicts both caches on read-authority abort (P1-NEW-1 / P1-3 / P3-3)', async () => {
+  it('registers DSH public board slots and evicts both caches on read-authority abort', async () => {
     const registeredTabs: unknown[] = [];
     const registeredSlots: Array<{
       meta: { name: string; id?: string; key?: string };
@@ -656,37 +597,6 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
           return () => {};
         },
       };
-      const chatNodes = new Map([
-        [
-          'node-1',
-          {
-            location: {
-              kind: 'turn',
-              turn: {
-                data: {
-                  get: (key: string) =>
-                    key === 'deliverables'
-                      ? {
-                          presented: [
-                            {
-                              path: '/work/fig2-band-gap.json',
-                              seq: 4,
-                              index: 0,
-                            },
-                            {
-                              path: '/work/notes.md',
-                              seq: 4,
-                              index: 1,
-                            },
-                          ],
-                        }
-                      : undefined,
-                },
-              },
-            },
-          },
-        ],
-      ]);
       const mockNative = {
         sidebarRightTabs: {
           register: (tab: unknown) => {
@@ -702,13 +612,6 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
           },
         },
         sessions: { binding: vi.fn() },
-        uiConversation: {
-          binding: () => ({
-            target: () => ({
-              getSnapshot: () => ({ nodes: chatNodes }),
-            }),
-          }),
-        },
         slots: mockSlots,
         effect: (fn: () => (() => void) | void) => {
           const dispose = fn();
@@ -745,7 +648,6 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       expect(registeredSlots.map((s) => s.meta.name).sort()).toEqual([
         'conversation.input.dock',
         'conversation.session.header.actions',
-        'deliverables.file.actions',
         'sidebar.right.pane.tab',
       ]);
 
@@ -790,7 +692,6 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       );
 
       expect(renderPane()).toContain('data-slot="science-review-board"');
-      // Verify deliverables.file.actions works in headless SaaS (`available: false`, P1-NEW-1):
       const HeaderAction = registeredSlots.find(
         (slot) => slot.meta.name === 'conversation.session.header.actions',
       )!.component;
@@ -803,35 +704,6 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
           createElement(IconChecklistOutlineRegular, { size: 16 }),
         ),
       );
-
-      const DeliverableAction = registeredSlots.find(
-        (s) => s.meta.name === 'deliverables.file.actions',
-      )?.component;
-      expect(DeliverableAction).toBeTypeOf('function');
-
-      // 1) Science bundle card renders button even when `available: false`
-      const scienceHtml = renderToStaticMarkup(
-        createElement(DeliverableAction!, {
-          sessionId: 'native-sess-1',
-          actionUrl: '/api/present.open?sessionId=native-sess-1&seq=4&index=0',
-          available: false,
-          pending: false,
-          onAction: vi.fn(),
-        }),
-      );
-      expect(scienceHtml).toContain('科研评审板');
-
-      // 2) Non-science card (`/work/notes.md`) renders nothing
-      const nonScienceHtml = renderToStaticMarkup(
-        createElement(DeliverableAction!, {
-          sessionId: 'native-sess-1',
-          actionUrl: '/api/present.open?sessionId=native-sess-1&seq=4&index=1',
-          available: false,
-          pending: false,
-          onAction: vi.fn(),
-        }),
-      );
-      expect(nonScienceHtml).toBe('');
 
       // Join the exact in-flight request issued by the slot, without timing sleeps.
       packResponse = 'failed';

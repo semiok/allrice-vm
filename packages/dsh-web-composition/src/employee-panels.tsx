@@ -83,6 +83,17 @@ import {
   type EmployeePanelsHttpOptions,
 } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 
+import {
+  findEnabledSciencePack,
+  readScopedIndustryPacks,
+} from './employee-science-pack-http';
+import {
+  ScienceReviewBoardClientError,
+  formatScienceBundleResourceAddress,
+  sharedScienceReviewBoardCache,
+} from './employee-science-review-board-client';
+import { VocationalSkillRequestError } from './employee-vocational-skills-http';
+
 const ReferencePublicationDialog = lazy(() =>
   import('../../../apps/web/app/chatflow/reference-publication-dialog').then(
     ({ ReferencePublicationDialog }) => ({
@@ -837,7 +848,7 @@ function exactDeliveryAddress(address: string) {
   }
 }
 
-function NativeDeliveryVersionAction({
+export function NativeDeliveryVersionAction({
   actionUrl,
   sessionId,
   ctx,
@@ -926,22 +937,48 @@ function visibleNativeDelivery(ctx: Context, address: string) {
       .binding(file.sessionId)
       .target('chat')
       .getSnapshot();
-    if (
-      chat?.nodes.values().some(({ location }) => {
-        if (location.kind !== 'turn' && location.kind !== 'step') return false;
-        const data = location.turn.data as {
-          get(
-            key: 'deliverables',
-          ): { presented?: readonly { path: string }[] } | undefined;
-        };
-        return (
-          data
-            .get('deliverables')
-            ?.presented?.some(({ path }) => path === file.path) ?? false
-        );
-      })
-    )
-      return file;
+    const occurrences = new Map<string, { sequence: number; index: number }>();
+    let found = false;
+    for (const { location } of chat?.nodes.values() ?? []) {
+      if (location.kind !== 'turn' && location.kind !== 'step') continue;
+      const data = location.turn.data as {
+        get(key: 'deliverables'):
+          | {
+              presented?: readonly {
+                path: string;
+                seq: number;
+                index: number;
+              }[];
+            }
+          | undefined;
+      };
+      for (const entry of data.get('deliverables')?.presented ?? []) {
+        if (entry.path !== file.path) continue;
+        found = true;
+        if (
+          Number.isSafeInteger(entry.seq) &&
+          entry.seq > 0 &&
+          Number.isSafeInteger(entry.index) &&
+          entry.index >= 0 &&
+          entry.index < 8
+        ) {
+          occurrences.set(`${entry.seq}:${entry.index}`, {
+            sequence: entry.seq,
+            index: entry.index,
+          });
+        }
+      }
+    }
+    if (found)
+      return {
+        ...file,
+        // A raw file address contains no occurrence. Resolve it only when the
+        // native projection gives one unambiguous delivery for this path.
+        coords:
+          occurrences.size === 1
+            ? occurrences.values().next().value
+            : undefined,
+      };
   } catch {
     // A disposed native Session does not own any deliverable addresses.
   }
@@ -967,31 +1004,37 @@ export function EmployeeNativeDelivery({
   const snapshot = useOwner(binding, sessionId);
   const { tab } = useTabInfo();
   const visit = tab.navigation.revision;
-  const lifetime = useMemo(
-    () => new AbortController(),
+  const data = snapshot?.files.dataClient;
+  const filesScope = snapshot?.files.queryScope;
+  const scopeRevision = useSyncExternalStore(
+    filesScope?.subscribe ?? noUnreadSubscription,
+    () => filesScope?.denialRevision,
+    () => filesScope?.denialRevision,
+  );
+  const authority = snapshot?.dataAuthority;
+  const signal = useMemo(
+    () =>
+      AbortSignal.any([
+        binding.signal,
+        tab.signal,
+        ...(authority ? [authority] : []),
+        ...(filesScope ? [filesScope.signal] : []),
+      ]),
     [
-      sessionId,
+      binding.signal,
       tab.signal,
       tab.contentId,
       tab.visible,
-      snapshot?.scopeKey,
-      snapshot?.files.queryScope,
-      snapshot?.files.dataClient,
+      authority,
+      filesScope,
+      data,
       visit,
     ],
   );
-  useEffect(() => () => lifetime.abort(), [lifetime]);
-  const signal = useMemo(
-    () => AbortSignal.any([binding.signal, tab.signal, lifetime.signal]),
-    [binding.signal, tab.signal, lifetime.signal],
-  );
-  const data = snapshot?.files.dataClient;
-  const filesScope = snapshot?.files.queryScope;
-  const scopeDenied = useSyncExternalStore(
-    filesScope?.subscribe ?? noUnreadSubscription,
-    () => filesScope?.signal.aborted ?? false,
-    () => filesScope?.signal.aborted ?? false,
-  );
+  const { organizationId, employeeInstanceId, threadId } =
+    snapshot?.publicationManagement ?? {};
+  const viewerId = snapshot?.files.viewerId;
+  const loginSessionId = snapshot?.loginSessionId;
   const onAuthStatus = useRef(snapshot?.files.onAuthStatus);
   onAuthStatus.current = snapshot?.files.onAuthStatus;
   const workspaceId = snapshot?.files.workspaceId;
@@ -1000,10 +1043,17 @@ export function EmployeeNativeDelivery({
     signal: AbortSignal;
     objectId: string | null;
     denied?: boolean;
+    chooseOccurrence?: boolean;
+    revision?: number;
+    requestId?: string;
+    fileName?: string;
   }>();
   useEffect(() => {
     const address = nativeDeliveryAddress(ctx, tab.contentId);
-    const exact = exactDeliveryAddress(tab.contentId);
+    const coords = address && visibleNativeDelivery(ctx, tab.contentId)?.coords;
+    const exact =
+      exactDeliveryAddress(tab.contentId) ??
+      (address && coords && { sessionId: address.sessionId, ...coords });
     if (
       !tab.visible ||
       (!address && !exact) ||
@@ -1014,11 +1064,7 @@ export function EmployeeNativeDelivery({
     )
       return;
     const pending = new AbortController();
-    const active = AbortSignal.any([
-      signal,
-      pending.signal,
-      ...(filesScope ? [filesScope.signal] : []),
-    ]);
+    const active = AbortSignal.any([signal, pending.signal]);
     const revision = filesScope?.denialRevision;
     if (active.aborted) return;
     const assertCurrent = () => {
@@ -1029,90 +1075,171 @@ export function EmployeeNativeDelivery({
     };
     const load = async () => {
       assertCurrent();
-      let path = address?.path;
-      let occurrence: string | undefined;
-      if (exact) {
-        if (exact.sessionId !== sessionId)
-          throw Error('DELIVERY_VERSION_UNAVAILABLE');
-        // The native history endpoint is already admitted for this exact Session.
-        // Its event is only a selector; it cannot create or replace stored bytes.
-        const page = await ctx.remote.session.page(
-          {
-            address: { kind: 'session', sessionId },
-            throughSeq: exact.sequence,
-            maxMessages: 1,
-          },
+      if (!exact && address && !loginSessionId) {
+        // Older panel bindings can open an archived file by path. The
+        // authenticated employee workbench always requires an occurrence.
+        const coordinate = await deliveryDigest([sessionId, address.path]);
+        assertCurrent();
+        const { objectId } = await data.resolveNativeDelivery(
+          { workspaceId, coordinate },
           active,
         );
-        const event =
-          page.ok &&
-          page.value.records.find(
-            ({ event }) =>
-              event.seq === exact.sequence &&
-              event.type === 'deliverables/presented',
-          )?.event;
-        const value =
-          event &&
-          (event.data as {
-            turn?: number;
-            callId?: string;
-            files?: { path?: string }[];
-          });
-        if (
-          !value ||
-          !Number.isSafeInteger(value.turn) ||
-          typeof value.callId !== 'string'
-        )
-          throw Error('DELIVERY_VERSION_UNAVAILABLE');
-        const call =
-          page.ok &&
-          page.value.records
-            .map(({ event }) => event)
-            .filter((event) => {
-              if (event.type !== 'tool/call' || event.seq >= exact.sequence)
-                return false;
-              const data = event.data as {
-                name?: string;
-                turn?: number;
-                callId?: string;
-              };
-              return (
-                data.name === 'present' &&
-                data.turn === value.turn &&
-                data.callId === value.callId
-              );
-            })
-            .sort((a, b) => b.seq - a.seq)[0];
-        if (!call) throw Error('DELIVERY_VERSION_UNAVAILABLE');
-        path = value.files?.[exact.index]?.path;
-        occurrence = await deliveryDigest([
-          value.turn!,
-          call.seq,
-          value.callId,
-          exact.index,
-        ]);
+        assertCurrent();
+        setResolution({ signal, revision, objectId });
+        return;
       }
-      if (!path?.startsWith('/work/'))
+      if (!exact) {
+        setResolution({
+          signal,
+          revision,
+          objectId: null,
+          chooseOccurrence: true,
+        });
+        return;
+      }
+      if (exact.sessionId !== sessionId)
         throw Error('DELIVERY_VERSION_UNAVAILABLE');
-      const coordinate = await deliveryDigest([
-        (address ?? exact)!.sessionId,
-        path,
-      ]);
-      assertCurrent();
-      const { objectId } = await data.resolveNativeDelivery(
-        { workspaceId, coordinate, occurrence },
+      // The native history endpoint is already admitted for this exact Session.
+      // Its event is only a selector; it cannot create or replace stored bytes.
+      const page = await ctx.remote.session.page(
+        {
+          address: { kind: 'session', sessionId },
+          throughSeq: exact.sequence,
+          maxMessages: 1,
+        },
         active,
       );
+      const event =
+        page.ok &&
+        page.value.records.find(
+          ({ event }) =>
+            event.seq === exact.sequence &&
+            event.type === 'deliverables/presented',
+        )?.event;
+      const value =
+        event &&
+        (event.data as {
+          turn?: number;
+          callId?: string;
+          files?: { path?: string }[];
+        });
+      if (
+        !value ||
+        !Number.isSafeInteger(value.turn) ||
+        typeof value.callId !== 'string'
+      )
+        throw Error('DELIVERY_VERSION_UNAVAILABLE');
+      const call =
+        page.ok &&
+        page.value.records
+          .map(({ event }) => event)
+          .filter((event) => {
+            if (event.type !== 'tool/call' || event.seq >= exact.sequence)
+              return false;
+            const data = event.data as {
+              name?: string;
+              turn?: number;
+              callId?: string;
+            };
+            return (
+              data.name === 'present' &&
+              data.turn === value.turn &&
+              data.callId === value.callId
+            );
+          })
+          .sort((a, b) => b.seq - a.seq)[0];
+      if (!call) throw Error('DELIVERY_VERSION_UNAVAILABLE');
+      const path = value.files?.[exact.index]?.path;
+      const occurrence = await deliveryDigest([
+        value.turn!,
+        call.seq,
+        value.callId,
+        exact.index,
+      ]);
+
+      if (!path?.startsWith('/work/') || (address && address.path !== path))
+        throw Error('DELIVERY_VERSION_UNAVAILABLE');
+      const coordinate = await deliveryDigest([sessionId, path]);
       assertCurrent();
-      setResolution({ signal, objectId });
+      try {
+        const { objectId } = await data.resolveNativeDelivery(
+          { workspaceId, coordinate, occurrence },
+          active,
+        );
+        assertCurrent();
+        setResolution({ signal, revision, objectId });
+      } catch (cause) {
+        if (
+          getWorkbenchErrorStatus(cause) !== 404 ||
+          !organizationId ||
+          !employeeInstanceId ||
+          !threadId ||
+          !viewerId ||
+          !loginSessionId
+        )
+          throw cause;
+
+        assertCurrent();
+        const scope = {
+          organizationId,
+          workspaceId,
+          employeeInstanceId,
+          viewerId,
+          loginSessionId,
+        };
+        const { packs } = await readScopedIndustryPacks(
+          { ...scope, personId: viewerId },
+          active,
+        );
+        assertCurrent();
+        if (!findEnabledSciencePack(packs, employeeInstanceId)) throw cause;
+
+        const requestId = `dsh-delivery:${coordinate}:${occurrence}`;
+        const result = await sharedScienceReviewBoardCache.listBundles(
+          scope,
+          active,
+          {
+            threadId,
+            requestId,
+          },
+        );
+        assertCurrent();
+        const draft = result.draftReceipts.find(
+          (row) =>
+            row.requestId === requestId &&
+            row.threadId === threadId &&
+            row.citationVerdict === 'warn' &&
+            !row.override,
+        );
+        setResolution({
+          signal,
+          revision,
+          objectId: null,
+          ...(draft && {
+            requestId,
+            fileName: draft.preview?.fileName ?? path.split('/').at(-1),
+          }),
+        });
+      }
     };
     void load().catch((cause) => {
       if (active.aborted) return;
-      const status = getWorkbenchErrorStatus(cause);
+      const status =
+        cause instanceof ScienceReviewBoardClientError
+          ? cause.status
+          : getWorkbenchErrorStatus(cause);
       const denied = status === 401 || status === 403;
       // A missing native coordinate is an unarchived file, not a denial of
       // the workspace's unrelated deliverables.
       if (denied) {
+        if (
+          (cause instanceof ScienceReviewBoardClientError ||
+            cause instanceof VocationalSkillRequestError) &&
+          status !== 401
+        ) {
+          setResolution({ signal, revision, objectId: null, denied });
+          return;
+        }
         if (filesScope)
           clearDeliverablesScopeOnDenial(filesScope, {
             status,
@@ -1121,7 +1248,12 @@ export function EmployeeNativeDelivery({
         else if (status === 401) onAuthStatus.current?.(401);
       }
       if (!signal.aborted && !pending.signal.aborted)
-        setResolution({ signal, objectId: null, denied });
+        setResolution({
+          signal,
+          revision: filesScope?.denialRevision,
+          objectId: null,
+          denied,
+        });
     });
     return () => pending.abort();
   }, [
@@ -1130,15 +1262,31 @@ export function EmployeeNativeDelivery({
     data,
     filesScope,
     workspaceId,
+    organizationId,
+    employeeInstanceId,
+    threadId,
+    viewerId,
+    loginSessionId,
     scopeKey,
     sessionId,
     signal,
     tab.contentId,
     tab.visible,
   ]);
-  if (!snapshot || !tab.visible || signal.aborted) return null;
-  const current = resolution?.signal === signal ? resolution : undefined;
-  if (scopeDenied || current?.denied) return <p role="status">无权访问</p>;
+  if (
+    !snapshot ||
+    !tab.visible ||
+    tab.signal.aborted ||
+    binding.signal.aborted ||
+    authority?.aborted
+  )
+    return null;
+  const current =
+    resolution?.signal === signal && resolution.revision === scopeRevision
+      ? resolution
+      : undefined;
+  if (filesScope?.signal.aborted || current?.denied)
+    return <p role="status">无权访问</p>;
   return (
     <div className={`${css.surface} ${css.body}`}>
       {current?.objectId ? (
@@ -1156,8 +1304,34 @@ export function EmployeeNativeDelivery({
             },
           }}
         />
+      ) : current?.requestId ? (
+        <>
+          <strong>{current.fileName}</strong>
+          <p role="status">此版本待核验。</p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              assertEmployeePanelSession(ctx, sessionId);
+              assertEmployeePanelsCurrent(binding, sessionId, snapshot, signal);
+              ctx.sidebarRight.openResource(
+                formatScienceBundleResourceAddress({
+                  sessionId,
+                  requestId: current.requestId,
+                }),
+              );
+            }}
+          >
+            去科研评审板核验
+          </Button>
+        </>
       ) : current ? (
-        <p role="status">文件尚未归档到交付成果。</p>
+        <p role="status">
+          {current.chooseOccurrence
+            ? '请在对应交付行点击「查看详情」选择版本。'
+            : '文件尚未归档到交付成果。'}
+        </p>
       ) : (
         <DocumentPreviewLoading label="正在读取交付成果…" />
       )}

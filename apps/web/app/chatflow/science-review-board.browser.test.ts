@@ -3,10 +3,12 @@ import { mkdir, readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
+import { crc32, deflateSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
+  makeObjectKey,
 } from '@allrice/contracts';
 import type {
   Browser,
@@ -44,8 +46,29 @@ const integration =
     ? describe.sequential
     : describe.skip;
 
-function sha256Digest(text: string): string {
+function sha256Digest(text: string | Uint8Array): string {
   return `sha256:${createHash('sha256').update(text).digest('hex')}`;
+}
+
+function grayscalePng(side: number) {
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(side, 0);
+  header.writeUInt32BE(side, 4);
+  header[8] = 8;
+  const chunk = (type: string, data: Buffer) => {
+    const bytes = Buffer.alloc(12 + data.length);
+    bytes.writeUInt32BE(data.length);
+    bytes.write(type, 4, 'ascii');
+    data.copy(bytes, 8);
+    bytes.writeUInt32BE(crc32(bytes.subarray(4, -4)), bytes.length - 4);
+    return bytes;
+  };
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.alloc((side + 1) * side))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
 }
 
 integration(
@@ -63,6 +86,17 @@ integration(
     let empEnabled: { id: string; name: string };
     let empOptedOut: { id: string; name: string };
     let threadId = '';
+    const previewFailureThreadId = randomUUID();
+    const candidatePath = '/work/NaCl_XRD.png';
+    const candidateId = randomUUID();
+    const candidateBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jvWQAAAAASUVORK5CYII=',
+      'base64',
+    );
+    const candidatePrefix = `dsh-delivery:${sha256Digest(JSON.stringify(['science-pane', candidatePath])).slice(7)}:`;
+    const candidateRequestId =
+      candidatePrefix +
+      sha256Digest(JSON.stringify([1, 3, 'present-2', 0])).slice(7);
 
     const screenshotDir =
       process.env.ALLRICE_SCIENCE_BOARD_SCREENSHOT_DIR?.trim();
@@ -225,6 +259,75 @@ integration(
              ${input.createdAt})`;
       }
       return { versionId, checksum };
+    }
+
+    async function seedPngCandidate(input: {
+      threadId: string;
+      runId: string;
+      receiptId: string;
+      path: string;
+      requestId: string;
+      bytes: Uint8Array;
+      createdAt: string;
+    }) {
+      const objectId = randomUUID();
+      const object = {
+        id: objectId,
+        organizationId: memberUser.organizationId,
+        workspaceId: memberUser.workspaceId,
+        ownerId: memberUser.user.id,
+        key: makeObjectKey({
+          organizationId: memberUser.organizationId,
+          workspaceId: memberUser.workspaceId,
+          ownerId: memberUser.user.id,
+          category: 'exports',
+          objectId,
+        }),
+        checksum: sha256Digest(input.bytes),
+        mediaType: 'image/png',
+        sizeBytes: input.bytes.length,
+        retentionUntil: null,
+        deletedAt: null,
+        immutable: true,
+      };
+      await runtimeFixtureStorage(fixture.db).put(
+        object,
+        new Blob([new Uint8Array(input.bytes)]).stream(),
+      );
+      await fixture.db`
+        insert into allrice_storage_objects
+          (id, organization_id, workspace_id, owner_id, category, object_key, media_type,
+           size_bytes, checksum, visibility, immutable, state)
+        values (${objectId}, ${object.organizationId}, ${object.workspaceId}, ${object.ownerId},
+          'exports', ${object.key}, ${object.mediaType}, ${object.sizeBytes}, ${object.checksum}, 'private', true, 'ready')`;
+      await fixture.db`
+        insert into allrice_science_delivery_receipts
+          (id, organization_id, workspace_id, owner_id, thread_id, run_id, request_id,
+           pack_id, pack_version, manifest_type, candidate_digest, input_tree_digest,
+           output_tree_digest, draft_object_id, citation_verdict, citation_summary, created_at)
+        values (${input.receiptId}, ${object.organizationId}, ${object.workspaceId}, ${object.ownerId},
+          ${input.threadId}, ${input.runId}, ${input.requestId}, ${MATERIALS_SCIENCE_PACK_ID},
+          ${MATERIALS_SCIENCE_PACK_VERSION}, 'research-figure-bundle', ${object.checksum},
+          ${sha256Digest('in')}, ${sha256Digest('out')}, ${objectId}, 'warn',
+          ${fixture.db.json({
+            totalCitations: 1,
+            verifiedCount: 0,
+            warnCount: 1,
+            blockedCount: 0,
+            retractedCount: 0,
+            fabricatedCount: 0,
+            warningIds: ['warn-candidate'],
+            entries: [],
+            draftDelivery: {
+              path: input.path,
+              fileName: input.path.split('/').at(-1)!,
+              requestPrefix: input.requestId.slice(0, -64),
+              executionId: randomUUID(),
+              format: 'png',
+              mediaType: object.mediaType,
+              sizeBytes: object.sizeBytes,
+            },
+          })}, ${input.createdAt})`;
     }
 
     beforeAll(async () => {
@@ -443,6 +546,7 @@ integration(
             verified: 1,
             warn: 1,
             blocked: 0,
+            warningIds: ['warn-preprint-1'],
             items: [
               {
                 doi: '10.1038/nmat1000',
@@ -608,6 +712,25 @@ integration(
         },
       });
 
+      await seedVersion({
+        seriesId: randomUUID(),
+        version: 1,
+        runId,
+        fileName: 'NaCl_XRD.png',
+        title: '同名旧版 NaCl_XRD.png',
+        manifestType: 'research-figure-bundle',
+        preview: {},
+        createdAt: '2026-12-11T07:00:00.000Z',
+      });
+      await seedPngCandidate({
+        threadId,
+        runId,
+        receiptId: candidateId,
+        path: candidatePath,
+        requestId: candidateRequestId,
+        bytes: candidateBytes,
+        createdAt: '2026-12-11T07:05:00.000Z',
+      });
       // 4) Pending Warn Draft Receipt (unlinked warn -> human override -> shows override status with zero blank screen)
       await fixture.db`
         insert into allrice_science_delivery_receipts
@@ -707,6 +830,18 @@ integration(
       );
       dshCss = cssParts.join('\n');
 
+      await fixture.db`
+        insert into allrice_science_delivery_receipts
+          (id, organization_id, workspace_id, owner_id, thread_id, run_id, request_id,
+           pack_id, pack_version, manifest_type, candidate_digest, input_tree_digest,
+           output_tree_digest, citation_verdict, citation_summary, created_at)
+        select gen_random_uuid(), ${memberUser.organizationId}, ${memberUser.workspaceId},
+          ${memberUser.user.id}, ${threadId}, ${runId}, 'history-' || n,
+          ${MATERIALS_SCIENCE_PACK_ID}, ${MATERIALS_SCIENCE_PACK_VERSION}, 'research-figure-bundle',
+          ${sha256Digest('blocked')}, ${sha256Digest('in')}, ${sha256Digest('out')}, 'blocked',
+          jsonb_build_object('title', '历史阻断 ' || n),
+          '2026-12-11T09:00:00Z'::timestamptz - n * interval '1 second'
+        from generate_series(1, 20) as n`;
       const require = createRequire(import.meta.url);
       const { build } = createRequire(require.resolve('tsx'))('esbuild');
       const built = await build({
@@ -835,6 +970,22 @@ integration(
               parts[6] === 'science' &&
               parts[7] === 'receipts' &&
               parts[8] &&
+              parts[9] === 'preview' &&
+              request.method === 'GET'
+            ) {
+              result = await handlers.previewDraft(request, {
+                params: Promise.resolve({
+                  panelEmployeeInstanceId: parts[5],
+                  receiptId: parts[8],
+                }),
+              });
+            } else if (
+              parts[3] === 'd-entry' &&
+              parts[4] === 'employees' &&
+              parts[5] &&
+              parts[6] === 'science' &&
+              parts[7] === 'receipts' &&
+              parts[8] &&
               parts[9] === 'override' &&
               request.method === 'POST'
             ) {
@@ -871,7 +1022,7 @@ integration(
               result = Response.json({ error: 'not_found' }, { status: 404 });
             }
             res.writeHead(result.status, Object.fromEntries(result.headers));
-            res.end(await result.text());
+            res.end(Buffer.from(await result.arrayBuffer()));
             return;
           }
 
@@ -905,8 +1056,10 @@ integration(
             workspaceId: memberUser.workspaceId,
             viewerId: memberUser.user.id,
             loginSessionId: memberUser.context.sessionId,
-            threadId,
+            threadId:
+              path === '/preview-failure' ? previewFailureThreadId : threadId,
             employees: [empEnabled, empOptedOut],
+            candidatePath,
           });
           const shellCss = `
             html, body, #root { margin: 0; padding: 0; height: 100%; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: var(--dsw-font-s-14); }
@@ -1055,7 +1208,7 @@ integration(
       }
     });
 
-    it('restores both file and header actions after 30s without a mounted sidebar', async () => {
+    it('opens the exact warned occurrence after pack cache expiry and revokes the preview when closing the board', async () => {
       const packs = await listMeIndustryPacks(
         memberUser.context,
         memberUser.workspaceId,
@@ -1064,6 +1217,11 @@ integration(
       );
       const page = await browser.newPage();
       let reads = 0;
+      let optedOut = false;
+      let exactReads = 0;
+      page.on('request', (request) => {
+        if (new URL(request.url()).searchParams.has('requestId')) exactReads++;
+      });
       try {
         await page.context().addCookies([
           {
@@ -1076,7 +1234,30 @@ integration(
         await page.clock.setFixedTime(new Date(now));
         await page.route('**/api/v1/me/industry-packs?*', async (route) => {
           reads++;
-          await route.fulfill({ json: packs });
+          await route.fulfill({
+            json: optedOut
+              ? {
+                  ...packs,
+                  packs: packs.packs.map((pack) => ({
+                    ...pack,
+                    employees: pack.employees.map((employee) => ({
+                      ...employee,
+                      enabled: false,
+                      optedOut: true,
+                    })),
+                  })),
+                }
+              : packs,
+          });
+        });
+        await page.addInitScript(() => {
+          const revoke = URL.revokeObjectURL.bind(URL);
+          const revoked: string[] = [];
+          Object.assign(window, { revoked });
+          URL.revokeObjectURL = (url: string) => {
+            revoked.push(url);
+            revoke(url);
+          };
         });
         await page.goto(`${origin}/?pack-actions`);
         const header = page.getByRole('button', { name: '打开科研评审板' });
@@ -1085,18 +1266,241 @@ integration(
         expect(reads).toBe(1);
         await page.clock.setFixedTime(new Date(now + 30_000));
         await toggle.click();
-        await page
-          .getByRole('button', { name: '科研评审板', exact: true })
-          .waitFor();
+        const exact = page.waitForRequest(
+          (request) =>
+            new URL(request.url()).searchParams.get('requestId') ===
+            candidateRequestId,
+        );
+        await page.getByRole('button', { name: '查看详情' }).click();
+        await exact;
+        const link = page.getByRole('button', { name: '去科研评审板核验' });
+        await link.waitFor();
         expect(reads).toBe(2);
+        const preview = page.waitForResponse((response) =>
+          response.url().includes(`/${candidateId}/preview?`),
+        );
+        await link.click();
+        const response = await preview;
+        expect(response.ok()).toBe(true);
+        const image = page.getByRole('img', { name: 'NaCl_XRD.png' });
+        await image.waitFor();
+        const blobUrl = await image.getAttribute('src');
+        expect(blobUrl).toMatch(/^blob:/);
+        // Read the exact object URL that the browser preview consumes. The
+        // locked Chromium's DevTools response probe can lose a consumed body.
+        expect(
+          await image.evaluate(async (element) => {
+            const blob = await fetch((element as HTMLImageElement).src);
+            return Array.from(new Uint8Array(await blob.arrayBuffer()));
+          }),
+        ).toEqual([...candidateBytes]);
+        expect(
+          await page.getByText('待核验候选预览 · 未正式交付').isVisible(),
+        ).toBe(true);
+        expect(
+          await page.getByRole('heading', { name: /同名旧版/ }).count(),
+        ).toBe(0);
+        expect(
+          await page
+            .getByRole('button', { name: /同名旧版 NaCl_XRD.png · v1/ })
+            .count(),
+        ).toBe(1);
+        await assertNoOverflowAndCapture(page, {
+          width: 1440,
+          height: 900,
+          theme: 'light',
+          fileName: 'prb-preview-1440-light.png',
+        });
+        await assertNoOverflowAndCapture(page, {
+          width: 1440,
+          height: 900,
+          theme: 'dark',
+          fileName: 'prb-preview-1440-dark.png',
+        });
+        await assertNoOverflowAndCapture(page, {
+          width: 390,
+          height: 844,
+          theme: 'light',
+          fileName: 'prb-preview-390-light.png',
+        });
+        await assertNoOverflowAndCapture(page, {
+          width: 390,
+          height: 844,
+          theme: 'dark',
+          fileName: 'prb-preview-390-dark.png',
+        });
+        expect(
+          await page
+            .getByRole('button', { name: /已阻断：历史阻断 20/ })
+            .count(),
+        ).toBe(0);
+        await page.getByText('阻断历史', { exact: true }).click();
+        await page.getByRole('button', { name: '更多阻断记录' }).click();
+        await page
+          .getByRole('button', { name: /已阻断：历史阻断 20/ })
+          .waitFor();
+        expect(await image.isVisible()).toBe(true);
         await page.clock.setFixedTime(new Date(now + 60_000));
         await toggle.click();
         await header.waitFor();
         expect(reads).toBe(3);
+        expect(
+          await page.evaluate(
+            () => (window as Window & { revoked?: string[] }).revoked,
+          ),
+        ).toContain(blobUrl);
+        const earlierExactReads = exactReads;
+        optedOut = true;
+        await page.clock.setFixedTime(new Date(now + 90_000));
+        await toggle.click();
+        await page.getByRole('button', { name: '查看详情' }).click();
+        await page.getByText('文件尚未归档到交付成果。').waitFor();
+        expect(await link.count()).toBe(0);
+        expect(exactReads).toBe(earlierExactReads);
+        expect(reads).toBe(4);
       } finally {
         await page.close();
       }
     });
+
+    it(
+      'keeps the review board usable when the first candidate exceeds the preview pixel limit',
+      { timeout: 20_000 },
+      async () => {
+        const db = fixture.db;
+        const runId = randomUUID();
+        await db`
+        insert into allrice_chat_sessions
+          (id, organization_id, workspace_id, owner_id, title, visibility,
+           employee_assignment_id, employee_version_id, employee_instance_id, execution_generation)
+        select ${previewFailureThreadId}, organization_id, workspace_id, owner_id, '预览限制回归', visibility,
+               employee_assignment_id, employee_version_id, employee_instance_id, execution_generation
+        from allrice_chat_sessions where id = ${threadId}`;
+        await db`
+        insert into allrice_runs (id, organization_id, workspace_id, owner_id, state)
+        values (${runId}, ${memberUser.organizationId}, ${memberUser.workspaceId},
+                ${memberUser.user.id}, 'succeeded')`;
+        const oversizedId = randomUUID();
+        const smallId = randomUUID();
+        const largePng = grayscalePng(4096);
+        for (const { receiptId, path, bytes, createdAt } of [
+          {
+            receiptId: oversizedId,
+            path: '/work/large.png',
+            bytes: largePng,
+            createdAt: '2026-12-11T07:06:00.000Z',
+          },
+          {
+            receiptId: smallId,
+            path: '/work/small.png',
+            bytes: candidateBytes,
+            createdAt: '2026-12-11T07:05:00.000Z',
+          },
+        ]) {
+          await seedPngCandidate({
+            threadId: previewFailureThreadId,
+            runId,
+            receiptId,
+            path,
+            requestId: `dsh-delivery:${sha256Digest(path).slice(7)}:${sha256Digest(receiptId).slice(7)}`,
+            bytes,
+            createdAt,
+          });
+        }
+        await db`
+        insert into allrice_science_delivery_receipts
+          (id, organization_id, workspace_id, owner_id, thread_id, run_id, request_id,
+           pack_id, pack_version, manifest_type, candidate_digest, input_tree_digest,
+           output_tree_digest, citation_verdict, citation_summary)
+        select gen_random_uuid(), organization_id, workspace_id, owner_id, ${previewFailureThreadId}, ${runId}, 'blocked-preview-test',
+               pack_id, pack_version, manifest_type, candidate_digest, input_tree_digest,
+               output_tree_digest, citation_verdict, jsonb_build_object('title', '独立阻断历史')
+        from allrice_science_delivery_receipts
+        where thread_id = ${threadId} and request_id = 'rcpt-blocked-draft'`;
+
+        const page = await browser.newPage();
+        const readObject = vi.spyOn(runtimeFixtureStorage(db), 'get');
+        let deniedReads = 0;
+        page.on('request', (request) => {
+          if (request.url().includes(`/${oversizedId}/preview?`)) deniedReads++;
+        });
+        try {
+          await page.context().addCookies([
+            {
+              name: 'fixture_session',
+              value: memberUser.session.token,
+              url: origin,
+            },
+          ]);
+          const packs = await listMeIndustryPacks(
+            memberUser.context,
+            memberUser.workspaceId,
+            {},
+            fixture.db,
+          );
+          await page.route('**/api/v1/me/industry-packs?*', (route) =>
+            route.fulfill({ json: packs }),
+          );
+          await page.goto(`${origin}/preview-failure?pack-actions`);
+          const [response] = await Promise.all([
+            page.waitForResponse(
+              (res) => res.url().includes(`/${oversizedId}/preview?`),
+              { timeout: 5_000 },
+            ),
+            page
+              .getByRole('button', { name: '打开科研评审板' })
+              .click({ timeout: 5_000 }),
+          ]);
+          expect(response.status()).toBe(404);
+          const deniedBytes = await page.request.get(response.url(), {
+            headers: await response.request().allHeaders(),
+          });
+          expect(deniedBytes.status()).toBe(404);
+          expect((await deniedBytes.body()).byteLength).toBe(0);
+          expect(readObject).toHaveBeenCalledWith(
+            expect.objectContaining({ checksum: sha256Digest(largePng) }),
+          );
+          const message = page.getByText('此候选文件当前无法预览。');
+          await message.waitFor({ timeout: 5_000 });
+          const readsBeforeRefresh = deniedReads;
+
+          const [reloaded] = await Promise.all([
+            page.waitForResponse(
+              (res) => res.url().includes('/science/bundles?'),
+              { timeout: 5_000 },
+            ),
+            page
+              .getByRole('button', { name: '刷新科研评审板' })
+              .click({ timeout: 5_000 }),
+          ]);
+          expect(reloaded.ok()).toBe(true);
+          await message.waitFor({ timeout: 5_000 });
+          const [validPreview] = await Promise.all([
+            page.waitForResponse(
+              (res) => res.url().includes(`/${smallId}/preview?`),
+              { timeout: 5_000 },
+            ),
+            page
+              .getByRole('button', { name: /待核验：\s*small\.png/ })
+              .click({ timeout: 5_000 }),
+          ]);
+          expect(validPreview.status()).toBe(200);
+          await page
+            .getByRole('img', { name: 'small.png' })
+            .waitFor({ timeout: 5_000 });
+          await page
+            .getByText('阻断历史', { exact: true })
+            .click({ timeout: 5_000 });
+          await page
+            .getByRole('button', { name: /已阻断：\s*独立阻断历史/ })
+            .waitFor({ timeout: 5_000 });
+          expect(deniedReads).toBe(readsBeforeRefresh);
+        } finally {
+          readObject.mockRestore();
+          await page.close();
+        }
+      },
+    );
 
     it(
       'verifies 3 bundle views, drag/keyboard annotations, v1/v2 compare, L1 warn/not_applicable/blocked popovers, Option A draft (0 auto-send), 403 cache clearing, and 4 viewports',
@@ -1135,11 +1539,15 @@ integration(
 
         // Legacy clients can receive an empty ID array alongside item-level warning IDs.
         let suppliedEmptyIds = false;
+        let stripWarningIds = true;
         await page.route('**/science/bundles/*', async (route) => {
           const response = await route.fetch();
           const body = await response.json();
           for (const version of body.versions ?? []) {
-            if (version.receipt?.citationVerdict === 'warn') {
+            if (
+              stripWarningIds &&
+              version.receipt?.citationVerdict === 'warn'
+            ) {
               version.receipt.citationSummary.warningIds = [];
               suppliedEmptyIds = true;
             }
@@ -1298,6 +1706,20 @@ integration(
         await page
           .getByText('10.48550/arXiv.2601.00123')
           .waitFor({ state: 'visible' });
+        expect(suppliedEmptyIds).toBe(true);
+        await page
+          .getByText('此回执缺少待核验条目标识，请刷新后核对。')
+          .waitFor();
+        expect(
+          await page.getByRole('button', { name: '确认已核验并放行' }).count(),
+        ).toBe(0);
+        stripWarningIds = false;
+        await page.keyboard.press('Escape');
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await page
+          .getByRole('heading', { name: /LiFePO4 倍率充放电曲线 · v2/ })
+          .waitFor();
+        await l1Btn.click();
         await page
           .getByRole('textbox', { name: '人工核验放行依据' })
           .fill('已人工比对 arXiv 原文与实验参数，确认数据来源可靠');
@@ -1328,7 +1750,7 @@ integration(
           await page
             .getByRole('button', { name: '查看 L1 引用核验明细' })
             .textContent(),
-        ).toBe('L1 无需核验');
+        ).toBe('L1 · 0 条引用');
         await page
           .getByRole('button', { name: '查看 L1 引用核验明细' })
           .click();
@@ -1414,6 +1836,7 @@ integration(
         await page.keyboard.press('Escape');
 
         // 7) Switch to Blocked Draft Receipt -> open L1 Popover -> verify ZERO override button!
+        await page.getByText('阻断历史', { exact: true }).click();
         await page
           .getByRole('button', { name: /已阻断：含撤稿文献的候选报告/ })
           .click();

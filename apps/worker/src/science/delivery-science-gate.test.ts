@@ -227,6 +227,11 @@ describe('delivery-science-gate', () => {
     }));
     const verifier = createCitationL1Verifier({
       retractionWatchReader: createInMemoryRetractionWatchReader([]),
+      crossrefMaxRps: 1,
+      openAlexMaxRps: 10,
+      timeoutMs: 100,
+      batchConcurrency: 1,
+      now: () => 42,
       fetcher: async (url) => {
         if (url.origin === CROSSREF_ORIGIN) return verifierSpy();
         return {
@@ -291,7 +296,7 @@ describe('delivery-science-gate', () => {
       files: [
         makeFile(
           '/work/report.md',
-          Buffer.from('doi:10.1038/s41586-020-2649-2'),
+          Buffer.from('doi:10.1038/s41586-020-2649-2\ndoi:10.1063/5.0005082'),
           'markdown',
         ),
       ],
@@ -299,9 +304,19 @@ describe('delivery-science-gate', () => {
       signal: new AbortController().signal,
     });
     expect(enabledResult?.verdict).toBe('warn');
-    expect(metrics.map((m) => m.name)).toEqual([
-      'science.citation_l1.upstream_429',
-      'science.citation_l1.verdict',
+    expect(verifierSpy).toHaveBeenCalledTimes(1);
+    expect(metrics).toMatchObject([
+      {
+        name: 'science.citation_l1.upstream_429',
+        sources: ['crossref'],
+        count: 1,
+      },
+      {
+        name: 'science.citation_l1.local_limiter_rejected',
+        sources: ['crossref'],
+        count: 1,
+      },
+      { name: 'science.citation_l1.verdict', verdict: 'warn' },
     ]);
   });
 

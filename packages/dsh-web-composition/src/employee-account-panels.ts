@@ -533,6 +533,7 @@ export function bindEmployeeAccountPanels(
     return {
       scopeKey,
       dataAuthority: active,
+      loginSessionId,
       publicationManagement: { organizationId, employeeInstanceId, threadId },
       filesUnread: null,
       filesUnreadSource: fileUnreadSource,

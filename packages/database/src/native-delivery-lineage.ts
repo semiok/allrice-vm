@@ -4,10 +4,7 @@ import { z } from 'zod';
 import { MATERIALS_SCIENCE_PACK_ID, UuidSchema } from '@allrice/contracts';
 import type { CapturedDEntryDeliveryFile } from './d-entry-native-delivery.ts';
 import type { DEntryNativeRunCandidate } from './d-entry-native-execution.ts';
-import {
-  CreateScienceRevisionDraftInputSchema,
-  ScienceReviewBoardError,
-} from './science-review-board.ts';
+import { ScienceReviewBoardError } from './science-review-board.ts';
 
 type Owner = Pick<
   DEntryNativeRunCandidate,
@@ -62,6 +59,17 @@ export async function nativeDeliveryHeads(
   }
   return heads;
 }
+
+export const CreateScienceRevisionDraftInputSchema = z
+  .object({
+    workspaceId: UuidSchema.transform((v) => v.toLowerCase()),
+    annotationIds: z
+      .array(UuidSchema.transform((v) => v.toLowerCase()))
+      .min(1)
+      .max(20),
+    extraNote: z.string().trim().max(1000).optional(),
+  })
+  .strict();
 
 const declaration = z.object({
   seriesId: UuidSchema.toLowerCase(),

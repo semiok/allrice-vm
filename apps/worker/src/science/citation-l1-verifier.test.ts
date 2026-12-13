@@ -410,6 +410,47 @@ describe('citation-l1-verifier', () => {
     expect(second.summary.verifiedCount).toBe(1);
   });
 
+  it('counts a local limiter denial separately from an upstream 429 without changing verdicts', async () => {
+    const fetcher = vi.fn(async (url: URL) =>
+      url.origin === CROSSREF_ORIGIN
+        ? { kind: 'rate_limited' as const, status: 429 as const }
+        : { kind: 'not_found' as const, status: 404 as const },
+    );
+    const verifier = createCitationL1Verifier({
+      retractionWatchReader: createInMemoryRetractionWatchReader([]),
+      crossrefMaxRps: 1,
+      openAlexMaxRps: 10,
+      timeoutMs: 100,
+      now: () => 42,
+      fetcher,
+    });
+    const signal = new AbortController().signal;
+    const upstream = await verifier.verifyBatch(
+      [{ doi: '10.5281/zenodo.10001' }],
+      signal,
+    );
+    const local = await verifier.verifyBatch(
+      [{ doi: '10.5281/zenodo.10002' }],
+      signal,
+    );
+    expect(upstream).toMatchObject({
+      verdict: 'warn',
+      upstream429Count: 1,
+      upstream429Sources: ['crossref'],
+      localLimiterRejectedCount: 0,
+    });
+    expect(local).toMatchObject({
+      verdict: 'warn',
+      upstream429Count: 0,
+      upstream429Sources: [],
+      localLimiterRejectedCount: 1,
+      localLimiterRejectedSources: ['crossref'],
+    });
+    expect(
+      fetcher.mock.calls.filter(([url]) => url.origin === CROSSREF_ORIGIN),
+    ).toHaveLength(1);
+  });
+
   it('uses Semantic Scholar only when commercial key is set and never leaks host secrets', async () => {
     const s2Secret = 's2-super-secret-commercial-key-999';
     const oaSecret = 'oa-super-secret-key-888';

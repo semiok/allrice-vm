@@ -33,6 +33,7 @@ export interface EmployeePanelsActions {
 /** UI props only. Business schemas, requests, permissions and writes retain
  * their original owners. The capability owner composes the real sections. */
 export interface EmployeePanelsSnapshot {
+  readonly loginSessionId?: string;
   /** Changes when the authenticated UI target or authority revision changes.
    * This is a lifecycle key, never an authorization assertion. */
   readonly scopeKey: string;

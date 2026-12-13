@@ -64,7 +64,9 @@ export type DeliveryScienceGateMetricEvent =
       readonly providerSkipped?: Record<string, string>;
     }
   | {
-      readonly name: 'science.citation_l1.upstream_429';
+      readonly name:
+        | 'science.citation_l1.upstream_429'
+        | 'science.citation_l1.local_limiter_rejected';
       readonly organizationId: string;
       readonly workspaceId: string;
       readonly runId: string;
@@ -739,6 +741,16 @@ export function createDeliveryScienceGateEvaluator(
         runId: candidate.runId,
         sources: verified.upstream429Sources,
         count: verified.upstream429Count,
+      });
+    }
+    if (verified.localLimiterRejectedCount > 0) {
+      emitMetric({
+        name: 'science.citation_l1.local_limiter_rejected',
+        organizationId: candidate.organizationId,
+        workspaceId: candidate.workspaceId,
+        runId: candidate.runId,
+        sources: verified.localLimiterRejectedSources,
+        count: verified.localLimiterRejectedCount,
       });
     }
     emitMetric({

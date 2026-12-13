@@ -13,6 +13,11 @@ import { createRoot } from 'react-dom/client';
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { Badge } from '@allrice/ui/workbench';
 import {
+  EmployeeNativeDelivery,
+  NativeDeliveryVersionAction,
+} from '../../../packages/dsh-web-composition/src/employee-panels';
+import type { EmployeePanelsBinding } from '../../../packages/dsh-web-composition/src/employee-panels-port';
+import {
   bindEmployeeScienceReviewBoard,
   insertScienceRevisionDraftText,
   ScienceReviewBoardView,
@@ -29,6 +34,7 @@ type HarnessBootstrap = {
   loginSessionId: string;
   threadId: string;
   employees: Array<{ id: string; name: string; enabled: boolean }>;
+  candidatePath: string;
 };
 
 function readBootstrap(): HarnessBootstrap {
@@ -190,22 +196,44 @@ function bindPackPane(actions = false) {
   };
   let Pane!: ComponentType<Record<string, unknown>>;
   let Header!: typeof Pane;
-  let Deliverable!: typeof Pane;
-  const presented = [{ path: '/work/lifepo4_rate_v2.json', seq: 4, index: 0 }];
-  const nodes = new Map([
-    [
-      'turn',
-      {
-        location: {
-          kind: 'turn',
-          turn: { data: new Map([['deliverables', { presented }]]) },
-        },
-      },
-    ],
-  ]);
+  let openResource: (id: string) => void = () => {};
   const native = {
-    uiConversation: {
-      binding: () => ({ target: () => ({ getSnapshot: () => ({ nodes }) }) }),
+    locale: {
+      subscribe: () => () => {},
+      resolveText: ({ zh }: { zh: string }) => zh,
+    },
+    sidebarRight: {
+      mounted: { getSnapshot: () => sessionId },
+      openResource: (id: string) => openResource(id),
+    },
+    remote: {
+      session: {
+        page: async () => ({
+          ok: true,
+          value: {
+            records: [
+              {
+                event: {
+                  seq: 3,
+                  type: 'tool/call',
+                  data: { name: 'present', turn: 1, callId: 'present-2' },
+                },
+              },
+              {
+                event: {
+                  seq: 4,
+                  type: 'deliverables/presented',
+                  data: {
+                    turn: 1,
+                    callId: 'present-2',
+                    files: [{ path: bootstrap.candidatePath }],
+                  },
+                },
+              },
+            ],
+          },
+        }),
+      },
     },
     inject: (_: string[], fn: (ctx: unknown) => void) => fn(native),
     effect: (fn: () => void) => fn(),
@@ -215,7 +243,6 @@ function bindPackPane(actions = false) {
       register: ({ name }: { name: string }, component: typeof Pane) => {
         if (name === 'sidebar.right.pane.tab') Pane = component;
         if (name === 'conversation.session.header.actions') Header = component;
-        if (name === 'deliverables.file.actions') Deliverable = component;
         return () => {};
       },
     },
@@ -229,23 +256,87 @@ function bindPackPane(actions = false) {
     } as never,
     { getSnapshot: () => view, subscribe: () => () => {} } as never,
   );
-  if (actions)
+  if (actions) {
+    const state = {
+      scopeKey: 'browser-test',
+      loginSessionId: bootstrap.loginSessionId,
+      publicationManagement: view.root.target,
+      files: {
+        workspaceId: bootstrap.workspaceId,
+        viewerId: bootstrap.viewerId,
+        dataClient: {
+          resolveNativeDelivery: async ({
+            occurrence,
+          }: {
+            occurrence?: string;
+          }) => {
+            if (!occurrence) throw Error('路径匹配误选了旧版本');
+            throw Object.assign(Error('未归档'), { status: 404 });
+          },
+        },
+      },
+    };
+    const binding = {
+      signal,
+      port: { getSnapshot: () => state, subscribe: () => () => {} },
+    } as unknown as EmployeePanelsBinding;
     return function PackActions() {
+      const [address, setAddress] = useState('');
       const [showFile, setShowFile] = useState(false);
+      openResource = setAddress;
+      const tabProps = {
+        sessionId,
+        useTabInfo: () => ({
+          tab: {
+            visible: Boolean(address),
+            contentId: address,
+            signal,
+            navigation: { revision: address },
+          },
+        }),
+      };
       return (
         <>
-          <Button onClick={() => setShowFile(!showFile)}>切换交付卡片</Button>
+          <Button
+            onClick={() => {
+              setShowFile(!showFile);
+              setAddress('');
+            }}
+          >
+            切换交付卡片
+          </Button>
           {showFile ? (
-            <Deliverable
-              sessionId={sessionId}
-              actionUrl={`/api/present.open?sessionId=${sessionId}&seq=4&index=0`}
+            <NativeDeliveryVersionAction
+              {...({
+                ctx: native,
+                binding,
+                sessionId,
+                available: false,
+                actionUrl: `/api/present.open?sessionId=${sessionId}&seq=4&index=0`,
+              } as unknown as React.ComponentProps<
+                typeof NativeDeliveryVersionAction
+              >)}
             />
           ) : (
             <Header sessionId={sessionId} />
           )}
+          {address.startsWith('dsh-resource://allrice-science-bundle/') ? (
+            <Pane {...tabProps} />
+          ) : address ? (
+            <EmployeeNativeDelivery
+              {...({
+                ...tabProps,
+                ctx: native,
+                binding,
+              } as unknown as React.ComponentProps<
+                typeof EmployeeNativeDelivery
+              >)}
+            />
+          ) : null}
         </>
       );
     };
+  }
   return function PackPane() {
     const [visible, setVisible] = useState(true);
     return (

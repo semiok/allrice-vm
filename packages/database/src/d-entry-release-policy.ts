@@ -90,6 +90,42 @@ export async function hasDEntryEligibleRelease(
   return isDEntryEligibleOrganization(target.organizationId, sql);
 }
 
+type DEntryOrganizationReleaseRow = { value: string | null; eligible: boolean };
+
+/** The policy read can be composed with resource authorization in one snapshot. */
+export function dEntryOrganizationReleaseQuery(
+  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql,
+  organizationId: string,
+  lock: boolean,
+) {
+  return sql<DEntryOrganizationReleaseRow[]>`
+    with policy as materialized (
+      select value::text as value from allrice_settings
+      where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}
+      ${lock ? sql`for share` : sql``}
+    )
+    select
+      (select value from policy limit 1) as value,
+      exists (
+        select 1 from allrice_organizations
+        where id=${organizationId} and archived_at is null and slug<>'allrice-platform'
+      ) as eligible`;
+}
+
+export function resolveDEntryOrganizationRelease(
+  row: DEntryOrganizationReleaseRow | undefined,
+  target: { organizationId: string; personId: string },
+) {
+  const policy = parsePublishedPolicy(
+    row?.value ?? JSON.stringify(defaultReleasePolicy),
+  );
+  if (!policy) throw new Error('D entry published policy is unavailable');
+  return {
+    policy,
+    released: row?.eligible === true && hasDEntryPersonRelease(policy, target),
+  };
+}
+
 export async function readDEntryOrganizationRelease(
   target: { organizationId: string; personId: string },
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
@@ -101,26 +137,12 @@ export async function readDEntryOrganizationRelease(
   if (lock)
     await sql`select pg_advisory_xact_lock_shared(hashtextextended(${dEntryReleasePolicyKey},0))`;
   signal?.throwIfAborted();
-  const [row] = await sql<{ value: string | null; eligible: boolean }[]>`
-    with policy as materialized (
-      select value::text as value from allrice_settings
-      where scope_type='system' and scope_id is null and key=${dEntryReleasePolicyKey}
-      ${lock ? sql`for share` : sql``}
-    )
-    select
-      (select value from policy limit 1) as value,
-      exists (
-        select 1 from allrice_organizations
-        where id=${target.organizationId} and archived_at is null and slug<>'allrice-platform'
-      ) as eligible`;
-  const policy = parsePublishedPolicy(
-    row?.value ?? JSON.stringify(defaultReleasePolicy),
+  const [row] = await dEntryOrganizationReleaseQuery(
+    sql,
+    target.organizationId,
+    lock,
   );
-  if (!policy) throw new Error('D entry published policy is unavailable');
-  return {
-    policy,
-    released: row?.eligible === true && hasDEntryPersonRelease(policy, target),
-  };
+  return resolveDEntryOrganizationRelease(row, target);
 }
 
 /** Internal host read; callers establish current session/employee authority.
