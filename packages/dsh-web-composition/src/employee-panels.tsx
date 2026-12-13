@@ -360,6 +360,7 @@ function employeePanelView(
             dataClient={props.dataClient}
             queryScope={props.queryScope}
             onAuthStatus={snapshot.files.onAuthStatus}
+            onAccessDenied={snapshot.filePreview.onAccessDenied}
             headerAction={previewHeaderAction}
             active={isActive}
             onBack={() => {
@@ -1281,11 +1282,14 @@ export function EmployeeNativeDelivery({
     resolution.visibleScope === signal
       ? resolution
       : undefined;
-  if (
-    filesScope?.signal.aborted ||
-    (current && (current.denied || current.revision !== scopeRevision))
-  )
+  if (filesScope?.signal.aborted || current?.denied)
     return <WorkbenchToastNotice>无权访问</WorkbenchToastNotice>;
+  if (current && current.revision !== scopeRevision)
+    return (
+      <WorkbenchToastNotice>
+        访问状态已更新，请重新打开交付成果。
+      </WorkbenchToastNotice>
+    );
   return (
     <div className={`${css.surface} ${css.body}`}>
       {current?.objectId ? (
@@ -1327,6 +1331,13 @@ export function EmployeeNativeDelivery({
               objectId: current.objectId,
               resolvedPreviewFile: current.previewFile,
               resolvedPreviewRevision: current.revision,
+              onAccessDenied() {
+                setResolution((resolution) =>
+                  resolution === current
+                    ? { ...current, denied: true }
+                    : resolution,
+                );
+              },
               close: tab.actions.close,
             },
           }}

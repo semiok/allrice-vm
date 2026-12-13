@@ -118,6 +118,7 @@ export function WorkbenchDeliverablePreview(props: {
     revisionId: string;
   }) => void;
   onAuthStatus?: (status: number) => void;
+  onAccessDenied?: () => void;
   fileActions?: Pick<
     WorkbenchFileReferenceProps,
     'sessionId' | 'readOnly' | 'onUse' | 'onTemplate'
@@ -149,6 +150,8 @@ export function WorkbenchDeliverablePreview(props: {
   );
   const onAuthStatusRef = useRef(props.onAuthStatus);
   onAuthStatusRef.current = props.onAuthStatus;
+  const onAccessDeniedRef = useRef(props.onAccessDenied);
+  onAccessDeniedRef.current = props.onAccessDenied;
   const key = `${props.scope}/${props.objectId}`;
   const [deniedKey, setDeniedKey] = useState<string | null>(null);
   const denied = deniedKey === key;
@@ -160,6 +163,7 @@ export function WorkbenchDeliverablePreview(props: {
   const forgetPreview = useCallback(
     (cause?: unknown) => {
       setDeniedKey(key);
+      onAccessDeniedRef.current?.();
       clearDeliverablesScopeOnDenial(queryScope, {
         cause,
         onAuthStatus: onAuthStatusRef.current,
@@ -295,25 +299,32 @@ export function WorkbenchDeliverablePreview(props: {
 
   useEffect(() => {
     if (!props.active || resolved || denied || scopeAborted) return;
-    let live = true;
+    const pending = new AbortController();
+    const signal = AbortSignal.any([pending.signal, queryScope.signal]);
     const current = () =>
-      live &&
-      !queryScope.signal.aborted &&
-      queryScope.denialRevision === visit.revision;
+      !signal.aborted && queryScope.denialRevision === visit.revision;
     async function authorize() {
-      // The ordinary directory can seed detail data before opening a file.
-      // A fresh exact read authorizes this visit before it mounts cached bytes.
-      await queryScope.cancel(detailRead.resource, ...detailRead.params);
+      // Only the exact response from this visit can authorize its preview.
+      // Closing another pane may cancel a shared query and restore old data.
       if (!current()) return;
-      await queryScope.fetch({ ...detailRead, staleTime: 0 });
+      const detail = await detailRead.read(signal);
+      if (!current()) return;
+      await queryScope.setData(
+        detailRead.resource,
+        detail,
+        ...detailRead.params,
+      );
       if (current()) setAdmission({ visit, accepted: true });
     }
-    void authorize().catch(() => {
-      if (current()) setAdmission({ visit, accepted: false });
+    // React can dispose and restart mount effects in the same commit.
+    queueMicrotask(() => {
+      void authorize().catch((cause: unknown) => {
+        if (!current()) return;
+        if (accessDenied(cause)) forgetPreview(cause);
+        else setAdmission({ visit, accepted: false });
+      });
     });
-    return () => {
-      live = false;
-    };
+    return () => pending.abort();
   }, [
     props.active,
     resolved,
@@ -322,6 +333,7 @@ export function WorkbenchDeliverablePreview(props: {
     queryScope,
     detailRead,
     visit,
+    forgetPreview,
   ]);
 
   useEffect(() => {

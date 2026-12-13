@@ -1,7 +1,10 @@
 import { createRoot } from 'react-dom/client';
 import { StrictMode, useState } from 'react';
 import type { WorkbenchDeliverable } from '@allrice/contracts';
-import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
+import {
+  createWorkbenchQueryDocument,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import { EmployeeNativeDelivery } from '../../../packages/dsh-web-composition/src/employee-panels';
 import type { EmployeePanelsBinding } from '../../../packages/dsh-web-composition/src/employee-panels-port';
 import {
@@ -111,9 +114,13 @@ function NativeDeliveryTab({ file }: { file: WorkbenchDeliverable }) {
   );
 }
 
-function OrdinaryDeliveryPanel({ file }: { file: WorkbenchDeliverable }) {
-  const [open, setOpen] = useState(false);
-  const [visible, setVisible] = useState(true);
+function OrdinaryDeliveryPanels({
+  file,
+  count,
+}: {
+  file: WorkbenchDeliverable;
+  count: number;
+}) {
   const [queryScope] = useState(() => {
     const { signal } = new AbortController();
     const document = createWorkbenchQueryDocument(
@@ -129,6 +136,27 @@ function OrdinaryDeliveryPanel({ file }: { file: WorkbenchDeliverable }) {
       signal,
     );
   });
+  return Array.from({ length: count }, (_, index) => (
+    <OrdinaryDeliveryPanel
+      key={index}
+      label={`交付面板 ${index + 1}`}
+      file={file}
+      queryScope={queryScope}
+    />
+  ));
+}
+
+function OrdinaryDeliveryPanel({
+  file,
+  label,
+  queryScope,
+}: {
+  file: WorkbenchDeliverable;
+  label: string;
+  queryScope: WorkbenchQueryScope;
+}) {
+  const [open, setOpen] = useState(false);
+  const [visible, setVisible] = useState(true);
   const common = {
     workspaceId: file.workspaceId,
     dataClient: nativePanel,
@@ -136,7 +164,10 @@ function OrdinaryDeliveryPanel({ file }: { file: WorkbenchDeliverable }) {
     active: visible,
   };
   return (
-    <section>
+    <section
+      aria-label={label}
+      style={{ flex: 1, minWidth: 0, height: '100%' }}
+    >
       <button type="button" onClick={() => setVisible((value) => !value)}>
         {visible ? '收起交付面板' : '重新打开交付面板'}
       </button>
@@ -144,7 +175,7 @@ function OrdinaryDeliveryPanel({ file }: { file: WorkbenchDeliverable }) {
         {open ? (
           <WorkbenchDeliverablePreview
             {...common}
-            scope="ordinary-delivery"
+            scope={label}
             objectId={file.objectId}
             initialDeliverable={file}
             tenantHeaders={{}}
@@ -153,7 +184,7 @@ function OrdinaryDeliveryPanel({ file }: { file: WorkbenchDeliverable }) {
         ) : (
           <WorkbenchFilesPanel
             {...common}
-            ownerKey="ordinary-delivery"
+            ownerKey={label}
             sessionId={null}
             headers={{}}
             refreshKey="1"
@@ -181,7 +212,7 @@ function Page() {
       deliverable?: WorkbenchDeliverable;
       resolvedDelivery?: boolean;
       retainedDeliveryTab?: boolean;
-      ordinaryDeliveryPanel?: boolean;
+      ordinaryDeliveryPanes?: number;
     }[]
   >([]);
   Object.assign(window, { setPreviewItems: setItems });
@@ -191,8 +222,14 @@ function Page() {
         const file = item.deliverable;
         if (file && item.retainedDeliveryTab)
           return <NativeDeliveryTab key={file.objectId} file={file} />;
-        if (file && item.ordinaryDeliveryPanel)
-          return <OrdinaryDeliveryPanel key={file.objectId} file={file} />;
+        if (file && item.ordinaryDeliveryPanes)
+          return (
+            <OrdinaryDeliveryPanels
+              key={file.objectId}
+              file={file}
+              count={item.ordinaryDeliveryPanes}
+            />
+          );
         if (file && item.resolvedDelivery)
           return (
             <WorkbenchDeliverablePreview

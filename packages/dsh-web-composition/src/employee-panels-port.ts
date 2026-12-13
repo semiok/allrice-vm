@@ -38,6 +38,7 @@ export interface EmployeePanelsSnapshot {
     readonly resolvedPreviewRevision?: number;
     readonly initialDeliverable?: WorkbenchDeliverable;
     readonly initialDeliverableDenialRevision?: number;
+    onAccessDenied?(): void;
     close(): void;
   };
 }
