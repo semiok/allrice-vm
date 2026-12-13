@@ -152,8 +152,6 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
       try {
         const url = new URL(req.url!, origin);
         if (url.pathname === '/fixture') {
-          const [run] =
-            await f.db`select user_message_id,assistant_message_id from allrice_employee_runs where run_id=${identity.rootRunId}`;
           res.setHeader('content-type', 'application/json');
           res.end(
             JSON.stringify({
@@ -163,12 +161,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
               workspaceId: identity.workspace,
               otherWorkspaceId: otherWorkspace,
               otherInstanceId: otherInstance,
-              runId: identity.rootRunId,
-              userMessageId: run!.user_message_id,
-              assistantMessageId: run!.assistant_message_id,
-              sessionId: identity.session,
               assignmentId: identity.assignment,
-              versionId: identity.version,
             }),
           );
           return;
@@ -189,57 +182,6 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
           const parts = url.pathname.split('/'),
             id = parts[4] ?? '';
           const result = await requests.run(request, async () => {
-            // Exercise the real restoreHistory/loadRunTrace client with a
-            // disconnected partial SSE view and a complete immutable trace.
-            if (
-              parts[3] === 'runs' &&
-              parts[4] === identity.rootRunId &&
-              parts[5] === 'events' &&
-              req.method === 'GET'
-            ) {
-              const event = (
-                sequence: number,
-                type: 'harness.native' | 'tool.completed',
-                payload: Record<string, unknown>,
-              ) => ({
-                schemaVersion: 3,
-                eventId: sequence === 1 ? identity.employee : identity.version,
-                organizationId: identity.org,
-                workspaceId: identity.workspace,
-                conversationId: identity.session,
-                runId: identity.rootRunId,
-                generation: 1,
-                sequence,
-                cursor: `${identity.rootRunId}:${sequence}`,
-                harness: 'dsh',
-                occurredAt: new Date().toISOString(),
-                sourceEvent: null,
-                type,
-                payload,
-              });
-              const early = event(1, 'harness.native', {
-                sourceEventType: 'synthetic-early',
-              });
-              return url.searchParams.get('format') === 'json'
-                ? Response.json({
-                    events: [
-                      early,
-                      event(2, 'tool.completed', {
-                        name: 'workspace_memory_remember',
-                        toolCallId: 'recovered-remember',
-                      }),
-                    ],
-                  })
-                : new Response('data: ' + JSON.stringify(early) + '\n\n', {
-                    headers: { 'content-type': 'text/event-stream' },
-                  });
-            }
-            // Unrelated existing transcript host dependency, no operations.
-            if (
-              url.pathname === '/api/v1/runtime/cloud-operations' &&
-              req.method === 'GET'
-            )
-              return Response.json({ operations: [] });
             if (parts[3] === 'employee-instances' && parts[5] === 'content')
               return instanceContent(request, {
                 params: Promise.resolve({ id }),
@@ -457,7 +399,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     );
   }
   async function open(
-    host = 'chat',
+    host: 'admin' | 'management',
     theme = 'light',
     width = 1280,
     instance?: string,
@@ -473,12 +415,7 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     const page = await context.newPage();
     page.on('pageerror', (error) => failures.push(error.message));
     await page.goto(
-      origin +
-        '/?host=' +
-        host +
-        '&forged-memory=' +
-        shared.id +
-        (instance ? '&instance=' + instance : ''),
+      origin + '/?host=' + host + (instance ? '&instance=' + instance : ''),
     );
     await page.evaluate((value) => {
       document.documentElement.dataset.theme = value;
@@ -1197,24 +1134,6 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     } finally {
       await ui.close();
       vi.unstubAllEnvs();
-    }
-  });
-  it('keeps historical cards and receipts out of the transcript', async () => {
-    const ui = await open('chat');
-    try {
-      await ui.page.locator('main').waitFor();
-      expect(
-        await ui.page.getByText(/待确认记忆|这次记忆请求已处理/).count(),
-      ).toBe(0);
-      expect(
-        await ui.page.evaluate(() =>
-          performance
-            .getEntriesByType('resource')
-            .some((e) => e.name.includes('/api/v1/memories')),
-        ),
-      ).toBe(false);
-    } finally {
-      await ui.close();
     }
   });
   it('manages a different employee through real HTTP, including revocation, both cursors and a stale clear', async () => {

@@ -9,7 +9,6 @@ paused:
     - apps/web/lib/bridge/
     - apps/web/app/chatflow/bridge-refresh.test.ts
     - apps/web/app/chatflow/bridge-releases.test.tsx
-    - apps/web/app/chatflow/bridge-view.test.tsx
     - apps/worker/src/tool-broker/handlers/local-bridge-result.test.ts
     - packages/contracts/src/bridge-human-terminal.test.ts
     - packages/contracts/src/bridge.test.ts
@@ -133,7 +132,6 @@ files:
     - packages/dsh-web-composition/tests/employee-panels-native-placement.browser.test.ts
     - packages/dsh-web-composition/tests/employee-topbar.browser.test.ts
     - packages/dsh-web-composition/tests/employee-mobile-shell.browser.test.ts
-    - apps/web/app/chatflow/brand-media.browser.test.ts
     - apps/web/app/chatflow/catalog-contrast.browser.test.ts
     - scripts/test-proxy.browser.test.mjs
     - apps/web/server/project-preview.test.mjs

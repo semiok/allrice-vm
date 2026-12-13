@@ -58,20 +58,35 @@ export const preSplitCiShardJobs = [
   'developer-bootstrap / setup',
   'developer-bootstrap / business',
 ] as const;
-export const ciShardJobs = preSplitCiShardJobs.flatMap<string>((job) =>
-  job === 'tenant-workbench-browser / standalone'
-    ? ([
-        'tenant-workbench-browser / standalone-a',
-        'tenant-workbench-browser / standalone-b',
-      ] as const)
-    : [job],
+export const twoStandaloneCiShardJobs = preSplitCiShardJobs.flatMap<string>(
+  (job) =>
+    job === 'tenant-workbench-browser / standalone'
+      ? ([
+          'tenant-workbench-browser / standalone-a',
+          'tenant-workbench-browser / standalone-b',
+        ] as const)
+      : [job],
 );
+export const ciShardJobs = twoStandaloneCiShardJobs.flatMap((job) => {
+  switch (job) {
+    case 'tenant-workbench-browser / postgres-b':
+      return [job, 'tenant-workbench-browser / postgres-c'];
+    case 'tenant-workbench-browser / layout-a':
+      return ['tenant-workbench-browser / companions'];
+    case 'tenant-workbench-browser / layout-b':
+      return [];
+    default:
+      return [job];
+  }
+});
 const preSplitBrowserPartition =
   'Verify complete browser and PostgreSQL partitions';
+const twoStandaloneBrowserPartition =
+  'Verify complete browser partitions including both standalone shards';
 const partitionSteps = {
   validate: 'Verify complete validate partitions',
   'tenant-workbench-browser':
-    'Verify complete browser partitions including both standalone shards',
+    'Verify complete browser and three PostgreSQL partitions',
   'developer-bootstrap': 'Verify complete bootstrap partitions',
 };
 function row(value: unknown): ObjectRow {
@@ -170,12 +185,14 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
             'Require successful validate shards',
             'Verify complete browser partitions',
             preSplitBrowserPartition,
+            twoStandaloneBrowserPartition,
             ...Object.values(partitionSteps),
           ].includes(String(row(step).name)),
         ),
     );
     const auxiliary = [
       ciShardJobs,
+      twoStandaloneCiShardJobs,
       preSplitCiShardJobs,
       previousCiShardJobs,
       legacyCiShardJobs,
@@ -246,7 +263,9 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
     const validate = jobs.find((job) => job.name === 'validate')!;
     const workspace = jobs.find((job) => job.name === 'ci-build-inputs');
     const sharedBuild =
-      auxiliary === ciShardJobs || auxiliary === preSplitCiShardJobs;
+      auxiliary === ciShardJobs ||
+      auxiliary === twoStandaloneCiShardJobs ||
+      auxiliary === preSplitCiShardJobs;
     if (sharedBuild) {
       const web = jobs.find(
         (job) => job.name === 'tenant-workbench-browser / mixed',
@@ -282,6 +301,12 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
     ) {
       return result();
     }
+    const browserPartitionStep =
+      auxiliary === preSplitCiShardJobs
+        ? preSplitBrowserPartition
+        : auxiliary === twoStandaloneCiShardJobs
+          ? twoStandaloneBrowserPartition
+          : partitionSteps['tenant-workbench-browser'];
     if (
       sharedBuild &&
       (!successfulStep(
@@ -292,10 +317,7 @@ export const inspectRepositoryCi: RepositoryCiInspector = async (
           ([gate, step]) =>
             !successfulStep(
               jobs.find((job) => job.name === gate)!,
-              gate === 'tenant-workbench-browser' &&
-                auxiliary === preSplitCiShardJobs
-                ? preSplitBrowserPartition
-                : step,
+              gate === 'tenant-workbench-browser' ? browserPartitionStep : step,
             ),
         ))
     )

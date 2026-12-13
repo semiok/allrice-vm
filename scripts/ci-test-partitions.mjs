@@ -36,9 +36,13 @@ export function dispatchShard(file) {
     return 'dispatch';
 }
 
-// These seven suites accounted for 470 of the 850 test seconds on the
-// original PostgreSQL runner. The other runner keeps the explicit UI batches.
+export const postgresShards = ['postgres', 'postgres-b', 'postgres-c'];
+// CI run 49089104832 spent 322 s in client, 222 s in queue, 119 s in
+// account idle and 90 s in execution records. Spread these across the two
+// database-only runners; postgres keeps the explicit sealed and browser cases.
 const postgresSecond = new Set([
+  'packages/database/src/core/client.integration.test.ts',
+  'apps/worker/src/person-vm/native-model-turn/execution-record.integration.test.ts',
   'packages/database/src/native-schedule-monthly.integration.test.ts',
   'apps/web/lib/reference-publications.integration.test.ts',
   'apps/web/lib/brand-media.integration.test.ts',
@@ -48,13 +52,24 @@ const postgresSecond = new Set([
   'packages/database/src/met150-chat-stability.integration.test.ts',
 ]);
 
+const postgresThird = new Set([
+  'apps/worker/src/native-web/employee-task-queue.integration.test.ts',
+  'apps/worker/src/person-vm/production-account-idle.integration.test.ts',
+  'apps/worker/src/native-web/account-subagent.integration.test.ts',
+  'apps/worker/src/native-web/a5-vocational-backends.integration.test.ts',
+  'apps/web/lib/identity/d-entry.integration.test.ts',
+  'apps/worker/test/account-read-publication.integration.test.ts',
+  'packages/database/src/employees/personal-scene-reads.integration.test.ts',
+]);
+
 export function postgresShard(file) {
-  return postgresSecond.has(file) ? 'postgres-b' : 'postgres';
+  if (postgresSecond.has(file)) return 'postgres-b';
+  if (postgresThird.has(file)) return 'postgres-c';
+  return 'postgres';
 }
 
 export const standaloneShards = ['standalone-a', 'standalone-b'];
-// The six longest files accounted for 1,098 of 2,130 test seconds in
-// GitHub run 46613048884. A also runs the original short explicit batches.
+// Keep historical file assignments so old standalone receipts remain verifiable.
 const standaloneSecond = new Set([
   'packages/dsh-web-composition/tests/employee-panels.browser.test.ts',
   'apps/web/app/chatflow/employee-scene-host.browser.test.ts',
@@ -66,14 +81,4 @@ const standaloneSecond = new Set([
 
 export function standaloneShard(file) {
   return standaloneSecond.has(file) ? 'standalone-b' : 'standalone-a';
-}
-
-export const layoutFile =
-  'apps/web/app/chatflow/workbench-layout.browser.test.ts';
-export const layoutShards = ['layout-a', 'layout-b'];
-// Balance the two groups using the original serial suite in run 46584351794.
-const layoutFirstCases = String.raw`^MET-147 UX01-A full tenant workbench \(synthetic HTTP, no model\) (?:MET\d|keeps )`;
-
-export function layoutPattern(shard) {
-  return shard === 'layout-a' ? layoutFirstCases : `^(?!${layoutFirstCases})`;
 }

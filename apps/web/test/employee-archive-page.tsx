@@ -5,7 +5,6 @@ import type { EmployeeInstance } from '@allrice/contracts';
 import { EmployeeSidebar } from '../../../packages/dsh-web-composition/src/employee-sidebar';
 import { EmployeeFirstStart } from '../app/chatflow/4.0/employee-first-start';
 import type { Workspace } from '../app/chatflow/chatflow-types';
-import { ChatFlowClient } from '../app/chatflow/chatflow-client';
 import { EmployeeDetailsDialog } from '../app/chatflow/employee-details-dialog';
 import { useThemeSync } from '../components/theme/theme-controller';
 import { setAppearance } from '../lib/theme/appearance';
@@ -39,6 +38,14 @@ function NativeSidebarFixture() {
       workspaceId: id(4),
       viewerId: id(5),
       employees: [
+        {
+          id: id(7),
+          employeeId: id(9),
+          instanceId: id(7),
+          isDefault: true,
+          currentVersion: { id: id(8), manifest: { name: 'Rice' } },
+          versions: [],
+        },
         {
           id: id(17),
           employeeId: id(19),
@@ -99,18 +106,22 @@ function NativeSidebarFixture() {
         onEmployeeChanged: (instance: EmployeeInstance) =>
           setWorkspace((current) => ({
             ...current,
-            employees: current.employees.map((employee) => ({
-              ...employee,
-              instances: [instance],
-              currentVersion: {
-                ...employee.currentVersion,
-                manifest: {
-                  name:
-                    instance.profile.name ??
-                    employee.currentVersion.manifest.name,
-                },
-              },
-            })),
+            employees: current.employees.map((employee) =>
+              employee.instanceId === instance.id
+                ? {
+                    ...employee,
+                    instances: [instance],
+                    currentVersion: {
+                      ...employee.currentVersion,
+                      manifest: {
+                        name:
+                          instance.profile.name ??
+                          employee.currentVersion.manifest.name,
+                      },
+                    },
+                  }
+                : employee,
+            ),
           })),
         onSessionChanged: (session) =>
           setWorkspace((current) => ({
@@ -138,7 +149,6 @@ function NativeSidebarFixture() {
 function Fixture() {
   useThemeSync(location.pathname);
   const params = new URLSearchParams(location.search);
-  if (params.has('native')) return <NativeSidebarFixture />;
   if (params.has('zero'))
     return (
       <EmployeeFirstStart
@@ -161,7 +171,7 @@ function Fixture() {
       onClose={() => history.back()}
     />
   ) : (
-    <ChatFlowClient workbenchEnabled taskSuggestionsEnabled={false} />
+    <NativeSidebarFixture />
   );
 }
 createRoot(document.getElementById('root')!).render(<Fixture />);

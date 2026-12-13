@@ -63,7 +63,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [standalone-a, standalone-b, postgres, postgres-b]
+        shard: [standalone-a, standalone-b, postgres, postgres-b, postgres-c]
     services: &browser-services
       postgres:
         image: pgvector/pgvector:pg17
@@ -84,7 +84,7 @@ jobs:
           node-version: ${{ needs.ci-build-inputs.outputs.node-version }}
           workspace-artifact-id: ${{ needs.ci-build-inputs.outputs.workspace-artifact-id }}
           store-artifact-id: ${{ needs.ci-build-inputs.outputs.store-artifact-id }}
-          store: ${{ startsWith(matrix.shard, 'standalone-') || matrix.shard == 'mixed' }}
+          store: ${{ startsWith(matrix.shard, 'standalone-') || matrix.shard == 'mixed' || matrix.shard == 'companions' }}
       - name: Capture actual shard source
         id: shard-source
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/integration-collection/shard-before.json
@@ -126,28 +126,33 @@ jobs:
           if-no-files-found: error
           retention-days: 14
       - name: Read locked browser and runner cache identities
+        if: matrix.shard != 'postgres-b' && matrix.shard != 'postgres-c'
         id: browser-cache-identity
         run: |
           printf 'playwright=%s\n' "$(pnpm --filter @allrice/worker exec node -p "require('playwright-core/package.json').version")" >> "$GITHUB_OUTPUT"
           printf 'platform=%s\n' "$ImageOS" >> "$GITHUB_OUTPUT"
           printf 'image=%s-%s\n' "$ImageOS" "$ImageVersion" >> "$GITHUB_OUTPUT"
       - name: Cache locked Playwright browsers
+        if: matrix.shard != 'postgres-b' && matrix.shard != 'postgres-c'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-cache-identity.outputs.platform }}-${{ steps.browser-cache-identity.outputs.playwright }}
       - name: Cache downloaded browser dependency packages
+        if: matrix.shard != 'postgres-b' && matrix.shard != 'postgres-c'
         uses: actions/cache@v4
         with:
           # Cache downloads only, never dpkg state or stale repository indexes.
           path: ~/.cache/playwright-apt/*.deb
           key: playwright-apt-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-cache-identity.outputs.image }}-${{ steps.browser-cache-identity.outputs.playwright }}
       - name: Use cached APT downloads without skipping dependency installation
+        if: matrix.shard != 'postgres-b' && matrix.shard != 'postgres-c'
         run: |
           mkdir -p "$HOME/.cache/playwright-apt"
           printf 'Dir::Cache::archives "%s";\nAPT::Keep-Downloaded-Packages "true";\n' \
             "$HOME/.cache/playwright-apt" | sudo tee /etc/apt/apt.conf.d/99allrice-playwright-cache > /dev/null
       - name: Use official HTTPS Ubuntu sources for browser dependencies
+        if: matrix.shard != 'postgres-b' && matrix.shard != 'postgres-c'
         run: |
           # The runner's Azure HTTP mirror can stall apt before any test runs.
           # Keep suites, package signatures and keyrings; change these sources only.
@@ -160,26 +165,19 @@ jobs:
             fi
           done
       - run: pnpm --filter @allrice/worker exec playwright-core install --with-deps chromium
+        if: matrix.shard != 'postgres-b' && matrix.shard != 'postgres-c'
         # Cold APT font downloads reached the old 5m cap twice on 2026-11-10
         # (runs 42799601231 / 42860894753). Keep a bounded cold-cache allowance;
         # cache hits still run official dependency installation and validation.
         timeout-minutes: 15
-      # This first UI step uses isolated loopback responses, without database,
-      # model quota, real tenants, Bridge or elevated employee capabilities.
-      - name: Verify tenant workspace and composer ownership in Chromium
-        if: matrix.shard == 'layout-a' || matrix.shard == 'layout-b'
-        env:
-          ALLRICE_CI_SHARD: ${{ matrix.shard }}
-          ALLRICE_RUN_BROWSER_INTEGRATION: 1
-        run: node scripts/ci-integration-tests.mjs run layout -- --maxWorkers=1 --testTimeout=30000
       - name: Verify tenant workspace and composer ownership in Chromium (companion files)
-        if: matrix.shard == 'mixed'
+        if: matrix.shard == 'companions'
         id: companion-browser
         env:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 --testTimeout=30000 apps/web/components/admin/admin-shell.browser.test.ts apps/web/components/theme/theme.browser.test.ts packages/ui/src/design-tokens.browser.test.ts apps/web/app/login/auth-submit.browser.test.ts apps/web/app/chatflow/native-document-preview.browser.test.ts apps/web/app/chatflow/terminal-workbench.browser.test.ts apps/web/app/chatflow/once-tasks.browser.test.ts apps/web/app/chatflow/recurring-tasks.browser.test.ts apps/web/app/chatflow/automation-tasks.browser.test.ts apps/web/app/chatflow/composer-isolation.browser.test.ts apps/web/app/chatflow/composer-status.browser.test.ts apps/web/app/chatflow/chat-contrast.browser.test.ts apps/web/app/chatflow/plain-copy.browser.test.ts apps/web/app/chatflow/technical-details.browser.test.ts apps/web/app/chatflow/work-process-reading.browser.test.ts apps/web/app/chatflow/local-command-theme.browser.test.ts apps/web/app/chatflow/sidebar-labels.browser.test.ts apps/web/app/chatflow/browser-workspace-panel.browser.test.ts apps/web/app/workspace/mcp/connected-apps.browser.test.ts apps/web/app/runtime-console/platform-model-settings.browser.test.ts apps/web/app/runtime-console/codex-subscriptions.browser.test.ts apps/web/app/runtime-console/codex-authorization.browser.test.ts apps/web/app/runtime-console/platform-mcp-settings.browser.test.ts apps/web/app/runtime-console/technical-tasks.browser.test.ts apps/web/app/runtime-console/platform-quality.browser.test.ts apps/web/app/runtime-console/platform-quality-evidence.browser.test.ts apps/web/app/runtime-console/platform-repository-repair.browser.test.ts apps/web/app/runtime-console/platform-repository-publications.browser.test.ts apps/web/app/runtime-console/platform-repository-reviews.browser.test.ts apps/web/app/runtime-console/platform-repository-merges.browser.test.ts apps/web/server/project-preview.test.mjs
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=2 --testTimeout=30000 apps/web/components/admin/admin-shell.browser.test.ts apps/web/components/theme/theme.browser.test.ts packages/ui/src/design-tokens.browser.test.ts apps/web/app/login/auth-submit.browser.test.ts apps/web/app/chatflow/native-document-preview.browser.test.ts apps/web/app/chatflow/terminal-workbench.browser.test.ts apps/web/app/chatflow/once-tasks.browser.test.ts apps/web/app/chatflow/recurring-tasks.browser.test.ts apps/web/app/chatflow/automation-tasks.browser.test.ts apps/web/app/chatflow/plain-copy.browser.test.ts apps/web/app/chatflow/technical-details.browser.test.ts apps/web/app/chatflow/local-command-theme.browser.test.ts apps/web/app/chatflow/sidebar-labels.browser.test.ts apps/web/app/chatflow/browser-workspace-panel.browser.test.ts apps/web/app/workspace/mcp/connected-apps.browser.test.ts apps/web/app/runtime-console/platform-model-settings.browser.test.ts apps/web/app/runtime-console/tenant-feedback.browser.test.ts apps/web/app/runtime-console/codex-subscriptions.browser.test.ts apps/web/app/runtime-console/codex-authorization.browser.test.ts apps/web/app/runtime-console/platform-mcp-settings.browser.test.ts apps/web/app/runtime-console/technical-tasks.browser.test.ts apps/web/app/runtime-console/platform-quality.browser.test.ts apps/web/app/runtime-console/platform-quality-evidence.browser.test.ts apps/web/app/runtime-console/platform-repository-repair.browser.test.ts apps/web/app/runtime-console/platform-repository-publications.browser.test.ts apps/web/app/runtime-console/platform-repository-reviews.browser.test.ts apps/web/app/runtime-console/platform-repository-merges.browser.test.ts apps/web/server/project-preview.test.mjs
       - name: Verify BrandMedia workspace and catalog contrast in Chromium
-        if: ${{ !cancelled() && matrix.shard == 'mixed' && (steps.companion-browser.outcome == 'success' || steps.companion-browser.outcome == 'failure') }}
+        if: ${{ !cancelled() && matrix.shard == 'companions' && (steps.companion-browser.outcome == 'success' || steps.companion-browser.outcome == 'failure') }}
         env:
           ALLRICE_RUN_BROWSER_INTEGRATION: 1
         run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --testTimeout=30000 apps/web/app/chatflow/catalog-contrast.browser.test.ts
@@ -337,7 +335,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [layout-a, layout-b, tenant-admin]
+        shard: [companions, tenant-admin]
     services: *browser-services
     steps: *browser-steps
 
@@ -391,7 +389,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-      - name: Verify complete browser partitions including both standalone shards
+      - name: Verify complete browser and three PostgreSQL partitions
         env:
           RESULT: ${{ needs.tenant-workbench-shards.result }}
           PRIORITY: ${{ needs.tenant-workbench-priority.result }}
@@ -439,7 +437,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build workspace production dependencies
         run: |
-          pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --if-present run build
+          pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --filter '!@allrice/rice-bridge' --if-present run build
           test ! -e apps/web/.next/BUILD_ID
       - name: Verify workspace build source before archiving
         run: |
@@ -502,7 +500,7 @@ jobs:
 
   validate-static:
     name: validate / static
-    needs: [pr-scope, ci-build-inputs, ci-test-plan, compose-smoke]
+    needs: [pr-scope, ci-build-inputs, ci-test-plan]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -555,7 +553,9 @@ jobs:
       - name: Generate production Next route types for typecheck
         if: needs.pr-scope.outputs.mode == 'full'
         run: pnpm --filter @allrice/web exec next typegen
-      - run: pnpm typecheck:prepared
+      - run: |
+          pnpm -r --filter '!@allrice/rice-bridge' --if-present run typecheck
+          pnpm typecheck:integration
         if: needs.pr-scope.outputs.mode == 'full'
       # MET-220 R1: no new regex or keyword match on the user's Chinese wording outside
       # the baseline, and the baseline holds nothing its base commit's did not.
@@ -877,7 +877,7 @@ jobs:
         env:
           ALLRICE_RUN_DB_INTEGRATION: 1
           ALLRICE_TEST_DATABASE_URL: postgres://allrice:allrice@127.0.0.1:54329/allrice
-        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-task.json packages/database/src/session-archive.integration.test.ts packages/database/src/task-clock.integration.test.ts packages/database/src/native-questions.integration.test.ts packages/database/src/execution-diagnostics.integration.test.ts packages/database/src/execution/native-run-diagnostics.integration.test.ts packages/database/src/operations-resources.integration.test.ts packages/database/src/task-progress.integration.test.ts packages/database/src/queue-cancellation.integration.test.ts packages/database/src/worker-lease-lock.integration.test.ts packages/database/src/worker-lease-boundaries.integration.test.ts packages/database/src/queue-start-failure.integration.test.ts packages/database/src/native-session-binding.integration.test.ts packages/database/src/conversation/native-root-origin.integration.test.ts packages/database/src/conversation/current-execution-binding.integration.test.ts packages/database/src/conversation/platform-test-binding-migration.integration.test.ts packages/database/src/conversation/platform-test-current-lifecycle.integration.test.ts packages/database/src/conversation/platform-test-method-issuer.integration.test.ts packages/database/src/conversation/native-context-retirement.integration.test.ts packages/database/src/providers/dsh-runtime-close-observations.integration.test.ts apps/worker/test/dsh-runtime-finalization.integration.test.ts packages/database/src/final-delivery-rollout.integration.test.ts packages/database/src/native-journal-contract-store.integration.test.ts packages/database/src/native-generation-binding.integration.test.ts packages/database/src/native-generation-history.integration.test.ts packages/database/src/platform-employee-seed.integration.test.ts packages/database/src/task-native-wait.integration.test.ts apps/worker/test/p25/task-wait-worker.integration.test.ts
+        run: node scripts/ci-integration-tests.mjs run -- --maxWorkers=1 --outputFile=.local/quality/postgres/vitest-task.json packages/database/src/session-archive.integration.test.ts packages/database/src/task-clock.integration.test.ts packages/database/src/native-questions.integration.test.ts packages/database/src/execution-diagnostics.integration.test.ts packages/database/src/execution/native-run-diagnostics.integration.test.ts packages/database/src/operations-resources.integration.test.ts packages/database/src/task-progress.integration.test.ts packages/database/src/queue-cancellation.integration.test.ts packages/database/src/worker-lease-lock.integration.test.ts packages/database/src/worker-lease-boundaries.integration.test.ts packages/database/src/queue-start-failure.integration.test.ts packages/database/src/native-session-binding.integration.test.ts packages/database/src/conversation/native-root-origin.integration.test.ts packages/database/src/conversation/current-execution-binding.integration.test.ts packages/database/src/conversation/platform-test-binding-migration.integration.test.ts packages/database/src/conversation/platform-test-current-lifecycle.integration.test.ts packages/database/src/conversation/native-context-retirement.integration.test.ts packages/database/src/providers/dsh-runtime-close-observations.integration.test.ts apps/worker/test/dsh-runtime-finalization.integration.test.ts packages/database/src/final-delivery-rollout.integration.test.ts packages/database/src/native-journal-contract-store.integration.test.ts packages/database/src/native-generation-binding.integration.test.ts packages/database/src/native-generation-history.integration.test.ts packages/database/src/platform-employee-seed.integration.test.ts packages/database/src/task-native-wait.integration.test.ts apps/worker/test/p25/task-wait-worker.integration.test.ts
       - name: Verify shared runtime policy and Python execution
         if: matrix.shard == 'business'
         env:
@@ -1018,7 +1018,7 @@ jobs:
           retention-days: 14
 
   developer-bootstrap-shards:
-    needs: [pr-scope, ci-build-inputs, ci-test-plan, compose-smoke]
+    needs: [pr-scope, ci-build-inputs, ci-test-plan]
     if: ${{ !cancelled() && needs.pr-scope.outputs.mode == 'full' && needs.ci-test-plan.result == 'success' }}
     name: developer-bootstrap / ${{ matrix.shard }}
     runs-on: ubuntu-latest

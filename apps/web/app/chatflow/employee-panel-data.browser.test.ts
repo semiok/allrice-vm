@@ -1580,6 +1580,54 @@ suite(
       },
     );
 
+    it.each(environments)(
+      '$width/$theme keeps independent downloads for three same-name deliverables',
+      async ({ width, theme }) => {
+        const page = await browser.newPage({
+          viewport: { width, height: 900 },
+          acceptDownloads: true,
+        });
+        const names = ['同名交付.md', '同名交付（2）.md', '同名交付（3）.md'];
+        const panel = root(page);
+        try {
+          await page.goto(`${origin}/?theme=${theme}&same-name-deliveries=1`);
+          for (const name of names)
+            await panel.getByRole('button', { name, exact: true }).waitFor();
+          expect(await panel.locator('article').count()).toBe(3);
+          expect(
+            (await evidence(page)).files.map(({ objectId }) => objectId),
+          ).toEqual([uid(980), uid(981), uid(982)]);
+
+          await panel
+            .getByRole('button', { name: names[2], exact: true })
+            .click();
+          const toolbar = panel.locator('header[aria-label="文件操作"]');
+          await toolbar.getByText(names[2]!, { exact: true }).waitFor();
+          const pending = page.waitForEvent('download');
+          await toolbar
+            .getByRole('button', { name: '下载', exact: true })
+            .click();
+          const received = await pending;
+          expect(received.suggestedFilename()).toBe(names[2]);
+          expect(await readFile((await received.path())!, 'utf8')).toBe(
+            '第 3 份对象的原始字节',
+          );
+          expect(
+            (await evidence(page)).calls.filter(
+              ({ method }) => method === 'downloadDeliverable',
+            ),
+          ).toMatchObject([{ input: { objectId: uid(982) } }]);
+          await panel
+            .getByRole('button', { name: '‹ 交付成果', exact: true })
+            .click();
+          for (const name of names)
+            await panel.getByRole('button', { name, exact: true }).waitFor();
+        } finally {
+          await page.close();
+        }
+      },
+    );
+
     for (const env of environments)
       it(`${env.width}/${env.theme}: search, cross-employee favorites, exact quote, preview, download, fixed copy, upload and failure states`, async () => {
         const context = await browser.newContext({

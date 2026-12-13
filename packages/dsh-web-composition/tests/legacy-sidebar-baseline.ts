@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -26,27 +27,43 @@ const sha256 = (value: string) =>
 /** Preserve CSS module exports while reading the exact baseline source bytes. */
 export function createLegacySidebarSnapshot(
   readBase: (path: string) => string,
+  sourceHead?: string,
 ): Plugin {
+  const historicalPaths = new Set(
+    sourceHead
+      ? execFileSync(
+          'git',
+          [
+            'ls-tree',
+            '-r',
+            '--name-only',
+            sourceHead,
+            '--',
+            'apps/web/app/chatflow',
+          ],
+          { cwd: repoRoot, encoding: 'utf8' },
+        )
+          .trim()
+          .split('\n')
+      : [],
+  );
   return {
     name: 'pinned-allrice-sidebar-base',
     setup(plugin) {
       // esbuild cannot resolve deleted paths from disk. Its plugin paths also
       // lose apps/web's type=module, so mark virtual TSX as ESM with .mts
       // and strip only that suffix before reading the original pinned bytes.
-      plugin.onResolve(
-        {
-          filter:
-            /(?:^|\/)employee-memory-(?:sidebar(?:\.module\.css)?|delete-confirmation)$/,
-        },
-        ({ path, resolveDir }) => {
-          const file = resolve(
-            resolveDir,
-            path.endsWith('.css') ? path : path + '.tsx',
-          );
-          if (dirname(file) === resolve(repoRoot, 'apps/web/app/chatflow'))
-            return { path: file.endsWith('.tsx') ? file + '.mts' : file };
-        },
-      );
+      plugin.onResolve({ filter: /^\./ }, ({ path, resolveDir }) => {
+        const absolute = resolve(resolveDir, path);
+        const key = relative(repoRoot, absolute).replaceAll('\\', '/');
+        const source = [key, key + '.ts', key + '.tsx'].find((candidate) =>
+          historicalPaths.has(candidate),
+        );
+        if (!source) return;
+        const file = resolve(repoRoot, source);
+        if (existsSync(file)) return;
+        return { path: file.endsWith('.tsx') ? file + '.mts' : file };
+      });
       plugin.onLoad({ filter: /\.(?:[cm]?[jt]sx?|css)$/ }, ({ path }) => {
         if (path.endsWith('.tsx.mts')) path = path.slice(0, -4);
         const key = relative(repoRoot, path).replaceAll('\\', '/');
@@ -137,7 +154,7 @@ export async function writeLegacySidebarBaseline(
     }
     return text;
   };
-  const snapshot = createLegacySidebarSnapshot(readBase);
+  const snapshot = createLegacySidebarSnapshot(readBase, sidebarBaselineHead);
   const common = {
     absWorkingDir: repoRoot,
     nodePaths: [resolve(repoRoot, 'apps/web/node_modules')],

@@ -13,10 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import {
   dispatchShard,
-  layoutFile,
-  layoutPattern,
-  layoutShards,
   postgresShard,
+  postgresShards,
   standaloneShard,
   standaloneShards,
   validationShard,
@@ -158,8 +156,6 @@ export function inventory(root = process.cwd()) {
     entry.plannedBy = steps
       .filter((step) => {
         if (/\s(?:-t|--testNamePattern)(?:\s|=)/.test(step.run)) return false;
-        if (step.run.includes('ci-integration-tests.mjs run layout --'))
-          return entry.file === layoutFile && ready(entry, step.env);
         if (step.run.includes('ci-integration-tests.mjs run dispatch --'))
           return (
             dispatchShard(entry.file) === step.shard && ready(entry, step.env)
@@ -198,35 +194,27 @@ export function inventory(root = process.cwd()) {
     )
       throw Error(`Missing or disabled supplement: ${group}`);
   }
-  const mixed = steps
-    .filter(
-      (step) =>
-        step.job === 'tenant-workbench-mixed' &&
-        [
-          'Verify tenant workspace and composer ownership in Chromium (companion files)',
-          'Verify BrandMedia workspace and catalog contrast in Chromium',
-          'Verify production Next HTTP-only startup',
-        ].includes(step.name),
-    )
-    .map((step) =>
-      files.filter((file) => matches(file, commandFiles(step.run))),
-    );
+  const explicitBrowserBatches = (shard) =>
+    steps
+      .filter(
+        (step) =>
+          step.shard === shard &&
+          step.run.includes('ci-integration-tests.mjs run --'),
+      )
+      .map((step) =>
+        files.filter((file) => matches(file, commandFiles(step.run))),
+      );
+  const companions = explicitBrowserBatches('companions');
+  const mixed = explicitBrowserBatches('mixed');
   if (additions['browser+db'].length) mixed.push(additions['browser+db']);
-  const standalone = steps
-    .filter(
-      (step) =>
-        step.shard === 'standalone-a' &&
-        step.run.includes('ci-integration-tests.mjs run --'),
-    )
-    .map((step) =>
-      files.filter((file) => matches(file, commandFiles(step.run))),
-    );
+  const standalone = explicitBrowserBatches('standalone-a');
   return {
     head: identity(root),
     files,
     entries,
     additions,
     mixed,
+    companions,
     standalone,
     tags: data.tags,
     paused,
@@ -339,11 +327,7 @@ export function auditInstances(
         resultEvents: events,
         retries: result.retries,
         disposition,
-        responsible:
-          responsible &&
-          !paused &&
-          (!batch.partial ||
-            (layoutShards.includes(batch.layout) && !filtered)),
+        responsible: responsible && !paused && !batch.partial,
         manual: manual || disposition === 'manual',
         command: tags.length
           ? unique(assignments).filter(Boolean).join(' ') +
@@ -478,7 +462,6 @@ function run(plan, args, group, partition, assignedFiles) {
     ),
     platform: process.platform,
     arch: process.arch,
-    ...(group === 'layout' ? { layout: process.env.ALLRICE_CI_SHARD } : {}),
     ...(assignedFiles ? { shard: process.env.ALLRICE_CI_SHARD } : {}),
     partial: args.some((arg) =>
       /^(?:-t|--testNamePattern|--tagsFilter)(?:=|$)/.test(arg),
@@ -569,7 +552,7 @@ function main() {
   if (action === 'inventory') return console.log(JSON.stringify(plan, null, 2));
   if (action !== 'run')
     throw Error(
-      'Use check, inventory, or run [native|db|browser|browser+db|layout|validate|dispatch] -- [Vitest arguments]',
+      'Use check, inventory, or run [native|db|browser|browser+db|validate|dispatch] -- [Vitest arguments]',
     );
   const group = args[0] === '--' ? null : args.shift();
   if (args.shift() !== '--') throw Error('Vitest arguments must follow --');
@@ -578,13 +561,6 @@ function main() {
     if (!validationShards.includes(shard))
       throw Error('Unknown validate shard');
     console.log(JSON.stringify(run(plan, args, null, shard)));
-    return;
-  }
-  if (group === 'layout') {
-    const shard = process.env.ALLRICE_CI_SHARD;
-    if (!layoutShards.includes(shard)) throw Error('Unknown layout shard');
-    args.push(layoutFile, '--testNamePattern=' + layoutPattern(shard));
-    console.log(JSON.stringify(run(plan, args, group)));
     return;
   }
   if (group === 'dispatch') {
@@ -611,7 +587,7 @@ function main() {
       throw Error(`Disabled ${group} resources`);
     if (group === 'db' && process.env.ALLRICE_CI_SHARD) {
       const shard = process.env.ALLRICE_CI_SHARD;
-      if (shard !== 'postgres' && shard !== 'postgres-b')
+      if (!postgresShards.includes(shard))
         throw Error('Unknown PostgreSQL shard');
       console.log(
         JSON.stringify(

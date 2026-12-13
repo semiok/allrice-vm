@@ -15,6 +15,7 @@ import {
   legacyCiShardJobs,
   preSplitCiShardJobs,
   previousCiShardJobs,
+  twoStandaloneCiShardJobs,
 } from './ci.js';
 import { readRepositoryCiArtifact } from './ci-artifact.js';
 import type { FixedRepositoryGithub } from './github.js';
@@ -202,10 +203,15 @@ async function fixture() {
 
 function shardJobs(
   f: Awaited<ReturnType<typeof fixture>>,
-  topology: 'current' | 'pre-split' | 'previous' | 'legacy' = 'current',
+  topology:
+    | 'current'
+    | 'two-standalone'
+    | 'pre-split'
+    | 'previous'
+    | 'legacy' = 'current',
 ) {
   const validate = f.jobs.find((job) => job.name === 'validate')!;
-  const sharedBuild = topology === 'current' || topology === 'pre-split';
+  const sharedBuild = topology !== 'legacy' && topology !== 'previous';
   if (topology !== 'legacy')
     validate.steps = [
       ...validate.steps.filter(
@@ -223,10 +229,12 @@ function shardJobs(
     f.jobs
       .find(({ name }) => name === 'tenant-workbench-browser')!
       .steps.push({
-        name:
-          topology === 'current'
-            ? 'Verify complete browser partitions including both standalone shards'
-            : 'Verify complete browser and PostgreSQL partitions',
+        name: {
+          current: 'Verify complete browser and three PostgreSQL partitions',
+          'two-standalone':
+            'Verify complete browser partitions including both standalone shards',
+          'pre-split': 'Verify complete browser and PostgreSQL partitions',
+        }[topology],
         conclusion: 'success',
       });
     f.jobs
@@ -236,14 +244,13 @@ function shardJobs(
         conclusion: 'success',
       });
   }
-  const names =
-    topology === 'legacy'
-      ? legacyCiShardJobs
-      : topology === 'previous'
-        ? previousCiShardJobs
-        : topology === 'pre-split'
-          ? preSplitCiShardJobs
-          : ciShardJobs;
+  const names = {
+    legacy: legacyCiShardJobs,
+    previous: previousCiShardJobs,
+    'pre-split': preSplitCiShardJobs,
+    'two-standalone': twoStandaloneCiShardJobs,
+    current: ciShardJobs,
+  }[topology];
   return names.map((name, index) => ({
     ...validate,
     id: 400 + index,
@@ -278,7 +285,7 @@ describe('original CI identity and complete build receipts', () => {
         (step: { name?: string; run?: string }) =>
           step.name === 'Build workspace production dependencies' &&
           step.run?.includes(
-            "pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --if-present run build",
+            "pnpm -r --filter './apps/*' --filter './packages/*' --filter '!@allrice/web' --filter '!@allrice/rice-bridge' --if-present run build",
           ) &&
           step.run.includes('test ! -e apps/web/.next/BUILD_ID'),
       ),
@@ -323,7 +330,7 @@ describe('original CI identity and complete build receipts', () => {
       expect(outcome.evidence).toHaveLength(expected === 'passed' ? 4 : 0);
     },
   );
-  it.each(['legacy', 'previous', 'pre-split'] as const)(
+  it.each(['legacy', 'previous', 'pre-split', 'two-standalone'] as const)(
     'continues to accept the %s complete sharded topology',
     async (topology) => {
       const f = await fixture();
@@ -348,7 +355,7 @@ describe('original CI identity and complete build receipts', () => {
     ['validate', 'Verify complete validate partitions'],
     [
       'tenant-workbench-browser',
-      'Verify complete browser partitions including both standalone shards',
+      'Verify complete browser and three PostgreSQL partitions',
     ],
     ['developer-bootstrap', 'Verify complete bootstrap partitions'],
   ])(

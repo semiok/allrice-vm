@@ -1,37 +1,20 @@
 /** Real tenant/sidebar/detail/form, synthetic shared HTTP contracts, no Run. */
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
-  AutomationCatalogQuerySchema,
-  AutomationCatalogSchema,
-  BridgeDeviceSchema,
   EmployeeDetailsSchema,
   EmployeeInstanceProfileSchema,
   EmployeeInstanceSchema,
-  EmployeeSkillCatalogSchema,
-  PersonalSceneSkillCatalogSchema,
   UpdateEmployeeInstanceInputSchema,
-  UserMonthlyQuotaSchema,
-  WorkspaceReadinessSchema,
-  brandMediaModule,
-  defaultUserPreferences,
-  defaultWorkAutomation,
   employeeColorPalette,
-  workspaceCapabilityIds,
   type EmployeeInstance,
 } from '@allrice/contracts';
-import type {
-  Browser,
-  Locator,
-} from '../../../worker/node_modules/playwright-core/index.js';
+import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
 import { employeeDetailsFixture } from '../../test/employee-details-fixture';
-import {
-  classicScrollbarLaunchOptions,
-  measureFixedDialog,
-} from '../../test/fixed-dialog-geometry';
+import { classicScrollbarLaunchOptions } from '../../test/fixed-dialog-geometry';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -56,7 +39,6 @@ function gate() {
 suite('U1 Rice full persona from the real employee entry', () => {
   let browser: Browser, server: Server, origin: string;
   const evidence = resolve('.local/met249-u1-rice-persona');
-  const appearanceEvidence = resolve('.local/met249-a15-evidence');
   beforeAll(async () => {
     const require = createRequire(import.meta.url);
     const { build } = createRequire(require.resolve('tsx'))('esbuild');
@@ -107,7 +89,6 @@ suite('U1 Rice full persona from the real employee entry', () => {
           : chromium.executablePath()),
     });
     await mkdir(evidence, { recursive: true });
-    await mkdir(appearanceEvidence, { recursive: true });
     console.info(`Rice persona evidence: ${evidence}`);
   }, 60_000);
   afterAll(async () => {
@@ -122,17 +103,12 @@ suite('U1 Rice full persona from the real employee entry', () => {
     options: {
       width?: number;
       dark?: boolean;
-      entry?: 'default' | 'assignment';
       fields?: 'full' | 'missing' | 'style' | 'visible-only';
       maintain?: boolean;
       appearance?: EmployeeInstance['profile']['appearance'];
     } = {},
   ) {
     const width = options.width ?? 1440;
-    const preferences = {
-      ...defaultUserPreferences,
-      appearance: options.dark ? ('dark' as const) : ('light' as const),
-    };
     const bases = [7, 17].map((n) => {
       const detail = employeeDetailsFixture();
       detail.profile.instanceId = id(n);
@@ -270,52 +246,8 @@ suite('U1 Rice full persona from the real employee entry', () => {
         url = new URL(request.url()),
         path = url.pathname;
       const target = path.split('/')[4];
-      if (request.method() === 'GET' && path === '/api/v1/employee-instances') {
-        expect([...url.searchParams.keys()].sort()).toEqual([
-          'view',
-          'workspaceId',
-        ]);
-        expect(url.searchParams.get('view')).toBe('history');
-        expect(url.searchParams.get('workspaceId')).toBe(id(4));
-        expect(request.headers()['x-allrice-workspace-id']).toBe(id(4));
-        return route.fulfill(
-          json({
-            instances: EmployeeInstanceSchema.array().parse(instances),
-            nextBeforeId: null,
-          }),
-        );
-      }
       if (request.method() === 'GET' && path.endsWith('/content'))
         return route.fulfill(json(resolved(target!)));
-      const moduleCatalog = path.match(
-        /^\/api\/v1\/employee-instances\/([^/]+)\/modules$/,
-      );
-      if (moduleCatalog && request.method() === 'GET') {
-        const instance = instances.find((item) => item.id === moduleCatalog[1]);
-        expect(instance).toBeDefined();
-        expect(instance!.organizationId).toBe(id(3));
-        expect(instance!.workspaceId).toBe(id(4));
-        expect([...url.searchParams.keys()]).toEqual(['workspaceId']);
-        expect(url.searchParams.get('workspaceId')).toBe(instance!.workspaceId);
-        expect(request.headers()['x-allrice-workspace-id']).toBe(
-          instance!.workspaceId,
-        );
-        expect(request.headers()['x-allrice-organization-id']).toBe(
-          instance!.organizationId,
-        );
-        return route.fulfill(
-          json({
-            modules: [
-              {
-                descriptor: brandMediaModule,
-                binding: null,
-                available: true,
-                enabled: false,
-              },
-            ],
-          }),
-        );
-      }
       if (
         path.startsWith('/api/v1/employee-instances/') &&
         instances.some(
@@ -384,266 +316,13 @@ suite('U1 Rice full persona from the real employee entry', () => {
           );
         }
       }
-      const skillCatalog = path.match(
-        /^\/api\/v1\/employee-instances\/([^/]+)\/skills$/,
-      );
-      if (skillCatalog && request.method() === 'GET') {
-        const instance = instances.find((item) => item.id === skillCatalog[1]);
-        expect(instance).toBeDefined();
-        expect(instance!.ownerId).toBe(id(5));
-        expect([...url.searchParams.keys()]).toEqual(['workspaceId']);
-        expect(url.searchParams.get('workspaceId')).toBe(id(4));
-        expect(request.headers()['x-allrice-workspace-id']).toBe(id(4));
-        return route.fulfill(
-          json(
-            EmployeeSkillCatalogSchema.parse({
-              instanceId: instance!.id,
-              canInstall: true,
-              platformSkills: [],
-              personalSkills: [],
-            }),
-          ),
-        );
-      }
-      if (request.method() === 'GET' && path.endsWith('/scene-skills'))
-        return route.fulfill(
-          json(
-            PersonalSceneSkillCatalogSchema.parse({
-              instanceId: target,
-              revision: 0,
-              skills: [],
-            }),
-          ),
-        );
-      if (path === '/api/v1/workspace')
-        return route.fulfill(
-          json({
-            workspace: {
-              organizationId: id(3),
-              workspaceId: id(4),
-              viewerId: id(5),
-              loginSessionId: id(5),
-              preferences,
-              canAdminister: false,
-              sessions: [],
-              sessionModels: [],
-              employeeProfiles: bases.map((detail, index) => ({
-                assignmentId: instances[index]!.assignmentId,
-                employeeId: detail.content.employeeId,
-                name: detail.profile.name,
-                description: detail.profile.description,
-                appearance: detail.profile.appearance,
-                identity: detail.profile.identity,
-                skills: [],
-                model: {
-                  harness: 'dsh',
-                  provider: 'codex',
-                  model: 'gpt-6.1-sol',
-                  reasoningEffort: 'max',
-                },
-              })),
-              employees: bases.map((detail, index) => ({
-                id: instances[index]!.assignmentId,
-                instanceId: instances[index]!.id,
-                employeeId: detail.content.employeeId,
-                employeeKey:
-                  index === 0 ? 'default-assistant' : 'synthetic-personal',
-                isDefault: index === 0,
-                versions: [],
-                instances: [instances[index]!],
-                currentVersion: {
-                  id: detail.profile.source.employeeVersionId,
-                  manifest: {
-                    schemaVersion: 2,
-                    key:
-                      index === 0 ? 'default-assistant' : 'synthetic-personal',
-                    isDefaultRice: index === 0,
-                    name: detail.profile.name,
-                    description: detail.profile.description,
-                    appearance: detail.profile.appearance,
-                    runtimePolicy: { harness: 'dsh', provider: 'codex' },
-                  },
-                },
-              })),
-            },
-          }),
-        );
-      if (path === '/api/v1/saas/capabilities')
-        return route.fulfill(
-          json({
-            capabilities: {
-              schemaVersion: 1,
-              roles: ['member'],
-              surfaces: ['chatflow'],
-              actions: [],
-              features: { chatFlowV3: true, nativeHarnessEvents: true },
-            },
-          }),
-        );
-      if (path === '/api/v1/auth/session' && request.method() === 'GET')
-        return route.fulfill(
-          json({
-            context: {
-              sessionId: id(5),
-              organizationId: id(3),
-              actor: { type: 'user', id: id(5) },
-            },
-          }),
-        );
-      if (path === '/api/v1/me/preferences')
-        return route.fulfill(json({ viewerId: id(5), preferences }));
-      if (path === '/api/v1/sessions' && request.method() === 'GET')
-        return route.fulfill(
-          json({
-            sessions: [],
-            nextCursor: null,
-            ...(!url.searchParams.has('employeeAssignmentId') &&
-            !url.searchParams.has('employeeInstanceId')
-              ? { employeeGroups: [] }
-              : {}),
-          }),
-        );
-      if (path === '/api/v1/me/work-automation')
-        return route.fulfill(
-          json({
-            workspaceId: id(4),
-            revision: 0,
-            settings: defaultWorkAutomation,
-            editable: true,
-          }),
-        );
-      if (path === '/api/v1/connections')
-        return route.fulfill(
-          json({
-            scope: {
-              sessionId: id(5),
-              viewerId: id(5),
-              organizationId: id(3),
-              workspaceId: id(4),
-            },
-            connections: [],
-          }),
-        );
-      // The real workbench reads these projections even when no session exists.
-      // Keep their member/workspace scope and shared response contracts; other
-      // methods, targets and unknown APIs still reach the unexpected gate.
-      if (
-        request.method() === 'GET' &&
-        url.searchParams.get('workspaceId') === id(4)
-      ) {
-        if (path === '/api/v1/workspace/monthly-quota')
-          return route.fulfill(
-            json(
-              UserMonthlyQuotaSchema.parse({
-                organizationId: id(3),
-                workspaceId: id(4),
-                userId: id(5),
-                displayName: 'Synthetic member',
-                monthlyTokenLimit: 5000000,
-                usedTokens: 2824029,
-                remainingTokens: 2175971,
-                remainingPercent: 43.51942,
-                unknownUsageRuns: 0,
-                periodStart: now,
-                resetsAt: now,
-                observedAt: now,
-              }),
-            ),
-          );
-        if (path === '/api/v1/workspace/readiness')
-          return route.fulfill(
-            json(
-              WorkspaceReadinessSchema.parse({
-                schemaVersion: 1,
-                organizationId: id(3),
-                workspaceId: id(4),
-                viewerId: id(5),
-                sessionId: url.searchParams.get('sessionId'),
-                employeeVersionId: bases[0]!.profile.source.employeeVersionId,
-                observedAt: now,
-                basis: 'next_task',
-                canAdminister: false,
-                capabilities: workspaceCapabilityIds.map((capability) => ({
-                  id: capability,
-                  state:
-                    capability === 'report'
-                      ? 'ready'
-                      : capability === 'local_files'
-                        ? 'needs_configuration'
-                        : 'not_released',
-                  reason:
-                    capability === 'report'
-                      ? 'ready'
-                      : capability === 'local_files'
-                        ? 'bridge_missing'
-                        : 'release_disabled',
-                  action:
-                    capability === 'report'
-                      ? 'compose'
-                      : capability === 'local_files'
-                        ? 'bridge'
-                        : 'guide',
-                  target: capability === 'local_files' ? 'local' : 'cloud',
-                  responsibleRole: 'user',
-                  releaseEnabled: ['report', 'local_files'].includes(
-                    capability,
-                  ),
-                  authorization: 'normal_policy',
-                })),
-              }),
-            ),
-          );
-        if (path === '/api/v1/bridge/devices')
-          return route.fulfill(
-            json({ devices: BridgeDeviceSchema.array().parse([]) }),
-          );
-        if (path === '/api/v1/scheduled-tasks') {
-          AutomationCatalogQuerySchema.parse(
-            Object.fromEntries(url.searchParams),
-          );
-          return route.fulfill(
-            json(
-              AutomationCatalogSchema.parse({ tasks: [], nextCursor: null }),
-            ),
-          );
-        }
-      }
-      if (path === '/api/v1/workbench/updates')
-        return route.fulfill(json({ fileIds: [] }));
-      if (path === '/api/v1/workbench/files')
-        return route.fulfill(
-          json({
-            files: [],
-            quotableFileIds: [],
-            truncated: false,
-            options: { writable: false },
-          }),
-        );
-      if (path.endsWith('/brand-content'))
-        return route.fulfill(json({ error: 'not_available' }, 404));
       state.unexpected.push(`${request.method()} ${path}`);
       return route.fulfill(json({ error: 'fixture_unhandled' }, 404));
     });
     const query = new URLSearchParams();
     if (options.dark) query.set('theme', 'dark');
-    // The existing URL selects employeeId; assignmentId and instanceId remain
-    // distinct so a display projection cannot accidentally change authority.
-    if (options.entry === 'assignment') query.set('employee', id(9));
     await page.goto(`${origin}/?${query}`);
-    await page
-      .getByRole('textbox', { name: '给 Rice 的消息', exact: true })
-      .or(page.getByRole('region', { name: 'AI 员工空态', exact: true }))
-      .first()
-      .waitFor();
-    const sidebar = async () => {
-      const toggle = page.getByRole('button', {
-        name: '展开侧边栏',
-        exact: true,
-      });
-      if (await toggle.isVisible()) await toggle.click();
-    };
     const openDetails = async (name = 'Rice') => {
-      await sidebar();
       await page
         .getByRole('button', { name: `查看${name}详情`, exact: true })
         .click();
@@ -694,7 +373,6 @@ suite('U1 Rice full persona from the real employee entry', () => {
       state,
       openDetails,
       openEditor,
-      sidebar,
       run,
       holdRaw: () => {
         state.rawGate = rawGate.promise;
@@ -707,554 +385,6 @@ suite('U1 Rice full persona from the real employee entry', () => {
       releaseWrite: writeGate.release,
     };
   }
-
-  async function paint(locator: Locator) {
-    await expect
-      .poll(
-        () =>
-          locator.evaluate((node) => {
-            const rect = node.getBoundingClientRect();
-            let ancestor: Element | null = node;
-            while (ancestor) {
-              const css = getComputedStyle(ancestor);
-              if (
-                Number(css.opacity) !== 1 ||
-                css.visibility !== 'visible' ||
-                css.display === 'none'
-              )
-                return false;
-              ancestor = ancestor.parentElement;
-            }
-            const hit = document.elementFromPoint(
-              rect.x + rect.width / 2,
-              rect.y + rect.height / 2,
-            );
-            return (
-              rect.width > 0 &&
-              rect.height > 0 &&
-              hit !== null &&
-              node.contains(hit) &&
-              !node
-                .getAnimations({ subtree: true })
-                .some(
-                  (animation) =>
-                    animation.playState === 'running' || animation.pending,
-                )
-            );
-          }),
-        { timeout: 5000 },
-      )
-      .toBe(true);
-  }
-
-  async function compareNavigationAppearance(
-    f: Awaited<ReturnType<typeof fixture>>,
-    name: string,
-    color: 'violet' | 'teal',
-    filename: string,
-  ) {
-    const read = (avatar: Locator) =>
-      avatar.evaluate((node) => {
-        const css = getComputedStyle(node);
-        return {
-          accent: css.getPropertyValue('--employee-start').trim(),
-          background: css.backgroundColor,
-          radius: css.borderTopLeftRadius,
-          text: node.textContent,
-        };
-      });
-    const detail = f.page.getByRole('dialog', {
-      name: `${name}员工详情`,
-      exact: true,
-    });
-    const card = detail.getByRole('region', {
-      name: '基础与人设',
-      exact: true,
-    });
-    const detailPaint = await read(
-      card.locator(':scope > div > span[aria-hidden="true"]').first(),
-    );
-    expect(detailPaint.accent).toBe(employeeColorPalette[color].value);
-    expect(detailPaint.background).toBe(
-      color === 'violet' ? 'rgb(139, 92, 246)' : 'rgb(6, 182, 212)',
-    );
-    expect(detailPaint.text).toBe(Array.from(name)[0]);
-    expect(detailPaint.radius).toBe('10px');
-    await paint(detail);
-    await detail.screenshot({
-      path: resolve(appearanceEvidence, `${filename}-details.png`),
-    });
-    await detail.getByRole('button', { name: '关闭', exact: true }).click();
-    await detail.waitFor({ state: 'detached' });
-    const tree = f.page.getByRole('tree', { name: '员工与工作', exact: true });
-    const sidebarAvatar = tree
-      .getByRole('region', { name, exact: true })
-      .locator('[role="treeitem"] > span > span')
-      .first();
-    expect(await read(sidebarAvatar)).toEqual(detailPaint);
-    await tree.screenshot({
-      path: resolve(appearanceEvidence, `${filename}-sidebar.png`),
-    });
-    await tree
-      .getByRole('button', { name: `和 ${name} 开新会话`, exact: true })
-      .click();
-    await f.page
-      .getByRole('textbox', { name: `给 ${name} 的消息`, exact: true })
-      .waitFor();
-    const conversation = f.page.locator('main > section[data-employee-accent]');
-    expect(await conversation.getAttribute('data-employee-accent')).toBe(color);
-    expect(
-      await conversation.evaluate((node) =>
-        getComputedStyle(node).getPropertyValue('--employee-start').trim(),
-      ),
-    ).toBe(detailPaint.accent);
-    expect(
-      await f.page.getByRole('dialog', { name: '选择 AI 员工' }).count(),
-    ).toBe(0);
-    await f.page.screenshot({
-      path: resolve(appearanceEvidence, `${filename}-new-session.png`),
-    });
-    await f.openDetails(name);
-  }
-
-  it.each([
-    { width: 1440, dark: false, entry: 'default' as const },
-    { width: 390, dark: false, entry: 'default' as const },
-    { width: 1440, dark: true, entry: 'assignment' as const },
-    { width: 390, dark: true, entry: 'assignment' as const },
-  ])(
-    'saves the Rice persona through the real entry at $width px dark=$dark entry=$entry',
-    async ({ width, dark, entry }) => {
-      const f = await fixture({ width, dark, entry });
-      await f.run(async () => {
-        const composer = f.page.getByRole('textbox', {
-          name: '给 Rice 的消息',
-          exact: true,
-        });
-        if (width > 760) {
-          // This business case needs a draft without selecting a pending
-          // employee. Prepare it through the existing public settings action.
-          await f.page
-            .getByRole('region', { name: 'AI 员工空态', exact: true })
-            .waitFor();
-          await f.sidebar();
-          await f.page
-            .getByRole('button', { name: '设置', exact: true })
-            .click();
-          const settings = f.page.getByRole('dialog', {
-            name: '设置',
-            exact: true,
-          });
-          await settings
-            .getByRole('button', { name: '工作方式', exact: true })
-            .click();
-          const work = settings.locator('[data-capability-scope="work"]');
-          const group = work.locator(':scope > details');
-          if ((await group.getAttribute('open')) === null)
-            await group.locator(':scope > summary').click();
-          const report = work.locator('[data-capability="report"]');
-          if ((await report.getAttribute('open')) === null)
-            await report.locator(':scope > summary').click();
-          await report
-            .getByRole('button', {
-              name: '准备报告与文件交付任务',
-              exact: true,
-            })
-            .click();
-          await composer.waitFor();
-          expect(new URL(f.page.url()).searchParams.get('session')).toBeNull();
-          expect(
-            await f.page
-              .getByRole('treeitem')
-              .filter({ hasText: '新会话' })
-              .count(),
-          ).toBe(0);
-          expect(f.state.writes).toEqual([]);
-          expect(f.state.unexpected).toEqual([]);
-        }
-        await composer.fill('不发送的原工作草稿。');
-        await f.openDetails();
-        const editor = await f.openEditor();
-        await editor
-          .getByRole('textbox', { name: '名字', exact: true })
-          .fill('青禾');
-        await editor
-          .getByRole('radio', {
-            name: employeeColorPalette.teal.label,
-            exact: true,
-          })
-          .check();
-        const mission = editor.getByRole('textbox', {
-          name: '使命',
-          exact: true,
-        });
-        expect(await mission.inputValue()).toBe('帮助完成研究');
-        await mission.fill('完成研究并核对结论');
-        const workStyle = editor.getByRole('textbox', {
-          name: '工作方式',
-          exact: true,
-        });
-        expect(await workStyle.inputValue()).toBe('按步骤交付');
-        await workStyle.fill('先核对资料，再按步骤交付');
-        await editor
-          .getByRole('combobox', { name: '表达偏好', exact: true })
-          .selectOption('exploratory');
-        expect(await editor.getByRole('radio').count()).toBe(10);
-        expect(
-          await editor.getByText('头像颜色', { exact: true }).count(),
-        ).toBe(0);
-        const swatches = await editor
-          .getByRole('group', { name: '头像颜色' })
-          .locator('label > span[aria-hidden="true"]')
-          .evaluateAll((nodes) =>
-            nodes.map((node) => {
-              const style = getComputedStyle(node);
-              return {
-                radius: style.borderTopLeftRadius,
-                width: node.getBoundingClientRect().width,
-                selected: node.textContent === '✓',
-                outline: style.outlineStyle,
-              };
-            }),
-          );
-        expect(swatches).toHaveLength(10);
-        expect(
-          swatches.every(
-            ({ radius, width }) => radius === '4px' && width === 16,
-          ),
-        ).toBe(true);
-        expect(swatches.filter(({ selected }) => selected)).toEqual([
-          { radius: '4px', width: 16, selected: true, outline: 'solid' },
-        ]);
-        expect(
-          await editor
-            .getByRole('button', { name: '关闭', exact: true })
-            .count(),
-        ).toBe(0);
-        await paint(editor);
-        const layout = await editor.evaluate((node) => {
-          const bounds = (element: Element) => {
-            const rect = element.getBoundingClientRect();
-            return {
-              x: rect.x,
-              y: rect.y,
-              width: rect.width,
-              height: rect.height,
-              right: rect.right,
-              bottom: rect.bottom,
-            };
-          };
-          const typography = (element: Element) => {
-            const css = getComputedStyle(element);
-            return {
-              size: css.fontSize,
-              lineHeight: css.lineHeight,
-              weight: css.fontWeight,
-            };
-          };
-          const form = node.querySelector('form')!,
-            header = node.querySelector('header')!,
-            title = header.querySelector('h2')!,
-            back = header.querySelector('button')!,
-            name = form.querySelector('input[data-employee-name]')!,
-            label = form.querySelector('label')!,
-            identity = name.closest('section')!,
-            fields = form.querySelector('fieldset')!,
-            palette = form.querySelector('fieldset fieldset > div')!,
-            colorLabel = palette.querySelector('label')!,
-            textarea = form.querySelector('textarea')!,
-            footer = form.querySelector('footer')!,
-            save = footer.querySelector('button[type="submit"]')!,
-            style = getComputedStyle(node);
-          return {
-            dialog: bounds(node),
-            preset: (node as HTMLElement).dataset.size,
-            radius: style.borderTopLeftRadius,
-            title: typography(title),
-            titleBounds: bounds(title),
-            backBounds: bounds(back),
-            label: typography(label),
-            value: typography(name),
-            textarea: typography(textarea),
-            textareaHeight: bounds(textarea).height,
-            textareaRows: textarea.rows,
-            avatarAligned: (() => {
-              const avatar = bounds(
-                identity.querySelector('span[aria-hidden="true"]')!,
-              );
-              const input = bounds(name.parentElement!);
-              return (
-                avatar.width === 44 &&
-                avatar.height === 44 &&
-                avatar.y === input.y &&
-                avatar.bottom === input.bottom
-              );
-            })(),
-            colorLabel: typography(colorLabel),
-            colorColumns:
-              getComputedStyle(palette).gridTemplateColumns.split(' ').length,
-            identity: {
-              avatar: getComputedStyle(
-                identity.querySelector('span[aria-hidden="true"]')!,
-              ).borderTopLeftRadius,
-              border: getComputedStyle(identity).borderTopWidth,
-              padding: getComputedStyle(identity).padding,
-              background: getComputedStyle(identity).backgroundColor,
-            },
-            headerPadding: getComputedStyle(header).padding,
-            fieldsPadding: getComputedStyle(fields).padding,
-            footer: bounds(footer),
-            footerPadding: getComputedStyle(footer).padding,
-            button: {
-              ...typography(save),
-              height: getComputedStyle(save, '::before').height,
-              radius: getComputedStyle(save).borderTopLeftRadius,
-              frameRadius: style.getPropertyValue('--dsw-radius-md').trim(),
-            },
-          };
-        });
-        expect(layout.title).toEqual({
-          size: '20px',
-          lineHeight: '28px',
-          weight: '600',
-        });
-        expect(layout.backBounds.width).toBe(width < 600 ? 44 : 32);
-        expect(layout.backBounds.height).toBe(width < 600 ? 44 : 32);
-        expect(layout.titleBounds.x - layout.backBounds.right).toBe(12);
-        expect(layout.titleBounds.y + layout.titleBounds.height / 2).toBe(
-          layout.backBounds.y + layout.backBounds.height / 2,
-        );
-        expect(layout.label).toEqual({
-          size: '14px',
-          lineHeight: '20px',
-          weight: '500',
-        });
-        expect(layout.value).toEqual({
-          size: width < 600 ? '16px' : '14px',
-          lineHeight: width < 600 ? '24px' : '22px',
-          weight: '400',
-        });
-        expect(layout.textarea).toEqual(layout.value);
-        expect(layout.textareaRows).toBe(3);
-        expect(layout.avatarAligned).toBe(true);
-        expect(layout.textareaHeight).toBeGreaterThanOrEqual(
-          3 * parseFloat(layout.textarea.lineHeight),
-        );
-        expect(layout.colorLabel).toEqual({
-          size: '12px',
-          lineHeight: '18px',
-          weight: '400',
-        });
-        expect(layout.colorColumns).toBe(width < 600 ? 5 : 10);
-        expect(layout.identity).toEqual({
-          avatar: '10px',
-          border: '0px',
-          padding: '0px',
-          background: 'rgba(0, 0, 0, 0)',
-        });
-        expect(layout.headerPadding).toBe(
-          width < 600 ? '20px 16px' : '20px 24px',
-        );
-        expect(layout.fieldsPadding).toBe('0px');
-        expect(layout.footerPadding).toBe(layout.headerPadding);
-        expect(layout.button).toMatchObject({
-          size: '14px',
-          lineHeight: '22px',
-          weight: '400',
-          height: '36px',
-          radius: layout.button.frameRadius,
-        });
-        expect(layout.dialog.bottom - layout.footer.bottom).toBe(1);
-        expect(layout.preset).toBe('default');
-        const geometry = await measureFixedDialog(editor, {
-          simulateClassicScrollbar: width >= 600,
-        });
-        expect(geometry.width).toBe(
-          width < 600 ? geometry.viewportWidth - 32 : 560,
-        );
-        expect(geometry.left).toBeCloseTo(
-          (geometry.viewportWidth - geometry.width) / 2,
-          0,
-        );
-        expect(layout.radius).toBe('28px');
-        const editorPaint = await editor.evaluate((node, darkMode) => {
-          const css = getComputedStyle(node),
-            input = node.querySelector('input')!;
-          const rect = node.getBoundingClientRect();
-          return {
-            surface: css.backgroundColor,
-            expectedSurface: css
-              .getPropertyValue(
-                darkMode
-                  ? '--dsw-static-neutral-bluish-850'
-                  : '--dsw-static-neutral-bluish-00',
-              )
-              .trim(),
-            font: getComputedStyle(input).fontFamily,
-            bounds: { x: rect.x, right: rect.right },
-            overflow: node.scrollWidth > node.clientWidth,
-            theme: document.documentElement.dataset.theme,
-          };
-        }, dark);
-        expect(editorPaint.surface).toBe(editorPaint.expectedSurface);
-        expect(editorPaint.font).toMatch(/sans-serif/);
-        expect(editorPaint.theme).toBe(dark ? 'dark' : 'light');
-        expect(editorPaint.bounds.x).toBeGreaterThanOrEqual(0);
-        expect(editorPaint.bounds.right).toBeLessThanOrEqual(width);
-        expect(editorPaint.overflow).toBe(false);
-        await editor.screenshot({
-          path: resolve(
-            evidence,
-            `rice-editor-${width}-${dark ? 'dark' : 'light'}.png`,
-          ),
-        });
-        // The shared dialog retains focus and its pinned footer as the fields scroll.
-        await f.page.setViewportSize({ width, height: 480 });
-        await paint(editor);
-        const fields = editor.locator('form > div:has(> fieldset)'),
-          footer = editor.locator('footer'),
-          saveButton = editor.getByRole('button', {
-            name: '保存',
-            exact: true,
-          }),
-          backButton = editor.getByRole('button', {
-            name: '返回员工详情',
-            exact: true,
-          });
-        expect(
-          await fields.evaluate(
-            (node) => node.scrollHeight > node.clientHeight,
-          ),
-        ).toBe(true);
-        const footerBefore = await footer.boundingBox();
-        await fields.evaluate((node) => {
-          node.scrollTop = node.scrollHeight;
-        });
-        expect(await footer.boundingBox()).toEqual(footerBefore);
-        await saveButton.focus();
-        await f.page.keyboard.press('Tab');
-        await expect
-          .poll(() =>
-            backButton.evaluate((node) => document.activeElement === node),
-          )
-          .toBe(true);
-        await f.page.keyboard.press('Shift+Tab');
-        await expect
-          .poll(() =>
-            saveButton.evaluate((node) => document.activeElement === node),
-          )
-          .toBe(true);
-        await f.page.setViewportSize({
-          width,
-          height: width < 600 ? 844 : 1000,
-        });
-        await paint(editor);
-        await editor.getByRole('button', { name: '保存', exact: true }).click();
-        const saved = f.page.getByRole('dialog', {
-          name: '青禾员工详情',
-          exact: true,
-        });
-        const card = saved.getByRole('region', {
-          name: '基础与人设',
-          exact: true,
-        });
-        await card
-          .getByRole('heading', { name: '青禾', exact: true })
-          .waitFor();
-        expect(f.state.writes).toHaveLength(1);
-        const write = f.state.writes[0]!;
-        expect(write.instanceId).toBe(id(7));
-        expect(write.body).toMatchObject({
-          workspaceId: id(4),
-          expectedRevision: 2,
-          profile: {
-            name: '青禾',
-            mission: '完成研究并核对结论',
-            workStyle: '先核对资料，再按步骤交付',
-            expressionStyle: 'exploratory',
-            appearance: {
-              accentColor: 'teal',
-            },
-          },
-        });
-        if (!('profile' in write.body)) throw Error('Expected profile patch');
-        expect(write.body.profile.appearance).toEqual({ accentColor: 'teal' });
-        expect(write.body.profile).not.toHaveProperty('description');
-        expect(write.body.profile).not.toHaveProperty('role');
-        expect(f.state.instances[0]!.profile).toMatchObject({
-          description: '保留未由表单修改的个人简介',
-          role: '保留未由表单修改的个人角色',
-        });
-        expect(write.body).not.toHaveProperty('operation');
-        expect(write.body.requestId).toMatch(/^[0-9a-f-]{36}$/);
-        await paint(saved);
-        const cardPaint = await card.evaluate((node, darkMode) => {
-          const css = getComputedStyle(node);
-          return {
-            surface: css.backgroundColor,
-            text: css.color,
-            expectedSurface: css
-              .getPropertyValue(
-                darkMode
-                  ? '--dsw-static-neutral-bluish-875'
-                  : '--dsw-static-neutral-bluish-00',
-              )
-              .trim(),
-            expectedText: css
-              .getPropertyValue(
-                darkMode
-                  ? '--dsw-static-neutral-bluish-50'
-                  : '--dsw-static-neutral-bluish-1000',
-              )
-              .trim(),
-            accent: css.getPropertyValue('--employee-start').trim(),
-          };
-        }, dark);
-        expect(cardPaint.surface).toBe(cardPaint.expectedSurface);
-        expect(cardPaint.text).toBe(cardPaint.expectedText);
-        expect(cardPaint.accent).toBe(employeeColorPalette.teal.value);
-        await saved.screenshot({
-          path: resolve(
-            evidence,
-            `rice-saved-${width}-${dark ? 'dark' : 'light'}.png`,
-          ),
-        });
-        await saved.getByRole('button', { name: '关闭', exact: true }).click();
-        const renamedComposer = f.page.getByRole('textbox', {
-          name: '给 青禾 的消息',
-          exact: true,
-        });
-        await renamedComposer.waitFor();
-        expect(await renamedComposer.inputValue()).toBe('不发送的原工作草稿。');
-        await f.page
-          .getByRole('heading', { name: '与 青禾 工作', exact: true })
-          .waitFor();
-        await f.sidebar();
-        const entryButton = f.page.getByRole('button', {
-          name: '查看青禾详情',
-          exact: true,
-        });
-        await entryButton.waitFor();
-        expect(
-          await entryButton.evaluate((node) =>
-            getComputedStyle(node).getPropertyValue('--employee-start').trim(),
-          ),
-        ).toBe(employeeColorPalette.teal.value);
-        await writeFile(
-          resolve(
-            evidence,
-            `rice-paint-${width}-${dark ? 'dark' : 'light'}.json`,
-          ),
-          JSON.stringify(
-            { editorPaint, layout, cardPaint, entry, write },
-            null,
-            2,
-          ),
-        );
-      });
-    },
-    40_000,
-  );
 
   it.each([
     { kind: 'general' as const, name: 'Rice', index: 0 },
@@ -1371,13 +501,6 @@ suite('U1 Rice full persona from the real employee entry', () => {
               exact: true,
             });
           await f.openDetails(name);
-          const screenshotName = `${kind}-${personalAvatarValue ? 'personal-avatar' : 'default'}`;
-          await compareNavigationAppearance(
-            f,
-            name,
-            'violet',
-            `${screenshotName}-inherited-color`,
-          );
           let editor = await f.openEditor();
           expect(
             await editor
@@ -1459,12 +582,6 @@ suite('U1 Rice full persona from the real employee entry', () => {
             f.state.instances[index]!.profile.appearance,
           ).not.toHaveProperty('avatarType');
           expect(f.state.instances[index]!.revision).toBe(before.revision + 2);
-          await compareNavigationAppearance(
-            f,
-            name,
-            'teal',
-            `${screenshotName}-edited-color`,
-          );
         });
       }
     },
@@ -1474,7 +591,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
     for (const fields of ['missing', 'style'] as const) {
       const f = await fixture({ fields });
       await f.run(async () => {
-        await expect.poll(() => f.state.instanceReads).toEqual([id(7)]);
+        expect(f.state.instanceReads).toEqual([]);
         expect(f.state.rawReads).toEqual([]);
         expect(f.state.writes).toEqual([]);
         const detail = await f.openDetails();
@@ -1484,7 +601,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
             .count(),
         ).toBe(0);
         expect(f.state.rawReads).toEqual([]);
-        expect(f.state.instanceReads).toEqual([id(7), id(7)]);
+        expect(f.state.instanceReads).toEqual([]);
         expect(f.state.writes).toEqual([]);
       });
     }

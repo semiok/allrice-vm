@@ -11,11 +11,7 @@
     "packages/client/ui-theme/src/styles/scrollbar.css",
     "packages/client/ui-layout/src/client/AppFrame.module.css",
     "packages/client/ui-sidebar/src/client/SidebarRoot.module.css",
-    "packages/client/ui-conversation/src/client/chat/ChatView.module.css",
-    "packages/client/ui-conversation/src/client/chat/MessageItem.module.css",
-    "packages/client/ui-conversation/src/client/chat/AssistantMarkdown.module.css",
     "packages/client/ui-conversation/src/client/skeleton/ConversationRoot.module.css",
-    "packages/client/ui-conversation/src/client/skeleton/InputBar.module.css",
     "packages/client/ui-conversation/src/client/queue/QueueDock.module.css",
     "packages/client/ui-primitives/src/icons/index.tsx (six QueueDock glyphs and Think glyph)",
     "packages/client/ui-primitives/src/DisclosureRow.tsx",
@@ -36,12 +32,6 @@
       "productChanges": "The existing host-added mobile section dropdown uses shared SelectField, like all ordinary host selects. Native rc.2 exposes no general Select; browser options, values and keyboard behavior remain native."
     },
     {
-      "source": "packages/client/ui-layout/src/client/AppFrame.tsx",
-      "target": "apps/web/app/chatflow/workbench-splitter.tsx",
-      "reuse": "DragHandle pointer capture, animation-frame throttling, frozen drag origin and frame ResizeObserver; native AppFrame handle/detailsCol CSS",
-      "productChanges": "Shared sidebar / deliverables splitter; sidebar 240–420px and deliverables 340px–80vw with protected conversation width; scoped width preferences, cancellation cleanup, keyboard resizing and double-click reset"
-    },
-    {
       "source": "packages/client/ui-conversation/src/client/queue/QueueDock.tsx",
       "target": "apps/web/app/chatflow/queued-messages-dock.tsx",
       "reuse": "Native single-row / collapsed count list, awaited actions, unmodified QueueDock CSS and six native icons",
@@ -58,12 +48,6 @@
       "target": "apps/web/app/chatflow/workbench.module.css; apps/web/app/chatflow/document-canvas.module.css",
       "reuse": "Unmodified native SidebarRight visibility and host structure, native duration and easing, official DockLayout tabs and floating panes.",
       "productChanges": "Keep the inherited dock opening offset on the panel parent so tab visibility changes never replay the entrance. Only docked hosts inherit translation; floating panes stay independent. Reduced motion remains supported. Live 4.2 document preview canvas rules are decoupled into document-canvas.module.css."
-    },
-    {
-      "source": "packages/client/ui-chat/src/client/chat/TurnNavigator.tsx",
-      "target": "apps/web/app/chatflow/dsh-upstream/turn-navigation/TurnNavigator.tsx",
-      "reuse": "Official virtual rail, hover/focus previews, active marks, independent rail scrolling, reduced motion, original stylesheet and bounded preview helper. Component behavior is unchanged; host type imports and a scoped official theme class are adapted.",
-      "productChanges": "Map existing Allrice user/assistant messages to loaded turns and Chinese labels; connect transcript anchors, reading position and composer/viewport measurements. Navigating back pauses automatic following. No new endpoint, model call or persisted content."
     },
     {
       "source": "packages/client/ui-chat/src/client/chat/TurnTriggerNodeView.tsx; turn-trigger.ts",
@@ -473,14 +457,14 @@
           "target": "apps/web/app/chatflow/dsh-upstream/document/image/ImageBody.tsx; native-image-preview.tsx; native-pdf-preview.tsx",
           "reuse": "Native image/PDF ZoomViewport fit-width, actual-size cap, zoom controls, anchoring and scroll ownership.",
           "productChanges": "User-approved deliverable canvas inset reduction: image host supplies optional horizontalInset 16 for native padding 8 per side, while other ImageBody callers retain the native default 24. Delivery PDF/converted Word/PPT supply horizontalInset 12 through the public ZoomViewport injection seat for padding 6 per side. Host CSS aligns PDF/Word/PPT top spacing, including Office image pages, with Markdown/Excel at desktop 12px and mobile 8px; side spacing, native zoom and centering remain unchanged. Markdown/Excel/image outer padding is halved without changing paper content padding or TXT/JSON.",
-          "upgradeChecks": "Replay the existing ImageBody source adapter patch; verify default horizontalInset 24 and forwarding to native ZoomViewport. workbench-layout.browser.test.ts checks six delivery types in light/dark desktop/phone, actual paper geometry within 0.5px and image zoom percentage against displayed width.",
+          "upgradeChecks": "Replay the ImageBody source adapter patch; verify the default horizontalInset and forwarding to native ZoomViewport. Use native-document-preview.browser.test.ts and the current employee-panels browser suite for the mounted document controls and reader.",
           "removalCriteria": "Remove the ImageBody inset source adaptation when native ImageBody exposes an equivalent host sizing prop; keep user-approved host canvas spacing."
         },
         {
           "target": "apps/web/app/chatflow/native-excel-scroll.ts; native-excel-preview.tsx",
           "reuse": "Unmodified ExcelBody 0.2.1-rc.2, including Fortune Sheet 1.0.4 internal scrolling and existing zoom buttons; XLSX/XLS/CSV share this host.",
           "productChanges": "MET-225 user-approved private DOM exception: capture ordinary wheel only within [data-excel-preview] .fortune-sheet-container, read its unique .luckysheet-scrollbar-x/y boundaries, and stop propagation without preventing the default at an edge or without overflow. The browser scrolls the outer reader. Ctrl/Meta wheel stays native; no zoom, layout or package patch.",
-          "upgradeChecks": "The pinned client.excel.js asset hash is verified by dsh-ui:verify. workbench-layout.browser.test.ts mounts real XLSX and CSV, asserts the private grid and both scrollbar selectors, verifies inner scrolling, bidirectional edge chaining, fit-content forwarding, footer buttons and native button zoom. Review this contract on every DSH upgrade.",
+          "upgradeChecks": "Verify the pinned client.excel.js asset hash with dsh-ui:verify. native-document-preview.browser.test.ts mounts XLSX and CSV with the current delivery preview, checks both scrollbars, and exercises wheel chaining and the native zoom buttons.",
           "removalCriteria": "Remove the private DOM adapter when ExcelBody exposes native scroll chaining or a public boundary configuration."
         }
       ],
@@ -748,110 +732,12 @@
       ]
     },
     {
-      "id": "turn-navigation",
-      "version": "0.2.1-rc.2",
-      "commit": "687f282e8625c6b8d11ff58211a90524be2e4317",
-      "license": "MIT",
-      "integration": "native-source-with-recorded-adapter-patches",
-      "files": [
-        {
-          "source": "packages/client/ui-chat/src/client/chat/TurnNavigator.tsx",
-          "target": "apps/web/app/chatflow/dsh-upstream/turn-navigation/TurnNavigator.tsx",
-          "upstreamSha256": "be03cfad53e5b0211651ba17a3d5170872139c8f3d7c086e60625f5d38a0998f",
-          "sha256": "113152f7b3120014365eff814317928834a80e1d0c65547fc14a32d9b976fd96",
-          "patch": "scripts/dsh-ui-patches/TurnNavigator.tsx.patch",
-          "patchSha256": "c8b26439ccada35b23d2d255118bbf33dd278642663e30c0c25f3fd01105fd21"
-        },
-        {
-          "source": "packages/client/ui-chat/src/client/chat/TurnNavigator.module.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/turn-navigation/TurnNavigator.module.css",
-          "upstreamSha256": "114ad82f41d9676dfd39ee6c8f9c239fcbbe343f9555dc9fbaea4814d9b8acdc",
-          "sha256": "114ad82f41d9676dfd39ee6c8f9c239fcbbe343f9555dc9fbaea4814d9b8acdc"
-        },
-        {
-          "source": "packages/client/ui-theme/src/styles/gradient-shadow-text.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/turn-navigation/theme.module.css",
-          "upstreamSha256": "b6e1e8387edbfa60ec03bb29aad7c01245c0adbd22229d5a6f2916caa7e7b427",
-          "sha256": "5f834bf513397ecbee8ca2e6f955acb255381636ea9a284b0531e7b29de7a3e5",
-          "patch": "scripts/dsh-ui-patches/TurnNavigator-theme.css.patch",
-          "patchSha256": "618d14d511f84b936a1557c33952029460698b20cdb8d5b78c7a1dd19f94bce6"
-        }
-      ],
-      "excerpts": [
-        {
-          "source": "packages/client/ui-chat/src/client/conversation-nodes/turn-navigation.ts",
-          "symbol": "preview",
-          "target": "apps/web/app/chatflow/dsh-upstream/turn-navigation/preview.ts",
-          "sha256": "e9d2f8a9070c29bcefda575a8c9d7d0836ed6334d7ae979c99a6260db460baed",
-          "upstreamSymbolSha256": "e24f89830310740b4b13a7ce102538b79aa0446a8ecbf089c4d51f3523f7baa9",
-          "requiredDeclaration": "const PROMPT_PREVIEW_LIMIT = 50\nconst RESPONSE_PREVIEW_LIMIT = 120"
-        }
-      ],
-      "packages": [
-        {
-          "name": "@tanstack/react-virtual",
-          "version": "3.14.9",
-          "exports": [
-            "useVirtualizer",
-            "elementScroll",
-            "observeElementOffset",
-            "defaultRangeExtractor"
-          ],
-          "external": true
-        }
-      ]
-    },
-    {
       "id": "message-feedback",
       "version": "0.2.1-rc.2",
       "commit": "687f282e8625c6b8d11ff58211a90524be2e4317",
       "license": "MIT",
       "integration": "native-components-and-controllers-with-allrice-http-storage-adapter",
       "files": [
-        {
-          "source": "packages/client/ui-message-feedback/src/client/MessageFeedbackActions.tsx",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/MessageFeedbackActions.tsx",
-          "upstreamSha256": "19579007e4e5716737bb36f814e0a90d118c5255aa27c06b4898a9431ccb15f2",
-          "sha256": "5cfb43b99e5b3c5c488f4fc3219990a61cd09baf0df576628ee2655f8272169f",
-          "patch": "scripts/dsh-ui-patches/feedback-MessageFeedbackActions.tsx.patch",
-          "patchSha256": "9c236b8835db37f1906c3be16a9deea438877578b2e13336d9a04f8dee857ba0"
-        },
-        {
-          "source": "packages/client/ui-message-feedback/src/client/MessageFeedbackActions.module.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/MessageFeedbackActions.module.css",
-          "upstreamSha256": "e1883de6a4d0296d91230dd4bb483957221dcf9fef5a1806629fdfcad96766ba",
-          "sha256": "e1883de6a4d0296d91230dd4bb483957221dcf9fef5a1806629fdfcad96766ba"
-        },
-        {
-          "source": "packages/client/ui-message-feedback/src/client/FeedbackDialog.tsx",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/FeedbackDialog.tsx",
-          "upstreamSha256": "939d340e3c7a31e21054ba1c936d85b7d2e1983c74c0ea163d5a8068b6a42b1c",
-          "sha256": "8448d43043bbfc7e0e1f4dec51d61bbb1e3b955b20a0a5466a81774e456a8722",
-          "patch": "scripts/dsh-ui-patches/feedback-FeedbackDialog.tsx.patch",
-          "patchSha256": "da55872bc6f4bc31238a8bea23e3c62561a3f17747281f5769d7aeaac2b0c9a3"
-        },
-        {
-          "source": "packages/client/ui-message-feedback/src/client/FeedbackDialog.module.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/FeedbackDialog.module.css",
-          "upstreamSha256": "391cfa1a1a5fd60c5bab4e340e4531bc3060bcaa84d008f514db37e8701a2c6e",
-          "sha256": "391cfa1a1a5fd60c5bab4e340e4531bc3060bcaa84d008f514db37e8701a2c6e"
-        },
-        {
-          "source": "packages/client/ui-message-feedback/src/client/controller.ts",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/controller.ts",
-          "upstreamSha256": "acdd87af6e5f12027e96f0a4815775a3f0f7f7aea73a7585e0b35c295501da02",
-          "sha256": "f9bb76bb28324e2a6b77842b176e07781e521758be1aa9d0fb64c08608067b95",
-          "patch": "scripts/dsh-ui-patches/feedback-controller.ts.patch",
-          "patchSha256": "a13c6a916b22cc6d66c735b36ae4a1175831a0c63154232ebe1bc17780585948"
-        },
-        {
-          "source": "packages/client/ui-message-feedback/src/client/dialog.ts",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/dialog.ts",
-          "upstreamSha256": "5e71e54209d9ef29649a091d6d0e2d790f2438960f49b24a17dc111f81d03878",
-          "sha256": "9d355e131b0ddb9a0b24e4e3f791bb590c5bcb0282e5b4b400e3d2daaf323f19",
-          "patch": "scripts/dsh-ui-patches/feedback-dialog.ts.patch",
-          "patchSha256": "ca9d84975f53180922281c1c81be311a2e62c88fabfd85f209523e54ea23c767"
-        },
         {
           "source": "packages/client/ui-message-feedback/src/client/locales.ts",
           "target": "apps/web/app/chatflow/dsh-upstream/feedback/locales.ts",
@@ -861,32 +747,12 @@
           "patchSha256": "31da3eaacc4c04a65c80d64c461f36e04b52a55cb1fddc216fdeaa28e11bc01f"
         },
         {
-          "source": "packages/client/ui-chat/src/client/chat/MessageIconActions.tsx",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/MessageIconActions.tsx",
-          "upstreamSha256": "57bbf290748e848503b92d8659b4197c6cc62293cd2301bbe95bec43c8626fb5",
-          "sha256": "a313f80189a2ce6d40bed9b334d1fc4bc7620ba91eb3c3817c4f2e88eee056ff",
-          "patch": "scripts/dsh-ui-patches/feedback-MessageIconActions.tsx.patch",
-          "patchSha256": "7e266dc1866e07cf31120a08bc6d8eca02cade80f1929a661b78d85ada4f1f3a"
-        },
-        {
-          "source": "packages/client/ui-chat/src/client/chat/MessageIconActions.module.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/MessageIconActions.module.css",
-          "upstreamSha256": "b5e3ced5112bb676345eaa7d1bf7ec291b87f56ffa87579b6ece7b6ca6c72902",
-          "sha256": "b5e3ced5112bb676345eaa7d1bf7ec291b87f56ffa87579b6ece7b6ca6c72902"
-        },
-        {
           "source": "packages/client/ui-chat/src/client/chat/message-chrome.ts",
           "target": "apps/web/app/chatflow/dsh-upstream/feedback/message-chrome.ts",
           "upstreamSha256": "861a573c299317e5359f735a1c33381f93537e286a1b4fbd6ad0a0c01c98629a",
           "sha256": "5b90e64b83336ff9802dff7dcf93d2d1e35090d6cb194da3f4c25f17d6c7e5b4",
           "patch": "scripts/dsh-ui-patches/feedback-message-chrome.ts.patch",
           "patchSha256": "46d8e1d4703a80d54e36da3ac722efb67392a92177409097e2e4d2d6b1a63a69"
-        },
-        {
-          "source": "packages/client/ui-chat/src/client/chat/use-calendar-day.ts",
-          "target": "apps/web/app/chatflow/dsh-upstream/feedback/use-calendar-day.ts",
-          "upstreamSha256": "7add01dcf998cb7b00b85c9f71679f33954c84210beeadb28d371e22410a63f7",
-          "sha256": "7add01dcf998cb7b00b85c9f71679f33954c84210beeadb28d371e22410a63f7"
         }
       ],
       "packages": []

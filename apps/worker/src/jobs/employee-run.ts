@@ -348,10 +348,13 @@ export async function executeEmployeeRun({
   // Resolution keeps historical records readable and verifies every present pin.
   // Only model execution requires a frozen PERSONA; deterministic paths retain
   // their original dispatch above/below and never synthesize one for an old Run.
+  const modelExecutionSnapshot =
+    resolved.executionSnapshot?.schemaVersion === 2
+      ? resolved.executionSnapshot
+      : undefined;
   if (
     !changesetRun &&
-    (resolved.executionSnapshot?.schemaVersion !== 2 ||
-      !resolved.executionSnapshot.persona ||
+    (!modelExecutionSnapshot?.persona ||
       !resolved.promptSnapshot.employeeDocuments?.persona)
   )
     throw new HandlerError(
@@ -359,10 +362,7 @@ export async function executeEmployeeRun({
       '旧任务没有有效冻结的人设，不能恢复模型执行。请在原对话发送新消息开启新任务。',
       false,
     );
-  const personaTask =
-    resolved.executionSnapshot?.schemaVersion === 2
-      ? resolved.executionSnapshot.persona?.source.task
-      : undefined;
+  const personaTask = modelExecutionSnapshot?.persona?.source.task;
   const documentMemory =
     !personaTask &&
     isMemoryIndexDocuments(resolved.promptSnapshot.employeeDocuments);
@@ -884,9 +884,8 @@ export async function executeEmployeeRun({
     }
   };
   try {
-    const executionSnapshot = resolved.executionSnapshot;
     const nativeQuestionMode = await readNativeQuestionMode();
-    if (!executionSnapshot) {
+    if (!resolved.executionSnapshot) {
       throw new HandlerError(
         'EMPLOYEE_SNAPSHOT_REQUIRED',
         'Capability routing requires a frozen employee execution snapshot',
@@ -905,10 +904,10 @@ export async function executeEmployeeRun({
       completedHandler = true;
       return result;
     }
-    const capabilitySnapshot =
-      executionSnapshot.schemaVersion === 2
-        ? executionSnapshot.capabilitySnapshot
-        : null;
+    // The changeset path returned above; model execution must have the
+    // version-2 snapshot admitted by the PERSONA guard.
+    const executionSnapshot = modelExecutionSnapshot!;
+    const capabilitySnapshot = executionSnapshot.capabilitySnapshot;
     const admittedToolNames =
       executionSnapshot.employee.definition.schemaVersion === 2
         ? withPlatformImageTools(
@@ -916,9 +915,7 @@ export async function executeEmployeeRun({
               executionSnapshot.employee.definition.capabilityBindings
                 .toolNames,
             resolved.grantedCapabilities,
-            executionSnapshot.schemaVersion === 2
-              ? executionSnapshot.modelSnapshot
-              : undefined,
+            executionSnapshot.modelSnapshot,
           )
         : undefined;
     // A restored task may retain a pre-retirement frozen allowlist. Apply the
@@ -938,12 +935,8 @@ export async function executeEmployeeRun({
         : riceToolDefinitionsForCapabilities(
             resolved.grantedCapabilities,
             allowedToolNames,
-            executionSnapshot.schemaVersion === 2
-              ? executionSnapshot.mcpTools
-              : [],
-            executionSnapshot.schemaVersion === 2
-              ? executionSnapshot.localMcp
-              : undefined,
+            executionSnapshot.mcpTools,
+            executionSnapshot.localMcp,
           );
     const routePlan = decideCapabilityRoute({
       request: {
@@ -958,8 +951,7 @@ export async function executeEmployeeRun({
         prompt: kernel.userRequest,
       },
       executionSnapshot:
-        (repairTask || repositoryReviewTask) &&
-        executionSnapshot.schemaVersion === 2
+        repairTask || repositoryReviewTask
           ? {
               ...executionSnapshot,
               capabilitySnapshot: {
@@ -979,16 +971,11 @@ export async function executeEmployeeRun({
       }),
     });
     const codexStatus = await getCodexProviderStatus();
-    const frozenModelSnapshot =
-      executionSnapshot.schemaVersion === 2
-        ? executionSnapshot.modelSnapshot
-        : undefined;
+    const frozenModelSnapshot = executionSnapshot.modelSnapshot;
     const fallbackSnapshots =
-      executionSnapshot.schemaVersion === 2
-        ? (executionSnapshot.modelSnapshot?.resolvedFallbacks.map(
-            providerSnapshotForModelTarget,
-          ) ?? [])
-        : [];
+      frozenModelSnapshot?.resolvedFallbacks.map(
+        providerSnapshotForModelTarget,
+      ) ?? [];
     const governance = frozenModelSnapshot
       ? await getModelGovernanceSnapshot({
           organizationId: execution.context.organizationId,
@@ -1064,7 +1051,7 @@ export async function executeEmployeeRun({
         ),
         ...governanceExcludedRoutes,
       ],
-      allowRuntimePolicyFallbacks: executionSnapshot.schemaVersion !== 2,
+      allowRuntimePolicyFallbacks: false,
       providerHealth: {
         dsh: 'available',
       },
@@ -1210,15 +1197,13 @@ export async function executeEmployeeRun({
       verifiedSubscription: !!subscriptionSnapshot,
       workflow: false,
     };
-    const taskProgress =
-      executionSnapshot.schemaVersion === 2 &&
-      executionSnapshot.taskRuntimePolicy
-        ? createTaskProgressRuntime({
-            context: execution.context,
-            sessionId: repairTask ? undefined : input.sessionId,
-            worker: workflowLease,
-          })
-        : undefined;
+    const taskProgress = executionSnapshot.taskRuntimePolicy
+      ? createTaskProgressRuntime({
+          context: execution.context,
+          sessionId: repairTask ? undefined : input.sessionId,
+          worker: workflowLease,
+        })
+      : undefined;
     if (taskProgress) loopGuard.observeCallsOnly();
     if (frozenModelSnapshot) {
       if (
@@ -1297,18 +1282,14 @@ export async function executeEmployeeRun({
       .join(':');
     const routePlanMatchesStoredDecision =
       routeDecision.selectedCandidateId === routePlan.selectedCandidateId;
-    const selectedSkillVersionIds: string[] = [];
     const selectedKnowledgeRevisionIds = routePlanMatchesStoredDecision
       ? routePlan.selectedKnowledgeRevisionIds
       : routeDecision.selectedKind === 'knowledge'
         ? [revisionId]
         : [];
     const officeFirstDeliveryPolicy =
-      executionSnapshot.schemaVersion === 2
-        ? executionSnapshot.officeFirstDeliveryPolicy
-        : undefined;
+      executionSnapshot.officeFirstDeliveryPolicy;
     const finalDeliveryMode =
-      executionSnapshot.schemaVersion === 2 &&
       executionSnapshot.finalDeliveryPolicy?.mode === 'checked_native_v1'
         ? ('checked_native_v1' as const)
         : ('legacy' as const);
@@ -1322,19 +1303,13 @@ export async function executeEmployeeRun({
             resolved.grantedCapabilities,
             allowedToolNames,
             selectedToolNames,
-            executionSnapshot.schemaVersion === 2
-              ? executionSnapshot.mcpTools
-              : [],
-            executionSnapshot.schemaVersion === 2
-              ? executionSnapshot.localMcp
-              : undefined,
+            executionSnapshot.mcpTools,
+            executionSnapshot.localMcp,
           );
     const turnToolCapabilities = tools.flatMap((tool) => {
       const capability = riceToolCapability(tool.name);
       return capability ? [capability] : [];
     });
-    const selectedStorageObjects: (typeof resolved.skillArtifacts)[number]['storageObject'][] =
-      [];
     const runtimeReferences = contentRuntime
       ? await loadEmployeeRuntimeReferenceContext(
           contentScope,
@@ -1397,12 +1372,9 @@ export async function executeEmployeeRun({
       ].filter((capability) =>
         resolved.grantedCapabilities.includes(capability),
       ),
-      skillVersionIds: selectedSkillVersionIds,
+      skillVersionIds: [],
     });
-    const runLimits =
-      executionSnapshot.schemaVersion === 2
-        ? executionSnapshot.modelSnapshot?.runLimits
-        : undefined;
+    const runLimits = executionSnapshot.modelSnapshot?.runLimits;
     const independentDelivery =
       finalDeliveryMode === 'checked_native_v1' &&
       adapter.kind === 'dsh' &&
@@ -1622,11 +1594,9 @@ export async function executeEmployeeRun({
         documentMemory: documentMemory && documentSource === 'human',
         nativeQuestionMode,
         nativeSubagents:
-          !repairTask &&
-          !repositoryReviewTask &&
-          executionSnapshot.schemaVersion === 2
-            ? executionSnapshot.nativePreferences?.subagents
-            : undefined,
+          repairTask || repositoryReviewTask
+            ? undefined
+            : executionSnapshot.nativePreferences?.subagents,
         nativeAccounting:
           adapter.kind === 'dsh'
             ? {
@@ -1722,10 +1692,7 @@ export async function executeEmployeeRun({
             : brandMediaHistory.nativeKey,
         progress: taskProgress,
         questionWait,
-        nativeQuestionWait:
-          executionSnapshot.schemaVersion === 2
-            ? executionSnapshot.nativePreferences?.questionWait
-            : undefined,
+        nativeQuestionWait: executionSnapshot.nativePreferences?.questionWait,
         ...(independentDelivery
           ? {
               runDelivery: {
@@ -1758,12 +1725,10 @@ export async function executeEmployeeRun({
         nativeSkills:
           repairTask || repositoryReviewTask ? [] : resolved.nativeSkills,
         baseSkillCatalog:
-          repairTask ||
-          repositoryReviewTask ||
-          executionSnapshot.schemaVersion !== 2
+          repairTask || repositoryReviewTask
             ? undefined
             : executionSnapshot.baseSkillCatalog,
-        storageObjects: selectedStorageObjects,
+        storageObjects: [],
         images: harnessImages,
         workDirectory: isolation.workDirectory,
         executionEnvironment: {
@@ -1878,14 +1843,8 @@ export async function executeEmployeeRun({
                               },
                             }
                           : {}),
-                        localMcp:
-                          executionSnapshot.schemaVersion === 2
-                            ? executionSnapshot.localMcp
-                            : undefined,
-                        frozenMcpTools:
-                          executionSnapshot.schemaVersion === 2
-                            ? executionSnapshot.mcpTools
-                            : [],
+                        localMcp: executionSnapshot.localMcp,
+                        frozenMcpTools: executionSnapshot.mcpTools,
                         context: execution.context,
                         employeeDocuments: routedKernel.employeeDocuments,
                         memoryReadAuthority: {

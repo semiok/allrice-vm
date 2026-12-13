@@ -142,7 +142,12 @@ suite('U1 employee details personal-memory entry', () => {
     page.setDefaultTimeout(5500);
     const reads: string[] = [];
     const clears: Array<{ check: boolean; key: string; version: string }> = [];
+    let releaseFirstDetail!: () => void;
+    const firstDetail = new Promise<void>((resolve) => {
+      releaseFirstDetail = resolve;
+    });
     let deny = 0,
+      detailStatus = 200,
       detailsReads = 0;
     await page.route('**/api/**', async (route) => {
       const request = route.request(),
@@ -151,6 +156,17 @@ suite('U1 employee details personal-memory entry', () => {
       if (path.endsWith('/content')) {
         const details = detailsFor(path.split('/').at(-2)!);
         detailsReads++;
+        if (mode === 'hold-first-details') {
+          if (detailsReads === 1) {
+            await firstDetail;
+          } else {
+            details.profile.expressionStyle = 'exploratory';
+          }
+          if (detailStatus !== 200)
+            return route.fulfill(
+              json({ error: { message: '没有权限' } }, detailStatus),
+            );
+        }
         if (deny || mode === 'disabled')
           details.profile.canManageMemory = false;
         if (mode === 'shared') {
@@ -228,6 +244,10 @@ suite('U1 employee details personal-memory entry', () => {
       button,
       clears,
       detailsReads: () => detailsReads,
+      releaseFirstDetail,
+      denyDetails: () => {
+        detailStatus = 403;
+      },
       deny: (status = 403) => {
         deny = status;
       },
@@ -432,6 +452,53 @@ suite('U1 employee details personal-memory entry', () => {
       }
     },
   );
+  it('rejects a late detail after reopening the same employee and withdraws cached content on denial', async () => {
+    const f = await fixture(390, 'hold-first-details');
+    const { page } = f;
+    const dialog = page.getByRole('dialog');
+    const reopen = async () => {
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({ state: 'detached' });
+      await page.locator('#reopen').click();
+    };
+    try {
+      await expect.poll(f.detailsReads).toBe(1);
+      await reopen();
+      await dialog.getByText('比较方案与取舍', { exact: true }).waitFor();
+      expect(f.detailsReads()).toBe(2);
+      f.releaseFirstDetail();
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
+      expect(
+        await dialog.getByText('简洁，结论优先', { exact: true }).count(),
+      ).toBe(0);
+      expect(
+        await dialog.getByText('比较方案与取舍', { exact: true }).count(),
+      ).toBe(1);
+
+      f.denyDetails();
+      // Let the real scoped query's 60 s freshness window expire before reopening.
+      await page.clock.setFixedTime(Date.now() + 61_000);
+      await reopen();
+      await dialog.getByRole('alert').waitFor();
+      expect(f.detailsReads()).toBe(3);
+      expect(
+        await dialog.getByText('比较方案与取舍', { exact: true }).count(),
+      ).toBe(0);
+      expect(
+        await dialog.getByText('公司核对标准正文', { exact: true }).count(),
+      ).toBe(0);
+      expect(await f.button('员工记忆').count()).toBe(0);
+    } finally {
+      f.releaseFirstDetail();
+      await page.close();
+    }
+  });
+
   it.each([403, 404])(
     'evicts cached employee details after memory access is lost (%d)',
     async (status) => {

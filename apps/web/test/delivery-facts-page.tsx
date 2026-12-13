@@ -1,14 +1,19 @@
 // Real UI components over the isolated PostgreSQL fixture's authorized HTTP.
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   ChatMessageSchema,
+  nativeExecutionFailureText,
   TaskNextStepsSchema,
   type TaskNextSteps,
 } from '@allrice/contracts';
-import { ArtifactWorkbench } from '../app/chatflow/artifact-workbench';
+import {
+  ArtifactSummaryCards,
+  ArtifactWorkbench,
+} from '../app/chatflow/artifact-workbench';
 import { useArtifactWorkbench } from '../app/chatflow/use-artifact-workbench';
-import { ChatTranscript } from '../app/chatflow/chat-transcript';
+import { AssistantMarkdown } from '../app/chatflow/assistant-markdown';
+import { presentReplyFailure } from '../lib/chatflow/reply-failure-copy';
 import { TaskSuggestions } from '../app/chatflow/task-suggestions';
 import type { Message } from '../app/chatflow/chatflow-types';
 import '../app/dsh-upstream/design-platform.css';
@@ -29,7 +34,6 @@ function Fixture() {
   const onOpen = useCallback(() => setOpen(true), []),
     onClose = useCallback(() => setOpen(false), []);
   const w = useArtifactWorkbench({ ...input, enabled: true, onOpen, onClose });
-  const transcript = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const abort = new AbortController();
     void fetch('/fixture/facts', { signal: abort.signal })
@@ -54,25 +58,27 @@ function Fixture() {
       }}
     >
       <section style={{ padding: 20 }}>
-        <div ref={transcript}>
-          {facts && (
-            <ChatTranscript
-              atBottom
-              employeeName="Fixture"
-              messages={facts.messages}
-              runTraces={{}}
-              runViews={{}}
-              tenantHeaders={input.tenantHeaders}
-              transcriptColumn={transcript}
-              workspaceId={input.workspaceId}
-              onLoadRunTrace={() => {}}
-              onRecoverRun={() => {}}
-              onScrollToBottom={() => {}}
-              artifacts={w.artifacts}
-              onOpenArtifact={w.show}
+        {facts?.messages
+          .filter(
+            (message) =>
+              message.role === 'assistant' && message.status === 'failed',
+          )
+          .map((message) => (
+            <AssistantMarkdown
+              key={message.id}
+              text={
+                presentReplyFailure({
+                  code: message.errorCode,
+                  text: message.content.text,
+                  nativeText: nativeExecutionFailureText(message.errorCode),
+                  budgetWarning: !!message.content.budgetWarning,
+                  modelFailureCategory: message.content.modelFailureCategory,
+                  reference: message.runId,
+                }).body
+              }
             />
-          )}
-        </div>
+          ))}
+        <ArtifactSummaryCards artifacts={w.artifacts} onOpen={w.show} />
         {facts && (
           <TaskSuggestions
             suggestions={[]}

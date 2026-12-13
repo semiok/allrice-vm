@@ -90,6 +90,22 @@ const used: unknown[] = [];
 const writes = new Map<string, { sourceId: string; revisionId: string }>();
 const uploads = new Map<string, { objectId: string }>();
 const bytes = new Map(files.map((file) => [file.objectId, '固定原件内容']));
+if (new URLSearchParams(location.search).has('same-name-deliveries')) {
+  files = ['同名交付.md', '同名交付（2）.md', '同名交付（3）.md'].map(
+    (fileName, index) => {
+      const objectId = uid(980 + index);
+      bytes.set(objectId, `第 ${index + 1} 份对象的原始字节`);
+      return {
+        ...files[0]!,
+        objectId,
+        fileName,
+        mediaType: 'text/markdown',
+        category: 'artifact',
+        origin: 'business-deliverable',
+      };
+    },
+  );
+}
 const copies = new Map<string, string>();
 const headers = {};
 

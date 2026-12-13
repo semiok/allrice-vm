@@ -18,7 +18,7 @@ import {
   integrationShards,
   shardArtifact,
   shardsForGate,
-  standaloneBrowserPartitionStep,
+  currentBrowserPartitionStep,
 } from './ci-shard-evidence.mjs';
 import {
   standaloneShard,
@@ -154,7 +154,7 @@ it('requires separately archived evidence from every exact-head shard', () => {
         .steps.push({
           name: {
             validate: 'Verify complete validate partitions',
-            'tenant-workbench-browser': standaloneBrowserPartitionStep,
+            'tenant-workbench-browser': currentBrowserPartitionStep,
             'developer-bootstrap': 'Verify complete bootstrap partitions',
           }[gate]!,
           number: 1,
@@ -173,7 +173,7 @@ it('requires separately archived evidence from every exact-head shard', () => {
         id: 100 + data.jobs.length,
         name: gate + ' / ' + shard,
       });
-      if (shard === 'layout-a') continue;
+      if (shard === 'companions') continue;
       const artifact = shardArtifact(gate, shard, 1);
       Object.assign(
         collection.files,
@@ -263,24 +263,25 @@ it('requires separately archived evidence from every exact-head shard', () => {
         status: 'failure',
         evidenceComplete: false,
         evidenceProblems: expect.arrayContaining([
-          'ci-shard-tenant-workbench-browser-layout-a-1/shard-manifest.json: original test batches missing',
+          'ci-shard-tenant-workbench-browser-companions-1/shard-manifest.json: original test batches missing',
         ]),
       });
       Object.assign(
         collection.files,
         {
-          'ci-shard-tenant-workbench-browser-layout-a-1/shard-before.json':
+          'ci-shard-tenant-workbench-browser-companions-1/shard-before.json':
             source,
-          'ci-shard-tenant-workbench-browser-layout-a-1/shard-source.json':
+          'ci-shard-tenant-workbench-browser-companions-1/shard-source.json':
             source,
-          'ci-shard-tenant-workbench-browser-layout-a-1/shard-manifest.json': {
-            head: sha,
-            batches: ['explicit-123', 'explicit-456'],
-          },
+          'ci-shard-tenant-workbench-browser-companions-1/shard-manifest.json':
+            {
+              head: sha,
+              batches: ['explicit-123', 'explicit-456'],
+            },
         },
         Object.fromEntries(
           files.map(([path, value]) => [
-            shardArtifact(gate, 'layout-a', 1) + '/' + path,
+            shardArtifact(gate, 'companions', 1) + '/' + path,
             value,
           ]),
         ),
@@ -289,11 +290,11 @@ it('requires separately archived evidence from every exact-head shard', () => {
         status: 'failure',
         evidenceComplete: false,
         evidenceProblems: expect.arrayContaining([
-          'ci-shard-tenant-workbench-browser-layout-a-1/explicit-456/vitest.json: original test batches missing',
+          'ci-shard-tenant-workbench-browser-companions-1/explicit-456/vitest.json: original test batches missing',
         ]),
       });
       Object.assign(collection.files, {
-        'ci-shard-tenant-workbench-browser-layout-a-1/shard-manifest.json': {
+        'ci-shard-tenant-workbench-browser-companions-1/shard-manifest.json': {
           head: sha,
           batches: ['explicit-123'],
         },
@@ -829,7 +830,13 @@ it('schedules the four gates with all test shards and preserves push/PR baseline
   ]);
   expect(
     workflow.jobs['tenant-workbench-priority'].strategy.matrix.shard,
-  ).toEqual(['standalone-a', 'standalone-b', 'postgres', 'postgres-b']);
+  ).toEqual([
+    'standalone-a',
+    'standalone-b',
+    'postgres',
+    'postgres-b',
+    'postgres-c',
+  ]);
   expect(
     workflow.jobs['developer-bootstrap-priority'].strategy.matrix.shard,
   ).toEqual(['dispatch', 'dispatch-b', 'schedules']);
