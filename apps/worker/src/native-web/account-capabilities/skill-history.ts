@@ -167,6 +167,7 @@ function isSkillResourceStatus(content: Message['content']) {
   try {
     const result = JSON.parse(block.text);
     return (
+      JSON.stringify(result) === block.text &&
       Object.keys(result).length === 4 &&
       result.kind === 'skill-validation-error' &&
       result.code === 'invalid_arguments' &&
