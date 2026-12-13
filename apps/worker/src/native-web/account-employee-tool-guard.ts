@@ -3994,7 +3994,6 @@ export async function installAccountEmployeeTools(
     ctx,
     input.modules.renderSkillContent,
     input.appendSkillHistory,
-    (id) => isAutomatedToolTurn(input.readToolTurn?.(id)),
   );
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,

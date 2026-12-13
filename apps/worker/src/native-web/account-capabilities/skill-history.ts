@@ -91,14 +91,14 @@ function catalogOf(message: Message) {
       ? skillHistorySource(name, revision, 'model')
       : unknownSource;
   });
-  return { message, source, pins };
+  return { message, source, pins, revisions };
 }
 
 function trimCatalog(
   catalog: NonNullable<ReturnType<typeof catalogOf>>,
   allowed: ReadonlySet<string>,
 ) {
-  const { message, source, pins } = catalog;
+  const { message, source, pins, revisions } = catalog;
   const keep = pins.map((pin) => pin === null || allowed.has(pin));
   if (keep.every(Boolean)) return message;
   if (!keep.some(Boolean)) return;
@@ -135,6 +135,11 @@ function trimCatalog(
         source: {
           ...source,
           entries: source.entries.filter((_, index) => keep[index]),
+          ...(Array.isArray(revisions) && {
+            allriceCatalogRevisions: revisions.filter(
+              (_, index) => keep[index],
+            ),
+          }),
         },
         content,
       }
@@ -369,8 +374,6 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       case 'user/message': {
         const message = event.data;
         const source = message.source;
-        // The native Schedule package's public declaration omits its input source.
-        if ((source.kind as string) === 'schedule') break;
         switch (source.kind) {
           case 'skill-catalog': {
             const catalog = catalogOf(message);
@@ -402,7 +405,6 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             break;
           }
           case 'user':
-          case 'goal':
             break;
           case 'user-question-reply':
             // The answer packet also contains the model's original questions.
@@ -437,7 +439,12 @@ function messageSources(
     return history.questions.get(source.callId) ?? [...history.inherited];
   if (
     source?.kind === 'repeat-tool-reminder' ||
-    source?.kind === 'compact-checkpoint'
+    source?.kind === 'compact-checkpoint' ||
+    source?.kind === 'goal' ||
+    source?.kind === 'agent-message' ||
+    source?.kind === 'subagent-settled' ||
+    // The native Schedule declaration omits its input source.
+    (source?.kind as string | undefined) === 'schedule'
   )
     return [...history.inherited];
   if (
@@ -453,9 +460,13 @@ export function projectSkillHistory(
   history: ReturnType<typeof readSkillHistory>,
   allowed: ReadonlySet<string>,
   append: ((proof: Dispatch) => void) | undefined,
+  admittedInputs?: ReadonlySet<Message>,
 ) {
   const sourcesFor = (message: Message) => messageSources(message, history);
+  const independentlyAdmitted = (message: Message) =>
+    message.role === 'user' && admittedInputs?.has(message) === true;
   const visible = (message: Message) =>
+    independentlyAdmitted(message) ||
     sourcesFor(message).every((source) => allowed.has(source));
   // A provider can reuse a call ID on a later assistant message. Pair each
   // result with its preceding occurrence before dropping either side.
@@ -482,6 +493,7 @@ export function projectSkillHistory(
     }
   }
   const sources = new Set<string>();
+  const admittedInputSources = new Set<string>();
   const messages: Message[] = [];
   let projected = false;
   for (const message of request.messages) {
@@ -517,7 +529,13 @@ export function projectSkillHistory(
       if (!content.length) continue;
       messages.push({ ...message, content });
     } else messages.push(message);
-    for (const source of sourcesFor(message)) sources.add(source);
+    for (const source of sourcesFor(message)) {
+      // The Host proves the native occurrence for this turn. Keep the input's
+      // lineage in the dispatch record so later turns still recheck it.
+      if (independentlyAdmitted(message) && !allowed.has(source))
+        admittedInputSources.add(source);
+      else sources.add(source);
+    }
   }
   const phase = request.purpose === 'compaction' ? 'compaction' : 'assistant';
   const boundary =
@@ -525,13 +543,16 @@ export function projectSkillHistory(
   if (
     append &&
     boundary &&
-    (projected || sources.size || history.inherited.size)
+    (projected ||
+      sources.size ||
+      admittedInputSources.size ||
+      history.inherited.size)
   )
     append({
       version: 1,
       phase,
       anchor: boundary.anchor,
-      sources: [...sources],
+      sources: [...sources, ...admittedInputSources],
     });
   return {
     request: projected ? { ...request, messages } : request,

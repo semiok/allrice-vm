@@ -301,6 +301,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         childId: '',
       };
       const restoredReply = '热重装最终答案：4';
+      const waitingForChild = '已收到热重装子级中继。';
       const ordinaryReply = '普通对话已完成。';
       const compactedSummary = '保留批号 A52 和观察值 37。';
       let parallelListId: string | undefined;
@@ -867,6 +868,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const phase = reinstallation;
                 switch (++phase.rootCalls) {
                   case 1:
+                    expect(messages).toContain(market.name);
                     expect(schemas).toEqual(
                       expect.arrayContaining([
                         'subagent',
@@ -893,7 +895,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     phase.listId = randomUUID();
                     chunks = [toolCall('list_agents', {}, phase.listId)];
                     break;
-                  default:
+                  case 3:
                     expect(input.messages).toEqual(
                       expect.arrayContaining([
                         expect.objectContaining({
@@ -909,44 +911,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         schemas.includes(name),
                       ),
                     ).toBe(false);
-                    if (phase.rootCalls === 3) {
-                      phase.finishChild.resolve();
-                      await vi.waitFor(
-                        async () => {
-                          const trace = await readControl(
-                            'fixture-subagent-queue',
-                            { id },
-                            active,
-                          );
-                          expect(trace).toEqual(
-                            expect.arrayContaining([
-                              {
-                                kind: 'subagent-settled',
-                                sender: phase.childId,
-                              },
-                            ]),
-                          );
-                        },
-                        { timeout: 8_000 },
-                      );
-                      chunks = [
-                        {
-                          type: 'text-delta',
-                          index: 0,
-                          text: '已收到热重装子级中继。',
-                        },
-                      ];
-                    } else {
-                      expect(messages).toContain('热重装子级完成：4');
-                      chunks = [
-                        {
-                          type: 'text-delta',
-                          index: 0,
-                          text: restoredReply,
-                        },
-                      ];
-                      phase.result.resolve(4);
-                    }
+                    chunks = [
+                      { type: 'text-delta', index: 0, text: waitingForChild },
+                    ];
+                    break;
+                  default:
+                    expect(phase.rootCalls).toBe(4);
+                    expect(messages).toContain('热重装子级完成：4');
+                    expect(messages).not.toContain('热重装子级中继：4');
+                    expect(messages).not.toContain(market.name);
+                    expect(
+                      vocationalTools.some(({ name }) =>
+                        schemas.includes(name),
+                      ),
+                    ).toBe(false);
+                    chunks = [
+                      { type: 'text-delta', index: 0, text: restoredReply },
+                    ];
+                    phase.result.resolve(4);
                 }
               } else if (!startChildren) {
                 if (compactions.length)
@@ -1074,6 +1056,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           value: number;
           completion: Promise<number>;
           persisted?: { reply: string; toolCallId(): string | undefined };
+          idle?: { reply: string; releaseChild(): void };
         },
         terminalReason: 'completed' | 'error' | 'aborted' = 'completed',
       ) {
@@ -1168,6 +1151,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             signal,
           );
         };
+        if (expected?.idle) {
+          await expect.poll(readTurn, { timeout: 8000 }).toMatchObject({
+            reason: { kind: 'completed' },
+            reply: expected.idle.reply,
+          });
+          expect(
+            await fixture.owner.readNativeRootWakeFor(context!, id, signal),
+          ).toEqual({ kind: 'clear' });
+          expected.idle.releaseChild();
+        }
         if (expected)
           await expect(
             waitForPromptFact(
@@ -1454,6 +1447,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await prompt('重新安装后派一个子智能体算 2+2，检查清单并汇总。', {
         value: 4,
         completion: reinstallation.result.promise,
+        idle: {
+          reply: waitingForChild,
+          releaseChild: () => reinstallation.finishChild.resolve(),
+        },
       });
       expect(children.size).toBe(3);
       expect(registrationGrants).toEqual([initial, initial, reinstalled]);

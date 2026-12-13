@@ -19,8 +19,9 @@ import {
   SessionId,
 } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
+import * as NativeSkillTool from '@deepseek-ai/dsh-tool-skill';
 import { GoalId } from '@deepseek-ai/dsh-goal';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import {
   needsLiveSkillProof,
   projectSkillHistory,
@@ -337,56 +338,100 @@ it('checks catalog disclosures and standalone resources without discarding nativ
     ],
     source: {
       entries: [{ name: 'native-local', description: 'local instructions' }],
+      allriceCatalogRevisions: [null],
     },
   });
 
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
   session.append('turn/start', { turn: 2 });
-  const goal = createUserMessage({
-    source: {
-      kind: 'goal',
-      goalId: GoalId('fixture-goal'),
-      revision: 1,
-      round: 1,
-    },
-    content: [{ type: 'text', text: 'Execute the admitted Goal.' }],
-  });
   const schedule = createUserMessage({
     source: { kind: 'schedule' } as unknown as Parameters<
       typeof createUserMessage
     >[0]['source'],
-    content: [{ type: 'text', text: 'Execute the native reminder.' }],
+    content: [{ type: 'text', text: 'Run the scheduled private note.' }],
   });
-  session.append('user/message', goal, { surfaceOp: 'append' });
   session.append('user/message', schedule, { surfaceOp: 'append' });
+  session.append('step/start', { turn: 2, step: 1 });
   const ctx = new Context();
   const agent = { id: session.id, session } as unknown as Agent;
   ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
-  let automated = false;
   const guard = installSkillLoadGuard(
     ctx,
     renderSkillContent,
-    undefined,
-    (id) => automated && id === session.id,
+    (current, proof) => appendPluginRecord(current, skillHistoryRecord, proof),
   );
-  const automationRequest = {
+  const scheduledRequest = {
     ...request,
     sessionId: session.id,
-    messages: [...request.messages, goal, schedule],
+    messages: [...request.messages, schedule],
   };
+  const signal = new AbortController().signal;
   try {
     await expect(
-      guard.prepareHistory(automationRequest, new AbortController().signal),
+      guard.prepareHistory(scheduledRequest, signal),
     ).rejects.toThrow('暂时无法核对技能授权');
-    automated = true;
     const prepared = await guard.prepareHistory(
-      automationRequest,
-      new AbortController().signal,
+      scheduledRequest,
+      signal,
+      async () => ({ messages: new Set([schedule]), independentOfHuman: true }),
     );
     expect(prepared).not.toHaveProperty('fence');
     expect(prepared.request.messages).toEqual([
       ...revoked.request.messages,
-      goal,
       schedule,
+    ]);
+    const answer = createAssistantMessage({
+      source: model,
+      content: [{ type: 'text', text: 'The private note is complete.' }],
+    });
+    session.append(
+      'assistant/message',
+      { message: answer, turn: 2, step: 1, stream: [] },
+      { surfaceOp: 'append' },
+    );
+    session.append('step/end', { turn: 2, step: 1 });
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 3 });
+    const ordinary = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'Start a new request.' }],
+    });
+    session.append('user/message', ordinary, { surfaceOp: 'append' });
+    expect(
+      projectSkillHistory(
+        {
+          ...scheduledRequest,
+          messages: [...scheduledRequest.messages, answer, ordinary],
+        },
+        history(),
+        new Set(),
+        undefined,
+      ).request.messages,
+    ).toEqual([...revoked.request.messages, ordinary]);
+    session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 4 });
+    const goal = createUserMessage({
+      source: {
+        kind: 'goal',
+        goalId: GoalId('fixture-goal'),
+        revision: 1,
+        round: 1,
+      },
+      content: [{ type: 'text', text: 'Execute the admitted Goal.' }],
+    });
+    session.append('user/message', goal, { surfaceOp: 'append' });
+    const goalPrepared = await guard.prepareHistory(
+      {
+        ...scheduledRequest,
+        messages: [...scheduledRequest.messages, answer, ordinary, goal],
+      },
+      signal,
+      async () => ({ messages: new Set([goal]), independentOfHuman: true }),
+    );
+    expect(goalPrepared.request.messages).toEqual([
+      ...revoked.request.messages,
+      ordinary,
+      goal,
     ]);
   } finally {
     await ctx.fiber.dispose();
@@ -531,6 +576,141 @@ it('keeps the live source for an admitted steer and fails closed when its origin
     await expect(principal.readCurrent(agent, abort.signal)).rejects.toThrow(
       '暂时无法核对技能授权',
     );
+  } finally {
+    abort.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
+it('aborts the request if the native digest reuses a visible catalog and a later Skill body is rediscovered', async () => {
+  const ctx = new Context();
+  const session = Session.create(SessionId('native-catalog-observation'));
+  const agent = { id: session.id, session } as unknown as Agent;
+  const abort = new AbortController();
+  const scopeId = 'catalog-race-scope';
+  const oldRevision = 'sha256:' + '1'.repeat(64);
+  const newRevision = 'sha256:' + '2'.repeat(64);
+  const names = ['catalog-first', 'catalog-second'];
+  let secondRevision = oldRevision;
+  let invalidate = () => {};
+  const bodyReads: [string, string][] = [];
+  const skills = new PrincipalSkillClient(
+    scopeId,
+    abort.signal,
+    (frame) => {
+      if (frame.type !== 'skill-read') return;
+      const { read } = frame;
+      if (read.kind === 'list') {
+        skills.receive({
+          type: 'skill-result',
+          id: frame.id,
+          result: {
+            kind: 'catalog',
+            entries: names.map((name) => ({
+              name,
+              description: 'Stable description for ' + name,
+              revision: name === names[0] ? oldRevision : secondRevision,
+              modelInvocable: true,
+              userInvocable: true,
+            })),
+          },
+        });
+      } else {
+        bodyReads.push([read.name, read.revision]);
+        skills.receive({
+          type: 'skill-result',
+          id: frame.id,
+          result: { kind: 'body', content: 'Instructions for ' + read.name },
+        });
+        if (read.name === names[0]) {
+          secondRevision = newRevision;
+          skills.receive({ type: 'skills-changed' });
+        }
+      }
+    },
+    () => invalidate(),
+  );
+  const identity = {
+    organizationId: 'catalog-org',
+    workspaceId: 'catalog-workspace',
+    personId: 'catalog-owner',
+    employeeInstanceId: 'catalog-instance',
+    employeeRevision: 1,
+    employeeVersionId: 'catalog-version',
+    threadId: 'catalog-thread',
+  };
+  const issue = {
+    access: 'execute' as const,
+    identity,
+    root: {
+      nativeSessionId: session.id,
+      rootBindingRef: 'catalog-binding',
+      rootOriginDigest: 'catalog-origin',
+    },
+    scopeId,
+  };
+  const step = (text: string, step: number) => {
+    const message = createUserMessage({
+      source: {
+        kind: 'user',
+        rpcId: 'catalog-request',
+        principal: { kind: 'allrice-d-entry', identity, scopeId },
+      },
+      content: [{ type: 'text', text }],
+    });
+    return ctx.waterfall(
+      'agent/pre-step',
+      { agent, messages: [message], turn: 1, step, signal: abort.signal },
+      async () => ({ kind: 'enter' as const, messages: [message] }),
+    );
+  };
+  try {
+    await ctx.plugin(SkillRegistry);
+    const tools = new Map<string, unknown>();
+    ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
+    ctx.provide('tools', {
+      register: (tool: { name: string }) => tools.set(tool.name, tool),
+      get: (name: string) => tools.get(name),
+    } as unknown as Context['tools']);
+    ctx.provide('workingDirectory', {
+      ensure: async () => process.cwd(),
+    } as unknown as Context['workingDirectory']);
+    await ctx.plugin(NativeSkillTool, {});
+    const principal = installPrincipalSkillProvider(
+      ctx,
+      new Map([[scopeId, { issue, active: true, abort, skills }]]),
+    );
+    invalidate = principal.invalidate;
+    await ctx.inject(['skills', 'agents', 'tools'], () => {});
+    session.append('turn/start', { turn: 1 });
+    const initial = await step('Read the available Skills.', 1);
+    if (initial.kind !== 'enter') throw Error('Native pre-step was rejected');
+    const catalog = initial.messages.find(
+      ({ source }) => source.kind === 'skill-catalog',
+    );
+    expect(catalog?.source).toMatchObject({
+      entries: names.map((name) => ({
+        name,
+        description: 'Stable description for ' + name,
+      })),
+      allriceCatalogRevisions: [oldRevision, oldRevision],
+    });
+    for (const message of initial.messages)
+      session.append('user/message', message, { surfaceOp: 'append' });
+    const unchanged = await step('Keep the visible catalog.', 2);
+    if (unchanged.kind !== 'enter') throw Error('Native pre-step was rejected');
+    expect(unchanged.messages.map(({ source }) => source.kind)).toEqual([
+      'user',
+    ]);
+    const dispatch = vi.fn();
+    await expect(
+      step('/catalog-first /catalog-second', 3).then(dispatch),
+    ).rejects.toThrow('暂时无法核对技能授权');
+    expect(bodyReads).toEqual([
+      [names[0], oldRevision],
+      [names[1], newRevision],
+    ]);
+    expect(dispatch).not.toHaveBeenCalled();
   } finally {
     abort.abort();
     await ctx.fiber.dispose();

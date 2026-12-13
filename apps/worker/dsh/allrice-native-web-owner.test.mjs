@@ -39,6 +39,7 @@ import {
   observeOriginalRequest,
   observePromptOrigins,
   readPromptOrigins,
+  readSkillInputAdmission,
   withNativeToolEvidence,
   withNativeMemoryToolPublication,
 } from './allrice-native-web-owner.mjs';
@@ -329,6 +330,83 @@ it('uses the native title source sequence after a later turn has started', () =>
     inherited: [],
   });
 });
+
+it.each(['schedule', 'subagent-settled'])(
+  'binds a %s Skill history exception to the adopted message and bytes',
+  async (kind) => {
+    const source =
+      kind === 'schedule'
+        ? { kind }
+        : { kind, form: 'notice', senderSessionId: 'child' };
+    const content = [
+      {
+        type: 'text',
+        text:
+          kind === 'schedule'
+            ? 'Schedule\nreminder\nreminders_json: [{"schedule_id":"schedule-native"}]'
+            : 'The child has completed its assigned task.',
+      },
+    ];
+    const current = { role: 'user', id: 'current-input', source, content };
+    const previous = { ...current, id: 'previous-input' };
+    const changed = {
+      ...current,
+      content: [{ type: 'text', text: 'Changed payload.' }],
+    };
+    const events = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'user/message', data: previous },
+      { type: 'turn/end', data: { turn: 1 } },
+      { type: 'turn/start', data: { turn: 2 } },
+      { type: 'user/message', data: current },
+    ].map((event, seq) => ({ ...event, seq }));
+    const session = {
+      ...promptRoot,
+      seq: events.length,
+      snapshotEvents: () => events,
+    };
+    const scope = {
+      sessionQuery: {
+        observeSession: async () => ({
+          source: 'live',
+          header: { id: session.id },
+          cursor: events.length - 1,
+          events,
+          inheritedEventCount: 0,
+          [Symbol.dispose]() {},
+        }),
+      },
+    };
+    const occurrence = nativePromptOccurrence(
+      promptRoot,
+      userPrompt('original'),
+      1,
+    );
+    let epoch = 'live-subagent-epoch';
+    const delegations = {
+      root: () => session,
+      turn: () => 2,
+      toolTurn: () => (kind === 'schedule' ? 'schedule' : 'other'),
+      claimed: (_session, message, turn) =>
+        message === current && turn === 2 ? { prompts: [occurrence] } : null,
+      isTeamRelay: () => false,
+      claimedSubagentEpoch: () => epoch,
+    };
+    const request = { messages: [previous, current, changed] };
+    const signal = new AbortController().signal;
+    const read = (input = request) =>
+      readSkillInputAdmission(scope, session, input, delegations, signal);
+    expect(await read()).toEqual({
+      messages: new Set([current]),
+      independentOfHuman: true,
+    });
+    expect(await read({ messages: [previous, changed] })).toBeUndefined();
+    if (kind === 'subagent-settled') {
+      epoch = undefined;
+      expect(await read()).toBeUndefined();
+    }
+  },
+);
 
 function fixture(claimed = () => true) {
   const callbacks = new Map();

@@ -410,6 +410,12 @@ export function installPrincipalSkillProvider(
           async () => {
             const decision = await next();
             if (decision.kind === 'reject') return decision;
+            const claim = current.getStore();
+            const requireUnchangedObservation = () => {
+              if (claim?.firstCatalogChange?.aborted)
+                throw Error('暂时无法核对技能授权，请稍后继续对话。');
+            };
+            requireUnchangedObservation();
             const fresh = decision.messages.find((message) =>
               nativeCatalog(message.source),
             );
@@ -427,7 +433,6 @@ export function installPrincipalSkillProvider(
               fresh ??
               (previous?.type === 'user/message' ? previous.data : undefined);
             const catalog = original && nativeCatalog(original.source);
-            const claim = current.getStore();
             const observed = claim?.catalog;
             let replacement: typeof original;
             if (catalog && original && catalog.entries.length && observed) {
@@ -436,6 +441,7 @@ export function installPrincipalSkillProvider(
                 scope: agent,
                 signal,
               });
+              requireUnchangedObservation();
               const winners = new Map(
                 view.skills
                   .filter(isModelInvocable)
@@ -458,7 +464,6 @@ export function installPrincipalSkillProvider(
               const verified =
                 view.complete &&
                 claim?.catalog === observed &&
-                !claim.firstCatalogChange?.aborted &&
                 !observed.changed.aborted &&
                 catalog.entries.length === winners.size &&
                 new Set(catalog.entries.map(({ name }) => name)).size ===

@@ -395,6 +395,7 @@ export function readPromptOrigins(
   let unclassified = false;
   let onlyTeamRelays = true;
   const subagentEpochs = new Set();
+  const relayMessageIds = [];
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
@@ -446,8 +447,16 @@ export function readPromptOrigins(
     }
     const claims = readDelegated(event, turn);
     if (!claims?.length) return null;
-    onlyTeamRelays &&= isTeamRelay(event, turn);
-    subagentEpochs.add(readSubagentEpoch(event, turn));
+    const teamRelay = isTeamRelay(event, turn);
+    const subagentEpoch = readSubagentEpoch(event, turn);
+    onlyTeamRelays &&= teamRelay;
+    subagentEpochs.add(subagentEpoch);
+    if (
+      (teamRelay || subagentEpoch) &&
+      (source.kind === 'agent-message' || source.kind === 'subagent-settled') &&
+      typeof event.data.id === 'string'
+    )
+      relayMessageIds.push(event.data.id);
     if (!prompts.size) delegated = true;
     for (const occurrence of claims) {
       collectPrompt(inherited, occurrence);
@@ -469,6 +478,7 @@ export function readPromptOrigins(
       }),
     ...(scheduled.length > 0 && { scheduled }),
     ...(goal && { goal }),
+    ...(relayMessageIds.length && { relayMessageIds }),
   };
 }
 
@@ -579,6 +589,72 @@ export async function observePromptOrigins(
   } finally {
     observed[Symbol.dispose]();
   }
+}
+
+export async function readSkillInputAdmission(
+  scope,
+  session,
+  request,
+  delegations,
+  signal,
+  canCompactBeforeStep,
+) {
+  if (
+    !session ||
+    !isNativeOrdinaryRoot(session.header) ||
+    request.purpose === 'session-title' ||
+    delegations.toolTurn(session.id) === 'human'
+  )
+    return;
+  const turn = delegations.turn(session);
+  const cursor = session.seq - 1;
+  const origin = await observePromptOrigins(
+    scope,
+    session,
+    cursor,
+    turn,
+    request.purpose ?? 'assistant',
+    delegations,
+    signal,
+    canCompactBeforeStep,
+  );
+  if (!origin || delegations.turn(session) !== turn) return;
+  const inheritedRelay =
+    origin.delegated &&
+    origin.prompts.length === origin.inherited.length &&
+    (origin.teamRelay || !!origin.subagentGrantEpoch);
+  if (!origin.goal && !origin.scheduled && !inheritedRelay) return;
+  const ids = new Set([
+    ...(origin.goal ? [origin.goal.messageId] : []),
+    ...(origin.scheduled ?? []).map(({ messageId }) => messageId),
+    ...(inheritedRelay ? (origin.relayMessageIds ?? []) : []),
+  ]);
+  const inputs = new Map(
+    session
+      .snapshotEvents()
+      .slice(0, cursor + 1)
+      .flatMap(({ type, data }) =>
+        type === 'user/message' && ids.has(data.id) ? [[data.id, data]] : [],
+      ),
+  );
+  const admitted = new Set();
+  for (const message of request.messages) {
+    if (message.role !== 'user') continue;
+    const input = inputs.get(message.id);
+    if (
+      input &&
+      isDeepStrictEqual(input.source, message.source) &&
+      isDeepStrictEqual(input.content, message.content)
+    )
+      admitted.add(message);
+  }
+  // Native pre-step compaction can precede the user/message event. It has the
+  // turn claim but no independent message bytes to retain in its request.
+  if (admitted.size || request.purpose === 'compaction')
+    return {
+      messages: admitted,
+      independentOfHuman: inheritedRelay || origin.prompts.length === 0,
+    };
 }
 
 // Version 1 covers ordered, exact text blocks only. No content or tool
@@ -4386,7 +4462,19 @@ export function applyNativeWebOwner(
                   ...(retained && { historicalModels: retained }),
                   lifetime: signal,
                   resolveCallReference,
-                  prepareSkillHistory: account?.prepareSkillHistory,
+                  prepareSkillHistory:
+                    account?.prepareSkillHistory &&
+                    ((request, active) =>
+                      account.prepareSkillHistory(request, active, () =>
+                        readSkillInputAdmission(
+                          scope,
+                          currentSession(request.sessionId),
+                          request,
+                          delegations,
+                          active,
+                          promptFacts.canCompactBeforeStep,
+                        ),
+                      )),
                   observeSkillLoadContext: account?.observeSkillLoadContext,
                   ...(modelAdapter.managedStream &&
                   account?.takeManagedTurnReceipt

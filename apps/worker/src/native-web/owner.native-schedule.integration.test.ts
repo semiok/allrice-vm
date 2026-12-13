@@ -17,7 +17,7 @@ import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   closeServer,
@@ -34,6 +34,7 @@ import {
 } from './account-employee-tool-guard.js';
 import type { AccountScheduleWrite } from './account-host/wire.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import * as SkillSource from './skill-source.js';
 import {
   deferredPromptFact,
   waitForPromptFact,
@@ -437,7 +438,12 @@ it.skipIf(!cli)(
 it.skipIf(!cli).each([
   { fixtureMemory: false, realDelivery: false, coldDelivery: false },
   { fixtureMemory: true, realDelivery: false, coldDelivery: false },
-  { fixtureMemory: false, realDelivery: true, coldDelivery: false },
+  {
+    fixtureMemory: false,
+    realDelivery: true,
+    coldDelivery: false,
+    skillHistoryReplay: true,
+  },
   { fixtureMemory: false, realDelivery: true, coldDelivery: true },
   {
     fixtureMemory: false,
@@ -452,7 +458,7 @@ it.skipIf(!cli).each([
     denyScheduledModel: true,
   },
 ])(
-  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery, denyModel=$denyScheduledModel, revokeConfirmation=$revokeConfirmation)',
+  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery, denyModel=$denyScheduledModel, revokeConfirmation=$revokeConfirmation, skillHistory=$skillHistoryReplay)',
   { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'], timeout: 30000 },
   async ({
     fixtureMemory,
@@ -460,6 +466,7 @@ it.skipIf(!cli).each([
     coldDelivery,
     denyScheduledModel,
     revokeConfirmation,
+    skillHistoryReplay,
   }) => {
     type RequestKind = 'title' | 'ordinary' | 'reminder';
     const references = new Map<string, RequestKind>();
@@ -467,6 +474,7 @@ it.skipIf(!cli).each([
       title: deferredPromptFact<void>(),
       reminder: deferredPromptFact<void>(),
     };
+    const replayWire = deferredPromptFact<void>();
     const wireFailure = deferredPromptFact<never>();
     void wireFailure.promise.catch(() => {});
     const checkWire = <T>(fact: Promise<T>) =>
@@ -530,7 +538,45 @@ it.skipIf(!cli).each([
       original: Omit<NativeToolObservation['human'], 'kind'>;
     }>();
     const title = 'Synthetic reminder for the Host wake reader';
-    const prompt = 'Acknowledge this synthetic reminder without using tools.';
+    const skillMarker = 'Private reminder catalog sample ' + randomUUID();
+    const skillName = 'private-reminder';
+    const skillRevision = 'sha256:' + '4'.repeat(64);
+    let skillEnabled = true;
+    let replaying = false;
+    const prompt = skillHistoryReplay
+      ? 'Run the reminder described as ' + skillMarker
+      : 'Acknowledge this synthetic reminder without using tools.';
+    if (skillHistoryReplay) {
+      const source = vi
+        .spyOn(SkillSource, 'nativeWebSkillSource')
+        .mockReturnValue({
+          async read(request) {
+            if (request.kind !== 'list') return { kind: 'unavailable' };
+            return {
+              kind: 'catalog',
+              fence: 'sha256:' + '5'.repeat(64),
+              entries: skillEnabled
+                ? [
+                    {
+                      name: skillName,
+                      description: skillMarker,
+                      revision: skillRevision,
+                      modelInvocable: true,
+                      userInvocable: true,
+                    },
+                  ]
+                : [],
+            };
+          },
+          watch: async () => ({
+            close: () => true,
+            throughCommit: async () => {},
+          }),
+        });
+      cleanup.push(async () => {
+        source.mockRestore();
+      });
+    }
     const server = createServer((request, response) => {
       if (request.url === '/v1/stream') streamRequests++;
       void (async () => {
@@ -662,6 +708,21 @@ it.skipIf(!cli).each([
         references.delete(reference);
         const body = Buffer.concat(chunks);
         const payload = wireArguments.parse(JSON.parse(body.toString('utf8')));
+        if (skillHistoryReplay) {
+          const messages = JSON.stringify(payload.messages);
+          if (kind === 'ordinary' && ordinaryStreams === 0) {
+            expect(messages).toContain(skillName);
+            expect(messages).toContain(skillMarker);
+          } else if (kind === 'reminder') {
+            expect(messages).toContain(prompt);
+            expect(messages).not.toContain(skillName);
+          } else if (kind === 'ordinary' && replaying) {
+            expect(messages).toContain('Start an unrelated request.');
+            expect(messages).not.toContain(skillMarker);
+            expect(messages).not.toContain(skillName);
+            replayWire.resolve();
+          }
+        }
         if (kind === 'ordinary' && ordinaryStreams === 0)
           firstBodyDigest = createHash('sha256').update(body).digest('hex');
         if (kind === 'ordinary' && ordinaryStreams === 1 && !fixtureMemory) {
@@ -788,6 +849,10 @@ it.skipIf(!cli).each([
         cleanup,
         undefined,
         {
+          ...(skillHistoryReplay && {
+            accountHost: true,
+            nativeMemoryEnabled: true,
+          }),
           nativeToolEvidenceProbe: `
           import { writeFile } from 'node:fs/promises';
           import { withNativeToolEvidence, withNativeMemoryToolPublication } from './owner.mjs';
@@ -982,11 +1047,12 @@ it.skipIf(!cli).each([
     }
 
     const executionId = randomUUID();
+    const threadId = randomUUID();
     const execution = owner.acquirePrincipal(
       {
         scopeId: executionId,
         access: 'execute',
-        identity: { ...identity, threadId: randomUUID() },
+        identity: { ...identity, threadId },
         root: {
           nativeSessionId: sessionId,
           rootOriginDigest: 'manual-test-native-create-only',
@@ -1326,6 +1392,62 @@ it.skipIf(!cli).each([
         expect(streamRequests).toBe(streamsBeforeDelivery);
       } else {
         await checkWire(wires.reminder.promise);
+      }
+      if (skillHistoryReplay) {
+        const address = {
+          kind: 'session' as const,
+          sessionId: SessionId(sessionId),
+        };
+        expect(
+          await owner.waitNativeTurnEnd(context, address, turn, signal),
+        ).toMatchObject({ reason: 'completed' });
+        skillEnabled = false;
+        scheduledArmed = false;
+        replaying = true;
+        const scopeId = randomUUID();
+        const followUp = owner.acquirePrincipal(
+          {
+            scopeId,
+            access: 'execute',
+            identity: { ...identity, threadId },
+            root: {
+              nativeSessionId: sessionId,
+              rootOriginDigest: 'manual-test-native-create-only',
+              rootBindingRef: 'manual-test-no-sql-permit',
+            },
+          },
+          signal,
+          context,
+        );
+        cleanup.push(() => followUp.close());
+        const followScope = await followUp.run(signal);
+        await expect(
+          followScope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId,
+              args: Native.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId,
+                    requestId: randomUUID(),
+                    content: [
+                      { type: 'text', text: 'Start an unrelated request.' },
+                    ],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            signal,
+          ),
+        ).resolves.toMatchObject({ value: { accepted: true } });
+        await checkWire(replayWire.promise);
+        expect(
+          await owner.waitNativeTurnEnd(context, address, turn + 1, signal),
+        ).toMatchObject({ reason: 'completed' });
+        await followUp.close();
       }
       if (coldDelivery) return;
       expect(await hostCatalog()).toMatchObject([

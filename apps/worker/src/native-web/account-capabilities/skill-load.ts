@@ -45,7 +45,6 @@ export function installSkillLoadGuard(
   ctx: Context,
   render: typeof renderSkillContent,
   appendHistory?: AppendSkillHistory,
-  isAutomatedTurn?: (id: SessionId) => boolean,
 ) {
   const turns = new WeakMap<Agent['session'], TurnContext>();
   const requests = new WeakMap<AbortSignal, GenerateOptions>();
@@ -147,7 +146,17 @@ export function installSkillLoadGuard(
       if (signal && request.sessionId && !request.purpose)
         requests.set(signal, request);
     },
-    async prepareHistory(request: GenerateOptions, signal: AbortSignal) {
+    async prepareHistory(
+      request: GenerateOptions,
+      signal: AbortSignal,
+      readAdmittedInputs?: () => Promise<
+        | {
+            messages: ReadonlySet<GenerateOptions['messages'][number]>;
+            independentOfHuman: boolean;
+          }
+        | undefined
+      >,
+    ) {
       const id = request.sessionId as SessionId | undefined;
       if (!id) return { request };
       const agent = ctx.get('agents')?.get(id);
@@ -162,14 +171,18 @@ export function installSkillLoadGuard(
       const needsProof =
         request.purpose !== 'session-title' &&
         needsLiveSkillProof(request, history);
+      const admittedInputs =
+        request.purpose !== 'session-title' &&
+        (needsProof || history.inherited.size > 0)
+          ? await readAdmittedInputs?.()
+          : undefined;
       const live =
-        needsProof && agent
+        needsProof && agent && !admittedInputs?.independentOfHuman
           ? await principal?.readCurrent(agent, signal)
           : undefined;
-      // The Host separately authorizes its native Goal and Schedule inputs.
-      // Only those proven automated turns may proceed without a human Skill
-      // scope, using the new native input and no protected Skill history.
-      if (needsProof && !live && !isAutomatedTurn?.(id))
+      // The Owner proves the current native input. The Host reauthorizes its
+      // receipt or inherited grant before the request can reach the provider.
+      if (needsProof && !live && !admittedInputs?.independentOfHuman)
         throw Error('暂时无法核对技能授权，请稍后继续对话。');
       signal.throwIfAborted();
       for (const entry of live?.entries ?? []) {
@@ -185,6 +198,7 @@ export function installSkillLoadGuard(
         session && appendHistory
           ? (proof) => appendHistory(session, proof)
           : undefined,
+        admittedInputs?.messages,
       );
       const usesMaterialPack = live?.entries.some(
         (entry) =>
