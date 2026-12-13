@@ -1139,6 +1139,14 @@ it.skipIf(!cli).each([
     }
     if (fixtureMemory) {
       expect(ordinaryStreams).toBe(5);
+      expect(
+        publishedMemoryCalls,
+        'the same-step schedule write must not publish memory',
+      ).not.toContain(mixedMemoryCallId);
+      expect(
+        publishedMemoryCalls,
+        'the later write must not borrow the previous input',
+      ).not.toContain(afterScheduleCallId);
       expect(publishedMemoryCalls).toEqual([memoryCallId, steeredMemoryCallId]);
       expect(await readFile(memoryMarker(), 'utf8')).toBe(
         'committed-private-fixture-call',
