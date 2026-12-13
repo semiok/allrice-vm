@@ -45,6 +45,7 @@ export function installSkillLoadGuard(
   ctx: Context,
   render: typeof renderSkillContent,
   appendHistory?: AppendSkillHistory,
+  isAutomatedTurn?: (id: SessionId) => boolean,
 ) {
   const turns = new WeakMap<Agent['session'], TurnContext>();
   const requests = new WeakMap<AbortSignal, GenerateOptions>();
@@ -161,12 +162,15 @@ export function installSkillLoadGuard(
       const needsProof =
         request.purpose !== 'session-title' &&
         needsLiveSkillProof(request, history);
-      if (needsProof && (!agent || !principal))
-        throw Error('暂时无法核对技能授权，请稍后继续对话。');
       const live =
         needsProof && agent
           ? await principal?.readCurrent(agent, signal)
           : undefined;
+      // The Host separately authorizes its native Goal and Schedule inputs.
+      // Only those proven automated turns may proceed without a human Skill
+      // scope, using the new native input and no protected Skill history.
+      if (needsProof && !live && !isAutomatedTurn?.(id))
+        throw Error('暂时无法核对技能授权，请稍后继续对话。');
       signal.throwIfAborted();
       for (const entry of live?.entries ?? []) {
         if (entry.modelInvocable)

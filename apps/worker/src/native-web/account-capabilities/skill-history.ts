@@ -369,14 +369,17 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       case 'user/message': {
         const message = event.data;
         const source = message.source;
+        // The native Schedule package's public declaration omits its input source.
+        if ((source.kind as string) === 'schedule') break;
         switch (source.kind) {
           case 'skill-catalog': {
             const catalog = catalogOf(message);
-            if (catalog)
-              attach(
-                message.id,
-                catalog.pins.filter((source) => source !== null),
-              );
+            attach(
+              message.id,
+              catalog?.pins.filter((source) => source !== null) ?? [
+                unknownSource,
+              ],
+            );
             break;
           }
           case 'skill-invocation': {
@@ -399,6 +402,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             break;
           }
           case 'user':
+          case 'goal':
             break;
           case 'user-question-reply':
             // The answer packet also contains the model's original questions.
@@ -428,6 +432,7 @@ function messageSources(
   if (recorded) return recorded;
   const source =
     message.role === 'user' && 'source' in message ? message.source : undefined;
+  if (source?.kind === 'skill-catalog') return [unknownSource];
   if (source?.kind === 'user-question-reply')
     return history.questions.get(source.callId) ?? [...history.inherited];
   if (

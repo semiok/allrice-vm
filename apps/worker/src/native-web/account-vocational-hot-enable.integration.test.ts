@@ -872,6 +872,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } finally {
                 await grant(true);
               }
+              expect(admission?.skillHistoryFence).toMatch(
+                /^sha256:[a-f0-9]{64}$/u,
+              );
+              // The provider already received the lead's input. A sibling's
+              // skill settings now change while both delivery guards run.
+              await change('disable', colleague.id);
               const text = await turn.reply?.(projected.messages);
               if (!text) throw Error('Missing team summary');
               response.writeHead(200, {
@@ -2446,7 +2452,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         releaseScores.resolve();
         await runtime.close();
       }
-      await change('disable', colleague.id);
       expect(
         await teamControl(undefined, receiver.root.nativeSessionId),
       ).toMatchObject({ enabled: true, revision: 1 });
@@ -2871,6 +2876,34 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         nextOffset: 16_384,
         resourcePin: expect.stringMatching(/^sha256:/),
       });
+      const resourceCatalog = (messages: unknown) =>
+        z
+          .array(z.object({ source: z.unknown() }))
+          .parse(messages)
+          .flatMap(({ source }) => {
+            const catalog = z
+              .object({
+                kind: z.literal('skill-catalog'),
+                entries: z.array(
+                  z.object({ name: z.string(), description: z.string() }),
+                ),
+                allriceCatalogRevisions: z.array(z.string().nullable()),
+              })
+              .safeParse(source);
+            if (!catalog.success) return [];
+            const index = catalog.data.entries.findIndex(
+              (entry) => entry.name === name,
+            );
+            return index < 0
+              ? []
+              : [
+                  {
+                    description: catalog.data.entries[index]!.description,
+                    revision: catalog.data.allriceCatalogRevisions[index],
+                  },
+                ];
+          });
+      let previousResourcePin: string | null | undefined;
       const resourceKept = vi.fn((messages: unknown) => {
         expect(messages).toContainEqual(
           expect.objectContaining({
@@ -2878,6 +2911,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             toolCallId: resource.callId,
           }),
         );
+        const catalog = resourceCatalog(messages);
+        expect(catalog).toEqual(
+          expect.arrayContaining([
+            {
+              description: '核对周报关键数字。',
+              revision: expect.stringMatching(/^sha256:/u),
+            },
+          ]),
+        );
+        previousResourcePin = catalog.at(-1)?.revision;
         return '继续使用已授权的同版本资源。';
       });
       await prompt(false, false, undefined, { reply: resourceKept });
@@ -2905,6 +2948,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             role: 'tool',
             toolCallId: resource.callId,
           }),
+        );
+        const catalog = resourceCatalog(messages);
+        expect(catalog).toEqual(
+          expect.arrayContaining([
+            {
+              description: '核对周报关键数字。',
+              revision: expect.stringMatching(/^sha256:/u),
+            },
+          ]),
+        );
+        expect(catalog.map(({ revision }) => revision)).not.toContain(
+          previousResourcePin,
         );
         return '重新核对当前版本。';
       });

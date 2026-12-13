@@ -3,9 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import {
   BUNDLED_SKILL_RANK,
+  escapeText,
   isModelInvocable,
   type SkillProviderControl,
 } from '@deepseek-ai/dsh-skill';
@@ -158,8 +160,35 @@ function nativeCatalog(source: unknown) {
   )
     return {
       entries: entry.entries,
-      stamped: Array.isArray(entry.allriceCatalogRevisions),
+      revisions: Array.isArray(entry.allriceCatalogRevisions)
+        ? entry.allriceCatalogRevisions
+        : undefined,
     };
+}
+
+function catalogDescription(description: string) {
+  // rc.2 model catalog description normalization in the sealed preset.
+  const text = description.replaceAll(/\s+/gu, ' ').trim();
+  return text.length <= 500 ? text : text.slice(0, 497) + '...';
+}
+
+function matchesCatalogBody(
+  message: Extract<SessionEvent, { type: 'user/message' }>['data'],
+  entries: readonly { name: string; description: string }[],
+) {
+  const [body] = message.content;
+  if (message.content.length !== 1 || body?.type !== 'text') return false;
+  const lines = body.text.split('\n');
+  const start = lines.indexOf('<available_skills>') + 1;
+  const end = lines.indexOf('</available_skills>', start);
+  return (
+    start > 0 &&
+    end === start + entries.length &&
+    entries.every(
+      ({ name, description }, index) =>
+        lines[start + index] === '- `' + name + '`: ' + escapeText(description),
+    )
+  );
 }
 
 /** Preserve the initiating native peer across a queued turn. Never borrow a
@@ -174,6 +203,7 @@ export function installPrincipalSkillProvider(
         signal: AbortSignal;
         page: boolean;
         loads: Map<string, LoadedSkill>;
+        firstCatalogChange?: AbortSignal;
         catalog?: {
           entries: readonly PrincipalSkillSummary[];
           changed: AbortSignal;
@@ -251,8 +281,10 @@ export function installPrincipalSkillProvider(
             const claim = current.getStore();
             const changed = claim?.scope.skills.revisionSignal();
             const result = await read({ kind: 'list' }, signal);
-            if (claim && changed && result?.kind === 'catalog')
+            if (claim && changed && result?.kind === 'catalog') {
+              claim.firstCatalogChange ??= changed;
               claim.catalog = { entries: result.entries, changed, cwd };
+            }
             // The native model catalog updates only for a complete observation.
             // A successful Worker reply is complete within this discovery turn.
             return {
@@ -378,97 +410,88 @@ export function installPrincipalSkillProvider(
           async () => {
             const decision = await next();
             if (decision.kind === 'reject') return decision;
-            const catalogInput = decision.messages.some(
-              (message) => nativeCatalog(message.source)?.entries.length,
+            const fresh = decision.messages.find((message) =>
+              nativeCatalog(message.source),
             );
-            const snapshots = catalogInput
-              ? []
-              : agent.session.snapshotEvents();
-            const last = catalogInput
+            const events = fresh ? [] : agent.session.snapshotEvents();
+            const previous = fresh
               ? undefined
               : agent.session.surface.nodes
-                  .map((seq) => snapshots[seq])
+                  .map((seq) => events[seq])
                   .findLast(
                     (event) =>
                       event?.type === 'user/message' &&
                       nativeCatalog(event.data.source),
                   );
-            const legacy =
-              last?.type === 'user/message'
-                ? nativeCatalog(last.data.source)
-                : undefined;
-            const managed = current.getStore()?.catalog;
-            const view =
-              (catalogInput || (legacy && !legacy.stamped)) && managed
-                ? await target.skills.snapshot({
-                    cwd: managed.cwd,
-                    scope: agent,
-                    signal,
-                  })
-                : undefined;
-            if (
-              catalogInput &&
-              managed &&
-              (!view?.complete || managed.changed.aborted)
-            )
-              throw Error('暂时无法核对技能授权，请稍后继续对话。');
-            const winners = new Map(
-              view?.skills
-                .filter(isModelInvocable)
-                .map((skill) => [skill.name, skill]) ?? [],
-            );
-            const matched = new Map(
-              managed?.entries.map((entry) => [entry.name, entry.revision]),
-            );
-            let messages = decision.messages;
-            if (
-              last?.type === 'user/message' &&
-              legacy &&
-              !legacy.stamped &&
-              view?.complete &&
-              !managed?.changed.aborted &&
-              legacy.entries.length === winners.size &&
-              legacy.entries.every(({ name, description }) => {
-                // The native catalog normalizes whitespace and caps descriptions at 500 characters.
-                const current = winners
-                  .get(name)
-                  ?.description.replaceAll(/\s+/gu, ' ')
-                  .trim();
-                return (
-                  current !== undefined &&
-                  description ===
-                    (current.length <= 500
-                      ? current
-                      : current.slice(0, 497) + '...')
-                );
-              })
-            )
-              messages = [
-                ...messages,
-                { ...last.data, id: randomUUID() as typeof last.data.id },
-              ];
+            const original =
+              fresh ??
+              (previous?.type === 'user/message' ? previous.data : undefined);
+            const catalog = original && nativeCatalog(original.source);
+            const claim = current.getStore();
+            const observed = claim?.catalog;
+            let replacement: typeof original;
+            if (catalog && original && catalog.entries.length && observed) {
+              const view = await target.skills.snapshot({
+                cwd: observed.cwd,
+                scope: agent,
+                signal,
+              });
+              const winners = new Map(
+                view.skills
+                  .filter(isModelInvocable)
+                  .map((skill) => [skill.name, skill]),
+              );
+              const revisions = new Map(
+                observed.entries.map((entry) => [entry.name, entry.revision]),
+              );
+              const pins = catalog.entries.map(({ name, description }) => {
+                const winner = winners.get(name);
+                if (
+                  !winner ||
+                  description !== catalogDescription(winner.description)
+                )
+                  return undefined;
+                return winner.provider === source.provider
+                  ? revisions.get(name)
+                  : null;
+              });
+              const verified =
+                view.complete &&
+                claim?.catalog === observed &&
+                !claim.firstCatalogChange?.aborted &&
+                !observed.changed.aborted &&
+                catalog.entries.length === winners.size &&
+                new Set(catalog.entries.map(({ name }) => name)).size ===
+                  winners.size &&
+                pins.every((pin) => pin !== undefined) &&
+                matchesCatalogBody(original, catalog.entries);
+              if (fresh && !verified)
+                throw Error('暂时无法核对技能授权，请稍后继续对话。');
+              if (
+                verified &&
+                (fresh ||
+                  pins.some((pin, index) => pin !== catalog.revisions?.[index]))
+              ) {
+                const pinnedSource = {
+                  ...original.source,
+                  allriceCatalogRevisions: pins,
+                };
+                replacement = {
+                  ...original,
+                  id: fresh?.id ?? (randomUUID() as typeof original.id),
+                  source: pinnedSource,
+                };
+              }
+            }
+            const messages =
+              !fresh && replacement
+                ? [...decision.messages, replacement]
+                : decision.messages;
             return {
               ...decision,
               messages: messages.map((message) => {
+                if (message === fresh && replacement) return replacement;
                 const fact = message.source;
-                const catalog = nativeCatalog(fact);
-                if (catalog && view?.complete)
-                  return {
-                    ...message,
-                    source: {
-                      ...fact,
-                      allriceCatalogRevisions: catalog.entries.map(
-                        ({ name }) => {
-                          const winner = winners.get(name);
-                          if (!winner) return '';
-                          if (winner.provider !== source.provider) return null;
-                          return managed?.changed.aborted === false
-                            ? (matched.get(name) ?? '')
-                            : '';
-                        },
-                      ),
-                    },
-                  };
                 if (
                   fact.kind !== 'skill-invocation' ||
                   !('name' in fact) ||

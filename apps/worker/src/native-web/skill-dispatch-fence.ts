@@ -42,11 +42,23 @@ export async function readSkillDispatchFence(
   }
   const query = sql<{ facts: unknown }[]>`
     with settings as materialized (
-      select s.scope_type as kind,s.key,s.xmin::text revision
+      select s.scope_type as kind,s.xmin::text revision,s.value
       from allrice_settings s
       where (s.scope_type='user' and s.scope_id=${personId} and s.key=${`vocational-skill-v1:${organizationId}`})
         or (s.scope_type='system' and s.key='d_entry_account_cutover')
       order by s.scope_type,s.key ${lock ? sql`for share of s nowait` : sql``}
+    ), official as (
+      select jsonb_object_agg(skill.id,jsonb_build_array(
+        skill.state->'installationRevision',skill.state->'installed',
+        skill.state->'defaultEnabled',skill.state->'employees'->${employeeInstanceId}::text
+      )) facts
+      from settings s cross join lateral jsonb_each(
+        case when s.kind='user' then s.value else '{}'::jsonb end
+      ) as skill(id,state)
+      where s.kind='user' and (
+        skill.state->'installationRevision' is distinct from '0'::jsonb
+        or (skill.state->'employees') ? ${employeeInstanceId}
+      )
     ), pack as materialized (
       select p.pack_id,p.xmin::text revision from allrice_organization_industry_packs p
       where p.organization_id=${organizationId} and p.pack_id='allrice.materials-science'
@@ -80,7 +92,8 @@ export async function readSkillDispatchFence(
       order by b.id,p.id ${lock ? sql`for share of b,s,p nowait` : sql``}
     )
     select jsonb_build_array(
-      (select jsonb_agg(settings order by kind,key) from settings),
+      (select revision from settings where kind='system'),
+      (select facts from official),
       (select jsonb_agg(pack order by pack_id) from pack),
       (select jsonb_agg(modules order by module_id) from modules),
       (select jsonb_agg(personal order by id) from personal),
@@ -112,13 +125,18 @@ export async function matchesSkillDispatchFence(
   expected: string,
   signal: AbortSignal,
   tx: BusinessTransaction,
+  phase: 'first-write' | 'delivery' = 'first-write',
 ) {
   const materialPack = expected.endsWith(':pack');
   const actual = await readSkillDispatchFence(
     scope,
     signal,
     tx,
-    materialPack ? { materialPack: true } : {},
+    phase === 'delivery'
+      ? undefined
+      : materialPack
+        ? { materialPack: true }
+        : {},
   );
   return expected === (materialPack ? `${actual}:pack` : actual);
 }

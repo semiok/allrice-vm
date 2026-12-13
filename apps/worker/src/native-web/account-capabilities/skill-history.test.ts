@@ -1,6 +1,6 @@
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
-import SkillRegistry from '@deepseek-ai/dsh-skill';
+import SkillRegistry, { renderSkillContent } from '@deepseek-ai/dsh-skill';
 import {
   installPrincipalSkillProvider,
   PrincipalSkillClient,
@@ -19,6 +19,7 @@ import {
   SessionId,
 } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
+import { GoalId } from '@deepseek-ai/dsh-goal';
 import { expect, it } from 'vitest';
 import {
   needsLiveSkillProof,
@@ -28,6 +29,7 @@ import {
   skillHistoryRecord,
   skillHistorySource,
 } from './skill-history.js';
+import { installSkillLoadGuard } from './skill-load.js';
 
 it('preserves same-version Skill lineage through native pruning, reminders, questions and compaction', () => {
   const session = Session.create(SessionId('native-skill-history-fixture'));
@@ -225,7 +227,7 @@ it('preserves same-version Skill lineage through native pruning, reminders, ques
   ).toEqual([human]);
 });
 
-it('checks catalog disclosures and standalone resources without discarding native entries', () => {
+it('checks catalog disclosures and standalone resources without discarding native entries', async () => {
   const session = Session.create(SessionId('catalog-and-resource-fixture'));
   const model = { provider: 'fixture', model: 'local' };
   const revision = 'sha256:' + '3'.repeat(64);
@@ -337,6 +339,58 @@ it('checks catalog disclosures and standalone resources without discarding nativ
       entries: [{ name: 'native-local', description: 'local instructions' }],
     },
   });
+
+  session.append('turn/start', { turn: 2 });
+  const goal = createUserMessage({
+    source: {
+      kind: 'goal',
+      goalId: GoalId('fixture-goal'),
+      revision: 1,
+      round: 1,
+    },
+    content: [{ type: 'text', text: 'Execute the admitted Goal.' }],
+  });
+  const schedule = createUserMessage({
+    source: { kind: 'schedule' } as unknown as Parameters<
+      typeof createUserMessage
+    >[0]['source'],
+    content: [{ type: 'text', text: 'Execute the native reminder.' }],
+  });
+  session.append('user/message', goal, { surfaceOp: 'append' });
+  session.append('user/message', schedule, { surfaceOp: 'append' });
+  const ctx = new Context();
+  const agent = { id: session.id, session } as unknown as Agent;
+  ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
+  let automated = false;
+  const guard = installSkillLoadGuard(
+    ctx,
+    renderSkillContent,
+    undefined,
+    (id) => automated && id === session.id,
+  );
+  const automationRequest = {
+    ...request,
+    sessionId: session.id,
+    messages: [...request.messages, goal, schedule],
+  };
+  try {
+    await expect(
+      guard.prepareHistory(automationRequest, new AbortController().signal),
+    ).rejects.toThrow('暂时无法核对技能授权');
+    automated = true;
+    const prepared = await guard.prepareHistory(
+      automationRequest,
+      new AbortController().signal,
+    );
+    expect(prepared).not.toHaveProperty('fence');
+    expect(prepared.request.messages).toEqual([
+      ...revoked.request.messages,
+      goal,
+      schedule,
+    ]);
+  } finally {
+    await ctx.fiber.dispose();
+  }
 });
 
 it('keeps the live source for an admitted steer and fails closed when its original occurrence differs', async () => {
@@ -346,6 +400,9 @@ it('keeps the live source for an admitted steer and fails closed when its origin
   const abort = new AbortController();
   const scopeId = 'scope-original';
   const fence = 'sha256:' + '7'.repeat(64);
+  const name = 'read-current-catalog';
+  let description = '原来的目录说明';
+  let revision = 'sha256:' + '8'.repeat(64);
   const identity = {
     organizationId: 'org-id',
     workspaceId: 'workspace-id',
@@ -363,7 +420,19 @@ it('keeps the live source for an admitted steer and fails closed when its origin
         skills.receive({
           type: 'skill-result',
           id: frame.id,
-          result: { kind: 'catalog', entries: [], fence },
+          result: {
+            kind: 'catalog',
+            entries: [
+              {
+                name,
+                description,
+                revision,
+                userInvocable: true,
+                modelInvocable: true,
+              },
+            ],
+            fence,
+          },
         });
     },
     () => {},
@@ -402,7 +471,11 @@ it('keeps the live source for an admitted steer and fails closed when its origin
       new Map([[scopeId, { issue, active: true, abort, skills }]]),
     );
     await ctx.inject(['skills', 'agents', 'tools'], () => {});
-    const preStep = (input: ReturnType<typeof message>, step: number) =>
+    const preStep = (
+      input: ReturnType<typeof message>,
+      step: number,
+      enter = async () => ({ kind: 'enter' as const, messages: [input] }),
+    ) =>
       ctx.waterfall(
         'agent/pre-step',
         {
@@ -412,7 +485,7 @@ it('keeps the live source for an admitted steer and fails closed when its origin
           step,
           signal: abort.signal,
         },
-        async () => ({ kind: 'enter', messages: [input] }),
+        enter,
       );
     session.append('turn/start', { turn: 1 });
     await preStep(original, 1);
@@ -421,7 +494,40 @@ it('keeps the live source for an admitted steer and fails closed when its origin
     await expect(
       principal.readCurrent(agent, abort.signal),
     ).resolves.toMatchObject({ fence });
-    await preStep(message('wrong-steer', 'another-round'), 3);
+    const steered = message('verified-steer', original.id);
+    await expect(
+      preStep(steered, 3, async () => {
+        const lookup = { scope: agent, signal: abort.signal };
+        const before = await ctx.skills.snapshot(lookup);
+        expect(before.skills[0]?.description).toBe(description);
+        const catalog = createUserMessage({
+          source: {
+            kind: 'skill-catalog',
+            form: 'catalog',
+            entries: [{ name, description }],
+          },
+          content: [
+            {
+              type: 'text',
+              text:
+                '<available_skills>\n- `' +
+                name +
+                '`: ' +
+                description +
+                '\n</available_skills>',
+            },
+          ],
+        });
+        description = '已经替换的目录说明';
+        revision = 'sha256:' + '9'.repeat(64);
+        skills.receive({ type: 'skills-changed' });
+        principal.invalidate();
+        const rediscovered = await ctx.skills.snapshot(lookup);
+        expect(rediscovered.skills[0]?.description).toBe(description);
+        return { kind: 'enter', messages: [steered, catalog] };
+      }),
+    ).rejects.toThrow('暂时无法核对技能授权');
+    await preStep(message('wrong-steer', 'another-round'), 4);
     await expect(principal.readCurrent(agent, abort.signal)).rejects.toThrow(
       '暂时无法核对技能授权',
     );
