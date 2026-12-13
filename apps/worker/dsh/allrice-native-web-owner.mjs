@@ -578,7 +578,7 @@ const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
 const unknownMemoryCandidate = Object.freeze({
   outcome: 'unknown',
-  text: 'Memory outcome is unknown. Do not retry. Check the original operation in 员工记忆.',
+  text: 'Memory outcome is unknown. Do not retry. Check current entries in 员工记忆.',
 });
 const isUnknownMemoryResult = (result) =>
   result?.outcome !== 'result' && result?.outcome !== 'rejected';

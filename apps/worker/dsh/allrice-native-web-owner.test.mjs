@@ -1579,7 +1579,7 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
         });
         const lost = invokeNative(uncertain);
         const originalRef = randomUUID();
-        const hostUnknown = `Memory outcome is unknown. Do not retry. Check the original operation in 员工记忆 with reference ${originalRef}.`;
+        const hostUnknown = `Memory outcome is unknown. Do not retry. Check current entries in 员工记忆. Keep the original operation with reference ${originalRef}.`;
         if (staleWrite) {
           await reply(
             uncertain,
