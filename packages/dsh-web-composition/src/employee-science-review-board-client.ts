@@ -535,6 +535,8 @@ export function createScienceReviewBoardCache() {
   let currentScope: ScienceReviewBoardScopeKey | null = null;
   let scopeEpoch = 0;
   let scopeController = new AbortController();
+  // Tab state outlives ordinary data invalidation within the same grant.
+  let boardAuthority = new AbortController();
   const boardViews = new Map<
     AbortSignal | undefined,
     {
@@ -566,6 +568,8 @@ export function createScienceReviewBoardCache() {
     scopeController.abort();
     scopeController = new AbortController();
     if (!keepBoardViews) {
+      boardAuthority.abort();
+      boardAuthority = new AbortController();
       for (const view of boardViews.values()) view.detach?.();
       boardViews.clear();
     }
@@ -781,6 +785,7 @@ export function createScienceReviewBoardCache() {
     },
     getScopeKey: () => currentScope,
     getScopeSignal: () => scopeController.signal,
+    getBoardAuthority: () => boardAuthority.signal,
     peekBoardView(
       scope: ScienceReviewBoardScopeKey,
       key: string,
@@ -800,7 +805,7 @@ export function createScienceReviewBoardCache() {
       if (
         scope === currentScope &&
         !tab?.aborted &&
-        snapshot.authority === scopeController.signal
+        snapshot.authority === boardAuthority.signal
       ) {
         const previous = boardViews.get(tab);
         if (previous) {

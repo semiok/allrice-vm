@@ -2848,6 +2848,7 @@ function ScienceReviewBoardContent({
         : undefined,
     ]);
     const authority = cache.getScopeSignal();
+    const snapshotAuthority = cache.getBoardAuthority();
     void pendingList
       .then(([res, located]) => {
         if (controller.signal.aborted || authority.aborted) return;
@@ -2866,7 +2867,7 @@ function ScienceReviewBoardContent({
               ),
             ]
           : res.draftReceipts;
-        listAuthority.current = authority;
+        listAuthority.current = snapshotAuthority;
         const nextList = { ...res, draftReceipts: pending };
         if (
           warm &&

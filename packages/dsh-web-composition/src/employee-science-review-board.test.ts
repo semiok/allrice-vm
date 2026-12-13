@@ -264,7 +264,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       nextCursor: null,
     };
     const view = {
-      authority: cache.getScopeSignal(),
+      authority: cache.getBoardAuthority(),
       listData: data,
       bundles: [],
       draftReceipts: [],
@@ -292,10 +292,18 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       },
       b.signal,
     );
+    const staleRead = cache.getScopeSignal();
     cache.invalidate();
+    expect(staleRead.aborted).toBe(true);
+    cache.rememberBoardView(
+      key,
+      'delivery-a',
+      { ...view, activeVersionId: VER_2 },
+      a.signal,
+    );
     expect(
       cache.peekBoardView(key, 'delivery-a', a.signal)?.activeVersionId,
-    ).toBe(VER_1);
+    ).toBe(VER_2);
     expect(cache.peekBoardView(key, 'delivery-b', b.signal)?.compareMode).toBe(
       'side_by_side',
     );
@@ -310,6 +318,10 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
     const inFlight = cache.getScopeSignal();
     cache.evictDeniedResource(scope);
     expect(inFlight.aborted).toBe(true);
+    expect(view.authority.aborted).toBe(true);
+    expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeUndefined();
+    cache.switchScope(key);
+    cache.rememberBoardView(key, 'delivery-b', view, b.signal);
     expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeUndefined();
   });
 
