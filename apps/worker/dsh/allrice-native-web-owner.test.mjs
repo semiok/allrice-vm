@@ -392,15 +392,21 @@ it.each(['schedule', 'subagent-settled'])(
       isTeamRelay: () => false,
       claimedSubagentEpoch: () => epoch,
     };
-    const request = { messages: [previous, current, changed] };
+    const request = { messages: [previous, current] };
     const signal = new AbortController().signal;
     const read = (input = request) =>
       readSkillInputAdmission(scope, session, input, delegations, signal);
     expect(await read()).toEqual({
       messages: new Set([current]),
+      ids: new Set([current.id]),
       independentOfHuman: true,
     });
     expect(await read({ messages: [previous, changed] })).toBeUndefined();
+    expect(await read({ messages: [previous] })).toEqual({
+      messages: new Set(),
+      ids: new Set([current.id]),
+      independentOfHuman: true,
+    });
     if (kind === 'subagent-settled') {
       epoch = undefined;
       expect(await read()).toBeUndefined();

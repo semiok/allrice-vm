@@ -350,7 +350,9 @@ it('checks catalog disclosures and standalone resources without discarding nativ
     >[0]['source'],
     content: [{ type: 'text', text: 'Run the scheduled private note.' }],
   });
-  session.append('user/message', schedule, { surfaceOp: 'append' });
+  const scheduledInput = session.append('user/message', schedule, {
+    surfaceOp: 'append',
+  });
   session.append('step/start', { turn: 2, step: 1 });
   const ctx = new Context();
   const agent = { id: session.id, session } as unknown as Agent;
@@ -366,14 +368,17 @@ it('checks catalog disclosures and standalone resources without discarding nativ
     messages: [...request.messages, schedule],
   };
   const signal = new AbortController().signal;
+  const admit = async (visible = true) => ({
+    ids: new Set([schedule.id]),
+    messages: new Set(visible ? [schedule] : []),
+    independentOfHuman: true,
+  });
   try {
     await expect(
       guard.prepareHistory(scheduledRequest, signal),
     ).rejects.toThrow('暂时无法核对技能授权');
-    const prepared = await guard.prepareHistory(
-      scheduledRequest,
-      signal,
-      async () => ({ messages: new Set([schedule]), independentOfHuman: true }),
+    const prepared = await guard.prepareHistory(scheduledRequest, signal, () =>
+      admit(),
     );
     expect(prepared).not.toHaveProperty('fence');
     expect(prepared.request.messages).toEqual([
@@ -403,6 +408,12 @@ it('checks catalog disclosures and standalone resources without discarding nativ
       isError: false,
       content: [{ type: 'text', text: 'Current schedule details.' }],
     });
+    appendPluginRecord(session, skillHistoryRecord, {
+      version: 1,
+      phase: 'catalog',
+      callId: scheduleListCall,
+      digest: skillContentDigest(scheduleResult.content),
+    });
     session.append(
       'tool/result',
       { message: scheduleResult, turn: 2, step: 1 },
@@ -414,13 +425,8 @@ it('checks catalog disclosures and standalone resources without discarding nativ
       ...scheduledRequest,
       messages: [...scheduledRequest.messages, answer, scheduleResult],
     };
-    const nextStep = await guard.prepareHistory(
-      inProgress,
-      signal,
-      async () => ({
-        messages: new Set([schedule]),
-        independentOfHuman: true,
-      }),
+    const nextStep = await guard.prepareHistory(inProgress, signal, () =>
+      admit(),
     );
     expect(nextStep.request.messages).toEqual([
       ...revoked.request.messages,
@@ -429,6 +435,54 @@ it('checks catalog disclosures and standalone resources without discarding nativ
       scheduleResult,
     ]);
     session.append('step/end', { turn: 2, step: 2 });
+    const compactionId = CompactionId('current-reminder-compaction');
+    const opened = session.append('compaction/start', {
+      compactionId,
+      turn: 2,
+    });
+    await guard.prepareHistory(
+      { ...inProgress, messages: [schedule], purpose: 'compaction' },
+      signal,
+      () => admit(),
+    );
+    const checkpoint = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId },
+      content: [
+        { type: 'text', text: 'Summary of the currently admitted reminder.' },
+      ],
+    });
+    const summarized = session.append('compaction/summary', {
+      compactionId,
+      summary: [...checkpoint.content],
+      rawOutput: [...checkpoint.content],
+      llmStreamCall: true,
+      shadowedRange: { start: scheduledInput.seq, end: scheduledInput.seq },
+      shadowedSeqs: [scheduledInput.seq],
+      shadowedTokenCount: 1,
+      ...model,
+    });
+    session.append('user/message', checkpoint, {
+      surfaceOp: {
+        op: 'replace',
+        startSeq: scheduledInput.seq,
+        endSeq: scheduledInput.seq,
+      },
+      sourceEventSeqs: [opened.seq, summarized.seq, scheduledInput.seq],
+    });
+    session.append('compaction/end', { compactionId, turn: 2 });
+    const compacted = {
+      ...inProgress,
+      messages: [...request.messages, checkpoint, answer, scheduleResult],
+    };
+    const resumed = await guard.prepareHistory(compacted, signal, () =>
+      admit(false),
+    );
+    expect(resumed.request.messages).toEqual([
+      ...revoked.request.messages,
+      checkpoint,
+      answer,
+      scheduleResult,
+    ]);
     session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
     session.append('turn/start', { turn: 3 });
     const ordinary = createUserMessage({
@@ -439,8 +493,8 @@ it('checks catalog disclosures and standalone resources without discarding nativ
     expect(
       projectSkillHistory(
         {
-          ...inProgress,
-          messages: [...inProgress.messages, ordinary],
+          ...compacted,
+          messages: [...compacted.messages, ordinary],
         },
         history(),
         new Set(),
@@ -461,11 +515,15 @@ it('checks catalog disclosures and standalone resources without discarding nativ
     session.append('user/message', goal, { surfaceOp: 'append' });
     const goalPrepared = await guard.prepareHistory(
       {
-        ...inProgress,
-        messages: [...inProgress.messages, ordinary, goal],
+        ...compacted,
+        messages: [...compacted.messages, ordinary, goal],
       },
       signal,
-      async () => ({ messages: new Set([goal]), independentOfHuman: true }),
+      async () => ({
+        ids: new Set([goal.id]),
+        messages: new Set([goal]),
+        independentOfHuman: true,
+      }),
     );
     expect(goalPrepared.request.messages).toEqual([
       ...revoked.request.messages,

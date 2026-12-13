@@ -6,16 +6,23 @@ import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { renderSkillContent } from '@deepseek-ai/dsh-skill';
 import type {
   ToolDispatchExecution,
+  ToolExecution,
   ToolExecutionResult,
+  ToolExecutionSuccess,
 } from '@deepseek-ai/dsh-tools';
 import {
+  coversStoredSkill,
   isPrincipalSkill,
+  nativeScheduleView,
   needsLiveSkillProof,
   projectSkillHistory,
   readSkillHistory,
+  scheduleArgumentMatches,
+  scheduleContentFields,
   skillContentDigest as digest,
   skillHistorySource,
   type AppendSkillHistory,
+  type SkillInputAdmission,
 } from './skill-history.js';
 
 type CommittedLoad = {
@@ -48,10 +55,21 @@ export function installSkillLoadGuard(
 ) {
   const turns = new WeakMap<Agent['session'], TurnContext>();
   const requests = new WeakMap<AbortSignal, GenerateOptions>();
+  const projectedCatalogs = new WeakSet<ToolExecution>();
   ctx.on(
     'tools/result',
     (exec, result) => {
-      if (exec.name !== 'skill' || !exec.agent || result.isError) return;
+      if (!exec.agent || result.isError) return;
+      if (projectedCatalogs.delete(exec)) {
+        appendHistory?.(exec.agent.session, {
+          version: 1,
+          phase: 'catalog',
+          callId: exec.callId,
+          digest: digest(result.content),
+        });
+        return;
+      }
+      if (exec.name !== 'skill') return;
       const loaded = ctx.get('allricePrincipal')?.skills.takeToolLoad(exec);
       const value = result.value;
       if (
@@ -128,6 +146,109 @@ export function installSkillLoadGuard(
     { global: true },
   );
   return {
+    projectScheduleCatalog(
+      exec: ToolDispatchExecution,
+      agent: Agent,
+      assistantId: string | undefined,
+      value: ToolExecutionSuccess['value'],
+    ) {
+      projectedCatalogs.add(exec);
+      if (
+        !(Array.isArray(value)
+          ? value.some(nativeScheduleView)
+          : nativeScheduleView(value))
+      )
+        return value;
+      const history = readSkillHistory(agent.session.snapshotEvents());
+      const current = assistantId
+        ? history.byMessage.get(assistantId)
+        : undefined;
+      const args = exec.arguments as Record<string, unknown> | undefined;
+      function project(row: ToolExecutionSuccess['value']) {
+        if (!row || typeof row !== 'object' || Array.isArray(row)) return row;
+        const view = nativeScheduleView(row);
+        if (!view) return row;
+        const stored = history.schedules.get(view.id);
+        const safe = { ...row };
+        for (const field of scheduleContentFields) {
+          if (
+            (exec.name === 'schedule_update' &&
+              args?.id === view.id &&
+              scheduleArgumentMatches(args?.[field], view[field])) ||
+            coversStoredSkill(current, stored?.[field], view[field])
+          )
+            continue;
+          safe[field] =
+            field === 'title' ? '提醒' : '当前上下文无法核对提醒正文的授权。';
+        }
+        return safe;
+      }
+      return Array.isArray(value) ? value.map(project) : project(value);
+    },
+    async projectAgentLabels(
+      exec: ToolDispatchExecution,
+      agent: Agent,
+      assistantId: string | undefined,
+      rows: ToolExecutionSuccess['value'][],
+      signal: AbortSignal,
+    ) {
+      const history = readSkillHistory(agent.session.snapshotEvents());
+      const current = assistantId
+        ? history.byMessage.get(assistantId)
+        : undefined;
+      const parents = new Map<
+        SessionId,
+        Promise<ReturnType<typeof readSkillHistory> | undefined>
+      >();
+      const projected = await Promise.all(
+        rows.map(async (row) => {
+          if (
+            !row ||
+            typeof row !== 'object' ||
+            !('kind' in row) ||
+            row.kind !== 'child' ||
+            !('id' in row) ||
+            typeof row.id !== 'string' ||
+            !('label' in row) ||
+            typeof row.label !== 'string'
+          )
+            return row;
+          const parent =
+            'parent' in row && typeof row.parent === 'string'
+              ? (row.parent as SessionId)
+              : agent.id;
+          let catalog = history;
+          if (parent !== agent.id) {
+            const reading =
+              parents.get(parent) ??
+              (async () => {
+                const events =
+                  ctx.get('agents')?.get(parent)?.session.snapshotEvents() ??
+                  (await ctx.get('sessionController')?.inspect(parent, signal))
+                    ?.events;
+                return events ? readSkillHistory(events) : undefined;
+              })().catch(() => {
+                signal.throwIfAborted();
+                return undefined;
+              });
+            parents.set(parent, reading);
+            const observed = await reading;
+            if (!observed) return { ...row, label: '子智能体' };
+            catalog = observed;
+          }
+          return coversStoredSkill(
+            current,
+            catalog.labels.get(row.id),
+            row.label,
+          )
+            ? row
+            : { ...row, label: '子智能体' };
+        }),
+      );
+      signal.throwIfAborted();
+      projectedCatalogs.add(exec);
+      return projected;
+    },
     recordSkillResource(
       session: Agent['session'],
       callId: string,
@@ -149,13 +270,7 @@ export function installSkillLoadGuard(
     async prepareHistory(
       request: GenerateOptions,
       signal: AbortSignal,
-      readAdmittedInputs?: () => Promise<
-        | {
-            messages: ReadonlySet<GenerateOptions['messages'][number]>;
-            independentOfHuman: boolean;
-          }
-        | undefined
-      >,
+      readAdmittedInputs?: () => Promise<SkillInputAdmission | undefined>,
     ) {
       const id = request.sessionId as SessionId | undefined;
       if (!id) return { request };
@@ -198,7 +313,7 @@ export function installSkillLoadGuard(
         session && appendHistory
           ? (proof) => appendHistory(session, proof)
           : undefined,
-        admittedInputs?.messages,
+        admittedInputs,
       );
       const usesMaterialPack = live?.entries.some(
         (entry) =>

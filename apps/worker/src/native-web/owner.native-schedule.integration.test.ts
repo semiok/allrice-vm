@@ -474,7 +474,6 @@ it.skipIf(!cli).each([
       title: deferredPromptFact<void>(),
       reminder: deferredPromptFact<void>(),
     };
-    const replayWire = deferredPromptFact<void>();
     const wireFailure = deferredPromptFact<never>();
     void wireFailure.promise.catch(() => {});
     const checkWire = <T>(fact: Promise<T>) =>
@@ -537,12 +536,21 @@ it.skipIf(!cli).each([
       current: NativeToolObservation['human'];
       original: Omit<NativeToolObservation['human'], 'kind'>;
     }>();
-    const title = 'Synthetic reminder for the Host wake reader';
+    const title =
+      'Synthetic reminder ' +
+      (skillHistoryReplay ? randomUUID() : 'for the Host wake reader');
     const skillMarker = 'Private reminder catalog sample ' + randomUUID();
     const skillName = 'private-reminder';
-    const skillRevision = 'sha256:' + '4'.repeat(64);
+    let skillRevision = 'sha256:' + '4'.repeat(64);
+    let skillDescription = skillMarker;
     let skillEnabled = true;
-    let replaying = false;
+    let replay:
+      | {
+          callId: string;
+          started: boolean;
+          result: ReturnType<typeof deferredPromptFact<void>>;
+        }
+      | undefined;
     const prompt = skillHistoryReplay
       ? 'Run the reminder described as ' + skillMarker
       : 'Acknowledge this synthetic reminder without using tools.';
@@ -559,7 +567,7 @@ it.skipIf(!cli).each([
                 ? [
                     {
                       name: skillName,
-                      description: skillMarker,
+                      description: skillDescription,
                       revision: skillRevision,
                       modelInvocable: true,
                       userInvocable: true,
@@ -708,6 +716,8 @@ it.skipIf(!cli).each([
         references.delete(reference);
         const body = Buffer.concat(chunks);
         const payload = wireArguments.parse(JSON.parse(body.toString('utf8')));
+        const reread = kind === 'ordinary' && replay ? replay : undefined;
+        const list = reread && !reread.started;
         if (skillHistoryReplay) {
           const messages = JSON.stringify(payload.messages);
           if (kind === 'ordinary' && ordinaryStreams === 0) {
@@ -716,11 +726,31 @@ it.skipIf(!cli).each([
           } else if (kind === 'reminder') {
             expect(messages).toContain(prompt);
             expect(messages).not.toContain(skillName);
-          } else if (kind === 'ordinary' && replaying) {
+          } else if (reread) {
             expect(messages).toContain('Start an unrelated request.');
             expect(messages).not.toContain(skillMarker);
-            expect(messages).not.toContain(skillName);
-            replayWire.resolve();
+            expect(messages).not.toContain(title);
+            expect(messages.includes(skillName)).toBe(skillEnabled);
+            if (list) reread.started = true;
+            else {
+              expect(payload.messages).toEqual(
+                expect.arrayContaining([
+                  expect.objectContaining({
+                    role: 'tool',
+                    toolCallId: reread.callId,
+                    isError: false,
+                    content: [
+                      expect.objectContaining({
+                        text: expect.stringContaining(
+                          '"id":"' + confirmationId + '"',
+                        ),
+                      }),
+                    ],
+                  }),
+                ]),
+              );
+              reread.result.resolve();
+            }
           }
         }
         if (kind === 'ordinary' && ordinaryStreams === 0)
@@ -771,15 +801,27 @@ it.skipIf(!cli).each([
                     after_seconds: 600,
                   }),
                 }
-              : rememberId
+              : list && reread
                 ? {
                     type: 'tool-call-delta',
                     index: 0,
-                    id: rememberId,
-                    name: 'mcp__allrice__memory_remember',
+                    id: reread.callId,
+                    name: 'schedule_list',
                     argumentsDelta: '{}',
                   }
-                : { type: 'text-delta', index: 0, text: 'Reminder scheduled.' },
+                : rememberId
+                  ? {
+                      type: 'tool-call-delta',
+                      index: 0,
+                      id: rememberId,
+                      name: 'mcp__allrice__memory_remember',
+                      argumentsDelta: '{}',
+                    }
+                  : {
+                      type: 'text-delta',
+                      index: 0,
+                      text: 'Reminder scheduled.',
+                    },
             ...(create && !skillHistoryReplay
               ? [
                   'mcp__allrice__memory_read',
@@ -809,7 +851,7 @@ it.skipIf(!cli).each([
             {
               type: 'finish',
               reason: {
-                kind: create || rememberId ? 'tool-calls' : 'stop',
+                kind: create || list || rememberId ? 'tool-calls' : 'stop',
               },
             },
           ]
@@ -1413,53 +1455,64 @@ it.skipIf(!cli).each([
         expect(
           await owner.waitNativeTurnEnd(context, address, turn, signal),
         ).toMatchObject({ reason: 'completed' });
-        skillEnabled = false;
         scheduledArmed = false;
-        replaying = true;
-        const scopeId = randomUUID();
-        const followUp = owner.acquirePrincipal(
-          {
-            scopeId,
-            access: 'execute',
-            identity: { ...identity, threadId },
-            root: {
-              nativeSessionId: sessionId,
-              rootOriginDigest: 'manual-test-native-create-only',
-              rootBindingRef: 'manual-test-no-sql-permit',
-            },
-          },
-          signal,
-          context,
-        );
-        cleanup.push(() => followUp.close());
-        const followScope = await followUp.run(signal);
-        await expect(
-          followScope.invoke(
+        for (const [index, enabled] of [false, true].entries()) {
+          skillEnabled = enabled;
+          skillDescription = 'Replacement reminder description';
+          skillRevision = 'sha256:' + '6'.repeat(64);
+          const result = deferredPromptFact<void>();
+          replay = { callId: randomUUID(), started: false, result };
+          const scopeId = randomUUID();
+          const followUp = owner.acquirePrincipal(
             {
-              endpoint: 'session/prompt',
               scopeId,
-              args: Native.methods['session/prompt']
-                .input({ strict: true })
-                .create()
-                .parse({
-                  request: {
-                    sessionId,
-                    requestId: randomUUID(),
-                    content: [
-                      { type: 'text', text: 'Start an unrelated request.' },
-                    ],
-                    mode: 'queue',
-                  },
-                }),
+              access: 'execute',
+              identity: { ...identity, threadId },
+              root: {
+                nativeSessionId: sessionId,
+                rootOriginDigest: 'manual-test-native-create-only',
+                rootBindingRef: 'manual-test-no-sql-permit',
+              },
             },
             signal,
-          ),
-        ).resolves.toMatchObject({ value: { accepted: true } });
-        await checkWire(replayWire.promise);
-        expect(
-          await owner.waitNativeTurnEnd(context, address, turn + 1, signal),
-        ).toMatchObject({ reason: 'completed' });
-        await followUp.close();
+            context,
+          );
+          cleanup.push(() => followUp.close());
+          const followScope = await followUp.run(signal);
+          await expect(
+            followScope.invoke(
+              {
+                endpoint: 'session/prompt',
+                scopeId,
+                args: Native.methods['session/prompt']
+                  .input({ strict: true })
+                  .create()
+                  .parse({
+                    request: {
+                      sessionId,
+                      requestId: randomUUID(),
+                      content: [
+                        { type: 'text', text: 'Start an unrelated request.' },
+                      ],
+                      mode: 'queue',
+                    },
+                  }),
+              },
+              signal,
+            ),
+          ).resolves.toMatchObject({ value: { accepted: true } });
+          await checkWire(result.promise);
+          expect(
+            await owner.waitNativeTurnEnd(
+              context,
+              address,
+              turn + index + 1,
+              signal,
+            ),
+          ).toMatchObject({ reason: 'completed' });
+          await followUp.close();
+        }
+        replay = undefined;
       }
       if (coldDelivery) return;
       expect(await hostCatalog()).toMatchObject([

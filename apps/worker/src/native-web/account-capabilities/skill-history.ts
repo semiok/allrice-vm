@@ -28,6 +28,11 @@ const managedInstructions =
   /^<skill_content name="([a-z0-9]+(?:-[a-z0-9]+)*)">\n<skill_resources>\nResources for this skill: AllRice instruction-only Skill\n/u;
 const revisionPattern = /^sha256:[a-f0-9]{64}$/u;
 type Message = GenerateOptions['messages'][number];
+export type SkillInputAdmission = {
+  readonly messages: ReadonlySet<Message>;
+  readonly ids: ReadonlySet<string>;
+  readonly independentOfHuman: boolean;
+};
 type Phase = 'assistant' | 'compaction';
 type Dispatch = {
   version: 1;
@@ -46,7 +51,10 @@ type Load = {
   digest: string;
 };
 type Resource = Omit<Load, 'phase'> & { phase: 'resource' };
-type Proof = Dispatch | Load | Resource;
+type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
+  phase: 'catalog';
+};
+type Proof = Dispatch | Load | Resource | Catalog;
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     [skillHistoryRecord]: Proof;
@@ -73,6 +81,58 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
 };
 
 const noSources: readonly string[] = [];
+export const scheduleContentFields = ['title', 'prompt'] as const;
+export const isCatalogRead = (name: string) =>
+  name === 'list_agents' ||
+  name === 'schedule_list' ||
+  name === 'schedule_update';
+type StoredContent = { digest: string; sources: readonly string[] };
+
+function jsonObject(value: unknown): Record<string, unknown> | undefined {
+  const decoded: unknown =
+    typeof value === 'string' ? JSON.parse(value) : value;
+  if (decoded && typeof decoded === 'object' && !Array.isArray(decoded))
+    return decoded as Record<string, unknown>;
+}
+
+export function nativeScheduleView(value: unknown) {
+  if (
+    value &&
+    typeof value === 'object' &&
+    'id' in value &&
+    typeof value.id === 'string' &&
+    'title' in value &&
+    typeof value.title === 'string' &&
+    'prompt' in value &&
+    typeof value.prompt === 'string'
+  )
+    return value as Record<string, unknown> & {
+      id: string;
+      title: string;
+      prompt: string;
+    };
+}
+
+export function scheduleArgumentMatches(value: unknown, stored: string) {
+  return typeof value === 'string' && value.trim() === stored;
+}
+
+export function coversStoredSkill(
+  current: Lineage | undefined,
+  stored: StoredContent | undefined,
+  text: string,
+) {
+  return (
+    !!stored &&
+    stored.digest === skillContentDigest(text) &&
+    stored.sources.every(
+      (source) =>
+        source !== unknownSource &&
+        !current?.admitted &&
+        current?.sources.includes(source),
+    )
+  );
+}
 
 function catalogOf(message: Message) {
   if (message.role !== 'user' || !('source' in message)) return;
@@ -214,12 +274,17 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     { id: string; callId: string; lineage: Lineage }
   >();
   const loads = new Map<string, Load | Resource>();
+  const catalogReceipts = new Map<string, string>();
+  const nativeCalls = new Map<string, { name: string; arguments: string }>();
+  const schedules = new Map<
+    string,
+    Partial<Record<(typeof scheduleContentFields)[number], StoredContent>>
+  >();
+  const labels = new Map<string, StoredContent>();
+  const spawnDescriptions = new Map<string, readonly string[]>();
   const resourceCalls = new Set<string>();
   const questions = new Map<string, readonly string[]>();
-  const summaries = new Map<
-    number,
-    { id: string; sources: readonly string[] }
-  >();
+  const summaries = new Map<number, { id: string; lineage: Lineage }>();
   const inherited = new Set<string>();
   let assistant: { anchor: number; lineage?: Lineage } | undefined;
   let lastAssistantSources: readonly string[] | undefined;
@@ -249,6 +314,14 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     ) {
       const record = recordEvent.data as Proof;
       if (record.version !== 1) continue;
+      if (record.phase === 'catalog') {
+        if (
+          typeof record.callId === 'string' &&
+          typeof record.digest === 'string'
+        )
+          catalogReceipts.set(record.callId, record.digest);
+        continue;
+      }
       if (record.phase === 'load' || record.phase === 'resource') {
         if (
           typeof record.callId === 'string' &&
@@ -273,7 +346,6 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         record.sources.every((source) => typeof source === 'string')
       ) {
         const admitted =
-          record.phase === 'assistant' &&
           Array.isArray(record.admitted) &&
           record.admitted.length > 0 &&
           record.admitted.length <= 64 &&
@@ -289,6 +361,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         lastAssistantSources = undefined;
         break;
       case 'step/start':
+        spawnDescriptions.clear();
         assistant = { anchor: event.seq };
         break;
       case 'assistant/attempt':
@@ -296,8 +369,17 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         break;
       case 'step/end':
       case 'turn/end':
+        spawnDescriptions.clear();
         assistant = undefined;
         break;
+      case 'subagent/catalog': {
+        const { childId, label } = event.data;
+        const sources = label && spawnDescriptions.get(label);
+        if (typeof label === 'string' && sources)
+          labels.set(childId, { digest: skillContentDigest(label), sources });
+        else if (label !== undefined) labels.delete(childId);
+        break;
+      }
       case 'compaction/start':
         compaction = { anchor: event.seq, id: event.data.compactionId };
         break;
@@ -308,7 +390,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         )
           summaries.set(event.seq, {
             id: compaction.id,
-            sources: compaction.lineage?.sources ?? fallback(),
+            lineage: compaction.lineage ?? { sources: fallback() },
           });
         break;
       case 'compaction/end':
@@ -323,6 +405,17 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           if (block.type === 'tool-call') {
             byCall.set(block.id, lineage);
             loads.delete(block.id);
+            catalogReceipts.delete(block.id);
+            nativeCalls.set(block.id, block);
+            if (block.name === 'subagent') {
+              try {
+                const description = jsonObject(block.arguments)?.description;
+                if (typeof description === 'string')
+                  spawnDescriptions.set(description.trim(), sources);
+              } catch {
+                // The native call cannot produce a label from invalid JSON.
+              }
+            }
             if (block.name === 'ask_user_question')
               questions.set(
                 block.id,
@@ -375,6 +468,13 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           load?.name === name &&
           load.digest === skillContentDigest(message.content) &&
           load.revision;
+        const nativeCall = nativeCalls.get(message.toolCallId);
+        const catalogDigest = catalogReceipts.get(message.toolCallId);
+        catalogReceipts.delete(message.toolCallId);
+        const unprovenCatalog =
+          nativeCall &&
+          isCatalogRead(nativeCall.name) &&
+          catalogDigest !== skillContentDigest(message.content);
         const own =
           name || (resource && !message.isError)
             ? [
@@ -382,8 +482,55 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
                   ? skillHistorySource(name, revision, 'model')
                   : unknownSource,
               ]
-            : noSources;
+            : unprovenCatalog
+              ? [unknownSource]
+              : noSources;
         const call = byCall.get(message.toolCallId);
+        if (
+          call &&
+          !message.isError &&
+          nativeCall &&
+          (nativeCall.name === 'schedule_create' ||
+            nativeCall.name === 'schedule_update') &&
+          message.content.length === 1 &&
+          message.content[0]?.type === 'text'
+        ) {
+          const [sequence] = event.sourceEventSeqs ?? [];
+          const executed =
+            sequence === undefined ? undefined : events[sequence];
+          if (
+            executed?.type === 'tool/call' &&
+            executed.data.callId === message.toolCallId &&
+            executed.data.name === nativeCall.name &&
+            executed.data.step === event.data.step &&
+            executed.data.turn === event.data.turn
+          ) {
+            try {
+              const written = nativeScheduleView(
+                jsonObject(message.content[0].text),
+              );
+              const args = jsonObject(nativeCall.arguments);
+              if (
+                written &&
+                args &&
+                (nativeCall.name === 'schedule_create' ||
+                  args.id === written.id)
+              ) {
+                const fields = schedules.get(written.id) ?? {};
+                for (const field of scheduleContentFields) {
+                  if (scheduleArgumentMatches(args[field], written[field]))
+                    fields[field] = {
+                      digest: skillContentDigest(written[field]),
+                      sources: call.sources,
+                    };
+                }
+                schedules.set(written.id, fields);
+              }
+            } catch {
+              // No payload proof is minted from an unparseable receipt.
+            }
+          }
+        }
         const lineage = {
           sources: mergeSources([call?.sources ?? fallback(), own]),
           admitted: own.length ? undefined : call?.admitted,
@@ -426,7 +573,11 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             const summary = event.sourceEventSeqs
               ?.map((seq) => summaries.get(seq))
               .find((item) => item?.id === source.compactionId);
-            attach(message.id, summary?.sources ?? fallback());
+            attach(
+              message.id,
+              summary?.lineage.sources ?? fallback(),
+              summary?.lineage.admitted,
+            );
             break;
           }
           case 'user':
@@ -446,7 +597,15 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       }
     }
   }
-  return { byMessage, questions, inherited, assistant, compaction };
+  return {
+    byMessage,
+    questions,
+    inherited,
+    assistant,
+    compaction,
+    schedules,
+    labels,
+  };
 }
 
 function messageSources(
@@ -485,18 +644,15 @@ export function projectSkillHistory(
   history: ReturnType<typeof readSkillHistory>,
   allowed: ReadonlySet<string>,
   append: ((proof: Dispatch) => void) | undefined,
-  admittedInputs?: ReadonlySet<Message>,
+  admission?: SkillInputAdmission,
 ) {
   const sourcesFor = (message: Message) => messageSources(message, history);
-  const admittedIds = new Set<string>();
-  for (const message of admittedInputs ?? [])
-    if (message.role === 'user' && message.id) admittedIds.add(message.id);
   function admissionsFor(message: Message) {
-    if (!message.id || !admittedIds.size) return;
-    if (message.role === 'user' && admittedInputs?.has(message))
+    if (!message.id || !admission?.ids.size) return;
+    if (message.role === 'user' && admission.messages.has(message))
       return [message.id];
     const inherited = history.byMessage.get(message.id)?.admitted;
-    if (inherited?.every((id) => admittedIds.has(id))) return inherited;
+    if (inherited?.every((id) => admission.ids.has(id))) return inherited;
   }
   const visible = (message: Message) =>
     !!admissionsFor(message) ||
@@ -592,8 +748,7 @@ export function projectSkillHistory(
       // A subsequent native step can use its own tool results while the same
       // inputs are still admitted. A separate Skill-authorized source must
       // always go through its own current fence.
-      ...(phase === 'assistant' &&
-        !sources.size &&
+      ...(!sources.size &&
         usedAdmissions.size && { admitted: [...usedAdmissions] }),
     });
   return {

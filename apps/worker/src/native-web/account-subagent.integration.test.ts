@@ -191,7 +191,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const market = skills.find(({ name }) => name === 'market-data');
       if (!market) throw Error('Missing official market-data fixture Skill');
       let skillRevision = 0;
-      for (const operation of ['install', 'enable'] as const) {
+      const changeMarket = async (
+        operation: 'install' | 'enable' | 'disable',
+      ) => {
         const updated = await manageOfficialVocationalSkill(
           context,
           {
@@ -201,7 +203,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             requestId: randomUUID(),
             expectedRevision: skillRevision,
             operation,
-            ...(operation === 'enable' && { instanceId: employee.id }),
+            ...(operation !== 'install' && { instanceId: employee.id }),
           },
           async (current, tx) => {
             await requireEmployeePanelsAccess(
@@ -218,7 +220,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           vocationalManagedTools,
         );
         skillRevision = updated.revision;
-      }
+      };
+      await changeMarket('install');
+      await changeMarket('enable');
       const marketNames = vocationalTools
         .filter(({ ref }) => market.requiredToolRefs.includes(ref))
         .map(({ name }) => name);
@@ -302,6 +306,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       const restoredReply = '热重装最终答案：4';
       const waitingForChild = '已收到热重装子级中继。';
+      const storedLabel = '受技能来源保护的子级标签 ' + randomUUID();
+      let checkCatalog:
+        { callId: string; started: boolean; allowed: boolean } | undefined;
       const ordinaryReply = '普通对话已完成。';
       const compactedSummary = '保留批号 A52 和观察值 37。';
       let parallelListId: string | undefined;
@@ -867,7 +874,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             } else {
               rootTools.push(schemas);
-              if (reinstallation.active) {
+              if (checkCatalog) {
+                if (!checkCatalog.started) {
+                  checkCatalog.started = true;
+                  chunks = [toolCall('list_agents', {}, checkCatalog.callId)];
+                } else {
+                  const catalog = input.messages.find(
+                    (message) =>
+                      message.role === 'tool' &&
+                      message.toolCallId === checkCatalog?.callId,
+                  );
+                  expect(catalog).toMatchObject({
+                    role: 'tool',
+                    isError: false,
+                  });
+                  const content = JSON.stringify(catalog?.content);
+                  expect(content).toContain(reinstallation.childId);
+                  expect(content.includes(storedLabel)).toBe(
+                    checkCatalog.allowed,
+                  );
+                  chunks = [
+                    { type: 'text-delta', index: 0, text: ordinaryReply },
+                  ];
+                }
+              } else if (reinstallation.active) {
                 const phase = reinstallation;
                 switch (++phase.rootCalls) {
                   case 1:
@@ -883,7 +913,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     chunks = [
                       toolCall('subagent', {
-                        description: '热重装独立计算',
+                        description: storedLabel,
                         prompt:
                           '计算 2+2。先用 send_message 告知主会话，再给出最终结果。',
                       }),
@@ -1501,6 +1531,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       ]);
       reinstallation.active = false;
+      checkCatalog = { callId: randomUUID(), started: false, allowed: true };
+      await prompt('读取仍符合当前技能权限的子级目录。');
+      await changeMarket('disable');
+      checkCatalog = { callId: randomUUID(), started: false, allowed: false };
+      await prompt('撤销技能授权后再次读取子级目录。');
+      checkCatalog = undefined;
+      await changeMarket('enable');
       // Cross the native token-meter pressure threshold only after the second
       // long prompt. The following turn starts compression before step/start.
       const history = ' Batch A52 reports observation value 37.'.repeat(2500);

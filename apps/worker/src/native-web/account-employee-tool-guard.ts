@@ -2894,22 +2894,45 @@ export function installAccountEmployeeToolGuard(
                   : await dispatch();
         if (
           subagent &&
-          readTeamHistory &&
           exec.name === 'list_agents' &&
           !result.isError &&
           Array.isArray(result.value)
         ) {
           const nativeRows = result.value;
-          const rows = await projectCatalogLabels(
-            access.agent,
-            assistant,
-            nativeRows,
-            subagent.epoch,
-            active,
-          );
+          const teamRows = readTeamHistory
+            ? await projectCatalogLabels(
+                access.agent,
+                assistant,
+                nativeRows,
+                subagent.epoch,
+                active,
+              )
+            : nativeRows;
+          const rows =
+            (await options.skillLoads?.projectAgentLabels(
+              exec,
+              access.agent,
+              assistant?.id,
+              teamRows,
+              active,
+            )) ?? teamRows;
           if (rows.some((row, index) => row !== nativeRows[index]))
             result = { ...result, value: rows };
         }
+        if (
+          options.skillLoads &&
+          !result.isError &&
+          (exec.name === 'schedule_list' || exec.name === 'schedule_update')
+        )
+          result = {
+            ...result,
+            value: options.skillLoads.projectScheduleCatalog(
+              exec,
+              access.agent,
+              assistant?.id,
+              result.value,
+            ),
+          };
       } finally {
         // present keeps supervision live through post-dispatch assertCurrent into
         // tools/post-execute; errors and aborts clean up in the outer finally.

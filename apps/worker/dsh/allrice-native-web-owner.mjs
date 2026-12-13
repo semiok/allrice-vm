@@ -641,18 +641,21 @@ export async function readSkillInputAdmission(
   for (const message of request.messages) {
     if (message.role !== 'user') continue;
     const input = inputs.get(message.id);
+    if (!input) continue;
     if (
-      input &&
-      isDeepStrictEqual(input.source, message.source) &&
-      isDeepStrictEqual(input.content, message.content)
+      !isDeepStrictEqual(input.source, message.source) ||
+      !isDeepStrictEqual(input.content, message.content)
     )
-      admitted.add(message);
+      return;
+    admitted.add(message);
   }
   // Native pre-step compaction can precede the user/message event. It has the
-  // turn claim but no independent message bytes to retain in its request.
-  if (admitted.size || request.purpose === 'compaction')
+  // turn claim but no independent message bytes. Later steps may instead see
+  // a checkpoint for a message still proven by the current durable turn.
+  if (inputs.size || request.purpose === 'compaction')
     return {
       messages: admitted,
+      ids: new Set(inputs.keys()),
       independentOfHuman: inheritedRelay || origin.prompts.length === 0,
     };
 }
