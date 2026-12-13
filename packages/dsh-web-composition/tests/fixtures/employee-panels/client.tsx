@@ -16,7 +16,6 @@ import type {
   EmployeePanelsPort,
   EmployeePanelsSnapshot,
 } from '../../../src/employee-panels-port';
-import { ScienceHeaderButton } from '../../../src/employee-science-header';
 import type * as SidebarProduct from '../../../src/employee-sidebar';
 import type * as Primitives from '@deepseek-ai/dsh-client-ui-primitives';
 import type { createSidebarFixtureData } from '../sidebar-data.mjs';
@@ -90,16 +89,6 @@ export function createFixture(require: (name: string) => unknown) {
         // Exercise native card layout without needing an authenticated science pack.
         const { Button } =
           require('@deepseek-ai/dsh-client-ui-primitives') as typeof Primitives;
-        ctx.slots.inject('conversation.session.header.actions', () =>
-          ctx.slots.register(
-            {
-              name: 'conversation.session.header.actions',
-              id: 'fixture-science',
-              order: 25,
-            },
-            () => <ScienceHeaderButton onClick={() => {}} />,
-          ),
-        );
         ctx.slots.inject('deliverables.file.actions', () =>
           ctx.slots.register(
             { name: 'deliverables.file.actions', id: 'fixture-board' },

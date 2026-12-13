@@ -19,6 +19,7 @@ export type VocationalPlugin = Readonly<{
   description: string;
   icon: ReactNode;
   kind: 'panel' | 'conversation';
+  source?: string;
   version?: string;
   installed: boolean | undefined;
   choices: readonly (VocationalChoice & { revision: string | undefined })[];
@@ -55,22 +56,14 @@ export function EmployeeVocationalPluginCard({
   onDetails(launcher: HTMLElement): void;
   onManage(launcher: HTMLElement): void;
 }) {
-  const enabled = plugin.choices.filter(({ checked }) => checked).length;
-  const unknown = plugin.choices.some(({ revision }) => revision === undefined);
   return (
     <EmployeeVocationalCatalogCard
       title={plugin.title}
       description={plugin.description}
       icon={plugin.icon}
-      meta={
-        plugin.installed
-          ? unknown
-            ? '已安装 · 启用状态待确认'
-            : enabled
-              ? `已启 ${enabled} 位员工`
-              : '已安装 · 未启用'
-          : 'AllRice 官方'
-      }
+      meta={[plugin.source ?? 'AllRice 官方', plugin.version]
+        .filter(Boolean)
+        .join(' · ')}
       state={
         plugin.installed
           ? 'installed'

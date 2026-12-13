@@ -1,5 +1,8 @@
 import { Button, Switch } from '@allrice/ui/workbench';
-import { Checkbox } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Checkbox,
+  IconChevronDownOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   useId,
   useLayoutEffect,
@@ -258,6 +261,7 @@ export function VocationalEmployeePicker({
   onChange,
   commit,
   flat,
+  collapsible = false,
   available = true,
   busy,
   reading,
@@ -273,6 +277,7 @@ export function VocationalEmployeePicker({
     receipt: EmployeeBindingReceipt,
   ): Promise<boolean>;
   flat?: boolean;
+  collapsible?: boolean;
   available?: boolean;
   busy?: boolean;
   reading?: boolean;
@@ -280,6 +285,7 @@ export function VocationalEmployeePicker({
 }) {
   const { changes, save, saving, writingIds } = useEmployeeChange();
   const statusIds = useId();
+  const [open, setOpen] = useState(false);
   if (!available && !changes.size) return null;
   function update(ids: readonly string[], enabled: boolean) {
     if (!available || disabled || busy || saving) return;
@@ -289,21 +295,50 @@ export function VocationalEmployeePicker({
   }
   return (
     <section className={css.employeePicker} aria-label="按员工启用">
-      <div className={css.pickerHeader}>
-        <h3>按员工启用</h3>
-        <VocationalSelectAll
-          choices={choices.filter(
-            (choice) =>
-              !choice.disabled ||
-              ((choice.reading ?? reading) && changes.has(choice.id)) ||
-              (changes.has(choice.id) &&
-                changes.get(choice.id)?.confirmed === undefined),
-          )}
-          disabled={!available || disabled || bulkDisabled || busy || saving}
-          onChange={update}
-        />
-      </div>
-      <ul className={flat ? css.pickerRows : css.pickerGrid}>
+      {collapsible && (
+        <h3 className={css.employeeGroupHeading}>
+          <Button
+            variant="ghost"
+            type="button"
+            className={css.employeeGroupToggle}
+            aria-expanded={open}
+            aria-controls={statusIds}
+            onClick={() => setOpen(!open)}
+          >
+            <span className={css.employeeGroupLabel}>
+              <span className={css.employeeGroupTitle}>按员工启用</span>
+              <span className={css.count}>
+                {choices.filter(({ checked }) => checked).length} /{' '}
+                {choices.length}
+              </span>
+            </span>
+            <span className={css.employeeGroupChevron} aria-hidden="true">
+              <IconChevronDownOutlineRegular size={16} />
+            </span>
+          </Button>
+        </h3>
+      )}
+      {(!collapsible || open) && (
+        <div className={css.pickerHeader}>
+          {!collapsible && <h3>按员工启用</h3>}
+          <VocationalSelectAll
+            choices={choices.filter(
+              (choice) =>
+                !choice.disabled ||
+                ((choice.reading ?? reading) && changes.has(choice.id)) ||
+                (changes.has(choice.id) &&
+                  changes.get(choice.id)?.confirmed === undefined),
+            )}
+            disabled={!available || disabled || bulkDisabled || busy || saving}
+            onChange={update}
+          />
+        </div>
+      )}
+      <ul
+        id={statusIds}
+        className={flat ? css.pickerRows : css.pickerGrid}
+        hidden={collapsible && !open}
+      >
         {choices.map(
           ({
             id,

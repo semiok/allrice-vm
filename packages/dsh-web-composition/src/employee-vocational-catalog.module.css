@@ -16,6 +16,12 @@
   border-block-end: 1px solid var(--dsw-alias-border-l1);
 }
 
+.backButton.backButton {
+  inline-size: fit-content;
+  gap: var(--ar-space-1);
+  font: var(--ar-font-body);
+}
+
 .inner {
   box-sizing: border-box;
   max-inline-size: 1248px;
@@ -99,8 +105,15 @@
   padding-inline: var(--ar-space-2) var(--ar-space-3);
 }
 
-.categoryTab.categoryTab[data-has-media][aria-selected='true'] .categoryLabel {
+.categoryTab.categoryTab[aria-selected='true'],
+.industryFilter.industryFilter[aria-pressed='true'] {
+  color: var(--dsw-alias-label-primary);
   font-weight: var(--ar-font-weight-medium);
+}
+
+.categoryTab.categoryTab[aria-selected='true']::before,
+.industryFilter.industryFilter[aria-pressed='true']::before {
+  background: var(--dsw-alias-interactive-bg-active);
 }
 
 .categoryLead {
@@ -369,15 +382,16 @@
   }
 }
 
-.employeeBindings > li {
+.employeeBindings > li,
+.pickerGrid > li {
   box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--ar-space-2);
   min-inline-size: 0;
-  min-block-size: calc(var(--ar-space-10) + var(--ar-space-2));
-  padding: var(--ar-space-2) var(--ar-space-3);
+  min-block-size: calc(var(--ar-space-8) + var(--ar-space-1));
+  padding: 0 var(--ar-space-3);
   border: 1px solid var(--dsw-alias-border-l2);
   border-radius: var(--ar-radius-md);
   background: var(--dsw-alias-bg-layer-1);
@@ -399,14 +413,10 @@
 }
 
 .bindingMain {
-  display: grid;
-  gap: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-1);
   min-inline-size: 0;
-}
-
-.bindingMain > .bindingNoteText {
-  margin-block-start: calc(-1 * var(--ar-space-1));
-  padding-block-end: calc(var(--ar-space-1) / 2);
 }
 
 .bindingNoteText {
@@ -456,6 +466,10 @@
   display: grid;
   gap: var(--ar-space-3);
   overflow-wrap: anywhere;
+}
+
+.dialogContent[data-without-footer] {
+  padding-block-end: var(--ar-space-5);
 }
 
 .dialogContent > p,
@@ -597,16 +611,25 @@
   gap: var(--ar-space-2);
 }
 
+.pickerGrid[hidden] {
+  display: none;
+}
+
+.industrySummary .employeePicker {
+  container-type: inline-size;
+}
+
 .pickerHeader {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: var(--ar-space-2);
   min-inline-size: 0;
 }
 
 .pickerHeader h3 {
   margin: 0;
+  margin-inline-end: auto;
   font: var(--ar-font-label);
 }
 
@@ -629,21 +652,28 @@
   list-style: none;
 }
 
-.pickerGrid li {
-  display: flex;
-  align-items: center;
-  gap: var(--ar-space-1);
-  min-inline-size: 0;
-  padding: var(--ar-space-1) var(--ar-space-2);
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: var(--ar-radius-md);
-  background: var(--dsw-alias-bg-layer-1);
-  overflow-wrap: anywhere;
+.industrySummary .pickerGrid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@container (min-width: 560px) {
+  .industrySummary .pickerGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 756px) {
+  .industrySummary .pickerGrid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 
 .pickerName {
   flex: 1;
   min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .pickerGrid .pickerSwitch {
@@ -768,6 +798,10 @@
   min-inline-size: 0;
 }
 
+.industryFilter.industryFilter {
+  border-radius: var(--ar-radius-pill);
+}
+
 .industrySummary :is(h2, p, dl, dd) {
   margin: 0;
 }
@@ -845,10 +879,6 @@
 
   .employeeGroupLabel {
     padding-block: var(--ar-space-2);
-  }
-
-  .industrySummary .pickerGrid {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
 

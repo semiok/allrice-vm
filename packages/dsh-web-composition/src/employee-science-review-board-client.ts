@@ -499,6 +499,25 @@ interface InflightBucket<T> {
   readonly promise: Promise<T>;
 }
 
+export type ScienceBoardViewSnapshot = Readonly<{
+  authority: AbortSignal;
+  listData: ScienceBundleListClientResponse;
+  bundles: ScienceBundleListItemClient[];
+  draftReceipts: ScienceDraftReceiptClient[];
+  nextCursor: ScienceBundleListClientResponse['nextCursor'];
+  warnCursor: ScienceDraftCursor | null;
+  history: {
+    rows: ScienceDraftReceiptClient[];
+    cursor: ScienceDraftCursor | null;
+  } | null;
+  historyOpen: boolean;
+  selectedSeriesId: string | null;
+  selectedDraftReceiptId: string | null;
+  seriesData: ScienceBundleSeriesClientResponse | null;
+  activeVersionId: string | null;
+  followRequest: boolean;
+}>;
+
 /**
  * Scope-isolated client cache (D3 / S1):
  *   - Strictly keyed by `(organizationId, workspaceId, viewerId, loginSessionId, employeeInstanceId)`.
@@ -509,6 +528,8 @@ export function createScienceReviewBoardCache() {
   let currentScope: ScienceReviewBoardScopeKey | null = null;
   let scopeEpoch = 0;
   let scopeController = new AbortController();
+  let boardView:
+    { key: string; snapshot: ScienceBoardViewSnapshot } | undefined;
   let seqCounter = 0;
   const listCache = new Map<
     string,
@@ -527,6 +548,7 @@ export function createScienceReviewBoardCache() {
     scopeEpoch += 1;
     scopeController.abort();
     scopeController = new AbortController();
+    boardView = undefined;
     for (const item of inflight.values()) item.controller.abort();
     inflight.clear();
     for (const controller of pendingActions) controller.abort();
@@ -622,9 +644,7 @@ export function createScienceReviewBoardCache() {
     }
 
     const capturedEpoch = scopeEpoch;
-    let pending = options?.bypassCache
-      ? undefined
-      : (inflight.get(fullKey) as InflightBucket<T> | undefined);
+    let pending = inflight.get(fullKey) as InflightBucket<T> | undefined;
     if (pending?.controller.signal.aborted) {
       inflight.delete(fullKey);
       pending = undefined;
@@ -663,7 +683,9 @@ export function createScienceReviewBoardCache() {
             const msg = await readErrorMessage(response);
             throw new ScienceReviewBoardClientError(response.status, null, msg);
           }
+          controller.signal.throwIfAborted();
           const parsed = await parseResponse(response);
+          controller.signal.throwIfAborted();
           if (capturedEpoch !== scopeEpoch || currentScope !== scopeKey) {
             throw new DOMException('Scope stale', 'AbortError');
           }
@@ -705,6 +727,24 @@ export function createScienceReviewBoardCache() {
     switchScope,
     invalidate,
     getScopeKey: () => currentScope,
+    getScopeSignal: () => scopeController.signal,
+    peekBoardView(scope: ScienceReviewBoardScopeKey, key: string) {
+      return scope === currentScope && boardView?.key === key
+        ? boardView.snapshot
+        : undefined;
+    },
+    rememberBoardView(
+      scope: ScienceReviewBoardScopeKey,
+      key: string,
+      snapshot: ScienceBoardViewSnapshot,
+    ) {
+      if (
+        scope === currentScope &&
+        snapshot.authority === scopeController.signal
+      ) {
+        boardView = { key, snapshot };
+      }
+    },
     getCachedCounts: () => ({
       list: listCache.size,
       series: seriesCache.size,

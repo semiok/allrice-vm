@@ -81,6 +81,7 @@ export function apply(ctx) {
     'd3010000-0000-4000-8000-000000000002',
   ];
   const settled = new Set();
+  let continuationRequests = 0;
   ctx.effect(() =>
     ctx.tools.register({
       name: tool,
@@ -123,6 +124,27 @@ export function apply(ctx) {
       return [{ provider, id: 'authored-fixture', name: 'Author fixture' }];
     }
     async *stream(request) {
+      const continuationProbe = join(fixture, 'continuation-model-calls.txt');
+      if (
+        isAgentLoopRequest(request) &&
+        (await readFile(continuationProbe).then(
+          () => true,
+          (error) => {
+            if (error.code === 'ENOENT') return false;
+            throw error;
+          },
+        ))
+      ) {
+        await writeFile(continuationProbe, String(++continuationRequests));
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: { code: 'PI_AI_ERROR', message: 'Fixture model failure' },
+          },
+        };
+        return;
+      }
       const plan = await readFile(join(fixture, 'authored-drafts.json'), 'utf8')
         .then(JSON.parse)
         .catch((error) => {

@@ -306,6 +306,7 @@ suite('installed employee topbar and native Start', () => {
 
   for (const viewport of [
     { width: 1440, height: 1000 },
+    { width: 1280, height: 900 },
     { width: 390, height: 844 },
     { width: 740, height: 360 },
   ])
@@ -322,6 +323,7 @@ suite('installed employee topbar and native Start', () => {
           .locator('header[data-window-drag]')
           .evaluate((node) => ({
             top: node.getBoundingClientRect().top,
+            bottom: node.getBoundingClientRect().bottom,
             borderBottomWidth: getComputedStyle(node).borderBottomWidth,
           }));
         expect(headerMetrics.top).toBe(0);
@@ -407,6 +409,7 @@ suite('installed employee topbar and native Start', () => {
           bottom: 38,
           borderBottomWidth: '1px',
         });
+        if (!mobile) expect(headerMetrics.bottom).toBe(stripMetrics.bottom);
         const cards = right()
           .getByRole('button')
           .filter({ has: page.locator('strong') });

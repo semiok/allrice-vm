@@ -745,8 +745,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 isError: turn.upstreamUnavailable,
               });
               if (turn.upstreamUnavailable) {
-                expect(result.content[0].text).toContain(
-                  'Native vocational call unavailable',
+                expect(result.content[0].text).toBe(
+                  'Error: 暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。',
                 );
               } else {
                 expect(JSON.parse(result.content[0].text)).toMatchObject({

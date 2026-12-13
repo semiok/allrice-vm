@@ -4,6 +4,8 @@ import {
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
+import teamPackage from '@deepseek-ai/dsh-experimental-agent-team/package.json';
+import subagentPackage from '@deepseek-ai/dsh-subagent/package.json';
 import { Button, StatusNotice } from '@allrice/ui/workbench';
 import {
   IconAgentPresetOutlineRegular,
@@ -333,6 +335,8 @@ function useManagedPlugin(
     description: plugin.description,
     icon: <Icon size={16} />,
     kind: 'conversation',
+    source: 'DSH 原生',
+    version: isTeam ? teamPackage.version : subagentPackage.version,
     installed: view?.installed,
     revision: String(view?.revision ?? ''),
     choices: employees.map(({ id, name }) => ({

@@ -5416,9 +5416,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 exact: true,
                 includeHidden: true,
               });
-            const subagentBehindDialogEnabled =
-              subagentBehindDialog.getByText(/已启 2 位员工/);
-            const subagentEnabled = subagent.getByText(/已启 2 位员工/);
+            const subagentEnabled = subagent.getByText(/^DSH 原生 · \d/);
             await subagentEnabled.waitFor();
             await expect
               .poll(() =>
@@ -5550,7 +5548,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await subagentSwitch('数据分析').getAttribute('aria-checked'),
             ).toBe('true');
             await pluginTab.click();
-            await subagent.getByText(/已启 1 位员工/).waitFor();
+            await subagentEnabled.waitFor();
             await configureSubagent.waitFor();
             await configureSubagent.click();
             expect(
@@ -5561,7 +5559,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '保存', exact: true })
               .click();
             await subagentDetails.waitFor();
-            await subagentBehindDialogEnabled.waitFor();
+            await expect
+              .poll(() =>
+                subagentDetails.getByRole('switch', { checked: true }).count(),
+              )
+              .toBe(2);
             await subagentDetails
               .getByRole('button', { name: '卸载', exact: true })
               .click();
@@ -5593,7 +5595,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await install
               .getByRole('button', { name: '确认安装', exact: true })
               .click();
-            await subagentBehindDialogEnabled.waitFor();
+            await expect
+              .poll(() =>
+                subagentDetails.getByRole('switch', { checked: true }).count(),
+              )
+              .toBe(2);
             await closeSubagentDialog(subagentDetails);
             await teamCard
               .getByRole('button', { name: '安装', exact: true })

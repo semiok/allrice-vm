@@ -19,6 +19,7 @@ import {
 import type { EmployeePanelsBinding } from '../../../packages/dsh-web-composition/src/employee-panels-port';
 import {
   bindEmployeeScienceReviewBoard,
+  buildScienceRasterUrl,
   insertScienceRevisionDraftText,
   ScienceReviewBoardView,
 } from '../../../packages/dsh-web-composition/src/employee-science-review-board';
@@ -52,6 +53,7 @@ function ScienceReviewBoardE2EApp() {
     bootstrap.employees[0]?.id ?? '',
   );
   const [composerDraft, setComposerDraft] = useState('');
+  const [boardVisible, setBoardVisible] = useState(true);
   const [submitCount, setSubmitCount] = useState(0);
   const [accessLossEvents, setAccessLossEvents] = useState<string[]>([]);
   const composerRef = useRef<HTMLInputElement | null>(null);
@@ -111,6 +113,14 @@ function ScienceReviewBoardE2EApp() {
                 {emp.name}
               </Button>
             ))}
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setBoardVisible(!boardVisible)}
+            >
+              切换侧栏
+            </Button>
           </div>
         </header>
 
@@ -161,15 +171,20 @@ function ScienceReviewBoardE2EApp() {
       </section>
 
       <aside className="e2e-board-pane" aria-label="右侧科研评审板容器">
-        <ScienceReviewBoardView
-          scope={scope}
-          cache={cache}
-          threadId={bootstrap.threadId}
-          onInsertDraft={handleInsertDraft}
-          onAccessLost={(reason) => {
-            setAccessLossEvents((prev) => [...prev, reason ?? 'lost']);
-          }}
-        />
+        {boardVisible && (
+          <ScienceReviewBoardView
+            scope={scope}
+            cache={cache}
+            threadId={bootstrap.threadId}
+            rasterUrlResolver={(version) =>
+              buildScienceRasterUrl(scope, version.preview.rasterObjectId)
+            }
+            onInsertDraft={handleInsertDraft}
+            onAccessLost={(reason) => {
+              setAccessLossEvents((prev) => [...prev, reason ?? 'lost']);
+            }}
+          />
+        )}
       </aside>
     </div>
   );
@@ -195,7 +210,6 @@ function bindPackPane(actions = false) {
     },
   };
   let Pane!: ComponentType<Record<string, unknown>>;
-  let Header!: typeof Pane;
   let openResource: (id: string) => void = () => {};
   const native = {
     locale: {
@@ -242,7 +256,6 @@ function bindPackPane(actions = false) {
       inject: (_: string, fn: () => void) => fn(),
       register: ({ name }: { name: string }, component: typeof Pane) => {
         if (name === 'sidebar.right.pane.tab') Pane = component;
-        if (name === 'conversation.session.header.actions') Header = component;
         return () => {};
       },
     },
@@ -305,7 +318,7 @@ function bindPackPane(actions = false) {
           >
             切换交付卡片
           </Button>
-          {showFile ? (
+          {showFile && (
             <NativeDeliveryVersionAction
               {...({
                 ctx: native,
@@ -317,8 +330,6 @@ function bindPackPane(actions = false) {
                 typeof NativeDeliveryVersionAction
               >)}
             />
-          ) : (
-            <Header sessionId={sessionId} />
           )}
           {address.startsWith('dsh-resource://allrice-science-bundle/') ? (
             <Pane {...tabProps} />

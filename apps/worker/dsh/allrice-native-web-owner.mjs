@@ -1423,7 +1423,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
       // DSH accepts structured failures from tools/execute. The relocated
       // Guest owner can project the authorized receipt without loading DSH.
       if (
-        inputRejection &&
+        (inputRejection || (vocational && sealedVersion)) &&
         result.isError &&
         result.error.message ===
           (vocational ? vocationalCallUnavailable : memoryCallUnavailable) &&
@@ -1437,6 +1437,15 @@ export function observeNativePrompts(scope, lifetime, capture) {
         observers.has(observer.id) &&
         (vocational || currentMemoryTools(attempt.memoryToolWitness))
       ) {
+        if (!inputRejection) {
+          const text =
+            '暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。';
+          return {
+            ...result,
+            error: { ...result.error, message: text },
+            content: [{ type: 'text', text: 'Error: ' + text }],
+          };
+        }
         const { code, text } = inputRejection;
         return {
           ...result,

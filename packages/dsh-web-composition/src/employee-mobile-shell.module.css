@@ -77,6 +77,22 @@
   padding-bottom: 10px;
 }
 
+/* Match the single-row desktop conversation header to the right dock divider. */
+@media (width >= 768px) {
+  .workbenchShell
+    :global(
+      header[data-window-drag]:has(> [data-conversation-header-leading]):has(
+          [data-conversation-header-corner],
+          nav,
+          > [data-conversation-header-leading] > *
+        ):not(:has([data-conversation-tabs]))
+    ) {
+    height: 38px;
+    padding-block: 0;
+    align-items: center;
+  }
+}
+
 /* Add a 1px divider under the right-sidebar tab strip while preserving its exact 38px height. */
 .workbenchShell :global([data-sidebar-right-panel] [data-dockkit-strip]) {
   box-sizing: border-box;

@@ -580,6 +580,12 @@ integration(
 
           // All 3 employees (including newly created C) are enabled by default.
           const picker = summary.getByRole('region', { name: '按员工启用' });
+          const expand = picker.getByRole('button', {
+            name: '按员工启用 3 / 3',
+          });
+          expect(await expand.getAttribute('aria-expanded')).toBe('false');
+          expect(await picker.getByRole('switch').count()).toBe(0);
+          await expand.click();
           for (const emp of [employeeA, employeeB, employeeC]) {
             const toggle = picker.getByRole('switch', { name: emp.name });
             expect(await toggle.getAttribute('aria-checked')).toBe('true');
@@ -817,6 +823,9 @@ integration(
           // Restore Employee B in vocational panel -> @材料科研 immediately reappears!
           await memberPage
             .getByRole('button', { name: '职业技能 · 行业方案', exact: true })
+            .click();
+          await picker
+            .getByRole('button', { name: '按员工启用 2 / 3' })
             .click();
           const restoredSwitch = memberPage
             .getByRole('region', { name: '按员工启用' })

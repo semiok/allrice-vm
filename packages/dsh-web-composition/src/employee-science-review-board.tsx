@@ -1,8 +1,8 @@
-import { ScienceHeaderButton } from './employee-science-header';
 import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -160,6 +160,27 @@ export function buildScienceRasterUrl(
   return `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/deliverables/${encodeURIComponent(rasterObjectId)}/download?workspaceId=${encodeURIComponent(scope.workspaceId)}`;
 }
 
+function hasInteractiveCurves(version: ScienceBundleVersionClient) {
+  const { characterization, computation, figure } = version.preview;
+  if (version.manifestType === 'research-characterization-bundle') {
+    return Boolean(
+      characterization &&
+      (characterization.raw.length ||
+        characterization.fit.length ||
+        characterization.residual.length),
+    );
+  }
+  return (figure?.curves ?? computation?.series ?? []).some(
+    ({ points }) => points.length > 0,
+  );
+}
+
+function isRasterOnly(version: ScienceBundleVersionClient) {
+  return (
+    Boolean(version.preview.rasterObjectId) && !hasInteractiveCurves(version)
+  );
+}
+
 export function canOverlayCompare(
   base: ScienceBundleVersionClient | undefined,
   target: ScienceBundleVersionClient | undefined,
@@ -169,6 +190,9 @@ export function canOverlayCompare(
   }
   if (base.versionId === target.versionId) {
     return { allowed: false, reason: '请选择两个不同版本进行叠图对比' };
+  }
+  if (isRasterOnly(base) || isRasterOnly(target)) {
+    return { allowed: false, reason: '静态图仅支持并排对比' };
   }
   if (base.manifestType !== target.manifestType) {
     return { allowed: false, reason: '版本产物类型不一致，无法叠图对比' };
@@ -220,7 +244,7 @@ export function computePhysicalAxisLabel(
     const idPart = anchor.peakId ? ` (${anchor.peakId})` : '';
     return `Peak${idPart} @ ${anchor.position.toFixed(2)} ${anchor.unit}`;
   }
-  if (!axes) return undefined;
+  if (!axes || isRasterOnly(version)) return undefined;
   const xSpan = axes.xMax - axes.xMin;
   const ySpan = axes.yMax - axes.yMin;
   if (anchor.kind === 'rect') {
@@ -456,9 +480,19 @@ function renderAnnotationOverlays(input: {
   bounds: { xMin: number; xMax: number; yMin: number; yMax: number };
   plotTop: number;
   plotHeight: number;
+  plotLeft?: number;
+  plotWidth?: number;
 }) {
-  const { annotations, selectedId, onSelect, bounds, plotTop, plotHeight } =
-    input;
+  const {
+    annotations,
+    selectedId,
+    onSelect,
+    bounds,
+    plotTop,
+    plotHeight,
+    plotLeft = PAD_L,
+    plotWidth = PLOT_W,
+  } = input;
   const xSpan = Math.max(1e-9, bounds.xMax - bounds.xMin);
 
   return annotations.map((ann, idx) => {
@@ -468,9 +502,9 @@ function renderAnnotationOverlays(input: {
     const a = ann.anchor;
 
     if (a.kind === 'rect') {
-      const rx = PAD_L + a.x0 * PLOT_W;
+      const rx = plotLeft + a.x0 * plotWidth;
       const ry = plotTop + a.y0 * plotHeight;
-      const rw = Math.max(8, (a.x1 - a.x0) * PLOT_W);
+      const rw = Math.max(8, (a.x1 - a.x0) * plotWidth);
       const rh = Math.max(8, (a.y1 - a.y0) * plotHeight);
       return (
         <g
@@ -512,9 +546,9 @@ function renderAnnotationOverlays(input: {
     }
 
     if (a.kind === 'ellipse') {
-      const cx = PAD_L + a.cx * PLOT_W;
+      const cx = plotLeft + a.cx * plotWidth;
       const cy = plotTop + a.cy * plotHeight;
-      const rx = Math.max(6, a.rx * PLOT_W);
+      const rx = Math.max(6, a.rx * plotWidth);
       const ry = Math.max(6, a.ry * plotHeight);
       return (
         <g
@@ -557,8 +591,8 @@ function renderAnnotationOverlays(input: {
     if (a.kind === 'axis_range') {
       const u0 = clampNormalized((a.xWindow[0] - bounds.xMin) / xSpan);
       const u1 = clampNormalized((a.xWindow[1] - bounds.xMin) / xSpan);
-      const rx = PAD_L + Math.min(u0, u1) * PLOT_W;
-      const rw = Math.max(8, Math.abs(u1 - u0) * PLOT_W);
+      const rx = plotLeft + Math.min(u0, u1) * plotWidth;
+      const rw = Math.max(8, Math.abs(u1 - u0) * plotWidth);
       return (
         <g
           key={ann.id}
@@ -598,7 +632,8 @@ function renderAnnotationOverlays(input: {
     }
 
     const px =
-      PAD_L + clampNormalized((a.position - bounds.xMin) / xSpan) * PLOT_W;
+      plotLeft +
+      clampNormalized((a.position - bounds.xMin) / xSpan) * plotWidth;
     return (
       <g
         key={ann.id}
@@ -644,6 +679,39 @@ interface DragState {
   curV: number;
 }
 
+function renderDragShape(
+  drag: DragState | null,
+  tool: DrawTool,
+  left: number,
+  top: number,
+  width: number,
+  height: number,
+) {
+  if (!drag) return null;
+  const x = left + Math.min(drag.startU, drag.curU) * width;
+  const y = top + Math.min(drag.startV, drag.curV) * height;
+  const w = Math.abs(drag.curU - drag.startU) * width;
+  const h = Math.abs(drag.curV - drag.startV) * height;
+  return tool === 'ellipse' ? (
+    <ellipse
+      cx={x + w / 2}
+      cy={y + h / 2}
+      rx={w / 2}
+      ry={h / 2}
+      className={css.annotDraftShape}
+    />
+  ) : (
+    <rect
+      x={x}
+      y={y}
+      width={w}
+      height={h}
+      rx={3}
+      className={css.annotDraftShape}
+    />
+  );
+}
+
 function usePlotDrag(input: {
   enabled: boolean;
   drawTool: DrawTool;
@@ -652,6 +720,8 @@ function usePlotDrag(input: {
   svgHeight: number;
   plotTop: number;
   plotHeight: number;
+  plotLeft?: number;
+  plotWidth?: number;
   onFinishAnchor: (anchor: ScienceAnnotationAnchor) => void;
 }) {
   const {
@@ -662,6 +732,8 @@ function usePlotDrag(input: {
     svgHeight,
     plotTop,
     plotHeight,
+    plotLeft = PAD_L,
+    plotWidth = PLOT_W,
     onFinishAnchor,
   } = input;
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -676,11 +748,11 @@ function usePlotDrag(input: {
       const sx = ((clientX - rect.left) / rect.width) * SVG_W;
       const sy = ((clientY - rect.top) / rect.height) * svgHeight;
       return {
-        u: clampNormalized((sx - PAD_L) / PLOT_W),
+        u: clampNormalized((sx - plotLeft) / plotWidth),
         v: clampNormalized((sy - plotTop) / plotHeight),
       };
     },
-    [svgHeight, plotTop, plotHeight],
+    [svgHeight, plotTop, plotHeight, plotLeft, plotWidth],
   );
 
   const onPointerDown = useCallback(
@@ -758,6 +830,78 @@ function usePlotDrag(input: {
       onPointerCancel: cancelDrag,
     },
   };
+}
+
+function ScienceRasterPlot({
+  version,
+  url,
+  drawTool,
+  canDraw,
+  selectedAnnotationId,
+  onSelectAnnotation,
+  onDraftAnchor,
+}: {
+  version: ScienceBundleVersionClient;
+  url: string;
+  drawTool: DrawTool;
+  canDraw: boolean;
+  selectedAnnotationId: string | null;
+  onSelectAnnotation: (id: string) => void;
+  onDraftAnchor: (anchor: ScienceAnnotationAnchor) => void;
+}) {
+  const [imageRatio, setImageRatio] = useState(0);
+  const height = SVG_W * imageRatio;
+  const drawing = canDraw && drawTool !== 'browse';
+  const { svgRef, drag, handlers } = usePlotDrag({
+    enabled: drawing,
+    drawTool,
+    panelId: version.preview.panelId,
+    svgHeight: height,
+    plotTop: 0,
+    plotHeight: height,
+    plotLeft: 0,
+    plotWidth: SVG_W,
+    onFinishAnchor: onDraftAnchor,
+  });
+  return (
+    <div className={css.rasterFrame}>
+      <img
+        src={url}
+        alt={`${version.title} 高分辨率静态渲染图`}
+        referrerPolicy="no-referrer"
+        className={css.rasterImg}
+        onLoad={({ currentTarget: image }) =>
+          setImageRatio(image.naturalHeight / image.naturalWidth)
+        }
+      />
+      {height > 0 && (
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${SVG_W} ${height}`}
+          preserveAspectRatio="none"
+          className={css.rasterAnchors}
+          data-drawing={drawing}
+          aria-hidden="true"
+          {...handlers}
+        >
+          {renderAnnotationOverlays({
+            annotations: version.annotations.filter(
+              ({ anchor }) =>
+                anchor.kind === 'rect' || anchor.kind === 'ellipse',
+            ),
+            selectedId: selectedAnnotationId,
+            onSelect: onSelectAnnotation,
+            bounds: { xMin: 0, xMax: 1, yMin: 0, yMax: 1 },
+            plotTop: 0,
+            plotHeight: height,
+            plotLeft: 0,
+            plotWidth: SVG_W,
+          })}
+          {renderDragShape(drag, drawTool, 0, 0, SVG_W, height)}
+        </svg>
+      )}
+    </div>
+  );
 }
 
 function ScienceCartesianPlot({
@@ -1006,26 +1150,7 @@ function ScienceCartesianPlot({
             plotHeight: PLOT_H,
           })}
 
-          {drag ? (
-            drawTool === 'ellipse' ? (
-              <ellipse
-                cx={PAD_L + ((drag.startU + drag.curU) / 2) * PLOT_W}
-                cy={PAD_T + ((drag.startV + drag.curV) / 2) * PLOT_H}
-                rx={(Math.abs(drag.curU - drag.startU) / 2) * PLOT_W}
-                ry={(Math.abs(drag.curV - drag.startV) / 2) * PLOT_H}
-                className={css.annotDraftShape}
-              />
-            ) : (
-              <rect
-                x={PAD_L + Math.min(drag.startU, drag.curU) * PLOT_W}
-                y={PAD_T + Math.min(drag.startV, drag.curV) * PLOT_H}
-                width={Math.abs(drag.curU - drag.startU) * PLOT_W}
-                height={Math.abs(drag.curV - drag.startV) * PLOT_H}
-                rx={3}
-                className={css.annotDraftShape}
-              />
-            )
-          ) : null}
+          {renderDragShape(drag, drawTool, PAD_L, PAD_T, PLOT_W, PLOT_H)}
         </svg>
       </div>
       {series.length > 0 ? (
@@ -1274,26 +1399,14 @@ function ScienceCharacterizationPlot({
             plotHeight: CHAR_TOP_H,
           })}
 
-          {drag ? (
-            drawTool === 'ellipse' ? (
-              <ellipse
-                cx={PAD_L + ((drag.startU + drag.curU) / 2) * PLOT_W}
-                cy={CHAR_TOP_T + ((drag.startV + drag.curV) / 2) * CHAR_TOP_H}
-                rx={(Math.abs(drag.curU - drag.startU) / 2) * PLOT_W}
-                ry={(Math.abs(drag.curV - drag.startV) / 2) * CHAR_TOP_H}
-                className={css.annotDraftShape}
-              />
-            ) : (
-              <rect
-                x={PAD_L + Math.min(drag.startU, drag.curU) * PLOT_W}
-                y={CHAR_TOP_T + Math.min(drag.startV, drag.curV) * CHAR_TOP_H}
-                width={Math.abs(drag.curU - drag.startU) * PLOT_W}
-                height={Math.abs(drag.curV - drag.startV) * CHAR_TOP_H}
-                rx={3}
-                className={css.annotDraftShape}
-              />
-            )
-          ) : null}
+          {renderDragShape(
+            drag,
+            drawTool,
+            PAD_L,
+            CHAR_TOP_T,
+            PLOT_W,
+            CHAR_TOP_H,
+          )}
 
           {/* Linked Residual Sub-Panel */}
           <text
@@ -2421,6 +2534,8 @@ export function ScienceReviewBoardView(props: ScienceReviewBoardViewProps) {
         scienceReviewBoardScopeKey(props.scope),
         props.threadId,
         props.initialRequestId,
+        props.initialSeriesId,
+        props.initialVersionId,
       ])}
       {...props}
     />
@@ -2439,60 +2554,75 @@ function ScienceReviewBoardContent({
   onAccessLost,
 }: ScienceReviewBoardViewProps) {
   const scopeKey = scienceReviewBoardScopeKey(scope);
+  const viewKey = JSON.stringify([
+    threadId,
+    initialRequestId,
+    initialSeriesId,
+    initialVersionId,
+  ]);
+  const cached = cache.peekBoardView(scopeKey, viewKey);
+  const [warm] = useState(Boolean(cached));
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const onAccessLostRef = useRef(onAccessLost);
   onAccessLostRef.current = onAccessLost;
-  const initialSeriesIdRef = useRef(initialSeriesId);
-  initialSeriesIdRef.current = initialSeriesId;
-  const initialVersionIdRef = useRef(initialVersionId);
-  initialVersionIdRef.current = initialVersionId;
   const actionControllersRef = useRef<Set<AbortController>>(new Set());
   const composerReturnFocusRef = useRef<HTMLElement | null>(null);
   const modeControlId = useId();
   const formTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const [listData, setListData] =
-    useState<ScienceBundleListClientResponse | null>(null);
-  const [bundles, setBundles] = useState<ScienceBundleListItemClient[]>([]);
+    useState<ScienceBundleListClientResponse | null>(cached?.listData ?? null);
+  const listAuthority = useRef(cached?.authority);
+  const listDataRef = useRef(listData);
+  listDataRef.current = listData;
+  const [bundles, setBundles] = useState<ScienceBundleListItemClient[]>(
+    cached?.bundles ?? [],
+  );
   const [draftReceipts, setDraftReceipts] = useState<
     ScienceDraftReceiptClient[]
-  >([]);
-  const [warnCursor, setWarnCursor] = useState<ScienceDraftCursor | null>(null);
+  >(cached?.draftReceipts ?? []);
+  const [warnCursor, setWarnCursor] = useState<ScienceDraftCursor | null>(
+    cached?.warnCursor ?? null,
+  );
   const [history, setHistory] = useState<{
     rows: ScienceDraftReceiptClient[];
     cursor: ScienceDraftCursor | null;
-  } | null>(null);
-  const [historyOpen, setHistoryOpen] = useState(false);
+  } | null>(cached?.history ?? null);
+  const [historyOpen, setHistoryOpen] = useState(cached?.historyOpen ?? false);
   const [loadingWarn, setLoadingWarn] = useState(false);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const followRequest = useRef(Boolean(initialRequestId));
+  const followRequest = useRef(
+    cached?.followRequest ?? Boolean(initialRequestId),
+  );
   const [nextCursor, setNextCursor] = useState<{
     createdAt: string;
     seriesId: string;
-  } | null>(null);
-  const [loadingList, setLoadingList] = useState(true);
+  } | null>(cached?.nextCursor ?? null);
+  const [loadingList, setLoadingList] = useState(!cached);
   const [loadingMore, setLoadingMore] = useState(false);
 
   const [selectedSeriesId, setSelectedSeriesId] = useState<string | null>(
-    initialSeriesId ?? null,
+    cached ? cached.selectedSeriesId : (initialSeriesId ?? null),
   );
   const [selectedDraftReceiptId, setSelectedDraftReceiptId] = useState<
     string | null
-  >(null);
+  >(cached?.selectedDraftReceiptId ?? null);
   const [seriesData, setSeriesData] =
-    useState<ScienceBundleSeriesClientResponse | null>(null);
+    useState<ScienceBundleSeriesClientResponse | null>(
+      cached?.seriesData ?? null,
+    );
   const seriesDataRef = useRef<ScienceBundleSeriesClientResponse | null>(null);
   seriesDataRef.current = seriesData;
   const [loadingSeries, setLoadingSeries] = useState(false);
 
   const [activeVersionId, setActiveVersionId] = useState<string | null>(
-    initialVersionId ?? null,
+    cached ? cached.activeVersionId : (initialVersionId ?? null),
   );
   const [compareVersionId, setCompareVersionId] = useState<string | null>(null);
   const [compareMode, setCompareMode] = useState<CompareMode>('single');
   const [drawTool, setDrawTool] = useState<DrawTool>('browse');
-  const [showRaster, setShowRaster] = useState(false);
+  const [rasterVersionId, setRasterVersionId] = useState<string | null>(null);
   const [activePeakId, setActivePeakId] = useState<string | null>(null);
 
   const [selectedAnnotationId, setSelectedAnnotationId] = useState<
@@ -2550,15 +2680,24 @@ function ScienceReviewBoardContent({
     return abortAllActions;
   }, [cache, scopeKey, abortAllActions]);
 
-  // Apply deep-link navigation updates within the same scope without wiping cached lists.
-  useEffect(() => {
-    if (!initialSeriesId) return;
-    setSelectedSeriesId(initialSeriesId);
-    setSelectedDraftReceiptId(null);
-    if (initialVersionId) {
-      setActiveVersionId(initialVersionId);
-    }
-  }, [initialSeriesId, initialVersionId]);
+  useLayoutEffect(() => {
+    if (!listData || !listAuthority.current) return;
+    cache.rememberBoardView(scopeKey, viewKey, {
+      authority: listAuthority.current,
+      listData,
+      bundles,
+      draftReceipts,
+      nextCursor,
+      warnCursor,
+      history,
+      historyOpen,
+      selectedSeriesId,
+      selectedDraftReceiptId,
+      seriesData: seriesData?.seriesId === selectedSeriesId ? seriesData : null,
+      activeVersionId,
+      followRequest: followRequest.current,
+    });
+  });
 
   const handleClientError = useCallback((err: unknown, previewKey?: string) => {
     if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -2613,27 +2752,30 @@ function ScienceReviewBoardContent({
   // Load page 1 of bundles + pending draft receipts.
   useEffect(() => {
     const controller = new AbortController();
-    setLoadingList(true);
     setBoardError(null);
-    setHistory(null);
-    setHistoryOpen(false);
+    if (reloadNonce > 0) {
+      setHistory(null);
+      setHistoryOpen(false);
+    }
     const requestScope = scopeRef.current;
-    void Promise.all([
+    const pendingList = Promise.all([
       cache.listBundles(requestScope, controller.signal, {
         ...(threadId ? { threadId } : {}),
         limit: 20,
-        bypassCache: reloadNonce > 0,
+        bypassCache: warm || reloadNonce > 0,
       }),
       initialRequestId && threadId
         ? cache.listBundles(requestScope, controller.signal, {
             threadId,
             requestId: initialRequestId,
-            bypassCache: reloadNonce > 0,
+            bypassCache: warm || reloadNonce > 0,
           })
         : undefined,
-    ])
+    ]);
+    const authority = cache.getScopeSignal();
+    void pendingList
       .then(([res, located]) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || authority.aborted) return;
         const exact = located?.draftReceipts.find(
           (row) =>
             row.requestId === initialRequestId &&
@@ -2649,7 +2791,15 @@ function ScienceReviewBoardContent({
               ),
             ]
           : res.draftReceipts;
-        setListData(res);
+        listAuthority.current = authority;
+        const nextList = { ...res, draftReceipts: pending };
+        if (
+          warm &&
+          reloadNonce === 0 &&
+          JSON.stringify(nextList) === JSON.stringify(listDataRef.current)
+        )
+          return;
+        setListData(nextList);
         setBundles(res.bundles);
         setDraftReceipts(pending);
         setNextCursor(res.nextCursor);
@@ -2658,7 +2808,7 @@ function ScienceReviewBoardContent({
           if (followRequest.current) return null;
           if (
             prev &&
-            (prev === initialSeriesIdRef.current ||
+            (prev === initialSeriesId ||
               prev === seriesDataRef.current?.seriesId ||
               res.bundles.some((b) => b.seriesId === prev))
           ) {
@@ -2690,6 +2840,8 @@ function ScienceReviewBoardContent({
     scopeKey,
     threadId,
     initialRequestId,
+    initialSeriesId,
+    warm,
     reloadNonce,
     handleClientError,
   ]);
@@ -2701,15 +2853,20 @@ function ScienceReviewBoardContent({
       return;
     }
     const controller = new AbortController();
-    setLoadingSeries(true);
-    setBoardError(null);
-    void cache
-      .readSeries(scopeRef.current, selectedSeriesId, controller.signal, {
+    setLoadingSeries(seriesDataRef.current?.seriesId !== selectedSeriesId);
+    const pendingSeries = cache.readSeries(
+      scopeRef.current,
+      selectedSeriesId,
+      controller.signal,
+      {
         ...(threadId ? { threadId } : {}),
-        bypassCache: reloadNonce > 0,
-      })
+        bypassCache: warm || reloadNonce > 0,
+      },
+    );
+    const authority = cache.getScopeSignal();
+    void pendingSeries
       .then((res) => {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || authority.aborted) return;
         setSeriesData(res);
         const ascending = [...res.versions].sort(
           (a, b) => a.version - b.version,
@@ -2735,7 +2892,9 @@ function ScienceReviewBoardContent({
           return previous?.versionId ?? null;
         });
       })
-      .catch(handleClientError)
+      .catch((error) => {
+        if (!controller.signal.aborted) handleClientError(error);
+      })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingSeries(false);
       });
@@ -2746,16 +2905,19 @@ function ScienceReviewBoardContent({
     selectedSeriesId,
     selectedDraftReceiptId,
     threadId,
+    warm,
     reloadNonce,
     handleClientError,
   ]);
 
   const sortedVersions = useMemo(
     () =>
-      seriesData
+      seriesData &&
+      seriesData.seriesId === selectedSeriesId &&
+      !selectedDraftReceiptId
         ? [...seriesData.versions].sort((a, b) => a.version - b.version)
         : [],
-    [seriesData],
+    [seriesData, selectedSeriesId, selectedDraftReceiptId],
   );
 
   const latestVersion = sortedVersions[sortedVersions.length - 1];
@@ -2768,27 +2930,11 @@ function ScienceReviewBoardContent({
     );
   }, [sortedVersions, activeVersionId, latestVersion]);
 
+  const firstPeakId =
+    activeVersion?.preview.characterization?.peaks[0]?.id ?? null;
   useEffect(() => {
-    if (!activeVersion) return;
-    const hasStructuredData =
-      (activeVersion.preview.figure?.curves.some((c) => c.points.length > 0) ??
-        false) ||
-      (activeVersion.preview.computation?.series.some(
-        (s) => s.points.length > 0,
-      ) ??
-        false) ||
-      (activeVersion.preview.characterization
-        ? activeVersion.preview.characterization.raw.length > 0 ||
-          activeVersion.preview.characterization.fit.length > 0
-        : false);
-    const shouldShowRaster =
-      !hasStructuredData && Boolean(activeVersion.preview.rasterObjectId);
-    setShowRaster(shouldShowRaster);
-    if (shouldShowRaster) setDrawTool('browse');
-    setActivePeakId(
-      activeVersion.preview.characterization?.peaks[0]?.id ?? null,
-    );
-  }, [activeVersion]);
+    setActivePeakId(firstPeakId);
+  }, [activeVersion?.versionId, firstPeakId]);
 
   const compareVersion = useMemo(() => {
     if (sortedVersions.length < 2) return undefined;
@@ -2803,7 +2949,9 @@ function ScienceReviewBoardContent({
       .find((v) => v.versionId !== activeVersion?.versionId);
   }, [sortedVersions, compareVersionId, activeVersion]);
 
-  const canWrite = seriesData?.canWrite ?? listData?.canWrite ?? false;
+  const canWrite = Boolean(
+    listData?.canWrite && (seriesData?.canWrite ?? true),
+  );
 
   const overlayGuard = useMemo(
     () => canOverlayCompare(compareVersion, activeVersion),
@@ -2842,12 +2990,18 @@ function ScienceReviewBoardContent({
     : '';
   const previewUnavailable = unavailablePreviews.has(selectedPreviewKey);
 
-  const safeRasterUrl = useMemo(() => {
-    if (!activeVersion || !activeVersion.preview.rasterObjectId)
-      return undefined;
-    const candidate = rasterUrlResolver?.(activeVersion);
+  const rasterOnly = activeVersion && isRasterOnly(activeVersion);
+  const safeRasterUrl = activeVersion && rasterUrl(activeVersion);
+  const showRaster =
+    rasterOnly ||
+    Boolean(safeRasterUrl && rasterVersionId === activeVersion?.versionId);
+  const canDrawOnCanvas = !showRaster || (rasterOnly && Boolean(safeRasterUrl));
+
+  function rasterUrl(version: ScienceBundleVersionClient) {
+    if (!version.preview.rasterObjectId) return undefined;
+    const candidate = rasterUrlResolver?.(version);
     return isSafeSameOriginRasterUrl(candidate) ? candidate : undefined;
-  }, [activeVersion, rasterUrlResolver]);
+  }
 
   const handleLoadMore = async () => {
     if (!nextCursor || loadingMore) return;
@@ -2970,10 +3124,35 @@ function ScienceReviewBoardContent({
     [],
   );
 
+  function renderRasterOnly(
+    version: ScienceBundleVersionClient,
+    canDraw: boolean,
+  ) {
+    const url = rasterUrl(version);
+    return url ? (
+      <ScienceRasterPlot
+        key={version.versionId + ':' + url}
+        version={version}
+        url={url}
+        canDraw={canDraw}
+        drawTool={canDraw ? drawTool : 'browse'}
+        selectedAnnotationId={selectedAnnotationId}
+        onSelectAnnotation={setSelectedAnnotationId}
+        onDraftAnchor={(anchor) => openComposer({ anchor, body: '' })}
+      />
+    ) : (
+      <p role="status" className={css.emptyBody}>
+        此静态图当前无法预览。
+      </p>
+    );
+  }
+
   const openKeyboardFormComposer = () => {
     if (!activeVersion || !canWrite) return;
     const panelId = activeVersion.preview.panelId;
-    const firstPeak = activeVersion.preview.characterization?.peaks[0];
+    const firstPeak = rasterOnly
+      ? undefined
+      : activeVersion.preview.characterization?.peaks[0];
     openComposer(
       {
         anchor: firstPeak
@@ -3407,7 +3586,7 @@ function ScienceReviewBoardContent({
                 variant={drawTool === 'rect' ? 'primary' : 'outline'}
                 size="sm"
                 aria-pressed={drawTool === 'rect'}
-                disabled={showRaster && Boolean(safeRasterUrl)}
+                disabled={!canDrawOnCanvas}
                 icon={<IconEditOutlineRegular size={14} />}
                 onClick={() =>
                   setDrawTool((prev) => (prev === 'rect' ? 'browse' : 'rect'))
@@ -3420,7 +3599,7 @@ function ScienceReviewBoardContent({
                 variant={drawTool === 'ellipse' ? 'primary' : 'outline'}
                 size="sm"
                 aria-pressed={drawTool === 'ellipse'}
-                disabled={showRaster && Boolean(safeRasterUrl)}
+                disabled={!canDrawOnCanvas}
                 icon={<IconEditOutlineRegular size={14} />}
                 onClick={() =>
                   setDrawTool((prev) =>
@@ -3591,25 +3770,26 @@ function ScienceReviewBoardContent({
                 </h3>
                 <div className={css.toolbarGroup}>
                   {effectiveCompareMode === 'single' &&
-                  !(showRaster && safeRasterUrl) &&
+                  canDrawOnCanvas &&
                   drawTool !== 'browse' ? (
                     <span className={css.plotHint}>
-                      在图谱上拖拽创建
+                      在{rasterOnly ? '静态图' : '图谱'}上拖拽创建
                       {drawTool === 'rect' ? '矩形' : '椭圆'}批注
                     </span>
                   ) : null}
-                  {safeRasterUrl && effectiveCompareMode === 'single' ? (
+                  {safeRasterUrl &&
+                  !rasterOnly &&
+                  effectiveCompareMode === 'single' ? (
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
-                      onClick={() =>
-                        setShowRaster((prev) => {
-                          const next = !prev;
-                          if (next) setDrawTool('browse');
-                          return next;
-                        })
-                      }
+                      onClick={() => {
+                        setRasterVersionId(
+                          showRaster ? null : activeVersion.versionId,
+                        );
+                        setDrawTool('browse');
+                      }}
                     >
                       {showRaster ? '切回交互图谱' : '查看高分静态图'}
                     </Button>
@@ -3628,8 +3808,10 @@ function ScienceReviewBoardContent({
                         </span>
                         <span>{ver.annotations.length} 条批注</span>
                       </div>
-                      {ver.manifestType ===
-                      'research-characterization-bundle' ? (
+                      {isRasterOnly(ver) ? (
+                        renderRasterOnly(ver, false)
+                      ) : ver.manifestType ===
+                        'research-characterization-bundle' ? (
                         <ScienceCharacterizationPlot
                           version={ver}
                           drawTool="browse"
@@ -3653,6 +3835,8 @@ function ScienceReviewBoardContent({
                     </div>
                   ))}
                 </div>
+              ) : rasterOnly ? (
+                renderRasterOnly(activeVersion, canWrite)
               ) : showRaster && safeRasterUrl ? (
                 <img
                   src={safeRasterUrl}
@@ -3960,7 +4144,6 @@ function sameActiveTarget(
  * Registers the Science Review Board strictly via DSH public APIs:
  * - `sidebarRightTabs.register`
  * - `slots.register('sidebar.right.pane.tab')`
- * - `slots.register('conversation.session.header.actions')` (ONLY when org+employee has `allrice.materials-science` enabled)
  * - `slots.register('conversation.input.dock')` (null capture for Option A draft insertion with zero auto-send)
  */
 export function bindEmployeeScienceReviewBoard(
@@ -4024,22 +4207,12 @@ export function bindEmployeeScienceReviewBoard(
           packRead = undefined;
           notifyPackState();
           if (
-            findEnabledSciencePack(
+            !findEnabledSciencePack(
               res.packs,
               view.root.target.employeeInstanceId,
             )
           ) {
-            void sharedScienceReviewBoardCache
-              .listBundles(bScope, attempt, {
-                threadId: view.root.target.threadId,
-                limit: 20,
-              })
-              .then(() => {
-                if (!attempt.aborted) notifyPackState();
-              })
-              .catch(() => {
-                if (!attempt.aborted) notifyPackState();
-              });
+            sharedScienceReviewBoardCache.switchScope(null);
           }
         })
         .catch((error) => {
@@ -4098,25 +4271,37 @@ export function bindEmployeeScienceReviewBoard(
     void tick;
     const view = activeViewForSession(sessionId);
     const denied = readAuthority?.aborted || packRead === 'denied';
-    const cached =
+    const packScope =
       view && !denied
-        ? peekCachedIndustryPacks(
-            packScopeFromView(view, workbench.loginSessionId),
-          )
+        ? packScopeFromView(view, workbench.loginSessionId)
         : undefined;
+    const fresh = packScope && peekCachedIndustryPacks(packScope);
+    const previous =
+      !fresh && packScope && peekCachedIndustryPacks(packScope, true);
+    const cached =
+      fresh ??
+      (previous &&
+      view &&
+      findEnabledSciencePack(
+        previous.packs,
+        view.root.target.employeeInstanceId,
+      )
+        ? previous
+        : undefined);
     const loading = !cached && !denied && packRead !== 'failed';
-    // Any visible entry point may be the first to render after the shared TTL.
+    // The current grant's last pack result keeps the tab visible while
+    // revalidating after the shared TTL.
     useEffect(() => {
       if (
         active &&
         view &&
-        loading &&
+        !fresh &&
         packRead === undefined &&
         activeViewForSession(sessionId) === view
       ) {
         syncScope();
       }
-    }, [active, loading, sessionId, view]);
+    }, [active, fresh, sessionId, view]);
     if (!view) return { view, status: 'loading' };
     if (!cached) return { view, status: loading ? 'loading' : 'failed' };
     const enabled = findEnabledSciencePack(
@@ -4129,6 +4314,7 @@ export function bindEmployeeScienceReviewBoard(
   ctx.inject(
     ['sidebarRightTabs', 'sidebarRight', 'conversation', 'sessions'],
     (native) => {
+      active.addEventListener('abort', onAuthorityAbort, { once: true });
       const offSelection = selection.subscribe(syncScope);
       const offDirectory = workbench.subscribeDirectory(() => {
         sharedScienceReviewBoardCache.invalidate();
@@ -4155,22 +4341,6 @@ export function bindEmployeeScienceReviewBoard(
           };
         }, [sessionId, inputActions]);
         return null;
-      }
-
-      function ScienceHeaderAction({
-        sessionId,
-      }: PropsRuntime<'conversation.session.header.actions'>) {
-        const { status } = useSessionSciencePack(sessionId, true);
-        if (status !== 'enabled') return null;
-        return (
-          <ScienceHeaderButton
-            onClick={() => {
-              native.sidebarRight.openResource(
-                formatScienceBundleResourceAddress({ sessionId }),
-              );
-            }}
-          />
-        );
       }
 
       function ScienceRightPaneTab({
@@ -4328,17 +4498,6 @@ export function bindEmployeeScienceReviewBoard(
         ),
       );
 
-      native.slots.inject('conversation.session.header.actions', () =>
-        native.slots.register(
-          {
-            name: 'conversation.session.header.actions',
-            id: 'allrice-science-review-board.header',
-            order: 25,
-          },
-          ScienceHeaderAction,
-        ),
-      );
-
       native.slots.inject('conversation.input.dock', () =>
         native.slots.register(
           {
@@ -4356,6 +4515,7 @@ export function bindEmployeeScienceReviewBoard(
         readAuthority?.removeEventListener('abort', onAuthorityAbort);
         editors.clear();
         lifetime.abort();
+        active.removeEventListener('abort', onAuthorityAbort);
       });
     },
   );
