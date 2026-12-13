@@ -5,6 +5,7 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
 } from '@allrice/contracts';
+import { getPrivateFileStagingReader } from './authorized-file-resource.ts';
 import * as database from './core/client.ts';
 import { transactionRetryCounts } from './core/transaction-retries.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
@@ -55,6 +56,7 @@ import {
 import {
   addScienceBundleAnnotation,
   listScienceBundles,
+  openScienceDraftPreview,
   readScienceBundleSeries,
 } from './science-review-board.ts';
 import { listWorkspaceFiles } from './workspace/service.ts';
@@ -795,11 +797,11 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       replacesFeedbackIds: [annotation.id],
     };
 
-    const list = () =>
+    const list = (partition?: 'blocked') =>
       listScienceBundles(
         env.context,
         employeeInstanceId,
-        { workspaceId, threadId: env.f.session },
+        { workspaceId, threadId: env.f.session, partition },
         db,
       );
     return {
@@ -862,6 +864,50 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       expect(
         (await list()).draftReceipts.map((r) => r.receiptId).sort(),
       ).toEqual([report!.id, stale.receipts[0]!.id].sort());
+      const get = vi.fn(env.storage.get.bind(env.storage));
+      const preview = (receipt: (typeof draft.receipts)[number]) =>
+        openScienceDraftPreview(
+          env.context,
+          {
+            workspaceId,
+            employeeInstanceId,
+            threadId: env.f.session,
+            receiptId: receipt.id,
+            candidateDigest: receipt.candidateDigest,
+          },
+          { get },
+          new AbortController().signal,
+          db,
+        );
+      const [, coordinate, occurrence] = report!.requestId.split(':');
+      await expect(
+        findDEntryNativeDelivery(
+          env.context,
+          {
+            workspaceId,
+            employeeInstanceId,
+            threadId: env.f.session,
+          },
+          coordinate!,
+          occurrence!,
+        ),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(preview(manifest!)).rejects.toMatchObject({
+        code: 'bundle_not_found',
+      });
+      expect(get).not.toHaveBeenCalled();
+      const candidate = await preview(report!);
+      const reader = getPrivateFileStagingReader(await candidate.open());
+      const bytes: Uint8Array[] = [];
+      for (
+        let chunk = await reader.read();
+        !chunk.done;
+        chunk = await reader.read()
+      )
+        bytes.push(chunk.value);
+      reader.releaseLock();
+      expect(Buffer.concat(bytes).toString()).toBe('figure-21');
+      await candidate.reauthorize(new AbortController().signal);
       const release = (receipt: (typeof draft.receipts)[number]) =>
         applyScienceGateOverride(
           env.context,
@@ -884,6 +930,26 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         version: 2,
         fileName: 'si_band_v2.png',
       });
+      await expect(
+        candidate.reauthorize(new AbortController().signal),
+      ).rejects.toMatchObject({
+        code: 'bundle_not_found',
+      });
+      await expect(preview(report!)).rejects.toMatchObject({
+        code: 'bundle_not_found',
+      });
+      await expect(
+        findDEntryNativeDelivery(
+          env.context,
+          {
+            workspaceId,
+            employeeInstanceId,
+            threadId: env.f.session,
+          },
+          coordinate!,
+          occurrence!,
+        ),
+      ).resolves.toBe(report!.draftObjectId);
       const resultVersionId = approved.publishedVersionId;
       expect((await read()).versions).toMatchObject([
         {
@@ -1073,9 +1139,32 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       await expect(
         publish(env, 24, '/work/other/si_band_v2.png', declaration),
       ).rejects.toMatchObject(rejected);
+      const blocked = await publish(
+        env,
+        25,
+        nextPath,
+        declaration,
+        undefined,
+        'blocked',
+      );
+      expect(blocked.outcome).toBe('blocked');
+      const readBlocked = vi.fn(env.storage.get.bind(env.storage));
       await expect(
-        publish(env, 25, nextPath, declaration, undefined, 'blocked'),
-      ).resolves.toMatchObject({ outcome: 'blocked' });
+        openScienceDraftPreview(
+          env.context,
+          {
+            workspaceId,
+            employeeInstanceId,
+            threadId: env.f.session,
+            receiptId: blocked.receipts[0]!.id,
+            candidateDigest: blocked.receipts[0]!.candidateDigest,
+          },
+          { get: readBlocked },
+          new AbortController().signal,
+          db,
+        ),
+      ).rejects.toMatchObject({ code: 'bundle_not_found' });
+      expect(readBlocked).not.toHaveBeenCalled();
       await expect(
         publish(env, 26, nextPath, declaration, undefined, 'warn'),
       ).resolves.toMatchObject({ outcome: 'warn_draft' });
@@ -1113,10 +1202,12 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       expect(second.versionIds).toHaveLength(2);
       const board = await list();
       expect(board.bundles.map((b) => b.fileName)).toEqual(['si_band_v2.png']);
-      expect(board.draftReceipts.map((r) => r.citationVerdict).sort()).toEqual([
-        'blocked',
+      expect(board.draftReceipts.map((r) => r.citationVerdict)).toEqual([
         'warn',
       ]);
+      expect(
+        (await list('blocked')).draftReceipts.map((r) => r.citationVerdict),
+      ).toEqual(['blocked']);
       const [metadata] =
         await db`select a.provenance->'scienceBundle' as bundle, d.object_id
         from allrice_workbench_artifacts a join allrice_deliverable_versions d on d.id=${second.versionIds[1]!}

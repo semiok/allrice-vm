@@ -1,13 +1,17 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
+  makeObjectKey,
+  type StorageObject,
   type ScienceAnnotationAnchor,
   type ScienceManifestType,
 } from '@allrice/contracts';
+import { getPrivateFileStagingReader } from './authorized-file-resource.ts';
 import * as database from './core/client.ts';
+import { findDEntryNativeDelivery } from './d-entry-native-delivery.ts';
+import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
 import { DataAccessError } from './data.ts';
 import {
   employeeManifest,
@@ -18,7 +22,10 @@ import {
   createSession,
   ensureBootstrapPortalPrincipal,
 } from './identity.ts';
-import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import {
+  createRuntimeFixtureDatabase,
+  runtimeFixtureStorage,
+} from './runtime.fixture.ts';
 import {
   setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
@@ -28,6 +35,7 @@ import {
   createScienceRevisionDraft,
   listScienceBundles,
   markScienceBundleAnnotationAddressed,
+  openScienceDraftPreview,
   readScienceBundleSeries,
 } from './science-review-board.ts';
 
@@ -36,51 +44,21 @@ function sha256Digest(text: string): string {
 }
 
 function createCountingDatabase(db: ReturnType<typeof database.getDatabase>) {
-  let count = 0;
-
-  function wrapSql<T extends object>(target: T): T {
-    return new Proxy(target, {
-      apply(fn, thisArg, argArray) {
-        if (Array.isArray(argArray[0]) && 'raw' in argArray[0]) {
-          count += 1;
-        }
-        return Reflect.apply(
-          fn as (...args: unknown[]) => unknown,
-          thisArg,
-          argArray,
-        );
-      },
-      get(obj, prop, receiver) {
-        if (prop === 'begin') {
-          return (...args: unknown[]) => {
-            const cbIndex = typeof args[0] === 'function' ? 0 : 1;
-            const cb = args[cbIndex] as (
-              tx: postgres.TransactionSql,
-            ) => Promise<unknown>;
-            const wrappedArgs = [...args];
-            wrappedArgs[cbIndex] = (tx: postgres.TransactionSql) =>
-              cb(wrapSql(tx));
-            return (
-              obj as unknown as {
-                begin: (...a: unknown[]) => Promise<unknown>;
-              }
-            ).begin(...wrappedArgs);
-          };
-        }
-        const value = Reflect.get(obj, prop, receiver);
-        return typeof value === 'function' ? value.bind(obj) : value;
-      },
-    });
-  }
-
+  // postgres.js debug records statements sent to PG, excluding interpolated
+  // fragments. Keep BEGIN/COMMIT separately for transaction depth assertions.
+  const statements: { connection: number; query: string; params: unknown[] }[] =
+    [];
+  db.options.debug = (connection, query, params) =>
+    statements.push({ connection, query, params });
   return {
-    db: wrapSql(db),
-    reset() {
-      count = 0;
+    db,
+    statements,
+    reset: () => {
+      statements.length = 0;
     },
-    getCount() {
-      return count;
-    },
+    getCount: () =>
+      statements.filter(({ query }) => /^\s*(?:select|with)\b/i.test(query))
+        .length,
   };
 }
 
@@ -297,6 +275,22 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  async function enableReviewPack(organizationId: string) {
+    await setOrganizationIndustryPack(
+      platformAdmin.context,
+      organizationId,
+      {
+        packId: MATERIALS_SCIENCE_PACK_ID,
+        enabled: true,
+        memoryTierMiB: 4096,
+        expectedRevision: 0,
+        reason: 'Enable materials science pack for review tests',
+      },
+      undefined,
+      fixture.db,
+    );
+  }
 
   it('works safely with 0 rows in allrice_science_delivery_receipts and excludes non-science deliverables', async () => {
     const member = await createPrincipal('Zero Receipts Lab', 'member');
@@ -835,20 +829,32 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       warn: 0,
       blocked: 0,
     });
-    expect(
-      listed.draftReceipts.find((r) => r.receiptId === blockedReceiptId)
-        ?.citationSummary.items[0],
-    ).toMatchObject({
-      verdict: 'blocked_retracted',
-      detail: 'retracted · notice',
-      source: 'Retraction Watch',
+    const history = await listScienceBundles(
+      labA.context,
+      empA.employeeInstanceId,
+      {
+        workspaceId: labA.workspaceId,
+        threadId: empA.threadId,
+        partition: 'blocked',
+      },
+      fixture.db,
+    );
+    expect(history.draftReceipts).toHaveLength(1);
+    expect(history.draftReceipts[0]).toMatchObject({
+      receiptId: blockedReceiptId,
+      citationVerdict: 'blocked',
+      citationSummary: {
+        items: [
+          {
+            verdict: 'blocked_retracted',
+            detail: 'retracted · notice',
+            source: 'Retraction Watch',
+          },
+        ],
+      },
     });
-    // Only warn & blocked draft receipts appear (unlinked pass is excluded), and warn draft includes override!
-    expect(listed.draftReceipts).toHaveLength(2);
-    expect(
-      listed.draftReceipts.find((r) => r.receiptId === blockedReceiptId)
-        ?.citationVerdict,
-    ).toBe('blocked');
+    // Unlinked passes remain excluded. Legacy audit-only overrides are visible.
+    expect(listed.draftReceipts).toHaveLength(1);
     const warnDraft = listed.draftReceipts.find(
       (r) => r.receiptId === warnDraftReceiptId,
     );
@@ -1280,4 +1286,346 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     expect(tx2Result.idempotentReplay).toBe(true);
     expect(tx2Result.annotation.id).toBe(sharedId);
   });
+  it('keeps warning and history cursors independent and locates only the complete request ID', async () => {
+    const member = await createPrincipal('Receipt Pages Lab', 'member');
+    const scope = {
+      organizationId: member.organizationId,
+      workspaceId: member.workspaceId,
+      ownerId: member.user.id,
+    };
+    await enableReviewPack(scope.organizationId);
+    const employee = await seedEmployeeAndThread(scope);
+    const { db } = fixture;
+    const oldRequest = 'dsh-delivery:' + 'a'.repeat(64) + ':' + 'f'.repeat(64);
+    await db`
+      insert into allrice_science_delivery_receipts
+        (id, organization_id, workspace_id, owner_id, thread_id, run_id, request_id,
+         pack_id, pack_version, manifest_type, candidate_digest, input_tree_digest,
+         output_tree_digest, citation_verdict, citation_summary, created_at)
+      select gen_random_uuid(), ${scope.organizationId}, ${scope.workspaceId}, ${scope.ownerId},
+        ${employee.threadId}, ${employee.runId}, case when n = 0 then ${oldRequest} else 'receipt-' || n end,
+        ${MATERIALS_SCIENCE_PACK_ID}, ${MATERIALS_SCIENCE_PACK_VERSION}, 'research-figure-bundle',
+        ${sha256Digest('candidate')}, ${sha256Digest('input')}, ${sha256Digest('output')},
+        case when n <= 21 then 'warn' else 'blocked' end,
+        ${db.json({
+          items: [
+            {
+              doi: '10.1000/246',
+              status: 'warn_unverified',
+              title:
+                '<jats:title>Cs&lt;sub&gt;2&lt;/sub&gt;AgBiBr<sub>6</sub> Fe<sup>3+</sup> &alpha; &#945; &#x3b2; <mml:math><mml:mi>x</mml:mi><mml:annotation>duplicate</mml:annotation></mml:math> x < y <script>hidden</script></jats:title>',
+            },
+          ],
+        })},
+        '2026-12-01T00:00:00Z'::timestamptz + n * interval '1 microsecond'
+      from generate_series(0, 1521) n`;
+    const options = {
+      workspaceId: scope.workspaceId,
+      threadId: employee.threadId,
+    };
+    const list = (query = {}) =>
+      listScienceBundles(
+        member.context,
+        employee.employeeInstanceId,
+        { ...options, ...query },
+        db,
+      );
+    await db`analyze allrice_science_delivery_receipts`;
+    const counter = createCountingDatabase(db);
+    const warn = await list();
+    expect(counter.getCount()).toBe(3);
+    const draftQuery = counter.statements.find(
+      ({ query }) =>
+        query.includes('from allrice_science_delivery_receipts r\n') &&
+        query.includes('as cursor_created_at'),
+    )!;
+    const plan = await db.unsafe(
+      'explain (analyze, buffers, format json) ' + draftQuery.query,
+      draftQuery.params as never[],
+    );
+    expect(JSON.stringify(plan)).toContain(
+      'allrice_science_receipts_pending_page_idx',
+    );
+    console.info('Science draft pages EXPLAIN', JSON.stringify(plan));
+    expect(warn.draftReceipts.map(({ requestId }) => requestId)).toEqual(
+      Array.from({ length: 20 }, (_, i) => 'receipt-' + (21 - i)),
+    );
+    const older = await list({
+      partition: 'warn',
+      draftCursor: warn.nextDraftCursor,
+    });
+    expect(older.draftReceipts.map(({ requestId }) => requestId)).toEqual([
+      'receipt-1',
+      oldRequest,
+    ]);
+    expect(older.nextDraftCursor).toBeNull();
+    expect(older.draftReceipts[1]?.citationSummary.items[0]?.title).toBe(
+      'Cs₂AgBiBr₆ Fe³⁺ α α β x x < y',
+    );
+    const history = await list({ partition: 'blocked' });
+    expect(history.draftReceipts).toHaveLength(20);
+    expect(
+      history.draftReceipts.every(
+        ({ citationVerdict }) => citationVerdict === 'blocked',
+      ),
+    ).toBe(true);
+    const next = await list({
+      partition: 'blocked',
+      draftCursor: history.nextDraftCursor,
+    });
+    expect(next.draftReceipts).toHaveLength(20);
+    expect(
+      next.draftReceipts.some(({ receiptId }) =>
+        history.draftReceipts.some((r) => r.receiptId === receiptId),
+      ),
+    ).toBe(false);
+    const exact = await list({ requestId: oldRequest });
+    expect(exact.draftReceipts.map(({ requestId }) => requestId)).toEqual([
+      oldRequest,
+    ]);
+    expect(exact.bundles).toEqual([]);
+    expect(
+      (await list({ requestId: oldRequest.slice(0, -1) })).draftReceipts,
+    ).toEqual([]);
+  });
+
+  it('stages exact candidate bytes with four lock-free snapshots independently of file size and stops on revocation', async () => {
+    const member = await createPrincipal('Candidate Bytes Lab', 'member');
+    const scope = {
+      organizationId: member.organizationId,
+      workspaceId: member.workspaceId,
+      ownerId: member.user.id,
+    };
+    await enableReviewPack(scope.organizationId);
+    const employee = await seedEmployeeAndThread(scope);
+    const { db } = fixture;
+    const storage = runtimeFixtureStorage(db);
+    const counter = createCountingDatabase(db);
+    const signal = new AbortController().signal;
+    const input = async (text: string) => {
+      const objectId = randomUUID();
+      const receiptId = randomUUID();
+      const object: StorageObject = {
+        ...scope,
+        id: objectId,
+        key: makeObjectKey({ ...scope, category: 'exports', objectId }),
+        sizeBytes: Buffer.byteLength(text),
+        checksum: sha256Digest(text),
+        mediaType: 'text/markdown',
+        immutable: true,
+        deletedAt: null,
+        retentionUntil: null,
+      };
+      await storage.put(object, new Blob([text]).stream());
+      const prefix = 'dsh-delivery:' + 'a'.repeat(64) + ':';
+      const requestId =
+        prefix + createHash('sha256').update(receiptId).digest('hex');
+      await db`
+        insert into allrice_storage_objects
+          (id, organization_id, workspace_id, owner_id, category, object_key, media_type,
+           size_bytes, checksum, visibility, immutable, state)
+        values (${objectId}, ${scope.organizationId}, ${scope.workspaceId}, ${scope.ownerId},
+          'exports', ${object.key}, 'text/markdown', ${object.sizeBytes}, ${object.checksum}, 'private', true, 'ready')`;
+      await db`
+        insert into allrice_science_delivery_receipts
+          (id, organization_id, workspace_id, owner_id, thread_id, run_id, request_id,
+           pack_id, pack_version, manifest_type, candidate_digest, input_tree_digest,
+           output_tree_digest, draft_object_id, citation_verdict, citation_summary)
+        values (${receiptId}, ${scope.organizationId}, ${scope.workspaceId}, ${scope.ownerId},
+          ${employee.threadId}, ${employee.runId}, ${requestId}, ${MATERIALS_SCIENCE_PACK_ID},
+          ${MATERIALS_SCIENCE_PACK_VERSION}, 'research-report-delivery',
+          ${object.checksum}, ${sha256Digest('input')}, ${sha256Digest('output')}, ${objectId}, 'warn',
+          ${db.json({
+            totalCitations: 1,
+            verifiedCount: 0,
+            warnCount: 1,
+            blockedCount: 0,
+            retractedCount: 0,
+            fabricatedCount: 0,
+            warningIds: ['warn-1'],
+            entries: [],
+            draftDelivery: {
+              path: '/work/report.md',
+              fileName: 'report.md',
+              requestPrefix: prefix,
+              executionId: randomUUID(),
+              format: 'markdown',
+              mediaType: object.mediaType,
+              sizeBytes: object.sizeBytes,
+            },
+          })})`;
+      return {
+        requestId,
+        value: {
+          employeeInstanceId: employee.employeeInstanceId,
+          threadId: employee.threadId,
+          workspaceId: scope.workspaceId,
+          receiptId,
+          candidateDigest: object.checksum,
+        },
+      };
+    };
+    const small = '# 审阅\n';
+    const large = small.repeat(90_000);
+    const inputs = [await input(small), await input(large)];
+    const open = (
+      value = inputs[0]!.value,
+      source: Pick<typeof storage, 'get'> = storage,
+      context = member.context,
+    ) => openScienceDraftPreview(context, value, source, signal, db);
+    const stage = async (preview: Awaited<ReturnType<typeof open>>) => {
+      const reader = getPrivateFileStagingReader(await preview.open());
+      expect(reader.verifiesAtEof).toBe(true);
+      const chunks: Uint8Array[] = [];
+      try {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) return Buffer.concat(chunks);
+          chunks.push(next.value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    };
+
+    for (const [index, text] of [small, large].entries()) {
+      const { value } = inputs[index]!;
+      counter.reset();
+      const started = performance.now();
+      const preview = await open(value, {
+        get: (object) => {
+          expect(counter.statements.at(-1)?.query).toBe('commit');
+          return storage.get(object);
+        },
+      });
+      expect(await stage(preview)).toEqual(Buffer.from(text));
+      await preview.reauthorize(signal);
+      expect(counter.getCount()).toBe(4);
+      const statements = counter.statements.map(({ query }) => query);
+      expect(statements).toHaveLength(12);
+      for (let i = 0; i < statements.length; i += 3) {
+        const snapshot = counter.statements.slice(i, i + 3);
+        expect(new Set(snapshot.map(({ connection }) => connection)).size).toBe(
+          1,
+        );
+        expect(statements[i]).toMatch(
+          /^begin isolation level repeatable read read only/i,
+        );
+        expect(statements[i + 1]).not.toMatch(
+          /\bfor\s+(?:(?:no\s+key\s+)?update|(?:key\s+)?share)\b|pg_advisory/i,
+        );
+        expect(statements[i + 2]).toBe('commit');
+      }
+      console.info('Science preview PG budget', {
+        bytes: preview.sizeBytes,
+        queries: counter.getCount(),
+        elapsedMs: Math.round(performance.now() - started),
+      });
+    }
+
+    const { requestId, value } = inputs[0]!;
+    const noTouch = { get: vi.fn(storage.get.bind(storage)) };
+    await expect(
+      open({ ...value, candidateDigest: sha256Digest('wrong') }, noTouch),
+    ).rejects.toMatchObject({ code: 'bundle_not_found' });
+    await expect(
+      open({ ...value, threadId: randomUUID() }, noTouch),
+    ).rejects.toMatchObject({ code: 'bundle_not_found' });
+    const [org] = await db<{ slug: string }[]>`
+      select slug from allrice_organizations where id = ${scope.organizationId}`;
+    const colleague = await ensureBootstrapPortalPrincipal(
+      {
+        organizationSlug: org!.slug,
+        organizationName: 'Candidate Bytes Lab',
+        workspaceSlug: 'default',
+        workspaceName: 'Default Workspace',
+        email: 'candidate-' + randomUUID() + '@example.test',
+        displayName: 'Colleague',
+        role: 'admin',
+      },
+      db,
+    );
+    const colleagueLogin = await createSession(colleague.user.id);
+    const colleagueContext = await authenticateSession(colleagueLogin.token, {
+      organizationId: scope.organizationId,
+      workspaceId: scope.workspaceId,
+    });
+    expect(colleagueContext).not.toBeNull();
+    await expect(open(value, noTouch, colleagueContext!)).rejects.toMatchObject(
+      { code: 'not_found' },
+    );
+    const outsider = await createPrincipal('Outside Preview Tenant', 'admin');
+    await expect(open(value, noTouch, outsider.context)).rejects.toBeInstanceOf(
+      DataAccessError,
+    );
+    expect(noTouch.get).not.toHaveBeenCalled();
+    await expect(
+      findDEntryNativeDelivery(
+        member.context,
+        value,
+        ...(requestId.split(':').slice(1) as [string, string]),
+      ),
+    ).rejects.toMatchObject({ code: 'not_found' });
+
+    const corrupt = await open(value, {
+      get: async () =>
+        new Blob([Buffer.alloc(Buffer.byteLength(small), 0x61)]).stream(),
+    });
+    await expect(stage(corrupt)).rejects.toMatchObject({
+      code: 'bundle_not_found',
+    });
+
+    const role = (
+      role: 'member' | 'viewer',
+    ) => db`update allrice_memberships set role = ${role}
+      where organization_id = ${scope.organizationId} and user_id = ${scope.ownerId}`;
+    try {
+      await expect(
+        open(value, {
+          get: async (object) => {
+            const stream = await storage.get(object);
+            await role('viewer');
+            return stream;
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(open(value, noTouch)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await role('member');
+      const beforeEof = await open(value, {
+        get: async () =>
+          new ReadableStream<Uint8Array>(
+            {
+              start(controller) {
+                controller.enqueue(Buffer.from(small));
+              },
+              async pull(controller) {
+                await role('viewer');
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+      });
+      await expect(stage(beforeEof)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await role('member');
+      const staged = await open(value);
+      await stage(staged);
+      await db`insert into allrice_settings (scope_type, key, value)
+        values ('system', ${dEntryReleasePolicyKey}, ${db.json({ revision: 'closed', defaultGeneration: '3.x', selections: [] })})`;
+      await expect(staged.reauthorize(signal)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      await expect(open(value, noTouch)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+    } finally {
+      await role('member');
+      await db`delete from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey}`;
+    }
+    expect(noTouch.get).not.toHaveBeenCalled();
+  }, 30_000);
 });

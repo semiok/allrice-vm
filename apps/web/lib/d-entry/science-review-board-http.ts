@@ -2,6 +2,7 @@ import {
   ScienceManifestTypeSchema,
   UuidSchema,
   type RequestContext,
+  type StoragePort,
 } from '@allrice/contracts';
 import {
   AddScienceBundleAnnotationInputSchema,
@@ -10,12 +11,12 @@ import {
   IdentityError,
   ListScienceBundlesQuerySchema,
   MarkScienceAnnotationAddressedInputSchema,
-  ScienceBundleCursorSchema,
   ScienceReviewBoardError,
   addScienceBundleAnnotation,
   createScienceRevisionDraft,
   listScienceBundles,
   markScienceBundleAnnotationAddressed,
+  openScienceDraftPreview,
   readScienceBundleSeries,
   withQueuedDatabaseRead,
 } from '@allrice/database';
@@ -23,15 +24,20 @@ import { apiProblem, isRequestValidationError } from '../api-error-response';
 import { extractPgConcurrencyError } from '../execution/responses';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { getRequestContext } from '../identity/session';
+import { boundedRaster } from '../runtime/raster-preview';
+import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileHeaders } from '../workbench-files';
 import {
   EmployeePanelAccessLost,
   withEmployeePanelAccessLoss,
 } from './employee-panels-context';
+import { readPanelResourceBytes } from './employee-panels-download';
 
 export interface ScienceReviewBoardHttpDependencies {
   memberContext(request: Request): Promise<RequestContext | null>;
   listBundles: typeof listScienceBundles;
+  openDraftPreview: typeof openScienceDraftPreview;
+  storage(): Pick<StoragePort, 'get'>;
   readSeries: typeof readScienceBundleSeries;
   addAnnotation: typeof addScienceBundleAnnotation;
   markAnnotationAddressed: typeof markScienceBundleAnnotationAddressed;
@@ -362,8 +368,7 @@ export function mapScienceReviewBoardError(error: unknown): Response {
   );
 }
 
-function parseListCursor(params: URLSearchParams) {
-  const raw = params.get('cursor');
+function parseCursor(raw: string | null): unknown {
   if (!raw) return undefined;
   let decoded: unknown;
   try {
@@ -371,7 +376,7 @@ function parseListCursor(params: URLSearchParams) {
   } catch {
     throw new SyntaxError('Invalid cursor JSON');
   }
-  return ScienceBundleCursorSchema.parse(decoded);
+  return decoded;
 }
 
 /**
@@ -424,7 +429,16 @@ export function createScienceReviewBoardHandlers(
             ? { limit: Number(limitParam) }
             : {}),
           ...(searchParams.has('cursor')
-            ? { cursor: parseListCursor(searchParams) }
+            ? { cursor: parseCursor(searchParams.get('cursor')) }
+            : {}),
+          ...(searchParams.has('draftCursor')
+            ? { draftCursor: parseCursor(searchParams.get('draftCursor')) }
+            : {}),
+          ...(searchParams.has('partition')
+            ? { partition: searchParams.get('partition') }
+            : {}),
+          ...(searchParams.has('requestId')
+            ? { requestId: searchParams.get('requestId') }
             : {}),
         });
 
@@ -436,6 +450,95 @@ export function createScienceReviewBoardHandlers(
         return applyHeaders(Response.json(result));
       } catch (error) {
         return mapScienceReviewBoardError(error);
+      }
+    },
+
+    async previewDraft(
+      request: Request,
+      route: {
+        params: Promise<{ panelEmployeeInstanceId: string; receiptId: string }>;
+      },
+    ): Promise<Response> {
+      try {
+        const context = await withQueuedDatabaseRead(request.signal, () =>
+          dependencies.memberContext
+            ? dependencies.memberContext(request)
+            : getRequestContext(request),
+        );
+        if (!context || context.actor.type !== 'user')
+          throw new DataAccessError('authentication_required');
+
+        const { panelEmployeeInstanceId, receiptId } = await route.params;
+        const employeeInstanceId = UuidSchema.parse(
+          panelEmployeeInstanceId,
+        ).toLowerCase();
+        const query = new URL(request.url).searchParams;
+        const workspaceId = UuidSchema.parse(
+          query.get('workspaceId'),
+        ).toLowerCase();
+        assertExpectedIdentityHeaders(request, context, workspaceId);
+        assertWorkspaceAuthorized(context, workspaceId);
+        const expectedEmployee = request.headers.get(
+          'x-allrice-expected-employee-id',
+        );
+        if (
+          expectedEmployee !== null &&
+          expectedEmployee.toLowerCase() !== employeeInstanceId
+        )
+          throw new EmployeePanelAccessLost('employee');
+        if (request.headers.has('range'))
+          throw new SyntaxError('Candidate previews require a complete file');
+
+        const preview = await (
+          dependencies.openDraftPreview ?? openScienceDraftPreview
+        )(
+          context,
+          {
+            workspaceId,
+            employeeInstanceId,
+            threadId: query.get('threadId'),
+            receiptId,
+            candidateDigest: request.headers.get('x-allrice-candidate-digest'),
+          },
+          {
+            get: (object) =>
+              (dependencies.storage ?? getStorageAdapter)().get(object),
+          },
+          request.signal,
+        );
+        const bytes = await readPanelResourceBytes(
+          preview,
+          preview.maximum,
+          request.signal,
+        );
+        const image = preview.mediaType === 'image/png';
+        if (image) {
+          if (!boundedRaster(bytes, 'image/png'))
+            throw new ScienceReviewBoardError('bundle_not_found');
+        } else {
+          try {
+            new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          } catch {
+            throw new ScienceReviewBoardError('bundle_not_found');
+          }
+        }
+        await preview.reauthorize(request.signal);
+        request.signal.throwIfAborted();
+        return applyHeaders(
+          new Response(bytes, {
+            headers: {
+              'Content-Type': image ? 'image/png' : 'text/plain; charset=utf-8',
+              'Content-Length': String(bytes.byteLength),
+            },
+          }),
+        );
+      } catch (error) {
+        const failure = mapScienceReviewBoardError(error);
+        failure.headers.delete('content-type');
+        return new Response(null, {
+          status: failure.status,
+          headers: failure.headers,
+        });
       }
     },
 

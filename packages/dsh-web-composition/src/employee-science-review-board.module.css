@@ -844,3 +844,40 @@
     animation-duration: 0.01ms;
   }
 }
+
+.partitions {
+  flex: none;
+  min-width: 0;
+  background: var(--dsw-alias-bg-base);
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.partitionLabel {
+  padding: var(--ar-space-1) var(--ar-space-3);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-caption);
+}
+
+summary.partitionLabel {
+  cursor: pointer;
+}
+
+.candidateBanner {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--dsw-alias-bg-base);
+}
+
+.draftImage {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin-inline: auto;
+}
+
+.draftText {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

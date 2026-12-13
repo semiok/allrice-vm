@@ -22,6 +22,47 @@ export type ScienceReviewBoardScope = Readonly<{
 export type ScienceReviewBoardScopeKey =
   `${string}:${string}:${string}:${string}:${string}`;
 
+const SCIENCE_BUNDLE_RESOURCE_PREFIX = 'dsh-resource://allrice-science-bundle/';
+
+export function formatScienceBundleResourceAddress(input: {
+  sessionId: string;
+  seriesId?: string;
+  versionId?: string;
+  requestId?: string;
+}): string {
+  const query = new URLSearchParams();
+  if (input.seriesId) query.set('seriesId', input.seriesId);
+  if (input.versionId) query.set('versionId', input.versionId);
+  if (input.requestId) query.set('requestId', input.requestId);
+  const qs = query.toString();
+  return `${SCIENCE_BUNDLE_RESOURCE_PREFIX}${encodeURIComponent(input.sessionId)}${qs ? `?${qs}` : ''}`;
+}
+
+export function parseScienceBundleResourceAddress(address: string): {
+  sessionId: string;
+  seriesId?: string;
+  versionId?: string;
+  requestId?: string;
+} | null {
+  if (!address.startsWith(SCIENCE_BUNDLE_RESOURCE_PREFIX)) return null;
+  const rest = address.slice(SCIENCE_BUNDLE_RESOURCE_PREFIX.length);
+  const qIndex = rest.indexOf('?');
+  const rawSession = qIndex >= 0 ? rest.slice(0, qIndex) : rest;
+  if (!rawSession || rawSession.includes('/')) return null;
+  try {
+    const sessionId = decodeURIComponent(rawSession);
+    if (!sessionId) return null;
+    const params =
+      qIndex >= 0 ? new URLSearchParams(rest.slice(qIndex + 1)) : null;
+    const seriesId = params?.get('seriesId') || undefined;
+    const versionId = params?.get('versionId') || undefined;
+    const requestId = params?.get('requestId') || undefined;
+    return { sessionId, seriesId, versionId, ...(requestId && { requestId }) };
+  } catch {
+    return null;
+  }
+}
+
 export class ScienceReviewBoardClientError extends Error {
   constructor(
     readonly status: number,
@@ -260,6 +301,13 @@ export type ScienceBundleListItemClient = z.infer<
 export const ScienceDraftReceiptClientSchema = z
   .object({
     receiptId: UuidSchema,
+    requestId: z.string().min(1).max(255).optional(),
+    preview: z
+      .strictObject({
+        fileName: z.string().min(1).max(255),
+        mediaType: z.enum(['image/png', 'text/markdown', 'text/csv']),
+      })
+      .optional(),
     threadId: UuidSchema,
     runId: UuidSchema,
     packVersion: z.string().regex(/^\d+\.\d+\.\d+$/),
@@ -287,6 +335,10 @@ export type ScienceDraftReceiptClient = z.infer<
   typeof ScienceDraftReceiptClientSchema
 >;
 
+export type ScienceDraftCursor = { createdAt: string; receiptId: string };
+export type ScienceCandidatePreview =
+  { kind: 'image'; blob: Blob } | { kind: 'text'; text: string };
+
 export const ScienceBundleListClientResponseSchema = z
   .object({
     organizationId: UuidSchema,
@@ -303,6 +355,13 @@ export const ScienceBundleListClientResponseSchema = z
       })
       .strict()
       .nullable(),
+    nextDraftCursor: z
+      .strictObject({
+        createdAt: TimestampSchema,
+        receiptId: UuidSchema,
+      })
+      .nullable()
+      .optional(),
   })
   .strict();
 export type ScienceBundleListClientResponse = z.infer<
@@ -449,6 +508,7 @@ interface InflightBucket<T> {
 export function createScienceReviewBoardCache() {
   let currentScope: ScienceReviewBoardScopeKey | null = null;
   let scopeEpoch = 0;
+  let scopeController = new AbortController();
   let seqCounter = 0;
   const listCache = new Map<
     string,
@@ -465,6 +525,8 @@ export function createScienceReviewBoardCache() {
   function abortAndClear(nextScope: ScienceReviewBoardScopeKey | null) {
     currentScope = nextScope;
     scopeEpoch += 1;
+    scopeController.abort();
+    scopeController = new AbortController();
     for (const item of inflight.values()) item.controller.abort();
     inflight.clear();
     for (const controller of pendingActions) controller.abort();
@@ -540,18 +602,18 @@ export function createScienceReviewBoardCache() {
   async function runScopedRead<T>(
     scope: ScienceReviewBoardScope,
     cacheKey: string,
-    cacheMap: Map<string, CacheBucket<T>>,
+    cacheMap: Map<string, CacheBucket<T>> | undefined,
     signal: AbortSignal,
     options: { bypassCache?: boolean } | undefined,
     loader: (attemptSignal: AbortSignal) => Promise<Response>,
-    parser: (raw: unknown) => T,
+    parseResponse: (response: Response) => Promise<T>,
   ): Promise<T> {
     signal.throwIfAborted();
     const scopeKey = scienceReviewBoardScopeKey(scope);
     if (currentScope !== scopeKey) switchScope(scopeKey);
     const fullKey = `${scopeKey}|${cacheKey}`;
 
-    if (!options?.bypassCache) {
+    if (cacheMap && !options?.bypassCache) {
       const hit = cacheMap.get(fullKey);
       if (hit && Date.now() - hit.receivedAt < CACHE_TTL_MS) {
         return hit.value;
@@ -570,7 +632,7 @@ export function createScienceReviewBoardCache() {
 
     if (!pending) {
       const seq = ++seqCounter;
-      latestSeq.set(fullKey, seq);
+      if (cacheMap) latestSeq.set(fullKey, seq);
       const controller = new AbortController();
       const bucket: InflightBucket<T> = {
         controller,
@@ -601,11 +663,11 @@ export function createScienceReviewBoardCache() {
             const msg = await readErrorMessage(response);
             throw new ScienceReviewBoardClientError(response.status, null, msg);
           }
-          const parsed = parser(await response.json());
+          const parsed = await parseResponse(response);
           if (capturedEpoch !== scopeEpoch || currentScope !== scopeKey) {
             throw new DOMException('Scope stale', 'AbortError');
           }
-          if (latestSeq.get(fullKey) === seq) {
+          if (cacheMap && latestSeq.get(fullKey) === seq) {
             cacheMap.set(fullKey, { value: parsed, receivedAt: Date.now() });
           }
           return parsed;
@@ -657,6 +719,9 @@ export function createScienceReviewBoardCache() {
         manifestType?: ScienceManifestType;
         limit?: number;
         cursor?: { createdAt: string; seriesId: string };
+        partition?: 'published' | 'warn' | 'blocked';
+        draftCursor?: ScienceDraftCursor;
+        requestId?: string;
         bypassCache?: boolean;
       },
     ): Promise<ScienceBundleListClientResponse> {
@@ -666,6 +731,10 @@ export function createScienceReviewBoardCache() {
         params.set('manifestType', options.manifestType);
       if (options?.limit) params.set('limit', String(options.limit));
       if (options?.cursor) params.set('cursor', JSON.stringify(options.cursor));
+      if (options?.partition) params.set('partition', options.partition);
+      if (options?.draftCursor)
+        params.set('draftCursor', JSON.stringify(options.draftCursor));
+      if (options?.requestId) params.set('requestId', options.requestId);
       const queryStr = params.toString();
 
       return runScopedRead(
@@ -684,8 +753,10 @@ export function createScienceReviewBoardCache() {
               signal: attemptSignal,
             },
           ),
-        (raw) => {
-          const parsed = ScienceBundleListClientResponseSchema.parse(raw);
+        async (response) => {
+          const parsed = ScienceBundleListClientResponseSchema.parse(
+            await response.json(),
+          );
           assertScopeMatches(scope, parsed);
           return parsed;
         },
@@ -718,12 +789,65 @@ export function createScienceReviewBoardCache() {
               signal: attemptSignal,
             },
           ),
-        (raw) => {
-          const parsed = ScienceBundleSeriesClientResponseSchema.parse(raw);
+        async (response) => {
+          const parsed = ScienceBundleSeriesClientResponseSchema.parse(
+            await response.json(),
+          );
           assertScopeMatches(scope, parsed);
           return parsed;
         },
       );
+    },
+
+    async previewDraft(
+      scope: ScienceReviewBoardScope,
+      draft: ScienceDraftReceiptClient,
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      const scopeKey = scienceReviewBoardScopeKey(scope);
+      if (currentScope !== scopeKey) switchScope(scopeKey);
+      const authority = scopeController.signal;
+      const params = new URLSearchParams({
+        workspaceId: scope.workspaceId,
+        threadId: draft.threadId,
+      });
+      const content = await runScopedRead<ScienceCandidatePreview>(
+        scope,
+        `preview:${draft.threadId}:${draft.receiptId}:${draft.candidateDigest}`,
+        undefined,
+        signal,
+        undefined,
+        (attemptSignal) =>
+          fetch(
+            `/api/v1/d-entry/employees/${encodeURIComponent(scope.employeeInstanceId)}/science/receipts/${encodeURIComponent(draft.receiptId)}/preview?${params}`,
+            {
+              cache: 'no-store',
+              credentials: 'same-origin',
+              headers: {
+                ...scienceReviewBoardHeaders(scope),
+                'x-allrice-expected-employee-id': scope.employeeInstanceId,
+                'x-allrice-candidate-digest': draft.candidateDigest,
+              },
+              signal: attemptSignal,
+            },
+          ),
+        async (response) => {
+          const type = response.headers.get('content-type')?.split(';', 1)[0];
+          if (type === 'image/png' && draft.preview?.mediaType === 'image/png')
+            return { kind: 'image', blob: await response.blob() };
+          if (
+            type === 'text/plain' &&
+            draft.preview &&
+            draft.preview.mediaType !== 'image/png'
+          )
+            return { kind: 'text', text: await response.text() };
+          throw Error('候选文件格式无法预览。');
+        },
+      );
+      authority.throwIfAborted();
+      signal.throwIfAborted();
+      return { content, authority };
     },
 
     async runScopedAction<T>(

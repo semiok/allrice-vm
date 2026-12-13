@@ -1,4 +1,6 @@
 import {
+  MATERIALS_SCIENCE_PACK_ID,
+  type MeIndustryPackView,
   MeIndustryPacksResponseSchema,
   UpdateIndustryPackEmployeesResponseSchema,
   type IndustryPackId,
@@ -260,6 +262,19 @@ function recordScopeAccessLoss(
       void queryScope.evict('industry-packs').catch(() => {});
     }
   }
+}
+
+export function findEnabledSciencePack(
+  packs: readonly MeIndustryPackView[],
+  employeeInstanceId: string,
+): MeIndustryPackView | undefined {
+  const pack = packs.find((item) => item.packId === MATERIALS_SCIENCE_PACK_ID);
+  if (!pack) return undefined;
+  const employee = pack.employees.find(
+    (entry) =>
+      entry.instanceId.toLowerCase() === employeeInstanceId.toLowerCase(),
+  );
+  return employee?.enabled ? pack : undefined;
 }
 
 /**

@@ -97,6 +97,8 @@ export interface CitationBatchVerificationResult {
   readonly summary: ScienceCitationSummary;
   readonly upstream429Count: number;
   readonly upstream429Sources: readonly string[];
+  readonly localLimiterRejectedCount: number;
+  readonly localLimiterRejectedSources: readonly string[];
   readonly cacheHits: number;
   readonly elapsedMs: number;
 }
@@ -676,7 +678,7 @@ type ProviderQueryResult =
         ScienceCitationSourceOutcome,
         'found' | 'not_found' | 'retracted' | 'skipped' | 'not_configured'
       >;
-      readonly retryAfterMs?: number;
+      readonly rateLimitOrigin?: 'local' | 'upstream';
     };
 
 function extractCrossrefFact(data: unknown): ProviderDoiFact | null {
@@ -1131,7 +1133,8 @@ export function createCitationL1Verifier(
     if (cached) return { ok: true, fact: cached, fromCache: true };
 
     const admitted = await crossrefLimiter.acquire(signal, timeoutMs);
-    if (!admitted) return { ok: false, outcome: 'rate_limited' };
+    if (!admitted)
+      return { ok: false, outcome: 'rate_limited', rateLimitOrigin: 'local' };
     const url = new URL(`/works/${encodeURIComponent(doi)}`, CROSSREF_ORIGIN);
     if (crossrefMailto) url.searchParams.set('mailto', crossrefMailto);
     const headers: Record<string, string> = {
@@ -1163,8 +1166,8 @@ export function createCitationL1Verifier(
       return {
         ok: false,
         outcome: mapTransportFailureOutcome(res),
-        ...(res.kind === 'rate_limited' && res.retryAfterMs !== undefined
-          ? { retryAfterMs: res.retryAfterMs }
+        ...(res.kind === 'rate_limited'
+          ? { rateLimitOrigin: 'upstream' as const }
           : {}),
       };
     }
@@ -1182,7 +1185,8 @@ export function createCitationL1Verifier(
     if (cached) return { ok: true, fact: cached, fromCache: true };
 
     const admitted = await openAlexLimiter.acquire(signal, timeoutMs);
-    if (!admitted) return { ok: false, outcome: 'rate_limited' };
+    if (!admitted)
+      return { ok: false, outcome: 'rate_limited', rateLimitOrigin: 'local' };
     const url = new URL(
       `/works/https://doi.org/${encodeURIComponent(doi)}`,
       OPENALEX_ORIGIN,
@@ -1217,8 +1221,8 @@ export function createCitationL1Verifier(
       return {
         ok: false,
         outcome: mapTransportFailureOutcome(res),
-        ...(res.kind === 'rate_limited' && res.retryAfterMs !== undefined
-          ? { retryAfterMs: res.retryAfterMs }
+        ...(res.kind === 'rate_limited'
+          ? { rateLimitOrigin: 'upstream' as const }
           : {}),
       };
     }
@@ -1239,7 +1243,8 @@ export function createCitationL1Verifier(
     if (cached) return { ok: true, fact: cached, fromCache: true };
 
     const admitted = await s2Limiter.acquire(signal, timeoutMs);
-    if (!admitted) return { ok: false, outcome: 'rate_limited' };
+    if (!admitted)
+      return { ok: false, outcome: 'rate_limited', rateLimitOrigin: 'local' };
     const url = new URL(
       `/graph/v1/paper/DOI:${encodeURIComponent(doi)}`,
       SEMANTIC_SCHOLAR_ORIGIN,
@@ -1275,8 +1280,8 @@ export function createCitationL1Verifier(
       return {
         ok: false,
         outcome: mapTransportFailureOutcome(res),
-        ...(res.kind === 'rate_limited' && res.retryAfterMs !== undefined
-          ? { retryAfterMs: res.retryAfterMs }
+        ...(res.kind === 'rate_limited'
+          ? { rateLimitOrigin: 'upstream' as const }
           : {}),
       };
     }
@@ -1293,6 +1298,7 @@ export function createCitationL1Verifier(
   ): Promise<{
     entry: ScienceCitationEntry;
     upstream429Sources: string[];
+    localLimiterRejectedSources: string[];
     cacheHits: number;
   }> {
     signal.throwIfAborted();
@@ -1310,6 +1316,7 @@ export function createCitationL1Verifier(
           url: null,
         },
         upstream429Sources: [],
+        localLimiterRejectedSources: [],
         cacheHits: 0,
       };
     }
@@ -1323,18 +1330,22 @@ export function createCitationL1Verifier(
     ]);
 
     const upstream429Sources: string[] = [];
+    const localLimiterRejectedSources: string[] = [];
     let cacheHits = 0;
-
-    if (crossrefRes.ok && crossrefRes.fromCache) cacheHits += 1;
-    if (openAlexRes.ok && openAlexRes.fromCache) cacheHits += 1;
-    if ('ok' in s2Res && s2Res.ok && s2Res.fromCache) cacheHits += 1;
-
-    if (!crossrefRes.ok && crossrefRes.outcome === 'rate_limited')
-      upstream429Sources.push('crossref');
-    if (!openAlexRes.ok && openAlexRes.outcome === 'rate_limited')
-      upstream429Sources.push('openalex');
-    if ('ok' in s2Res && !s2Res.ok && s2Res.outcome === 'rate_limited')
-      upstream429Sources.push('semantic_scholar');
+    for (const [source, result] of [
+      ['crossref', crossrefRes],
+      ['openalex', openAlexRes],
+      ['semantic_scholar', s2Res],
+    ] as const) {
+      if (!('ok' in result)) continue;
+      if (result.ok) {
+        if (result.fromCache) cacheHits += 1;
+      } else if (result.rateLimitOrigin === 'upstream') {
+        upstream429Sources.push(source);
+      } else if (result.rateLimitOrigin === 'local') {
+        localLimiterRejectedSources.push(source);
+      }
+    }
 
     const sources: ScienceCitationEntry['sources'] = {
       retractionWatch:
@@ -1406,6 +1417,7 @@ export function createCitationL1Verifier(
           retractionReason: retractionReason ?? null,
         },
         upstream429Sources,
+        localLimiterRejectedSources,
         cacheHits,
       };
     }
@@ -1429,6 +1441,7 @@ export function createCitationL1Verifier(
           year: null,
         },
         upstream429Sources,
+        localLimiterRejectedSources,
         cacheHits,
       };
     }
@@ -1452,6 +1465,7 @@ export function createCitationL1Verifier(
             year: primaryMetadata?.year ?? null,
           },
           upstream429Sources,
+          localLimiterRejectedSources,
           cacheHits,
         };
       }
@@ -1484,6 +1498,7 @@ export function createCitationL1Verifier(
           year: primaryMetadata?.year ?? null,
         },
         upstream429Sources,
+        localLimiterRejectedSources,
         cacheHits,
       };
     }
@@ -1502,6 +1517,7 @@ export function createCitationL1Verifier(
         year: primaryMetadata?.year ?? null,
       },
       upstream429Sources,
+      localLimiterRejectedSources,
       cacheHits,
     };
   }
@@ -1536,6 +1552,8 @@ export function createCitationL1Verifier(
         },
         upstream429Count: 0,
         upstream429Sources: [],
+        localLimiterRejectedCount: 0,
+        localLimiterRejectedSources: [],
         cacheHits: 0,
         elapsedMs: Math.round(performance.now() - started),
       };
@@ -1556,6 +1574,8 @@ export function createCitationL1Verifier(
     });
     const all429Sources = new Set<string>();
     let upstream429Count = 0;
+    const allLocalLimitSources = new Set<string>();
+    let localLimiterRejectedCount = 0;
     let cacheHits = 0;
 
     const batchBudgetMs = Math.max(
@@ -1617,6 +1637,10 @@ export function createCitationL1Verifier(
             for (const source of result.upstream429Sources)
               all429Sources.add(source);
           }
+          localLimiterRejectedCount +=
+            result.localLimiterRejectedSources.length;
+          for (const source of result.localLimiterRejectedSources)
+            allLocalLimitSources.add(source);
         } catch (error) {
           if (signal.aborted) throw error;
           if (batchSignal.aborted) {
@@ -1729,6 +1753,8 @@ export function createCitationL1Verifier(
       },
       upstream429Count,
       upstream429Sources: [...all429Sources].sort(),
+      localLimiterRejectedCount,
+      localLimiterRejectedSources: [...allLocalLimitSources].sort(),
       cacheHits,
       elapsedMs: Math.round(performance.now() - started),
     };

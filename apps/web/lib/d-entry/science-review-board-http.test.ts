@@ -7,6 +7,7 @@ import { DataAccessError, ScienceReviewBoardError } from '@allrice/database';
 import {
   createScienceReviewBoardHandlers,
   mapScienceReviewBoardError,
+  type ScienceReviewBoardHttpDependencies,
 } from './science-review-board-http';
 
 const ORG_ID = '11111111-1111-4111-8111-111111111111';
@@ -55,6 +56,115 @@ function validIdentityHeaders() {
 }
 
 describe('science-review-board-http handlers', () => {
+  it('discloses a complete plain-text preview only after its final live qualification', async () => {
+    const bytes = Buffer.from('# 参考来源\n<p>纯文本</p>\n');
+    const preview = {
+      fileName: 'sources.md',
+      mediaType: 'text/markdown',
+      sizeBytes: bytes.length,
+      maximum: 1024,
+      open: async () => new Blob([bytes]).stream(),
+      reauthorize: vi.fn(),
+    };
+    const openDraftPreview = vi.fn<
+      ScienceReviewBoardHttpDependencies['openDraftPreview']
+    >(async () => preview);
+    const handlers = createScienceReviewBoardHandlers({
+      memberContext: async () => memberContext(),
+      openDraftPreview,
+    });
+    const url = `https://allrice.example.test/preview?workspaceId=${WS_ID}&threadId=${SERIES_ID}`;
+    const route = {
+      params: Promise.resolve({
+        panelEmployeeInstanceId: EMP_ID,
+        receiptId: VERSION_ID,
+      }),
+    };
+    const headers = {
+      ...validIdentityHeaders(),
+      'x-allrice-candidate-digest': CHECKSUM,
+    };
+    const read = (extra?: Record<string, string>) =>
+      handlers.previewDraft(
+        new Request(url, { headers: { ...headers, ...extra } }),
+        route,
+      );
+
+    const ok = await read();
+    expect(ok.status).toBe(200);
+    expect(ok.headers.get('cache-control')).toBe('private, no-store');
+    expect(ok.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(ok.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+    expect(Buffer.from(await ok.arrayBuffer())).toEqual(bytes);
+    expect(openDraftPreview.mock.calls[0]?.[1]).toEqual({
+      workspaceId: WS_ID,
+      employeeInstanceId: EMP_ID,
+      threadId: SERIES_ID,
+      receiptId: VERSION_ID,
+      candidateDigest: CHECKSUM,
+    });
+    expect(preview.reauthorize).toHaveBeenCalledTimes(1);
+
+    preview.reauthorize.mockRejectedValueOnce(
+      new DataAccessError('authorization_denied'),
+    );
+    const revoked = await read();
+    expect(revoked.status).toBe(403);
+    expect((await revoked.arrayBuffer()).byteLength).toBe(0);
+
+    openDraftPreview.mockClear();
+    const ranged = await read({ Range: 'bytes=0-5' });
+    expect(ranged.status).toBe(400);
+    expect((await ranged.arrayBuffer()).byteLength).toBe(0);
+    const switched = await read({
+      'x-allrice-expected-employee-id': VERSION_V2_ID,
+    });
+    expect(switched.status).toBe(403);
+    expect((await switched.arrayBuffer()).byteLength).toBe(0);
+    expect(openDraftPreview).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['image/png', Buffer.from('<svg onload="alert(1)"></svg>')],
+    ['text/markdown', Buffer.from([0xc3, 0x28])],
+  ])(
+    'returns zero bytes for mislabeled or malformed %s data',
+    async (mediaType, bytes) => {
+      const reauthorize = vi.fn();
+      const handlers = createScienceReviewBoardHandlers({
+        memberContext: async () => memberContext(),
+        openDraftPreview: async () => ({
+          fileName: 'candidate',
+          mediaType,
+          sizeBytes: bytes.length,
+          maximum: 1024,
+          open: async () => new Blob([bytes]).stream(),
+          reauthorize,
+        }),
+      });
+      const response = await handlers.previewDraft(
+        new Request(
+          `https://allrice.example.test/preview?workspaceId=${WS_ID}&threadId=${SERIES_ID}`,
+          {
+            headers: {
+              ...validIdentityHeaders(),
+              'x-allrice-candidate-digest': CHECKSUM,
+            },
+          },
+        ),
+        {
+          params: Promise.resolve({
+            panelEmployeeInstanceId: EMP_ID,
+            receiptId: VERSION_ID,
+          }),
+        },
+      );
+      expect(response.status).toBe(404);
+      expect((await response.arrayBuffer()).byteLength).toBe(0);
+      expect(reauthorize).not.toHaveBeenCalled();
+    },
+  );
+
   it('enforces sameOriginBrowserWrite on POST and PATCH endpoints', async () => {
     const addAnnotation = vi.fn();
     const markAnnotationAddressed = vi.fn();

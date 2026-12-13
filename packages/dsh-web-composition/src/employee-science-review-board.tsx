@@ -31,9 +31,7 @@ import type {
   PropsRuntime,
   SessionIdOf,
 } from '@deepseek-ai/dsh-client-ui-slots';
-import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
-import type {} from '@deepseek-ai/dsh-client-ui-deliverables/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
   Badge,
@@ -53,7 +51,6 @@ import {
 import {
   MATERIALS_SCIENCE_PACK_ID,
   ScienceAnnotationAnchorSchema,
-  type MeIndustryPackView,
   type ScienceAnnotationAnchor,
   type ScienceCitationVerdict,
   type ScienceManifestType,
@@ -67,6 +64,7 @@ import type {
 import { VocationalSkillRequestError } from './employee-vocational-skills-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
 import {
+  findEnabledSciencePack,
   invalidateIndustryPackCache,
   peekCachedIndustryPacks,
   readScopedIndustryPacks,
@@ -77,6 +75,8 @@ import {
 } from './employee-science-pack-http';
 import {
   ScienceReviewBoardClientError,
+  formatScienceBundleResourceAddress,
+  parseScienceBundleResourceAddress,
   scienceReviewBoardScopeKey,
   sharedScienceReviewBoardCache,
   type RevisionDraftClientResponse,
@@ -86,14 +86,17 @@ import {
   type ScienceBundleSeriesClientResponse,
   type ScienceBundleVersionClient,
   type ScienceDraftReceiptClient,
+  type ScienceDraftCursor,
   type ScienceReviewBoardCache,
   type ScienceReviewBoardScope,
 } from './employee-science-review-board-client';
 import css from './employee-science-review-board.module.css';
 
 export const SCIENCE_REVIEW_BOARD_TAB = 'allrice-science-review-board';
-export const SCIENCE_BUNDLE_RESOURCE_PREFIX =
-  'dsh-resource://allrice-science-bundle/';
+export {
+  formatScienceBundleResourceAddress,
+  parseScienceBundleResourceAddress,
+};
 
 type CompareMode = 'single' | 'side_by_side' | 'overlay';
 type DrawTool = 'browse' | 'rect' | 'ellipse';
@@ -138,41 +141,6 @@ export function clampNormalized(value: number): number {
   return Math.round(clamped * 10_000) / 10_000;
 }
 
-export function formatScienceBundleResourceAddress(input: {
-  sessionId: string;
-  seriesId?: string;
-  versionId?: string;
-}): string {
-  const query = new URLSearchParams();
-  if (input.seriesId) query.set('seriesId', input.seriesId);
-  if (input.versionId) query.set('versionId', input.versionId);
-  const qs = query.toString();
-  return `${SCIENCE_BUNDLE_RESOURCE_PREFIX}${encodeURIComponent(input.sessionId)}${qs ? `?${qs}` : ''}`;
-}
-
-export function parseScienceBundleResourceAddress(address: string): {
-  sessionId: string;
-  seriesId?: string;
-  versionId?: string;
-} | null {
-  if (!address.startsWith(SCIENCE_BUNDLE_RESOURCE_PREFIX)) return null;
-  const rest = address.slice(SCIENCE_BUNDLE_RESOURCE_PREFIX.length);
-  const qIndex = rest.indexOf('?');
-  const rawSession = qIndex >= 0 ? rest.slice(0, qIndex) : rest;
-  if (!rawSession || rawSession.includes('/')) return null;
-  try {
-    const sessionId = decodeURIComponent(rawSession);
-    if (!sessionId) return null;
-    const params =
-      qIndex >= 0 ? new URLSearchParams(rest.slice(qIndex + 1)) : null;
-    const seriesId = params?.get('seriesId') || undefined;
-    const versionId = params?.get('versionId') || undefined;
-    return { sessionId, seriesId, versionId };
-  } catch {
-    return null;
-  }
-}
-
 export function isSafeDoiHref(doi: string): string | null {
   const trimmed = doi.trim();
   if (!/^10\.\d{4,9}\/[^\s<>"']+$/i.test(trimmed)) return null;
@@ -190,67 +158,6 @@ export function buildScienceRasterUrl(
 ): string | undefined {
   if (!rasterObjectId) return undefined;
   return `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/deliverables/${encodeURIComponent(rasterObjectId)}/download?workspaceId=${encodeURIComponent(scope.workspaceId)}`;
-}
-
-export function parseSciencePresentedCoordinates(
-  actionUrl: string,
-  sessionId: string,
-): { sequence: number; index: number } | null {
-  try {
-    const url = new URL(actionUrl, 'https://allrice.invalid/');
-    const fields = url.searchParams;
-    const sequence = Number(fields.get('seq'));
-    const index = Number(fields.get('index'));
-    if (
-      url.origin !== 'https://allrice.invalid' ||
-      url.pathname !== '/api/present.open' ||
-      fields.get('sessionId') !== sessionId ||
-      !fields.has('seq') ||
-      !fields.has('index') ||
-      !Number.isSafeInteger(sequence) ||
-      sequence < 1 ||
-      !Number.isSafeInteger(index) ||
-      index < 0 ||
-      index >= 8
-    ) {
-      return null;
-    }
-    return { sequence, index };
-  } catch {
-    return null;
-  }
-}
-
-export function matchScienceDeliverableBundle(input: {
-  filePath: string | null | undefined;
-  bundles: readonly ScienceBundleListItemClient[];
-  requireReceipt?: boolean;
-}): { seriesId: string; versionId: string } | null {
-  const rawPath = input.filePath?.trim();
-  if (!rawPath) return null;
-  const trimmed = rawPath.replace(/[/\\]+$/, '');
-  const base = trimmed.split(/[/\\]/).pop()?.trim().toLowerCase();
-  if (!base) return null;
-  const requireReceipt = input.requireReceipt ?? false;
-  let fallbackMatch: ScienceBundleListItemClient | null = null;
-  for (const bundle of input.bundles) {
-    if (bundle.fileName.trim().toLowerCase() !== base) continue;
-    if (bundle.receiptId) {
-      return {
-        seriesId: bundle.seriesId,
-        versionId: bundle.latestVersionId,
-      };
-    }
-    if (!requireReceipt && !fallbackMatch) {
-      fallbackMatch = bundle;
-    }
-  }
-  return fallbackMatch
-    ? {
-        seriesId: fallbackMatch.seriesId,
-        versionId: fallbackMatch.latestVersionId,
-      }
-    : null;
 }
 
 export function canOverlayCompare(
@@ -414,7 +321,7 @@ function l1ButtonLabel(
     blocked: number;
   } | null,
 ): string {
-  if (verdict === 'not_applicable') return 'L1 无需核验';
+  if (verdict === 'not_applicable') return 'L1 · 0 条引用';
   if (!counts) return '无 L1 引用回执';
   if (verdict === 'pass') return `L1 已通过 ${counts.verified}/${counts.total}`;
   if (verdict === 'warn') return `L1 需复核 · ${counts.warn} 待核验`;
@@ -1535,18 +1442,11 @@ function L1CitationPopover({
       }
     : null;
 
-  const warningIds = useMemo(
-    () =>
-      receipt
-        ? receipt.citationSummary.items
-            .filter((item) => item.verdict === 'warn_unverified')
-            .map((item) => item.warningId ?? item.doi)
-        : [],
-    [receipt],
-  );
+  const warningIds = receipt?.citationSummary.warningIds;
 
   const handleOverride = async () => {
-    if (!receipt || verdict !== 'warn' || !canWrite) return;
+    if (!receipt || verdict !== 'warn' || !canWrite || !warningIds?.length)
+      return;
     const trimmed = reason.trim();
     if (trimmed.length < 5) {
       setError('人工核验放行理由至少需要 5 个字符。');
@@ -1558,11 +1458,7 @@ function L1CitationPopover({
       await onOverrideWarning({
         receiptId: receipt.id,
         candidateDigest: receipt.candidateDigest,
-        warningIds: receipt.citationSummary.warningIds?.length
-          ? receipt.citationSummary.warningIds
-          : warningIds.length
-            ? warningIds
-            : ['warn-unverified'],
+        warningIds,
         reason: trimmed,
       });
       setReason('');
@@ -1628,10 +1524,16 @@ function L1CitationPopover({
         ) : (
           <>
             <PopoverDescription className={css.l1PopoverDesc}>
-              共核验 {receipt.citationSummary.total} 条引用：通过{' '}
-              {receipt.citationSummary.verified}、待复核{' '}
-              {receipt.citationSummary.warn}、阻断{' '}
-              {receipt.citationSummary.blocked}。
+              {receipt.citationSummary.total === 0 ? (
+                '交付文件中未提取到可核验引用（0 条）。'
+              ) : (
+                <>
+                  共核验 {receipt.citationSummary.total} 条引用：通过{' '}
+                  {receipt.citationSummary.verified}、待复核{' '}
+                  {receipt.citationSummary.warn}、阻断{' '}
+                  {receipt.citationSummary.blocked}。
+                </>
+              )}
             </PopoverDescription>
 
             {verdict === 'blocked' ? (
@@ -1700,6 +1602,10 @@ function L1CitationPopover({
                   </span>
                 </div>
               </StatusNotice>
+            ) : verdict === 'warn' && canWrite && !warningIds?.length ? (
+              <p className={css.l1PopoverDesc}>
+                此回执缺少待核验条目标识，请刷新后核对。
+              </p>
             ) : verdict === 'warn' && canWrite ? (
               <div className={css.overrideForm}>
                 <span className={css.annotComposerTitle}>
@@ -2424,6 +2330,7 @@ export interface ScienceReviewBoardViewProps {
   threadId?: string;
   initialSeriesId?: string;
   initialVersionId?: string;
+  initialRequestId?: string;
   rasterUrlResolver?: (
     version: ScienceBundleVersionClient,
   ) => string | undefined;
@@ -2435,12 +2342,97 @@ export interface ScienceReviewBoardViewProps {
   onAccessLost?: (reason: string | null) => void;
 }
 
-export function ScienceReviewBoardView({
+function ScienceDraftPreview({
+  scope,
+  draft,
+  cache,
+  onError,
+}: {
+  scope: ScienceReviewBoardScope;
+  draft: ScienceDraftReceiptClient;
+  cache: ScienceReviewBoardCache;
+  onError(error: unknown): void;
+}) {
+  const [preview, setPreview] = useState<
+    { url: string } | { text: string } | null
+  >(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    let authority: AbortSignal | undefined;
+    let url: string | undefined;
+    const clear = () => {
+      if (url) URL.revokeObjectURL(url);
+      url = undefined;
+    };
+    const revoke = () => {
+      clear();
+      setPreview(null);
+    };
+    void cache
+      .previewDraft(scope, draft, controller.signal)
+      .then((result) => {
+        authority = result.authority;
+        if (controller.signal.aborted || authority.aborted) return;
+        authority.addEventListener('abort', revoke, { once: true });
+        if (result.content.kind === 'image') {
+          url = URL.createObjectURL(result.content.blob);
+          setPreview({ url });
+        } else {
+          setPreview({ text: result.content.text });
+        }
+      })
+      .catch((error) => {
+        if (!controller.signal.aborted) onError(error);
+      });
+    return () => {
+      controller.abort();
+      authority?.removeEventListener('abort', revoke);
+      clear();
+    };
+  }, [cache, draft, onError, scope]);
+  return (
+    <section className={css.provBox} aria-label="候选文件预览">
+      <div className={css.provHead}>
+        <h3 className={css.provTitle}>{draft.preview?.fileName}</h3>
+        <Badge tone="neutral">{shortDigest(draft.candidateDigest)}</Badge>
+      </div>
+      {preview && 'url' in preview ? (
+        <img
+          className={css.draftImage}
+          src={preview.url}
+          alt={draft.preview?.fileName ?? draft.title}
+        />
+      ) : preview ? (
+        <pre className={css.draftText}>{preview.text}</pre>
+      ) : (
+        <p role="status" className={css.emptyBody}>
+          正在读取候选文件…
+        </p>
+      )}
+    </section>
+  );
+}
+
+export function ScienceReviewBoardView(props: ScienceReviewBoardViewProps) {
+  return (
+    <ScienceReviewBoardContent
+      key={JSON.stringify([
+        scienceReviewBoardScopeKey(props.scope),
+        props.threadId,
+        props.initialRequestId,
+      ])}
+      {...props}
+    />
+  );
+}
+
+function ScienceReviewBoardContent({
   scope,
   cache = sharedScienceReviewBoardCache,
   threadId,
   initialSeriesId,
   initialVersionId,
+  initialRequestId,
   rasterUrlResolver,
   onInsertDraft,
   onAccessLost,
@@ -2465,6 +2457,15 @@ export function ScienceReviewBoardView({
   const [draftReceipts, setDraftReceipts] = useState<
     ScienceDraftReceiptClient[]
   >([]);
+  const [warnCursor, setWarnCursor] = useState<ScienceDraftCursor | null>(null);
+  const [history, setHistory] = useState<{
+    rows: ScienceDraftReceiptClient[];
+    cursor: ScienceDraftCursor | null;
+  } | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [loadingWarn, setLoadingWarn] = useState(false);
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const followRequest = useRef(Boolean(initialRequestId));
   const [nextCursor, setNextCursor] = useState<{
     createdAt: string;
     seriesId: string;
@@ -2539,35 +2540,10 @@ export function ScienceReviewBoardView({
     };
   }, []);
 
-  // Immediately clear local state, abort in-flight actions, and switch cache whenever scope changes (D3 / S1).
+  // The keyed view unmounts on identity and thread changes.
   useEffect(() => {
-    abortAllActions();
     cache.switchScope(scopeKey);
-    setListData(null);
-    setBundles([]);
-    setDraftReceipts([]);
-    setNextCursor(null);
-    setSeriesData(null);
-    setSelectedSeriesId(initialSeriesIdRef.current ?? null);
-    setSelectedDraftReceiptId(null);
-    setActiveVersionId(initialVersionIdRef.current ?? null);
-    setCompareVersionId(null);
-    setCompareMode('single');
-    setDrawTool('browse');
-    setShowRaster(false);
-    setActivePeakId(null);
-    setSelectedAnnotationId(null);
-    setCheckedAnnotationIds([]);
-    setComposerDraft(null);
-    setComposerBusy(false);
-    setComposerError(null);
-    setLoadingMore(false);
-    setBusyAction(null);
-    setBoardError(null);
-    setStatusNotice(null);
-    return () => {
-      abortAllActions();
-    };
+    return abortAllActions;
   }, [cache, scopeKey, abortAllActions]);
 
   // Apply deep-link navigation updates within the same scope without wiping cached lists.
@@ -2589,14 +2565,26 @@ export function ScienceReviewBoardView({
         setListData(null);
         setBundles([]);
         setDraftReceipts([]);
+        setHistory(null);
+        setWarnCursor(null);
+        setNextCursor(null);
+        setSelectedDraftReceiptId(null);
+        setSelectedSeriesId(null);
         setSeriesData(null);
         setComposerDraft(null);
         onAccessLostRef.current?.(
           err.accessLoss ?? (err.status === 401 ? 'login' : 'employee'),
         );
       } else if (err.status === 404) {
-        // Resource-level 404 (e.g. stale deep link or retention-expired bundle):
-        // cache is already evicted (D3), clear active series/draft without revoking pack access.
+        // The cache evicted this scope. Clear its projected lists and preview.
+        setListData(null);
+        setBundles([]);
+        setDraftReceipts([]);
+        setHistory(null);
+        setWarnCursor(null);
+        setNextCursor(null);
+        setSelectedDraftReceiptId(null);
+        setSelectedSeriesId(null);
         setSeriesData(null);
         setComposerDraft(null);
       }
@@ -2613,19 +2601,47 @@ export function ScienceReviewBoardView({
     const controller = new AbortController();
     setLoadingList(true);
     setBoardError(null);
-    void cache
-      .listBundles(scopeRef.current, controller.signal, {
+    setHistory(null);
+    setHistoryOpen(false);
+    const requestScope = scopeRef.current;
+    void Promise.all([
+      cache.listBundles(requestScope, controller.signal, {
         ...(threadId ? { threadId } : {}),
         limit: 20,
         bypassCache: reloadNonce > 0,
-      })
-      .then((res) => {
+      }),
+      initialRequestId && threadId
+        ? cache.listBundles(requestScope, controller.signal, {
+            threadId,
+            requestId: initialRequestId,
+            bypassCache: reloadNonce > 0,
+          })
+        : undefined,
+    ])
+      .then(([res, located]) => {
         if (controller.signal.aborted) return;
+        const exact = located?.draftReceipts.find(
+          (row) =>
+            row.requestId === initialRequestId &&
+            row.threadId === threadId &&
+            row.citationVerdict === 'warn' &&
+            !row.override,
+        );
+        const pending = exact
+          ? [
+              exact,
+              ...res.draftReceipts.filter(
+                (row) => row.receiptId !== exact.receiptId,
+              ),
+            ]
+          : res.draftReceipts;
         setListData(res);
         setBundles(res.bundles);
-        setDraftReceipts(res.draftReceipts);
+        setDraftReceipts(pending);
         setNextCursor(res.nextCursor);
+        setWarnCursor(res.nextDraftCursor ?? null);
         setSelectedSeriesId((prev) => {
+          if (followRequest.current) return null;
           if (
             prev &&
             (prev === initialSeriesIdRef.current ||
@@ -2638,7 +2654,8 @@ export function ScienceReviewBoardView({
         });
         const firstDraft = res.draftReceipts[0];
         setSelectedDraftReceiptId((prev) => {
-          if (prev && res.draftReceipts.some((r) => r.receiptId === prev)) {
+          if (followRequest.current) return exact?.receiptId ?? null;
+          if (prev && pending.some((r) => r.receiptId === prev)) {
             return prev;
           }
           if (res.bundles.length === 0 && firstDraft) {
@@ -2647,12 +2664,21 @@ export function ScienceReviewBoardView({
           return null;
         });
       })
-      .catch(handleClientError)
+      .catch((error) => {
+        if (!controller.signal.aborted) handleClientError(error);
+      })
       .finally(() => {
         if (!controller.signal.aborted) setLoadingList(false);
       });
     return () => controller.abort();
-  }, [cache, scopeKey, threadId, reloadNonce, handleClientError]);
+  }, [
+    cache,
+    scopeKey,
+    threadId,
+    initialRequestId,
+    reloadNonce,
+    handleClientError,
+  ]);
 
   // Load full series when a published bundle series is selected.
   useEffect(() => {
@@ -2792,9 +2818,10 @@ export function ScienceReviewBoardView({
     () =>
       selectedDraftReceiptId
         ? (draftReceipts.find((r) => r.receiptId === selectedDraftReceiptId) ??
+          history?.rows.find((r) => r.receiptId === selectedDraftReceiptId) ??
           null)
         : null,
-    [draftReceipts, selectedDraftReceiptId],
+    [draftReceipts, history, selectedDraftReceiptId],
   );
 
   const safeRasterUrl = useMemo(() => {
@@ -2833,6 +2860,82 @@ export function ScienceReviewBoardView({
       action.release();
       if (action.isCurrent()) setLoadingMore(false);
     }
+  };
+
+  const loadDraftPage = async (
+    partition: 'warn' | 'blocked',
+    cursor?: ScienceDraftCursor,
+  ) => {
+    if (loadingList || (partition === 'warn' ? loadingWarn : loadingHistory))
+      return;
+    const action = beginActionController();
+    const setLoading =
+      partition === 'warn' ? setLoadingWarn : setLoadingHistory;
+    setLoading(true);
+    try {
+      const page = await cache.listBundles(
+        action.requestScope,
+        action.controller.signal,
+        {
+          threadId,
+          partition,
+          draftCursor: cursor,
+          limit: 20,
+        },
+      );
+      if (!action.isCurrent()) return;
+      const append = (previous: ScienceDraftReceiptClient[]) => {
+        const seen = new Set(previous.map((row) => row.receiptId));
+        return [
+          ...previous,
+          ...page.draftReceipts.filter((row) => !seen.has(row.receiptId)),
+        ];
+      };
+      if (partition === 'warn') {
+        setDraftReceipts(append);
+        setWarnCursor(page.nextDraftCursor ?? null);
+      } else {
+        setHistory((previous) => ({
+          rows: append(previous?.rows ?? []),
+          cursor: page.nextDraftCursor ?? null,
+        }));
+      }
+    } catch (err) {
+      if (action.isCurrent()) handleClientError(err);
+    } finally {
+      action.release();
+      if (action.isCurrent()) setLoading(false);
+    }
+  };
+
+  const refreshBoard = () => {
+    abortAllActions();
+    setLoadingMore(false);
+    setLoadingWarn(false);
+    setLoadingHistory(false);
+    setReloadNonce((n) => n + 1);
+  };
+
+  const draftChip = (draft: ScienceDraftReceiptClient) => {
+    const selected = selectedDraftReceiptId === draft.receiptId;
+    return (
+      <Button
+        key={draft.receiptId}
+        type="button"
+        variant={selected ? 'primary' : 'outline'}
+        size="sm"
+        className={css.bundleChip}
+        aria-pressed={selected}
+        onClick={() => {
+          followRequest.current = false;
+          setSelectedDraftReceiptId(draft.receiptId);
+          setComposerDraft(null);
+        }}
+      >
+        {draft.citationVerdict === 'blocked' ? '已阻断：' : '待核验：'}
+        {draft.preview?.fileName ?? draft.title}
+      </Button>
+    );
   };
 
   const openComposer = useCallback(
@@ -3048,7 +3151,7 @@ export function ScienceReviewBoardView({
         title: '已记录 L1 人工核验放行',
         body: '已刷新当前评审板回执状态。',
       });
-      setReloadNonce((n) => n + 1);
+      refreshBoard();
     } catch (err) {
       if (
         action.isCurrent() &&
@@ -3125,72 +3228,105 @@ export function ScienceReviewBoardView({
             size="sm"
             aria-label="刷新科研评审板"
             icon={<IconRefreshOutlineRegular size={14} />}
-            onClick={() => setReloadNonce((n) => n + 1)}
+            onClick={refreshBoard}
           />
         </div>
       </header>
 
-      {/* Bundle & Pending Draft Receipt Selector Strip */}
-      {bundles.length > 0 || draftReceipts.length > 0 ? (
-        <nav className={css.bundleStrip} aria-label="科研产物列表">
-          {bundles.map((item) => {
-            const selected =
-              !selectedDraftReceiptId && selectedSeriesId === item.seriesId;
-            return (
-              <Button
-                key={item.seriesId}
-                type="button"
-                variant={selected ? 'primary' : 'outline'}
-                size="sm"
-                className={css.bundleChip}
-                aria-pressed={selected}
-                onClick={() => {
-                  setSelectedDraftReceiptId(null);
-                  setSelectedSeriesId(item.seriesId);
-                  setActiveVersionId(item.latestVersionId);
-                  setComposerDraft(null);
-                }}
-              >
-                {item.title} · v{item.latestVersion}
-                {item.openAnnotationCount > 0
-                  ? ` (${item.openAnnotationCount})`
-                  : ''}
-              </Button>
-            );
-          })}
-          {draftReceipts.map((draft) => {
-            const selected = selectedDraftReceiptId === draft.receiptId;
-            return (
-              <Button
-                key={draft.receiptId}
-                type="button"
-                variant={selected ? 'primary' : 'outline'}
-                size="sm"
-                className={css.bundleChip}
-                aria-pressed={selected}
-                onClick={() => {
-                  setSelectedDraftReceiptId(draft.receiptId);
-                  setComposerDraft(null);
-                }}
-              >
-                {draft.citationVerdict === 'blocked' ? '已阻断：' : '待核验：'}
-                {draft.title}
-              </Button>
-            );
-          })}
-          {nextCursor ? (
-            <Button
-              type="button"
-              variant="ghost"
-              size="sm"
-              className={css.bundleChip}
-              disabled={loadingMore}
-              onClick={() => void handleLoadMore()}
-            >
-              {loadingMore ? '加载中…' : '加载更多'}
-            </Button>
-          ) : null}
-        </nav>
+      {listData && !loadingList ? (
+        <div className={css.partitions}>
+          <section aria-label="正式版">
+            <div className={css.partitionLabel}>正式版</div>
+            <div className={css.bundleStrip}>
+              {bundles.map((item) => {
+                const selected =
+                  !selectedDraftReceiptId && selectedSeriesId === item.seriesId;
+                return (
+                  <Button
+                    key={item.seriesId}
+                    type="button"
+                    variant={selected ? 'primary' : 'outline'}
+                    size="sm"
+                    className={css.bundleChip}
+                    aria-pressed={selected}
+                    onClick={() => {
+                      followRequest.current = false;
+                      setSelectedDraftReceiptId(null);
+                      setSelectedSeriesId(item.seriesId);
+                      setActiveVersionId(item.latestVersionId);
+                      setComposerDraft(null);
+                    }}
+                  >
+                    {item.title} · v{item.latestVersion}
+                    {item.openAnnotationCount > 0
+                      ? ` (${item.openAnnotationCount})`
+                      : ''}
+                  </Button>
+                );
+              })}
+              {nextCursor ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className={css.bundleChip}
+                  disabled={loadingMore}
+                  onClick={() => void handleLoadMore()}
+                >
+                  {loadingMore ? '加载中…' : '加载更多'}
+                </Button>
+              ) : null}
+            </div>
+          </section>
+          <section aria-label="待核区">
+            <div className={css.partitionLabel}>待核区</div>
+            <div className={css.bundleStrip}>
+              {draftReceipts.map(draftChip)}
+              {warnCursor && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className={css.bundleChip}
+                  disabled={loadingWarn}
+                  onClick={() => void loadDraftPage('warn', warnCursor)}
+                >
+                  {loadingWarn ? '加载中…' : '更多待核候选'}
+                </Button>
+              )}
+            </div>
+          </section>
+          <details
+            open={historyOpen}
+            onToggle={(event) => {
+              const open = event.currentTarget.open;
+              setHistoryOpen(open);
+              if (open && !history) void loadDraftPage('blocked');
+            }}
+          >
+            <summary className={css.partitionLabel}>阻断历史</summary>
+            <div className={css.bundleStrip}>
+              {history?.rows.map(draftChip)}
+              {loadingHistory ? (
+                <span role="status">加载中…</span>
+              ) : history?.cursor ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className={css.bundleChip}
+                  onClick={() =>
+                    void loadDraftPage('blocked', history.cursor ?? undefined)
+                  }
+                >
+                  更多阻断记录
+                </Button>
+              ) : history?.rows.length === 0 ? (
+                <span>暂无阻断记录</span>
+              ) : null}
+            </div>
+          </details>
+        </div>
       ) : null}
 
       {/* Toolbar for Active Published Bundle */}
@@ -3316,70 +3452,103 @@ export function ScienceReviewBoardView({
             <p className={css.emptyTitle}>正在加载科研产物…</p>
           </div>
         ) : selectedDraftReceipt ? (
-          <div className={css.draftBannerRow}>
-            <StatusNotice
-              tone={
-                selectedDraftReceipt.citationVerdict === 'blocked'
-                  ? 'danger'
-                  : 'neutral'
-              }
-            >
-              <div className={css.noticeContent}>
-                <strong>
-                  {selectedDraftReceipt.citationVerdict === 'blocked'
-                    ? '候选产物已被 L1 引用闸门强制阻断（未生成正式版本）'
-                    : selectedDraftReceipt.override
-                      ? '候选产物已记录人工核验放行'
-                      : '候选产物存在待人工核验的文献引用'}
-                </strong>
-                <span>
-                  {selectedDraftReceipt.citationVerdict === 'blocked'
-                    ? '包含撤稿或疑似捏造文献，系统禁止人工覆盖放行。请点击右上角 L1 徽标查看具体 DOI 明细，并在对话中要求模型替换引用。'
-                    : selectedDraftReceipt.override
-                      ? `已记录放行理由：${selectedDraftReceipt.override.reason}（点击右上角 L1 徽标可查看核验明细）。`
-                      : '请点击右上角 L1 徽标核查待核验 DOI；确认真实无误后可提交人工放行理由。'}
-                </span>
+          <>
+            {selectedDraftReceipt.citationVerdict === 'warn' &&
+            !selectedDraftReceipt.override ? (
+              <div className={css.candidateBanner}>
+                <StatusNotice tone="neutral">
+                  待核验候选预览 · 未正式交付
+                </StatusNotice>
               </div>
-            </StatusNotice>
-            <section className={css.provBox} aria-label="候选产物回执元数据">
-              <div className={css.provHead}>
-                <h3 className={css.provTitle}>{selectedDraftReceipt.title}</h3>
-                <Badge tone="neutral">
-                  {shortDigest(selectedDraftReceipt.candidateDigest)}
-                </Badge>
-              </div>
-              <div className={css.provKvGrid}>
-                <div className={css.provKv}>
-                  <span className={css.provKey}>产物类型</span>
-                  <span className={css.provVal}>
-                    {manifestLabel(selectedDraftReceipt.manifestType)}
+            ) : null}
+            {selectedDraftReceipt.citationVerdict === 'warn' &&
+            !selectedDraftReceipt.override &&
+            canWrite ? (
+              selectedDraftReceipt.preview ? (
+                <ScienceDraftPreview
+                  key={`${selectedDraftReceipt.receiptId}:${selectedDraftReceipt.candidateDigest}`}
+                  scope={scopeRef.current}
+                  draft={selectedDraftReceipt}
+                  cache={cache}
+                  onError={handleClientError}
+                />
+              ) : (
+                <p role="status" className={css.emptyBody}>
+                  此回执没有可预览的候选文件。
+                </p>
+              )
+            ) : null}
+            <div className={css.draftBannerRow}>
+              <StatusNotice
+                tone={
+                  selectedDraftReceipt.citationVerdict === 'blocked'
+                    ? 'danger'
+                    : 'neutral'
+                }
+              >
+                <div className={css.noticeContent}>
+                  <strong>
+                    {selectedDraftReceipt.citationVerdict === 'blocked'
+                      ? '候选产物已被 L1 引用闸门强制阻断（未生成正式版本）'
+                      : selectedDraftReceipt.override
+                        ? '候选产物已记录人工核验放行'
+                        : '候选产物存在待人工核验的文献引用'}
+                  </strong>
+                  <span>
+                    {selectedDraftReceipt.citationVerdict === 'blocked'
+                      ? '包含撤稿或疑似捏造文献，系统禁止人工覆盖放行。请点击右上角 L1 徽标查看具体 DOI 明细，并在对话中要求模型替换引用。'
+                      : selectedDraftReceipt.override
+                        ? `已记录放行理由：${selectedDraftReceipt.override.reason}（点击右上角 L1 徽标可查看核验明细）。`
+                        : '请点击右上角 L1 徽标核查待核验 DOI；确认真实无误后可提交人工放行理由。'}
                   </span>
                 </div>
-                <div className={css.provKv}>
-                  <span className={css.provKey}>行业包版本</span>
-                  <span className={css.provVal}>
-                    {MATERIALS_SCIENCE_PACK_ID}@
-                    {selectedDraftReceipt.packVersion}
-                  </span>
+              </StatusNotice>
+              <section className={css.provBox} aria-label="候选产物回执元数据">
+                <div className={css.provHead}>
+                  <h3 className={css.provTitle}>
+                    {selectedDraftReceipt.title}
+                  </h3>
+                  <Badge tone="neutral">
+                    {shortDigest(selectedDraftReceipt.candidateDigest)}
+                  </Badge>
                 </div>
-                <div className={css.provKv}>
-                  <span className={css.provKey}>生成时间</span>
-                  <span className={css.provVal}>
-                    {selectedDraftReceipt.createdAt}
-                  </span>
+                <div className={css.provKvGrid}>
+                  <div className={css.provKv}>
+                    <span className={css.provKey}>产物类型</span>
+                    <span className={css.provVal}>
+                      {manifestLabel(selectedDraftReceipt.manifestType)}
+                    </span>
+                  </div>
+                  <div className={css.provKv}>
+                    <span className={css.provKey}>行业包版本</span>
+                    <span className={css.provVal}>
+                      {MATERIALS_SCIENCE_PACK_ID}@
+                      {selectedDraftReceipt.packVersion}
+                    </span>
+                  </div>
+                  <div className={css.provKv}>
+                    <span className={css.provKey}>生成时间</span>
+                    <span className={css.provVal}>
+                      {selectedDraftReceipt.createdAt}
+                    </span>
+                  </div>
+                  <div className={css.provKv}>
+                    <span className={css.provKey}>引用统计</span>
+                    <span className={css.provVal}>
+                      总计 {selectedDraftReceipt.citationSummary.total} · 通过{' '}
+                      {selectedDraftReceipt.citationSummary.verified} · 待核验{' '}
+                      {selectedDraftReceipt.citationSummary.warn} · 阻断{' '}
+                      {selectedDraftReceipt.citationSummary.blocked}
+                    </span>
+                  </div>
                 </div>
-                <div className={css.provKv}>
-                  <span className={css.provKey}>引用统计</span>
-                  <span className={css.provVal}>
-                    总计 {selectedDraftReceipt.citationSummary.total} · 通过{' '}
-                    {selectedDraftReceipt.citationSummary.verified} · 待核验{' '}
-                    {selectedDraftReceipt.citationSummary.warn} · 阻断{' '}
-                    {selectedDraftReceipt.citationSummary.blocked}
-                  </span>
-                </div>
-              </div>
-            </section>
-          </div>
+              </section>
+            </div>
+          </>
+        ) : initialRequestId && followRequest.current ? (
+          <p role="status" className={css.emptyBody}>
+            该交付已不在待核区。
+          </p>
         ) : loadingSeries ? (
           <div className={css.emptyState} role="status">
             <p className={css.emptyTitle}>正在读取版本序列与批注…</p>
@@ -3754,19 +3923,6 @@ function boardScopeFromView(
   };
 }
 
-function findEnabledSciencePack(
-  packs: readonly MeIndustryPackView[],
-  employeeInstanceId: string,
-): MeIndustryPackView | undefined {
-  const pack = packs.find((item) => item.packId === MATERIALS_SCIENCE_PACK_ID);
-  if (!pack) return undefined;
-  const employee = pack.employees.find(
-    (entry) =>
-      entry.instanceId.toLowerCase() === employeeInstanceId.toLowerCase(),
-  );
-  return employee?.enabled ? pack : undefined;
-}
-
 function sameActiveTarget(
   left: EmployeeAccountActiveRoot['root']['target'],
   right: EmployeeAccountActiveRoot['root']['target'],
@@ -3780,46 +3936,11 @@ function sameActiveTarget(
   );
 }
 
-function resolvePresentedDeliverablePath(
-  uiConversation: Context['uiConversation'],
-  sessionId: SessionIdOf,
-  coords: { sequence: number; index: number },
-): string | null {
-  try {
-    const chat = uiConversation.binding(sessionId).target('chat').getSnapshot();
-    if (!chat) return null;
-    for (const { location } of chat.nodes.values()) {
-      if (location.kind !== 'turn' && location.kind !== 'step') continue;
-      const data = location.turn.data as {
-        get(key: 'deliverables'):
-          | {
-              presented?: readonly {
-                path: string;
-                seq: number;
-                index: number;
-              }[];
-            }
-          | undefined;
-      };
-      const match = data
-        .get('deliverables')
-        ?.presented?.find(
-          (item) => item.seq === coords.sequence && item.index === coords.index,
-        );
-      if (match?.path) return match.path;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 /**
  * Registers the Science Review Board strictly via DSH public APIs:
  * - `sidebarRightTabs.register`
  * - `slots.register('sidebar.right.pane.tab')`
  * - `slots.register('conversation.session.header.actions')` (ONLY when org+employee has `allrice.materials-science` enabled)
- * - `slots.register('deliverables.file.actions')` (ONLY when science pack is enabled AND the presented deliverable links to a science bundle/receipt)
  * - `slots.register('conversation.input.dock')` (null capture for Option A draft insertion with zero auto-send)
  */
 export function bindEmployeeScienceReviewBoard(
@@ -3831,7 +3952,6 @@ export function bindEmployeeScienceReviewBoard(
   const active = AbortSignal.any([workbench.signal, lifetime.signal]);
   const editors = new Map<SessionIdOf, InputDockActions>();
   const packListeners = new Set<() => void>();
-  const refreshedDeliverables = new Set<string>();
   let packVersion = 0;
   let readAuthority: AbortSignal | undefined;
   // Successful reads live only in the shared, scope-bound pack cache.
@@ -3857,7 +3977,6 @@ export function bindEmployeeScienceReviewBoard(
   }
 
   function syncScope() {
-    refreshedDeliverables.clear();
     packRead = undefined;
     const signal = workbench.queryReadAuthority?.();
     if (signal !== readAuthority) {
@@ -4034,126 +4153,6 @@ export function bindEmployeeScienceReviewBoard(
         );
       }
 
-      function ScienceDeliverableAction({
-        sessionId,
-        actionUrl,
-        uiConversation,
-      }: Pick<
-        PropsRuntime<'deliverables.file.actions'>,
-        'sessionId' | 'actionUrl'
-      > & {
-        uiConversation: Context['uiConversation'];
-      }) {
-        const { view, status } = useSessionSciencePack(sessionId, true);
-        const enabled = status === 'enabled';
-        // Do NOT gate on `props.available`: in headless AllRice 4.0 SaaS `present.host`
-        // reports `available: false` (desktop Finder/Explorer opening), whereas the web
-        // right-sidebar Review Board is always available (aligned with NativeDeliveryVersionAction).
-        const coords = useMemo(
-          () => parseSciencePresentedCoordinates(actionUrl, sessionId),
-          [actionUrl, sessionId],
-        );
-        const orgId = view?.root.target.organizationId;
-        const wsId = view?.root.target.workspaceId;
-        const personId = view?.root.target.personId;
-        const empId = view?.root.target.employeeInstanceId;
-        const boardScope = useMemo<ScienceReviewBoardScope | null>(
-          () =>
-            orgId && wsId && personId && empId
-              ? {
-                  organizationId: orgId,
-                  workspaceId: wsId,
-                  viewerId: personId,
-                  loginSessionId: workbench.loginSessionId,
-                  employeeInstanceId: empId,
-                }
-              : null,
-          [orgId, wsId, personId, empId],
-        );
-        const threadId = view?.root.target.threadId;
-        const cachedList =
-          enabled && boardScope
-            ? sharedScienceReviewBoardCache.peekList(boardScope, {
-                threadId,
-                limit: 20,
-              })
-            : null;
-        const presentedPath =
-          enabled && view && coords
-            ? resolvePresentedDeliverablePath(uiConversation, sessionId, coords)
-            : null;
-        const matched =
-          cachedList && presentedPath
-            ? matchScienceDeliverableBundle({
-                filePath: presentedPath,
-                bundles: cachedList.bundles,
-              })
-            : null;
-        const refreshKey =
-          boardScope && coords && presentedPath
-            ? `${scienceReviewBoardScopeKey(boardScope)}:${sessionId}:${coords.sequence}:${coords.index}`
-            : null;
-        const needsOneShotRefresh = Boolean(
-          enabled &&
-          boardScope &&
-          coords &&
-          presentedPath &&
-          (!cachedList ||
-            (!matched && refreshKey && !refreshedDeliverables.has(refreshKey))),
-        );
-
-        useEffect(() => {
-          if (!needsOneShotRefresh || !boardScope || !refreshKey) return;
-          const bypassCache = Boolean(cachedList);
-          refreshedDeliverables.add(refreshKey);
-          const controller = new AbortController();
-          void sharedScienceReviewBoardCache
-            .listBundles(boardScope, controller.signal, {
-              threadId,
-              limit: 20,
-              ...(bypassCache ? { bypassCache: true } : {}),
-            })
-            .then(() => {
-              if (!controller.signal.aborted) notifyPackState();
-            })
-            .catch((err) => {
-              if (controller.signal.aborted) return;
-              if (
-                err instanceof ScienceReviewBoardClientError &&
-                (err.status === 401 ||
-                  err.status === 403 ||
-                  err.accessLoss !== null)
-              ) {
-                return onAuthorityAbort();
-              }
-              notifyPackState();
-            });
-          return () => controller.abort();
-        }, [needsOneShotRefresh, boardScope, refreshKey, cachedList, threadId]);
-
-        if (!enabled || !view || !coords || !matched) return null;
-
-        return (
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={(event) => {
-              event.stopPropagation();
-              native.sidebarRight.openResource(
-                formatScienceBundleResourceAddress({
-                  sessionId,
-                  seriesId: matched.seriesId,
-                  versionId: matched.versionId,
-                }),
-              );
-            }}
-          >
-            科研评审板
-          </Button>
-        );
-      }
-
       function ScienceRightPaneTab({
         sessionId,
         useTabInfo,
@@ -4225,7 +4224,7 @@ export function bindEmployeeScienceReviewBoard(
           notifyPackState();
         }, []);
 
-        if (!tab.visible) return null;
+        if (!tab.visible || parsed?.sessionId !== sessionId) return null;
         if (status === 'failed') {
           const canRetry = packRead === 'failed' && !readAuthority?.aborted;
           return (
@@ -4282,8 +4281,9 @@ export function bindEmployeeScienceReviewBoard(
             scope={boardScope}
             cache={sharedScienceReviewBoardCache}
             threadId={view.root.target.threadId}
-            initialSeriesId={parsed?.seriesId}
-            initialVersionId={parsed?.versionId}
+            initialSeriesId={parsed.requestId ? undefined : parsed.seriesId}
+            initialVersionId={parsed.requestId ? undefined : parsed.versionId}
+            initialRequestId={parsed?.requestId}
             rasterUrlResolver={resolveRasterUrl}
             onInsertDraft={handleInsertDraft}
             onAccessLost={handleAccessLost}
@@ -4319,24 +4319,6 @@ export function bindEmployeeScienceReviewBoard(
         ),
       );
 
-      native.inject(['uiConversation'], (deliveryNative) => {
-        deliveryNative.slots.inject('deliverables.file.actions', () =>
-          deliveryNative.slots.register(
-            {
-              name: 'deliverables.file.actions',
-              id: 'allrice-science-review-board.open',
-            },
-            (props: PropsRuntime<'deliverables.file.actions'>) => (
-              <ScienceDeliverableAction
-                sessionId={props.sessionId}
-                actionUrl={props.actionUrl}
-                uiConversation={deliveryNative.uiConversation}
-              />
-            ),
-          ),
-        );
-      });
-
       native.slots.inject('conversation.input.dock', () =>
         native.slots.register(
           {
@@ -4353,7 +4335,6 @@ export function bindEmployeeScienceReviewBoard(
         offPackChanges();
         readAuthority?.removeEventListener('abort', onAuthorityAbort);
         editors.clear();
-        refreshedDeliverables.clear();
         lifetime.abort();
       });
     },
