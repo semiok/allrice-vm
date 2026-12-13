@@ -69,4 +69,6 @@ If `render_document` is available and visual inspection is useful, call it on th
 
 Use the available rendering tool for this check. Review `warnings` such as missing fonts. LibreOffice pagination can differ from Microsoft Word. If rendering is unavailable or fails, preserve the usable document and report the inspection limit; do not require the user to install a renderer.
 
-Call `present({"files":[{"path":"report.docx"}]})` with the actual final DOCX path. It exposes the current source file without copying or preserving its bytes, so keep that file in place and do not present temporary QA reports unless requested. If `present` is unavailable, provide the final workspace path using the session's supported file delivery method.
+For ordinary Office work, call `present({"files":[{"path":"report.docx"}]})` with the actual final DOCX path. For a formal research report, follow the active research delivery contract. A report batch with citations uses `present({"files":[{"path":"report.docx"},{"path":"references.json"}]})` so the same batch reaches L1 with structured citations. When the DOCX itself is the main item in a review task with `replacesFeedbackIds`, keep exactly two files in that batch, the revised DOCX and its same-directory `manifest.json` with top-level `citations`.
+
+Keep final files in place and omit temporary QA reports unless requested. If `present` is unavailable, provide the final workspace path using the session's supported file delivery method.

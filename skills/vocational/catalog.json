@@ -34,8 +34,8 @@
         },
         {
           "path": "references/docx.md",
-          "bytes": 5800,
-          "checksum": "sha256:ac1a1b02bb53bd6c49befe37dfbd1d511cf0945c0b21d776445c555776178424"
+          "bytes": 6185,
+          "checksum": "sha256:b639a10f34f3bd1621fd46a87da4fce3c28cd7c179c66d293a981c884cf5cdb9"
         },
         {
           "path": "references/pptx.md",

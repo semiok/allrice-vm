@@ -88,6 +88,17 @@ it('opens every published vocational package with the actual rc.2 personal Skill
   const brandBody = await readOfficialSkillBody(brand!, selected.read);
   for (const { path } of brand!.resources)
     expect(brandBody).toContain(`<skill-resource path="${path}">`);
+  const office = skills.find(({ name }) => name === 'office')!;
+  const officeBody = await readOfficialSkillBody(office, selected.read);
+  expect(officeBody).toContain(
+    'For ordinary Office work, call `present({"files":[{"path":"report.docx"}]})`',
+  );
+  expect(officeBody).toContain(
+    'present({"files":[{"path":"report.docx"},{"path":"references.json"}]})',
+  );
+  expect(officeBody).toContain(
+    'the revised DOCX and its same-directory `manifest.json` with top-level `citations`',
+  );
   const synthesis = skills.find(({ name }) => name === 'research-synthesis')!;
   const synthesisBody = await readOfficialSkillBody(synthesis, selected.read);
   expect(synthesisBody).toContain(
