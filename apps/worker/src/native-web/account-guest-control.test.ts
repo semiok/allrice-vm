@@ -237,6 +237,17 @@ it('joins a confirmed Guest missing the required picker writer before replacemen
   );
 });
 
+const dshRequire = createRequire(
+  new URL(
+    '../../../../packages/dsh-web-composition/package.json',
+    import.meta.url,
+  ),
+);
+const installedGuestCli = join(
+  dirname(dshRequire.resolve('@deepseek-ai/dsh/package.json')),
+  'lib/bin.js',
+);
+
 const accountReverse = {
   host: {
     organizationId: 'organization',
@@ -653,7 +664,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       if (name !== 'subprocess' && !ctx.get(name))
         ctx.provide(name, services[name as keyof typeof services] ?? {});
     }
-    const cliPath = import.meta.filename;
+    const cliPath = installedGuestCli;
     await ctx.plugin(terminal, { cliPath });
     await ctx.plugin(control, {
       host,
@@ -875,7 +886,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
       if (name !== 'subprocess' && !ctx.get(name))
         ctx.provide(name, services[name as keyof typeof services] ?? {});
     }
-    const cliPath = import.meta.filename;
+    const cliPath = installedGuestCli;
     await ctx.plugin(terminal, { cliPath });
     await ctx.plugin(control, {
       host,
@@ -2672,7 +2683,7 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
       if (name !== 'subprocess' && !ctx.get(name))
         ctx.provide(name, services[name as keyof typeof services] ?? {});
     }
-    const cliPath = import.meta.filename;
+    const cliPath = installedGuestCli;
     await ctx.plugin(terminal, { cliPath });
     await ctx.plugin(control, {
       host,
@@ -2970,7 +2981,7 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
       if (name !== 'subprocess' && !ctx.get(name))
         ctx.provide(name, services[name as keyof typeof services] ?? {});
     }
-    const cliPath = import.meta.filename;
+    const cliPath = installedGuestCli;
     await ctx.plugin(terminal, { cliPath });
     await ctx.plugin(control, {
       host,
@@ -3511,7 +3522,7 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
         ctx.provide(name, services[name as keyof typeof services] ?? {});
     }
     if (!ctx.get('llm')) ctx.provide('llm', services.llm);
-    const cliPath = import.meta.filename;
+    const cliPath = installedGuestCli;
     await ctx.plugin(terminal, { cliPath });
     await ctx.plugin(control, {
       host,

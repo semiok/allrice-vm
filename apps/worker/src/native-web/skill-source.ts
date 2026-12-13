@@ -321,7 +321,15 @@ export function nativeWebSkillSource(
     const exact = stable.find(
       (entry) => entry.name === name && entry.revision === read.revision,
     );
-    if (!exact) return unavailable;
+    if (!exact) {
+      if (
+        first.some(
+          (entry) => entry.name === name && entry.revision === read.revision,
+        )
+      )
+        throw denied();
+      return unavailable;
+    }
     const content =
       typeof exact.content === 'string' ? exact.content : await exact.content();
     await requireCurrent(signal);

@@ -37,6 +37,8 @@ import {
   readActiveOfficialSkills,
   readDEntryAccountDirectory,
   readDEntryDelegationTeam,
+  runtimePolicyDigest,
+  skillBytesChecksum,
   dEntryTeamReturnRequestId,
   requireEmployeePanelsAccess,
   updateEmployeeInstance,
@@ -45,6 +47,7 @@ import {
 import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { ModelCallBinding } from '@allrice/model-gateway';
+import { parsePersonalSkill } from '@allrice/skill-import';
 import {
   changeTeamTaskPlugin,
   lockTeamTaskEmployee,
@@ -2721,77 +2724,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         binding,
         signal,
       );
-      const sibling = await createChatSession(
-        context,
-        {
-          workspaceId: workspace,
-          employeeInstanceId: employee.id,
-          title: 'Team preference in a second conversation',
-        },
-        { executionGeneration: '4.0' },
-      );
-      const currentEmployee = await requireEmployeePanelsAccess(context, {
-        workspaceId: workspace,
-        employeeInstanceId: employee.id,
-      });
-      const currentPreset = {
-        employeeRevision: currentEmployee.employeeRevision,
-        employeeVersionId: currentEmployee.employeeVersionId,
-        agentPreset: dEntryEmployeeAgentPresetId(
-          employee.id,
-          currentEmployee.employeeRevision,
-          currentEmployee.employeeVersionId,
-        ),
-      };
-      const ownMount = await inspectReceiver(
-        sessionId,
-        nativeWorkspaceId,
-        signal,
-      );
-      expect(ownMount.nativeWorkspaceId).toBe(nativeWorkspaceId);
-      if (!ownMount.cwd) throw Error('Missing own native workspace');
-      receiverWorkspaces.set(nativeWorkspaceId, {
-        cwd: ownMount.cwd,
-        employeeId: employee.id,
-      });
-      await receiverSessions.ensurePreset(
-        { ...currentPreset, instructions: 'Second Team conversation fixture' },
-        signal,
-      );
-      const { sessionId: siblingId } = await receiverSessions.create({
-        workspaceId: nativeWorkspaceId,
-        agentPreset: currentPreset.agentPreset,
-      });
-      expect(
-        await receiverSessions.inspect(siblingId, nativeWorkspaceId, signal),
-      ).toMatchObject({
-        nativeWorkspaceId,
-        cwd: exact.cwd,
-        agentPreset: currentPreset.agentPreset,
-      });
-      const siblingRoot = await db.begin(async (tx) => {
-        const address = { ...exact, threadId: sibling.id };
-        await claimDEntryEmployeeSessionRoot(tx, address, {
-          ...currentPreset,
-          instructions: 'Second Team conversation fixture',
-        });
-        return pinDEntryEmployeeSession(tx, {
-          ...address,
-          nativeSessionId: siblingId,
-          parentNativeSessionId: null,
-          preset: currentPreset,
-        });
-      });
-      rootsBySession.set(siblingId, siblingRoot);
       reads.length = 0;
       const loadSkill = { name: 'skill', args: { name } };
-      const derived = `核对结论 ${randomUUID()}`;
       const load = await prompt(false, false, loadSkill, {
-        receiver: siblingRoot,
         moreCalls: [loadSkill, loadSkill, loadSkill],
         reply(messages) {
           expectSkillRepeatReminder(messages);
-          return derived;
+          return '已按技能完成核对。';
         },
       });
       expect(load.result, JSON.stringify(reads)).toMatchObject({
@@ -2804,48 +2743,72 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         repeatedSkillResult,
         repeatedSkillResult,
       ]);
+      // Seed a separate Skill so its body marker can only enter the model
+      // transcript through the loader, rather than a draft authoring call.
+      const privateBody = `授权内容 ${randomUUID()}`;
+      const derived = `核对结论 ${randomUUID()}`;
+      const egressName = 'history-disclosure-fixture';
+      const { definition, originalText } = await parsePersonalSkill(
+        Buffer.from(
+          `---\nname: ${egressName}\ndescription: 核对技能历史访问权限。\n---\n\n${privateBody}\n`,
+        ),
+      );
+      const installationId = randomUUID(),
+        versionId = randomUUID();
+      const sourceReceipt = {
+        kind: 'attachment',
+        objectId: randomUUID(),
+        fileName: 'SKILL.md',
+        originalChecksum: skillBytesChecksum(originalText),
+        byteLength: Buffer.byteLength(originalText),
+      };
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_personal_skill_installations(id,organization_id,owner_id,name,state,current_version_id)
+          values(${installationId},${org},${user},${egressName},'installed',${versionId})`;
+        await tx`insert into allrice_personal_skill_versions(id,organization_id,owner_id,installation_id,version,source,original_text,definition,definition_checksum)
+          values(${versionId},${org},${user},${installationId},1,${tx.json(sourceReceipt)},${originalText},${tx.json(definition)},${runtimePolicyDigest(definition)})`;
+        await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
+          values(${org},${workspace},${user},${employee.id},${installationId},true)`;
+      });
+      const privateLoad = await prompt(
+        false,
+        false,
+        { name: 'skill', args: { name: egressName } },
+        { reply: () => derived },
+      );
+      expect(privateLoad.result).toMatchObject({
+        isError: false,
+        text: expect.stringContaining(privateBody),
+      });
       const stillAuthorized = vi.fn((messages: unknown) => {
         const history = JSON.stringify(messages);
-        expect(history).toContain(marker);
+        expect(history).toContain(privateBody);
         expect(history).toContain(derived);
         return '保留同一授权的上下文。';
       });
-      await prompt(false, false, undefined, {
-        receiver: siblingRoot,
-        reply: stillAuthorized,
-      });
+      await prompt(false, false, undefined, { reply: stillAuthorized });
       expect(stillAuthorized).toHaveBeenCalledOnce();
-      const skillSelection = {
+      await managePersonalSkill(context, {
         workspaceId: workspace,
         instanceId: employee.id,
-        installationId: first.skill.id,
-      };
-      const disabled = await managePersonalSkill(context, {
-        ...skillSelection,
+        installationId,
         operation: 'disable',
-        expectedRevision: first.skill.revision,
+        expectedRevision: 1,
         requestId: randomUUID(),
       });
       const afterRevoke = vi.fn((messages: unknown) => {
         const history = JSON.stringify(messages);
-        expect(history).not.toContain(marker);
+        expect(history).not.toContain(privateBody);
         expect(history).not.toContain(derived);
-        expect(history).not.toContain(load.callId);
+        expect(history).not.toContain(privateLoad.callId);
         expect(history).toContain('请继续核对当前任务。');
         return '已继续核对当前任务。';
       });
       await prompt(false, false, undefined, {
-        receiver: siblingRoot,
         prompt: '请继续核对当前任务。',
         reply: afterRevoke,
       });
       expect(afterRevoke).toHaveBeenCalledOnce();
-      await managePersonalSkill(context, {
-        ...skillSelection,
-        operation: 'enable',
-        expectedRevision: disabled.revision,
-        requestId: randomUUID(),
-      });
       const resource = await submitSkill({
         operation: 'read_resource',
         skillName: name,
@@ -2917,6 +2880,56 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         resourcePath: 'templates/check.txt',
       });
       expect(blocked.result?.isError).toBe(true);
+      const sibling = await createChatSession(
+        context,
+        {
+          workspaceId: workspace,
+          employeeInstanceId: employee.id,
+          title: 'Team preference in a second conversation',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const nativeSibling = await fixture.owner.createRootFor(
+        context,
+        {},
+        signal,
+      );
+      if (!nativeSibling.ok) throw Error('Missing second native root');
+      const siblingId = nativeSibling.value.sessionId;
+      expect(
+        await fixtureControl(
+          'fixture-session-workspace',
+          { id: siblingId },
+          signal,
+        ),
+      ).toBe(nativeWorkspaceId);
+      const currentEmployee = await requireEmployeePanelsAccess(context, {
+        workspaceId: workspace,
+        employeeInstanceId: employee.id,
+      });
+      const currentPreset = {
+        employeeRevision: currentEmployee.employeeRevision,
+        employeeVersionId: currentEmployee.employeeVersionId,
+        agentPreset: dEntryEmployeeAgentPresetId(
+          employee.id,
+          currentEmployee.employeeRevision,
+          currentEmployee.employeeVersionId,
+        ),
+      };
+      const siblingRoot = await db.begin(async (tx) => {
+        const address = { ...exact, threadId: sibling.id };
+        await claimDEntryEmployeeSessionRoot(tx, address, {
+          ...currentPreset,
+          instructions: 'Second Team conversation fixture',
+        });
+        return pinDEntryEmployeeSession(tx, {
+          ...address,
+          nativeSessionId: siblingId,
+          parentNativeSessionId: null,
+          preset: currentPreset,
+        });
+      });
+      rootsBySession.set(siblingId, siblingRoot);
       await expect(teamControl(undefined, siblingId)).rejects.toMatchObject({
         code: 'authorization_denied',
       });

@@ -59,9 +59,9 @@ export function skillHistorySource(
 
 const readManagedName = (message: Pick<Message, 'content'>) => {
   const block = message.content[0];
-  return block?.type === 'text'
-    ? managedInstructions.exec(block.text)?.[1]
-    : undefined;
+  if (block?.type !== 'text') return;
+  // r1-exempt(own-text): 匹配 DSH 技能工具或显式调用生成的固定信封头，仅据此识别需复查授权的正文。
+  return managedInstructions.exec(block.text)?.[1];
 };
 
 const noSources: readonly string[] = [];

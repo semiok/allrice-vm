@@ -884,16 +884,6 @@ function WorkspaceSvgDownload({
   )
     return null;
   const state = download?.key === key ? download : undefined;
-  const remote = ctx.remote as typeof ctx.remote & {
-    workspaceFiles: {
-      readBytes(
-        id: string,
-        path: string,
-        options: Record<string, never>,
-        signal: AbortSignal,
-      ): Promise<{ data: Uint8Array; eof: boolean }>;
-    };
-  };
   async function save() {
     if (!file || !key || !snapshot) return;
     const active = AbortSignal.any([
@@ -908,13 +898,15 @@ function WorkspaceSvgDownload({
     setDownload({ key, busy: true });
     try {
       check();
-      const { data, eof } = await remote.workspaceFiles.readBytes(
+      const result = await ctx.remote.workspaceFiles.readBytes(
         sessionId,
         file.path,
         {},
         active,
       );
       check();
+      if (!result.ok) throw result.error;
+      const { data, eof } = result.value;
       if (!eof) throw Error('Workspace attachment incomplete');
       savePanelDownload(
         new Blob([new Uint8Array(data)], { type: 'application/octet-stream' }),
