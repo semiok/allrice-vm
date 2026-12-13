@@ -68,7 +68,13 @@ it('preserves native catalog denials and sanitizes exact argument errors', () =>
       content: [{ type: 'text', text }],
     });
     session.append('turn/start', { turn });
-    session.append('step/start', { turn, step: 1 });
+    const step = session.append('step/start', { turn, step: 1 });
+    appendPluginRecord(session, skillHistoryRecord, {
+      version: 1,
+      phase: 'assistant',
+      anchor: step.seq,
+      sources: [],
+    });
     session.append(
       'assistant/message',
       { message: call, turn, step: 1, stream: [] },
