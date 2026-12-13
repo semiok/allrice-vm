@@ -397,6 +397,27 @@ suite(
         .toBeTypeOf('number');
       return (await blocked())!;
     }
+    it('leaves the Job free for archive while the Broker waits for the caller session', async () => {
+      const f = await writer([]);
+      let writing: ReturnType<typeof f.apply> | undefined;
+      try {
+        await fixture.db.begin(async (tx) => {
+          const [session] =
+            await tx`select pg_backend_pid() pid from allrice_chat_sessions where id=${f.session} for update`;
+          writing = f.apply({ action: 'remember', ...defaultPair });
+          void writing.catch(() => {});
+          const pid = await waiter(tx, session!.pid);
+          const [wait] =
+            await tx`select extract(epoch from clock_timestamp()-waitstart)*1000 ms from pg_locks where pid=${pid} and not granted`;
+          const jobs =
+            await tx`select id from allrice_jobs where id=${f.worker.jobId} for update nowait`;
+          expect(jobs).toHaveLength(1);
+          console.info('MEMORY_ARCHIVE_WAIT_MS', wait!.ms);
+        });
+      } finally {
+        await writing;
+      }
+    });
     it('restarts admission on 40001 when a locked pin changes source after prelocation', async () => {
       const f = await writer([defaultPair]);
       const key = 'employee-memory-run-current:40001:retrying';

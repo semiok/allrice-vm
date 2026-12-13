@@ -41,6 +41,7 @@ import {
 import {
   loadMemoryPins,
   prepareMemoryOrigins,
+  retryMemorySource,
   type SourceCheck,
 } from './memory-pins.ts';
 import { applyMemoryAction } from './workspace/memory-action.ts';
@@ -88,26 +89,29 @@ async function lockMemoryRunPrincipal(tx: Tx, scope: MemoryRunScope) {
  * before reading accounting; no independent scheduler, lock service or ledger. */
 async function withRun<T>(
   auth: RunMemoryAuthority,
+  operationKey: string | undefined,
   read: (
     tx: Tx,
-    state: unknown,
+    state: RunMemoryContextV2State,
     capabilitySnapshot: unknown,
     current: EmployeeMemoryScope,
+    check: SourceCheck,
   ) => Promise<T>,
 ) {
   return withRetryableTransaction(
     getDatabase(),
     async (tx) => {
       await tx`select set_config('statement_timeout','5s',true),set_config('lock_timeout','2s',true)`;
-      await assertMemoryWorker(tx, auth.scope, auth.worker, true);
       const who = await lockMemoryRunPrincipal(tx, auth.scope);
       const [row] =
-        await tx`select er.memory_context_state,er.employee_assignment_id,s.employee_instance_id,
+        await tx`select er.memory_context_state,er.user_message_id,er.employee_assignment_id,s.employee_instance_id,
         er.execution_snapshot->'capabilitySnapshot' capability_snapshot,
         coalesce((er.execution_snapshot->'persona'->'source') ? 'task',false) task_source
       from allrice_employee_runs er join allrice_chat_sessions s on s.id=er.session_id
       and s.organization_id=er.organization_id and s.workspace_id=er.workspace_id and s.owner_id=er.owner_id
-      where er.run_id=${auth.scope.runId} and s.archived_at is null`;
+      where er.run_id=${auth.scope.runId} and er.session_id=${auth.scope.sessionId}
+        and er.organization_id=${auth.scope.organizationId} and er.workspace_id=${auth.scope.workspaceId}
+        and er.owner_id=${auth.scope.ownerId} and s.archived_at is null`;
       if (!row || row.task_source) return unavailable();
       const instanceId = row.employee_instance_id ?? row.employee_assignment_id;
       const employeeId = await lockEmployeeMemoryInstance(
@@ -117,13 +121,31 @@ async function withRun<T>(
         tx,
       );
       const current = { ...auth.scope, employeeId, instanceId };
+      // Archive takes Session before Root/Job. Locate sources first, then
+      // use the locked Run's spend, even if another ordinal just completed.
+      const before = parseState(row.memory_context_state);
+      const check = await prepareMemoryOrigins(
+        tx,
+        current,
+        before.pins.map((p) => p.id),
+        undefined,
+        operationKey,
+        operationKey
+          ? { messageId: row.user_message_id, sessionId: auth.scope.sessionId }
+          : undefined,
+      );
+      const state = parseState(
+        await assertMemoryWorker(tx, auth.scope, auth.worker, true),
+      );
+      if (state.initial.digest !== before.initial.digest) retryMemorySource();
       const result = await read(
         tx,
-        row.memory_context_state,
+        state,
         row.capability_snapshot,
         current,
+        check,
       );
-      await assertMemoryWorker(tx, auth.scope, auth.worker, true);
+      await assertMemoryWorker(tx, auth.scope, auth.worker, false);
       return result;
     },
     { site: 'employee-memory-run' },
@@ -182,15 +204,26 @@ export async function prepareRunMemoryContext(
   auth: RunMemoryAuthority,
   document: string,
 ) {
-  return withRun(auth, async (tx, raw, capabilitySnapshot, current) => {
-    const state = parseState(raw);
-    assertFrozenDocument(document, state);
-    await assertMemoryIndexCurrent(tx, auth.scope, current, state, {
-      document,
-      capabilitySnapshot,
-    });
-    return [];
-  });
+  return withRun(
+    auth,
+    undefined,
+    async (tx, state, capabilitySnapshot, current, check) => {
+      assertFrozenDocument(document, state);
+      await assertMemoryIndexCurrent(
+        tx,
+        auth.scope,
+        current,
+        state,
+        {
+          document,
+          capabilitySnapshot,
+        },
+        [],
+        check,
+      );
+      return [];
+    },
+  );
 }
 
 async function assertMemoryIndexCurrent(
@@ -265,7 +298,15 @@ export async function rememberRunMemory(
   const action = RememberPersonalMemoryInputSchema.parse(input);
   const adoption = MemoryAdoptionSchema.parse(call.adoption);
   const scope = auth.scope;
-  return withRun(auth, async (tx, raw, capabilitySnapshot, current) => {
+  const sourceDigest = runtimePolicyDigest([
+    scope.runId,
+    userMessageId,
+    adoption,
+    call.nativeSessionId,
+    call.callId,
+  ]);
+  const key = 'run:v3:' + sourceDigest;
+  return withRun(auth, key, async (tx, state, snapshot, current, check) => {
     if (
       context.actor.type !== 'user' ||
       context.actor.id !== scope.ownerId ||
@@ -275,7 +316,7 @@ export async function rememberRunMemory(
         'human'
     )
       return unavailable();
-    const caps = capabilitySnapshot as {
+    const caps = snapshot as {
       grantedCapabilities: string[];
       bindings: { toolNames: string[] };
     };
@@ -283,7 +324,7 @@ export async function rememberRunMemory(
       !caps?.grantedCapabilities?.includes('storage:write') ||
       !caps.bindings.toolNames.includes('workspace.memory.remember') ||
       (action.action !== 'remember' &&
-        !hasMemoryIndexReadTool({ capabilitySnapshot }))
+        !hasMemoryIndexReadTool({ capabilitySnapshot: snapshot }))
     )
       return unavailable();
     // A typed steer is eligible only when its journal occurrence matches
@@ -295,6 +336,8 @@ export async function rememberRunMemory(
         join allrice_employee_runs er on er.run_id=c.followup_run_id and er.organization_id=c.organization_id
          and er.workspace_id=c.workspace_id and er.owner_id=c.owner_id and er.session_id=c.session_id
         join allrice_messages m on m.id=er.user_message_id and m.client_message_id=c.client_user_message_id
+          and m.session_id=c.session_id and m.owner_id=c.owner_id and m.organization_id=c.organization_id
+          and m.workspace_id=c.workspace_id and m.role='user'
         where c.organization_id=${scope.organizationId} and c.workspace_id=${scope.workspaceId}
          and c.session_id=${scope.sessionId} and c.owner_id=${scope.ownerId} and not er.method_authoring
          and c.client_user_message_id=${adoption.inputId} and c.input_kind='steer_current' and c.state='consumed'
@@ -328,29 +371,13 @@ export async function rememberRunMemory(
   where er.run_id=${scope.runId} and er.user_message_id=${userMessageId} and not er.method_authoring
   and not exists(select 1 from allrice_message_attachments where message_id in (${userMessageId},${sourceId}))`;
     if (!run) return unavailable();
-    const state = parseState(raw);
     assertFrozenDocument(run.document, state);
-    const sourceDigest = runtimePolicyDigest([
-      scope.runId,
-      userMessageId,
-      adoption,
-      call.nativeSessionId,
-      call.callId,
-    ]);
-    const check = await prepareMemoryOrigins(
-      tx,
-      current,
-      state.pins.map((p) => p.id),
-      undefined,
-      'run:v3:' + sourceDigest,
-      { messageId: sourceId, sessionId: scope.sessionId },
-    );
     await lockEmployeeMemoryOrder(tx, current);
     return applyMemoryAction(
       tx,
       context,
       current,
-      'run:v3:' + sourceDigest,
+      key,
       action,
       {
         sourceDigest,
@@ -365,7 +392,7 @@ export async function rememberRunMemory(
           scope,
           current,
           state,
-          { document: run.document, capabilitySnapshot },
+          { document: run.document, capabilitySnapshot: snapshot },
           action.action === 'remember'
             ? []
             : 'keepNumber' in action
@@ -392,8 +419,8 @@ export async function readRunMemoryOrdinal(
   const { number } = MemoryOrdinalInputSchema.parse(input);
   const read = await withRun(
     auth,
-    async (tx, raw, capabilitySnapshot, current) => {
-      const state = parseState(raw);
+    undefined,
+    async (tx, state, capabilitySnapshot, current, check) => {
       const [run] =
         await tx`select prompt_snapshot->'employeeDocuments' documents
       from allrice_employee_runs where run_id=${auth.scope.runId}`;
@@ -408,6 +435,7 @@ export async function readRunMemoryOrdinal(
         state,
         { document: documents.data.memory, capabilitySnapshot },
         [number],
+        check,
       );
       const pin = state.pins[number - 1];
       if (!pin) throw new MemoryOrdinalOutsideIndexError();
