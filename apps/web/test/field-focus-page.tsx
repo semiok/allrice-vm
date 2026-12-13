@@ -285,10 +285,12 @@ const actions =
   caseName === 'memory'
     ? [
         { role: 'button', name: '员工记忆' },
-        {
-          role: 'button',
-          name: mode === 'edit' ? '编辑 ' + memory.summary : '添加',
-        },
+        ...(mode === 'edit'
+          ? [
+              { role: 'button', name: memory.summary + '，生效中' },
+              { role: 'button', name: '修改' },
+            ]
+          : [{ role: 'button', name: '添加' }]),
       ]
     : undefined;
 function publish() {

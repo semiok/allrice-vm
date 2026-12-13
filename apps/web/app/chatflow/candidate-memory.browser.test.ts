@@ -1231,21 +1231,25 @@ suite('candidate memory: real auth/API/PG + both product hosts', () => {
     try {
       await button('员工记忆').click();
       await button('加载更多').click();
-      await button('编辑 周报先列风险').waitFor();
+      const original = page.getByRole('button', { name: /^周报先列风险，/ });
+      await original.waitFor();
       expect(await page.locator('article').count()).toBe(43);
-      await page.getByRole('button', { name: /^周报先列风险/ }).click();
+      await original.click();
       await page.getByText('例外：财务周报').waitFor();
       await button('来源').click();
       await page.getByText('手动添加', { exact: true }).first().waitFor();
-      await button('编辑 周报先列风险').click();
+      await button('修改').click();
       await page.getByLabel('一句话', { exact: true }).fill('周报先列进度');
       await button('保存').click();
-      await button('删除 周报先列进度').click();
+      const updated = page.getByRole('button', { name: /^周报先列进度，/ });
+      await updated.click();
+      await button('删除').click();
       expect((await detail(keep.id, instance)).details).toBe('例外：财务周报');
       await button('取消').click();
-      await button('删除 周报先列进度').click();
+      await button('删除').click();
       await button('确认删除').click();
-      await button('删除 周报先列进度').waitFor({ state: 'detached' });
+      await button('清空员工记忆').waitFor();
+      expect(await updated.count()).toBe(0);
       await page.getByPlaceholder('搜索记忆').fill('记录');
       await page
         .getByText('历史0', { exact: true })

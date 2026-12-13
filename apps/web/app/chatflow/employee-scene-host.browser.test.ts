@@ -3397,10 +3397,15 @@ suite('U1 mounted employee Workflow host', () => {
     });
     const add = memory.getByRole('button', { name: '添加', exact: true });
     await add.click();
-    const editor = memory.getByLabel('一句话', { exact: true });
+    const create = f.page.getByRole('dialog', {
+      name: '新增记忆',
+      exact: true,
+    });
+    const editor = create.getByLabel('一句话', { exact: true });
     await editor.fill('受当前登录会话约束的草稿');
     await f.page.keyboard.press('Escape');
-    await memory.getByRole('button', { name: '放弃修改', exact: true }).click();
+    await create.getByRole('button', { name: '放弃修改', exact: true }).click();
+    await create.waitFor({ state: 'detached' });
     await memory
       .getByRole('button', { name: '返回员工详情', exact: true })
       .click();
