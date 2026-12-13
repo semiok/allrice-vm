@@ -5,7 +5,7 @@ description: Create, read, edit, and check PowerPoint presentations (.pptx), inc
 
 # PowerPoint presentations
 
-Follow an explicit user or applicable AGENTS.md requirement for an environment or library. Otherwise call `load_workspace_dependencies` and use its Python executable and bundled presentation libraries. Do not install npm or pip packages or locate a system interpreter for the default workflow. If the tool is unavailable, use an already configured environment and report a missing dependency only when it prevents the requested operation.
+Follow the environment selected in the parent Office skill. For Bash, check the chosen interpreter and `pptx` in the same capability probe before writing.
 
 Keep scripts and output files in the task workspace. The runtime and skill directory contain shared read-only resources. Match the requested slide language and the supplied presentation's design when editing it.
 
@@ -13,7 +13,7 @@ Keep scripts and output files in the task workspace. The runtime and skill direc
 
 Use `python-pptx` to inspect or modify an existing presentation. Inspect slide layouts, text runs, images, tables, and charts before editing. Change only the requested content, preserve mixed text formatting, and save to a new file unless the user requests an in-place edit. Rebuilding slides can discard unsupported animation, SmartArt, or other extension content.
 
-For a new deck, use `python-pptx` with editable text, tables, and charts. Use local image assets rather than network-dependent image URLs. Set slide dimensions, text sizes, and chart data explicitly.
+For a new deck, use `python-pptx` with editable text, tables, and charts. Use local image assets and set slide dimensions, text sizes, and chart data explicitly. For new Chinese slides prefer `Noto Sans CJK SC` or a confirmed available open-source CJK family. Apply it to slide text, chart labels, and table cells, including the East Asian font for Chinese runs. Preserve existing fonts on edits unless the user requests a change or a recorded substitution is needed.
 
 A minimal editable deck, run with the selected Python executable:
 
@@ -21,6 +21,7 @@ A minimal editable deck, run with the selected Python executable:
 from pptx import Presentation
 from pptx.chart.data import CategoryChartData
 from pptx.enum.chart import XL_CHART_TYPE
+from pptx.oxml.xmlchemy import OxmlElement
 from pptx.util import Inches, Pt
 
 presentation = Presentation()
@@ -29,8 +30,13 @@ presentation.slide_height = Inches(7.5)
 slide = presentation.slides.add_slide(presentation.slide_layouts[6])
 title = slide.shapes.add_textbox(Inches(0.6), Inches(0.4), Inches(12), Inches(0.8))
 run = title.text_frame.paragraphs[0].add_run()
-run.text = "Quarterly report"
+run.text = "季度报告"
+family = "Noto Sans CJK SC"  # Use the family confirmed by the environment check.
+run.font.name = family
 run.font.size = Pt(30)
+east_asian = OxmlElement("a:ea")
+east_asian.set("typeface", family)
+run._r.get_or_add_rPr().append(east_asian)
 data = CategoryChartData()
 data.categories = ["Q1", "Q2"]
 data.add_series("Revenue", [12, 18])

@@ -1,12 +1,29 @@
 # pymatgen 晶体结构与性质分析（MAT11）交付契约
 
-本技能遵循 AllRice 科研工作对象契约，默认交付对象类型为 **`research-computation-bundle`**。
+本技能遵循 AllRice 科研工作对象契约，复现包的对象类型为 **`research-computation-bundle`**。
+
+## 正式科研学术四件套
+
+只为正式数据分析、实验表征、计算模拟或文献综述默认交付四件套。日常问答、概念查询、普通办公及用户限定的单件任务按原范围完成。
+
+1. **主报告 `.docx`**。在当前原生工作区用脚本生成并回读真实嵌图（`workspace_export_create` 的正文仅支持文本型 DOCX）。中文优先，学术三线表、编号 Figure/Table 图注与完整参考文献。标题、表题和图注邻段用 `keepNext`，重复表头并防止关键行与段落拆分，长表可跨页。优先使用渲染端实测可用的 `Noto Sans CJK SC` 或其他开源中文字体。可渲染时只抽查 2–3 个含图表关键页（全文不足则查现有页），检查文字重叠、断表、图例遮挡和缺字。
+2. **图谱 `.png` + 矢量 `.pdf`**。同数据与绘图脚本生成。PNG 默认 300 dpi，单边不超过 8192 px，作为首批 `present` 首件或修订单主件。原生 `present` 的独立矢量副件用 PDF，可选 SVG 源图随复现包提供，供 Illustrator / Origin 精修。
+3. **数据表 `.csv`**。同一计算脚本导出拟合参数、统计结果、晶格参数或相应指标，带单位和误差口径，与图谱和报告一致。独立 `present`，直接下载。
+4. **可复现包 `.zip`**。最后一批交付，收录实际脚本、原始数据或授权来源与校验值、环境记录、结构化引用及复算说明。下面的入包契约适用于复现包，ZIP 不能代替评审主图。
+
+首版主图批附 `references.json` 供现有 L1 核验，文件顶层 `references` 为对象数组，可用 `title`、`firstAuthor`、`year`、`doi`，无 DOI 的来源保留真实出处。复现包内保留同一清单，DOCX 正文保留完整参考文献。主报告、矢量图与 CSV 在主图后交付。正式会话缺少原生脚本或成件交付能力时，如实列出未能生成或交付的文件。
+
+带 `replacesFeedbackIds` 的修订单主批只 `present` 同目录主图与 `manifest.json`，不加第三件。清单沿用真实 `seriesId`、`parentVersionId` 和反馈 ID，DOI 写入顶层 `citations` 对象数组的 `doi` 字段。DOCX、矢量图、CSV 另批，ZIP 最后一批。按回执确认交付，单文件要求与修订血缘冲突时先澄清。
+
+文献以证据缺口为预算，优先权威原始研究、标准和高质量综述。比如题目要求至少 3 条 DOI，可精选 5–8 篇覆盖问题的代表作，核实元数据和条件后停止扩池。遇限流记录未核实项，勿反复请求 Crossref。
 
 ## 1. 标准交付包目录结构
 
 ```text
 <series-id>/<version-id>/
   manifest.json            # 确定性 JSON 清单（所有入包文件大小、SHA-256、版本链与输入来源）
+  references.json          # 与交付一致的结构化文献清单（如有引用）
+  scripts/                 # 实际执行脚本与复算说明
   inputs/                  # 原始结构、谱图、参数或外置只读盘制品引用与校验和
   environment/lock.json    # Guest 架构 (linux/arm64)、环境路径/摘要、求解器版本、线程与内存档位
   results/                 # 机器可读 JSON/CSV、可安全预览的 SVG/PNG 图与 Markdown/PDF 报告
@@ -53,4 +70,4 @@
 - 硬阻断：交付 JSON 或日志中出现任何 `MP_API_KEY` 凭据字样。
 - 评审板锚点：绑定标准化 CIF 摘要与 `symmetry_sweep.csv` 容差行。
 - **版本只增不改**：评审板批注回流并重新计算后产生新 `versionId` 与 `parentVersionId`，严禁覆盖旧版图谱、参数或收据。
-- **L1 引用与数值核验**：报告中的文献基准值须带 DOI/出处标识，供后端宿主代理 L1 引用核验；图表数值与 `metrics.json`/CSV 同源可复算。
+- **数值核对**：在交稿前做物理直觉自检，复核引用基准的实验条件、量级、误差口径与模型边界。图表数值与 `metrics.json`/CSV 同源可复算。

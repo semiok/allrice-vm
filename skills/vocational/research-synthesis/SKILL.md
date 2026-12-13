@@ -7,7 +7,7 @@ description: 比较多个来源、核验争议信息，或综合网页与公众�
 
 Coordinate approved public research capabilities to answer questions that need more than one source or channel.
 
-AllRice 配置。先综合用户给的资料。只在有明确证据缺口且会话已获授权时，按需使用公开网页调研或公众号调研。不依赖两种能力同时开启。
+AllRice 配置。先综合用户给的资料。只在有明确证据缺口且会话已获授权时，优先使用当前会话可用的公开搜索、网页读取或公众号调研能力。需要网页调研指引时，仅在本会话可调用的技能目录明确列出 `web-research` 时才加载。向子智能体派活时，以子会话自身的技能目录和工具为准；缺少检索能力时，由有权限的主会话提供已获取的来源。
 
 ## Workflow
 
