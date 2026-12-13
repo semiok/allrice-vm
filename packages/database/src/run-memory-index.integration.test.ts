@@ -9,6 +9,7 @@ import {
   type ExecutionContext,
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
+import { resolveTaskRuntimePolicy } from './task-runtime-policy.ts';
 import { lockOrigins } from './memory-pins.ts';
 import { transactionRetryCounts } from './core/transaction-retries.ts';
 import * as client from './core/client.ts';
@@ -302,6 +303,53 @@ suite(
         },
       };
     }
+
+    it('bounds a clocked Run that forgets one fact then updates another', async () => {
+      const f = await writer([
+        { summary: '周报按地区分组', details: null },
+        { summary: '月报用表格', details: null },
+      ]);
+      const { db } = fixture;
+      const policy = resolveTaskRuntimePolicy([]);
+      await db`insert into allrice_task_clocks(run_id,organization_id,workspace_id,policy,phase)
+        values(${f.rootRunId},${f.org},${f.workspace},${db.json({ ...policy })},'active')`;
+      const [first, second] = f.projection.memoryContextStateV2.pins;
+      await db`update allrice_memories set source_type='message',source_id=${f.messageId},trust_level='derived',
+        metadata='{"memoryWriteVersion":3}',last_verified_at=null where id=any(${[first!.id, second!.id]}::uuid[])`;
+      const t = await traceMemory(db);
+      try {
+        const forget = await t.measure('clocked-forget', 2, () =>
+          f.apply({
+            action: 'forget',
+            number: first!.number,
+            reason: 'explicit',
+          }),
+        );
+        expect(forget.status).toBe('applied');
+        const update = await t.measure('clocked-update-after-forget', 2, () =>
+          f.apply({
+            action: 'update',
+            number: second!.number,
+            summary: '报告先列进度',
+            details: '月末改用表格。',
+            memoryClass: 'user_preference',
+          }),
+        );
+        expect(update.status).toBe('applied');
+        expect(
+          t.queries().filter((s) => s.includes('allrice_task_clocks')),
+        ).toHaveLength(2);
+        expect(t.queries().some((s) => s.includes('allrice_task_calls'))).toBe(
+          false,
+        );
+        await db`update allrice_task_clocks set active_ms=${policy.timeoutMs} where run_id=${f.rootRunId}`;
+        await expect(
+          f.apply({ action: 'remember', summary: '日报用中文', details: null }),
+        ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
+      } finally {
+        await t.close();
+      }
+    });
 
     it.each(['update', 'forget', 'duplicate'])(
       'blocks %s on a revoked unread target or keeper before any archive, spend or receipt',

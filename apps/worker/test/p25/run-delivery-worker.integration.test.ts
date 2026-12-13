@@ -3138,13 +3138,14 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
     ],
     [
       'conditional preference',
-      '周报可以外发，但月结前不得外发。',
-      '周报允许外发',
+      '周报通常先列风险，月末那周先列进度。',
+      '周报通常先列风险',
     ],
   ] as const)(
     'V3 stores a durable fact via real admission and Worker: %s',
-    async (_label, prompt, content) => {
-      const details = content === '周报允许外发' ? '月结前不得外发。' : null;
+    async (label, prompt, content) => {
+      const details =
+        label === 'conditional preference' ? '月末那周先列进度。' : null;
       const f = await setup(
         async (request, count) => {
           if (count === 1) {
