@@ -23503,33 +23503,101 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         .poll(() => host.evaluate((e) => getComputedStyle(e).transform))
         .toBe('none');
       expect(f.state.artifactReads).toBe(1);
-      // Visibility can change before the browser dispatches the two closing
-      // events. Reopening then can cancel the previous transitions.
-      const closing = await f.page.evaluateHandle(() => {
+      // The catalog can arrive while the initial opening is still moving.
+      // The host's transform stays none even when its inherited offset moves.
+      const closeButton = f.page.getByRole('button', {
+        name: '关闭工作台',
+        exact: true,
+      });
+      const closing = await closeButton.evaluateHandle(async (button) => {
+        const panel = document.querySelector('#artifact-workbench')!;
+        const main = document.querySelector('main')!;
+        const offset = '--allrice-workbench-offset';
         const targets = new Map([
-          [
-            document.querySelector('#artifact-workbench')!,
-            '--allrice-workbench-offset',
-          ],
-          [document.querySelector('main')!, 'grid-template-columns'],
+          [panel, offset],
+          [main, 'grid-template-columns'],
         ]);
+        const settled = (open: boolean) => {
+          const style = getComputedStyle(panel);
+          const width = style.getPropertyValue('--dsh-sidebar-width').trim();
+          const track =
+            getComputedStyle(main).gridTemplateColumns.split(' ')[2];
+          return (
+            panel.hasAttribute('data-sidebar-right-open') === open &&
+            parseFloat(width) > 0 &&
+            style.getPropertyValue(offset).trim() === (open ? '0px' : width) &&
+            track === (open ? width : '0px') &&
+            [...targets].every(([node, property]) =>
+              node
+                .getAnimations()
+                .every(
+                  (a) =>
+                    !(a instanceof CSSTransition) ||
+                    a.transitionProperty !== property ||
+                    a.playState === 'finished',
+                ),
+            )
+          );
+        };
+        await new Promise<void>((resolve, reject) => {
+          let frame = 0;
+          let wasOpen = false;
+          const timer = window.setTimeout(() => {
+            cancelAnimationFrame(frame);
+            reject(Error('Dock initial opening did not settle'));
+          }, 2000);
+          const tick = () => {
+            const open = settled(true);
+            if (wasOpen && open) {
+              clearTimeout(timer);
+              resolve();
+            } else {
+              wasOpen = open;
+              frame = requestAnimationFrame(tick);
+            }
+          };
+          frame = requestAnimationFrame(tick);
+        });
+
+        // Install before Playwright clicks, but only count transitions after
+        // this button's real click, while the panel is closing.
         const controller = new AbortController();
+        const { signal } = controller;
         const result = new Promise<string>((resolve) => {
           const started = new Set<string>();
           const pending = new Set(targets.values());
           const timer = window.setTimeout(() => {
             resolve('Dock close timeout: ' + [...pending].join(', '));
           }, 2000);
-          controller.signal.onabort = () => clearTimeout(timer);
+          signal.onabort = () => clearTimeout(timer);
+          let clicked = false;
+          button.addEventListener(
+            'click',
+            (event) => {
+              if (!event.isTrusted) return;
+              if (!settled(true)) resolve('Dock moved before close click');
+              clicked = true;
+            },
+            { capture: true, signal },
+          );
           const observe = (event: TransitionEvent) => {
             const name = event.propertyName;
-            if (targets.get(event.target as Element) !== name) return;
+            if (
+              !clicked ||
+              !event.isTrusted ||
+              event.pseudoElement ||
+              targets.get(event.target as Element) !== name
+            )
+              return;
             if (event.type === 'transitioncancel')
               resolve('Dock close canceled: ' + name);
+            if (panel.hasAttribute('data-sidebar-right-open'))
+              resolve('Dock reopened during close: ' + name);
             if (event.type === 'transitionstart') started.add(name);
             if (event.type === 'transitionend' && started.has(name)) {
               pending.delete(name);
-              if (!pending.size) resolve('closed');
+              if (!pending.size)
+                resolve(settled(false) ? 'closed' : 'Dock did not close');
             }
           };
           for (const type of [
@@ -23537,16 +23605,12 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             'transitionend',
             'transitioncancel',
           ] as const)
-            document.addEventListener(type, observe, {
-              signal: controller.signal,
-            });
+            document.addEventListener(type, observe, { signal });
         });
         return { controller, result };
       });
       try {
-        await f.page
-          .getByRole('button', { name: '关闭工作台', exact: true })
-          .click();
+        await closeButton.click();
         expect(await closing.evaluate((state) => state.result)).toBe('closed');
       } finally {
         await closing.evaluate((state) => state.controller.abort());
