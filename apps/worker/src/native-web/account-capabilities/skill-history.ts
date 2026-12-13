@@ -29,7 +29,14 @@ const managedInstructions =
 const revisionPattern = /^sha256:[a-f0-9]{64}$/u;
 type Message = GenerateOptions['messages'][number];
 type Phase = 'assistant' | 'compaction';
-type Dispatch = { version: 1; phase: Phase; anchor: number; sources: string[] };
+type Dispatch = {
+  version: 1;
+  phase: Phase;
+  anchor: number;
+  sources: string[];
+  admitted?: string[];
+};
+type Lineage = { sources: readonly string[]; admitted?: readonly string[] };
 type Load = {
   version: 1;
   phase: 'load';
@@ -200,11 +207,11 @@ function mergeSources(sources: Iterable<readonly string[]>) {
  * native journal. Earlier sessions without a dispatch proof conservatively
  * inherit any managed Skill instructions they may have seen. */
 export function readSkillHistory(events: readonly SessionEvent[]) {
-  const byMessage = new Map<string, readonly string[]>();
-  const byCall = new Map<string, readonly string[]>();
+  const byMessage = new Map<string, Lineage>();
+  const byCall = new Map<string, Lineage>();
   const toolResults = new Map<
     number,
-    { id: string; callId: string; sources: readonly string[] }
+    { id: string; callId: string; lineage: Lineage }
   >();
   const loads = new Map<string, Load | Resource>();
   const resourceCalls = new Set<string>();
@@ -214,13 +221,16 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     { id: string; sources: readonly string[] }
   >();
   const inherited = new Set<string>();
-  let assistant: { anchor: number; sources?: readonly string[] } | undefined;
+  let assistant: { anchor: number; lineage?: Lineage } | undefined;
   let lastAssistantSources: readonly string[] | undefined;
-  let compaction:
-    { anchor: number; id: string; sources?: readonly string[] } | undefined;
+  let compaction: { anchor: number; id: string; lineage?: Lineage } | undefined;
 
-  function attach(id: string, sources: readonly string[]) {
-    byMessage.set(id, sources);
+  function attach(
+    id: string,
+    sources: readonly string[],
+    admitted?: readonly string[],
+  ) {
+    byMessage.set(id, { sources, admitted });
     for (const source of sources) inherited.add(source);
   }
   const fallback = () => [...inherited];
@@ -261,8 +271,17 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         target.anchor === record.anchor &&
         Array.isArray(record.sources) &&
         record.sources.every((source) => typeof source === 'string')
-      )
-        target.sources = record.sources;
+      ) {
+        const admitted =
+          record.phase === 'assistant' &&
+          Array.isArray(record.admitted) &&
+          record.admitted.length > 0 &&
+          record.admitted.length <= 64 &&
+          record.admitted.every((id) => typeof id === 'string' && id.length > 0)
+            ? record.admitted
+            : undefined;
+        target.lineage = { sources: record.sources, admitted };
+      }
       continue;
     }
     switch (event.type) {
@@ -273,7 +292,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         assistant = { anchor: event.seq };
         break;
       case 'assistant/attempt':
-        if (assistant) assistant.sources = undefined;
+        if (assistant) assistant.lineage = undefined;
         break;
       case 'step/end':
       case 'turn/end':
@@ -289,19 +308,20 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         )
           summaries.set(event.seq, {
             id: compaction.id,
-            sources: compaction.sources ?? fallback(),
+            sources: compaction.lineage?.sources ?? fallback(),
           });
         break;
       case 'compaction/end':
         compaction = undefined;
         break;
       case 'assistant/message': {
-        const sources = assistant?.sources ?? fallback();
+        const lineage = assistant?.lineage ?? { sources: fallback() };
+        const { sources, admitted } = lineage;
         lastAssistantSources = sources;
-        attach(event.data.message.id, sources);
+        attach(event.data.message.id, sources, admitted);
         for (const block of event.data.message.content)
           if (block.type === 'tool-call') {
-            byCall.set(block.id, sources);
+            byCall.set(block.id, lineage);
             loads.delete(block.id);
             if (block.name === 'ask_user_question')
               questions.set(
@@ -333,7 +353,11 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           // The native pruner preserves message and call identity, and names
           // the exact result replaced. It changes the bytes, not their source.
           toolResults.set(event.seq, previous);
-          attach(message.id, previous.sources);
+          attach(
+            message.id,
+            previous.lineage.sources,
+            previous.lineage.admitted,
+          );
           break;
         }
         const load = loads.get(message.toolCallId);
@@ -359,16 +383,17 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
                   : unknownSource,
               ]
             : noSources;
-        const sources = mergeSources([
-          byCall.get(message.toolCallId) ?? fallback(),
-          own,
-        ]);
+        const call = byCall.get(message.toolCallId);
+        const lineage = {
+          sources: mergeSources([call?.sources ?? fallback(), own]),
+          admitted: own.length ? undefined : call?.admitted,
+        };
         toolResults.set(event.seq, {
           id: message.id,
           callId: message.toolCallId,
-          sources,
+          lineage,
         });
-        attach(message.id, sources);
+        attach(message.id, lineage.sources, lineage.admitted);
         break;
       }
       case 'user/message': {
@@ -430,7 +455,7 @@ function messageSources(
 ): readonly string[] {
   const catalog = catalogOf(message);
   if (catalog) return catalog.pins.filter((pin) => pin !== null);
-  const recorded = message.id && history.byMessage.get(message.id);
+  const recorded = message.id && history.byMessage.get(message.id)?.sources;
   if (recorded) return recorded;
   const source =
     message.role === 'user' && 'source' in message ? message.source : undefined;
@@ -463,10 +488,18 @@ export function projectSkillHistory(
   admittedInputs?: ReadonlySet<Message>,
 ) {
   const sourcesFor = (message: Message) => messageSources(message, history);
-  const independentlyAdmitted = (message: Message) =>
-    message.role === 'user' && admittedInputs?.has(message) === true;
+  const admittedIds = new Set<string>();
+  for (const message of admittedInputs ?? [])
+    if (message.role === 'user' && message.id) admittedIds.add(message.id);
+  function admissionsFor(message: Message) {
+    if (!message.id || !admittedIds.size) return;
+    if (message.role === 'user' && admittedInputs?.has(message))
+      return [message.id];
+    const inherited = history.byMessage.get(message.id)?.admitted;
+    if (inherited?.every((id) => admittedIds.has(id))) return inherited;
+  }
   const visible = (message: Message) =>
-    independentlyAdmitted(message) ||
+    !!admissionsFor(message) ||
     sourcesFor(message).every((source) => allowed.has(source));
   // A provider can reuse a call ID on a later assistant message. Pair each
   // result with its preceding occurrence before dropping either side.
@@ -494,6 +527,7 @@ export function projectSkillHistory(
   }
   const sources = new Set<string>();
   const admittedInputSources = new Set<string>();
+  const usedAdmissions = new Set<string>();
   const messages: Message[] = [];
   let projected = false;
   for (const message of request.messages) {
@@ -529,12 +563,14 @@ export function projectSkillHistory(
       if (!content.length) continue;
       messages.push({ ...message, content });
     } else messages.push(message);
+    const admitted = admissionsFor(message);
     for (const source of sourcesFor(message)) {
       // The Host proves the native occurrence for this turn. Keep the input's
       // lineage in the dispatch record so later turns still recheck it.
-      if (independentlyAdmitted(message) && !allowed.has(source))
+      if (admitted && !allowed.has(source)) {
         admittedInputSources.add(source);
-      else sources.add(source);
+        for (const id of admitted) usedAdmissions.add(id);
+      } else sources.add(source);
     }
   }
   const phase = request.purpose === 'compaction' ? 'compaction' : 'assistant';
@@ -553,6 +589,12 @@ export function projectSkillHistory(
       phase,
       anchor: boundary.anchor,
       sources: [...sources, ...admittedInputSources],
+      // A subsequent native step can use its own tool results while the same
+      // inputs are still admitted. A separate Skill-authorized source must
+      // always go through its own current fence.
+      ...(phase === 'assistant' &&
+        !sources.size &&
+        usedAdmissions.size && { admitted: [...usedAdmissions] }),
     });
   return {
     request: projected ? { ...request, messages } : request,

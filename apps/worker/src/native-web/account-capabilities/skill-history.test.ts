@@ -380,16 +380,55 @@ it('checks catalog disclosures and standalone resources without discarding nativ
       ...revoked.request.messages,
       schedule,
     ]);
+    const scheduleListCall = ToolCallId('current-schedule-list');
     const answer = createAssistantMessage({
       source: model,
-      content: [{ type: 'text', text: 'The private note is complete.' }],
+      content: [
+        { type: 'text', text: 'Checking the scheduled private note.' },
+        {
+          type: 'tool-call',
+          id: scheduleListCall,
+          name: 'schedule_list',
+          arguments: '{}',
+        },
+      ],
     });
     session.append(
       'assistant/message',
       { message: answer, turn: 2, step: 1, stream: [] },
       { surfaceOp: 'append' },
     );
+    const scheduleResult = createToolResultMessage({
+      callId: scheduleListCall,
+      isError: false,
+      content: [{ type: 'text', text: 'Current schedule details.' }],
+    });
+    session.append(
+      'tool/result',
+      { message: scheduleResult, turn: 2, step: 1 },
+      { surfaceOp: 'append' },
+    );
     session.append('step/end', { turn: 2, step: 1 });
+    session.append('step/start', { turn: 2, step: 2 });
+    const inProgress = {
+      ...scheduledRequest,
+      messages: [...scheduledRequest.messages, answer, scheduleResult],
+    };
+    const nextStep = await guard.prepareHistory(
+      inProgress,
+      signal,
+      async () => ({
+        messages: new Set([schedule]),
+        independentOfHuman: true,
+      }),
+    );
+    expect(nextStep.request.messages).toEqual([
+      ...revoked.request.messages,
+      schedule,
+      answer,
+      scheduleResult,
+    ]);
+    session.append('step/end', { turn: 2, step: 2 });
     session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
     session.append('turn/start', { turn: 3 });
     const ordinary = createUserMessage({
@@ -400,8 +439,8 @@ it('checks catalog disclosures and standalone resources without discarding nativ
     expect(
       projectSkillHistory(
         {
-          ...scheduledRequest,
-          messages: [...scheduledRequest.messages, answer, ordinary],
+          ...inProgress,
+          messages: [...inProgress.messages, ordinary],
         },
         history(),
         new Set(),
@@ -422,8 +461,8 @@ it('checks catalog disclosures and standalone resources without discarding nativ
     session.append('user/message', goal, { surfaceOp: 'append' });
     const goalPrepared = await guard.prepareHistory(
       {
-        ...scheduledRequest,
-        messages: [...scheduledRequest.messages, answer, ordinary, goal],
+        ...inProgress,
+        messages: [...inProgress.messages, ordinary, goal],
       },
       signal,
       async () => ({ messages: new Set([goal]), independentOfHuman: true }),

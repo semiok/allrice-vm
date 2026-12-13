@@ -780,7 +780,7 @@ it.skipIf(!cli).each([
                     argumentsDelta: '{}',
                   }
                 : { type: 'text-delta', index: 0, text: 'Reminder scheduled.' },
-            ...(create
+            ...(create && !skillHistoryReplay
               ? [
                   'mcp__allrice__memory_read',
                   'mcp__allrice__memory_remember',
@@ -795,7 +795,7 @@ it.skipIf(!cli).each([
                   argumentsDelta: '{}',
                 }))
               : []),
-            ...(create
+            ...(create && !skillHistoryReplay
               ? [
                   {
                     type: 'tool-call-delta',
@@ -1234,22 +1234,27 @@ it.skipIf(!cli).each([
       await expect(readFile(memoryMarker(), 'utf8')).rejects.toMatchObject({
         code: 'ENOENT',
       });
-    expect(seen.map(({ name }) => name).sort()).toEqual([
-      'fixture_tool_evidence',
-      'schedule_create',
-    ]);
-    expect(seen.find(({ callId }) => callId === handlerCallId)).toMatchObject({
-      name: 'fixture_tool_evidence',
-      attemptId: schedule.id,
-      human: schedule.observation,
-      dispatch: { kind: 'sealed-handler', version: handlerVersion },
-    });
-    expect(
-      await readFile(
-        join(roots.at(-1)!, 'dsh/native-web/fixture-tool-marker'),
-        'utf8',
-      ),
-    ).toBe(handlerCallId);
+    expect(seen.map(({ name }) => name).sort()).toEqual(
+      skillHistoryReplay
+        ? ['schedule_create']
+        : ['fixture_tool_evidence', 'schedule_create'],
+    );
+    if (!skillHistoryReplay) {
+      expect(seen.find(({ callId }) => callId === handlerCallId)).toMatchObject(
+        {
+          name: 'fixture_tool_evidence',
+          attemptId: schedule.id,
+          human: schedule.observation,
+          dispatch: { kind: 'sealed-handler', version: handlerVersion },
+        },
+      );
+      expect(
+        await readFile(
+          join(roots.at(-1)!, 'dsh/native-web/fixture-tool-marker'),
+          'utf8',
+        ),
+      ).toBe(handlerCallId);
+    }
     await execution.close();
 
     const nativeSchedules = await hostCatalog();

@@ -956,7 +956,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const numbers = ['报数结果：17', '报数结果：25']
                   .filter((entry) => messages.includes(entry))
                   .map((entry) => Number(entry.slice(-2)));
-                if (numbers.length === 2 && !parallelListId) {
+                if (numbers.length < 2 && !parallelListId) {
+                  await vi.waitFor(
+                    async () => {
+                      const pending = (await readControl(
+                        'fixture-subagent-queue',
+                        { id },
+                        active,
+                      )) as { kind: string }[];
+                      expect(
+                        pending.filter(
+                          ({ kind }) => kind === 'subagent-settled',
+                        ).length + numbers.length,
+                      ).toBeGreaterThanOrEqual(2);
+                    },
+                    { timeout: 8000 },
+                  );
+                  // Keep the human turn running until both native settlement
+                  // notices are available to its following model step.
+                  chunks = [toolCall('list_agents', {})];
+                } else if (numbers.length === 2 && !parallelListId) {
                   parallelListId = randomUUID();
                   chunks = [toolCall('list_agents', {}, parallelListId)];
                 } else {
@@ -1175,6 +1194,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   turn: await readTurn(),
                   droppedTeamReads,
                   children: children.size,
+                  childModelCalls: childCalls.length,
+                  rootModelCalls: rootTools.length,
+                  summary,
+                  diagnostics: fixture.nativeDiagnostics(),
                 }),
                 { cause },
               );
