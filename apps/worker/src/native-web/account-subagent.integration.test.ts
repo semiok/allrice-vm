@@ -795,6 +795,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 reasoning_effort: input.reasoningEffort,
               }),
               signal: active,
+            }).catch((cause: unknown) => {
+              error.reject(cause);
+              throw cause;
             });
             if (!wire.ok) throw Error('Unexpected isolated provider status');
             const schemas = (input.tools ?? []).map(
