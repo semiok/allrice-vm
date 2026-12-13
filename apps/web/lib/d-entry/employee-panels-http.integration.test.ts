@@ -2682,9 +2682,12 @@ suite(
             name: '记忆详情',
             exact: true,
           });
-          await memoryDialog
-            .getByRole('button', { name: /^发布前先复核摘要/ })
-            .click();
+          const colleagueRow = memoryDialog.getByRole('button', {
+            name: /^发布前先复核摘要/,
+          });
+          await colleagueRow.waitFor();
+          expect(await memoryDialog.getByText(own.summary).count()).toBe(0);
+          await colleagueRow.click();
           await detailDialog.waitFor();
           expect(await detailDialog.getByText(own.summary).count()).toBe(0);
           await detailDialog

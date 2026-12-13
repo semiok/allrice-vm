@@ -123,7 +123,7 @@ export function EmployeeDetailsModal({
   const subviewHost = useMemo(() => ({ outlet, setSubview }), [outlet]);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
   const editing = !!onBack;
-  const dismissLayer = subview?.onBack ?? onClose;
+  const dismissLayer = subview?.onDismiss ?? subview?.onBack ?? onClose;
   const setLayer = useEmployeeDialogLayer(() => {
     if (!closeDisabled) dismissLayer();
   });

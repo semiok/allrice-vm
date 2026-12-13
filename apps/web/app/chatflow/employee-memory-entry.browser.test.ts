@@ -380,6 +380,10 @@ suite('U1 employee details personal-memory entry', () => {
           await controls('放弃编辑', '保存');
           await summary.fill('未保存变更');
           await details.fill('未保存说明');
+          await page.keyboard.press('Escape');
+          await button('继续编辑').click();
+          expect(await summary.inputValue()).toBe('未保存变更');
+          expect(await details.inputValue()).toBe('未保存说明');
           await button(label).click();
           await page.getByRole('dialog', { name: '记忆详情' }).waitFor();
           await page.getByText('周报偏好', { exact: true }).waitFor();
