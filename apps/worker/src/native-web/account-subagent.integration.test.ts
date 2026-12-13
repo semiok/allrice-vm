@@ -884,15 +884,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       message.role === 'tool' &&
                       message.toolCallId === checkCatalog?.callId,
                   );
-                  expect(catalog).toMatchObject({
-                    role: 'tool',
-                    isError: false,
-                  });
-                  const content = JSON.stringify(catalog?.content);
-                  expect(content).toContain(reinstallation.childId);
-                  expect(content.includes(storedLabel)).toBe(
-                    checkCatalog.allowed,
-                  );
+                  try {
+                    expect(catalog).toMatchObject({
+                      role: 'tool',
+                      isError: false,
+                    });
+                    const content = JSON.stringify(catalog?.content);
+                    expect(content).toContain(reinstallation.childId);
+                    expect(content.includes(storedLabel), content).toBe(
+                      checkCatalog.allowed,
+                    );
+                  } catch (cause) {
+                    error.reject(cause);
+                    throw cause;
+                  }
                   chunks = [
                     { type: 'text-delta', index: 0, text: ordinaryReply },
                   ];
@@ -1235,13 +1240,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             `Root model calls: ${rootTools.length}, registered children: ${children.size}, child model calls: ${childCalls.length}`,
           ).resolves.toBe(expected.value);
         if (terminalReason !== 'aborted' && (!expected || expected.persisted))
-          await expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
-            reason: { kind: terminalReason },
-            reply:
-              terminalReason === 'completed'
-                ? (expected?.persisted?.reply ?? ordinaryReply)
-                : null,
-          });
+          await Promise.race([
+            expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
+              reason: { kind: terminalReason },
+              reply:
+                terminalReason === 'completed'
+                  ? (expected?.persisted?.reply ?? ordinaryReply)
+                  : null,
+            }),
+            error.promise,
+          ]);
         expect(
           rootTools.length > rootRequests,
           JSON.stringify({
