@@ -1,6 +1,7 @@
 import { createRequire } from 'node:module';
 import { Context } from '@deepseek-ai/cordis';
 import * as React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, expect, it, vi } from 'vitest';
 import { nativeClientModule } from './native-client-module.mjs';
 
@@ -64,7 +65,11 @@ it('reuses the native catalog, opens both gestures aside and releases replacemen
     const entries = ctx.slots.entriesOfSlot(catalogName);
     expect(entries).toHaveLength(1);
     const entry = entries[0]!;
-    expect(entry.component).toBe(component);
+    expect(
+      renderToStaticMarkup(
+        React.createElement(entry.component as React.ComponentType),
+      ),
+    ).toContain('>native</span>');
     expect(entry.locale).toBe('subagent');
     expect(entry.options.order).toBe(10);
     const actions = Reflect.apply(entry.inject!, undefined, ['parent']);

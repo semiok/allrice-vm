@@ -165,6 +165,8 @@ function accountFixture(native: NativeRoot[], crossWorkspace = false) {
         employeeName: names.b,
         accentColor: 'blue',
         state: 'succeeded',
+        tokenUsage: 61_800,
+        durationMs: 109_000,
         description:
           '独立复核报告表中的数字，并提交结果和用于核对的依据。' +
           '请对照底稿、复核行项、补全取数来源和更新日期。'.repeat(4),
@@ -340,6 +342,9 @@ async function assertTeamSidebar(
   await trigger.focus();
   await trigger.press('Enter');
   await menu.waitFor();
+  await member('数据分析').getByText('61.8K tok', { exact: true }).waitFor();
+  await member('数据分析').getByText('1 分 49 秒', { exact: true }).waitFor();
+  expect(await member('实验助理').getByText(/tok$/).count()).toBe(0);
   await expect
     .poll(() => menu.evaluate((node) => document.activeElement === node))
     .toBe(true);
@@ -1490,11 +1495,17 @@ suite(
                   },
                 );
                 await page.route(
-                  '**/api/v1/d-entry/account/delegation',
+                  (url) =>
+                    url.pathname === '/api/v1/d-entry/account/delegation',
                   async (route) => {
                     const request = route.request().postDataJSON();
                     if (roster && request.threadId && !request.statusIds) {
                       expect(request.threadId).toBe(first.threadId);
+                      expect(
+                        new URL(route.request().url()).searchParams.get(
+                          'metrics',
+                        ),
+                      ).toBe('1');
                       const removeColleague = reads.removeColleague;
                       if (restoring) {
                         expect(serverThread).toBe(first.threadId);

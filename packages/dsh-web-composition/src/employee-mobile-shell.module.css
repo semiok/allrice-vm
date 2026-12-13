@@ -417,3 +417,25 @@
     margin-inline-end: 0;
   }
 }
+.workbenchShell :global([data-allrice-child-catalog]) {
+  display: contents;
+}
+
+.workbenchShell :global([data-sidebar-chat] [data-conversation-content]) {
+  --dsh-composer-side-clearance: 0px;
+  --dsh-chat-content-width: 100%;
+}
+
+.workbenchShell
+  :global(
+    [data-slot='conversation.chat.turnTail']:has([data-allrice-delivery-groups])
+      [data-presented-files-row]
+  ),
+.workbenchShell
+  :global(
+    [data-slot='conversation.chat.turnTail']:has([data-allrice-delivery-groups])
+      [data-presented-files-row]
+      + button[aria-expanded]
+  ) {
+  display: none;
+}

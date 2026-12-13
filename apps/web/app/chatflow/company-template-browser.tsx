@@ -5,7 +5,7 @@ import {
   Button,
   IconChevronLeftOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { BackButton } from '@allrice/ui/workbench';
+import { StatusNotice, BackButton } from '@allrice/ui/workbench';
 import { z } from 'zod';
 import {
   CompanyAssetSchema,
@@ -232,8 +232,8 @@ export function CompanyAssetRevisionView({
           ? ' · 最新草稿与共享版分开保存'
           : ''}
       </p>
-      {error && <p role="alert">{error}</p>}
-      {loading && <p role="status">正在读取修订…</p>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
+      {loading && <StatusNotice>正在读取修订…</StatusNotice>}
       {!error && (
         <>
           <label>
@@ -305,15 +305,17 @@ export function CompanyAssetRevisionView({
                     </a>
                   )}
                   {!readable && (
-                    <p>
+                    <StatusNotice>
                       {asset.state !== 'published'
                         ? '已暂停、撤回或尚未共享，不能新读取预览或下载。'
                         : '此修订尚未共享；草稿保存不会自动开放文件读取。'}
-                    </p>
+                    </StatusNotice>
                   )}
-                  {previewError && <p role="alert">{previewError}</p>}
+                  {previewError && (
+                    <StatusNotice tone="danger">{previewError}</StatusNotice>
+                  )}
                   {readable && !loading && !preview && !previewError && (
-                    <p role="status">正在读取固定版本预览…</p>
+                    <StatusNotice>正在读取固定版本预览…</StatusNotice>
                   )}
                   {preview && (
                     <>
@@ -488,8 +490,10 @@ function Browser({
       >
         刷新范本目录
       </Button>
-      {directory.error && <p role="alert">{directory.error}</p>}
-      {directory.loading && <p role="status">正在读取范本目录…</p>}
+      {directory.error && (
+        <StatusNotice tone="danger">{directory.error}</StatusNotice>
+      )}
+      {directory.loading && <StatusNotice>正在读取范本目录…</StatusNotice>}
       <div className={styles.layout}>
         <div className={styles.list} aria-label="公司范本目录">
           {templates.map((asset) => (
@@ -533,9 +537,9 @@ function Browser({
             </article>
           ))}
           {!directory.loading && directory.data && !templates.length && (
-            <p>
+            <StatusNotice>
               当前列表没有匹配的范本。可切换全部范本或清空筛选；自己的成果可保存范本后再发布。
-            </p>
+            </StatusNotice>
           )}
           {directory.data?.nextCursor && (
             <Button

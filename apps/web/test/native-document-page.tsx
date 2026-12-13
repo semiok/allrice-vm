@@ -1,7 +1,14 @@
 import { createRoot } from 'react-dom/client';
 import { StrictMode, useState } from 'react';
 import type { WorkbenchDeliverable } from '@allrice/contracts';
-import { WorkspaceFilePreview } from '../app/chatflow/workspace-file-preview';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
+import { EmployeeNativeDelivery } from '../../../packages/dsh-web-composition/src/employee-panels';
+import type { EmployeePanelsBinding } from '../../../packages/dsh-web-composition/src/employee-panels-port';
+import {
+  WorkbenchDeliverablePreview,
+  WorkspaceFilePreview,
+} from '../app/chatflow/workspace-file-preview';
+import { createEmployeePanelsHttpClient } from '../lib/chatflow/employee-panel-data-http';
 import { DocumentToolbar } from '../app/chatflow/document-reader';
 import { NativeDocumentPreview } from '../app/chatflow/native-document-preview';
 import { NativeHtmlPreview } from '../app/chatflow/native-html-preview';
@@ -12,6 +19,97 @@ import '../app/dsh-upstream/base.css';
 import '../app/dsh-upstream/scrollbar.css';
 import '@allrice/ui/tokens.css';
 import '../app/styles/base.css';
+const nativePanel = createEmployeePanelsHttpClient({
+  workspaceId: '00000000-0000-4000-8000-000000000004',
+  employeeInstanceId: '00000000-0000-4000-8000-000000000007',
+});
+
+type NativeDeliveryProps = Parameters<typeof EmployeeNativeDelivery>[0];
+
+function NativeDeliveryTab({ file }: { file: WorkbenchDeliverable }) {
+  const [visible, setVisible] = useState(true);
+  const [owner] = useState(() => {
+    const sessionId =
+      'session-00000000-0000-4000-8000-000000000009' as NativeDeliveryProps['sessionId'];
+    const signal = new AbortController().signal;
+    const document = createWorkbenchQueryDocument(
+      {
+        documentGeneration: 'preview',
+        organizationId: 'fixture-org',
+        personId: 'fixture-viewer',
+      },
+      signal,
+    );
+    const scopeKey = 'retained-delivery-test';
+    const files = {
+      ownerKey: scopeKey,
+      workspaceId: file.workspaceId,
+      sessionId,
+      headers: {},
+      refreshKey: 'fixture',
+      onOpen: () => {},
+      dataClient: nativePanel,
+      queryScope: document.openWorkspaceScope(
+        { workspaceId: file.workspaceId, moduleId: 'workbench-files' },
+        signal,
+      ),
+    };
+    const snapshot = { scopeKey, filesUnread: 0, files, materials: files };
+    const binding: EmployeePanelsBinding = {
+      signal,
+      port: { getSnapshot: () => snapshot, subscribe: () => () => {} },
+    };
+    const entries = [
+      {
+        event: {
+          type: 'tool/call',
+          seq: 1,
+          data: { turn: 1, name: 'present', callId: 'present' },
+        },
+      },
+      {
+        event: {
+          type: 'deliverables/presented',
+          seq: 2,
+          data: {
+            turn: 1,
+            callId: 'present',
+            files: [{ path: '/work/' + file.fileName }],
+          },
+        },
+      },
+    ];
+    const ctx = {
+      sidebarRight: { mounted: { getSnapshot: () => sessionId } },
+      sessions: {
+        binding: () => ({ eventSource: { getSnapshot: () => ({ entries }) } }),
+      },
+    } as unknown as NativeDeliveryProps['ctx'];
+    const contentId = `dsh-resource://allrice-delivery-version/${sessionId}/2/0`;
+    return { binding, ctx, sessionId, contentId, signal };
+  });
+  const { binding, ctx, sessionId, contentId, signal } = owner;
+  const useTabInfo = () =>
+    ({
+      tab: {
+        visible,
+        navigation: { revision: 1 },
+        contentId,
+        signal,
+        actions: { close: () => setVisible(false) },
+      },
+    }) as ReturnType<NativeDeliveryProps['useTabInfo']>;
+  const props = { binding, ctx, sessionId, useTabInfo } as NativeDeliveryProps;
+  return (
+    <section aria-label="交付预览">
+      <button type="button" onClick={() => setVisible(!visible)}>
+        {visible ? '收起预览' : '重新打开预览'}
+      </button>
+      <EmployeeNativeDelivery {...props} />
+    </section>
+  );
+}
+
 function Page() {
   const [items, setItems] = useState<
     {
@@ -24,6 +122,8 @@ function Page() {
       active?: boolean;
       toolResult?: boolean;
       deliverable?: WorkbenchDeliverable;
+      resolvedDelivery?: boolean;
+      retainedDeliveryTab?: boolean;
     }[]
   >([]);
   Object.assign(window, { setPreviewItems: setItems });
@@ -31,6 +131,26 @@ function Page() {
     <div style={{ display: 'flex', height: '100dvh', minWidth: 0 }}>
       {items.map((item) => {
         const file = item.deliverable;
+        if (file && item.retainedDeliveryTab)
+          return <NativeDeliveryTab key={file.objectId} file={file} />;
+        if (file && item.resolvedDelivery)
+          return (
+            <WorkbenchDeliverablePreview
+              key={item.name}
+              scope="native-delivery-test"
+              workspaceId={file.workspaceId}
+              objectId={file.objectId}
+              tenantHeaders={{}}
+              active={item.active !== false}
+              dataClient={nativePanel}
+              resolvedPreviewFile={{
+                fileName: file.fileName,
+                mediaType: file.mediaType,
+              }}
+              resolvedPreviewRevision={0}
+              onBack={() => {}}
+            />
+          );
         if (file)
           return (
             <section

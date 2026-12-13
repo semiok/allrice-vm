@@ -74,6 +74,9 @@ export const DeliverableUploadResultProjectionSchema = z
   .strict();
 export const NativeDeliveryResolutionSchema =
   DeliverableUploadResultProjectionSchema.extend({
+    previewFile: z
+      .strictObject({ fileName: z.string().min(1), mediaType: z.string() })
+      .optional(),
     scienceBundle: z
       .strictObject({
         seriesId: UuidSchema,

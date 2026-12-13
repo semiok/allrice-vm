@@ -382,6 +382,17 @@ function subagentActivityRow(
   item: NativeSessionRow,
   parentSessionId: NonNullable<NativeSessionRow['parentSessionId']>,
 ) {
+  const hints = item.projections;
+  const { tokenUsage, subagentTiming, subagentCatalog } = hints?.values ?? {};
+  const values = {
+    ...(tokenUsage !== undefined && { tokenUsage: z.json().parse(tokenUsage) }),
+    ...(subagentTiming !== undefined && {
+      subagentTiming: { ...subagentTiming },
+    }),
+    // An empty native catalog proves a leaf. Never expose another level of
+    // descendants through an ordinary root's direct-child grant.
+    ...(subagentCatalog?.length === 0 && { subagentCatalog: [] }),
+  } satisfies Record<string, JsonValue>;
   return {
     sessionId: item.sessionId,
     parentSessionId,
@@ -390,6 +401,9 @@ function subagentActivityRow(
     agentAvailable: item.agentAvailable,
     blank: item.blank,
     updatedAt: item.updatedAt,
+    ...(item.formatStatus && { formatStatus: item.formatStatus }),
+    ...(hints &&
+      Object.keys(values).length && { projections: { ...hints, values } }),
   };
 }
 
@@ -1059,7 +1073,9 @@ export function createProductionAccountCarrier(
       const candidates = items.filter(
         (item) =>
           item.origin === 'subagent' &&
-          (item.running || item.agentAvailable) &&
+          (item.running ||
+            item.agentAvailable ||
+            item.projections !== undefined) &&
           Boolean(item.parentSessionId) &&
           parents.has(item.parentSessionId!),
       );

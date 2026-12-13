@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import { platformFileMaximumBytes } from '@allrice/contracts';
@@ -50,9 +51,9 @@ export function StorageUsage({ workspaceId }: { workspaceId: string }) {
           。
         </p>
       ) : (
-        <p role="status">
+        <StatusNotice>
           {error ? '暂时无法读取存储用量。' : '正在读取存储用量…'}
-        </p>
+        </StatusNotice>
       )}
       <p>
         单次文件传输上限 {platformFileMaximumBytes / 1_000_000}{' '}

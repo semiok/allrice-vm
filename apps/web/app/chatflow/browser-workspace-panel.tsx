@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Button,
@@ -377,7 +378,9 @@ export function BrowserWorkspacePanel({
                     ? '本地浏览器'
                     : '云端浏览器'}
               </h3>
-              <p role="status">{browserStateLabel(w.state, employeeName)}</p>
+              <StatusNotice>
+                {browserStateLabel(w.state, employeeName)}
+              </StatusNotice>
             </header>
             {(w.state === 'unknown' ||
               w.operations.some((op) => op.snapshot.status === 'unknown')) && (

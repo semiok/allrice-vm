@@ -17,7 +17,9 @@ import {
 import type {
   WorkbenchDeliverable,
   EmployeeAccentColor,
+  NativeDeliveryResolutionSchema,
 } from '@allrice/contracts';
+import type { z } from 'zod';
 import {
   Button,
   StatusNotice,
@@ -33,6 +35,7 @@ import {
   NativeDocumentPreview,
   hasSourcePreview,
   hasNativeViewport,
+  preloadNativePdfPreview,
 } from './native-document-preview';
 import {
   parseArtifactPreview,
@@ -88,8 +91,8 @@ class DeliverableDeniedError extends Error {
   }
 }
 
-/** Used by business file cards as well as the owner directory. Resolve metadata
- * before the toolbar mounts, including when an old card points at a denied file. */
+/** An exact native delivery already passed the download authority gate. Its
+ * preview can start while the directory supplies quoting and publication data. */
 export function WorkbenchDeliverablePreview(props: {
   scope: string;
   viewerId?: string;
@@ -101,6 +104,10 @@ export function WorkbenchDeliverablePreview(props: {
   queryScope?: WorkbenchQueryScope;
   initialDeliverable?: WorkbenchDeliverable;
   initialDeliverableDenialRevision?: number;
+  resolvedPreviewFile?: z.infer<
+    typeof NativeDeliveryResolutionSchema
+  >['previewFile'];
+  resolvedPreviewRevision?: number;
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   onBack: () => void;
   headerAction?: ReactNode;
@@ -309,15 +316,20 @@ export function WorkbenchDeliverablePreview(props: {
 
   const metadataError = !!detailQuery.error && !accessDenied(detailQuery.error);
   const snapshot = scopeAborted || denied ? undefined : detailQuery.data;
+  const resolved =
+    props.resolvedPreviewRevision === denialRevision
+      ? props.resolvedPreviewFile
+      : undefined;
+  const fileName = resolved?.fileName ?? snapshot?.file.fileName;
 
   if (
     scopeAborted ||
     denied ||
     (detailQuery.error && accessDenied(detailQuery.error))
   ) {
-    return <p className={detail.empty}>无权访问</p>;
+    return <StatusNotice className={detail.empty}>无权访问</StatusNotice>;
   }
-  if (metadataError && !snapshot) {
+  if (metadataError && !fileName) {
     return (
       <WorkbenchPanelAlert>
         预览加载失败{' '}
@@ -332,26 +344,28 @@ export function WorkbenchDeliverablePreview(props: {
       </WorkbenchPanelAlert>
     );
   }
-  if (!snapshot) return <DocumentPreviewLoading />;
+  if (!fileName) return <DocumentPreviewLoading />;
   return (
     <div
       className={reader.reader}
-      data-document-id={snapshot.file.artifact?.id ?? snapshot.file.objectId}
+      data-document-id={snapshot?.file.artifact?.id ?? props.objectId}
     >
       <WorkspaceFilePreview
         key={key}
         {...props}
         queryScope={queryScope}
         ownerKey={props.scope}
-        title={snapshot.file.fileName}
+        title={fileName}
+        mediaType={resolved?.mediaType ?? snapshot?.file.mediaType}
         unified
-        deliverable={snapshot.file}
+        resolvedDelivery={!!resolved}
+        deliverable={snapshot?.file}
         onPublish={
-          snapshot.publicationViewerId === props.viewerId
+          snapshot && snapshot.publicationViewerId === props.viewerId
             ? props.onPublish
             : undefined
         }
-        quotable={snapshot.quotable}
+        quotable={snapshot?.quotable}
         metadataError={metadataError}
         onReloadMetadata={reloadMetadata}
         onAccessDenied={forgetPreview}
@@ -366,12 +380,14 @@ export function WorkspaceFilePreview(props: {
   ownerKey?: string;
   viewerId?: string;
   title: string;
+  mediaType?: string;
   workspaceId: string;
   tenantHeaders: Record<string, string>;
   active?: boolean;
   dataClient?: EmployeePanelDataClient;
   queryScope?: WorkbenchQueryScope;
   unified?: boolean;
+  resolvedDelivery?: boolean;
   deliverable?: WorkbenchDeliverable;
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   quotable?: boolean;
@@ -520,6 +536,7 @@ export function WorkspaceFilePreview(props: {
       enabled: previewActive,
       async read(signal) {
         try {
+          preloadNativePdfPreview(props.title, props.mediaType);
           const raw = props.dataClient
             ? await data.previewDeliverable(
                 {
@@ -636,7 +653,9 @@ export function WorkspaceFilePreview(props: {
   };
   const toolResult = isToolResultFile(props.title, props.objectId);
 
-  if (scopeAborted || denied) return <p className={detail.empty}>无权访问</p>;
+  if (scopeAborted || denied)
+    return <StatusNotice className={detail.empty}>无权访问</StatusNotice>;
+  const deliveryLayout = !!props.deliverable || props.resolvedDelivery;
   const footer = props.deliverable ? (
     <footer className={detail.detailFooter}>
       <dl className={detail.metadata}>
@@ -675,7 +694,7 @@ export function WorkspaceFilePreview(props: {
                 <Button
                   type="button"
                   variant="ghost"
-                  size="sm"
+                  size="inline"
                   className={detail.sourceLink}
                   key={sourceItem.sessionId}
                   onClick={() => props.onSource?.(sourceItem.sessionId)}
@@ -769,14 +788,12 @@ export function WorkspaceFilePreview(props: {
   const actionError = reference.error || download.error || favorite.error;
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter =
-    !!props.deliverable && !error && preview?.kind === 'pdf' && !source;
+    deliveryLayout && !error && preview?.kind === 'pdf' && !source;
   const heading = (
     <>
       <DocumentToolbar
-        key={
-          props.deliverable ? `${props.objectId}/${props.active}` : undefined
-        }
-        delivery={!!props.deliverable}
+        key={deliveryLayout ? `${props.objectId}/${props.active}` : undefined}
+        delivery={!!deliveryLayout}
         missingFonts={
           preview?.kind === 'pdf' ? preview.missingFonts : undefined
         }
@@ -810,7 +827,7 @@ export function WorkspaceFilePreview(props: {
         downloadUrl={props.dataClient ? undefined : downloadUrl}
         onDownload={props.dataClient ? downloadFile : undefined}
         quickActions={
-          props.deliverable ? (
+          deliveryLayout ? (
             <Tooltip label="引用到对话" side="bottom" portal>
               <span>
                 <DocumentToolbarButton
@@ -876,7 +893,7 @@ export function WorkspaceFilePreview(props: {
           ) : undefined
         }
         actions={[
-          ...(!props.deliverable ? [{ id: 'refresh', label: '刷新文件' }] : []),
+          ...(!deliveryLayout ? [{ id: 'refresh', label: '刷新文件' }] : []),
           ...(preview?.kind === 'html'
             ? [
                 {
@@ -901,8 +918,8 @@ export function WorkspaceFilePreview(props: {
       {actionError && <WorkbenchPanelAlert>{actionError}</WorkbenchPanelAlert>}
       {(props.metadataError || error) && (
         <WorkbenchPanelAlert>
-          {props.deliverable ? '预览加载失败' : error}
-          {props.deliverable && (
+          {deliveryLayout ? '预览加载失败' : error}
+          {deliveryLayout && (
             <Button
               type="button"
               variant="outline"
@@ -920,7 +937,7 @@ export function WorkspaceFilePreview(props: {
   );
   const content = (
     <div
-      className={`${reader.content} ${nativeViewport ? reader.officeContent : ''} ${props.deliverable ? detail.deliveryPreview : ''} ${props.deliverable && nativeViewport ? detail.deliveryViewport : ''} ${props.deliverable ? documentPreviewPresentation(preview, source) : ''}`}
+      className={`${reader.content} ${nativeViewport ? reader.officeContent : ''} ${deliveryLayout ? detail.deliveryPreview : ''} ${deliveryLayout && nativeViewport ? detail.deliveryViewport : ''} ${deliveryLayout ? documentPreviewPresentation(preview, source) : ''}`}
     >
       {preview ? (
         <>
@@ -936,9 +953,9 @@ export function WorkspaceFilePreview(props: {
             footer={pdfFooter ? footer : undefined}
             interactive={interactive}
             toolResult={toolResult}
-            imageHorizontalInset={props.deliverable ? 16 : undefined}
+            imageHorizontalInset={deliveryLayout ? 16 : undefined}
           />
-          {props.deliverable &&
+          {deliveryLayout &&
             preview.kind === 'download_only' &&
             preview.retryable === true && (
               <Button
@@ -958,16 +975,16 @@ export function WorkspaceFilePreview(props: {
   );
   return (
     <div
-      className={`${reader.reader} ${props.deliverable ? detail.deliveryDetail : ''}`}
+      className={`${reader.reader} ${deliveryLayout ? detail.deliveryDetail : ''}`}
     >
-      {props.deliverable && props.onBack && (
+      {deliveryLayout && props.onBack && (
         <DocumentBackButton
           label="交付成果"
           onClick={props.onBack}
           action={props.headerAction}
         />
       )}
-      {props.deliverable ? (
+      {deliveryLayout ? (
         <div className={detail.deliveryReadingArea}>
           {!pdfFooter && (
             <div className={detail.deliveryHeading}>{heading}</div>

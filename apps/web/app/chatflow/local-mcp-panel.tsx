@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type {
   WorkProcessMaterial,
@@ -200,9 +201,9 @@ export function LocalMcpPanel({
     );
   if (!operations.length && !error && !children) return null;
   const feedback = error && (
-    <p role="alert">
+    <StatusNotice tone="danger">
       {error} <button onClick={() => setRevision((n) => n + 1)}>刷新</button>
-    </p>
+    </StatusNotice>
   );
   const interaction = (
     <section className={styles.root} aria-label="电脑工具操作">
@@ -335,9 +336,9 @@ export function LocalMcpPanel({
               </details>
             )}
             {op.snapshot.status === 'unknown' && (
-              <p role="status">
+              <StatusNotice>
                 此结果不能确定；不会重新发送工具调用。请核对执行设备和服务记录。
-              </p>
+              </StatusNotice>
             )}
             {op.payload.capability === 'local.mcp.discover' &&
               op.snapshot.status === 'succeeded' && (

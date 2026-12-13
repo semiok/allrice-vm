@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useMemo, useState } from 'react';
 import { previewBytes } from './native-document-module';
 import { createBasicHtmlDocument } from './dsh-upstream/document/html/basic-document';
@@ -72,7 +73,7 @@ export function NativeHtmlPreview({
         !(url.protocol === 'http:' && url.hostname.endsWith('.localhost'))) ||
       (typeof window !== 'undefined' && url.origin === window.location.origin)
     )
-      return <p role="alert">项目预览地址不可用。</p>;
+      return <StatusNotice tone="danger">项目预览地址不可用。</StatusNotice>;
     return (
       <iframe
         key={liveSrc}
@@ -88,7 +89,8 @@ export function NativeHtmlPreview({
   }
   if (frame?.data !== data || frame.interactive !== interactive)
     return <LoadingIndicator label="正在打开网页…" />;
-  if (frame.error) return <p role="alert">{frame.error}</p>;
+  if (frame.error)
+    return <StatusNotice tone="danger">{frame.error}</StatusNotice>;
   return (
     <iframe
       key={frame.url ?? 'static'}

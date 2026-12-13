@@ -1,3 +1,4 @@
+import { StatusNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   useCallback,
   useEffect,
@@ -434,9 +435,11 @@ export function BrandMediaAiHistory({
             ? '收起冲突稿件'
             : '查看历史冲突稿'}
       </Button>
-      {error && <p role="alert">无法读取历史冲突稿，请重试。</p>}
+      {error && (
+        <StatusNotice tone="danger">无法读取历史冲突稿，请重试。</StatusNotice>
+      )}
       {history?.length === 0 && !next && (
-        <p role="status">没有保留的冲突稿件。</p>
+        <StatusNotice>没有保留的冲突稿件。</StatusNotice>
       )}
       {history?.map(
         (run) =>

@@ -1,3 +1,4 @@
+import { StatusNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   useEffect,
   useLayoutEffect,
@@ -258,9 +259,13 @@ export function EmployeeSidebar({
         employeeTree={
           mobileHidden ? null : (
             <>
-              {snapshot.error && <p role="alert">{snapshot.error}</p>}
+              {snapshot.error && (
+                <StatusNotice tone="danger">{snapshot.error}</StatusNotice>
+              )}
               {management?.archive.error && (
-                <p role="alert">{management.archive.error}</p>
+                <StatusNotice tone="danger">
+                  {management.archive.error}
+                </StatusNotice>
               )}
               <EmployeeSidebarView
                 {...snapshot.tree}

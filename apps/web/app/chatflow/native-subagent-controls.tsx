@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -405,10 +406,10 @@ export function NativeSubagentControls({
   return (
     <section className={css.controls} aria-label="子任务控制">
       <h3>子任务控制</h3>
-      {reason && <p role="status">{reason}</p>}
+      {reason && <StatusNotice>{reason}</StatusNotice>}
       {child?.mode === 'continuable' && (
         <>
-          {!reason && sendReason && <p role="status">{sendReason}</p>}
+          {!reason && sendReason && <StatusNotice>{sendReason}</StatusNotice>}
           <ChatComposerInput
             employeeName={child.title || '子任务'}
             draft={draft}
@@ -449,7 +450,7 @@ export function NativeSubagentControls({
           {child.running === true && (
             <small>Enter / 点击：Queue；Ctrl / ⌘ + Enter：Steer</small>
           )}
-          {error && <p role="alert">{error}</p>}
+          {error && <StatusNotice tone="danger">{error}</StatusNotice>}
           <AttachmentPreviewDialog
             attachment={attachments.attachmentPreview}
             onClose={() => attachments.setAttachmentPreview(null)}
@@ -495,10 +496,10 @@ export function NativeSubagentControls({
           {rootKey(reference) !== rootKey(root) && (
             <small>此前根运行的请求</small>
           )}
-          <p role="status">
+          <StatusNotice>
             {busy ? '正在提交或读取回执…' : ticketText(ticket)}
-          </p>
-          {notice && <p role="alert">{notice}</p>}
+          </StatusNotice>
+          {notice && <StatusNotice tone="danger">{notice}</StatusNotice>}
           <small>
             请求 ID：<code>{reference.input.requestId}</code>
           </small>

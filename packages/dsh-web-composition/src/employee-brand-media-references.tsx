@@ -1,4 +1,4 @@
-import { Badge } from '@allrice/ui/workbench';
+import { StatusNotice, Badge } from '@allrice/ui/workbench';
 import { useEffect, useState } from 'react';
 import {
   Checkbox,
@@ -91,7 +91,7 @@ export function BrandMediaEnterprisePicker({
         }}
       />
       {error ? (
-        <p role="alert">
+        <StatusNotice tone="danger">
           企业资料读取失败。
           <Button
             size="sm"
@@ -102,11 +102,11 @@ export function BrandMediaEnterprisePicker({
           >
             重试
           </Button>
-        </p>
+        </StatusNotice>
       ) : !page ? (
-        <p role="status">
+        <StatusNotice>
           <TextShimmer active>正在读取企业资料…</TextShimmer>
-        </p>
+        </StatusNotice>
       ) : null}
       <div className={css['reference-options']}>
         {rows?.map((file) => (
@@ -136,7 +136,9 @@ export function BrandMediaEnterprisePicker({
             </Tag>
           </div>
         ))}
-        {rows?.length === 0 && <p>暂无可用于写作的资料。</p>}
+        {rows?.length === 0 && (
+          <StatusNotice>暂无可用于写作的资料。</StatusNotice>
+        )}
       </div>
       {page?.nextCursor && (
         <Button

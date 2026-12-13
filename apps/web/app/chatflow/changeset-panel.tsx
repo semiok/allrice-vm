@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChangesetRunsResponseSchema,
@@ -206,7 +207,7 @@ export function ChangesetPanel({
       <p>
         只会改动这份提案里的文件，不会运行任何程序。允许后会逐个文件检查并保存；如果中途停下，可能只改了一部分。处理期间请先别用其他程序修改这些文件。
       </p>
-      {error ? <p role="alert">{error}</p> : null}
+      {error ? <StatusNotice tone="danger">{error}</StatusNotice> : null}
       {records && !records.some((r) => !r.restoreOf) ? (
         <button
           type="button"
@@ -339,7 +340,9 @@ export function ChangesetPanel({
                 ))}
               </ul>
             ) : (
-              <p>还没有收到电脑的处理结果，文件可能还没有改动。</p>
+              <StatusNotice>
+                还没有收到电脑的处理结果，文件可能还没有改动。
+              </StatusNotice>
             )}
             {stopped &&
             !item.restoreOf &&

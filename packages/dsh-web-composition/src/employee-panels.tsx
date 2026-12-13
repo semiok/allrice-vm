@@ -12,6 +12,7 @@ import {
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
+  FileTypeIcon,
   IconChecklistOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
@@ -28,6 +29,7 @@ import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
+import { preloadNativePdfPreview } from '../../../apps/web/app/chatflow/native-document-preview';
 import { WorkbenchToastNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   WorkbenchFilesPanel,
@@ -71,6 +73,10 @@ import type {
   EmployeePanelsSnapshot,
 } from './employee-panels-port';
 import { WorkbenchDeliverablePreview } from '../../../apps/web/app/chatflow/workspace-file-preview';
+import {
+  bindNativeChildTaskText,
+  observeNativeSearchCitations,
+} from './employee-chat-display';
 import type { ReferencePublicationTarget } from '../../../apps/web/app/chatflow/reference-publication-dialog';
 import type { ReferencePublicationOptions } from '../../../apps/web/app/chatflow/use-reference-publication-options';
 import '@allrice/ui/tokens.css';
@@ -344,6 +350,10 @@ function employeePanelView(
             initialDeliverable={snapshot.filePreview.initialDeliverable}
             initialDeliverableDenialRevision={
               snapshot.filePreview.initialDeliverableDenialRevision
+            }
+            resolvedPreviewFile={snapshot.filePreview.resolvedPreviewFile}
+            resolvedPreviewRevision={
+              snapshot.filePreview.resolvedPreviewRevision
             }
             workspaceId={props.workspaceId}
             tenantHeaders={props.headers}
@@ -707,15 +717,36 @@ export function NativeDeliveryVersionAction({
   sessionId,
   ctx,
   binding,
-}: PropsRuntime<'deliverables.file.actions'> & {
+}: Pick<
+  PropsRuntime<'deliverables.file.actions'>,
+  'actionUrl' | 'sessionId'
+> & {
   ctx: Context;
   binding: EmployeePanelsBinding;
 }) {
   const snapshot = useOwner(binding, sessionId);
   const coords = presentedCoordinates(actionUrl, sessionId);
+  const event =
+    coords &&
+    ctx.sessions
+      .binding(sessionId)
+      ?.eventSource.getSnapshot()
+      .entries.find(
+        ({ event }) =>
+          event.seq === coords.sequence &&
+          event.type === 'deliverables/presented',
+      )?.event;
+  const path = (event?.data as { files?: { path?: string }[] } | undefined)
+    ?.files?.[coords?.index ?? -1]?.path;
+  const extension = path?.split('.').at(-1)?.toLowerCase();
   const label = useSyncExternalStore(
     (listener) => ctx.locale.subscribe(listener),
-    () => ctx.locale.resolveText({ zh: '查看详情', en: 'View details' }),
+    () =>
+      ctx.locale.resolveText(
+        deliveryRank(extension) === 0
+          ? { zh: '打开', en: 'Open' }
+          : { zh: '查看详情', en: 'View details' },
+      ),
   );
   if (!coords || !snapshot?.files.dataClient) return null;
   return (
@@ -725,23 +756,170 @@ export function NativeDeliveryVersionAction({
       variant="outline"
       onClick={(event) => {
         event.stopPropagation();
-        assertEmployeePanelSession(ctx, sessionId);
-        assertEmployeePanelsCurrent(
+        openDeliveryOccurrence(
+          ctx,
           binding,
+          snapshot.scopeKey,
           sessionId,
-          { scopeKey: snapshot.scopeKey },
-          binding.signal,
-        );
-        ctx.sidebarRight.openResource(
-          exactDeliveryResource +
-            [encodeURIComponent(sessionId), coords.sequence, coords.index].join(
-              '/',
-            ),
+          coords.sequence,
+          coords.index,
         );
       }}
     >
       {label}
     </Button>
+  );
+}
+
+function openDeliveryOccurrence(
+  ctx: Context,
+  binding: EmployeePanelsBinding,
+  scopeKey: string,
+  sessionId: SessionIdOf,
+  sequence: number,
+  index: number,
+) {
+  assertEmployeePanelSession(ctx, sessionId);
+  assertEmployeePanelsCurrent(binding, sessionId, { scopeKey }, binding.signal);
+  ctx.sidebarRight.openResource(
+    exactDeliveryResource +
+      [encodeURIComponent(sessionId), sequence, index].join('/'),
+  );
+}
+
+type PresentedFile = {
+  path: string;
+  seq: number;
+  index: number;
+  description?: string;
+};
+type DeliveryTurnData = {
+  get(
+    key: 'deliverables',
+  ): { presented?: readonly PresentedFile[] } | undefined;
+};
+
+function deliveryRank(extension?: string) {
+  switch (extension) {
+    case 'docx':
+    case 'pptx':
+    case 'pdf':
+      return 0;
+    case 'zip':
+      return 2;
+    default:
+      return 1;
+  }
+}
+
+/** Keep DSH's latest occurrence per path before the closing reply. Only
+ * reorder the business surface before applying its native four-file limit. */
+export function groupedDeliveryFiles(
+  data: DeliveryTurnData,
+  closingSeq: number,
+) {
+  const byPath = new Map<string, PresentedFile>();
+  for (const file of data.get('deliverables')?.presented ?? [])
+    if (file.seq < closingSeq) byPath.set(file.path, file);
+  return [...byPath.values()]
+    .map((file) => ({
+      ...file,
+      rank: deliveryRank(file.path.split('.').at(-1)?.toLowerCase()),
+    }))
+    .sort((a, b) => a.rank - b.rank);
+}
+
+function EmployeeDeliveryGroups({
+  ctx,
+  binding,
+  sessionId,
+  turn,
+  seq,
+}: Pick<
+  PropsRuntime<'conversation.chat.turnTail'>,
+  'sessionId' | 'turn' | 'seq'
+> & {
+  ctx: Context;
+  binding: EmployeePanelsBinding;
+}) {
+  const snapshot = useOwner(binding, sessionId);
+  const [expanded, setExpanded] = useState(false);
+  const open = useSyncExternalStore(
+    (listener) => ctx.locale.subscribe(listener),
+    () => ctx.locale.resolveText({ zh: '打开', en: 'Open' }),
+  );
+  const files = groupedDeliveryFiles(
+    turn.data as unknown as DeliveryTurnData,
+    seq,
+  );
+  if (
+    !snapshot?.files.dataClient ||
+    !files.some(({ rank }) => rank !== 1) ||
+    files.some(
+      ({ path, seq, index }) =>
+        !path.startsWith('/work/') ||
+        !Number.isSafeInteger(seq) ||
+        seq < 1 ||
+        !Number.isSafeInteger(index) ||
+        index < 0 ||
+        index >= 8,
+    )
+  )
+    return null;
+  return (
+    <div className={css.deliveryGroups} data-allrice-delivery-groups="">
+      {(expanded ? files : files.slice(0, 4)).map(
+        ({ path, seq, index, description, rank }) => {
+          const name = path.split('/').at(-1);
+          return (
+            <div
+              className={css.groupedDelivery}
+              key={`${seq}:${index}`}
+              data-primary={rank === 0 || undefined}
+            >
+              <FileTypeIcon path={path} size={20} />
+              <div className={css.groupedDeliveryText}>
+                <span title={path}>{name}</span>
+                {rank === 0 && description && (
+                  <small title={description}>{description}</small>
+                )}
+              </div>
+              <Button
+                type="button"
+                variant={rank === 0 ? 'outline' : 'ghost'}
+                size="sm"
+                aria-label={`${open} ${name}`}
+                onClick={() =>
+                  openDeliveryOccurrence(
+                    ctx,
+                    binding,
+                    snapshot.scopeKey,
+                    sessionId,
+                    seq,
+                    index,
+                  )
+                }
+              >
+                {open}
+              </Button>
+            </div>
+          );
+        },
+      )}
+      {files.length > 4 && (
+        <div className={css.groupedDeliveryToggle}>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(!expanded)}
+          >
+            {expanded ? '收起' : `查看全部 ${files.length} 项`}
+          </Button>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -795,17 +973,7 @@ function visibleNativeDelivery(ctx: Context, address: string) {
     let found = false;
     for (const { location } of chat?.nodes.values() ?? []) {
       if (location.kind !== 'turn' && location.kind !== 'step') continue;
-      const data = location.turn.data as {
-        get(key: 'deliverables'):
-          | {
-              presented?: readonly {
-                path: string;
-                seq: number;
-                index: number;
-              }[];
-            }
-          | undefined;
-      };
+      const data = location.turn.data as unknown as DeliveryTurnData;
       for (const entry of data.get('deliverables')?.presented ?? []) {
         if (entry.path !== file.path) continue;
         found = true;
@@ -844,6 +1012,54 @@ async function deliveryDigest(value: readonly (string | number)[]) {
   return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join(
     '',
   );
+}
+
+function nativeDeliveryOccurrence(
+  records: readonly { event: { type: string; seq: number; data: unknown } }[],
+  exact: { sequence: number; index: number },
+) {
+  const entry = records.find(
+    ({ event }) =>
+      event.seq === exact.sequence && event.type === 'deliverables/presented',
+  );
+  const value = entry?.event.data as
+    | {
+        turn?: number;
+        callId?: string;
+        files?: { path?: string }[];
+      }
+    | undefined;
+  if (
+    !value ||
+    value.turn === undefined ||
+    !Number.isSafeInteger(value.turn) ||
+    typeof value.callId !== 'string'
+  )
+    return;
+  const path = value.files?.[exact.index]?.path;
+  if (!path) return;
+  let callSequence = -1;
+  for (const { event } of records) {
+    if (
+      event.type !== 'tool/call' ||
+      event.seq >= exact.sequence ||
+      event.seq <= callSequence
+    )
+      continue;
+    const data = event.data as {
+      name?: string;
+      turn?: number;
+      callId?: string;
+    };
+    if (
+      data.name === 'present' &&
+      data.turn === value.turn &&
+      data.callId === value.callId
+    )
+      callSequence = event.seq;
+  }
+  if (callSequence >= 0)
+    return { path, key: [value.turn, callSequence, value.callId, exact.index] };
 }
 
 export function EmployeeNativeDelivery({
@@ -913,11 +1129,12 @@ export function EmployeeNativeDelivery({
   ]);
   const [resolution, setResolution] = useState<{
     key: string;
-    authority?: AbortSignal;
+    visibleScope: AbortSignal;
     objectId: string | null;
     denied?: boolean;
     chooseOccurrence?: boolean;
     revision?: number;
+    previewFile?: z.infer<typeof NativeDeliveryResolutionSchema>['previewFile'];
     scienceBundle?: z.infer<
       typeof NativeDeliveryResolutionSchema
     >['scienceBundle'];
@@ -940,7 +1157,7 @@ export function EmployeeNativeDelivery({
     const pending = new AbortController();
     const active = AbortSignal.any([signal, pending.signal]);
     const revision = filesScope?.denialRevision;
-    const identity = { key: deliveryKey, authority, revision };
+    const identity = { key: deliveryKey, visibleScope: signal, revision };
     if (active.aborted) return;
     const assertCurrent = () => {
       assertEmployeePanelSession(ctx, sessionId);
@@ -955,12 +1172,12 @@ export function EmployeeNativeDelivery({
         // authenticated employee workbench always requires an occurrence.
         const coordinate = await deliveryDigest([sessionId, address.path]);
         assertCurrent();
-        const { objectId } = await data.resolveNativeDelivery(
+        const delivery = await data.resolveNativeDelivery(
           { workspaceId, coordinate },
           active,
         );
         assertCurrent();
-        setResolution({ ...identity, objectId });
+        setResolution({ ...identity, ...delivery });
         return;
       }
       if (!exact) {
@@ -973,67 +1190,36 @@ export function EmployeeNativeDelivery({
       }
       if (exact.sessionId !== sessionId)
         throw Error('DELIVERY_VERSION_UNAVAILABLE');
-      // The native history endpoint is already admitted for this exact Session.
-      // Its event is only a selector; it cannot create or replace stored bytes.
-      const page = await ctx.remote.session.page(
-        {
-          address: { kind: 'session', sessionId },
-          throughSeq: exact.sequence,
-          maxMessages: 1,
-        },
-        active,
-      );
-      const event =
-        page.ok &&
-        page.value.records.find(
-          ({ event }) =>
-            event.seq === exact.sequence &&
-            event.type === 'deliverables/presented',
-        )?.event;
-      const value =
-        event &&
-        (event.data as {
-          turn?: number;
-          callId?: string;
-          files?: { path?: string }[];
-        });
+      const entries = ctx.sessions
+        .binding(sessionId)
+        ?.eventSource.getSnapshot().entries;
+      let presented = nativeDeliveryOccurrence(entries ?? [], exact);
+      if (!presented) {
+        // A restored tab may predate the resident event window. The endpoint
+        // already qualifies the exact Session. Its event only selects bytes
+        // that the business delivery gate independently verifies.
+        const page = await ctx.remote.session.page(
+          {
+            address: { kind: 'session', sessionId },
+            throughSeq: exact.sequence,
+            maxMessages: 1,
+          },
+          active,
+        );
+        if (page.ok)
+          presented = nativeDeliveryOccurrence(page.value.records, exact);
+      }
       if (
-        !value ||
-        !Number.isSafeInteger(value.turn) ||
-        typeof value.callId !== 'string'
+        !presented?.path.startsWith('/work/') ||
+        (address && address.path !== presented.path)
       )
         throw Error('DELIVERY_VERSION_UNAVAILABLE');
-      const call =
-        page.ok &&
-        page.value.records
-          .map(({ event }) => event)
-          .filter((event) => {
-            if (event.type !== 'tool/call' || event.seq >= exact.sequence)
-              return false;
-            const data = event.data as {
-              name?: string;
-              turn?: number;
-              callId?: string;
-            };
-            return (
-              data.name === 'present' &&
-              data.turn === value.turn &&
-              data.callId === value.callId
-            );
-          })
-          .sort((a, b) => b.seq - a.seq)[0];
-      if (!call) throw Error('DELIVERY_VERSION_UNAVAILABLE');
-      const path = value.files?.[exact.index]?.path;
-      const occurrence = await deliveryDigest([
-        value.turn!,
-        call.seq,
-        value.callId,
-        exact.index,
+      assertCurrent();
+      preloadNativePdfPreview(presented.path);
+      const [coordinate, occurrence] = await Promise.all([
+        deliveryDigest([sessionId, presented.path]),
+        deliveryDigest(presented.key),
       ]);
-
-      if (!path?.startsWith('/work/') || (address && address.path !== path))
-        throw Error('DELIVERY_VERSION_UNAVAILABLE');
-      const coordinate = await deliveryDigest([sessionId, path]);
       assertCurrent();
       const delivery = await data.resolveNativeDelivery(
         { workspaceId, coordinate, occurrence },
@@ -1090,12 +1276,14 @@ export function EmployeeNativeDelivery({
     return null;
   const current =
     resolution?.key === deliveryKey &&
-    !resolution.authority?.aborted &&
+    // A collapsed tab can retain its navigation revision and cached bytes.
+    // Each visible period needs its own successful occurrence resolution.
+    resolution.visibleScope === signal &&
     resolution.revision === scopeRevision
       ? resolution
       : undefined;
   if (filesScope?.signal.aborted || current?.denied)
-    return <p role="status">无权访问</p>;
+    return <WorkbenchToastNotice>无权访问</WorkbenchToastNotice>;
   return (
     <div className={`${css.surface} ${css.body}`}>
       {current?.objectId ? (
@@ -1135,16 +1323,18 @@ export function EmployeeNativeDelivery({
             ...snapshot,
             filePreview: {
               objectId: current.objectId,
+              resolvedPreviewFile: current.previewFile,
+              resolvedPreviewRevision: current.revision,
               close: tab.actions.close,
             },
           }}
         />
       ) : current ? (
-        <p role="status">
+        <WorkbenchToastNotice>
           {current.chooseOccurrence
             ? '请在对应交付行点击「查看详情」选择版本。'
             : '文件尚未归档到交付成果。'}
-        </p>
+        </WorkbenchToastNotice>
       ) : (
         <DocumentPreviewLoading label="正在读取交付成果…" />
       )}
@@ -1161,6 +1351,27 @@ export function apply(ctx: Context) {
       scope.inject(
         ['uiConversation', 'sessions', 'remote', 'remote.session', 'locale'],
         (deliveryScope) => {
+          bindNativeChildTaskText(deliveryScope);
+          deliveryScope.effect(() =>
+            observeNativeSearchCitations(document.body),
+          );
+          deliveryScope.slots.inject('conversation.chat.turnTail', () =>
+            deliveryScope.slots.register(
+              {
+                name: 'conversation.chat.turnTail',
+                id: 'allrice-delivery-groups',
+              },
+              (props: PropsRuntime<'conversation.chat.turnTail'>) => (
+                <EmployeeDeliveryGroups
+                  turn={props.turn}
+                  seq={props.seq}
+                  sessionId={props.sessionId}
+                  ctx={deliveryScope}
+                  binding={binding}
+                />
+              ),
+            ),
+          );
           deliveryScope.effect(() =>
             deliveryScope.sidebarRightTabs.register({
               id: nativeDeliveryTab,
@@ -1200,7 +1411,8 @@ export function apply(ctx: Context) {
               },
               (props: PropsRuntime<'deliverables.file.actions'>) => (
                 <NativeDeliveryVersionAction
-                  {...props}
+                  actionUrl={props.actionUrl}
+                  sessionId={props.sessionId}
                   ctx={deliveryScope}
                   binding={binding}
                 />

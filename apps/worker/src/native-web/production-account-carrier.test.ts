@@ -767,8 +767,34 @@ describe('account browser directory', () => {
       origin: 'subagent',
       running: true,
     };
-    const childWithPrivatePath = { ...child, cwd: '/private' };
-    const idleChild = { ...child, running: false };
+    const values = {
+      tokenUsage: {
+        uncachedInputTokens: 910,
+        outputTokens: 50,
+        cacheReadTokens: 100,
+        cacheWriteTokens: 0,
+      },
+      subagentTiming: { settledMs: 109_000, lastTurnCompleted: true },
+      subagentCatalog: [],
+    };
+    const projectedChild = {
+      ...child,
+      projections: { asOfSeq: 42, kind: 'sequenced', values },
+    };
+    const childWithPrivatePath = {
+      ...projectedChild,
+      cwd: '/private',
+      projections: {
+        ...projectedChild.projections,
+        values: { ...values, title: 'Private title' },
+      },
+    };
+    const idleChild = {
+      ...projectedChild,
+      running: false,
+      agentAvailable: false,
+      projections: { ...projectedChild.projections, kind: 'cached' },
+    };
     const withdrawnChild = {
       ...childWithPrivatePath,
       sessionId: 'withdrawn-child',
@@ -1050,7 +1076,7 @@ describe('account browser directory', () => {
       ).toEqual([
         eventItem({ ...added, args: [{ ...child, updatedAt: 0 }] }),
         eventItem(ownedStatus),
-        eventItem({ ...added, args: [child] }),
+        eventItem({ ...added, args: [projectedChild] }),
         eventItem(settledStatus),
       ]);
       expect(received).toContainEqual(eventItem(background));

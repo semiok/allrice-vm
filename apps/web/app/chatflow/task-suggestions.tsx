@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SelectField } from '../../components/select-field';
 import {
@@ -509,7 +510,7 @@ export function TaskSuggestions({
                   </Button>
                 )}
               </div>
-              {error && <p role="alert">{error}</p>}
+              {error && <StatusNotice tone="danger">{error}</StatusNotice>}
             </>
           ) : (
             <>
@@ -551,8 +552,8 @@ export function TaskSuggestions({
                   ))}
                 </>
               ) : null}
-              {checking && <p>正在核对已有资料…</p>}
-              {error && <p role="alert">{error}</p>}
+              {checking && <StatusNotice>正在核对已有资料…</StatusNotice>}
+              {error && <StatusNotice tone="danger">{error}</StatusNotice>}
               {footer.map(
                 (item) =>
                   'label' in item && (

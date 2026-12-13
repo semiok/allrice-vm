@@ -3,7 +3,9 @@ import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { chromium, type Browser, type Locator } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import { startInstalledProfile } from './installed-profile';
+import { documentSession } from './native-history.mjs';
 import { writeEmployeePanelsFixture } from './employee-panels-fixture';
 import {
   createSyntheticPanelsData,
@@ -52,6 +54,56 @@ suite('mobile employee shell in the installed native profile', () => {
       await browser?.close();
     } finally {
       await host?.close();
+    }
+  });
+
+  it('groups the closing delivery, keeps the archive last and opens the original occurrence', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+    });
+    try {
+      await page.goto(host.authUrl);
+      const entry = page.locator('[aria-label="工作台入口"]');
+      const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
+      await proceed.or(entry).first().waitFor();
+      if (await proceed.isVisible()) await proceed.click();
+      await entry.waitFor();
+      await page.evaluate(
+        (id) => window.__allricePanelsIntegration!.openSession(id),
+        documentSession as SessionIdOf,
+      );
+      const group = page.locator('[data-allrice-delivery-groups]');
+      await group.waitFor();
+      const names = () =>
+        group
+          .locator('button[aria-label]')
+          .evaluateAll((nodes) =>
+            nodes.map((node) => node.getAttribute('aria-label')),
+          );
+      const files = [
+        '打开 report.docx',
+        '打开 figure.png',
+        '打开 data.csv',
+        '打开 structure.cif',
+      ];
+      expect(await names()).toEqual(files);
+      expect(
+        await page.locator('[data-presented-files-row]:visible').count(),
+      ).toBe(0);
+      await group.getByRole('button', { name: '查看全部 5 项' }).click();
+      expect(await names()).toEqual([...files, '打开 archive.zip']);
+      await group.getByRole('button', { name: '打开 report.docx' }).click();
+      await expect
+        .poll(() =>
+          page.evaluate(
+            () => window.__allricePanelsIntegration!.evidence().activeContent,
+          ),
+        )
+        .toBe(
+          `dsh-resource://allrice-delivery-version/${documentSession}/14/4`,
+        );
+    } finally {
+      await page.close();
     }
   });
 
@@ -147,9 +199,9 @@ suite('mobile employee shell in the installed native profile', () => {
           .waitFor({ state: 'hidden' });
         await reachable(corner);
         if (mobile)
-          expect(
-            await corner.evaluate((n) => n === document.activeElement),
-          ).toBe(true);
+          await expect
+            .poll(() => corner.evaluate((n) => n === document.activeElement))
+            .toBe(true);
       };
       try {
         await page.addInitScript((clock) => {
@@ -319,7 +371,27 @@ suite('mobile employee shell in the installed native profile', () => {
           .getByRole('status')
           .filter({ hasText: '只读会话' });
         await status.waitFor();
+        await child.getByText('保留任务原文 Your parent agent id').waitFor({
+          state: 'attached',
+        });
+        expect(
+          await child.getByText(/Before you finish, send your result/).count(),
+        ).toBe(0);
         const scroller = child.locator('[data-conversation-scroll]').first();
+        const flow = scroller.locator('[data-chat-flow]').first();
+        await flow.waitFor();
+        expect(
+          await flow.evaluate((n) => {
+            const scrollport = n.closest('[data-conversation-scroll]')!;
+            return {
+              padding: getComputedStyle(n.parentElement!).paddingInlineStart,
+              offset: Math.round(
+                n.getBoundingClientRect().left -
+                  scrollport.getBoundingClientRect().left,
+              ),
+            };
+          }),
+        ).toEqual({ padding: '16px', offset: 16 });
         await expect
           .poll(() => scroller.evaluate((n) => n.scrollHeight - n.clientHeight))
           .toBeGreaterThan(0);

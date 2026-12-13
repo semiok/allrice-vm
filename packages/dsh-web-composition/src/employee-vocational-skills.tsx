@@ -1439,7 +1439,7 @@ function VocationalView({
   function catalogFeedback() {
     return loadFailed ? (
       <div className={css.empty}>
-        <p role="alert">暂时无法读取职业技能。</p>
+        <StatusNotice tone="danger">暂时无法读取职业技能。</StatusNotice>
         {loadFailed === 'retry' && (
           <Button
             type="button"
@@ -2453,7 +2453,9 @@ function VocationalView({
             <code>@{slug}</code> 引用。
           </span>
         </p>
-        {unsupported && <p>此技能包含资源文件，当前工作台无法使用。</p>}
+        {unsupported && (
+          <StatusNotice>此技能包含资源文件，当前工作台无法使用。</StatusNotice>
+        )}
         {examples.length > 0 && (
           <>
             <h3>示例任务</h3>

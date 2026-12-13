@@ -1,5 +1,6 @@
 'use client';
 
+import { WorkbenchToastNotice } from './workbench-panel-alert';
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import {
   Button,
@@ -146,7 +147,11 @@ export function AccountPasswordSettings({
                   required
                 />
               </label>
-              {error && <p role="alert">{error}</p>}
+              {error && (
+                <WorkbenchToastNotice tone="danger">
+                  {error}
+                </WorkbenchToastNotice>
+              )}
               <Button
                 type="submit"
                 variant="outline"

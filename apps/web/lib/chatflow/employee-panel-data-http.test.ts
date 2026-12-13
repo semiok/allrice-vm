@@ -108,6 +108,15 @@ function fixture() {
     else if (path === `/materials/revisions/${revisionId}`) body = reference;
     else if (path.endsWith('/favorite'))
       body = { viewerId, objectId, favorite: true };
+    else if (path === '/deliverables/native')
+      body = {
+        objectId,
+        previewFile: {
+          fileName: 'report.docx',
+          mediaType:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        },
+      };
     else if (path === '/deliverables')
       body =
         init.method === 'POST'
@@ -152,6 +161,28 @@ function fixture() {
     reference,
   };
 }
+
+it('opts into exact delivery metadata and accepts the original response shape', async () => {
+  const f = fixture();
+  const input = {
+    workspaceId: f.workspaceId,
+    coordinate: 'a'.repeat(64),
+    occurrence: 'b'.repeat(64),
+  };
+  await expect(
+    f.client.resolveNativeDelivery(input, f.signal),
+  ).resolves.toMatchObject({
+    objectId: f.objectId,
+    previewFile: { fileName: 'report.docx' },
+  });
+  expect(f.calls.at(-1)?.url.searchParams.get('previewMetadata')).toBe('1');
+  f.fetcher.mockResolvedValueOnce(Response.json({ objectId: f.objectId }));
+  await expect(
+    f.client.resolveNativeDelivery(input, f.signal),
+  ).resolves.toEqual({
+    objectId: f.objectId,
+  });
+});
 
 function heldResponse() {
   let release!: (response: Response) => void;

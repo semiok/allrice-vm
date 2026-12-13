@@ -9,6 +9,7 @@
  * responsive split/unified views and version-aware selection. No editor/approval.
  * See THIRD_PARTY_NOTICES.md and the repository LICENSE.
  */
+import { StatusNotice } from '../workbench-panel-alert';
 import { parseDiffFromFile } from '@pierre/diffs';
 import {
   FileDiff,
@@ -121,17 +122,17 @@ export function ToolFileDiff({
   }, [diff, attempt]);
   if (!canRender)
     return (
-      <p role="status">
+      <StatusNotice>
         文件过长，已停用富 Diff。可下载此版本文件，或查看下方分页文本。
-      </p>
+      </StatusNotice>
     );
   if (failed || !diff)
     return (
-      <p role="status">
+      <StatusNotice>
         {before === after
           ? '该文件内容没有差异。'
           : 'Diff 暂不可用，请使用前后文本视图或下载成果。'}
-      </p>
+      </StatusNotice>
     );
   return (
     <div ref={host} data-cline-diff>

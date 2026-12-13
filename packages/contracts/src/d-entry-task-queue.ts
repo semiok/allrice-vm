@@ -81,6 +81,8 @@ const teamSession = z.strictObject({
   nativeSessionId: z.string().min(1),
   employeeName: z.string().min(1),
   accentColor: EmployeeAccentColorSchema.optional(),
+  tokenUsage: z.number().int().nonnegative().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
 });
 
 export const DEntryDelegationTeamSchema = z.strictObject({

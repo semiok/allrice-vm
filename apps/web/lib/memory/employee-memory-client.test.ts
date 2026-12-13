@@ -4,6 +4,7 @@ import {
   adminEmployeeMemorySourceReader,
   employeeMemoryClient,
   MemoryAccessLost,
+  MemoryClientError,
   memorySaveUnknown,
   memoryUnknown,
   memorySourceReadFailed,
@@ -375,6 +376,44 @@ describe('native memory across chat navigation', () => {
 });
 
 describe('native memory tab lifetime', () => {
+  it('lets the dispatched DELETE settle after the panel closes without replay', async () => {
+    const lifetime = new AbortController();
+    let dispatched!: (init: RequestInit) => void;
+    const sent = new Promise<RequestInit>((resolve) => {
+      dispatched = resolve;
+    });
+    let settle!: (response: Response) => void;
+    const reply = new Promise<Response>((resolve) => {
+      settle = resolve;
+    });
+    const fetcher = vi.fn((_url, init: RequestInit) => {
+      dispatched(init);
+      return reply;
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const writes: MemoryWriteStore = new Map();
+    const client = employeeMemoryClient(target, writes, {
+      lifetimeSignal: lifetime.signal,
+    });
+    const attempt = client.remove(record);
+    const request = await sent;
+    expect(request).toMatchObject({ method: 'DELETE', keepalive: true });
+    expect(request.signal).toBeUndefined();
+    expect(JSON.parse(request.body as string)).toMatchObject({
+      idempotencyKey: expect.any(String),
+      expectedRevision: record.revision,
+      pairDigest: record.pairDigest,
+    });
+    lifetime.abort();
+    const reopened = employeeMemoryClient(target, writes);
+    await expect(reopened.remove(record)).rejects.toBeInstanceOf(
+      MemoryClientError,
+    );
+    settle(new Response(null, { status: 204 }));
+    await expect(attempt).resolves.toBeNull();
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(writes.size).toBe(0);
+  });
   it('sends no write or operation key if the tab closes before dispatch', async () => {
     const lifetime = new AbortController();
     const fetcher = vi.fn();

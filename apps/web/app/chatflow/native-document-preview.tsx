@@ -1,5 +1,14 @@
 'use client';
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
+import { StatusNotice } from './workbench-panel-alert';
+import {
+  lazy,
+  memo,
+  Suspense,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   parseArtifactPreview,
   workbenchJson,
@@ -7,13 +16,32 @@ import {
   type TextPreview,
 } from '../../lib/chatflow/workbench-model';
 import { DocumentText } from './document-reader';
-import { NativePdfPreview } from './native-pdf-preview';
+import { previewExtension } from '../../lib/chatflow/document-preview-policy';
 import { NativeImagePreview } from './native-image-preview';
 import { NativeExcelPreview } from './native-excel-preview';
 import { NativeHtmlPreview } from './native-html-preview';
 import { OfficePreview } from './office-preview';
 import { DocumentPreviewLoading } from './document-preview-controls';
 const noHeaders: Record<string, string> = {};
+const loadPdfPreview = () => import('./native-pdf-preview');
+const NativePdfPreview = lazy(() =>
+  loadPdfPreview().then(({ NativePdfPreview }) => ({
+    default: NativePdfPreview,
+  })),
+);
+
+export function preloadNativePdfPreview(fileName: string, mediaType = '') {
+  if (
+    !['pdf', 'doc', 'docx', 'ppt', 'pptx'].includes(
+      previewExtension(fileName, mediaType),
+    )
+  )
+    return;
+  // PDF.js and its embedded Worker source are shipped in the same native asset.
+  void loadPdfPreview()
+    .then(({ preloadNativePdf }) => preloadNativePdf())
+    .catch(() => {});
+}
 export type DocumentPreviewPageReader = (
   page: { source: true; offset?: number },
   signal: AbortSignal,
@@ -121,7 +149,7 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
     return () => controller.abort();
   }, [active, sourceNeeded, sourceKey, pageUrl, readPage, headers]);
   if (sourceNeeded) {
-    if (error) return <p role="alert">{error}</p>;
+    if (error) return <StatusNotice tone="danger">{error}</StatusNotice>;
     return sourcePage ? (
       <PagedDocumentText
         key={pageUrl}
@@ -163,11 +191,15 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
     );
   if (preview.kind === 'pdf')
     return (
-      <NativePdfPreview
-        base64={preview.base64}
-        heading={heading}
-        footer={footer}
-      />
+      <Suspense
+        fallback={<DocumentPreviewLoading label="正在加载 PDF 预览…" />}
+      >
+        <NativePdfPreview
+          base64={preview.base64}
+          heading={heading}
+          footer={footer}
+        />
+      </Suspense>
     );
   if (preview.kind === 'image')
     return (
@@ -178,7 +210,8 @@ export const NativeDocumentPreview = memo(function NativeDocumentPreview({
       />
     );
   if (preview.kind === 'office') return <OfficePreview preview={preview} />;
-  if (preview.kind === 'download_only') return <p>{preview.reason}</p>;
+  if (preview.kind === 'download_only')
+    return <StatusNotice>{preview.reason}</StatusNotice>;
   return null;
 });
 function PagedDocumentText({
@@ -296,7 +329,7 @@ function PagedDocumentText({
             : undefined
         }
       />
-      {error && <p role="alert">{error}</p>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
     </>
   );
 }

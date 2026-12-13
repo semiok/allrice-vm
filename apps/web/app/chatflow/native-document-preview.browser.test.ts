@@ -52,6 +52,12 @@ function pixelGeometry(expected: unknown): unknown {
 }
 
 const encode = (s: string | Buffer) => Buffer.from(s).toString('base64');
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => (resolve = done));
+  return { promise, resolve };
+}
+
 function pdf(pageCount = 1) {
   const text = 'BT /F1 16 Tf 30 350 Td (Native PDF selectable text) Tj ET';
   const objects = [
@@ -232,14 +238,8 @@ suite('DSH native document previews', () => {
     );
     return { page, errors };
   }
-  function mountDelivery(
-    name: string,
-    width: number,
-    mediaType: string,
-    fixturePreview: (page: Page) => Promise<unknown>,
-    theme: 'light' | 'dark' = 'light',
-  ) {
-    const file = WorkbenchDeliverableSchema.parse({
+  function deliveryFile(name: string, mediaType: string) {
+    return WorkbenchDeliverableSchema.parse({
       objectId: '00000000-0000-4000-8000-000000009691',
       workspaceId: '00000000-0000-4000-8000-000000000004',
       fileName: name,
@@ -260,6 +260,15 @@ suite('DSH native document previews', () => {
       sources: [],
       favorite: false,
     });
+  }
+  function mountDelivery(
+    name: string,
+    width: number,
+    mediaType: string,
+    fixturePreview: (page: Page) => Promise<unknown>,
+    theme: 'light' | 'dark' = 'light',
+  ) {
+    const file = deliveryFile(name, mediaType);
     return mount([{ name, deliverable: file }], width, async (page) => {
       if (theme === 'dark')
         await page.addInitScript(() => {
@@ -402,6 +411,180 @@ suite('DSH native document previews', () => {
     ],
     ['png', 'image/png'],
   ] as const;
+
+  it('renders a resolved Word preview while metadata is pending and reuses its authorized query scope', async () => {
+    const [, mediaType] = deliveryFormats[1];
+    const file = deliveryFile('已归档报告.docx', mediaType);
+    const item = {
+      name: file.fileName,
+      deliverable: file,
+      resolvedDelivery: true,
+    };
+    const metadata = deferred();
+    const preview = deferred();
+    const pdfModule = deferred();
+    let previewCalls = 0;
+    let metadataServed = false;
+    let deny = false;
+    const { page, errors } = await mount([item], 1440, async (page) => {
+      await page.route('**/api/dsh-ui/pdf?**', async (route) => {
+        pdfModule.resolve();
+        await route.continue();
+      });
+      await page.route(
+        '**/api/v1/d-entry/panels/*/deliverables?**',
+        async (route) => {
+          await metadata.promise;
+          metadataServed = true;
+          await route.fulfill(
+            deny
+              ? {
+                  status: 403,
+                  headers: { 'x-allrice-panel-access-loss': 'item' },
+                  json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
+                }
+              : {
+                  json: {
+                    files: [file],
+                    employees: [],
+                    nextCursor: null,
+                    quotableFileIds: [],
+                  },
+                },
+          );
+        },
+      );
+      await page.route(
+        '**/api/v1/d-entry/panels/*/deliverables/*/preview?**',
+        async (route) => {
+          previewCalls++;
+          await preview.promise;
+          await route.fulfill({ json: await readingPreview('docx', page) });
+        },
+      );
+      await page.route(
+        '**/api/v1/d-entry/panels/*/deliverables/*/download?**',
+        (route) =>
+          route.fulfill({ contentType: mediaType, body: 'fixture-original' }),
+      );
+    });
+    try {
+      await pdfModule.promise;
+      await expect.poll(() => previewCalls).toBe(1);
+      expect(metadataServed).toBe(false);
+      preview.resolve();
+      const firstPage = page
+        .getByText('Native PDF selectable text', { exact: true })
+        .first();
+      await firstPage.waitFor();
+      expect(metadataServed).toBe(false);
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        page
+          .getByRole('button', { name: /^下载/, exact: false })
+          .first()
+          .click(),
+      ]);
+      expect(download.suggestedFilename()).toBe(file.fileName);
+      metadata.resolve();
+      await page.locator('footer').waitFor();
+      // React keeps the native PDF viewport while the detail footer fills in.
+      expect(await firstPage.isVisible()).toBe(true);
+      const setActive = (active: boolean) =>
+        page.evaluate(
+          ({ item, active }) =>
+            Reflect.get(window, 'setPreviewItems')([{ ...item, active }]),
+          { item, active },
+        );
+      await setActive(false);
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+      deny = true;
+      await setActive(true);
+      await page.getByText('无权访问', { exact: true }).waitFor();
+      expect(await firstPage.count()).toBe(0);
+      expect(previewCalls).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      metadata.resolve();
+      preview.resolve();
+      await page.close();
+    }
+  });
+
+  it('withholds cached Word bytes until the retained tab is authorized on every reopen', async () => {
+    const [, mediaType] = deliveryFormats[1];
+    const file = deliveryFile('重新授权的报告.docx', mediaType);
+    const allow = deferred();
+    const revoke = deferred();
+    const details = deferred();
+    let resolutions = 0;
+    let previewCalls = 0;
+    const { page, errors } = await mount(
+      [{ name: file.fileName, deliverable: file, retainedDeliveryTab: true }],
+      1440,
+      async (page) => {
+        await page.route('**/deliverables/native?**', async (route) => {
+          const visit = ++resolutions;
+          if (visit === 2) await allow.promise;
+          if (visit === 3) {
+            await revoke.promise;
+            await route.fulfill({
+              status: 403,
+              json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
+            });
+            return;
+          }
+          await route.fulfill({
+            json: {
+              objectId: file.objectId,
+              previewFile: { fileName: file.fileName, mediaType },
+            },
+          });
+        });
+        await page.route('**/deliverables?**', async (route) => {
+          await details.promise;
+          await route.abort().catch(() => {});
+        });
+        await page.route(
+          `**/deliverables/${file.objectId}/preview?**`,
+          (route) => {
+            previewCalls++;
+            return route.fulfill({ json: { ...pdf(), converted: true } });
+          },
+        );
+      },
+    );
+    try {
+      const reader = page.locator(`[data-document-id="${file.objectId}"]`);
+      const firstPage = reader.getByText('Native PDF selectable text', {
+        exact: true,
+      });
+      const reopen = async (visit: number) => {
+        await page.getByRole('button', { name: '收起预览' }).click();
+        await reader.waitFor({ state: 'detached' });
+        await page.getByRole('button', { name: '重新打开预览' }).click();
+        await expect.poll(() => resolutions).toBe(visit);
+        expect(await reader.count()).toBe(0);
+      };
+      await firstPage.waitFor();
+      expect(previewCalls).toBe(1);
+      await reopen(2);
+      allow.resolve();
+      await firstPage.waitFor();
+      expect(previewCalls).toBe(1);
+      await reopen(3);
+      revoke.resolve();
+      await page.getByText('无权访问', { exact: true }).waitFor();
+      expect(await reader.count()).toBe(0);
+      expect(previewCalls).toBe(1);
+      expect(errors).toEqual([]);
+    } finally {
+      allow.resolve();
+      revoke.resolve();
+      details.resolve();
+      await page.close();
+    }
+  });
 
   async function readingPreview(
     kind: (typeof deliveryFormats)[number][0],

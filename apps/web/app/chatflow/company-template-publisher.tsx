@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -283,7 +284,7 @@ export function CompanyAssetStateActions({
           </Button>
         </div>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
     </div>
   );
 }
@@ -529,8 +530,8 @@ export function CompanyTemplateEditor({
           添加填写项
         </Button>
       </fieldset>
-      {error && <p role="alert">{error}</p>}
-      {notice && <p role="status">{notice}</p>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
+      {notice && <StatusNotice>{notice}</StatusNotice>}
       <div className={styles.actions}>
         <Button
           variant="primary"

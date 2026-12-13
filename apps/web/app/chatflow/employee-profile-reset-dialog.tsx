@@ -2,6 +2,7 @@
 
 import { useLayoutEffect, useRef } from 'react';
 import {
+  StatusNotice,
   Button,
   Dialog,
   DialogBody,
@@ -105,12 +106,12 @@ export function EmployeeProfileResetDialog({
               {pending ? (
                 <div className={css.loading} role="status" aria-busy="true">
                   <span className={css.spinner} aria-hidden="true" />
-                  <p>正在恢复…</p>
+                  <StatusNotice>正在恢复…</StatusNotice>
                 </div>
               ) : phase === 'rejected' ? (
                 <div className={css.error} role="alert">
                   <IconWarningOutlineRegular size={16} aria-hidden="true" />
-                  <p>恢复失败，请重试。</p>
+                  <StatusNotice tone="danger">恢复失败，请重试。</StatusNotice>
                 </div>
               ) : null}
             </>

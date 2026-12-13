@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import {
   useCallback,
   useEffect,
@@ -198,7 +199,7 @@ function HistoryRows({
   const list = useInvestmentDirectory(base, headers);
   return (
     <section aria-label="登记修订记录">
-      {list.error && <p role="alert">{list.error}</p>}
+      {list.error && <StatusNotice tone="danger">{list.error}</StatusNotice>}
       {list.data?.entries
         .slice()
         .sort((a, b) => b.number - a.number)

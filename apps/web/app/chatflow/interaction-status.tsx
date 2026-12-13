@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useCallback, useEffect, useState, useRef } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -153,14 +154,14 @@ export function InteractionStatusPanel({
   return (
     <section>
       {error ? (
-        <p role="status">
+        <StatusNotice>
           <span>{error}</span>{' '}
           {onRetry && (
             <Button size="sm" variant="outline" onClick={onRetry}>
               刷新
             </Button>
           )}
-        </p>
+        </StatusNotice>
       ) : null}
       {data?.pendingActions.length ? (
         <section aria-label="等你确认的操作">
