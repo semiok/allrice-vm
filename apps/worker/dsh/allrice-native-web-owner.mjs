@@ -1285,17 +1285,6 @@ export function observeNativePrompts(
           event.data.step === attempt.step
         ) {
           attempt.assistant = event;
-          // Native peers can run sibling calls in parallel. The committed
-          // batch already proves this step includes a schedule write, even
-          // before its result is available to the context check.
-          if (
-            event.data.message.content.some(
-              (block) =>
-                block.type === 'tool-call' &&
-                scheduleMutationTools.has(block.name),
-            )
-          )
-            attempt.memoryWriteEligible = false;
         }
         if (event.type !== 'tool/call') return;
         const { turn, step, callId, name } = event.data;
@@ -1450,10 +1439,17 @@ export function observeNativePrompts(
           )
             return false;
           const remember = inHost && toolId === 'memory_remember';
+          // A sibling may still be running. Use the assistant's committed
+          // batch for the same-step schedule write before any result exists.
           if (
             toolId === 'memory_remember' &&
             (!attempt.memoryWriteEligible ||
-              !isNativeOrdinaryRoot(session.header))
+              !isNativeOrdinaryRoot(session.header) ||
+              attempt.assistant.data.message.content.some(
+                (block) =>
+                  block.type === 'tool-call' &&
+                  scheduleMutationTools.has(block.name),
+              ))
           )
             return inHost
               ? acceptReply({
