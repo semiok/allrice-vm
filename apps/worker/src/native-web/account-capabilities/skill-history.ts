@@ -33,13 +33,14 @@ type Phase = 'assistant' | 'compaction';
 type Dispatch = { version: 1; phase: Phase; anchor: number; sources: string[] };
 type Load = {
   version: 1;
-  phase: 'load' | 'resource';
+  phase: 'load';
   callId: string;
   name: string;
   revision: string;
   digest: string;
 };
-type Proof = Dispatch | Load;
+type Resource = Omit<Load, 'phase'> & { phase: 'resource' };
+type Proof = Dispatch | Load | Resource;
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     [skillHistoryRecord]: Proof;
@@ -118,23 +119,27 @@ function trimCatalog(
     )
   )
     return;
-  return {
-    ...message,
-    source: {
-      ...source,
-      entries: source.entries.filter((_, index) => keep[index]),
+  const content = [
+    {
+      ...body,
+      text: lines
+        .filter(
+          (_, index) => index < start || index >= end || keep[index - start],
+        )
+        .join('\n'),
     },
-    content: [
-      {
-        ...body,
-        text: lines
-          .filter(
-            (_, index) => index < start || index >= end || keep[index - start],
-          )
-          .join('\n'),
-      },
-    ],
-  };
+  ];
+  return message.id
+    ? {
+        ...message,
+        id: message.id,
+        source: {
+          ...source,
+          entries: source.entries.filter((_, index) => keep[index]),
+        },
+        content,
+      }
+    : { role: 'user' as const, content };
 }
 
 function isSkillResourceCall(name: string, args: string) {
@@ -163,7 +168,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     number,
     { id: string; callId: string; sources: readonly string[] }
   >();
-  const loads = new Map<string, Load>();
+  const loads = new Map<string, Load | Resource>();
   const resourceCalls = new Set<string>();
   const questions = new Map<string, readonly string[]>();
   const summaries = new Map<

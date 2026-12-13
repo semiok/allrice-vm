@@ -35,6 +35,7 @@ export async function readSkillDispatchFence(
       const [pack] = await sql`
         select p.pack_id from allrice_organization_industry_packs p
         where p.organization_id=${organizationId} and p.pack_id='allrice.materials-science'
+          and current_setting('transaction_isolation')='read committed'
         for no key update of p nowait`;
       if (!pack) throw new DataAccessError('authorization_denied');
     }
