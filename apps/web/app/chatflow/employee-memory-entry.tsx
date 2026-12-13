@@ -394,7 +394,7 @@ function EmployeeMemoryManager(
       }
       backIconLabel={
         discard
-          ? '继续编辑'
+          ? '返回编辑'
           : deleting
             ? '取消删除'
             : draft?.row

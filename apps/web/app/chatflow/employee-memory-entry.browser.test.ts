@@ -261,6 +261,9 @@ suite('U1 employee details personal-memory entry', () => {
         await summary.fill('🦊'.repeat(40));
         expect(await button('保存').isEnabled()).toBe(true);
         await page.keyboard.press('Escape');
+        await button('返回编辑').click();
+        expect(await summary.inputValue()).toBe('🦊'.repeat(40));
+        await page.keyboard.press('Escape');
         await button('继续编辑').click();
         expect(await summary.inputValue()).toBe('🦊'.repeat(40));
         await button('放弃编辑').click();
