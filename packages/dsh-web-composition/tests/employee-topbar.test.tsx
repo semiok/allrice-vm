@@ -59,11 +59,13 @@ function setup() {
   return { ctx, ...navigation };
 }
 
-it('removes only the preset label while ordering after the final native read-only catalog action', async () => {
+it('keeps the native catalog before the panel actions and removes the preset label', async () => {
   const { ctx } = setup();
   const openResource = vi.fn();
   Object.assign(ctx.sidebarRight, { openResource });
-  const component = () => React.createElement('button', null, '原生目录');
+  const component = vi.fn((_props: Record<string, unknown>) =>
+    React.createElement('button', null, '原生目录'),
+  );
   const refreshProjection = vi.fn();
   ctx.slots.register(
     { name, id: 'agent-preset', order: -10 },
@@ -103,10 +105,15 @@ it('removes only the preset label while ordering after the final native read-onl
     catalog,
   );
   expect(panels.options.order).toBeGreaterThan(catalog.options.order!);
-  expect(catalog.component).toBe(component);
   expect(catalog.locale).toBe('subagent');
   const actions = Reflect.apply(catalog.inject!, undefined, ['parent']);
   expect(actions.refreshProjection).toBe(refreshProjection);
+  const props = { sessionId: 'parent', ...actions };
+  expect(
+    renderToStaticMarkup(React.createElement(catalog.component, props)),
+  ).toContain('<button>原生目录</button>');
+  expect(component).toHaveBeenCalledTimes(1);
+  expect(component.mock.calls[0]?.[0]).toEqual(props);
   const address = {
     parentSessionId: 'parent',
     childSessionId: 'child',
