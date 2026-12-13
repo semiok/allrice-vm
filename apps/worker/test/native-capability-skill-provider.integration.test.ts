@@ -427,11 +427,22 @@ suite(
       expect(await first.read(body, signal)).toEqual({ kind: 'unavailable' });
     }, 28_000);
 
-    it.each(['current', 'withdrawn', 'version changed'] as const)(
+    it.each([
+      'current',
+      'withdrawn',
+      'version changed',
+      'first pack withdrawal',
+    ] as const)(
       'guards actual provider writes after catalog verification (%s)',
       async (state) => {
         const { context, identity, installed } = await prepareProduction();
         const signal = AbortSignal.timeout(15_000);
+        const materialPack = state === 'first pack withdrawal';
+        if (materialPack)
+          await f.db`insert into allrice_organization_industry_packs
+            (organization_id,pack_id,pack_version,release_digest,enabled,memory_tier_mib,revision,updated_by,reason)
+            values (${identity.organizationId}, ${MATERIALS_SCIENCE_PACK_ID}, ${MATERIALS_SCIENCE_PACK_VERSION}, ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST},
+              true,4096,1,${identity.personId},'first opt-out fixture')`;
         const source = nativeWebSkillSource(
           context,
           { scopeId: randomUUID(), identity, access: 'page' },
@@ -443,6 +454,7 @@ suite(
             leaseEpoch: 1,
           },
           { assertCurrentBinding: async () => {} },
+          materialPack,
         )!;
         const catalog = await source.read(
           { kind: 'list', history: true },
@@ -450,10 +462,23 @@ suite(
         );
         if (catalog.kind !== 'catalog' || !catalog.fence)
           throw Error('Missing Skill authorization snapshot');
-        const expected = catalog.fence;
-        expect(catalog.entries).toContainEqual(
-          expect.objectContaining({ name: installed.definition.name }),
+        const expected = catalog.fence + (materialPack ? ':pack' : '');
+        const packSkill = catalog.entries.find(
+          ({ materialPack }) => materialPack,
         );
+        if (materialPack) expect(packSkill).toBeDefined();
+        const bodyForProvider = packSkill
+          ? await source.read(
+              {
+                kind: 'body',
+                name: packSkill.name,
+                revision: packSkill.revision,
+              },
+              signal,
+            )
+          : { kind: 'body' as const, content: installed.definition.content };
+        if (bodyForProvider.kind !== 'body')
+          throw Error('Missing confirmed body');
 
         const requests: string[] = [];
         const upstream = createServer(async (request, response) => {
@@ -511,7 +536,7 @@ suite(
         });
         try {
           const body = JSON.stringify({
-            messages: [{ role: 'user', content: installed.definition.content }],
+            messages: [{ role: 'user', content: bodyForProvider.content }],
           });
           const pending = transport.run(() =>
             fetch(endpoint, {
@@ -532,6 +557,16 @@ suite(
             select ${next},v.organization_id,v.owner_id,v.installation_id,v.version+1,v.source,v.original_text,v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum,v.card
             from allrice_personal_skill_versions v join allrice_personal_skill_installations i on i.current_version_id=v.id where i.id=${installed.installationId}`;
               await tx`update allrice_personal_skill_installations set current_version_id=${next},revision=revision+1 where id=${installed.installationId}`;
+            });
+          if (materialPack)
+            await f.db.begin(async (writer) => {
+              await writer`select pack_id from allrice_organization_industry_packs
+              where organization_id=${identity.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}
+              for share`;
+              await writer`insert into allrice_employee_module_bindings
+              (organization_id,workspace_id,owner_id,instance_id,module_id,contract_version,content_version,digest,revision,revoked_at)
+              values (${identity.organizationId},${identity.workspaceId},${identity.personId},${identity.employeeInstanceId},${MATERIALS_SCIENCE_PACK_ID},
+                1,${MATERIALS_SCIENCE_PACK_VERSION},${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST},1,clock_timestamp())`;
             });
           resume.resolve();
           if (state === 'current') {
