@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   employeeSkillAuthorRef,
   personalSkillLimits,
@@ -7,6 +8,9 @@ import {
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
+import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
+import { skillBytesChecksum } from '../skill-bundles.ts';
+import { parsePersonalSkill } from '@allrice/skill-import';
 import {
   authenticateSession,
   createSession,
@@ -25,8 +29,12 @@ import {
   employeeManifest,
   employeeManifestChecksum,
 } from './employee-config.ts';
-import { readCurrentEmployeeBaseSkillSets } from './employee-current-skills.ts';
-import { requirePersonalSkillBindingTargets } from './personal-skill-versions.ts';
+import {
+  confirmPersonalSkillBrowser,
+  preparePersonalSkillBrowserConfirmation,
+  replayEmployeeAuthoredSkillConfirmation,
+  type PersonalSkillWriteAuthority,
+} from './personal-skill-browser.ts';
 
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'stageEmployeeAuthoredSkill advisory-lock I/O decoupling and (run_id, native_call_id) idempotency',
@@ -332,14 +340,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
     });
 
-    it('checks up to fifty confirmation targets on one connection with a fixed query count', async () => {
-      const { db, context, session } = await seedScenario();
+    it('bounds SQL and physical connections across full confirmation, exact replay and update preview', async () => {
+      const { db, context, session, runId, insertWitness, buildInput } =
+        await seedScenario();
       const {
         organizationId,
         workspaceId,
         personId,
         employeeInstanceId,
         preset,
+        threadId,
       } = session;
       const extra = await db<
         { id: string }[]
@@ -347,61 +357,314 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,profile,creation_request_id,creation_input)
         select gen_random_uuid(),${organizationId}::uuid,${workspaceId}::uuid,${personId}::uuid,${employeeInstanceId}::uuid,'custom',${preset.employeeVersionId}::uuid,'{}'::jsonb,gen_random_uuid(),'{}'::jsonb
         from generate_series(1,49) returning id`;
-      const targets = [employeeInstanceId, ...extra.map(({ id }) => id)].map(
-        (instanceId) => ({ instanceId, workspaceId }),
-      );
-      const original = db.options.debug;
+      const targets = [employeeInstanceId, ...extra.map(({ id }) => id)];
+      const scope = {
+        instanceId: employeeInstanceId,
+        threadId,
+        employeeVersionId: preset.employeeVersionId,
+        employeeRevision: preset.employeeRevision,
+      };
+      const authorize: PersonalSkillWriteAuthority = async (
+        candidate,
+        id,
+        tx,
+      ) => {
+        expect(
+          await requireEmployeePanelsAccess(
+            candidate,
+            { workspaceId, employeeInstanceId: id, threadId },
+            tx,
+            { activeThread: true },
+          ),
+        ).toMatchObject({
+          employeeVersionId: preset.employeeVersionId,
+          employeeRevision: preset.employeeRevision,
+        });
+      };
       const sampled: {
         size: number;
+        stage: string;
         queries: number;
         connections: number;
+        borrowedWhileLocked: number;
         elapsedMs: number;
       }[] = [];
-      try {
-        for (const size of [0, 1, 8, 50]) {
-          let queries = 0;
-          const connections = new Set<number>();
-          db.options.debug = (connection) => {
-            queries++;
-            connections.add(connection);
-          };
-          const started = performance.now();
-          await db.begin(async (tx) => {
-            await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-content:${organizationId}`},0))`;
-            const selected = targets.slice(0, size);
-            if (selected[0])
-              selected.push({
-                instanceId: selected[0].instanceId.toUpperCase(),
-                workspaceId: workspaceId.toUpperCase(),
-              });
-            const scope = await requirePersonalSkillBindingTargets(
-              tx,
-              context,
-              selected,
-              true,
-            );
-            expect(scope).toHaveLength(size);
-            expect(
-              await readCurrentEmployeeBaseSkillSets(tx, scope),
-            ).toHaveLength(size);
-          });
+      async function measure<T>(
+        size: number,
+        stage: string,
+        run: () => Promise<T>,
+      ) {
+        const original = db.options.debug;
+        let queries = 0;
+        const connections = new Set<number>();
+        const transactions = new Set<number>();
+        let borrowedWhileLocked = 0;
+        db.options.debug = (connection, query) => {
+          queries++;
+          connections.add(connection);
+          if (transactions.size && !transactions.has(connection))
+            borrowedWhileLocked++;
+          const statement = query.trim().toLowerCase();
+          if (statement.startsWith('begin')) transactions.add(connection);
+          if (statement === 'commit' || statement === 'rollback')
+            transactions.delete(connection);
+        };
+        const started = performance.now();
+        try {
+          return await run();
+        } finally {
           sampled.push({
             size,
+            stage,
             queries,
             connections: connections.size,
+            borrowedWhileLocked,
             elapsedMs: Math.round(performance.now() - started),
           });
+          db.options.debug = original;
         }
-      } finally {
-        db.options.debug = original;
       }
-      expect(sampled.every(({ connections }) => connections === 1)).toBe(true);
-      expect(sampled[1]!.queries).toBeGreaterThan(sampled[0]!.queries);
-      expect(
-        sampled.filter(({ size }) => size > 0).map(({ queries }) => queries),
-      ).toEqual(Array(3).fill(sampled[1]!.queries));
-      console.info('AUTHORED_SKILL_TARGET_SQL', JSON.stringify(sampled));
-    });
+      async function checkContentGateReleased(
+        table:
+          | 'allrice_employee_instances'
+          | 'allrice_employee_authored_skill_drafts',
+        id: string,
+        observe: (query: string) => boolean,
+        preflight: () => Promise<unknown>,
+      ) {
+        const latch = () => {
+          let resolve!: () => void;
+          const promise = new Promise<void>((ready) => {
+            resolve = ready;
+          });
+          return { promise, resolve };
+        };
+        const locked = latch();
+        const unlock = latch();
+        const waiting = latch();
+        const holder = db.begin(async (tx) => {
+          await tx`select id from ${tx(table)} where id=${id} for update`;
+          locked.resolve();
+          await unlock.promise;
+        });
+        const original = db.options.debug;
+        let pending: Promise<unknown> | undefined;
+        try {
+          await Promise.race([locked.promise, holder]);
+          db.options.debug = (_connection, query) => {
+            if (observe(query)) waiting.resolve();
+          };
+          pending = preflight();
+          void pending.catch(() => {});
+          const stop = new AbortController();
+          const timedOut = delay(2_000, undefined, {
+            signal: stop.signal,
+          }).then(() => {
+            throw Error('Confirmation did not reach the expected row lock');
+          });
+          try {
+            await Promise.race([
+              waiting.promise,
+              timedOut,
+              pending.then(() => {
+                throw Error('Confirmation passed a held row');
+              }),
+            ]);
+          } finally {
+            stop.abort();
+          }
+          await db.begin(async (tx) => {
+            await tx`set local lock_timeout='1200ms'`;
+            await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-content:${organizationId}`},0))`;
+            // The writer is still pinned by holder. A different mutation
+            // can now acquire the same organization content lock.
+            expect(await tx`select 1`).toHaveLength(1);
+          });
+        } finally {
+          db.options.debug = original;
+          unlock.resolve();
+          await holder;
+          if (pending) await expect(pending).resolves.toBeNull();
+        }
+      }
+      for (const size of [0, 1, 8, 50]) {
+        async function stage(installationId?: string) {
+          const name = `sql-scope-${size}`;
+          const candidate = buildInput(
+            name,
+            `archive-${size}-${installationId ?? 'install'}`,
+          );
+          const version = installationId ? '1.1.0' : '1.0.0';
+          const parsed = await parsePersonalSkill(
+            Buffer.from(
+              `---\nname: ${name}\ntitle: 核对记录\ndescription: 核对数据库访问预算。\nversion: ${version}\nexamples:\n  - 核对本周记录\n---\n\n${version} 核对记录。\n`,
+            ),
+          );
+          const definition = {
+            ...parsed.definition,
+            card: { ...candidate.card, version },
+          };
+          const callId = randomUUID(),
+            witnessId = await insertWitness(callId);
+          const requestId = await db.begin((tx) =>
+            stageEmployeeAuthoredSkill(
+              tx,
+              context,
+              session,
+              { runId, witnessId, callId },
+              {
+                ...candidate,
+                definitionDigest: runtimePolicyDigest(definition),
+                card: { ...candidate.card, version },
+                ...(installationId
+                  ? {
+                      operation: 'update',
+                      installationId,
+                      changeSummary: '更新核对流程',
+                    }
+                  : { operation: 'create' }),
+              },
+              new AbortController().signal,
+              { officialSkillNames: new Set() },
+            ),
+          );
+          return {
+            requestId,
+            candidate,
+            definition,
+            originalText: parsed.originalText,
+          };
+        }
+        const { requestId, candidate, definition, originalText } =
+          await stage();
+        const draft = await readEmployeeAuthoredSkillDraft(
+          context,
+          scope,
+          requestId,
+          { archive: true },
+        );
+        const objectId = randomUUID();
+        const checksum = skillBytesChecksum(candidate.archive);
+        await db`insert into allrice_storage_objects(id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,state)
+          values(${objectId},${organizationId},${workspaceId},${personId},${`fixture/${objectId}.zip`},'memory','application/zip',${candidate.archive.byteLength},${checksum},'pending')`;
+        const manifest = {
+          schemaVersion: 1 as const,
+          archiveObjectId: objectId,
+          sourcePath: 'SKILL.md',
+          resources: [],
+        };
+        const enabledEmployeeIds = targets.slice(0, size);
+        if (enabledEmployeeIds[0])
+          enabledEmployeeIds.push(enabledEmployeeIds[0].toUpperCase());
+        enabledEmployeeIds.sort();
+        const input = {
+          instanceId: employeeInstanceId,
+          requestId,
+          attestationDigest: checksum,
+          target: draft.target,
+          originalText,
+          definition,
+          source: {
+            kind: 'employee_authored',
+            draftId: requestId,
+            employeeInstanceId,
+            employeeName: draft.view.employeeName,
+            objectId,
+            fileName: 'SKILL.md',
+            originalChecksum: checksum,
+            byteLength: candidate.archive.byteLength,
+          },
+          resourceManifest: {
+            ...manifest,
+            checksum: runtimePolicyDigest(manifest),
+          },
+          card: candidate.card,
+          authored: { threadId, enabledEmployeeIds },
+        };
+        if (size === 8) {
+          const target = targets[1]!;
+          const preflight = () =>
+            preparePersonalSkillBrowserConfirmation(context, input, authorize);
+          await checkContentGateReleased(
+            'allrice_employee_instances',
+            employeeInstanceId,
+            (query) =>
+              query.includes('allrice_employee_instances where id=') &&
+              query.includes('for share'),
+            preflight,
+          );
+          await checkContentGateReleased(
+            'allrice_employee_authored_skill_drafts',
+            requestId,
+            (query) =>
+              query.includes('allrice_employee_authored_skill_drafts') &&
+              query.includes('for update'),
+            preflight,
+          );
+          await checkContentGateReleased(
+            'allrice_employee_instances',
+            target,
+            (query) =>
+              query.includes('allrice_employee_instances') &&
+              query.includes('nowait'),
+            preflight,
+          );
+        }
+        await expect(
+          measure(size, 'preflight', () =>
+            preparePersonalSkillBrowserConfirmation(context, input, authorize),
+          ),
+        ).resolves.toBeNull();
+        const confirmed = await measure(size, 'confirm', () =>
+          confirmPersonalSkillBrowser(context, input, authorize),
+        );
+        expect(confirmed?.skill.bindings).toHaveLength(size);
+        if (!confirmed) throw Error('Missing authored Skill receipt');
+        const replay = await measure(size, 'replay', () =>
+          replayEmployeeAuthoredSkillConfirmation(
+            context,
+            {
+              instanceId: employeeInstanceId,
+              threadId,
+              requestId,
+              enabledEmployeeIds,
+            },
+            authorize,
+          ),
+        );
+        expect(replay).toEqual(confirmed.skill);
+        const upgrade = await stage(replay.id);
+        await measure(size, 'update preview', async () => {
+          const preview = await readEmployeeAuthoredSkillDraft(
+            context,
+            scope,
+            upgrade.requestId,
+          );
+          expect(preview.view.operation).toBe('update');
+          if (!preview.recheckImpact) throw Error('Missing final update proof');
+          await preview.recheckImpact();
+        });
+      }
+      console.info('AUTHORED_SKILL_SQL', JSON.stringify(sampled));
+      for (const stage of [
+        'preflight',
+        'confirm',
+        'replay',
+        'update preview',
+      ]) {
+        const samples = sampled.filter((sample) => sample.stage === stage);
+        expect(samples.map(({ queries }) => queries).slice(1)).toEqual(
+          Array(3).fill(samples[1]!.queries),
+        );
+        expect(
+          samples.every(
+            ({ connections, borrowedWhileLocked }) =>
+              borrowedWhileLocked === 0 &&
+              (stage === 'update preview' || connections === 1),
+          ),
+        ).toBe(true);
+      }
+    }, 20_000);
 
     it('never performs disk readOfficialSkillSources while holding the authored-skill-drafts advisory lock', async () => {
       const scenario = await seedScenario();
@@ -413,14 +676,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const readSpy = vi
         .spyOn(vocationalSources, 'readOfficialSkillSources')
         .mockImplementation(async (...args) => {
-          // Probe from a separate pool connection whether the advisory lock is currently held.
-          const [probe] = await db<{ locked: boolean }[]>`
-            select pg_try_advisory_lock(hashtextextended(${lockKey}, 0)) as locked`;
-          if (probe?.locked) {
-            await db`select pg_advisory_unlock(hashtextextended(${lockKey}, 0))`;
-          } else {
-            lockHeldDuringRead = true;
-          }
+          // The probe must use a different connection from staging, and its
+          // lock must leave with that transaction even when the pool is warm.
+          const [probe] = await db.begin(
+            (probeTx) =>
+              probeTx<{ locked: boolean }[]>`
+              select pg_try_advisory_xact_lock(hashtextextended(${lockKey}, 0)) as locked`,
+          );
+          if (!probe?.locked) lockHeldDuringRead = true;
           return originalRead(...args);
         });
 

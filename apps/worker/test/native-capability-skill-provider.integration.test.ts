@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
@@ -31,6 +32,19 @@ import {
   vi,
 } from 'vitest';
 import { nativeWebSkillSource } from '../src/native-web/skill-source.js';
+import { matchesSkillDispatchFence } from '../src/native-web/skill-dispatch-fence.js';
+import {
+  closeServer,
+  deferred,
+  FixtureStore,
+  listen,
+  modelBinding,
+} from '../../../packages/model-gateway/src/gateway.fixture.ts';
+import { createOwnedModelTransport } from '../../../packages/model-gateway/src/owned-transport.ts';
+import {
+  createMeteredTransport,
+  installScopedFetch,
+} from '../../../packages/model-gateway/src/transport.ts';
 import { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
 import { EventEmitter, once } from 'node:events';
 import { rm } from 'node:fs/promises';
@@ -412,6 +426,139 @@ suite(
       await expect(first.read(body, signal)).rejects.toBeDefined();
       expect(await first.read(body, signal)).toEqual({ kind: 'unavailable' });
     }, 28_000);
+
+    it.each(['current', 'withdrawn', 'version changed'] as const)(
+      'guards actual provider writes after catalog verification (%s)',
+      async (state) => {
+        const { context, identity, installed } = await prepareProduction();
+        const signal = AbortSignal.timeout(15_000);
+        const source = nativeWebSkillSource(
+          context,
+          { scopeId: randomUUID(), identity, access: 'page' },
+          {
+            organizationId: identity.organizationId,
+            personId: identity.personId,
+            vmId: randomUUID(),
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+          },
+          { assertCurrentBinding: async () => {} },
+        )!;
+        const catalog = await source.read(
+          { kind: 'list', history: true },
+          signal,
+        );
+        if (catalog.kind !== 'catalog' || !catalog.fence)
+          throw Error('Missing Skill authorization snapshot');
+        const expected = catalog.fence;
+        expect(catalog.entries).toContainEqual(
+          expect.objectContaining({ name: installed.definition.name }),
+        );
+
+        const requests: string[] = [];
+        const upstream = createServer(async (request, response) => {
+          let body = '';
+          for await (const bytes of request) body += String(bytes);
+          requests.push(body);
+          response.end('ok');
+        });
+        const endpoint = await listen(upstream);
+        const normalized = createOwnedModelTransport(
+          'skill-fence-provider-test',
+          1,
+        );
+        const release = installScopedFetch();
+        const staged = deferred(),
+          resume = deferred();
+        const store = new FixtureStore();
+        const transport = createMeteredTransport({
+          binding: modelBinding(),
+          callId: randomUUID(),
+          ownerId: 'skill-fence-fixture',
+          store,
+          signal,
+          provider: {
+            classify: () => ({
+              kind: 'model',
+              protocol: 'openai-chat-completions',
+            }),
+            async *stream() {},
+            requireTransportProof: true,
+            fetchOwned: (...args) => normalized.fetchOwned(...args),
+          },
+          async assertCurrent() {},
+          async activate() {},
+          async withFirstWritePreparation(active, send) {
+            staged.resolve();
+            await resume.promise;
+            active.throwIfAborted();
+            return send();
+          },
+          async withContextCurrent(active, _proof, dispatch) {
+            await f.db.begin(async (tx) => {
+              if (
+                !(await matchesSkillDispatchFence(
+                  identity,
+                  expected,
+                  active,
+                  tx,
+                ))
+              )
+                throw Error('Skill grant changed before provider write');
+              await dispatch();
+            });
+          },
+        });
+        try {
+          const body = JSON.stringify({
+            messages: [{ role: 'user', content: installed.definition.content }],
+          });
+          const pending = transport.run(() =>
+            fetch(endpoint, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body,
+              signal,
+            }),
+          );
+          void pending.catch(() => {});
+          await Promise.race([staged.promise, pending]);
+          if (state === 'withdrawn')
+            await f.db`update allrice_personal_skill_bindings set enabled=false,epoch=epoch+1 where installation_id=${installed.installationId}`;
+          if (state === 'version changed')
+            await f.db.begin(async (tx) => {
+              const next = randomUUID();
+              await tx`insert into allrice_personal_skill_versions (id,organization_id,owner_id,installation_id,version,source,original_text,definition,definition_checksum,resource_manifest,package_checksum,card)
+            select ${next},v.organization_id,v.owner_id,v.installation_id,v.version+1,v.source,v.original_text,v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum,v.card
+            from allrice_personal_skill_versions v join allrice_personal_skill_installations i on i.current_version_id=v.id where i.id=${installed.installationId}`;
+              await tx`update allrice_personal_skill_installations set current_version_id=${next},revision=revision+1 where id=${installed.installationId}`;
+            });
+          resume.resolve();
+          if (state === 'current') {
+            await expect((await pending).text()).resolves.toBe('ok');
+            expect(requests).toEqual([body]);
+          } else {
+            await expect(pending).rejects.toThrow(
+              'Skill grant changed before provider write',
+            );
+            expect(requests).toEqual([]);
+            expect([...store.rows.values()]).toMatchObject([
+              { dispatchObserved: false },
+            ]);
+          }
+        } finally {
+          resume.resolve();
+          try {
+            await normalized.close();
+            await transport.drain();
+          } finally {
+            release();
+            await closeServer(upstream);
+          }
+        }
+      },
+      28_000,
+    );
 
     it.skipIf(!nativeSkillCli)(
       'lists a real PG binding over the locked CLI owner duplex and observes a committed withdrawal',

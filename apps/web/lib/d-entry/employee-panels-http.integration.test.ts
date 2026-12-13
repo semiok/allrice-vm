@@ -2055,7 +2055,7 @@ suite(
           expect(upgraded.id).toBe(installed.id);
           expect(upgraded.version).toBe(2);
           let previewReads = 0;
-          let previewWrites = 0;
+          const previewWrites: unknown[] = [];
           const pending = await sendDraft(
             original,
             ['create', 'pending-history', '1.0.0'],
@@ -2068,7 +2068,7 @@ suite(
                   if (previewReads === 4) return route.fulfill({ status: 404 });
                   return route.continue();
                 }
-                previewWrites++;
+                previewWrites.push(route.request().postDataJSON());
                 return route.fulfill({ status: 503 });
               });
             },
@@ -2113,8 +2113,16 @@ suite(
           ]);
           expect(await checked.json()).toMatchObject({ status: 'pending' });
           expect(await confirmation.isDisabled()).toBe(true);
-          expect(previewWrites).toBe(1);
+          expect(previewWrites).toHaveLength(1);
           expect(previewReads).toBe(3);
+          const replay = previewNotice.getByRole('button', {
+            name: '按原选择重试',
+            exact: true,
+          });
+          await replay.click();
+          await checkOutcome.waitFor();
+          expect(previewWrites).toEqual([previewWrites[0], previewWrites[0]]);
+          expect(await confirmation.isDisabled()).toBe(true);
           await checkOutcome.click();
           await pendingCard
             .getByRole('alert')

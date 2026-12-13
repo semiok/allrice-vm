@@ -178,6 +178,7 @@ export async function replayEmployeeAuthoredSkillConfirmation(
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
     await tx`select pg_advisory_xact_lock(hashtextextended(${'employee-content:' + context.organizationId},0))`;
+    await tx`set local lock_timeout='500ms'`;
     let employee = await getEmployeeInstance(context, origin.instanceId, tx);
     await tx`select id from allrice_employee_assignments where id=${employee.assignmentId} for share`;
     await tx`select id from allrice_employee_instances where id=${employee.id} for share`;
@@ -315,6 +316,7 @@ async function browserOperation(
     if (!(await readContentPrincipal(context, tx, true))?.writable)
       throw new DataAccessError('authorization_denied');
     await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-content:${context.organizationId}`},0))`;
+    if (authored) await tx`set local lock_timeout='500ms'`;
     let instance = await getEmployeeInstance(context, instanceId, tx);
     await tx`select id from allrice_employee_assignments where id=${instance.assignmentId} for share`;
     await tx`select id from allrice_employee_instances where id=${instance.id} for share`;

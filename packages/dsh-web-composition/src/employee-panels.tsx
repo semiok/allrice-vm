@@ -843,12 +843,12 @@ function visibleNativeDelivery(ctx: Context, address: string) {
 }
 
 function workspaceSvgAddress(ctx: Context, address: string) {
-  const file = nativeDeliveryAddress(ctx, address);
-  return file &&
-    /\.svg$/iu.test(file.name) &&
-    !visibleNativeDelivery(ctx, address)
-    ? file
-    : undefined;
+  const file = parseFileAddress(address);
+  if (file?.scope !== 'session' || visibleNativeDelivery(ctx, address)) return;
+  // Claim every session SVG even before the session list supplies its cwd.
+  // The byte operation still resolves the path under the live owner scope.
+  const name = file.path.split('/').at(-1);
+  if (name && /\.svg$/iu.test(name)) return { ...file, name };
 }
 
 /** Raw workspace links use the same scoped byte operation as the native
@@ -877,6 +877,7 @@ function WorkspaceSvgDownload({
     !snapshot ||
     !key ||
     !file ||
+    file.sessionId !== sessionId ||
     !tab.visible ||
     binding.signal.aborted ||
     tab.signal.aborted ||

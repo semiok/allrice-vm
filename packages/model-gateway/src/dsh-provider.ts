@@ -64,6 +64,7 @@ type ManagedGuestModelCall = {
   ): Promise<{
     request: GenerateOptions;
     revoked?: AbortSignal;
+    fence?: string;
   }>;
   observeSkillLoadContext?(
     request: GenerateOptions,
@@ -96,6 +97,7 @@ type ManagedGuestModelCall = {
         subagentGrantEpoch?: string;
         brandMediaGrant?: string;
         brandMediaHistory?: readonly BrandMediaHistoryProof[];
+        skillHistoryFence?: string;
       } & TeamHistory
     >,
     signal: AbortSignal,
@@ -306,6 +308,11 @@ export class GatewayLlmAdapter extends LlmAdapter {
         if (finalized?.request) options = finalized.request;
         const team = finalized ?? projected;
         if (team?.revoked) signal = AbortSignal.any([signal, team.revoked]);
+        const skill = await this.managed.prepareSkillHistory?.(options, signal);
+        if (skill) {
+          options = skill.request;
+          if (skill.revoked) signal = AbortSignal.any([signal, skill.revoked]);
+        }
         signal.throwIfAborted();
         const selection = {
           provider,
@@ -323,6 +330,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
           }),
           ...(brand?.grant && { brandMediaGrant: brand.grant }),
           ...(brand?.history?.length && { brandMediaHistory: brand.history }),
+          ...(skill?.fence && { skillHistoryFence: skill.fence }),
         };
         const issued = this.managed.managedStream
           ? await this.managed.resolveCallReference(
@@ -374,12 +382,6 @@ export class GatewayLlmAdapter extends LlmAdapter {
             }),
           };
         }
-        const skill = await this.managed.prepareSkillHistory?.(options, signal);
-        if (skill) {
-          options = skill.request;
-          if (skill.revoked) signal = AbortSignal.any([signal, skill.revoked]);
-        }
-        signal.throwIfAborted();
       }
       // The gateway may remove memory-bound history against its live seal.
       // The Guest cannot use that history as a receipt still visible upstream.

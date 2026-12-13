@@ -78,6 +78,10 @@ function mergeSources(sources: Iterable<readonly string[]>) {
 export function readSkillHistory(events: readonly SessionEvent[]) {
   const byMessage = new Map<string, readonly string[]>();
   const byCall = new Map<string, readonly string[]>();
+  const toolResults = new Map<
+    number,
+    { id: string; callId: string; sources: readonly string[] }
+  >();
   const loads = new Map<string, Load>();
   const summaries = new Map<
     number,
@@ -85,11 +89,12 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
   >();
   const inherited = new Set<string>();
   let assistant: { anchor: number; sources?: readonly string[] } | undefined;
+  let lastAssistantSources: readonly string[] | undefined;
   let compaction:
     { anchor: number; id: string; sources?: readonly string[] } | undefined;
 
   function attach(id: string, sources: readonly string[]) {
-    if (sources.length) byMessage.set(id, sources);
+    byMessage.set(id, sources);
     for (const source of sources) inherited.add(source);
   }
   const fallback = () => [...inherited];
@@ -135,6 +140,9 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       continue;
     }
     switch (event.type) {
+      case 'turn/start':
+        lastAssistantSources = undefined;
+        break;
       case 'step/start':
         assistant = { anchor: event.seq };
         break;
@@ -163,6 +171,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         break;
       case 'assistant/message': {
         const sources = assistant?.sources ?? fallback();
+        lastAssistantSources = sources;
         attach(event.data.message.id, sources);
         for (const block of event.data.message.content)
           if (block.type === 'tool-call') byCall.set(block.id, sources);
@@ -170,6 +179,26 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       }
       case 'tool/result': {
         const { message } = event.data;
+        const op = event.surfaceOp;
+        const previous =
+          typeof op === 'object' &&
+          op.op === 'replace' &&
+          op.startSeq === op.endSeq &&
+          event.sourceEventSeqs?.length === 1 &&
+          event.sourceEventSeqs[0] === op.startSeq
+            ? toolResults.get(op.startSeq)
+            : undefined;
+        if (
+          previous &&
+          previous.id === message.id &&
+          previous.callId === message.toolCallId
+        ) {
+          // The native pruner preserves message and call identity, and names
+          // the exact result replaced. It changes the bytes, not their source.
+          toolResults.set(event.seq, previous);
+          attach(message.id, previous.sources);
+          break;
+        }
         const name = !message.isError && readManagedName(message);
         const load = loads.get(message.toolCallId);
         loads.delete(message.toolCallId);
@@ -185,10 +214,16 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
                 : unknownSource,
             ]
           : noSources;
-        attach(
-          message.id,
-          mergeSources([byCall.get(message.toolCallId) ?? fallback(), own]),
-        );
+        const sources = mergeSources([
+          byCall.get(message.toolCallId) ?? fallback(),
+          own,
+        ]);
+        toolResults.set(event.seq, {
+          id: message.id,
+          callId: message.toolCallId,
+          sources,
+        });
+        attach(message.id, sources);
         break;
       }
       case 'user/message': {
@@ -215,7 +250,14 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             break;
           }
           case 'user':
+            break;
           case 'user-question-reply':
+            // The answer packet also contains the model's original questions.
+            attach(message.id, byCall.get(source.callId) ?? fallback());
+            break;
+          case 'repeat-tool-reminder':
+            // The native detailed notice quotes the repeated arguments.
+            attach(message.id, lastAssistantSources ?? fallback());
             break;
           default:
             if (!isNativeTurnAdvisory(message)) attach(message.id, fallback());
@@ -224,7 +266,30 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       }
     }
   }
-  return { byMessage, inherited, assistant, compaction };
+  return { byMessage, byCall, inherited, assistant, compaction };
+}
+
+function messageSources(
+  message: Message,
+  history: ReturnType<typeof readSkillHistory>,
+): readonly string[] {
+  const recorded = message.id && history.byMessage.get(message.id);
+  if (recorded) return recorded;
+  const source =
+    message.role === 'user' && 'source' in message ? message.source : undefined;
+  if (source?.kind === 'user-question-reply')
+    return history.byCall.get(source.callId) ?? [...history.inherited];
+  if (
+    source?.kind === 'repeat-tool-reminder' ||
+    source?.kind === 'compact-checkpoint'
+  )
+    return [...history.inherited];
+  if (
+    (message.role === 'tool' || source?.kind === 'skill-invocation') &&
+    readManagedName(message)
+  )
+    return [unknownSource];
+  return noSources;
 }
 
 export function projectSkillHistory(
@@ -233,15 +298,7 @@ export function projectSkillHistory(
   allowed: ReadonlySet<string>,
   append: ((proof: Dispatch) => void) | undefined,
 ) {
-  const sourcesFor = (message: Message) =>
-    (message.id ? history.byMessage.get(message.id) : undefined) ??
-    ((message.role === 'tool' ||
-      (message.role === 'user' &&
-        'source' in message &&
-        message.source?.kind === 'skill-invocation')) &&
-    readManagedName(message)
-      ? [unknownSource]
-      : noSources);
+  const sourcesFor = (message: Message) => messageSources(message, history);
   const visible = (message: Message) =>
     sourcesFor(message).every((source) => allowed.has(source));
   const forbiddenCalls = new Set<string>();
@@ -294,7 +351,7 @@ export function projectSkillHistory(
     });
   return {
     request: projected ? { ...request, messages } : request,
-    exposesSkills: sources.size > 0,
+    sources,
   };
 }
 
@@ -302,11 +359,7 @@ export function needsLiveSkillProof(
   request: GenerateOptions,
   history: ReturnType<typeof readSkillHistory>,
 ) {
-  return request.messages.some(
-    (message) =>
-      message.id &&
-      history.byMessage
-        .get(message.id)
-        ?.some((source) => source !== unknownSource),
+  return request.messages.some((message) =>
+    messageSources(message, history).some((source) => source !== unknownSource),
   );
 }

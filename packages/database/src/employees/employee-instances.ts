@@ -758,7 +758,7 @@ async function assignment(
   return rows[0];
 }
 
-function activeAssignmentPredicate(sql: Sql) {
+export function activeAssignmentPredicate(sql: Sql) {
   return sql`a.active and e.status='active'
     and not exists(select 1 from allrice_platform_employee_tenant_assignments d
       where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id

@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
@@ -382,12 +383,28 @@ export function installPrincipalSkillProvider(
         : undefined;
     },
     async readCurrent(agent: Agent, signal: AbortSignal) {
-      const scope = bound(turns.get(agent)?.scope);
-      if (!scope) return;
-      const changed = scope.skills.revisionSignal();
-      const result = await scope.skills.read({ kind: 'list' }, signal);
-      if (result.kind === 'catalog' && !changed.aborted && bound(scope))
-        return { entries: result.entries, changed };
+      const claim = turns.get(agent);
+      if (!claim) return;
+      const unavailable = () => Error('暂时无法核对技能授权，请稍后继续对话。');
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const scope = bound(claim.scope);
+        if (!scope || turns.get(agent) !== claim) throw unavailable();
+        const changed = scope.skills.revisionSignal();
+        const result = await scope.skills.read(
+          { kind: 'list', history: true },
+          signal,
+        );
+        if (
+          result.kind === 'catalog' &&
+          result.fence &&
+          !changed.aborted &&
+          bound(scope) &&
+          turns.get(agent) === claim
+        )
+          return { entries: result.entries, changed, fence: result.fence };
+        if (attempt === 0) await delay(75, undefined, { signal });
+      }
+      throw unavailable();
     },
   };
 }

@@ -88,8 +88,7 @@ export function awaitAccountAuthorityRead<T>(
         } catch (error) {
           signal.throwIfAborted();
           if (!retry(error)) throw error;
-          if (!budget && isModelConnectionClosed(error) && !spend())
-            throw error;
+          if (isModelConnectionClosed(error) && !spend()) throw error;
           if (
             !budget &&
             error instanceof AccountAuthorityLeaseBusy &&

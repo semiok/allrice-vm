@@ -145,7 +145,9 @@ export function installSkillLoadGuard(
       const allowed = new Set<string>();
       const principal = ctx.get('allricePrincipal')?.skills;
       const live =
-        agent && needsLiveSkillProof(request, history)
+        request.purpose !== 'session-title' &&
+        agent &&
+        needsLiveSkillProof(request, history)
           ? await principal?.readCurrent(agent, signal)
           : undefined;
       signal.throwIfAborted();
@@ -163,9 +165,23 @@ export function installSkillLoadGuard(
           ? (proof) => appendHistory(session, proof)
           : undefined,
       );
+      const usesMaterialPack = live?.entries.some(
+        (entry) =>
+          entry.materialPack &&
+          (projection.sources.has(
+            skillHistorySource(entry.name, entry.revision, 'model'),
+          ) ||
+            projection.sources.has(
+              skillHistorySource(entry.name, entry.revision, 'user'),
+            )),
+      );
       return {
         request: projection.request,
-        ...(projection.exposesSkills && live && { revoked: live.changed }),
+        ...(projection.sources.size &&
+          live && {
+            revoked: live.changed,
+            fence: usesMaterialPack ? `${live.fence}:pack` : live.fence,
+          }),
       };
     },
     /** Called only inside the employee tool guard, with live scoped authority. */

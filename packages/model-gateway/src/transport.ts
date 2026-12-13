@@ -761,6 +761,7 @@ export function createMeteredTransport(options: {
           }
           let retryBudget: ModelDispatchRetryBudget | undefined;
           let reconnectOwned = false;
+          let retriedConnection = false;
           for (let retriedWire = false; ; retriedWire = true) {
             const wire = nativeClose;
             const stopWire = new AbortController();
@@ -995,7 +996,6 @@ export function createMeteredTransport(options: {
                   },
                 );
               let reuseSettledProof = false;
-              let retriedConnection = false;
               for (let retried = false; ; retried = true) {
                 wireSignal.throwIfAborted();
                 retryBudget?.assertCurrent();
@@ -1049,14 +1049,17 @@ export function createMeteredTransport(options: {
                     await setImmediate();
                     continue;
                   }
-                  if (isModelConnectionClosed(error)) {
-                    if (retriedConnection || wireSignal.aborted) throw error;
-                    retriedConnection = true;
-                  }
+                  const connectionClosed = isModelConnectionClosed(error);
+                  if (
+                    connectionClosed &&
+                    (retriedConnection || wireSignal.aborted)
+                  )
+                    throw error;
                   const retry =
                     error === proofPending ||
                     options.retryModelDelivery?.(error);
                   if (!retry) throw error;
+                  if (connectionClosed) retriedConnection = true;
                   if (typeof retry === 'object') observeRetryBudget(retry);
                   reuseSettledProof = false;
                   if (options.waitForModelDelivery) await retryDelay();
@@ -1086,12 +1089,14 @@ export function createMeteredTransport(options: {
                     { timeoutMs: 3_000 },
                   ))) ||
                   (modelWrite &&
+                    !retriedConnection &&
                     isModelConnectionClosed(error) &&
                     (await wire.joinedBeforeFirstWrite()))) &&
                 !requestSignal.aborted
               ) {
                 // The original lane joined without any HTTP write. Continue
                 // the same metered attempt with a fresh authority proof.
+                if (isModelConnectionClosed(error)) retriedConnection = true;
                 wire.dispose();
                 wireLifetime.dispose();
                 reconnectOwned = wire.owned;

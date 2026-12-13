@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { rm } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
@@ -354,7 +355,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         exactRootMs: number[];
       };
       let toggleProfile: ToggleProfile | undefined;
-      const issued = new Map<string, ModelCallBinding | null>();
+      const referenceSkillFence = new AsyncLocalStorage<string | undefined>();
+      const issued = new Map<
+        string,
+        { call: ModelCallBinding; skillHistoryFence?: string } | null
+      >();
       const chosenEffort = ReasoningEffortId('xhigh');
       const server = createServer((request, response) => {
         void (async () => {
@@ -362,8 +367,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const chunks: Buffer[] = [];
             for await (const chunk of request) chunks.push(Buffer.from(chunk));
             const bytes = Buffer.concat(chunks);
-            const { sessionId } = z
-              .object({ sessionId: z.string() })
+            const { sessionId, skillHistoryFence } = z
+              .object({
+                sessionId: z.string(),
+                skillHistoryFence: z.string().optional(),
+              })
               .parse(JSON.parse(bytes.toString()));
             const turn = turns.get(sessionId);
             if (!turn) throw Error('Missing armed A4 task');
@@ -414,7 +422,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }) as IncomingMessage;
             const resolved = await resolveReference(input, binding, signal);
             if (!resolved) throw Error('Production model reference denied');
-            await resolved.dispatch(response, signal);
+            await referenceSkillFence.run(skillHistoryFence, () =>
+              resolved.dispatch(response, signal),
+            );
             return;
           }
           const parts: Buffer[] = [];
@@ -604,9 +614,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(request.url).toBe('/v1/stream');
           const reference = request.headers['x-allrice-model-call-reference'];
           expect(typeof reference).toBe('string');
-          const modelCall = issued.get(String(reference));
-          expect(modelCall).not.toBeUndefined();
+          const admission = issued.get(String(reference));
+          expect(admission).not.toBeUndefined();
           issued.delete(String(reference));
+          const modelCall = admission?.call;
           let callQuote = false;
           const turn = modelCall && turns.get(modelCall.native.rootSessionId);
           if (modelCall && !turn) throw Error('Missing native model turn');
@@ -651,8 +662,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ({ name }: { name: string }) => name,
                 ) ?? [],
               ).not.toContain('subagent');
+            const managedSkillBody = body.messages?.some(
+              (message: {
+                role: string;
+                content: { type: string; text?: string }[];
+              }) =>
+                message.role === 'tool' &&
+                message.content.some(({ text }) =>
+                  text?.includes(
+                    'Resources for this skill: AllRice instruction-only Skill',
+                  ),
+                ),
+            );
+            if (managedSkillBody)
+              expect(admission?.skillHistoryFence).toMatch(
+                /^sha256:[a-f0-9]{64}(:pack)?$/u,
+              );
             expect(Boolean(pluginDispatch)).toBe(
-              !withoutSubagents || turn.armed?.input.teamReturnToLead === true,
+              !withoutSubagents ||
+                turn.armed?.input.teamReturnToLead === true ||
+                Boolean(admission?.skillHistoryFence),
             );
             if (pluginDispatch) {
               const check = () =>
@@ -1298,7 +1327,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           bindReference() {},
           async issueCall(call) {
             const reference = randomBytes(32).toString('base64url');
-            issued.set(reference, call);
+            issued.set(reference, {
+              call,
+              skillHistoryFence: referenceSkillFence.getStore(),
+            });
             return reference;
           },
         },

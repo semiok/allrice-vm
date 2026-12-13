@@ -383,6 +383,33 @@ it('refuses guessed and revoked references and does not fetch without an exact s
   lifetime.abort();
 });
 
+it('does not sign or send history when the scoped Skill catalog cannot be verified', async () => {
+  const request = vi.fn();
+  const resolveCallReference = vi.fn();
+  vi.stubGlobal('fetch', request);
+  const options = {
+    ...input(),
+    sessionId: modelBinding().native.sessionId as GenerateOptions['sessionId'],
+    purpose: 'compaction' as const,
+  };
+  const outage = new Error('暂时无法核对技能授权，请稍后继续对话。');
+  const prepareSkillHistory = vi.fn().mockRejectedValue(outage);
+  const adapter = new GatewayLlmAdapter(endpoint, 'synthetic', {
+    provider: options.provider,
+    model: options.model,
+    prepareSkillHistory,
+    resolveCallReference,
+  });
+
+  await expect(collect(adapter, options)).rejects.toBe(outage);
+  expect(prepareSkillHistory).toHaveBeenCalledExactlyOnceWith(
+    options,
+    options.signal,
+  );
+  expect(resolveCallReference).not.toHaveBeenCalled();
+  expect(request).not.toHaveBeenCalled();
+});
+
 it('keeps the final BrandMedia projection when a Team finalizer returns only proof', async () => {
   const transport = vi
     .fn<typeof fetch>()

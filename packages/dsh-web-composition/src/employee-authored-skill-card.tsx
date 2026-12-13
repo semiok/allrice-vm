@@ -168,8 +168,12 @@ export function EmployeeAuthoredSkillCard({
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<PreviewFailure>();
   const [reading, setReading] = useState(true);
+  const [checkedPending, setCheckedPending] = useState(false);
   const [readVersion, reread] = useState(0);
   const action = useRef<AbortController | undefined>(undefined);
+  const attempted = useRef<{ href: string; selected: string[] } | undefined>(
+    undefined,
+  );
   const query = new URLSearchParams({
     workspaceId: scope.workspaceId,
     ...(scope.threadId && { threadId: scope.threadId }),
@@ -177,6 +181,8 @@ export function EmployeeAuthoredSkillCard({
   const href = `/api/v1/d-entry/panels/${scope.employeeInstanceId}/skills/authored/${draftId}?${query}`;
   const retirePreview = useCallback((reason: 'denied' | 'expired') => {
     action.current?.abort();
+    attempted.current = undefined;
+    setCheckedPending(false);
     setDraft(undefined);
     setChosen([]);
     setPending(false);
@@ -227,8 +233,10 @@ export function EmployeeAuthoredSkillCard({
               result.employees.some((employee) => employee.id === id),
             ),
           );
-          // Pending means a receipt is still absent. An earlier POST can be
-          // in flight, so this observation alone cannot unlock confirmation.
+          // Pending can race an earlier POST. Allow only an exact manual replay.
+          setCheckedPending(
+            result.status === 'pending' && attempted.current?.href === href,
+          );
           setFailure((previous) =>
             previous === 'unknown' && result.status === 'pending'
               ? previous
@@ -256,18 +264,26 @@ export function EmployeeAuthoredSkillCard({
 
   useEffect(() => () => action.current?.abort(), [scopeSignal, href]);
 
-  async function confirm() {
+  async function confirm(replay = false) {
+    const selection = replay
+      ? attempted.current?.href === href
+        ? attempted.current.selected
+        : undefined
+      : chosen;
     if (
       !draft ||
       draft.status !== 'pending' ||
       reading ||
-      failure ||
+      (replay ? failure !== 'unknown' || !checkedPending : !!failure) ||
+      !selection ||
       action.current ||
       scopeSignal.aborted
     )
       return;
     const controller = new AbortController();
     action.current = controller;
+    attempted.current = { href, selected: selection };
+    setCheckedPending(false);
     const signal = AbortSignal.any([scopeSignal, controller.signal]);
     setPending(true);
     setFailure(undefined);
@@ -280,7 +296,7 @@ export function EmployeeAuthoredSkillCard({
           ...vocationalSkillHeaders(scope),
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ enabledEmployeeIds: chosen }),
+        body: JSON.stringify({ enabledEmployeeIds: selection }),
         signal,
       });
       if (!response.ok) {
@@ -300,7 +316,10 @@ export function EmployeeAuthoredSkillCard({
         reply.skill.source.draftId !== draft.id
       )
         throw Error('Unexpected personal Skill receipt');
-      if (!signal.aborted) setDraft({ ...draft, status: reply.status });
+      if (!signal.aborted) {
+        attempted.current = undefined;
+        setDraft({ ...draft, status: reply.status });
+      }
     } catch {
       if (!signal.aborted) setFailure('unknown');
     } finally {
@@ -429,10 +448,22 @@ export function EmployeeAuthoredSkillCard({
                 disabled={reading}
                 onClick={() => {
                   setReading(true);
+                  setCheckedPending(false);
                   reread((n) => n + 1);
                 }}
               >
                 {notice.action}
+              </Button>
+            )}
+            {failure === 'unknown' && checkedPending && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={reading || pending}
+                onClick={() => void confirm(true)}
+              >
+                按原选择重试
               </Button>
             )}
           </div>

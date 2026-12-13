@@ -24,6 +24,7 @@ import {
 } from '@allrice/d-entry-principal/types';
 import { PersonVmError, type PersonVmBinding } from '@allrice/person-vm';
 import { readMaterialsSciencePackSkills } from '../science/industry-pack-skills.js';
+import { readSkillDispatchFence } from './skill-dispatch-fence.js';
 
 const unavailable = { kind: 'unavailable' } as const;
 type Skill = PrincipalSkillSummary & {
@@ -204,9 +205,9 @@ export function nativeWebSkillSource(
       if (packState.enabled) {
         const verified = await readMaterialsSciencePackSkills(signal);
         for (const entry of verified) industryNames.add(entry.name);
-        industrySkills = name
-          ? verified.filter((entry) => entry.name === name)
-          : verified;
+        industrySkills = (
+          name ? verified.filter((entry) => entry.name === name) : verified
+        ).map((entry) => ({ ...entry, materialPack: true }));
       }
     }
     const selected = account
@@ -286,6 +287,10 @@ export function nativeWebSkillSource(
     // read failure. Only the one-off body request borrows for its first proof.
     await requireCurrent(signal, read.kind === 'body');
     const name = read.kind === 'body' ? read.name : undefined;
+    const fence =
+      read.kind === 'list' && read.history
+        ? await readSkillDispatchFence(identity, signal)
+        : undefined;
     const first = await readAll(signal);
     await requireCurrent(signal);
     // Every read uses current rows again after the last asynchronous authority
@@ -297,9 +302,12 @@ export function nativeWebSkillSource(
         (next) => next.name === entry.name && next.revision === entry.revision,
       ),
     );
-    if (read.kind === 'list')
+    if (read.kind === 'list') {
+      if (fence && (await readSkillDispatchFence(identity, signal)) !== fence)
+        return unavailable;
       return {
         kind: 'catalog',
+        ...(fence && { fence }),
         entries: stable.map(
           ({
             name,
@@ -308,6 +316,7 @@ export function nativeWebSkillSource(
             revision,
             userInvocable,
             modelInvocable,
+            materialPack,
           }) => ({
             name,
             description,
@@ -315,9 +324,11 @@ export function nativeWebSkillSource(
             revision,
             userInvocable,
             modelInvocable,
+            ...(materialPack && { materialPack }),
           }),
         ),
       };
+    }
     const exact = stable.find(
       (entry) => entry.name === name && entry.revision === read.revision,
     );

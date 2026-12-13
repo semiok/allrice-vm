@@ -24,6 +24,7 @@ import type { ContentTx } from './employee-content-model.ts';
 import {
   getEmployeeInstance,
   listEmployeeInstances,
+  readCurrentEmployeeBindingTargets,
   resolveEmployeeSessionInstance,
 } from './employee-instances.ts';
 import { personalSkillItems, owner } from './personal-skill-model.ts';
@@ -476,7 +477,7 @@ export async function readEmployeeAuthoredSkillDraft(
       ? 'expired'
       : 'pending';
   const recheckImpact =
-    !archive && status === 'pending' && target.operation === 'update'
+    !archive && status === 'pending'
       ? () =>
           db.begin('isolation level repeatable read read only', async (tx) => {
             const identity = await readLiveEmployeePanelIdentity(tx, context, {
@@ -489,18 +490,47 @@ export async function readEmployeeAuthoredSkillDraft(
               identity.employeeRevision !== scope.employeeRevision
             )
               throw new DataAccessError('authorization_denied');
-            const [current] =
-              await tx`select s.id from allrice_personal_skill_installations s
-          join allrice_employee_authored_skill_drafts d on d.id=${draftId}
-            and d.organization_id=s.organization_id and d.owner_id=s.owner_id
-          where s.id=${target.installationId} and s.organization_id=${context.organizationId}
-            and s.owner_id=${owner(context)} and s.state='installed'
-            and s.revision=${target.expectedRevision} and s.current_version_id=${target.expectedVersionId}
-            and d.workspace_id=${context.workspaceId} and d.employee_instance_id=${scope.instanceId}
-            and d.thread_id=${scope.threadId} and d.employee_version_id=${scope.employeeVersionId}
-            and d.employee_revision=${scope.employeeRevision} and d.digest=${row.digest}
-            and d.archive is not null and d.expires_at>clock_timestamp()`;
+            const candidates = await readCurrentEmployeeBindingTargets(
+              context,
+              employees.map((employee) => ({
+                instanceId: employee.id,
+                workspaceId: employee.workspaceId,
+              })),
+              tx,
+            );
+            const currentCandidates = new Map(
+              candidates.map((employee) => [employee.id, employee]),
+            );
+            if (
+              employees.some((employee) => {
+                const current = currentCandidates.get(employee.id);
+                return (
+                  current?.revision !== employee.revision ||
+                  current.source.employeeVersionId !==
+                    employee.source.employeeVersionId
+                );
+              })
+            )
+              throw new DataAccessError('authorization_denied');
+            const [current] = await tx`select d.id
+              from allrice_employee_authored_skill_drafts d
+              where d.id=${draftId} and d.organization_id=${context.organizationId}
+                and d.owner_id=${owner(context)}
+                and d.workspace_id=${context.workspaceId} and d.employee_instance_id=${scope.instanceId}
+                and d.thread_id=${scope.threadId} and d.employee_version_id=${scope.employeeVersionId}
+                and d.employee_revision=${scope.employeeRevision} and d.digest=${row.digest}
+                and d.archive is not null and d.expires_at>clock_timestamp()
+                ${
+                  target.operation === 'update'
+                    ? tx`and exists (
+                  select 1 from allrice_personal_skill_installations s
+                  where s.id=${target.installationId} and s.organization_id=d.organization_id
+                    and s.owner_id=d.owner_id and s.state='installed'
+                    and s.revision=${target.expectedRevision} and s.current_version_id=${target.expectedVersionId})`
+                    : tx``
+                }`;
             if (!current) throw new DataAccessError('not_found');
+            if (target.operation !== 'update') return;
             const bindings = await personalSkillUpdateImpact(
               tx,
               context,

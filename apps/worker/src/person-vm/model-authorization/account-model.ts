@@ -98,6 +98,7 @@ import {
   teamReturnPreferenceMatches,
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
+import { matchesSkillDispatchFence } from '../../native-web/skill-dispatch-fence.js';
 import {
   sameManagedRecipient,
   type ManagedStreamSelection,
@@ -169,6 +170,7 @@ export function createProductionAccountModel(
       subagentGrantEpoch?: string;
       brandMediaGrant?: string;
       brandMediaHistory?: BrandMediaHistoryProof[];
+      skillHistoryFence?: string;
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
@@ -1588,6 +1590,18 @@ export function createProductionAccountModel(
       );
       if (teamReturnTask && !wanted.teamGrantEpoch)
         await assertFirstWriteRecipient(signal, tx);
+      // The Guest's catalog result is only a proposal. Compare it while
+      // holding the relevant SQL locks through the existing socket gate.
+      if (
+        wanted.skillHistoryFence &&
+        !(await matchesSkillDispatchFence(
+          session,
+          wanted.skillHistoryFence,
+          signal,
+          tx,
+        ))
+      )
+        return denied();
       if (!pinned) return assertCurrent;
       return () => {
         pinned.signal.throwIfAborted();
@@ -1919,7 +1933,8 @@ export function createProductionAccountModel(
         teamReturnTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
-        wanted.subagentGrantEpoch
+        wanted.subagentGrantEpoch ||
+        wanted.skillHistoryFence
           ? lockPluginModelDispatch
           : undefined,
       withTeamReturnDelivery: teamReturnTask

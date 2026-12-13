@@ -1557,7 +1557,7 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
     };
     const first = (await load()).result;
     expect(first, JSON.stringify(first)).toMatchObject({ isError: false });
-    for (let count = 2; count <= 4; count++) {
+    for (let count = 2; count <= 9; count++) {
       h.invalidateSkillCatalog();
       const { result, outbound } = await load();
       expect(result).toMatchObject({
@@ -1570,17 +1570,23 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
           text: '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。',
         },
       ]);
-      if (count === 4)
-        expect(outbound.messages).toContainEqual(
-          expect.objectContaining({
-            role: 'user',
-            source: {
-              kind: 'repeat-tool-reminder',
-              form: 'notice',
-              summary: 'skill × 3',
-            },
-          }),
+      if ([4, 6, 9].includes(count)) {
+        const reminder = outbound.messages.find(
+          (message) =>
+            message.role === 'user' &&
+            'source' in message &&
+            message.source?.kind === 'repeat-tool-reminder' &&
+            message.source.form === 'notice' &&
+            message.source.summary === `skill × ${count - 1}`,
         );
+        expect(reminder?.content[0]?.type).toBe('text');
+        if (count > 4)
+          expect(reminder?.content[0]).toMatchObject({
+            text: expect.stringContaining(
+              JSON.stringify({ name: h.skill.name }),
+            ),
+          });
+      }
     }
     // A removed result must not count even when the original journal survives.
     expect((await load([])).result).toMatchObject({ isError: false });
