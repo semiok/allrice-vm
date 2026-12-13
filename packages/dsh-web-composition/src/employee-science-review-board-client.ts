@@ -595,6 +595,7 @@ export function createScienceReviewBoardCache() {
     scopeKey: ScienceReviewBoardScopeKey,
     error: ScienceReviewBoardClientError,
   ) {
+    if (currentScope !== scopeKey) return error;
     abortAndClear(null);
     if (error.status === 401 || error.status === 403 || error.accessLoss)
       for (const listener of accessListeners) listener(scopeKey, error);
@@ -657,6 +658,33 @@ export function createScienceReviewBoardCache() {
     return `请求失败 (${response.status})`;
   }
 
+  function responseFailure(
+    response: Response,
+    scopeKey: ScienceReviewBoardScopeKey,
+    epoch: number,
+    grant: AbortSignal,
+    missingClearsScope = true,
+  ) {
+    const accessLoss = response.headers.get('x-allrice-panel-access-loss');
+    const denied =
+      response.status === 401 || response.status === 403 || accessLoss !== null;
+    if (response.ok && !denied) return;
+    return readErrorMessage(response).then((message) => {
+      const error = new ScienceReviewBoardClientError(
+        response.status,
+        accessLoss,
+        message,
+      );
+      const missing = missingClearsScope && response.status === 404;
+      if (denied || missing) {
+        if (grant.aborted || (!denied && epoch !== scopeEpoch))
+          throw new DOMException('Scope stale', 'AbortError');
+        throw withdraw(scopeKey, error);
+      }
+      throw error;
+    });
+  }
+
   async function runScopedRead<T>(
     scope: ScienceReviewBoardScope,
     cacheKey: string,
@@ -681,6 +709,7 @@ export function createScienceReviewBoardCache() {
     }
 
     const capturedEpoch = scopeEpoch;
+    const grant = boardAuthority.signal;
     let pending = inflight.get(fullKey) as InflightBucket<T> | undefined;
     if (pending?.controller.signal.aborted) {
       inflight.delete(fullKey);
@@ -696,32 +725,14 @@ export function createScienceReviewBoardCache() {
         waiters: 0,
         promise: (async () => {
           const response = await loader(controller.signal);
-          const accessLoss = response.headers.get(
-            'x-allrice-panel-access-loss',
+          const failure = responseFailure(
+            response,
+            scopeKey,
+            capturedEpoch,
+            grant,
+            missingClearsScope,
           );
-          if (
-            response.status === 401 ||
-            response.status === 403 ||
-            (missingClearsScope && response.status === 404) ||
-            accessLoss !== null
-          ) {
-            const msg = await readErrorMessage(response);
-            if (capturedEpoch !== scopeEpoch && accessLoss !== 'login') {
-              throw new DOMException('Scope stale', 'AbortError');
-            }
-            throw withdraw(
-              scopeKey,
-              new ScienceReviewBoardClientError(
-                response.status,
-                accessLoss,
-                msg,
-              ),
-            );
-          }
-          if (!response.ok) {
-            const msg = await readErrorMessage(response);
-            throw new ScienceReviewBoardClientError(response.status, null, msg);
-          }
+          if (failure) await failure;
           controller.signal.throwIfAborted();
           const parsed = await parseResponse(response);
           controller.signal.throwIfAborted();
@@ -1010,34 +1021,19 @@ export function createScienceReviewBoardCache() {
       const scopeKey = scienceReviewBoardScopeKey(scope);
       if (currentScope !== scopeKey) switchScope(scopeKey);
       const capturedEpoch = scopeEpoch;
+      const grant = boardAuthority.signal;
       const controller = new AbortController();
       pendingActions.add(controller);
       const linkedSignal = AbortSignal.any([signal, controller.signal]);
       try {
         const response = await execute(linkedSignal);
-        const accessLoss = response.headers.get('x-allrice-panel-access-loss');
-        if (
-          response.status === 401 ||
-          response.status === 403 ||
-          response.status === 404 ||
-          accessLoss !== null
-        ) {
-          const msg = await readErrorMessage(response);
-          if (capturedEpoch !== scopeEpoch && accessLoss !== 'login') {
-            throw new DOMException('Scope stale', 'AbortError');
-          }
-          throw withdraw(
-            scopeKey,
-            new ScienceReviewBoardClientError(response.status, accessLoss, msg),
-          );
-        }
-        if (!response.ok) {
-          throw new ScienceReviewBoardClientError(
-            response.status,
-            null,
-            await readErrorMessage(response),
-          );
-        }
+        const failure = responseFailure(
+          response,
+          scopeKey,
+          capturedEpoch,
+          grant,
+        );
+        if (failure) await failure;
         const parsed = await parseBody(response);
         if (
           linkedSignal.aborted ||

@@ -325,6 +325,35 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
     expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeUndefined();
   });
 
+  it('honors a withdrawal when ordinary invalidation races the error body', async () => {
+    const cache = createScienceReviewBoardCache();
+    const scope = makeScope();
+    cache.switchScope(scienceReviewBoardScopeKey(scope));
+    const grant = cache.getBoardAuthority();
+    const withdrawal = new Response(null, {
+      status: 403,
+      headers: { 'x-allrice-panel-access-loss': 'item' },
+    });
+    const body = Promise.withResolvers<{ message: string }>();
+    const decode = vi.spyOn(withdrawal, 'json').mockReturnValue(body.promise);
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(withdrawal);
+    try {
+      const pending = cache.listBundles(scope, new AbortController().signal);
+      const rejected = expect(pending).rejects.toMatchObject({
+        status: 403,
+        accessLoss: 'item',
+      });
+      await vi.waitFor(() => expect(decode).toHaveBeenCalledTimes(1));
+      cache.invalidate();
+      body.resolve({ message: '已撤销文件访问' });
+      await rejected;
+      expect(grant.aborted).toBe(true);
+      expect(cache.getScopeKey()).toBeNull();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it('delivers a late withdrawal even if the other parallel read already failed', async () => {
     const cache = createScienceReviewBoardCache();
     const scope = makeScope();
