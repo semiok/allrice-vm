@@ -454,7 +454,7 @@ suite(
             leaseEpoch: 1,
           },
           { assertCurrentBinding: async () => {} },
-          materialPack,
+          materialPack ? true : undefined,
         )!;
         const catalog = await source.read(
           { kind: 'list', history: true },
