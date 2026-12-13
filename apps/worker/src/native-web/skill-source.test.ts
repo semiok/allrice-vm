@@ -8,12 +8,9 @@ const mocks = vi.hoisted(() => ({
   packState: { enabled: false } as { enabled: boolean },
   packStateError: undefined as Error | undefined,
   packStateSpy: vi.fn(),
-  readActiveOfficialSkills: vi.fn(async () => ({
-    skills: [],
-    managedNames: new Set<string>(),
-    read: vi.fn(),
-  })),
-  readOfficialSkillBody: vi.fn(async () => ''),
+  readActiveOfficialSkills:
+    vi.fn<typeof DatabaseModule.readActiveOfficialSkills>(),
+  readOfficialSkillBody: vi.fn<typeof DatabaseModule.readOfficialSkillBody>(),
   requireCurrentWorkspaceWriteAuthority: vi.fn(async () => {}),
   requireDEntryNativeIdentity: vi.fn(),
   subscribeDEntrySkillChanges: vi.fn(),
@@ -104,10 +101,59 @@ beforeEach(() => {
   mocks.packState = { enabled: false };
   mocks.packStateError = undefined;
   mocks.packStateSpy.mockReset();
+  mocks.readActiveOfficialSkills.mockReset().mockResolvedValue({
+    skills: [],
+    managedNames: new Set<string>(),
+    read: vi.fn(),
+  });
+  mocks.readOfficialSkillBody.mockReset();
   mocks.personalListPins.mockReset().mockResolvedValue([]);
   mocks.personalReadPackage.mockReset();
   mocks.requireDEntryNativeIdentity.mockResolvedValue(identity);
   vm.assertCurrentBinding.mockReset().mockResolvedValue(undefined);
+});
+
+it('serves the bundled web-research skill only while it is in the current session catalog', async () => {
+  const { readOfficialSkillSources, readOfficialSkillBody } =
+    await vi.importActual<typeof DatabaseModule>('@allrice/database');
+  const signal = new AbortController().signal;
+  const { skills, read } = await readOfficialSkillSources(signal);
+  const source = skills.find(({ name }) => name === 'web-research')!;
+  expect(source.tier).toBe('builtin');
+
+  const catalog = nativeWebSkillSource(
+    makeContext(),
+    issue,
+    binding,
+    vm,
+    true,
+  )!;
+  const lookup = {
+    kind: 'body',
+    name: source.name,
+    revision: 'granted',
+  } as const;
+  expect(await catalog.read({ kind: 'list' }, signal)).toEqual({
+    kind: 'catalog',
+    entries: [],
+  });
+  expect(await catalog.read(lookup, signal)).toEqual({ kind: 'unavailable' });
+  expect(mocks.readOfficialSkillBody).not.toHaveBeenCalled();
+
+  mocks.readActiveOfficialSkills.mockResolvedValue({
+    skills: [{ source, revision: 'granted' }],
+    managedNames: new Set([source.name]),
+    read,
+  });
+  mocks.readOfficialSkillBody.mockImplementation(readOfficialSkillBody);
+  expect(await catalog.read({ kind: 'list' }, signal)).toMatchObject({
+    kind: 'catalog',
+    entries: [{ name: source.name, revision: 'granted', modelInvocable: true }],
+  });
+  expect(await catalog.read(lookup, signal)).toEqual({
+    kind: 'body',
+    content: expect.stringContaining('子会话自身的工具和技能目录'),
+  });
 });
 
 describe('nativeWebSkillSource materials-science pack gating', () => {

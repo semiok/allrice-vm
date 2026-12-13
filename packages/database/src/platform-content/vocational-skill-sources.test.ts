@@ -20,6 +20,7 @@ async function checkImports({
       source.resources.map(async ({ path, bytes, checksum }) => {
         const content = await read(source.directory + '/' + path);
         expect(content.byteLength, path).toBe(bytes);
+        expect(content.byteLength, path).toBeLessThan(64_000);
         expect(skillBytesChecksum(content.toString('utf8')), path).toBe(
           checksum,
         );
@@ -87,6 +88,22 @@ it('opens every published vocational package with the actual rc.2 personal Skill
   const brandBody = await readOfficialSkillBody(brand!, selected.read);
   for (const { path } of brand!.resources)
     expect(brandBody).toContain(`<skill-resource path="${path}">`);
+  const office = skills.find(({ name }) => name === 'office')!;
+  const officeBody = await readOfficialSkillBody(office, selected.read);
+  expect(officeBody).toContain(
+    'For ordinary Office work, call `present({"files":[{"path":"report.docx"}]})`',
+  );
+  expect(officeBody).toContain(
+    'present({"files":[{"path":"report.docx"},{"path":"references.json"}]})',
+  );
+  expect(officeBody).toContain(
+    'the revised DOCX and its same-directory `manifest.json` with top-level `citations`',
+  );
+  const synthesis = skills.find(({ name }) => name === 'research-synthesis')!;
+  const synthesisBody = await readOfficialSkillBody(synthesis, selected.read);
+  expect(synthesisBody).toContain(
+    'For a formal scholarly literature review, follow the formal research delivery contract in `scientific-analysis` when it is listed',
+  );
 }, 15_000);
 
 it('validates all seven real managed packages and requires their complete tool sets', async () => {
@@ -129,7 +146,7 @@ it('validates all seven real managed packages and requires their complete tool s
   await checkImports({ ...enabled, skills: managed });
 
   const science = managed.find(({ name }) => name === 'scientific-analysis')!;
-  expect(science.version).toBe('1.1.0');
+  expect(science.version).toBe('1.2.0');
   const body = await readOfficialSkillBody(science, enabled.read);
   for (const text of [
     '严禁探测 `/opt/science`',
@@ -141,6 +158,13 @@ it('validates all seven real managed packages and requires their complete tool s
     '不假定有 LibreOffice',
     '只承诺文本型 DOCX',
     '图片路径写入正文也不会嵌图',
+    '日常问答、简短概念查询和普通办公按原需求作答',
+    '交稿前 30 秒物理直觉自检',
+    '10 秒学术摘要',
+    '首版主图批和含引用的 DOCX 报告批各自带 `references.json`',
+    '主件沿用被修订成果的类型',
+    '300 dpi',
+    '8192 px',
     '不追加用户未要求的成果',
     '只交图',
     'https://doi.org/<DOI>',

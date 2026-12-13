@@ -248,8 +248,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-ase-structures",
-      "sourceChecksum": "sha256:0ae86b252ecd7bee8c0e267b7fa944c068aad09e6e11bf90a945e4661b5f7406",
-      "contentChecksum": "sha256:227d290ccfabe7560034ed27fd98e5d765f913339f5b0b807bbda13bc356aa72",
+      "sourceChecksum": "sha256:1f6a44b3ad7dc5cc51efb486011c2b565d83bb4be883fe490144fa64bca668df",
+      "contentChecksum": "sha256:678f3e60f34327c74111201e50a918c51461637ef257f8ed48e233dde5bf279d",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -258,8 +258,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 3046,
-          "checksum": "sha256:8067ac34e6544df73281a9cebe4f437f3447595aaa74bd0e42329ed48627f9d2"
+          "bytes": 6072,
+          "checksum": "sha256:d4c5c718d3825accdff09588a5b59aede96d712ccb7cbd86061822f9c7d692b6"
         },
         {
           "path": "references/upstream.md",
@@ -321,8 +321,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-pymatgen-analysis",
-      "sourceChecksum": "sha256:d60a9d1d76c9fd4a698e9c5e8351eaeb189e2916a8d5f2845652f33853ce265e",
-      "contentChecksum": "sha256:380248bb98dcd6a4cc98c84f3299f9969a419124e77dce3a74ee5b08e9bdee2c",
+      "sourceChecksum": "sha256:531542b0591ecbf53cede8fe9ce7d0c3eb953e0ea58bd67d8a233a7626978336",
+      "contentChecksum": "sha256:637085bf62251f60a2114ac3d7db0209560055446e4be5a3802e440e47c5ef76",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -331,8 +331,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 2800,
-          "checksum": "sha256:5cfcb205a1ae67b634d2dfbf1b6d6dbea809b871f151ea2d2b37cbda3199b664"
+          "bytes": 5826,
+          "checksum": "sha256:c46faf324fca385e10f8cbb54aa5a15f53b240c81030f11d7b565162c7a34572"
         },
         {
           "path": "references/upstream.md",
@@ -394,8 +394,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-qe-dft-convergence",
-      "sourceChecksum": "sha256:36a559214e60ee877185af88406ae231a3831d88fa9126301de021b00b243aba",
-      "contentChecksum": "sha256:4269affa1715db5fa89ee4f554eb5b9343b9788f7193c1846347c5393445376c",
+      "sourceChecksum": "sha256:cd26188bfc54cc55a9879c98eae1a9ee2d8742114172cf09ff6293926cc8b8bd",
+      "contentChecksum": "sha256:2aaeeab3ad712396b6e82cf8882adad3e6d60bc7f1750fc1e5131f0194b373c1",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -404,8 +404,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 2893,
-          "checksum": "sha256:e588d622e390714745a8f5cba3731e2dab4098f9c00529ee836005fad89e7c19"
+          "bytes": 5919,
+          "checksum": "sha256:c9e93fd17a57513935d9f1b58cb760f66c3dfa79f22f772eebcbdef69c9d644d"
         },
         {
           "path": "references/upstream.md",
@@ -467,8 +467,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-lammps-elastic-md",
-      "sourceChecksum": "sha256:00318448963988993f466e815435c9109343fd17d20a007180c2742580ab2f52",
-      "contentChecksum": "sha256:ce6b53e355179294ac9feae2b9782282baae20f1701de226cbcaa74d74dd5eef",
+      "sourceChecksum": "sha256:601bf4b06d1c122dfe67b1d5742640f4ddb6029f51733bd1f02e4dde8aec04d5",
+      "contentChecksum": "sha256:29893a572cefe753643089071fc62586a05b3fbee268a262e148259ae2eeb5ca",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -477,8 +477,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 2780,
-          "checksum": "sha256:ce97186e58f50b62f2ee919f66440f49d28c2b2cc31e721a7a89cd179e5f9503"
+          "bytes": 5806,
+          "checksum": "sha256:7ccd2f0a675fc5afa289c1a578503d8d28ff7c656b94278a0ac6d53ac5444270"
         },
         {
           "path": "references/upstream.md",
@@ -549,8 +549,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-mlip-mace-chgnet",
-      "sourceChecksum": "sha256:e1770e361cec5b1f57d7646df00b2cfe456e6348d94b448d13a44841bd57d739",
-      "contentChecksum": "sha256:b2ccb8e50cf0aa81e9f650dc8b3cecbe848b6ef96ac0a00ceb8d761182a2d2ea",
+      "sourceChecksum": "sha256:012ec75d8f112bdcc07e8bccaa169987d90b76fb5b8b6984bc5c9384b2bb70b8",
+      "contentChecksum": "sha256:e6d26320ba21204a6a3f2aa11ca8969f8bdd673bbef5c678cb0de854dc807f7f",
       "resources": [
         {
           "path": "references/LICENSE.chgnet.txt",
@@ -564,8 +564,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 2872,
-          "checksum": "sha256:4a1b735e7579e13ffa26fbd148475b7c41aa9348d5e37fb6abde6cdb23bd88aa"
+          "bytes": 5898,
+          "checksum": "sha256:50d7d0f5dd81739a5146550026f566fcde17b2da159b71a14c78e10ff4bada32"
         },
         {
           "path": "references/upstream-chgnet.md",
@@ -644,8 +644,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-xrd-phase-rietveld",
-      "sourceChecksum": "sha256:10e1583a4b96454784f0e29c523e6ed9eac1a93bba56afe72beedb91fa2bac1f",
-      "contentChecksum": "sha256:8470de108645a6c4a305ccd3f9e1d88bac6b43343142410ece44f4d7da207e14",
+      "sourceChecksum": "sha256:814b32fdeadec51ab4400a0fcdb9e4f8e3e95311d4d987ecc645c3c580d8a39e",
+      "contentChecksum": "sha256:92361060453bd3cf479f256d24cee677ceb29b969ffb892fd61627d2f0be8bb1",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -654,8 +654,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 2974,
-          "checksum": "sha256:f8a2bd62f51a98d52353d06261b59134d28d8f57d4484448e3e2535ef2036f20"
+          "bytes": 6000,
+          "checksum": "sha256:0a2e85b350a11da0c52457ff9369caf40d7fbbdc243009dc584c39d025e9864a"
         },
         {
           "path": "references/upstream.md",
@@ -725,8 +725,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-pycalphad-phase-diagram",
-      "sourceChecksum": "sha256:8e615d39d13594d098457886ba379eede57111aa677e206d119ee3ef81baa559",
-      "contentChecksum": "sha256:422906ebd622399dded72206d805d3889c211f3df722035768c147ce0db11f23",
+      "sourceChecksum": "sha256:3e3a67cc1a7a2bbcb98c4cdf1d7800b6ef532dc665c1d3c8368b3ac5dcc1b44c",
+      "contentChecksum": "sha256:b9b4e983ad307189a9159b514d379c36e90b1fc8cc19a7442cfba4c1072ecc84",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -735,8 +735,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 2764,
-          "checksum": "sha256:5d48aba9a6ef1cdb35bda2e51db90dfea7d643b658e511de7dd8bca99f80c845"
+          "bytes": 5790,
+          "checksum": "sha256:e2442995fe3623c919c74d1e9050942623b45391823d184e2e628a4c697ba076"
         },
         {
           "path": "references/upstream.md",
@@ -799,8 +799,8 @@
       ],
       "deliverableType": "research-computation-bundle",
       "directory": "skills/industry/materials-phase1/mat-offline-refdb-verify",
-      "sourceChecksum": "sha256:bcb8c3d64227cfd1b75c4dcdd339e77020c987313e7abc4fd10da4a7d9dcd586",
-      "contentChecksum": "sha256:662bc512e2a27810bec67a99f6258b976d6f7a9524437fcbca0c92490469157c",
+      "sourceChecksum": "sha256:15aab0f97917c4d3e1e1cbfd3893a40d0d8369cc93eacc329a409617c863847c",
+      "contentChecksum": "sha256:05619ed38d574d48e9596b372a83044d4ef989186ec1e66b808c5d2b1cbe2e66",
       "resources": [
         {
           "path": "references/LICENSE.axscience.txt",
@@ -814,8 +814,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 2907,
-          "checksum": "sha256:8b6270cce44ef9eadae9d3ee6b4ade1ba9a5a3d430bce41473be4cebeaf29f6d"
+          "bytes": 5933,
+          "checksum": "sha256:8383f743a826c88a87a35ac77686ec1f809d25c896d60237043cf56cfdeccca1"
         },
         {
           "path": "references/upstream-cod.md",
@@ -895,8 +895,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-raman-spectroscopy",
-      "sourceChecksum": "sha256:7a545b7d6c250351980132a72c3b2f2f8ab5b1a077bac58cc571f4566f572c0a",
-      "contentChecksum": "sha256:ea40f1b70c9346b21ab3a1f4cfd5fc91698c815060ee8b78f90285cc8e3287b8",
+      "sourceChecksum": "sha256:a5eaab082d91b0cdb032b288409e7c160c7be06c4ec3df637a21c288817913d9",
+      "contentChecksum": "sha256:67cab9415b566a8db09c8400d1a2ee81cec65d89d3eebeee3342ef92078c2e2e",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -905,8 +905,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 2970,
-          "checksum": "sha256:2906f1e8b1db57d43e53623ae6f9ddbe4c86aa19ed8467e829d70790a44e36c7"
+          "bytes": 5996,
+          "checksum": "sha256:6d985554bd3acb61d766684f92aafa458f41fe16ed247a796022807abc05cf38"
         },
         {
           "path": "references/upstream-raman.md",
@@ -984,8 +984,8 @@
       ],
       "deliverableType": "research-characterization-bundle",
       "directory": "skills/industry/materials-phase1/mat-eis-impedance-fit",
-      "sourceChecksum": "sha256:96d9a1a01f2b916fd14f46690c42b3ff0e5c743b9323fddbb21c0a15076b0290",
-      "contentChecksum": "sha256:66ed7d412809532828bbdcc7208ad58d6e20774afda0fb1846ab7868320de45d",
+      "sourceChecksum": "sha256:7697580cdba3a43ee74feae8d3ff7eee42e2357b7809aa71bff82b95c68fbb14",
+      "contentChecksum": "sha256:9ab97c8eb75fb2b8ae54a9c3ba768c87fc55c62e559958676732cf2c512efd2d",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",
@@ -994,8 +994,8 @@
         },
         {
           "path": "references/delivery-contract.md",
-          "bytes": 3054,
-          "checksum": "sha256:5723cbc9bb2aafd240b10014a345c0a9f01b4fe03a4dea9342d8aae63aa9506d"
+          "bytes": 6080,
+          "checksum": "sha256:e93509148709b86aa81ce1ec9c11fb88b92f80e76d59a89eb1535b0aa4e84afb"
         },
         {
           "path": "references/upstream.md",

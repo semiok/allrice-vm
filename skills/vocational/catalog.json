@@ -22,10 +22,10 @@
       "category": "文档办公",
       "tags": ["Word", "Excel", "PowerPoint", "PDF"],
       "tier": "builtin",
-      "version": "1.7.8",
+      "version": "1.7.9",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:db1da260241578dc590f8cec7f64c3d096976e66a4f85e1382513bf102032754",
-      "contentChecksum": "sha256:b1c094a4884747d2fe8c1f54a34a9821bc03eb9314e97dc78183c251ad0f28ce",
+      "sourceChecksum": "sha256:0534fef5a087b519831f6bd416f190785fcb14eb5475553f9b7054a0b75ab6bf",
+      "contentChecksum": "sha256:964d2eb38c47ef1142b5d6cf331f5aed78c4dded7375774dd887a6273b675579",
       "resources": [
         {
           "path": "references/LICENSE.dsh",
@@ -34,18 +34,18 @@
         },
         {
           "path": "references/docx.md",
-          "bytes": 4286,
-          "checksum": "sha256:6ffd5866a8b025dbb02638be193ac5fe9908148f6c2a557dea74347aad5e0dc2"
+          "bytes": 6185,
+          "checksum": "sha256:b639a10f34f3bd1621fd46a87da4fce3c28cd7c179c66d293a981c884cf5cdb9"
         },
         {
           "path": "references/pptx.md",
-          "bytes": 5249,
-          "checksum": "sha256:56c3eb3a6e1a8d9abebd245f6d117c2c7614b9cb87fb73d22939116d8288ceb3"
+          "bytes": 5488,
+          "checksum": "sha256:b413e1cde673c18817b86de8ed5bcfe16f8654338247d04ee1b920f94b58a64e"
         },
         {
           "path": "references/xlsx.md",
-          "bytes": 5411,
-          "checksum": "sha256:b8394b54de0d14c90e6377351c7cf871753cede404528c031abf8b056f96880a"
+          "bytes": 5817,
+          "checksum": "sha256:b066996b7c2f3a87e236c7e98564eeae13f67b359e4df4779d3b4881b589ee05"
         },
         {
           "path": "scripts/check_office.py",
@@ -76,10 +76,10 @@
       "category": "研究与证据",
       "tags": ["网页", "出处", "事实核对"],
       "tier": "builtin",
-      "version": "1.1.3",
+      "version": "1.1.4",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:9c8cdd1c928c16d8dca0134e22baf9522848950a358675abbeb4a6603e2122de",
-      "contentChecksum": "sha256:34da07df0f8923219ca42ad1bc7a15d99a22fa0c2797952c91df897b208556bd",
+      "sourceChecksum": "sha256:818ecee9aa321b41cdc61a3a1c277d5b746acdaa3e9e5cf2f764d090329622f1",
+      "contentChecksum": "sha256:72e1f6ec5f11e6729a2c18fa989ae84d1579e3f659d38ab9c28ce7987245179d",
       "resources": [],
       "directory": "skills/vocational/web-research"
     },
@@ -171,10 +171,10 @@
       "category": "研究与证据",
       "tags": ["对照", "来源", "研究报告"],
       "tier": "preinstalled",
-      "version": "1.2.1",
+      "version": "1.2.2",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:76896bd2ffc3eb12d98b3847c115a34585edbd960a55bf61e401aa3352eeaf04",
-      "contentChecksum": "sha256:3a4bd15fe737df0c68f21c4fba646aa6c43c7c22173a5daced8659b8f25006f6",
+      "sourceChecksum": "sha256:43a02eda61eb1c39513400d226988320c97d0c9823aa1cc3e735a064381d5cd3",
+      "contentChecksum": "sha256:dcf52e2af2f556d0de2299943a43307a7e5d788509839591f3fb1b0d617b9a2e",
       "resources": [],
       "directory": "skills/vocational/research-synthesis"
     },

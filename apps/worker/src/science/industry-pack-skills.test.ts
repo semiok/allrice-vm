@@ -110,6 +110,8 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
         'work/sub_<task>/',
         '亲自读盘',
         'Pillow 局部裁剪',
+        '交稿前 30 秒物理直觉自检',
+        '10 秒学术摘要',
         'sources.md',
         'https://doi.org/<DOI>',
         'replacesFeedbackIds',
@@ -138,6 +140,15 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
       expect(skill.content).toContain(
         '<skill-resource path="references/delivery-contract.md">',
       );
+      for (const instruction of [
+        '日常问答、概念查询、普通办公及用户限定的单件任务按原范围完成',
+        '原生 `present` 的独立矢量副件用 PDF',
+        '300 dpi，单边不超过 8192 px',
+        '首版主图批和含引用的 DOCX 报告批各自带 `references.json`',
+        '同目录修订主件与 `manifest.json`，不加第三件',
+        '主件沿用被修订成果的类型',
+      ])
+        expect(skill.content, skill.name).toContain(instruction);
       expect(skill.content).toContain(
         '<skill-resource path="scripts/benchmark.py">',
       );

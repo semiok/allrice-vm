@@ -5,7 +5,7 @@ description: Read, create, and modify Excel workbooks (.xlsx), including cell va
 
 # Excel workbooks
 
-Follow an explicit user or applicable AGENTS.md requirement for an environment or library. Otherwise call `load_workspace_dependencies` and run its Python executable with bundled `openpyxl` and `pandas`. Do not install packages or search for a system Python for the default workflow. If the tool is unavailable, use an already configured environment and report a missing dependency only when it prevents the requested operation.
+Follow the environment selected in the parent Office skill. For Bash, check the chosen interpreter and `openpyxl` in one capability probe. Include `pandas` in that probe only when needed.
 
 Keep scripts, working files, and outputs in the task workspace. The runtime and skill directory are shared read-only resources. Save to a new workbook unless the user requests an in-place edit.
 
@@ -15,27 +15,35 @@ Use `openpyxl` for existing XLSX workbooks and targeted cell or style changes. L
 
 Use pandas for data analysis and transformations. A DataFrame is not the workbook: exporting it over an existing file can lose sheets, formulas, charts, and formatting. Write analysis results back to the intended ranges with openpyxl. `XlsxWriter` can create new workbooks, but cannot read or modify existing ones.
 
-For a new workbook, the selected Python environment can write editable values, styles, and formulas directly:
+For a new workbook, write editable values, styles, and formulas directly. Prefer `Noto Sans CJK SC` for Chinese sheet content when confirmed available, or use the available open-source CJK family. Preserve fonts outside the requested edits.
 
 ```python
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
 
 workbook = Workbook()
 sheet = workbook.active
-sheet.title = "Revenue"
-for row in [("Quarter", "Revenue"), ("Q1", 12), ("Q2", 18), ("Total", "=SUM(B2:B3)")]:
+sheet.title = "营收"
+for row in [("季度", "营收"), ("Q1", 12), ("Q2", 18), ("合计", "=SUM(B2:B3)")]:
     sheet.append(row)
-for cell in sheet[1]:
-    cell.font = Font(bold=True)
+family = "Noto Sans CJK SC"  # Use the family confirmed by the environment check.
+for row in sheet.iter_rows():
+    for cell in row:
+        cell.font = Font(name=family, bold=cell.row == 1)
 sheet.column_dimensions["A"].width = 18
 sheet.column_dimensions["B"].width = 18
 workbook.save("report.xlsx")
+
+saved = load_workbook("report.xlsx", data_only=False)
+revenue = saved["营收"]
+assert revenue["B4"].data_type == "f" and revenue["B4"].value == "=SUM(B2:B3)"
+assert sum(revenue[key].value for key in ("B2", "B3")) == 30
+saved.close()
 ```
 
 Preserve numbers, dates, booleans, and identifiers as the intended cell types; formatting is not a type conversion. For modifications, load the existing file with `openpyxl.load_workbook("input.xlsx", data_only=False)`, change the requested ranges, and save a separate result. Avoid a DataFrame round trip when workbook features must survive.
 
-Writing a formula does not calculate its result. openpyxl and XlsxWriter do not evaluate Excel formulas; `data_only=True` returns stored cached values that may be absent or stale. Verify formulas and inputs separately, and state when current results require recalculation in a spreadsheet application. Do not replace requested formulas with constants or report cached values as newly calculated results.
+Reopen with `data_only=False` and verify that requested formulas are stored as formulas and reference the right cells. Independently compute representative totals from the input data. Use an available authorized spreadsheet engine when a recalculated result is required, then reopen with `data_only=True` and compare recalculated values against the independent checks. Without such an engine, state that the formulas and inputs were verified and workbook recalculation is pending. Preserve the real formulas in the delivered workbook.
 
 Do not rename `.xls`, `.xlsb`, encrypted files, or macro-enabled files to `.xlsx`. They need an appropriate supported operation. `keep_vba=True` can preserve VBA package content in an XLSM workflow, but does not execute or edit macros and does not guarantee every advanced workbook feature survives. Preserve the original and verify such requirements explicitly.
 

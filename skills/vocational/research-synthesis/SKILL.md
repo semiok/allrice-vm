@@ -7,7 +7,7 @@ description: 比较多个来源、核验争议信息，或综合网页与公众�
 
 Coordinate approved public research capabilities to answer questions that need more than one source or channel.
 
-AllRice 配置。先综合用户给的资料。只在有明确证据缺口且会话已获授权时，按需使用公开网页调研或公众号调研。不依赖两种能力同时开启。
+AllRice 配置。先综合用户给的资料。只在有明确证据缺口且会话已获授权时，优先使用当前会话可用的公开搜索、网页读取或公众号调研能力。需要网页调研指引时，仅在本会话可调用的技能目录明确列出 `web-research` 时才加载。向子智能体派活时，以子会话自身的技能目录和工具为准；缺少检索能力时，由有权限的主会话提供已获取的来源。
 
 ## Workflow
 
@@ -16,7 +16,7 @@ AllRice 配置。先综合用户给的资料。只在有明确证据缺口且会
 - A blocked address, denied access or authentication error does not call for browser research or repeated reads. Report the unavailable source; search for accessible evidence only when it can still satisfy the request, explicitly distinguishing substitutes and search results from the unread source.
 - Use multiple channels only when they contribute relevant evidence. Comparing several web sources does not require a WeChat search, and a WeChat comparison does not require a general web search by default.
 - Compare publication date, event date, primary evidence, and source independence. Reposts of the same original claim are not independent corroboration. Explain material conflicts and unresolved gaps.
-- Stop when the requested comparison or verification is supported. Produce a concise synthesis with Markdown links next to the claims they support; do not create a file unless requested.
+- Stop when the requested comparison or verification is supported. For a formal scholarly literature review, follow the formal research delivery contract in `scientific-analysis` when it is listed in the current session's callable skill catalog. Otherwise use the supported deliverables requested by the user and report any capability limits. For ordinary source comparisons and fact checks, give a concise Markdown synthesis with claim-level links and create files only when requested.
 
 ## Rules
 
