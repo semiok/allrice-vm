@@ -1710,7 +1710,7 @@ suite(
               signal(),
             );
           });
-          return { draftId, callId };
+          return { draftId, callId, name, version };
         }
         const require = createRequire(import.meta.url);
         function headers(account: Account) {
@@ -1793,21 +1793,26 @@ suite(
           draftUrl(owner, thread.id, draftId, host.origin);
         async function apply(
           page: Page,
-          draftId: string,
+          draft: Awaited<ReturnType<typeof stage>>,
           action: string,
           label: string,
         ) {
+          const card = page.getByRole('region', { name: '技能预览' }).filter({
+            has: page.getByText(`@${draft.name} · ${draft.version}`, {
+              exact: true,
+            }),
+          });
           const [response] = await Promise.all([
             page.waitForResponse(
               (item) =>
-                item.url() === browserUrl(draftId) &&
+                item.url() === browserUrl(draft.draftId) &&
                 item.request().method() === 'POST',
               { timeout: 10_000 },
             ),
-            page.getByRole('button', { name: action, exact: true }).click(),
+            card.getByRole('button', { name: action, exact: true }).click(),
           ]);
           expect(response.status()).toBe(200);
-          await page.getByText(label, { exact: true }).waitFor();
+          await card.getByText(label, { exact: true }).waitFor();
           return EmployeeAuthoredSkillConfirmResultSchema.parse(
             await response.json(),
           ).skill;
@@ -2032,7 +2037,7 @@ suite(
           );
           const installed = await apply(
             original,
-            install.draftId,
+            install,
             '确认安装',
             '已安装',
           );
@@ -2046,12 +2051,7 @@ suite(
             ['update', 'authored-history', '1.1.0'],
             '请升级技能并增加异常检查。',
           );
-          const upgraded = await apply(
-            original,
-            upgrade.draftId,
-            '确认升级',
-            '已升级',
-          );
+          const upgraded = await apply(original, upgrade, '确认升级', '已升级');
           expect(upgraded.id).toBe(installed.id);
           expect(upgraded.version).toBe(2);
           let previewReads = 0;
@@ -2323,7 +2323,7 @@ suite(
               await release[index]!.promise;
               return put(...args);
             });
-          const first = apply(history, pending.draftId, '确认安装', '已安装');
+          const first = apply(history, pending, '确认安装', '已安装');
           let second: ReturnType<typeof confirm> | undefined;
           try {
             await Promise.race([
