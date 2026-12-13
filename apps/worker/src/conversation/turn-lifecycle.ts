@@ -85,6 +85,7 @@ export async function pollEmployeeConversationSteers(input: {
   polling: () => boolean;
   pollNativeControl?: () => Promise<boolean>;
   drain?: boolean;
+  pendingSteers?: Map<string, EventTarget>;
 }) {
   const deadline = Date.now() + 3_000;
   while (
@@ -116,6 +117,12 @@ export async function pollEmployeeConversationSteers(input: {
       });
       continue;
     }
+    // Keep the same wait across a pending ACK and the subsequent claim.
+    const pending = input.pendingSteers;
+    const id = command.clientUserMessageId;
+    if (command.inputKind === 'steer_current' && pending && !pending.has(id))
+      pending.set(id, new EventTarget());
+    let deferred = false;
     try {
       const proof = await input.adapter.steer({
         threadId: input.threadId,
@@ -132,12 +139,14 @@ export async function pollEmployeeConversationSteers(input: {
             workerId: input.ownership.workerId,
             errorCode: 'INPUT_OUTCOME_UNKNOWN',
           });
-        else
+        else {
+          deferred = true;
           await deferConversationSteer({
             commandId: command.id,
             workerId: input.ownership.workerId,
             ...(proof ? { proof } : {}),
           });
+        }
         continue;
       }
       await consumeConversationSteer({
@@ -152,6 +161,7 @@ export async function pollEmployeeConversationSteers(input: {
           error instanceof Error ? error.message : '',
         )
       ) {
+        deferred = true;
         await deferConversationSteer({
           commandId: command.id,
           workerId: input.ownership.workerId,
@@ -169,6 +179,11 @@ export async function pollEmployeeConversationSteers(input: {
         turnId: input.turnId,
         message: error instanceof Error ? error.message : 'unknown error',
       });
+    } finally {
+      if (!deferred) {
+        pending?.get(id)?.dispatchEvent(new Event('settled'));
+        pending?.delete(id);
+      }
     }
   }
 }

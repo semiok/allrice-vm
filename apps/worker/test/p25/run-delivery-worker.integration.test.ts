@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderMemoryDetailV2 } from '@allrice/contracts';
 import { readRetiredExecutionHistory } from './retired-execution-history.fixture.ts';
 import { freezeEmployeeRunExecutionBinding } from '../../../../packages/database/src/conversation/current-execution-binding.ts';
+import * as ConversationInput from '../../../../packages/database/src/conversation/conversation-input.ts';
 import * as DatabaseClient from '../../../../packages/database/src/core/client.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -3323,6 +3324,151 @@ suite('MET-210 root Run delivery through real admission and Worker', () => {
           await f.db`select id from allrice_memories where workspace_id=${f.identity.workspace}`,
         ).toHaveLength(0);
       } finally {
+        await task.isolation.cleanup();
+      }
+    },
+    45000,
+  );
+
+  it.each([false, true])(
+    'V3 joins the pending steering correction before its Broker write (cancel=%s)',
+    async (cancel) => {
+      const first = gate(),
+        pending = gate(),
+        writing = gate(),
+        release = gate();
+      const inputId = randomUUID(),
+        correction = '更正一下，周报按地区分组。';
+      const f = await setup(
+        async (request, count) => {
+          if (count === 1) {
+            first.release();
+            await pending.promise;
+            return {
+              nativeTool: {
+                name: 'workspace_memory_read',
+                arguments: { number: 1 },
+              },
+            };
+          }
+          if (count === 2) {
+            expect(JSON.stringify(request.messages)).toContain(correction);
+            return {
+              nativeTool: {
+                name: 'workspace_memory_remember',
+                arguments: {
+                  action: 'update',
+                  number: 1,
+                  summary: '周报按地区分组',
+                  details: null,
+                  memoryClass: 'user_preference',
+                },
+              },
+            };
+          }
+          return { text: '已处理。' };
+        },
+        false,
+        false,
+        ['workspace.memory.read', 'workspace.memory.remember'],
+      );
+      const memory = await createPersonalEmployeeMemory(f.context, {
+        workspaceId: f.identity.workspace,
+        instanceId: f.identity.assignment,
+        idempotencyKey: randomUUID(),
+        summary: '周报按产品分组',
+        details: '独立列出各产品的进展。',
+      });
+      await f.db`update allrice_memories set trust_level='derived',metadata='{"memoryWriteVersion":3}',last_verified_at=null where id=${memory.id}`;
+      const task = await prepare(f, '先看一下周报分组偏好。', true);
+      const defer = ConversationInput.deferConversationSteer;
+      vi.spyOn(ConversationInput, 'deferConversationSteer').mockImplementation(
+        async (command) => {
+          await defer(command);
+          pending.release();
+          await release.promise;
+        },
+      );
+      let write: Promise<unknown> | undefined;
+      const execute = adapter!.execute.bind(adapter);
+      vi.spyOn(adapter!, 'execute').mockImplementation((input) =>
+        execute({
+          ...input,
+          onToolCall: (call, options) => {
+            const result = input.onToolCall!(call, options);
+            if (call.name === 'workspace.memory.remember') {
+              write = result;
+              writing.release();
+            }
+            return result;
+          },
+        }),
+      );
+      const broker = vi.spyOn(ToolBroker, 'executeRiceTool');
+      const running = task.run();
+      try {
+        await Promise.race([first.promise, running]);
+        const [rt] =
+          await f.db`select thread_generation,active_turn_id from allrice_conversation_runtimes where session_id=${f.chat.id}`;
+        await sendChatMessage(f.context, f.identity.workspace, f.chat.id, {
+          text: correction,
+          clientMessageId: inputId,
+          deliveryMode: 'steer',
+          expectedTurnId: rt!.active_turn_id,
+          expectedGeneration: rt!.thread_generation,
+        });
+        await Promise.race([writing.promise, running]);
+        const command = async () =>
+          (
+            await f.db`select state,native_proof from allrice_conversation_commands where client_user_message_id=${inputId}`
+          )[0];
+        expect(await command()).toMatchObject({
+          state: 'pending',
+          native_proof: { status: 'pending', inputId },
+        });
+        expect(
+          broker.mock.calls.some(
+            ([i]) => i.call.name === 'workspace.memory.remember',
+          ),
+        ).toBe(false);
+        if (cancel) {
+          task.controller.abort();
+          await expect(write).rejects.toMatchObject({ name: 'AbortError' });
+          expect(
+            await f.db`select id from allrice_memories where id=${memory.id} and archived_at is null`,
+          ).toHaveLength(1);
+          return;
+        }
+        release.release();
+        await running;
+        const index = broker.mock.calls.findIndex(
+          ([i]) => i.call.name === 'workspace.memory.remember',
+        );
+        expect(index).toBeGreaterThanOrEqual(0);
+        const call = broker.mock.calls[index]![0].call;
+        expect(call.memoryAdoption?.inputId).toBe(inputId);
+        expect(await command()).toMatchObject({
+          state: 'consumed',
+          native_proof: {
+            ...call.memoryAdoption,
+            status: 'adopted',
+            checkpoint: 'step_user_message',
+          },
+        });
+        const receipt = JSON.parse(
+          (await broker.mock.results[index]!.value).modelContent,
+        );
+        expect(receipt.status).toBe('applied');
+        expect(
+          await f.db`select o.operation_key,m.summary from allrice_employee_memory_operations o join allrice_memories m on m.id=o.memory_id join allrice_messages s on s.id=m.source_id where s.client_message_id=${inputId}`,
+        ).toEqual([
+          { operation_key: receipt.operationKey, summary: '周报按地区分组' },
+        ]);
+      } finally {
+        pending.release();
+        release.release();
+        task.controller.abort();
+        await running.catch(() => undefined);
         await task.isolation.cleanup();
       }
     },
