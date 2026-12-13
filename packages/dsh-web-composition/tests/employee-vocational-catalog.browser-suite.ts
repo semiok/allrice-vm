@@ -2504,7 +2504,7 @@ export function registerVocationalCatalogTests() {
                     memoryTierMiB: release.defaultMemoryTierMiB,
                     volumes: [...volumes],
                     revision: 1,
-                    volumeHealth: 'mounted',
+                    volumeHealth: 'pending_host_probe',
                     canManage: false,
                     employees: [
                       {
@@ -2594,9 +2594,9 @@ export function registerVocationalCatalogTests() {
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
           for (const [title, task] of [
-            ['pymatgen + ASE 2026.10.24 / 3.30.0', /^请用 pymatgen/],
-            ['SSSP 赝势与材料基础参考集', /^请从 SSSP 参考集中/],
-            ['MatterSim-v1 1M 1.2.2', /^请用 MatterSim/],
+            ['pymatgen + ASE 2026.10.24 / 3.30.0', '请用 pymatgen'],
+            ['SSSP 赝势与材料基础参考集', '请从 SSSP 参考集中'],
+            ['MatterSim-v1 1M 1.2.2', '请用 MatterSim'],
           ] as const) {
             if (title !== 'pymatgen + ASE 2026.10.24 / 3.30.0')
               await clearDraft();
@@ -2608,6 +2608,11 @@ export function registerVocationalCatalogTests() {
             const example = surface.getByRole('button', { name: task });
             expect(await quote.isEnabled()).toBe(true);
             expect(await example.isEnabled()).toBe(true);
+            await surface
+              .getByText(
+                '所需资源会在员工环境启动时验封。草稿会先核对挂载和版本。',
+              )
+              .waitFor();
             if (title.startsWith('pymatgen')) {
               await quote.click();
               await surface
@@ -2635,11 +2640,12 @@ export function registerVocationalCatalogTests() {
               await quote.click();
               await expect
                 .poll(() => draft.innerText())
-                .toMatch(/^请参考 MatterSim/);
+                .toContain('请参考 MatterSim');
             } else {
               await example.click();
-              await expect.poll(() => draft.innerText()).toMatch(task);
+              await expect.poll(() => draft.innerText()).toContain(task);
             }
+            expect(await draft.innerText()).toMatch(/^请先核对所需的只读资源/);
           }
           const drafts: string[] = [];
           const mentions: string[] = [];

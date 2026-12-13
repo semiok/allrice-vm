@@ -12,7 +12,12 @@ import type {
 import css from './employee-turn-continuation.module.css';
 
 const tail = 'conversation.chat.turnTail';
-const continuableErrors = new Set(['PI_AI_ERROR', 'SERVER', 'TRANSPORT']);
+const continuableErrors = new Set([
+  'PI_AI_ERROR',
+  'SERVER',
+  'TRANSPORT',
+  'TIMEOUT',
+]);
 const continuationDraft =
   '请接着处理上一轮中断的任务。先核对已有进度、结果和执行回执，从尚未完成的步骤继续。已完成的操作无需重复。如果有操作结果无法确认，请先告诉我需要核对什么。';
 
@@ -50,22 +55,30 @@ export function bindEmployeeTurnContinuation(
       const { sessionId, turn, useAccess, useSession, useChat } = slot;
       const read = useSyncExternalStore(subscribe, () => idleRead);
       const view = read?.view;
+      const authority = native.get?.('allriceWorkbenchQueries')?.document;
+      const isDenied = () => !!view && !!authority?.isDenied(view.root.target);
+      const denied = useSyncExternalStore(
+        authority?.subscribeAccess ?? selection.subscribe,
+        isDenied,
+      );
       const [observedAt] = useState(() => performance.now());
       const idle = useSession(sessionIdle);
       const latest = useChat((chat) => chat.timeline.turnOrder.at(-1));
       const canPrompt = useAccess('session/prompt');
       const [notice, setNotice] = useState('');
       useEffect(() => {
-        if (idle && canPrompt && latest === turn.turn) refreshQueue(sessionId);
-      }, [idle, canPrompt, latest, sessionId, turn.turn]);
+        if (!denied && idle && canPrompt && latest === turn.turn)
+          refreshQueue(sessionId);
+      }, [denied, idle, canPrompt, latest, sessionId, turn.turn]);
       const current = () =>
         view &&
         idleRead === read &&
         read.startedAt > observedAt &&
+        !isDenied() &&
         selection.getSnapshot() === view &&
         !view.signal.aborted &&
         view.root.target.nativeSessionId === sessionId;
-      if (!idle || latest !== turn.turn || !canPrompt || !current())
+      if (denied || !idle || latest !== turn.turn || !canPrompt || !current())
         return null;
 
       function stageDraft() {

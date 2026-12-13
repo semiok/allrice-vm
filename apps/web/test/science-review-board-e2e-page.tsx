@@ -315,15 +315,17 @@ function bindPackPane(actions: false | 'pending' | 'formal' = false) {
     return function PackActions() {
       const [address, setAddress] = useState('');
       const [showFile, setShowFile] = useState(false);
+      const [tabInstance, setTabInstance] = useState(0);
       openResource = setAddress;
       const tabProps = {
         sessionId,
         useTabInfo: () => ({
           tab: {
             visible: Boolean(address),
+            id: `science-pane-tab-${tabInstance}`,
             contentId: address,
             signal,
-            navigation: { revision: address },
+            navigation: { revision: 1 },
             actions: { openResource },
           },
         }),
@@ -334,6 +336,7 @@ function bindPackPane(actions: false | 'pending' | 'formal' = false) {
             onClick={() => {
               setShowFile(!showFile);
               setAddress('');
+              setTabInstance((id) => id + 1);
             }}
           >
             切换交付卡片

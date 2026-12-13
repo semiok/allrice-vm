@@ -609,11 +609,23 @@ suite('A4 single-transaction queued prompt editing (editQueued)', () => {
     ).rejects.toMatchObject({ code: 'authorization_denied' });
     await owner.db`update allrice_sessions set revoked_at=null where id=${owner.loginSessionId}`;
 
+    // Losing the employee removes visible tasks without creating an idle proof.
+    await owner.db`update allrice_employee_assignments set active=false
+      where id=(select assignment_id from allrice_employee_instances where id=${owner.instance.id})`;
+    await expect(
+      owner.queue.read(owner.context, undefined, binding.threadId),
+    ).resolves.toMatchObject({ tasks: [], continuationIdle: false });
+    await owner.db`update allrice_employee_assignments set active=true
+      where id=(select assignment_id from allrice_employee_instances where id=${owner.instance.id})`;
+
     // Archived thread gets not_found.
     await owner.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${binding.threadId}`;
     await expect(
       owner.queue.editQueued(owner.context, task.id, '归档后修改'),
     ).rejects.toMatchObject({ code: 'not_found' });
+    await expect(
+      owner.queue.read(owner.context, undefined, binding.threadId),
+    ).resolves.toMatchObject({ tasks: [], continuationIdle: false });
 
     const [untouched] = await owner.db<{ input: unknown }[]>`
       select input from allrice_d_entry_task_queue where id=${task.id}`;

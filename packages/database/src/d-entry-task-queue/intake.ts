@@ -31,7 +31,7 @@ import {
   lockQuota,
   lockTransitionRow,
   sqlState,
-  authorizedQueueRow,
+  authorizedQueueThread,
   visible,
   writeTransitionRow,
 } from './sql.ts';
@@ -954,12 +954,14 @@ export function createIntakeMethods(
         if (thread && cursor === undefined) {
           continuationIdle = false;
           if (tasks.length === 0) {
-            const [unsettled] = await tx`
-              select 1 from allrice_d_entry_task_queue q
-              where q.thread_id=${thread} and ${authorizedQueueRow(tx, context)}
-                and q.state in ${tx(['queued', ...active])}
-              limit 1`;
-            continuationIdle = !unsettled;
+            const [settlement] = await tx<{ idle: boolean }[]>`
+              select ${authorizedQueueThread(tx, context, thread)} and not exists (
+                select 1 from allrice_d_entry_task_queue q
+                where q.thread_id=${thread} and q.person_id=${context.actor.id}
+                  and q.organization_id=${context.organizationId}
+                  and q.state in ${tx(['queued', ...active])}
+              ) as idle`;
+            continuationIdle = settlement?.idle === true;
           }
         }
         const page = tasks.slice(0, 100);

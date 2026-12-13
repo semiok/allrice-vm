@@ -115,31 +115,38 @@ export function visible(
   lockSession = false,
 ) {
   return tx`q.source<>'goal' and not (q.input ? 'brandMediaAi')
-    and ${authorizedQueueRow(tx, context, lockSession)}`;
+    and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+    and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})
+    and ${authorizedQueueThread(tx, context, undefined, lockSession)}`;
 }
 
-export function authorizedQueueRow(
+export function authorizedQueueThread(
   tx: TransactionSql,
   context: Pick<RequestContext, 'actor' | 'organizationId' | 'workspaceId'>,
+  threadId?: string,
   lockSession = false,
 ) {
-  return tx`q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
-    and (${context.workspaceId}::uuid is null or q.workspace_id=${context.workspaceId})
-    and exists (select 1 from allrice_memberships m
-      where m.user_id=q.person_id and m.organization_id=q.organization_id and m.active
-        and (m.workspace_id is null or m.workspace_id=q.workspace_id))
-    and exists (select 1 from allrice_workspaces w
+  return tx`exists (select 1 from allrice_workspaces w
       join allrice_employee_instances e on e.workspace_id=w.id and e.organization_id=w.organization_id
       join allrice_employee_assignments a on a.id=e.assignment_id and a.active
       join allrice_employees employee on employee.id=a.employee_id and employee.status='active'
       join allrice_chat_sessions s on s.employee_instance_id=e.id and s.workspace_id=w.id
-      where w.id=q.workspace_id and w.organization_id=q.organization_id and w.archived_at is null
-        and e.id=q.employee_instance_id and e.owner_id=q.person_id and e.archived_at is null
+      where w.organization_id=${context.organizationId} and w.archived_at is null
+        and (${context.workspaceId}::uuid is null or w.id=${context.workspaceId})
+        and e.owner_id=${context.actor.id} and e.archived_at is null
+        and exists(select 1 from allrice_memberships m
+          where m.user_id=e.owner_id and m.organization_id=w.organization_id and m.active
+            and (m.workspace_id is null or m.workspace_id=w.id))
         and not exists(select 1 from allrice_platform_employee_tenant_assignments withdrawn
           where withdrawn.organization_id=a.organization_id and withdrawn.workspace_id=a.workspace_id
             and withdrawn.tenant_employee_id=a.employee_id and not withdrawn.active)
-        and s.id=q.thread_id and s.organization_id=q.organization_id and s.owner_id=q.person_id
+        and s.organization_id=w.organization_id and s.owner_id=e.owner_id
         and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+        ${
+          threadId
+            ? tx`and s.id=${threadId}`
+            : tx`and s.id=q.thread_id and w.id=q.workspace_id and e.id=q.employee_instance_id`
+        }
       ${lockSession ? tx`for share of s,e,a,employee` : tx``})`;
 }
 

@@ -747,6 +747,18 @@ export function createScienceReviewBoardCache() {
   return {
     switchScope,
     invalidate,
+    evictDeniedFile(scope: ScienceReviewBoardScope) {
+      const key = scienceReviewBoardScopeKey(scope);
+      if (key === currentScope)
+        withdraw(
+          key,
+          new ScienceReviewBoardClientError(
+            403,
+            'item',
+            '有科研文件已不可访问。请刷新科研评审板。',
+          ),
+        );
+    },
     subscribeAccessLoss(listener: AccessLossListener) {
       accessListeners.add(listener);
       return () => {

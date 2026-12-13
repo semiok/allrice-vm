@@ -833,9 +833,63 @@ function usePlotDrag(input: {
   };
 }
 
+type ScienceRasterSource = {
+  cache: ScienceReviewBoardCache;
+  scope: ScienceReviewBoardScope;
+  url: string;
+};
+
+function ScienceRasterImage({
+  cache,
+  scope,
+  url,
+  title,
+  onSize,
+}: ScienceRasterSource & {
+  title: string;
+  onSize?: (aspectRatio: number) => void;
+}) {
+  const [blobUrl, setBlobUrl] = useState<string | null>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    const pending = cache.readRaster(scope, url, controller.signal);
+    const authority = cache.getScopeSignal();
+    void pending
+      .then((blob) => {
+        if (controller.signal.aborted || authority.aborted) return;
+        objectUrl = URL.createObjectURL(blob);
+        setBlobUrl(objectUrl);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setBlobUrl(null);
+      });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [cache, scope, url]);
+  if (!blobUrl)
+    return blobUrl === null ? (
+      <p role="status" className={css.emptyBody}>
+        此静态图当前无法预览。
+      </p>
+    ) : null;
+  return (
+    <img
+      src={blobUrl}
+      alt={`${title} 高分辨率静态渲染图`}
+      className={css.rasterImg}
+      onLoad={({ currentTarget: image }) =>
+        onSize?.(image.naturalHeight / image.naturalWidth)
+      }
+    />
+  );
+}
+
 function ScienceRasterPlot({
   version,
-  url,
+  source,
   drawTool,
   canDraw,
   selectedAnnotationId,
@@ -843,7 +897,7 @@ function ScienceRasterPlot({
   onDraftAnchor,
 }: {
   version: ScienceBundleVersionClient;
-  url: string;
+  source: ScienceRasterSource;
   drawTool: DrawTool;
   canDraw: boolean;
   selectedAnnotationId: string | null;
@@ -866,14 +920,10 @@ function ScienceRasterPlot({
   });
   return (
     <div className={css.rasterFrame}>
-      <img
-        src={url}
-        alt={`${version.title} 高分辨率静态渲染图`}
-        referrerPolicy="no-referrer"
-        className={css.rasterImg}
-        onLoad={({ currentTarget: image }) =>
-          setImageRatio(image.naturalHeight / image.naturalWidth)
-        }
+      <ScienceRasterImage
+        {...source}
+        title={version.title}
+        onSize={setImageRatio}
       />
       {height > 0 && (
         <svg
@@ -2446,6 +2496,7 @@ export interface ScienceReviewBoardViewProps {
   initialVersionId?: string;
   initialRequestId?: string;
   navigationRevision?: number;
+  deliveryTabId?: string;
   rasterUrlResolver?: (
     version: ScienceBundleVersionClient,
   ) => string | undefined;
@@ -2539,6 +2590,7 @@ export function ScienceReviewBoardView(props: ScienceReviewBoardViewProps) {
         props.initialSeriesId,
         props.initialVersionId,
         props.navigationRevision,
+        props.deliveryTabId,
       ])}
       {...props}
     />
@@ -2553,6 +2605,7 @@ function ScienceReviewBoardContent({
   initialVersionId,
   initialRequestId,
   navigationRevision,
+  deliveryTabId,
   rasterUrlResolver,
   onInsertDraft,
   onAccessLost,
@@ -2564,6 +2617,7 @@ function ScienceReviewBoardContent({
     initialSeriesId,
     initialVersionId,
     navigationRevision,
+    deliveryTabId,
   ]);
   const cached = cache.peekBoardView(scopeKey, viewKey);
   const [warm] = useState(Boolean(cached));
@@ -2709,10 +2763,11 @@ function ScienceReviewBoardContent({
     if (revoked.current) return;
     if (err instanceof DOMException && err.name === 'AbortError') return;
     if (err instanceof ScienceReviewBoardClientError) {
+      const itemRevoked = err.accessLoss === 'item';
       const scopeRevoked =
-        err.status === 401 || err.status === 403 || err.accessLoss !== null;
-      if (scopeRevoked) {
-        revoked.current = true;
+        !itemRevoked &&
+        (err.status === 401 || err.status === 403 || err.accessLoss !== null);
+      if (scopeRevoked || itemRevoked || err.status === 404) {
         setLoadingList(false);
         setListData(null);
         setBundles([]);
@@ -2724,31 +2779,19 @@ function ScienceReviewBoardContent({
         setSelectedSeriesId(null);
         setSeriesData(null);
         setComposerDraft(null);
+      }
+      if (scopeRevoked) {
+        revoked.current = true;
         setUnavailablePreviews(new Set());
         onAccessLostRef.current?.(
           err.accessLoss ?? (err.status === 401 ? 'login' : 'employee'),
         );
-      } else if (err.status === 404) {
-        // The cache evicted this scope. Clear its projected lists and preview.
-        setListData(null);
-        setBundles([]);
-        setDraftReceipts([]);
-        setHistory(null);
-        setWarnCursor(null);
-        setNextCursor(null);
-        setSelectedDraftReceiptId(null);
-        setSelectedSeriesId(null);
-        setSeriesData(null);
-        setComposerDraft(null);
-        if (previewKey) {
-          // Reload the authorized list without retrying the unreadable digest.
-          setUnavailablePreviews((previous) =>
-            new Set(previous).add(previewKey),
-          );
-          setLoadingList(true);
-          setReloadNonce((n) => n + 1);
-          return;
-        }
+      } else if (err.status === 404 && previewKey) {
+        // Reload the authorized list without retrying the unreadable digest.
+        setUnavailablePreviews((previous) => new Set(previous).add(previewKey));
+        setLoadingList(true);
+        setReloadNonce((n) => n + 1);
+        return;
       }
       setBoardError(err.message);
       return;
@@ -3014,36 +3057,6 @@ function ScienceReviewBoardContent({
     rasterOnly ||
     Boolean(safeRasterUrl && rasterVersionId === activeVersion?.versionId);
   const canDrawOnCanvas = !showRaster || (rasterOnly && Boolean(safeRasterUrl));
-  const requestedRaster = showRaster ? safeRasterUrl : undefined;
-  const [raster, setRaster] = useState<{
-    request: string;
-    url: string | null;
-  }>();
-  useEffect(() => {
-    if (!requestedRaster || revoked.current) return;
-    const controller = new AbortController();
-    let url: string | undefined;
-    void cache
-      .readRaster(scopeRef.current, requestedRaster, controller.signal)
-      .then((blob) => {
-        if (controller.signal.aborted || revoked.current) return;
-        url = URL.createObjectURL(blob);
-        setRaster({ request: requestedRaster, url });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted && !revoked.current)
-          setRaster({ request: requestedRaster, url: null });
-      });
-    return () => {
-      controller.abort();
-      if (url) URL.revokeObjectURL(url);
-      setRaster((current) =>
-        current?.request === requestedRaster ? undefined : current,
-      );
-    };
-  }, [cache, requestedRaster]);
-  const visibleRaster =
-    raster?.request === requestedRaster ? raster?.url : undefined;
 
   function rasterUrl(version: ScienceBundleVersionClient) {
     if (!version.preview.rasterObjectId) return undefined;
@@ -3176,18 +3189,19 @@ function ScienceReviewBoardContent({
     version: ScienceBundleVersionClient,
     canDraw: boolean,
   ) {
-    return visibleRaster ? (
+    const url = rasterUrl(version);
+    return url ? (
       <ScienceRasterPlot
-        key={version.versionId + ':' + visibleRaster}
+        key={`${version.versionId}:${url}:${reloadNonce}`}
         version={version}
-        url={visibleRaster}
+        source={{ cache, scope: scopeRef.current, url }}
         canDraw={canDraw}
         drawTool={canDraw ? drawTool : 'browse'}
         selectedAnnotationId={selectedAnnotationId}
         onSelectAnnotation={setSelectedAnnotationId}
         onDraftAnchor={(anchor) => openComposer({ anchor, body: '' })}
       />
-    ) : requestedRaster && visibleRaster === undefined ? null : (
+    ) : (
       <p role="status" className={css.emptyBody}>
         此静态图当前无法预览。
       </p>
@@ -3885,17 +3899,13 @@ function ScienceReviewBoardContent({
               ) : rasterOnly ? (
                 renderRasterOnly(activeVersion, canWrite)
               ) : showRaster && safeRasterUrl ? (
-                visibleRaster ? (
-                  <img
-                    src={visibleRaster}
-                    alt={`${activeVersion.title} 高分辨率静态渲染图`}
-                    className={css.rasterImg}
-                  />
-                ) : visibleRaster === null ? (
-                  <p role="status" className={css.emptyBody}>
-                    此静态图当前无法预览。
-                  </p>
-                ) : null
+                <ScienceRasterImage
+                  key={`${activeVersion.versionId}:${safeRasterUrl}:${reloadNonce}`}
+                  title={activeVersion.title}
+                  cache={cache}
+                  scope={scopeRef.current}
+                  url={safeRasterUrl}
+                />
               ) : activeVersion.manifestType ===
                 'research-characterization-bundle' ? (
                 <ScienceCharacterizationPlot
@@ -4552,6 +4562,9 @@ export function bindEmployeeScienceReviewBoard(
               parsed.requestId || parsed.seriesId
                 ? tab.navigation?.revision
                 : undefined
+            }
+            deliveryTabId={
+              parsed.requestId || parsed.seriesId ? tab.id : undefined
             }
             rasterUrlResolver={resolveRasterUrl}
             onInsertDraft={handleInsertDraft}

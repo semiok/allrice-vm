@@ -1442,7 +1442,7 @@ export function observeNativePrompts(scope, lifetime, capture) {
         if (!inputRejection) {
           const text = vocationalDispatched
             ? '暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。'
-            : '本次职业工具调用未开始，请稍后重试。';
+            : '本次职业工具调用未通过执行前校验，请核对后再试。';
           return {
             ...result,
             error: { ...result.error, message: text },

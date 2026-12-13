@@ -1155,6 +1155,7 @@ integration(
       });
       let holdList = false;
       let rasterRevoked = false;
+      let comparison: 'rasters' | 'mixed' | undefined;
       const listUrl = '**/science/bundles?*';
       try {
         await page.context().addCookies([
@@ -1179,6 +1180,45 @@ integration(
             },
           );
         }
+        const otherRasterId = randomUUID();
+        const otherVersionId = randomUUID();
+        await page.route(
+          `**/deliverables/${otherRasterId}/download?*`,
+          (route) =>
+            route.fulfill({ contentType: 'image/png', body: grayscalePng(3) }),
+        );
+        await page.route(
+          `**/science/bundles/${rasterSeriesId}?*`,
+          async (route) => {
+            if (!comparison) return route.continue();
+            const response = await route.fetch();
+            const payload = await response.json();
+            const original = payload.versions[0];
+            const newer = {
+              ...original,
+              version: 2,
+              versionId: otherVersionId,
+              parentVersionId: rasterVersionId,
+              title: '独立第二版',
+              annotations: [],
+              preview: {
+                ...original.preview,
+                rasterObjectId: otherRasterId,
+                ...(comparison === 'mixed' && {
+                  figure: {
+                    curves: [
+                      { id: 'curve', label: '曲线', points: [{ x: 1, y: 2 }] },
+                    ],
+                  },
+                }),
+              },
+            };
+            return route.fulfill({
+              response,
+              json: { ...payload, versions: [original, newer] },
+            });
+          },
+        );
         await page.route(listUrl, async (route) => {
           if (holdList) await heldList;
           await route.continue();
@@ -1275,6 +1315,34 @@ integration(
         await page.getByRole('button', { name: '刷新科研评审板' }).click();
         expect((await manual).ok()).toBe(true);
         await raster.waitFor();
+        comparison = 'rasters';
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await page.getByRole('button', { name: 'v2', exact: true }).click();
+        await page.getByRole('tab', { name: '并排对比' }).click();
+        const olderImage = canvas.getByRole('img', {
+          name: /同名旧版.*高分辨率静态渲染图/,
+        });
+        const newerImage = canvas.getByRole('img', {
+          name: /独立第二版.*高分辨率静态渲染图/,
+        });
+        await expect
+          .poll(() =>
+            olderImage.evaluate((img: HTMLImageElement) => img.naturalWidth),
+          )
+          .toBeGreaterThan(3);
+        await expect
+          .poll(() =>
+            newerImage.evaluate((img: HTMLImageElement) => img.naturalWidth),
+          )
+          .toBe(3);
+        comparison = 'mixed';
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await canvas
+          .getByRole('img', { name: /独立第二版.*科学图谱/ })
+          .waitFor();
+        await olderImage.waitFor();
+        comparison = undefined;
+        await page.getByRole('button', { name: 'v1', exact: true }).click();
         await toggle.click();
         await canvas.waitFor({ state: 'detached' });
         rasterRevoked = true;
@@ -1594,6 +1662,18 @@ integration(
           const image = page.getByRole('img', {
             name: /同名旧版 NaCl_XRD.png.*高分辨率静态渲染图/,
           });
+          await image.waitFor();
+          await page
+            .getByRole('button', { name: /LiFePO4 倍率充放电曲线 · v2/ })
+            .click();
+          await image.waitFor({ state: 'detached' });
+          const toggle = page.getByRole('button', { name: '切换交付卡片' });
+          await toggle.click();
+          await toggle.click();
+          await page
+            .getByRole('button', { name: '查看详情', exact: true })
+            .click();
+          await page.getByRole('button', { name: '科研评审板中查看' }).click();
           await image.waitFor();
           await page
             .getByRole('button', { name: '模拟交付侧栏确认撤权' })

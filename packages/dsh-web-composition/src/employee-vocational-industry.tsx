@@ -69,6 +69,7 @@ type IndustryMember = Readonly<{
   draftPrompt?: string;
   examplePrompt?: string;
   unavailable?: string;
+  requiresLocalVolume?: boolean;
   action?: ReactNode;
 }>;
 
@@ -145,10 +146,7 @@ function mapPackToVocationalPackage(
     if (!artifactId) return undefined;
     if (pack.volumeHealth === 'degraded_missing_disk')
       return '环境盘未就绪，暂时无法带入对话。';
-    if (
-      pack.volumeHealth === 'pending_host_probe' ||
-      !pack.volumes.some((volume) => volume.artifactId === artifactId)
-    )
+    if (!pack.volumes.some((volume) => volume.artifactId === artifactId))
       return '需要的环境或资源待挂载。';
   }
 
@@ -161,6 +159,7 @@ function mapPackToVocationalPackage(
       meta: `${item.memoryHintMiB} MiB 档 · ${item.license}`,
       draftPrompt: `请参考 ${item.name} ${item.version}，结合我提供的材料说明分析步骤和环境要求。`,
       examplePrompt: examplePrompts[item.id],
+      requiresLocalVolume: item.requiresLocalVolume,
       unavailable: localResourceStatus(
         item.requiresLocalVolume ? item.envArtifactId : undefined,
       ),
@@ -187,6 +186,7 @@ function mapPackToVocationalPackage(
       meta: `${item.mode === 'local-ro' ? '离线只读盘' : '宿主代理'} · ${item.license}`,
       draftPrompt: `请参考 ${item.name}（${item.version}），核对相关数据并注明来源与适用范围。`,
       examplePrompt: examplePrompts[item.id],
+      requiresLocalVolume: item.requiresLocalVolume,
       unavailable: localResourceStatus(
         item.requiresLocalVolume ? item.volumeArtifactId : undefined,
       ),
@@ -225,12 +225,13 @@ function mapPackToVocationalPackage(
       meta: `${item.memoryHintMiB} MiB 档 · ${item.license}`,
       draftPrompt: `请参考 ${item.name} ${item.version}，说明它对我提供的结构是否适用，并核对权重与计算条件。`,
       examplePrompt: examplePrompts[item.id],
+      requiresLocalVolume: true,
       // The shared weights disk for MACE and CHGNet requires this separate runtime.
-      unavailable: localResourceStatus(
-        item.volumeArtifactId === 'materials-phase1-models'
-          ? 'chem-mlip-cpu'
-          : item.volumeArtifactId,
-      ),
+      unavailable:
+        localResourceStatus(item.volumeArtifactId) ??
+        (item.volumeArtifactId === 'materials-phase1-models'
+          ? localResourceStatus('chem-mlip-cpu')
+          : undefined),
       details: (
         <dl className={css.industryMeta}>
           <dt>模型版本</dt>
@@ -575,6 +576,10 @@ export function EmployeeVocationalIndustry({
     detail?.kind === 'software' ||
     detail?.kind === 'datasets' ||
     detail?.kind === 'models';
+  const checksAtStartup =
+    isReference &&
+    selectedPack?.volumeHealth === 'pending_host_probe' &&
+    detail?.requiresLocalVolume;
   let draftUnavailable = detail?.unavailable;
   if (detail?.draftPrompt) {
     if (!stageDraft || !activeEmployeeId)
@@ -590,7 +595,10 @@ export function EmployeeVocationalIndustry({
 
   function applyDraft(text: string) {
     if (draftUnavailable) return;
-    if (stageDraft?.(text)) {
+    const prompt = checksAtStartup
+      ? `请先核对所需的只读资源是否已挂载且版本匹配。若资源不可用，请停在预检并说明缺少哪些资源。\n\n${text}`
+      : text;
+    if (stageDraft?.(prompt)) {
       setDraftNotice(undefined);
       setOpened(undefined);
     } else {
@@ -806,7 +814,13 @@ export function EmployeeVocationalIndustry({
               </Button>
             </section>
           )}
-          {draftUnavailable && <StatusNotice>{draftUnavailable}</StatusNotice>}
+          {draftUnavailable ? (
+            <StatusNotice>{draftUnavailable}</StatusNotice>
+          ) : checksAtStartup ? (
+            <StatusNotice>
+              所需资源会在员工环境启动时验封。草稿会先核对挂载和版本。
+            </StatusNotice>
+          ) : null}
           {draftNotice && (
             <StatusNotice tone="danger">{draftNotice}</StatusNotice>
           )}

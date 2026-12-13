@@ -96,6 +96,7 @@ export interface EmployeePanelsHttpOptions {
   expectedViewerId?: string;
   expectedLoginSessionId?: string;
   onAccessLoss?: (level: PanelAccessLoss) => void;
+  onDeliverableAccessLoss?: () => void;
   lifetimeSignal?: AbortSignal;
   beginWrite?: BeginPageWrite;
   recordWrite?: (key: string) => void;
@@ -218,7 +219,11 @@ export function createEmployeePanelsHttpClient(
       if (!response.ok) {
         const error = await panelError(response);
         const loss = panelFailure(error).accessLoss;
-        if (!active.aborted && loss) options.onAccessLoss?.(loss);
+        if (!active.aborted && loss) {
+          options.onAccessLoss?.(loss);
+          if (loss === 'item' && path.startsWith('/deliverables'))
+            options.onDeliverableAccessLoss?.();
+        }
         if (
           config.operation === 'publish-upload' &&
           rejectedBeforeUpload(error)
@@ -725,6 +730,7 @@ export function createEmployeePanelsHttpResolver<T>(
     viewerId: string;
     loginSessionId?: string;
     onAccessLoss?: EmployeePanelsHttpOptions['onAccessLoss'];
+    onDeliverableAccessLoss?: EmployeePanelsHttpOptions['onDeliverableAccessLoss'];
     signal?: AbortSignal;
   } | null,
   lifetimeSignal: AbortSignal,
@@ -742,6 +748,7 @@ export function createEmployeePanelsHttpResolver<T>(
           expectedViewerId: UuidSchema.parse(value.viewerId),
           expectedLoginSessionId: value.loginSessionId,
           onAccessLoss: value.onAccessLoss,
+          onDeliverableAccessLoss: value.onDeliverableAccessLoss,
           lifetimeSignal: value.signal
             ? AbortSignal.any([lifetimeSignal, value.signal])
             : lifetimeSignal,

@@ -32,6 +32,7 @@ import {
   bindEmployeePanelsHttp,
   type EmployeePanelsSnapshot,
 } from './employee-panels';
+import { sharedScienceReviewBoardCache } from './employee-science-review-board-client';
 import { bindEmployeeSettings } from './employee-settings-port';
 
 export function bindEmployeeAccountPanels(
@@ -622,13 +623,29 @@ export function bindEmployeeAccountPanels(
           ?.document.isDenied(view.root.target)
       )
         return null;
-      const { workspaceId, employeeInstanceId, threadId, personId } =
-        view.root.target;
+      const {
+        organizationId,
+        workspaceId,
+        employeeInstanceId,
+        threadId,
+        personId,
+      } = view.root.target;
       return {
         selection: { workspaceId, employeeInstanceId, threadId },
         viewerId: personId,
         loginSessionId,
         onAccessLoss: (level) => accessLost(view, level),
+        onDeliverableAccessLoss: () => {
+          if (selected !== view || view.signal.aborted || signal.aborted)
+            return;
+          sharedScienceReviewBoardCache.evictDeniedFile({
+            organizationId,
+            workspaceId,
+            employeeInstanceId,
+            viewerId: personId,
+            loginSessionId,
+          });
+        },
         signal: view.signal,
       };
     },
