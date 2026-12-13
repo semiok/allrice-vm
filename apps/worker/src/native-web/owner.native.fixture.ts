@@ -549,26 +549,18 @@ export async function setupNativeWebFixture(
        export async function apply(ctx, config) {
          if (${isolated.nativeMemoryAdvisories === true}) {
            const { createUserMessage } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-llm')).href)});
-           ctx.skills.register({ name: 'fixture-skill', description: 'Fixture skill catalog', content: 'Fixture skill instructions', source: 'fixture' });
-           ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
+           ctx.on('agent/pre-step', async ({ turn, step }, next) => {
              const decision = await next();
              if (decision.kind !== 'enter' || turn !== 1 || step !== 1) return decision;
-             const cwd = await ctx.workingDirectory.ensure(agent, signal);
-             const view = await ctx.skills.snapshot({ cwd, scope: agent, signal });
-             const skill = view.skills.find(({ name }) => name === 'fixture-skill');
-             if (!view.complete || !skill) throw Error('Missing verified fixture skill');
-             const catalog = createUserMessage({
-               source: { kind: 'skill-catalog', form: 'catalog', entries: [{ name: skill.name, description: skill.description }] },
-               content: [{ type: 'text', text: ${JSON.stringify(
-                 '<available_skills>\n- `fixture-skill`: Fixture skill catalog\n</available_skills>',
-               )} }],
-             });
+             const advisories = [
+               { kind: 'skill-catalog', form: 'catalog', entries: [{ name: 'fixture-skill', description: 'Fixture skill catalog' }] },
+               { kind: 'model-selection', form: 'notice', summary: 'Fixture model selection' },
+             ];
              return {
                ...decision,
-               messages: [...decision.messages, catalog, createUserMessage({
-                 source: { kind: 'model-selection', form: 'notice', summary: 'Fixture model selection' },
-                 content: [{ type: 'text', text: 'Native pre-step advisory fixture' }],
-               })],
+               messages: [...decision.messages, ...advisories.map(source => createUserMessage({
+                 source, content: [{ type: 'text', text: 'Native pre-step advisory fixture' }],
+               }))],
              };
            }, { global: true });
          }

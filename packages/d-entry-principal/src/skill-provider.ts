@@ -406,7 +406,11 @@ export function installPrincipalSkillProvider(
                     signal,
                   })
                 : undefined;
-            if (catalogInput && (!view?.complete || managed?.changed.aborted))
+            if (
+              catalogInput &&
+              managed &&
+              (!view?.complete || managed.changed.aborted)
+            )
               throw Error('暂时无法核对技能授权，请稍后继续对话。');
             const winners = new Map(
               view?.skills

@@ -2224,10 +2224,6 @@ it
   'fences the sealed account memory tool to its exact native occurrence (%s)',
   { tags: [tag], timeout: 45000 },
   async (mode) => {
-    vi.spyOn(SkillSource, 'nativeWebSkillSource').mockReturnValue({
-      read: async () => ({ kind: 'catalog', entries: [] }),
-      watch: async () => ({ close: () => true, throughCommit: async () => {} }),
-    });
     const fileReference = mode === 'file';
     const afterResult = mode === 'after-result';
     const denied = fileReference || afterResult;
@@ -2338,24 +2334,18 @@ it
         const attempt = attempts.get(
           String(request.headers['x-allrice-model-call-reference']),
         );
-        if (attempt === 1)
+        if (attempt === 1) {
+          // The unverified catalog is advisory for the native human witness
+          // and is removed before provider dispatch.
+          expect(JSON.stringify(body.messages)).not.toContain('fixture-skill');
           expect(body.messages).toEqual(
             expect.arrayContaining([
-              expect.objectContaining({
-                source: expect.objectContaining({
-                  kind: 'skill-catalog',
-                  entries: expect.arrayContaining([
-                    expect.objectContaining({
-                      name: 'fixture-skill',
-                    }),
-                  ]),
-                }),
-              }),
               expect.objectContaining({
                 source: expect.objectContaining({ kind: 'model-selection' }),
               }),
             ]),
           );
+        }
         if (afterResult && attempt === memoryAttempt)
           expect(JSON.stringify(body)).toContain('品牌自媒体使用说明');
         if (attempt === memoryAttempt + 1) {
