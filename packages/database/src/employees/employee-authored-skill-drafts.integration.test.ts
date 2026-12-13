@@ -25,6 +25,8 @@ import {
   employeeManifest,
   employeeManifestChecksum,
 } from './employee-config.ts';
+import { readCurrentEmployeeBaseSkillSets } from './employee-current-skills.ts';
+import { requirePersonalSkillBindingTargets } from './personal-skill-versions.ts';
 
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'stageEmployeeAuthoredSkill advisory-lock I/O decoupling and (run_id, native_call_id) idempotency',
@@ -328,6 +330,71 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await expect(preview.recheckImpact()).rejects.toMatchObject({
         code: 'authorization_denied',
       });
+    });
+
+    it('checks up to fifty confirmation targets on one connection with a fixed query count', async () => {
+      const { db, context, session } = await seedScenario();
+      const {
+        organizationId,
+        workspaceId,
+        personId,
+        employeeInstanceId,
+        preset,
+      } = session;
+      const extra = await db<
+        { id: string }[]
+      >`insert into allrice_employee_instances
+        (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,profile,creation_request_id,creation_input)
+        select gen_random_uuid(),${organizationId}::uuid,${workspaceId}::uuid,${personId}::uuid,${employeeInstanceId}::uuid,'custom',${preset.employeeVersionId}::uuid,'{}'::jsonb,gen_random_uuid(),'{}'::jsonb
+        from generate_series(1,49) returning id`;
+      const targets = [employeeInstanceId, ...extra.map(({ id }) => id)].map(
+        (instanceId) => ({ instanceId, workspaceId }),
+      );
+      const original = db.options.debug;
+      const sampled: {
+        size: number;
+        queries: number;
+        connections: number;
+        elapsedMs: number;
+      }[] = [];
+      try {
+        for (const size of [0, 1, 8, 50]) {
+          let queries = 0;
+          const connections = new Set<number>();
+          db.options.debug = (connection) => {
+            queries++;
+            connections.add(connection);
+          };
+          const started = performance.now();
+          await db.begin(async (tx) => {
+            await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-content:${organizationId}`},0))`;
+            const scope = await requirePersonalSkillBindingTargets(
+              tx,
+              context,
+              targets.slice(0, size),
+              true,
+            );
+            expect(scope).toHaveLength(size);
+            expect(
+              await readCurrentEmployeeBaseSkillSets(tx, scope),
+            ).toHaveLength(size);
+          });
+          sampled.push({
+            size,
+            queries,
+            connections: connections.size,
+            elapsedMs: Math.round(performance.now() - started),
+          });
+        }
+      } finally {
+        db.options.debug = original;
+      }
+      expect(sampled.every(({ connections }) => connections === 1)).toBe(true);
+      expect(sampled[1]!.queries).toBeGreaterThan(sampled[0]!.queries);
+      expect(
+        sampled.filter(({ size }) => size > 0).map(({ queries }) => queries),
+      ).toEqual(Array(3).fill(sampled[1]!.queries));
+      console.info('AUTHORED_SKILL_TARGET_SQL', JSON.stringify(sampled));
     });
 
     it('never performs disk readOfficialSkillSources while holding the authored-skill-drafts advisory lock', async () => {

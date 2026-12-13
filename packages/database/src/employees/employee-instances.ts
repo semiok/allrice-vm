@@ -1036,7 +1036,7 @@ export async function readCurrentEmployeeBindingTargets(
     order by i.id`;
   const workspaces = new Map(rows.map((row) => [row.id, row.workspace_id]));
   if (keys.some(([id, workspace]) => workspaces.get(id) !== workspace))
-    throw new DataAccessError('authorization_denied');
+    throw new DataAccessError('not_found');
   return mapInstances(rows, sql);
 }
 
