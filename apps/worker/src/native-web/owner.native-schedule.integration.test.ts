@@ -548,6 +548,7 @@ it.skipIf(!cli).each([
       | {
           callId: string;
           started: boolean;
+          authorized: boolean;
           result: ReturnType<typeof deferredPromptFact<void>>;
         }
       | undefined;
@@ -728,26 +729,39 @@ it.skipIf(!cli).each([
             expect(messages).not.toContain(skillName);
           } else if (reread) {
             expect(messages).toContain('Start an unrelated request.');
-            expect(messages).not.toContain(skillMarker);
-            expect(messages).not.toContain(title);
+            if (!reread.authorized) {
+              expect(messages).not.toContain(skillMarker);
+              expect(messages).not.toContain(title);
+            }
             expect(messages.includes(skillName)).toBe(skillEnabled);
             if (list) reread.started = true;
             else {
-              expect(payload.messages).toEqual(
-                expect.arrayContaining([
+              if (!Array.isArray(payload.messages))
+                throw Error('Missing model messages');
+              const result = payload.messages.find(
+                (message) =>
+                  message &&
+                  typeof message === 'object' &&
+                  !Array.isArray(message) &&
+                  message.role === 'tool' &&
+                  message.toolCallId === reread.callId,
+              );
+              expect(result).toMatchObject({
+                isError: false,
+                content: [
                   expect.objectContaining({
-                    role: 'tool',
-                    toolCallId: reread.callId,
-                    isError: false,
-                    content: [
-                      expect.objectContaining({
-                        text: expect.stringContaining(
-                          '"id":"' + confirmationId + '"',
-                        ),
-                      }),
-                    ],
+                    text: expect.stringContaining(
+                      '"id":"' + confirmationId + '"',
+                    ),
                   }),
-                ]),
+                ],
+              });
+              const rendered = JSON.stringify(result);
+              expect(rendered.includes(prompt), rendered).toBe(
+                reread.authorized,
+              );
+              expect(rendered.includes(title), rendered).toBe(
+                reread.authorized,
               );
               reread.result.resolve();
             }
@@ -1456,12 +1470,23 @@ it.skipIf(!cli).each([
           await owner.waitNativeTurnEnd(context, address, turn, signal),
         ).toMatchObject({ reason: 'completed' });
         scheduledArmed = false;
-        for (const [index, enabled] of [false, true].entries()) {
-          skillEnabled = enabled;
-          skillDescription = 'Replacement reminder description';
-          skillRevision = 'sha256:' + '6'.repeat(64);
+        for (const [index, phase] of [
+          'authorized',
+          'revoked',
+          'upgraded',
+        ].entries()) {
+          skillEnabled = phase !== 'revoked';
+          if (phase === 'upgraded') {
+            skillDescription = 'Replacement reminder description';
+            skillRevision = 'sha256:' + '6'.repeat(64);
+          }
           const result = deferredPromptFact<void>();
-          replay = { callId: randomUUID(), started: false, result };
+          replay = {
+            callId: randomUUID(),
+            started: false,
+            authorized: phase === 'authorized',
+            result,
+          };
           const scopeId = randomUUID();
           const followUp = owner.acquirePrincipal(
             {

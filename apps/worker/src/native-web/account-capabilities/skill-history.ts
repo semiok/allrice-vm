@@ -2,7 +2,10 @@ import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
-import { isNativeTurnAdvisory } from './tool-disclosure.js';
+import {
+  isNativeCompactionRecord,
+  isNativeTurnAdvisory,
+} from './tool-disclosure.js';
 
 export function isPrincipalSkill(skill: {
   provider?: unknown;
@@ -570,9 +573,11 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             break;
           }
           case 'compact-checkpoint': {
-            const summary = event.sourceEventSeqs
-              ?.map((seq) => summaries.get(seq))
-              .find((item) => item?.id === source.compactionId);
+            const summary = isNativeCompactionRecord(event)
+              ? event.sourceEventSeqs
+                  ?.map((seq) => summaries.get(seq))
+                  .find((item) => item?.id === source.compactionId)
+              : undefined;
             attach(
               message.id,
               summary?.lineage.sources ?? fallback(),

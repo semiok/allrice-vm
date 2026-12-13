@@ -172,7 +172,8 @@ export function installSkillLoadGuard(
         const safe = { ...row };
         for (const field of scheduleContentFields) {
           if (
-            (exec.name === 'schedule_update' &&
+            (assistantId &&
+              exec.name === 'schedule_update' &&
               args?.id === view.id &&
               scheduleArgumentMatches(args?.[field], view[field])) ||
             coversStoredSkill(current, stored?.[field], view[field])

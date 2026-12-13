@@ -1862,6 +1862,8 @@ export function installAccountEmployeeToolGuard(
       );
       ctx.effect(() => () => teamChildren.clear());
     }
+  }
+  if (readToolLease || options.skillLoads) {
     ctx.on(
       'session/event',
       (session, event) => {
@@ -2661,6 +2663,12 @@ export function installAccountEmployeeToolGuard(
     const calls = assistant?.content.filter(
       (block) => block.type === 'tool-call' && block.id === exec.callId,
     );
+    const committed =
+      calls?.length === 1 &&
+      calls[0]?.type === 'tool-call' &&
+      calls[0].name === exec.name
+        ? assistant
+        : undefined;
     const subagent = access.subagent && subagentDispatches.get(previous);
     if (
       access.subagent &&
@@ -2912,7 +2920,7 @@ export function installAccountEmployeeToolGuard(
             (await options.skillLoads?.projectAgentLabels(
               exec,
               access.agent,
-              assistant?.id,
+              committed?.id,
               teamRows,
               active,
             )) ?? teamRows;
@@ -2929,7 +2937,7 @@ export function installAccountEmployeeToolGuard(
             value: options.skillLoads.projectScheduleCatalog(
               exec,
               access.agent,
-              assistant?.id,
+              committed?.id,
               result.value,
             ),
           };
