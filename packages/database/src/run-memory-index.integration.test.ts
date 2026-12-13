@@ -304,21 +304,56 @@ suite(
       };
     }
 
-    it('bounds a clocked Run that forgets one fact then updates another', async () => {
+    async function attachFile(
+      owner: Parameters<typeof createStorageMetadata>[0],
+      workspaceId: string,
+      memoryId: string,
+    ) {
+      const fileId = randomUUID();
+      await createStorageMetadata(owner, {
+        id: fileId,
+        workspaceId,
+        category: 'uploads',
+        mediaType: 'text/plain',
+        sizeBytes: 1,
+        checksum: `sha256:${'f'.repeat(64)}`,
+        visibility: 'private',
+        retentionUntil: null,
+        immutable: false,
+      });
+      await markStorageReady(owner, fileId);
+      await fixture.db`update allrice_memories set source_type='file', source_id=${fileId}
+        where id=${memoryId}`;
+      return fileId;
+    }
+    it.each([false, true])(
+      'bounds a clocked Run that forgets one fact then updates another (file=%s)',
+      clockedActions,
+    );
+    async function clockedActions(withFile: boolean) {
       const f = await writer([
         { summary: '周报按地区分组', details: null },
         { summary: '月报用表格', details: null },
+        ...(withFile ? [{ summary: '复盘模板', details: '先看指标' }] : []),
       ]);
       const { db } = fixture;
       const policy = resolveTaskRuntimePolicy([]);
       await db`insert into allrice_task_clocks(run_id,organization_id,workspace_id,policy,phase)
         values(${f.rootRunId},${f.org},${f.workspace},${db.json({ ...policy })},'active')`;
-      const [first, second] = f.projection.memoryContextStateV2.pins;
+      const pins = f.projection.memoryContextStateV2.pins;
+      const [first, second] = pins.filter((p) => !p.hasDetails);
+      if (withFile) {
+        const file = pins.find((p) => p.hasDetails)!;
+        await attachFile(f.context, f.workspace, file.id);
+        expect(
+          await readRunMemoryOrdinal(f.auth, { number: file.number }),
+        ).toContain('先看指标');
+      }
       await db`update allrice_memories set source_type='message',source_id=${f.messageId},trust_level='derived',
         metadata='{"memoryWriteVersion":3}',last_verified_at=null where id=any(${[first!.id, second!.id]}::uuid[])`;
       const t = await traceMemory(db);
       try {
-        const forget = await t.measure('clocked-forget', 2, () =>
+        const forget = await t.measure('clocked-forget', pins.length, () =>
           f.apply({
             action: 'forget',
             number: first!.number,
@@ -326,14 +361,17 @@ suite(
           }),
         );
         expect(forget.status).toBe('applied');
-        const update = await t.measure('clocked-update-after-forget', 2, () =>
-          f.apply({
-            action: 'update',
-            number: second!.number,
-            summary: '报告先列进度',
-            details: '月末改用表格。',
-            memoryClass: 'user_preference',
-          }),
+        const update = await t.measure(
+          'clocked-update-after-forget',
+          pins.length,
+          () =>
+            f.apply({
+              action: 'update',
+              number: second!.number,
+              summary: '报告先列进度',
+              details: '月末改用表格。',
+              memoryClass: 'user_preference',
+            }),
         );
         expect(update.status).toBe('applied');
         expect(
@@ -349,7 +387,7 @@ suite(
       } finally {
         await t.close();
       }
-    });
+    }
 
     it.each(['update', 'forget', 'duplicate'])(
       'blocks %s on a revoked unread target or keeper before any archive, spend or receipt',
@@ -1379,21 +1417,7 @@ suite(
           { organizationId, workspaceId },
         );
         if (!owner) throw Error('Missing fixture owner');
-        const fileId = randomUUID();
-        await createStorageMetadata(owner, {
-          id: fileId,
-          workspaceId,
-          category: 'uploads',
-          mediaType: 'text/plain',
-          sizeBytes: 1,
-          checksum: `sha256:${'f'.repeat(64)}`,
-          visibility: 'private',
-          retentionUntil: null,
-          immutable: false,
-        });
-        await markStorageReady(owner, fileId);
-        await fixture.db`update allrice_memories set source_type='file', source_id=${fileId}
-        where id=${filePin.id}`;
+        const fileId = await attachFile(owner, workspaceId, filePin.id);
         const freeze = () =>
           freezeEmployeeMemoryIndexV2(
             fixture.db,

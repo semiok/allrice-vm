@@ -1,5 +1,5 @@
 import type { Sql, TransactionSql } from 'postgres';
-import type { MemoryIndexPin } from '@allrice/contracts';
+import type { ContentPrincipal, MemoryIndexPin } from '@allrice/contracts';
 import type { EmployeeMemoryScope } from './workspace/employee-memory.ts';
 import { ordinaryMemoryPredicate } from './workspace/employee-memory-primitives.ts';
 import { activeMemory } from './workspace/employee-memory-read.ts';
@@ -34,6 +34,7 @@ type Row = Origin & {
 };
 const identity = (r: Origin) =>
   runtimePolicyDigest([r.source_type, r.source_id, r.metadata]);
+type LockedPrincipal = ContentPrincipal & { workspaceId: string };
 type Caller = { messageId: string; sessionId?: string };
 export type SourceQualifier = (
   rows: Origin[],
@@ -46,6 +47,7 @@ export async function lockOrigins(
   rows: Origin[],
   qualify?: SourceQualifier,
   caller?: Caller,
+  lockedPrincipal?: LockedPrincipal,
 ) {
   // Resolve aliases first: multiple messages, checkpoints, the caller and a
   // native root may refer to the same session. Only the ordered set takes locks.
@@ -108,16 +110,24 @@ export async function lockOrigins(
     ),
   ];
   if (files.length) {
-    const principal = await readContentPrincipal(
-      {
-        organizationId: s.organizationId,
-        workspaceId: s.workspaceId,
-        actor: { type: 'user', id: s.ownerId },
-      },
-      tx,
-      true,
-    );
-    if (principal) {
+    // Broker already locked this owner in the same workspace and transaction.
+    if (lockedPrincipal && lockedPrincipal.workspaceId !== s.workspaceId)
+      throw new DataAccessError('authorization_denied');
+    const principal =
+      lockedPrincipal ??
+      (await readContentPrincipal(
+        {
+          organizationId: s.organizationId,
+          workspaceId: s.workspaceId,
+          actor: { type: 'user', id: s.ownerId },
+        },
+        tx,
+        true,
+      ));
+    if (
+      principal?.organizationId === s.organizationId &&
+      principal.userId === s.ownerId
+    ) {
       const policy = await readWorkbenchFilePolicies(
         tx,
         principal,
@@ -159,6 +169,7 @@ export async function prepareMemoryOrigins(
   qualify?: SourceQualifier,
   operationKey?: string,
   caller?: Caller,
+  lockedPrincipal?: LockedPrincipal,
 ) {
   // Locate both the result and the predecessor before the scope order lock.
   // Never use the creator's metadata as proof of the modifying invocation.
@@ -173,7 +184,14 @@ export async function prepareMemoryOrigins(
         >`select m.id,m.source_type,m.source_id,m.metadata,m.metadata ? ${nativeMemoryMetadataKey} native_source
  from allrice_memories m where (m.id=any(${ids}::uuid[]) ${prior}) and ${ordinaryMemoryPredicate(tx, s)}`
       : [];
-  const permitted = await lockOrigins(tx, s, before, qualify, caller);
+  const permitted = await lockOrigins(
+    tx,
+    s,
+    before,
+    qualify,
+    caller,
+    lockedPrincipal,
+  );
   const checked = new Map(before.map((row) => [row.id, identity(row)]));
   return (row: Origin) => {
     if (checked.get(row.id) !== identity(row)) retryMemorySource();

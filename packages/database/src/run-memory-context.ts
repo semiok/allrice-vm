@@ -80,9 +80,10 @@ async function lockMemoryRunPrincipal(tx: Tx, scope: MemoryRunScope) {
     organizationId: scope.organizationId,
     workspaceId: scope.workspaceId,
   };
-  if (!(await lockMemoryPrincipal(who, tx))?.writable) return unavailable();
+  const principal = await lockMemoryPrincipal(who, tx);
+  if (!principal?.writable) return unavailable();
   await tx`select pg_advisory_xact_lock_shared(hashtextextended(${`employee-content:${who.organizationId}`},0))`;
-  return who;
+  return { who, principal };
 }
 
 /** Reuse the existing access transaction/lease guard. Serialize on the Run row
@@ -102,7 +103,7 @@ async function withRun<T>(
     getDatabase(),
     async (tx) => {
       await tx`select set_config('statement_timeout','5s',true),set_config('lock_timeout','2s',true)`;
-      const who = await lockMemoryRunPrincipal(tx, auth.scope);
+      const { who, principal } = await lockMemoryRunPrincipal(tx, auth.scope);
       const [row] =
         await tx`select er.memory_context_state,er.user_message_id,er.employee_assignment_id,s.employee_instance_id,
         er.execution_snapshot->'capabilitySnapshot' capability_snapshot,
@@ -133,6 +134,7 @@ async function withRun<T>(
         operationKey
           ? { messageId: row.user_message_id, sessionId: auth.scope.sessionId }
           : undefined,
+        { ...principal, workspaceId: who.workspaceId },
       );
       const state = parseState(
         await assertMemoryWorker(tx, auth.scope, auth.worker, true),
