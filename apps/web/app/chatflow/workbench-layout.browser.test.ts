@@ -21789,9 +21789,55 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
         .poll(() => host.evaluate((e) => getComputedStyle(e).transform))
         .toBe('none');
       expect(f.state.artifactReads).toBe(1);
-      await f.page
-        .getByRole('button', { name: '关闭工作台', exact: true })
-        .click();
+      // Visibility can change before the browser dispatches the two closing
+      // events. Reopening then can cancel the previous transitions.
+      const closing = await f.page.evaluateHandle(() => {
+        const targets = new Map([
+          [
+            document.querySelector('#artifact-workbench')!,
+            '--allrice-workbench-offset',
+          ],
+          [document.querySelector('main')!, 'grid-template-columns'],
+        ]);
+        const controller = new AbortController();
+        const result = new Promise<string>((resolve) => {
+          const started = new Set<string>();
+          const pending = new Set(targets.values());
+          const timer = window.setTimeout(() => {
+            resolve('Dock close timeout: ' + [...pending].join(', '));
+          }, 2000);
+          controller.signal.onabort = () => clearTimeout(timer);
+          const observe = (event: TransitionEvent) => {
+            const name = event.propertyName;
+            if (targets.get(event.target as Element) !== name) return;
+            if (event.type === 'transitioncancel')
+              resolve('Dock close canceled: ' + name);
+            if (event.type === 'transitionstart') started.add(name);
+            if (event.type === 'transitionend' && started.has(name)) {
+              pending.delete(name);
+              if (!pending.size) resolve('closed');
+            }
+          };
+          for (const type of [
+            'transitionstart',
+            'transitionend',
+            'transitioncancel',
+          ] as const)
+            document.addEventListener(type, observe, {
+              signal: controller.signal,
+            });
+        });
+        return { controller, result };
+      });
+      try {
+        await f.page
+          .getByRole('button', { name: '关闭工作台', exact: true })
+          .click();
+        expect(await closing.evaluate((state) => state.result)).toBe('closed');
+      } finally {
+        await closing.evaluate((state) => state.controller.abort());
+        await closing.dispose();
+      }
       expect(await f.panel.count()).toBe(0);
       await expect
         .poll(() =>
@@ -21803,37 +21849,120 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
             .evaluate((e) => getComputedStyle(e).visibility),
         )
         .toBe('hidden');
-      // Read every paint, not a screenshot taken after the motion has finished.
-      const frames = await f.page.evaluate(async () => {
+      // Opening can start after the first paint. Keep the full original
+      // observation window even if both transitions have already finished.
+      const motion = await f.page.evaluate(async () => {
         const panel = document.querySelector('#artifact-workbench')!;
         const entry = Array.from(
           document.querySelectorAll<HTMLButtonElement>('button'),
         ).find((e) => e.getAttribute('aria-label') === '展开工作台')!;
-        const samples: Array<{ x: number; width: number; track: number }> = [];
+        const main = document.querySelector('main')!;
+        const samples: Array<{
+          time: number;
+          x: number;
+          width: number;
+          track: number;
+        }> = [];
+        const events: Array<{
+          time: number;
+          type: string;
+          property: string;
+          seconds: number;
+        }> = [];
+        const targets = new Map([
+          [panel, '--allrice-workbench-offset'],
+          [main, 'grid-template-columns'],
+        ]);
         const start = performance.now();
-        entry.click();
-        await new Promise<void>((done) => {
+        const pending = new Set(targets.values());
+        const observe = (e: TransitionEvent) => {
+          if (targets.get(e.target as Element) !== e.propertyName) return;
+          if (e.type === 'transitionend') pending.delete(e.propertyName);
+          events.push({
+            time: performance.now() - start,
+            type: e.type,
+            property: e.propertyName,
+            seconds: e.elapsedTime,
+          });
+        };
+        const types = [
+          'transitionrun',
+          'transitionstart',
+          'transitionend',
+          'transitioncancel',
+        ] as const;
+        for (const type of types) document.addEventListener(type, observe);
+        const timedOut = await new Promise<boolean>((done) => {
+          let frame = 0;
+          const timer = window.setTimeout(() => {
+            cancelAnimationFrame(frame);
+            done(true);
+          }, 2000);
           const tick = () => {
             const rect = panel
               .querySelector<HTMLElement>(
                 '[data-dockkit-host="dock"]:not([hidden])',
               )!
               .getBoundingClientRect();
-            const columns = getComputedStyle(
-              document.querySelector('main')!,
-            ).gridTemplateColumns.split(' ');
+            const columns =
+              getComputedStyle(main).gridTemplateColumns.split(' ');
             samples.push({
+              time: performance.now() - start,
               x: rect.x,
               width: rect.width,
               track: parseFloat(columns[2]!),
             });
-            if (performance.now() - start > 450) done();
-            else requestAnimationFrame(tick);
+            if (performance.now() - start > 450 && !pending.size) {
+              clearTimeout(timer);
+              done(false);
+            } else frame = requestAnimationFrame(tick);
           };
-          requestAnimationFrame(tick);
+          entry.click();
+          frame = requestAnimationFrame(tick);
         });
-        return samples;
+        for (const type of types) document.removeEventListener(type, observe);
+        return {
+          timedOut,
+          missing: [...pending],
+          samples,
+          events,
+          reduced: matchMedia('(prefers-reduced-motion: reduce)').matches,
+        };
       });
+      onTestFailed(() =>
+        console.error('Native dock transition', JSON.stringify(motion)),
+      );
+      expect(
+        motion.events.filter((e) => e.type === 'transitioncancel'),
+        'Dock transition canceled',
+      ).toEqual([]);
+      if (motion.timedOut) {
+        const reason = motion.missing.map((property) => {
+          const started = motion.events.some(
+            (e) => e.property === property && e.type === 'transitionstart',
+          );
+          return (
+            property + (started ? ' missing transitionend' : ' never started')
+          );
+        });
+        throw Error(
+          'Dock transition timeout after 2000 ms: ' +
+            (reason.join(', ') || 'no frame after 450 ms'),
+        );
+      }
+      expect(
+        motion.events
+          .filter((e) => e.type === 'transitionstart')
+          .map((e) => e.property)
+          .sort(),
+      ).toEqual(['--allrice-workbench-offset', 'grid-template-columns']);
+      const frames = motion.samples;
+      expect(
+        motion.events
+          .filter((e) => e.type === 'transitionend')
+          .map((e) => e.property)
+          .sort(),
+      ).toEqual(['--allrice-workbench-offset', 'grid-template-columns']);
       const end = frames.at(-1)!;
       expect(frames.some((f) => f.x > end.x + 20 && f.x < 1440 - 20)).toBe(
         true,
@@ -21864,6 +21993,14 @@ suite('MET-147 UX01-A full tenant workbench (synthetic HTTP, no model)', () => {
       release();
       f.state.delay = null;
       await f.page.emulateMedia({ reducedMotion: 'reduce' });
+      for (const target of ['#artifact-workbench', 'main']) {
+        expect(
+          await f.page
+            .locator(target)
+            .evaluate((n) => getComputedStyle(n).transitionDuration),
+          target,
+        ).toBe('0s');
+      }
       expect(
         await host.evaluate((e) => getComputedStyle(e).transitionDuration),
       ).toBe('0s');
