@@ -40,6 +40,7 @@ import {
 import css from './employee-profile-details.module.css';
 
 interface DetailsSubview {
+  backLabel: string;
   title: string;
   onBack: () => void;
   opener?: HTMLElement | null;
@@ -74,6 +75,7 @@ export function saveEmployeeDetailsOpener(opener?: HTMLElement) {
 }
 
 export function EmployeeDetailsSubview({
+  backLabel,
   title,
   onBack,
   onDismiss,
@@ -84,9 +86,9 @@ export function EmployeeDetailsSubview({
   const setSubview = host?.setSubview;
   useLayoutEffect(() => {
     if (!setSubview) return;
-    setSubview({ title, onBack, opener, onDismiss });
+    setSubview({ backLabel, title, onBack, opener, onDismiss });
     return () => setSubview();
-  }, [setSubview, title, onBack, opener, onDismiss]);
+  }, [setSubview, backLabel, title, onBack, opener, onDismiss]);
   return host?.outlet ? createPortal(children, host.outlet) : null;
 }
 
@@ -177,27 +179,16 @@ export function EmployeeDetailsModal({
           }
         >
           <DialogHeader className={css.dialogHeader}>
-            {subview ? (
-              <Button
-                ref={subviewBack}
-                type="button"
-                variant="ghost"
-                aria-label="返回员工详情"
-                startIcon={<IconChevronLeftOutlineRegular size={16} />}
-                onClick={() => subview.onBack()}
-              >
-                返回
-              </Button>
-            ) : onBack ? (
+            {(subview || onBack) && (
               <IconButton
-                ref={dismiss}
-                aria-label="返回员工详情"
+                ref={subview ? subviewBack : dismiss}
+                aria-label={subview?.backLabel ?? '返回员工详情'}
                 disabled={closeDisabled}
-                onClick={onBack}
+                onClick={subview?.onBack ?? onBack}
               >
                 <IconChevronLeftOutlineRegular size={16} />
               </IconButton>
-            ) : null}
+            )}
             <DialogTitle className={css.dialogTitle}>
               {subview?.title ?? title}
             </DialogTitle>

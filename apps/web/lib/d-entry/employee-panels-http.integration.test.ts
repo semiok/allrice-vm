@@ -2660,26 +2660,34 @@ suite(
           await button('查看另一员工详情').click();
           await button('员工记忆').click();
           const memoryDialog = page.getByRole('dialog', { name: '员工记忆' });
-          const checkReceipt = async () => {
-            await memoryDialog
-              .getByText('核对记忆操作', { exact: true })
-              .click();
-            await memoryDialog.getByLabel('操作标识').fill(randomUUID());
-            const receipt = page.waitForResponse(
-              (r) => new URL(r.url()).pathname === '/api/v1/memories/check',
-            );
-            await button('核对结果').click();
-            return receipt;
-          };
+          const checkReceipt = () =>
+            page.request.post(base + '/api/v1/memories/check', {
+              headers: {
+                origin: base,
+                'x-allrice-expected-viewer-id': p.context.actor.id,
+                'x-allrice-expected-session-id': p.context.sessionId!,
+              },
+              data: {
+                workspaceId: p.selection.workspaceId,
+                instanceId: colleague.id,
+                reference: randomUUID(),
+              },
+            });
           const missing = await checkReceipt();
           expect(missing.status()).toBe(200);
           expect(await missing.json()).toEqual({ status: 'unknown' });
-          await memoryDialog.getByText('暂时无法确认操作结果。').waitFor();
+          await memoryDialog.waitFor();
+          expect(await memoryDialog.getByText('核对记忆操作').count()).toBe(0);
+          const detailDialog = page.getByRole('dialog', {
+            name: '记忆详情',
+            exact: true,
+          });
           await memoryDialog
             .getByRole('button', { name: /^发布前先复核摘要/ })
             .click();
-          expect(await memoryDialog.getByText(own.summary).count()).toBe(0);
-          await memoryDialog
+          await detailDialog.waitFor();
+          expect(await detailDialog.getByText(own.summary).count()).toBe(0);
+          await detailDialog
             .getByText(memory.details!, { exact: true })
             .waitFor();
           expect(sourceReads).toBe(0);
@@ -2688,7 +2696,7 @@ suite(
               new URL(r.url()).pathname ===
               `/api/v1/memories/${memory.id}/source`,
           );
-          await memoryDialog
+          await detailDialog
             .getByRole('button', { name: '来源', exact: true })
             .click();
           const sourceReceipt = await actualSource;
@@ -2698,24 +2706,25 @@ suite(
             sourceLabel: expect.any(String),
             capturedAt: memory.capturedAt,
           });
-          await memoryDialog
+          await detailDialog
             .getByRole('region', { name: '记忆来源' })
             .locator('time')
             .waitFor();
           expect(sourceReads).toBe(1);
-          await button('编辑 ' + memory.summary).click();
+          await button('修改').click();
           await page
             .getByLabel('一句话', { exact: true })
             .fill('仅为周报复核摘要');
           await button('保存').click();
-          await button('删除 仅为周报复核摘要').click();
+          await page.getByRole('button', { name: /^仅为周报复核摘要/ }).click();
+          await button('删除').click();
           await page.getByText('删除这条记忆？删除后无法恢复。').waitFor();
           await button('确认删除').click();
           await page.getByText('还没有员工记忆').waitFor();
           await button('添加').click();
           await page.getByLabel('一句话', { exact: true }).fill('周报先列风险');
           await button('保存').click();
-          await button('编辑 周报先列风险').waitFor();
+          await page.getByRole('button', { name: /^周报先列风险/ }).waitFor();
           await button('清空员工记忆').click();
           const later = await seed('清空确认后并发新增');
           const conflict = page.waitForResponse(
@@ -2723,7 +2732,9 @@ suite(
           );
           await button('确认清空').click();
           expect((await conflict).status()).toBe(409);
-          await button('编辑 ' + later.summary).waitFor();
+          await page
+            .getByRole('button', { name: /^清空确认后并发新增/ })
+            .waitFor();
           await button('清空员工记忆').click();
           await page.getByText(/清空周报同事的全部 2 条员工记忆/).waitFor();
           let committed = 0;
@@ -2741,14 +2752,21 @@ suite(
           expect(committed).toBe(200);
           const after = await seed('丢回执后新写');
           await button('核对清空结果').click();
-          await button('编辑 ' + after.summary).waitFor();
-          expect(await button('编辑 ' + later.summary).count()).toBe(0);
-          expect(await button('编辑 周报先列风险').count()).toBe(0);
+          await page.getByRole('button', { name: /^丢回执后新写/ }).waitFor();
+          expect(
+            await page
+              .getByRole('button', { name: /^清空确认后并发新增/ })
+              .count(),
+          ).toBe(0);
+          expect(
+            await page.getByRole('button', { name: /^周报先列风险/ }).count(),
+          ).toBe(0);
           await button('返回员工详情').click();
           await button('员工记忆').click();
-          await button('编辑 ' + after.summary).waitFor();
+          await page.getByRole('button', { name: /^丢回执后新写/ }).waitFor();
           await f.db`update allrice_employee_instances set archived_at=now() where id=${colleague.id}`;
           expect((await checkReceipt()).status()).toBe(403);
+          await page.getByRole('button', { name: /^丢回执后新写/ }).click();
           await memoryDialog.waitFor({ state: 'detached' });
           expect(await button('员工记忆').count()).toBe(0);
           expect(await page.getByText(after.summary).count()).toBe(0);

@@ -11,14 +11,11 @@ import {
   PersonalMemoryPairSchema,
   type EmployeeMemoryRecord,
 } from '@allrice/contracts';
-import { Button, IconButton } from '@allrice/ui/workbench';
+import { Button } from '@allrice/ui/workbench';
 import {
   Input,
-  IconEditOutlineRegular,
-  IconTrashOutlineRegular,
   IconPlusOutlineRegular,
   IconChevronRightOutlineRegular,
-  IconChevronDownOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { DshTextarea } from '../../components/dsh-textarea';
 import {
@@ -51,6 +48,22 @@ type Draft = {
 };
 type Clear = { version: string; count: number; key: string; unknown?: boolean };
 
+function sameVersion(row: MemoryRow, detail: EmployeeMemoryRecord) {
+  return (
+    row.revision === detail.revision && row.pairDigest === detail.pairDigest
+  );
+}
+
+function memoryStatus(row: MemoryRow) {
+  if (row.state === 'pending') return 'pending';
+  return row.resident === false ? 'folded' : 'active';
+}
+const statusLabels = {
+  active: '生效中',
+  folded: '已归档',
+  pending: '历史草稿',
+};
+
 export function EmployeeMemoryEntry(props: Props) {
   return (
     <Entry
@@ -81,6 +94,7 @@ function Entry(props: Props) {
   return (
     <>
       <Button
+        size="field"
         variant="outline"
         startIcon={<WorkbenchIcon kind="experience" size={16} />}
         onClick={(event) => setOpener(event.currentTarget)}
@@ -114,8 +128,6 @@ function EmployeeMemoryManager(
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
   const [more, setMore] = useState<MemoryList>();
-  const [reference, setReference] = useState('');
-  const [effect, setEffect] = useState('');
   const mounted = useRef(false);
   const [lifetime] = useState(() => new AbortController());
   const [client] = useState(() =>
@@ -138,7 +150,15 @@ function EmployeeMemoryManager(
   const detailRead = useRef<AbortController | null>(null);
   const back = useRef(close);
   const onBack = useCallback(() => back.current(), []);
+  const returnToDetail = useCallback(() => {
+    if (saving) return;
+    setDraft(undefined);
+    setDiscard(false);
+    setError('');
+  }, [saving]);
   const refresh = useCallback(() => {
+    detailRead.current?.abort();
+    setDeleting(undefined);
     setMore(undefined);
     setRevision((n) => n + 1);
   }, []);
@@ -181,6 +201,11 @@ function EmployeeMemoryManager(
       }
       if (deleting) {
         setDeleting(undefined);
+        return;
+      }
+      if (expanded) {
+        setError('');
+        setExpanded(undefined);
         return;
       }
       if (clear && !clear.unknown) {
@@ -229,6 +254,17 @@ function EmployeeMemoryManager(
           refresh();
           return;
         }
+        if (!more) {
+          setExpanded((current) => {
+            if (!current) return;
+            const row = next[current.state].find(
+              (item) => item.id === current.id,
+            );
+            return row && sameVersion(row, current)
+              ? { ...current, resident: row.resident }
+              : undefined;
+          });
+        }
         setPage(
           more
             ? {
@@ -268,25 +304,21 @@ function EmployeeMemoryManager(
       clearTimeout(timer);
     };
   }, [client, search, more, revision, loseAccess, refresh]);
-  async function inspect(row: MemoryRow, editing: boolean) {
+  async function inspect(row: MemoryRow) {
     detailRead.current?.abort();
     setError('');
-    if (!editing && expanded?.id === row.id) {
-      setExpanded(undefined);
-      return;
-    }
     const guard = new AbortController();
     detailRead.current = guard;
     try {
       const result = await client.detail(row, guard.signal);
       if (guard.signal.aborted) return;
-      if (editing)
-        setDraft({
-          row: result,
-          summary: result.summary,
-          details: result.details ?? '',
-        });
-      else setExpanded(result);
+      // The list supplies residency. Never attach it to a different version.
+      if (!sameVersion(row, result)) {
+        setError('记忆已变化，请重新读取。');
+        refresh();
+        return;
+      }
+      setExpanded({ ...result, resident: row.resident });
     } catch (cause) {
       if (guard.signal.aborted) return;
       if (cause instanceof MemoryAccessLost) loseAccess(cause);
@@ -298,21 +330,6 @@ function EmployeeMemoryManager(
   );
   // r1-exempt(own-text): 只比对本页固定的读取失败提示，决定是否展示重新读取按钮。
   const canRetryRead = error === memoryReadFailed;
-  async function checkReceipt() {
-    if (saving || !reference.trim()) return;
-    setSaving(true);
-    setEffect('');
-    try {
-      const result = await client.receipt(reference.trim(), lifetime.signal);
-      if (!lifetime.signal.aborted) setEffect(result);
-    } catch (cause) {
-      if (lifetime.signal.aborted) return;
-      if (cause instanceof MemoryAccessLost) loseAccess(cause);
-      else setEffect(memoryUnknown);
-    } finally {
-      if (!lifetime.signal.aborted) setSaving(false);
-    }
-  }
   async function write() {
     if (saving) return;
     setSaving(true);
@@ -360,16 +377,35 @@ function EmployeeMemoryManager(
   const count = page ? page.counts.active + page.counts.pending : 0;
   const locked = saving || !!clear || !!deleting;
   const cancel = (
-    <Button variant="outline" disabled={saving} onClick={onBack}>
+    <Button size="field" variant="outline" disabled={saving} onClick={onBack}>
       取消
     </Button>
   );
   return (
     <EmployeeDetailsSubview
-      title="员工记忆"
+      title={
+        draft
+          ? draft.row
+            ? '修改记忆'
+            : '新增记忆'
+          : expanded
+            ? '记忆详情'
+            : '员工记忆'
+      }
+      backLabel={
+        discard
+          ? '继续编辑'
+          : deleting
+            ? '取消删除'
+            : draft?.row
+              ? '返回记忆详情'
+              : draft || expanded || (clear && !clear.unknown)
+                ? '返回记忆列表'
+                : '返回员工详情'
+      }
       onDismiss={draft || saving ? onBack : undefined}
       opener={props.opener}
-      onBack={onBack}
+      onBack={draft?.row && !discard ? returnToDetail : onBack}
     >
       <section className={css.page} aria-label={props.name + '的员工记忆'}>
         {error && (
@@ -377,6 +413,7 @@ function EmployeeMemoryManager(
             {error}{' '}
             {canRetryRead && (
               <Button
+                size="field"
                 variant="outline"
                 onClick={() => {
                   setError('');
@@ -390,39 +427,53 @@ function EmployeeMemoryManager(
         )}
         {draft ? (
           <>
-            <h3>{draft.row ? '编辑记忆' : '添加记忆'}</h3>
-            <label>
-              一句话 <small>{Array.from(draft.summary).length} / 40 字</small>
-              <Input
-                data-modal-autofocus
-                aria-label="一句话"
-                value={draft.summary}
-                disabled={saving}
-                onChange={(e) =>
-                  setDraft({ ...draft, summary: e.target.value })
-                }
-              />
-            </label>
-            <label>
-              详细说明（选填）{' '}
-              <small>{Array.from(draft.details).length} / 2000 字</small>
-              <DshTextarea
-                rows={6}
-                value={draft.details}
-                disabled={saving}
-                onChange={(e) =>
-                  setDraft({ ...draft, details: e.target.value })
-                }
-              />
-            </label>
+            <div className={css.fields}>
+              <label className={css.field}>
+                <span>
+                  <span>一句话</span>
+                  <span>{Array.from(draft.summary).length} / 40 字</span>
+                </span>
+                <Input
+                  className={css.summaryInput}
+                  data-modal-autofocus
+                  aria-label="一句话"
+                  value={draft.summary}
+                  disabled={saving}
+                  onChange={(e) =>
+                    setDraft({ ...draft, summary: e.target.value })
+                  }
+                />
+              </label>
+              <label className={css.field}>
+                <span>
+                  <span>详细说明（选填）</span>
+                  <span>{Array.from(draft.details).length} / 2000 字</span>
+                </span>
+                <DshTextarea
+                  aria-label="详细说明（选填）"
+                  rows={6}
+                  value={draft.details}
+                  disabled={saving}
+                  onChange={(e) =>
+                    setDraft({ ...draft, details: e.target.value })
+                  }
+                />
+              </label>
+              <p className={css.hint}>保存后立即生效</p>
+            </div>
             {discard ? (
               <div role="alert">
                 放弃未保存的修改？
                 <div className={css.actions}>
-                  <Button variant="outline" onClick={() => setDiscard(false)}>
+                  <Button
+                    size="field"
+                    variant="outline"
+                    onClick={() => setDiscard(false)}
+                  >
                     继续编辑
                   </Button>
                   <Button
+                    size="field"
                     onClick={() => {
                       setDiscard(false);
                       setDraft(undefined);
@@ -434,8 +485,16 @@ function EmployeeMemoryManager(
               </div>
             ) : (
               <div className={css.actions}>
-                {cancel}
                 <Button
+                  size="field"
+                  variant="outline"
+                  disabled={saving}
+                  onClick={draft.row ? returnToDetail : onBack}
+                >
+                  放弃编辑
+                </Button>
+                <Button
+                  size="field"
                   disabled={!pair.success || saving}
                   onClick={() => void write()}
                 >
@@ -444,11 +503,80 @@ function EmployeeMemoryManager(
               </div>
             )}
           </>
+        ) : expanded ? (
+          <>
+            <div>
+              <small className={css.status} data-state={memoryStatus(expanded)}>
+                {statusLabels[memoryStatus(expanded)]}
+              </small>
+              <h3 className={css.heading}>{expanded.summary}</h3>
+            </div>
+            <div className={css.footer}>
+              <p className={expanded.details ? css.detail : css.empty}>
+                {expanded.details ?? '无详细说明'}
+              </p>
+              <small className={css.meta}>
+                {expanded.state === 'pending'
+                  ? '添加于 '
+                  : expanded.resident === false
+                    ? '更新于 '
+                    : '生效于 '}
+                {new Date(expanded.updatedAt)
+                  .toLocaleDateString('zh-CN', {
+                    month: '2-digit',
+                    day: '2-digit',
+                  })
+                  .replace('/', '-')}
+              </small>
+            </div>
+            <EmployeeMemorySource memoryId={expanded.id} onRead={readSource} />
+            {deleting ? (
+              <div role="alert">
+                删除这条记忆？删除后无法恢复。
+                <div className={css.actions}>
+                  {cancel}
+                  <Button
+                    size="field"
+                    variant="outline"
+                    className={css.danger}
+                    disabled={saving}
+                    onClick={() => void write()}
+                  >
+                    确认删除
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className={css.actions}>
+                <Button
+                  size="field"
+                  variant="ghost"
+                  className={css.remove}
+                  disabled={saving}
+                  onClick={() => setDeleting(expanded)}
+                >
+                  删除
+                </Button>
+                <Button
+                  size="field"
+                  onClick={() =>
+                    setDraft({
+                      row: expanded,
+                      summary: expanded.summary,
+                      details: expanded.details ?? '',
+                    })
+                  }
+                >
+                  修改
+                </Button>
+              </div>
+            )}
+          </>
         ) : (
           <>
             <p>
               {props.name}
-              会记住你的工作偏好。已收起的记忆不再自动带入对话，仍可查看或修改。
+              会记住你的工作偏好。已归档的记忆不再自动带入对话，仍可查看或修改。
             </p>
             <div className={css.actions}>
               <Input
@@ -466,6 +594,7 @@ function EmployeeMemoryManager(
                 }}
               />
               <Button
+                size="field"
                 variant="outline"
                 startIcon={<IconPlusOutlineRegular size={16} />}
                 disabled={locked || !page}
@@ -482,80 +611,34 @@ function EmployeeMemoryManager(
               <div>
                 {[...page.active, ...page.pending].map((row) => (
                   <article key={row.id} className={css.item}>
-                    <div className={css.row}>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        className={css.summary}
-                        aria-expanded={expanded?.id === row.id}
-                        disabled={locked}
-                        onClick={() => void inspect(row, false)}
-                      >
-                        <span>
-                          {row.summary}
-                          <small>
-                            {row.sourceLabel}
-                            {row.state === 'active' && row.resident === false
-                              ? ' · 已收起'
-                              : ''}{' '}
-                            ·{' '}
-                            {new Date(row.updatedAt).toLocaleDateString(
-                              'zh-CN',
-                            )}
-                          </small>
-                        </span>
-                        {expanded?.id === row.id ? (
-                          <IconChevronDownOutlineRegular size={16} />
-                        ) : (
-                          <IconChevronRightOutlineRegular size={16} />
-                        )}
-                      </Button>
-                      <IconButton
-                        aria-label={'编辑 ' + row.summary}
-                        disabled={locked}
-                        onClick={() => void inspect(row, true)}
-                      >
-                        <IconEditOutlineRegular size={16} />
-                      </IconButton>
-                      <IconButton
-                        aria-label={'删除 ' + row.summary}
-                        disabled={locked}
-                        onClick={() => {
-                          detailRead.current?.abort();
-                          setError('');
-                          setDeleting(row);
-                        }}
-                      >
-                        <IconTrashOutlineRegular size={16} />
-                      </IconButton>
-                    </div>
-                    {expanded?.id === row.id && (
-                      <>
-                        <p className={css.detail}>
-                          {expanded.details ?? '没有详细说明'}
-                        </p>
-                        <EmployeeMemorySource
-                          memoryId={row.id}
-                          onRead={readSource}
-                        />
-                      </>
-                    )}
-                    {deleting?.id === row.id && (
-                      <div role="alert">
-                        删除这条记忆？删除后无法恢复。
-                        <div className={css.actions}>
-                          {cancel}
-                          <Button
-                            variant="outline"
-                            className={css.danger}
-                            disabled={saving}
-                            onClick={() => void write()}
-                          >
-                            确认删除
-                          </Button>
-                        </div>
-                      </div>
-                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      className={css.summary}
+                      aria-label={
+                        row.summary + '，' + statusLabels[memoryStatus(row)]
+                      }
+                      disabled={locked}
+                      onClick={() => void inspect(row)}
+                    >
+                      <i
+                        className={css.itemDot}
+                        aria-hidden="true"
+                        data-state={memoryStatus(row)}
+                      />
+                      <span>
+                        {row.summary}
+                        <small>
+                          {row.sourceLabel}
+                          {row.state === 'active' && row.resident === false
+                            ? ' · 已归档'
+                            : ''}{' '}
+                          ·{' '}
+                          {new Date(row.updatedAt).toLocaleDateString('zh-CN')}
+                        </small>
+                      </span>
+                      <IconChevronRightOutlineRegular size={16} />
+                    </Button>
                   </article>
                 ))}
               </div>
@@ -572,6 +655,7 @@ function EmployeeMemoryManager(
             )}
             {page && (page.nextActiveCursor || page.nextPendingCursor) && (
               <Button
+                size="field"
                 variant="outline"
                 disabled={locked || loading}
                 onClick={() => {
@@ -582,42 +666,18 @@ function EmployeeMemoryManager(
                 加载更多
               </Button>
             )}
-            {!clear && page && (
-              <details>
-                <summary>核对记忆操作</summary>
-                <div className={css.row}>
-                  <Input
-                    aria-label="操作标识"
-                    placeholder="输入原操作标识"
-                    value={reference}
-                    disabled={locked}
-                    onChange={(event) => {
-                      setReference(event.target.value);
-                      setEffect('');
-                    }}
-                  />
-                  <Button
-                    variant="outline"
-                    disabled={locked || !reference.trim()}
-                    onClick={() => void checkReceipt()}
-                  >
-                    核对结果
-                  </Button>
-                </div>
-                {effect && <p role="status">{effect}</p>}
-              </details>
-            )}
             {clear ? (
               <div role="alert" className={css.footer}>
                 <strong>
                   清空{props.name}的全部 {clear.count} 条员工记忆？
                 </strong>
                 <p>
-                  包括已收起的记忆和历史草稿，清空后无法恢复。聊天记录、员工人设、企业资料、其他员工的记忆和历史审计记录不受影响。
+                  包括已归档的记忆和历史草稿，清空后无法恢复。聊天记录、员工人设、企业资料、其他员工的记忆和历史审计记录不受影响。
                 </p>
                 <div className={css.actions}>
                   {!clear.unknown && cancel}
                   <Button
+                    size="field"
                     className={css.danger}
                     variant="outline"
                     disabled={saving}
@@ -633,6 +693,7 @@ function EmployeeMemoryManager(
                 <div className={css.footer}>
                   <div className={css.actions}>
                     <Button
+                      size="field"
                       className={css.danger}
                       variant="outline"
                       disabled={locked || loading}

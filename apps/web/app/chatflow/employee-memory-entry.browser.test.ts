@@ -134,7 +134,11 @@ suite('U1 employee details personal-memory entry', () => {
   }, 30_000);
 
   async function fixture(width: number, mode = '') {
-    const page = await browser.newPage({ viewport: { width, height: 844 } });
+    const page = await browser.newPage({
+      viewport: { width, height: 844 },
+      hasTouch: width < 600,
+      isMobile: width < 600,
+    });
     page.setDefaultTimeout(5500);
     const reads: string[] = [];
     const clears: Array<{ check: boolean; key: string; version: string }> = [];
@@ -165,14 +169,6 @@ suite('U1 employee details personal-memory entry', () => {
       }
       if (!path.includes('/memories')) return route.fulfill(json({}, 404));
       expect(request.headers()['x-allrice-expected-session-id']).toBe(id(100));
-      if (path.endsWith('/check')) {
-        expect(request.postDataJSON()).toEqual({
-          workspaceId: id(4),
-          instanceId: id(7),
-          reference: id(89),
-        });
-        return route.fulfill(json({ status: 'applied', current: false }));
-      }
       if (path.endsWith('clear')) {
         const body = request.postDataJSON();
         expect(body.instanceId).toBe(id(7));
@@ -199,6 +195,27 @@ suite('U1 employee details personal-memory entry', () => {
       list.active[0]!.sourceLabel = 'AI 记住';
       list.counts.active = 27;
       list.counts.pending = 2;
+      if (path === '/api/v1/memories/' + list.active[0]!.id) {
+        const memory = { ...list.active[0]!, details: null };
+        if (mode === 'updated') memory.revision++;
+        delete memory.resident;
+        delete memory.sourceLabel;
+        return route.fulfill(json({ schemaVersion: 2, memory }));
+      }
+      if (mode.includes('states')) {
+        const extra = memoryPage(target, 2, 1);
+        list.active.push({
+          ...extra.active[1]!,
+          summary: '周报先列进度',
+          sourceLabel: '我添加',
+          resident: true,
+        });
+        list.pending.push({
+          ...extra.pending[0]!,
+          sourceLabel: '历史草稿',
+          resident: false,
+        });
+      }
       if (url.searchParams.has('search')) list.active = [];
       return route.fulfill(json(list));
     });
@@ -232,13 +249,11 @@ suite('U1 employee details personal-memory entry', () => {
           );
         await shot('entry');
         await opener.click();
-        await page.getByText(/已收起 ·/).waitFor();
+        await page.getByText(/已归档 ·/).waitFor();
         expect(reads).toEqual([id(7)]);
         await shot('list');
-        await page.getByText('核对记忆操作', { exact: true }).click();
-        await page.getByLabel('操作标识').fill(id(89));
-        await button('核对结果').click();
-        await page.getByText('已执行，条目后来有变化。').waitFor();
+        expect(await page.getByText('核对记忆操作').count()).toBe(0);
+        expect(await page.getByLabel('操作标识').count()).toBe(0);
         await button('添加').click();
         const summary = page.getByLabel('一句话', { exact: true });
         await summary.fill('🦊'.repeat(41));
@@ -248,7 +263,7 @@ suite('U1 employee details personal-memory entry', () => {
         await page.keyboard.press('Escape');
         await button('继续编辑').click();
         expect(await summary.inputValue()).toBe('🦊'.repeat(40));
-        await button('取消').click();
+        await button('放弃编辑').click();
         await button('放弃修改').click();
         await page.getByPlaceholder('搜索记忆').fill('未命中');
         await page.getByText('没有找到相关记忆').waitFor();
@@ -277,6 +292,123 @@ suite('U1 employee details personal-memory entry', () => {
     },
     30000,
   );
+  it.each([320, 390, 1440])(
+    'shows one detail layer and returns without saving at %d px',
+    async (width) => {
+      const { page, button, reads } = await fixture(
+        width,
+        'states' + (width === 390 ? '&theme=dark' : ''),
+      );
+      try {
+        await button('员工记忆').click();
+        const row = page.getByRole('button', { name: /^周报偏好/ });
+        await row.waitFor();
+        const dialog = page.getByRole('dialog');
+        const height = width < 600 ? 40 : 32;
+        const controls = async (a: string, b: string) => {
+          const boxes = await Promise.all(
+            [a, b].map((name) =>
+              button(name).evaluate((el) => {
+                const r = el.getBoundingClientRect();
+                return [
+                  parseFloat(getComputedStyle(el, '::before').height),
+                  r.y + r.height / 2,
+                  r.height,
+                ];
+              }),
+            ),
+          );
+          expect(boxes[0]).toEqual(boxes[1]);
+          expect(boxes[0]![0]).toBe(height);
+          if (width < 600) expect(boxes[0]![2]).toBeGreaterThanOrEqual(44);
+          return boxes[0]![1];
+        };
+        const input = await page.getByPlaceholder('搜索记忆').evaluate((el) => {
+          const r = el.parentElement!.getBoundingClientRect();
+          return [r.height, r.y + r.height / 2];
+        });
+        expect(input).toEqual([
+          height,
+          await button('添加').evaluate((el) => {
+            const r = el.getBoundingClientRect();
+            return r.y + r.height / 2;
+          }),
+        ]);
+        expect(
+          await button('添加').evaluate((el) =>
+            parseFloat(getComputedStyle(el, '::before').height),
+          ),
+        ).toBe(height);
+        const dots = await dialog.locator('article i').evaluateAll((nodes) =>
+          nodes.map((el) => {
+            const r = el.getBoundingClientRect(),
+              label = el.nextElementSibling!;
+            return [
+              el.getAttribute('data-state'),
+              getComputedStyle(el).borderTopColor,
+              Math.abs(
+                r.top +
+                  r.height / 2 -
+                  label.getBoundingClientRect().top -
+                  parseFloat(getComputedStyle(label).lineHeight) / 2,
+              ),
+            ];
+          }),
+        );
+        expect(dots.map((x) => x[0])).toEqual(['folded', 'active', 'pending']);
+        expect(dots[1]![1]).not.toBe(dots[0]![1]);
+        expect(dots.every((x) => Number(x[2]) <= 1)).toBe(true);
+        expect(await dialog.locator('article button').count()).toBe(3);
+        await row.click();
+        await page.getByText('无详细说明', { exact: true }).waitFor();
+        expect(await dialog.count()).toBe(1);
+        await page.getByText('已归档', { exact: true }).waitFor();
+        expect(await page.getByText('生效中', { exact: true }).count()).toBe(0);
+        await controls('删除', '修改');
+        for (const label of ['返回记忆详情', '放弃编辑']) {
+          await button('修改').click();
+          await page.getByRole('dialog', { name: '修改记忆' }).waitFor();
+          const summary = page.getByLabel('一句话', { exact: true });
+          expect(await summary.inputValue()).toBe('周报偏好');
+          const details = page.getByLabel('详细说明（选填）', { exact: true });
+          expect(await details.inputValue()).toBe('');
+          expect(await button('来源').count()).toBe(0);
+          await page.getByText('保存后立即生效', { exact: true }).waitFor();
+          await controls('放弃编辑', '保存');
+          await summary.fill('未保存变更');
+          await details.fill('未保存说明');
+          await button(label).click();
+          await page.getByRole('dialog', { name: '记忆详情' }).waitFor();
+          await page.getByText('周报偏好', { exact: true }).waitFor();
+          await page.getByText('无详细说明', { exact: true }).waitFor();
+          expect(await dialog.count()).toBe(1);
+        }
+        await button('删除').click();
+        await controls('取消', '确认删除');
+        await button('取消').click();
+        await button('返回记忆列表').click();
+        await row.waitFor();
+        await button('清空员工记忆').click();
+        await controls('取消', '确认清空');
+        expect(reads).toEqual([id(7), id(7)]);
+      } finally {
+        await page.close();
+      }
+    },
+    30000,
+  );
+  it('reloads instead of giving a changed detail the previous list status', async () => {
+    const { page, button, reads } = await fixture(390, 'updated');
+    try {
+      await button('员工记忆').click();
+      await page.getByRole('button', { name: /^周报偏好/ }).click();
+      await page.getByText('记忆已变化，请重新读取。').waitFor();
+      await expect.poll(() => reads.length).toBe(3);
+      expect(await button('修改').count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
   it.each(['shared', 'disabled', 'denied'])(
     'does not read owner data in %s views',
     async (mode) => {
@@ -307,7 +439,7 @@ suite('U1 employee details personal-memory entry', () => {
         await button('员工记忆').waitFor();
         await reopen();
         await button('员工记忆').click();
-        await button('编辑 周报偏好').waitFor();
+        await page.getByRole('button', { name: /^周报偏好/ }).waitFor();
         expect(detailsReads()).toBe(1);
         deny(status);
         await page.evaluate(() =>
@@ -329,7 +461,7 @@ suite('U1 employee details personal-memory entry', () => {
     const { page, button, reads } = await fixture(390);
     try {
       await button('员工记忆').click();
-      await button('编辑 周报偏好').waitFor();
+      await page.getByRole('button', { name: /^周报偏好/ }).waitFor();
       const current = {
         workspaceId: id(4),
         instanceId: id(7),
@@ -363,13 +495,13 @@ suite('U1 employee details personal-memory entry', () => {
     const { page, button, reads, deny } = await fixture(390);
     try {
       await button('员工记忆').click();
-      await button('编辑 周报偏好').waitFor();
+      await page.getByRole('button', { name: /^周报偏好/ }).waitFor();
       await page
         .locator('#switch-target')
         .evaluate((el: HTMLElement) => el.click());
       await page.getByText('流程哥', { exact: true }).waitFor();
       await button('员工记忆').click();
-      await button('编辑 另一员工').waitFor();
+      await page.getByRole('button', { name: /^另一员工/ }).waitFor();
       expect(reads).toEqual([id(7), id(17)]);
       await button('添加').click();
       await page.getByLabel('一句话', { exact: true }).fill('受保护的草稿');
@@ -378,7 +510,7 @@ suite('U1 employee details personal-memory entry', () => {
         window.dispatchEvent(new Event('allrice:memory-changed')),
       );
       await page
-        .getByRole('dialog', { name: '员工记忆' })
+        .getByRole('dialog', { name: '新增记忆' })
         .waitFor({ state: 'detached' });
       expect(await button('员工记忆').count()).toBe(0);
       expect(await page.getByText(/另一员工|周报偏好/).count()).toBe(0);

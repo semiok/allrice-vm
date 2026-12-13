@@ -74,6 +74,18 @@
   color: var(--dsw-static-neutral-00);
 }
 
+/* Keep paired actions level with a single-line field, regardless of variant. */
+.button[data-size='field'] {
+  --ar-workbench-height: 32px;
+}
+
+@media (pointer: coarse), (max-width: 600px) {
+  .button[data-size='field'] {
+    --ar-workbench-height: 40px;
+    min-block-size: 44px;
+  }
+}
+
 .button[data-size='sm'] {
   --ar-workbench-height: 32px;
   font: var(--ar-font-caption);

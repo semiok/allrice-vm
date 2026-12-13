@@ -80,6 +80,31 @@ const conflict = (reason: string, message = 'not a UI discriminator') =>
   );
 afterEach(() => vi.unstubAllGlobals());
 
+it('checks the original reference without issuing another memory write', async () => {
+  const request = vi.fn(async () =>
+    Response.json({ status: 'applied', current: false }),
+  );
+  vi.stubGlobal('fetch', request);
+  const result = await employeeMemoryClient(target, new Map()).receipt(
+    id(89),
+    new AbortController().signal,
+  );
+  expect(result).toBe('已执行，条目后来有变化。');
+  expect(request).toHaveBeenCalledExactlyOnceWith(
+    '/api/v1/memories/check',
+    expect.objectContaining({
+      method: 'POST',
+      body: expect.any(String),
+    }),
+  );
+  const [, options] = vi.mocked(fetch).mock.calls[0]!;
+  expect(JSON.parse(String(options!.body))).toEqual({
+    workspaceId: target.workspaceId,
+    instanceId: target.instanceId,
+    reference: id(89),
+  });
+});
+
 it('treats an archived employee as lost access without treating other 409 errors as revoked', async () => {
   vi.stubGlobal(
     'fetch',
