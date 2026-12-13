@@ -214,7 +214,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     ]);
 
     function newTurn() {
-      const result = deferred<unknown>();
+      const result = deferred<{ body: unknown; history: string }>();
       void result.promise.catch(() => {});
       return {
         id: randomUUID(),
@@ -255,12 +255,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           current.started.resolve();
           await current.release.promise;
         } else if (assistant) {
-          current.result.resolve(
-            payload.messages.find(
+          current.result.resolve({
+            body: payload.messages.find(
               (message: { role: string; toolCallId?: string }) =>
                 message.role === 'tool' && message.toolCallId === current.id,
             ),
-          );
+            history: JSON.stringify(payload.messages),
+          });
         }
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         const chunks = [
@@ -387,19 +388,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         turn.release.resolve();
       }
       const result = await waitForPromptFact(turn.result.promise, signal);
-      if (revoke) {
-        expect(result).toMatchObject({ isError: true });
-        expect(JSON.stringify(result)).not.toContain(marker);
-        expect(JSON.stringify(result)).toContain(
-          'unknown or no longer available',
-        );
-      } else {
-        expect(result).toBeDefined();
-        expect(JSON.stringify(result)).toContain(marker);
-      }
       await expect(waitForPromptFact(ack.settled, signal)).resolves.toBe(
         'ended',
       );
+      if (revoke) {
+        expect(await f.toolOutcomes()).toContainEqual(
+          expect.objectContaining({
+            sessionId,
+            callId: turn.id,
+            isError: true,
+          }),
+        );
+        expect(result.body).toBeUndefined();
+        expect(result.history).not.toContain(turn.id);
+        expect(result.history).not.toContain(marker);
+      } else {
+        expect(result.body).toBeDefined();
+        expect(JSON.stringify(result.body)).toContain(marker);
+      }
       turn = newTurn();
     }
 
