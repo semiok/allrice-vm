@@ -2063,7 +2063,7 @@ it.skipIf(!cli)(
     const releaseModel = deferred();
     void evidence.promise.catch(() => {});
     const name = 'fixture-vocational-skill';
-    const revision = 'fixture-package-version';
+    const revision = 'sha256:' + '7'.repeat(64);
     const content = 'Use the verified primary filing before quoting a figure.';
     const read = vi.fn<
       NonNullable<ReturnType<typeof SkillSource.nativeWebSkillSource>>['read']
@@ -2071,6 +2071,7 @@ it.skipIf(!cli)(
       if (request.kind === 'list')
         return {
           kind: 'catalog',
+          fence: 'sha256:' + '8'.repeat(64),
           entries: [
             {
               name,
@@ -2223,6 +2224,10 @@ it
   'fences the sealed account memory tool to its exact native occurrence (%s)',
   { tags: [tag], timeout: 45000 },
   async (mode) => {
+    vi.spyOn(SkillSource, 'nativeWebSkillSource').mockReturnValue({
+      read: async () => ({ kind: 'catalog', entries: [] }),
+      watch: async () => ({ close: () => true, throughCommit: async () => {} }),
+    });
     const fileReference = mode === 'file';
     const afterResult = mode === 'after-result';
     const denied = fileReference || afterResult;

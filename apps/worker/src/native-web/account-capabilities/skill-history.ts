@@ -152,6 +152,38 @@ function isSkillResourceCall(name: string, args: string) {
   }
 }
 
+function isSkillResourceStatus(content: Message['content']) {
+  const [block] = content;
+  if (content.length !== 1 || block?.type !== 'text') return false;
+  if (block.text === '{"kind":"skill-resource-stale"}') return true;
+  // The authored resource parser returns fixed parameter names without
+  // echoing any supplied values or resolving the resource.
+  if (
+    !block.text.startsWith(
+      '{"kind":"skill-validation-error","code":"invalid_arguments",',
+    )
+  )
+    return false;
+  try {
+    const result = JSON.parse(block.text);
+    return (
+      Object.keys(result).length === 4 &&
+      result.kind === 'skill-validation-error' &&
+      result.code === 'invalid_arguments' &&
+      Array.isArray(result.missingFields) &&
+      result.missingFields.every((field: string) =>
+        ['skillName', 'resourcePath', 'resourcePin'].includes(field),
+      ) &&
+      Array.isArray(result.invalidFields) &&
+      result.invalidFields.every((field: string) =>
+        ['skillMd', 'files', 'installationId', 'changeSummary'].includes(field),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
 function mergeSources(sources: Iterable<readonly string[]>) {
   const merged = new Set<string>();
   for (const pins of sources) for (const pin of pins) merged.add(pin);
@@ -264,6 +296,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         for (const block of event.data.message.content)
           if (block.type === 'tool-call') {
             byCall.set(block.id, sources);
+            loads.delete(block.id);
             if (block.name === 'ask_user_question')
               questions.set(
                 block.id,
@@ -301,11 +334,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         loads.delete(message.toolCallId);
         const resource =
           resourceCalls.delete(message.toolCallId) &&
-          !(
-            message.content.length === 1 &&
-            message.content[0]?.type === 'text' &&
-            message.content[0].text === '{"kind":"skill-resource-stale"}'
-          );
+          !isSkillResourceStatus(message.content);
         const name =
           !message.isError &&
           (resource && load?.phase === 'resource'
