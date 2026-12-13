@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import type {} from '@allrice/d-entry-principal/host';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
@@ -14,13 +13,10 @@ import {
   needsLiveSkillProof,
   projectSkillHistory,
   readSkillHistory,
-  readSkillLoadProof,
+  skillContentDigest as digest,
   skillHistorySource,
   type AppendSkillHistory,
 } from './skill-history.js';
-
-const digest = (value: unknown) =>
-  createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 type CommittedLoad = {
   revision: string;
@@ -29,7 +25,10 @@ type CommittedLoad = {
   messageId: string;
 };
 type TurnContext = {
-  pending: Map<string, { name: string; revision?: string }>;
+  pending: Map<
+    string,
+    { name: string; proof?: Omit<CommittedLoad, 'messageId'> }
+  >;
   committed: Map<string, CommittedLoad>;
 };
 type SkillLookup = { cwd: string; signal: AbortSignal; scope: Agent };
@@ -50,6 +49,50 @@ export function installSkillLoadGuard(
   const turns = new WeakMap<Agent['session'], TurnContext>();
   const requests = new WeakMap<AbortSignal, GenerateOptions>();
   ctx.on(
+    'tools/result',
+    (exec, result) => {
+      if (exec.name !== 'skill' || !exec.agent || result.isError) return;
+      const loaded = ctx.get('allricePrincipal')?.skills.takeToolLoad(exec);
+      const value = result.value;
+      if (
+        !loaded ||
+        !value ||
+        typeof value !== 'object' ||
+        Array.isArray(value) ||
+        !isPrincipalSkill(value)
+      )
+        return;
+      const expected = render({
+        name: loaded.name,
+        provider: value.provider,
+        resourceBase: value.resourceBase,
+        content: loaded.content,
+      });
+      if (
+        result.content.length !== 1 ||
+        result.content[0]?.type !== 'text' ||
+        result.content[0].text !== expected
+      )
+        return;
+      const content = digest(result.content);
+      const session = exec.agent.session;
+      // rc.2 normalizes around-dispatch results through the native schema. Use
+      // its final-result event and pair the receipt with the committed body.
+      appendHistory?.(session, {
+        version: 1,
+        phase: 'load',
+        callId: exec.callId,
+        name: loaded.name,
+        revision: loaded.revision,
+        digest: content,
+      });
+      const pending = turns.get(session)?.pending.get(exec.callId);
+      if (pending?.name === loaded.name)
+        pending.proof = { revision: loaded.revision, managed: true, content };
+    },
+    { global: true },
+  );
+  ctx.on(
     'session/event',
     (session, event) => {
       const current = turns.get(session);
@@ -68,18 +111,16 @@ export function installSkillLoadGuard(
       ) {
         turns.set(session, newTurnContext());
       } else if (current && event.type === 'tool/result') {
-        const { message, meta } = event.data;
+        const { message } = event.data;
         const pending = current.pending.get(message.toolCallId);
         if (!pending) return;
         current.pending.delete(message.toolCallId);
-        if (message.isError) return;
-        const managed = readSkillLoadProof(meta, pending.name);
-        const revision = managed ?? pending.revision;
-        if (revision)
+        if (
+          !message.isError &&
+          pending.proof?.content === digest(message.content)
+        )
           current.committed.set(pending.name, {
-            revision,
-            managed: !!managed,
-            content: digest(message.content),
+            ...pending.proof,
             messageId: message.id,
           });
       }
@@ -200,8 +241,8 @@ export function installSkillLoadGuard(
       if (!value || typeof value !== 'object' || Array.isArray(value))
         return result;
       if (isPrincipalSkill(value)) {
-        // The principal provider adds the exact revision from the native body
-        // read to the durable result. No second body read is needed.
+        // The final result listener pairs the principal provider's receipt
+        // with this call. The guard needs no second body read.
         current.pending.set(exec.callId, { name });
       } else {
         lookup ??= {
@@ -211,7 +252,14 @@ export function installSkillLoadGuard(
         };
         const revision = await localRevision(name, lookup, result.content);
         if (revision && sameContext())
-          current.pending.set(exec.callId, { name, revision });
+          current.pending.set(exec.callId, {
+            name,
+            proof: {
+              revision,
+              managed: false,
+              content: digest(result.content),
+            },
+          });
       }
       return result;
 

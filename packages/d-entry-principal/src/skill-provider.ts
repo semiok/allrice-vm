@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type {} from '@deepseek-ai/dsh-tools';
+import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import {
   BUNDLED_SKILL_RANK,
   type SkillProviderControl,
@@ -156,6 +156,10 @@ export function installPrincipalSkillProvider(
     | undefined
   >();
   const turns = new WeakMap<Agent, { turn: number; scope: Scope }>();
+  const completedLoads = new WeakMap<
+    ToolExecution,
+    LoadedSkill & { name: string }
+  >();
   let registry: SkillProviderControl | undefined;
   const discovery = new Map<Agent | undefined, Promise<void>>();
   const invalidate = () => registry?.invalidate();
@@ -355,12 +359,8 @@ export function installPrincipalSkillProvider(
           return result;
         const loaded = loads.get(value.name);
         if (!loaded || loaded.content !== value.content) return result;
-        return {
-          ...result,
-          meta: {
-            allriceSkill: { name: value.name, revision: loaded.revision },
-          },
-        };
+        completedLoads.set(exec, { name: value.name, ...loaded });
+        return result;
       },
       { prepend: true },
     );
@@ -368,6 +368,11 @@ export function installPrincipalSkillProvider(
   return {
     invalidate,
     run,
+    takeToolLoad(exec: ToolExecution) {
+      const loaded = completedLoads.get(exec);
+      completedLoads.delete(exec);
+      return loaded;
+    },
     observedModelRevision(name: string) {
       const catalog = current.getStore()?.catalog;
       return catalog && !catalog.changed.aborted

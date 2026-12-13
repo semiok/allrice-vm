@@ -1,12 +1,16 @@
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import { createHash } from 'node:crypto';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
 
 export function isPrincipalSkill(skill: {
   provider?: unknown;
   resourceBase?: unknown;
-}) {
+}): skill is {
+  provider: 'allrice-capabilities';
+  resourceBase: { kind: 'opaque'; description: string };
+} {
   const resources = skill.resourceBase;
   return (
     skill.provider === 'allrice-capabilities' &&
@@ -25,7 +29,16 @@ const managedInstructions =
 const revisionPattern = /^sha256:[a-f0-9]{64}$/u;
 type Message = GenerateOptions['messages'][number];
 type Phase = 'assistant' | 'compaction';
-type Proof = { version: 1; phase: Phase; anchor: number; sources: string[] };
+type Dispatch = { version: 1; phase: Phase; anchor: number; sources: string[] };
+type Load = {
+  version: 1;
+  phase: 'load';
+  callId: string;
+  name: string;
+  revision: string;
+  digest: string;
+};
+type Proof = Dispatch | Load;
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     [skillHistoryRecord]: Proof;
@@ -33,20 +46,8 @@ declare module '@deepseek-ai/dsh-session/types' {
 }
 export type AppendSkillHistory = (session: Session, record: Proof) => void;
 
-export function readSkillLoadProof(value: unknown, name: string) {
-  if (!value || typeof value !== 'object' || !('allriceSkill' in value)) return;
-  const proof = value.allriceSkill;
-  if (
-    proof &&
-    typeof proof === 'object' &&
-    'name' in proof &&
-    proof.name === name &&
-    'revision' in proof &&
-    typeof proof.revision === 'string' &&
-    revisionPattern.test(proof.revision)
-  )
-    return proof.revision;
-}
+export const skillContentDigest = (value: unknown) =>
+  createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 export function skillHistorySource(
   name: string,
@@ -77,6 +78,7 @@ function mergeSources(sources: Iterable<readonly string[]>) {
 export function readSkillHistory(events: readonly SessionEvent[]) {
   const byMessage = new Map<string, readonly string[]>();
   const byCall = new Map<string, readonly string[]>();
+  const loads = new Map<string, Load>();
   const summaries = new Map<
     number,
     { id: string; sources: readonly string[] }
@@ -104,7 +106,19 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       recordEvent.data &&
       typeof recordEvent.data === 'object'
     ) {
-      const record = recordEvent.data as Partial<Proof>;
+      const record = recordEvent.data as Proof;
+      if (record.version !== 1) continue;
+      if (record.phase === 'load') {
+        if (
+          typeof record.callId === 'string' &&
+          typeof record.name === 'string' &&
+          typeof record.revision === 'string' &&
+          revisionPattern.test(record.revision) &&
+          typeof record.digest === 'string'
+        )
+          loads.set(record.callId, record);
+        continue;
+      }
       const target =
         record.phase === 'assistant'
           ? assistant
@@ -114,7 +128,6 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
       if (
         target &&
         target.anchor === record.anchor &&
-        record.version === 1 &&
         Array.isArray(record.sources) &&
         record.sources.every((source) => typeof source === 'string')
       )
@@ -156,9 +169,15 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
         break;
       }
       case 'tool/result': {
-        const { message, meta } = event.data;
+        const { message } = event.data;
         const name = !message.isError && readManagedName(message);
-        const revision = name && readSkillLoadProof(meta, name);
+        const load = loads.get(message.toolCallId);
+        loads.delete(message.toolCallId);
+        const revision =
+          name &&
+          load?.name === name &&
+          load.digest === skillContentDigest(message.content) &&
+          load.revision;
         const own = name
           ? [
               revision
@@ -212,7 +231,7 @@ export function projectSkillHistory(
   request: GenerateOptions,
   history: ReturnType<typeof readSkillHistory>,
   allowed: ReadonlySet<string>,
-  append: ((proof: Proof) => void) | undefined,
+  append: ((proof: Dispatch) => void) | undefined,
 ) {
   const sourcesFor = (message: Message) =>
     (message.id ? history.byMessage.get(message.id) : undefined) ??
