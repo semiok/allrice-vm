@@ -513,6 +513,11 @@ export interface DEntryAccountDocument {
   readonly vmId: string;
   readonly revoked: AbortSignal;
   setConnected?(connected: boolean): void;
+  registerBrowserCarrier?(close: () => void): {
+    /** Recheck admission at the synchronous HTTP upgrade boundary. */
+    connect(): void;
+    [Symbol.dispose](): void;
+  };
   browserPresence?: {
     assertEligible(context: RequestContext, signal: AbortSignal): Promise<void>;
     track(
@@ -2671,7 +2676,7 @@ export function createDEntryAccountWorkbenchHandlers(
     socket.once('close', joined).on('error', joined);
     using signalLink = createLinkedAbortSignal([service, stop.signal]);
     const signal = signalLink.signal;
-    let peer: WebSocket | undefined;
+    const connection: { peer?: WebSocket } = {};
     let document: DEntryAccountDocument | undefined;
     let admission: Awaited<ReturnType<typeof enter>> | undefined;
     try {
@@ -2726,11 +2731,13 @@ export function createDEntryAccountWorkbenchHandlers(
           ),
         );
       document = admission.document;
-      if (
-        scope.workspaceId !== document.scope.workspaceId ||
-        peers.has(scope.accountId)
-      )
-        throw denied();
+      if (scope.workspaceId !== document.scope.workspaceId) throw denied();
+      using carrier = document.registerBrowserCarrier?.(() => {
+        const { peer } = connection;
+        if (peer?.readyState === WebSocket.OPEN) peer.close(1012);
+        stop.abort(new PersonVmError('LEASE_CONFLICT'));
+      });
+      if (peers.has(scope.accountId)) throw denied();
       const captured: CapturedPublication = { sources: [] };
       const initial = await publicationCapture.run(captured, () =>
         awaitAccountAuthorityRead(active, () =>
@@ -2751,6 +2758,7 @@ export function createDEntryAccountWorkbenchHandlers(
         try {
           active.throwIfAborted();
           assertPortalDeadline(portalExpiresAt);
+          carrier?.connect();
           wss.handleUpgrade(request, socket, head, (opened) => {
             cleanup();
             if (active.aborted) {
@@ -2758,6 +2766,7 @@ export function createDEntryAccountWorkbenchHandlers(
               reject(active.reason);
               return;
             }
+            connection.peer = opened;
             admitted.setConnected?.(true);
             if (brandMediaConnectionId)
               navigationPeers.set(opened, {
@@ -2783,7 +2792,6 @@ export function createDEntryAccountWorkbenchHandlers(
           reject(error);
         }
       });
-      peer = ws;
       const onRevoke = () =>
         closePeer(
           ws,
@@ -3224,6 +3232,7 @@ export function createDEntryAccountWorkbenchHandlers(
         await stream.return?.();
       }
     } catch (error) {
+      const { peer } = connection;
       const status = dEntryHttpProblem(error).status;
       if (!peer) {
         if (!socket.destroyed)
@@ -3237,6 +3246,7 @@ export function createDEntryAccountWorkbenchHandlers(
       // An in-flight select can still observe this peer after mux exits.
       stop.abort();
       admission?.[Symbol.dispose]();
+      const { peer } = connection;
       if (document && peer && peers.get(document.scope.accountId) === peer) {
         if (peer.readyState === WebSocket.OPEN) peer.close();
         const grant = navigationPeers.get(peer);

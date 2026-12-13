@@ -157,6 +157,7 @@ type PrepareUpgradeWake = (
   nextWakeAt: string | null;
   scheduleFingerprints: readonly string[];
   dispatch: PersonVmIdleStopDispatch;
+  beforeStop?(): void;
 }>;
 
 type ScheduledStart = Readonly<{
@@ -484,8 +485,8 @@ export class PersonVmService
           )
         : this.options.authority.authorize(context, action, signal, transaction)
       : this.options.authority.authorize(context, action, signal));
-    if (this.workerDrain && (action === 'create' || action === 'start'))
-      throw new PersonVmError('RUNTIME_NOT_READY');
+    if (action === 'create' || action === 'start')
+      this.assertWorkerStartupOpen();
     if (
       !UuidSchema.safeParse(identity.personId).success ||
       identity.organizationId !== context.organizationId ||
@@ -2864,6 +2865,9 @@ export class PersonVmService
       this.workerDrain = false;
     };
   }
+  assertWorkerStartupOpen() {
+    if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
+  }
   /** Host maintenance can settle its own retained entry work before the
    * read-only shutdown probe; the existing lifecycle lease rechecks the stop. */
   async recoverStoppedEntryWork(
@@ -3554,6 +3558,7 @@ export class PersonVmService
             throw new PersonVmError('ACTIVITY_UNKNOWN');
           if (!cursor) throw new PersonVmError('ACTIVITY_UNKNOWN');
           assertSample(binding, cursor, fenced);
+          wake.beforeStop?.();
           return stop(fenced);
         }),
     });

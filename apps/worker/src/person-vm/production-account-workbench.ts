@@ -135,7 +135,6 @@ export function createProductionAccountWorkbench(input: {
         vmStore: input.upgradeVmReader,
         accountStore: input.store,
         native: input.control,
-        assertBrowserQuiet: idle.assertBrowserQuiet,
       }),
     },
     {
@@ -626,6 +625,7 @@ export function createProductionAccountWorkbench(input: {
       );
     },
   });
+  const assertStartupOpen = () => runtime.service.assertWorkerStartupOpen();
   let uninstall: (() => void) | undefined;
   let closing: Promise<void> | undefined;
   return {
@@ -638,9 +638,19 @@ export function createProductionAccountWorkbench(input: {
       input.lifetime.throwIfAborted();
       uninstall = installDEntryAccountWorkbench({
         ...workbench,
+        async prepare(...args) {
+          // A 1012 reload can reach the old Worker during handoff. Let the
+          // existing entry page retry instead of recording a failed start.
+          assertStartupOpen();
+          const prepared = await workbench.prepare!(...args);
+          assertStartupOpen();
+          return prepared;
+        },
         async lookup(id) {
           const document = await workbench.lookup(id);
-          return document && idle.bindBrowserCarrier(document);
+          return (
+            document && idle.bindBrowserCarrier(document, assertStartupOpen)
+          );
         },
       });
     },
