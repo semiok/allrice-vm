@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   BrandMediaWorkspaceBootstrapInputSchema,
   BrandMediaWorkspaceBootstrapResultSchema,
@@ -21,6 +22,7 @@ import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import {
   assertDEntryAccountHostReader,
+  DEntryAccountHostLeaseBusy,
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
 import {
@@ -1181,6 +1183,30 @@ export async function publishDEntryAccountOutput(
       throw new DataAccessError('authentication_required');
     if (confirmedDenial) throw confirmedDenial;
     throw error;
+  }
+}
+
+/** A physical lease can briefly block a live mux. Retry only if the exact
+ * Host reported it busy before any bytes were enqueued. */
+export async function publishDEntryAccountSocketOutput(
+  publish: typeof publishDEntryAccountOutput,
+  input: DEntryAccountPublication,
+  token: string,
+  signal: AbortSignal,
+  enqueue: () => void,
+) {
+  for (;;) {
+    signal.throwIfAborted();
+    let sent = false;
+    try {
+      return await publish(input, token, signal, () => {
+        sent = true;
+        enqueue();
+      });
+    } catch (error) {
+      if (sent || !(error instanceof DEntryAccountHostLeaseBusy)) throw error;
+      await delay(100, undefined, { signal, ref: false });
+    }
   }
 }
 

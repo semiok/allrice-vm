@@ -485,8 +485,8 @@ export class PersonVmService
           )
         : this.options.authority.authorize(context, action, signal, transaction)
       : this.options.authority.authorize(context, action, signal));
-    if (action === 'create' || action === 'start')
-      this.assertWorkerStartupOpen();
+    if (this.workerDrain && (action === 'create' || action === 'start'))
+      throw new PersonVmError('RUNTIME_NOT_READY');
     if (
       !UuidSchema.safeParse(identity.personId).success ||
       identity.organizationId !== context.organizationId ||
@@ -2864,9 +2864,6 @@ export class PersonVmService
     return () => {
       this.workerDrain = false;
     };
-  }
-  assertWorkerStartupOpen() {
-    if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
   }
   /** Host maintenance can settle its own retained entry work before the
    * read-only shutdown probe; the existing lifecycle lease rechecks the stop. */

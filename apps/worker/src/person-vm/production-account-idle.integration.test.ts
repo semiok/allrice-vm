@@ -2850,7 +2850,7 @@ async function openBrowser(input: {
     DEntryAccountDocument['browserPresence']
   >['assertEligible'];
   unexpected: () => Promise<never>;
-  waitForDirectory?: Promise<void>;
+  waitForDirectory?(): Promise<void>;
   waitForHandshake?: false;
   beforeScopedAuthentication?: () => Promise<void>;
   onConnected?: (connected: boolean) => void;
@@ -2881,7 +2881,7 @@ async function openBrowser(input: {
       track,
     },
     async directory() {
-      await input.waitForDirectory;
+      await input.waitForDirectory?.();
       return {
         revision: 1,
         workspace: {
@@ -3222,7 +3222,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       async unexpected() {
         throw Error('Unexpected browser operation');
       },
-      waitForDirectory: ready.promise,
+      waitForDirectory: () => ready.promise,
     });
     const limit = { signal: AbortSignal.timeout(5000) };
     const closed = once(browser.peer, 'close', limit);
@@ -3337,7 +3337,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       async unexpected() {
         throw Error('Unexpected browser operation');
       },
-      waitForDirectory: directory.promise,
+      waitForDirectory: () => directory.promise,
       waitForHandshake: false,
     });
     const delayed = once(browser.peer, 'error', limit);
@@ -3765,6 +3765,8 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     const f = await setup();
     const { db, host, tenant } = f;
     const login = await createSession(host.personId);
+    const readDirectory = deferred();
+    const sawLease = deferred();
     onTestFinished(async () => {
       await revokeSession(login.token);
     });
@@ -3779,8 +3781,22 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       async unexpected() {
         throw Error('Unexpected browser operation');
       },
+      async waitForDirectory() {
+        await readDirectory.promise;
+        if ((await f.store.read(host.personId))?.leaseOwner) {
+          sawLease.resolve();
+          throw new AccountAuthorityLeaseBusy();
+        }
+      },
     });
-    onTestFinished(browser.close);
+    onTestFinished(async () => {
+      readDirectory.resolve();
+      await browser.close();
+    });
+    const published = once(browser.peer, 'message', {
+      signal: AbortSignal.timeout(5000),
+    });
+    void published.catch(() => {});
     const op = randomUUID();
     const session = randomUUID();
     const employee = randomUUID();
@@ -3789,7 +3805,18 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
       values (${op},${host.organizationId},${tenant.workspace},${host.personId},${employee},${employee},
         ${host.vmId},${host.instanceId},${host.leaseEpoch},${host.generation},${f.jobId},${session})`;
-    await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+    await expect(
+      f.drain({
+        async authorize() {
+          if (!(await f.store.read(host.personId))?.leaseOwner) return;
+          readDirectory.resolve();
+          await sawLease.promise;
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+    expect((await published)[0].toString()).toContain(
+      'allrice-account-v1 {"type":"directory"',
+    );
     expect(browser.peer.readyState).toBe(WebSocket.OPEN);
     expect(f.h.log).not.toContain('native:stop');
 

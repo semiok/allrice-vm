@@ -1228,6 +1228,8 @@ export function createProductionPersonVmHost(input: {
           waitForStartupMemory: input.account.waitForStartupMemory,
           recover: accountControl.recover,
           restoreEgress: restoreAccountEgress,
+          upgradeInProgress: () =>
+            upgradeDraining || upgradeDrained !== undefined,
           idle: {
             idleMs: providers.platform.idleMs,
             sampleIntervalMs:

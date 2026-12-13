@@ -80,6 +80,7 @@ import {
   explainDEntryAccountBrowserDenial,
   observeAccountRead,
   publishDEntryAccountOutput,
+  publishDEntryAccountSocketOutput,
   publishDEntryBrandMediaLoginReceipt,
   readDEntrySessionPublicationSource,
   type DEntryAccountPublication,
@@ -3043,7 +3044,7 @@ export function createDEntryAccountWorkbenchHandlers(
                   frame: pin?.frame ?? frame,
                 },
           );
-          await publishAccount(proof, token, delivery, () => {
+          const enqueue = () => {
             if (
               dependencies.owner() !== owner ||
               peers.get(scope.accountId) !== ws ||
@@ -3060,7 +3061,16 @@ export function createDEntryAccountWorkbenchHandlers(
               sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');
             } else sent = send(wrapped);
             void sent.catch(() => {});
-          });
+          };
+          if (pin) await publishAccount(proof, token, delivery, enqueue);
+          else
+            await publishDEntryAccountSocketOutput(
+              publishAccount,
+              proof,
+              token,
+              delivery,
+              enqueue,
+            );
           await sent;
         } catch (error) {
           const isolatedStreamLoss =
@@ -3178,7 +3188,11 @@ export function createDEntryAccountWorkbenchHandlers(
       admitted.revoked.addEventListener('abort', onRevoke, { once: true });
       if (admitted.revoked.aborted) onRevoke();
       try {
-        await publish(admitted.directory(initial, active));
+        await publish(
+          awaitAccountAuthorityRead(active, () =>
+            admitted.directory(initial, active),
+          ),
+        );
         await admitted.mux({
           signal: active,
           current: currentOrClose,

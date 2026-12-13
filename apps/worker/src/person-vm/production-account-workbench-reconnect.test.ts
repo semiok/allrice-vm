@@ -15,13 +15,14 @@ import { WebSocket } from 'ws';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as workbenchHttp from '../d-entry/account-workbench-http.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
+import { deferred } from '../d-entry/native-entry.fixture.js';
 import type { DEntryAccountHostProcessPort } from '../native-web/account-host-supervisor.js';
+import { AccountAuthorityLeaseBusy } from './model-authorization/authority-read.js';
 import { createProductionAccountWorkbench } from './production-account-workbench.js';
 
 const runtimeFixture = vi.hoisted(() => ({
   resolve: vi.fn(),
   assertCurrentBinding: vi.fn(),
-  assertWorkerStartupOpen: vi.fn(),
   runningControl: vi.fn(),
   openWorkbenchRoot: vi.fn(),
   withIdleFence: undefined as
@@ -44,7 +45,6 @@ vi.mock('../native-web/account-runtime.js', () => ({
       service: {
         resolve: runtimeFixture.resolve,
         assertCurrentBinding: runtimeFixture.assertCurrentBinding,
-        assertWorkerStartupOpen: runtimeFixture.assertWorkerStartupOpen,
       },
     };
   },
@@ -174,6 +174,7 @@ async function createReconnectHarness(idleMs: number) {
   const token = 'fixture-session-token-123456';
   let authenticated = true;
   let cutoverOpen = true;
+  let upgradeInProgress = false;
 
   const selection = {
     workspaceId: root.workspaceId,
@@ -190,6 +191,7 @@ async function createReconnectHarness(idleMs: number) {
 
   const carrierRevocations: AbortController[] = [];
   const carrierCloses = vi.fn(async () => {});
+  const carrierRpc = vi.fn(async () => Response.json({ ok: true }));
   const readIdleSample = vi.fn(async () => ({ quiet: true, revision: 1 }));
   const lifetime = new AbortController();
 
@@ -240,7 +242,7 @@ async function createReconnectHarness(idleMs: number) {
       },
       revoked: revoked.signal,
       assertCurrent: async () => {},
-      rpc: async () => Response.json({ ok: true }),
+      rpc: carrierRpc,
       bundle: async () => new Uint8Array(),
       mux: async ({ incoming }) => {
         for await (const frame of incoming) expect(frame).toBeDefined();
@@ -300,6 +302,7 @@ async function createReconnectHarness(idleMs: number) {
       ) => work(),
     },
     lifetime: lifetime.signal,
+    upgradeInProgress: () => upgradeInProgress,
   } as unknown as Parameters<typeof createProductionAccountWorkbench>[0]);
 
   mounted.publish();
@@ -362,6 +365,30 @@ async function createReconnectHarness(idleMs: number) {
       token,
     );
 
+  const writeAppearance = (accountId: string) =>
+    postJson(
+      port,
+      '/internal/d-entry/account/rpc',
+      {
+        organizationId: root.organizationId,
+        workspaceId: root.workspaceId,
+        accountId,
+        endpoint: 'settings/mutate',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          method: 'settings/mutate',
+          rpcId: randomUUID(),
+          payload: {
+            args: {
+              ns: 'ui-theme',
+              ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+            },
+          },
+        }),
+      },
+      token,
+    );
+
   const retire = (accountId: string) =>
     postJson(
       port,
@@ -399,13 +426,19 @@ async function createReconnectHarness(idleMs: number) {
     lifetime,
     carrierRevocations,
     carrierCloses,
+    carrierRpc,
+    directory,
     readIdleSample,
     bootstrap,
     prepare: () => openAccount('prepare'),
     status,
+    writeAppearance,
     retire,
     connectMux,
     joinMux: () => mux,
+    setUpgradeInProgress(value: boolean) {
+      upgradeInProgress = value;
+    },
     setAuthenticated(value: boolean) {
       authenticated = value;
     },
@@ -505,24 +538,103 @@ describe('production account workbench reconnect grace alignment', () => {
     }
   });
 
-  it('lets a restarting browser retry preparation and rejects new sockets until startup reopens', async () => {
+  it('blocks new and already authenticated handshakes from the start of upgrade until admission reopens', async () => {
     const h = await createReconnectHarness(1_200_000);
+    const checking = deferred<void>();
+    const resumeCheck = deferred<void>();
     try {
       const accountId = await h.bootstrap();
-      runtimeFixture.assertWorkerStartupOpen.mockImplementation(() => {
-        throw new PersonVmError('RUNTIME_NOT_READY');
+      runtimeFixture.assertCurrentBinding.mockImplementationOnce(async () => {
+        checking.resolve();
+        await resumeCheck.promise;
       });
+      const pending = h.connectMux(accountId);
+      void pending.catch(() => {});
+      await checking.promise;
+      // No physical startup or per-VM fence has been acquired yet.
+      h.setUpgradeInProgress(true);
       expect((await h.prepare()).status).toBe(503);
       await expect(h.connectMux(accountId)).rejects.toThrow(
         'Unexpected server response: 503',
       );
-      runtimeFixture.assertWorkerStartupOpen.mockReset();
+      resumeCheck.resolve();
+      await expect(pending).rejects.toThrow('Unexpected server response: 503');
+      h.setUpgradeInProgress(false);
       const prepared = await h.prepare();
       expect(prepared.status).toBe(200);
       expect(JSON.parse(prepared.body)).toEqual({ state: 'ready' });
       expect((await h.connectMux(accountId)).readyState).toBe(WebSocket.OPEN);
     } finally {
-      runtimeFixture.assertWorkerStartupOpen.mockReset();
+      resumeCheck.resolve();
+      await h.close();
+    }
+  });
+
+  it('keeps an admitted appearance write from overlapping physical stop dispatch', async () => {
+    const h = await createReconnectHarness(1_200_000);
+    const admitted = deferred<void>();
+    const dispatch = deferred<void>();
+    const guestWrite = vi.fn();
+    let writing: ReturnType<typeof h.writeAppearance> | undefined;
+    try {
+      const accountId = await h.bootstrap();
+      const socket = await h.connectMux(accountId);
+      h.carrierRpc.mockImplementationOnce(async () => {
+        admitted.resolve();
+        await dispatch.promise;
+        guestWrite();
+        return Response.json({ ok: true });
+      });
+      writing = h.writeAppearance(accountId);
+      await admitted.promise;
+      h.setUpgradeInProgress(true);
+      const stop = vi.fn(async () => {});
+      await expect(
+        h.mounted.withUpgradeBrowserFence(h.host, stop),
+      ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+      expect(stop).not.toHaveBeenCalled();
+      expect(guestWrite).not.toHaveBeenCalled();
+      expect(socket.readyState).toBe(WebSocket.OPEN);
+      expect((await h.writeAppearance(accountId)).status).toBe(503);
+
+      dispatch.resolve();
+      expect((await writing).status).toBe(200);
+      expect(guestWrite).toHaveBeenCalledOnce();
+      h.setUpgradeInProgress(false);
+      const closed = once(socket, 'close');
+      await h.mounted.withUpgradeBrowserFence(h.host, async (closeBrowsers) => {
+        closeBrowsers();
+        expect((await closed)[0]).toBe(1012);
+        expect((await h.writeAppearance(accountId)).status).toBe(503);
+      });
+      expect(h.carrierRpc).toHaveBeenCalledOnce();
+    } finally {
+      dispatch.resolve();
+      await writing?.catch(() => {});
+      await h.close();
+    }
+  });
+
+  it('retries both the first mux directory and its refresh after temporary VM lease conflicts', async () => {
+    const h = await createReconnectHarness(1_200_000);
+    try {
+      const accountId = await h.bootstrap();
+      const read = vi
+        .mocked(database.readDEntryAccountDirectory)
+        .mockClear()
+        .mockRejectedValueOnce(new AccountAuthorityLeaseBusy())
+        .mockResolvedValueOnce(h.directory)
+        .mockRejectedValueOnce(new AccountAuthorityLeaseBusy());
+      const browser = await h.connectMux(accountId);
+      const [refresh] = await once(browser, 'message', {
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(refresh.toString()).toContain(
+        'allrice-account-v1 {"type":"directory"',
+      );
+      expect(browser.readyState).toBe(WebSocket.OPEN);
+      expect(read).toHaveBeenCalledTimes(4);
+    } finally {
       await h.close();
     }
   });

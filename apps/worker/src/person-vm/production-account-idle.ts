@@ -39,6 +39,7 @@ export function createProductionAccountIdle(input: {
   account: DEntryAccountHostStore;
   service(): Pick<PersonVmService, 'stopIdleAccount'>;
   enabled(host: DEntryAccountHostKey): boolean;
+  upgradeInProgress?: (() => boolean) | undefined;
   idleMs: number;
   sampleIntervalMs: number;
   leaseTtlMs: number;
@@ -82,6 +83,7 @@ export function createProductionAccountIdle(input: {
   };
   const browserCarriers = new Map<string, Set<BrowserCarrier>>();
   const upgradeBrowserFences = new Map<string, string>();
+  const presentationWrites = new Map<string, number>();
   const boundDocuments = new WeakMap<
     DEntryAccountDocument,
     DEntryAccountDocument
@@ -132,22 +134,37 @@ export function createProductionAccountIdle(input: {
     return present;
   }
 
-  function bindBrowserCarrier(
-    document: DEntryAccountDocument,
-    assertStartupOpen?: () => void,
+  function assertUpgradeAdmissionOpen(binding?: BrowserBinding) {
+    if (input.upgradeInProgress?.())
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    if (binding && upgradeBrowserFences.get(binding.personId) === binding.vmId)
+      throw new PersonVmError('LEASE_CONFLICT');
+  }
+
+  async function withPresentationWrite<T>(
+    binding: BrowserBinding,
+    work: () => Promise<T>,
   ) {
+    assertUpgradeAdmissionOpen(binding);
+    const { vmId } = binding;
+    presentationWrites.set(vmId, (presentationWrites.get(vmId) ?? 0) + 1);
+    try {
+      return await work();
+    } finally {
+      const remaining = presentationWrites.get(vmId)! - 1;
+      if (remaining) presentationWrites.set(vmId, remaining);
+      else presentationWrites.delete(vmId);
+    }
+  }
+
+  function bindBrowserCarrier(document: DEntryAccountDocument) {
     const existing = boundDocuments.get(document);
     if (existing) return existing;
     const carrier: DEntryAccountDocument = {
       ...document,
       registerBrowserCarrier(close) {
         const { personId, vmId } = document;
-        const assertOpen = () => {
-          assertStartupOpen?.();
-          if (upgradeBrowserFences.get(personId) === vmId)
-            throw new PersonVmError('LEASE_CONFLICT');
-        };
-        assertOpen();
+        assertUpgradeAdmissionOpen(document);
         const peers =
           browserCarriers.get(personId) ?? new Set<BrowserCarrier>();
         const peer = { vmId, connected: false, close };
@@ -155,7 +172,7 @@ export function createProductionAccountIdle(input: {
         browserCarriers.set(personId, peers);
         return {
           connect() {
-            assertOpen();
+            assertUpgradeAdmissionOpen(document);
             peer.connected = true;
           },
           [Symbol.dispose]() {
@@ -176,6 +193,7 @@ export function createProductionAccountIdle(input: {
   ) {
     if (upgradeBrowserFences.has(personId))
       throw new PersonVmError('LEASE_CONFLICT');
+    if (presentationWrites.has(vmId)) throw new PersonVmError('VM_ACTIVE');
     upgradeBrowserFences.set(personId, vmId);
     const peers = browserCarriers.get(personId) ?? [];
     try {
@@ -472,6 +490,8 @@ export function createProductionAccountIdle(input: {
     withIdleFence,
     observeBrowserPresence,
     trackBrowserPresence,
+    assertUpgradeAdmissionOpen,
+    withPresentationWrite,
     bindBrowserCarrier,
     withUpgradeBrowserFence,
     stopping: () => transitions.size > 0,
