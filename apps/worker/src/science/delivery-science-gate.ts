@@ -5,6 +5,7 @@ import {
   type ScienceManifestType,
 } from '@allrice/contracts';
 import {
+  ScienceCitationGateError,
   readEmployeeMaterialsSciencePackState,
   hasScienceCurves,
   isScienceRaster,
@@ -795,12 +796,9 @@ export async function extractScienceDeliveryArtifacts(
 /**
  * Out-of-transaction pre-publication L1 delivery science gate.
  *
- * - Runs ONE fast read-only lookup to check whether `allrice.materials-science`
- *   is enabled for this org & employee. Returns `null` immediately when disabled
- *   (zero overhead on non-science orgs/employees).
- * - When enabled, unpacks candidate bundles safely, verifies citations via the
- *   host CitationL1Verifier strictly OUTSIDE any PG transaction (D3), and emits
- *   sanitized structured metrics.
+ * Files declare the delivery type independently of the current grant.
+ * Only a structured science delivery reads the pack permission and can reach
+ * the remote verifier. PG transactions receive the completed verification.
  */
 export function createDeliveryScienceGateEvaluator(
   options: DeliveryScienceGateOptions = {},
@@ -818,6 +816,9 @@ export function createDeliveryScienceGateEvaluator(
     signal,
   }) {
     signal.throwIfAborted();
+    const extracted = await extractScienceDeliveryArtifacts(files, signal);
+    if (!extracted.manifestType) return null;
+
     const packState = await readPackState(
       {
         organizationId: candidate.organizationId,
@@ -828,12 +829,8 @@ export function createDeliveryScienceGateEvaluator(
       sql,
       false,
     );
-    if (!packState.enabled) {
-      return null;
-    }
-
-    const extracted = await extractScienceDeliveryArtifacts(files, signal);
-    if (!extracted.manifestType) return null;
+    if (!packState.enabled)
+      throw new ScienceCitationGateError('pack_not_enabled');
 
     const verified = await verifier.verifyBatch(extracted.citations, signal);
     const hasArchiveWarnings = extracted.archiveWarnings.length > 0;

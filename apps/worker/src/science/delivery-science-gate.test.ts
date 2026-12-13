@@ -463,7 +463,7 @@ describe('delivery-science-gate', () => {
     expect(extracted.citations[1]?.doi).toBe('10.1063/5.0005082');
   });
 
-  it('returns null with zero overhead when materials-science pack is disabled, and emits sanitized metrics when enabled', async () => {
+  it('admits ordinary files independently and verifies declared science only with the live pack grant', async () => {
     const metrics: DeliveryScienceGateMetricEvent[] = [];
     const verifierSpy = vi.fn(async () => ({
       kind: 'rate_limited' as const,
@@ -499,11 +499,12 @@ describe('delivery-science-gate', () => {
     } as DEntryNativeRunJournalOwner;
     const fakeSql = {} as ReturnType<typeof getDatabase>;
 
-    // Disabled -> immediate null, zero upstream calls, zero metrics.
+    // Ordinary files do not need the pack gate; declared science needs a live grant.
+    const readDisabledPack = vi.fn(async () => ({ enabled: false as const }));
     const disabledEvaluator = createDeliveryScienceGateEvaluator({
       verifier,
       onMetric: (m) => metrics.push(m),
-      readPackState: async () => ({ enabled: false }),
+      readPackState: readDisabledPack,
     });
     const disabledResult = await disabledEvaluator({
       candidate,
@@ -519,6 +520,17 @@ describe('delivery-science-gate', () => {
       signal: new AbortController().signal,
     });
     expect(disabledResult).toBeNull();
+    expect(readDisabledPack).not.toHaveBeenCalled();
+    await expect(
+      disabledEvaluator({
+        candidate,
+        scope,
+        files: [researchReport()],
+        sql: fakeSql,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({ code: 'pack_not_enabled' });
+    expect(readDisabledPack).toHaveBeenCalledTimes(1);
     expect(verifierSpy).not.toHaveBeenCalled();
     expect(metrics).toHaveLength(0);
 

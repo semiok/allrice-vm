@@ -324,7 +324,7 @@ suite(
       'base64',
     );
 
-    it('rejects the blocked offer and acknowledges published 429-warning and verified offers', async () => {
+    it('rejects revoked retries', async () => {
       const env = await seedLiveRun(true);
       const metrics: DeliveryScienceGateMetricEvent[] = [];
       const upstreamCalls: string[] = [];
@@ -335,7 +335,11 @@ suite(
           upstreamCalls.push(url.href);
           if (url.pathname.includes('10.1038%2Fwarn-429')) {
             if (url.origin === CROSSREF_ORIGIN) {
-              return { kind: 'rate_limited', status: 429, retryAfterMs: 1_500 };
+              return {
+                kind: 'rate_limited',
+                status: 429,
+                retryAfterMs: 1_500,
+              };
             }
             return {
               kind: 'ok',
@@ -419,6 +423,14 @@ suite(
           callId: 'reconcile-opt-out',
           callSequence: 23,
         };
+        const ordinaryOffer = {
+          ...passOffer,
+          ticket: randomUUID(),
+          callId: 'reconcile-ordinary-off',
+          callSequence: 24,
+        };
+        let rejectedOptOutAttempts = 0;
+        let revokedReads = 0;
         const setEmployeeScience = (enabled: boolean) =>
           setMeIndustryPackEmployees(
             env.context,
@@ -509,67 +521,91 @@ suite(
               ],
             },
           ],
+          [
+            ordinaryOffer.ticket,
+            {
+              offer: ordinaryOffer,
+              files: [
+                {
+                  path: '/work/ordinary-off.md',
+                  base64: Buffer.from('# Daily note').toString('base64'),
+                },
+              ],
+            },
+          ],
         ]);
 
         const stop = new AbortController();
-        const startup: NativeRunJournalOwners = {
-          runJournalOwners: () => [
-            {
-              owner: {
-                modelAdapterId: env.adapterId,
-                nativeInstanceId: env.nativeInstanceId,
-                async readPersistedRunTerminalFor() {
-                  return null;
-                },
-                async exchangeNativeDeliveryFor(request) {
-                  if (request.action === 'delivery-pending') {
-                    return [...pendingOffers.values()].map(
-                      (entry) => entry.offer,
+        const journalOwners: ReturnType<
+          NativeRunJournalOwners['runJournalOwners']
+        > = [
+          {
+            owner: {
+              modelAdapterId: env.adapterId,
+              nativeInstanceId: env.nativeInstanceId,
+              async readPersistedRunTerminalFor() {
+                return null;
+              },
+              async exchangeNativeDeliveryFor(request) {
+                if (request.action === 'delivery-pending') {
+                  return [...pendingOffers.values()]
+                    .slice(0, 4)
+                    .map((entry) => entry.offer);
+                }
+                const entry = pendingOffers.get(request.ticket);
+                if (!entry) return null;
+                if (request.action === 'delivery-read') {
+                  if (entry.offer.callId === revokedOffer.callId)
+                    revokedReads++;
+                  return { ...entry.offer, files: entry.files };
+                }
+                if (request.action === 'delivery-live') {
+                  if (entry.offer.callId === revokedOffer.callId)
+                    await setEmployeeScience(false);
+                  return true;
+                }
+                if (request.action === 'delivery-ack') {
+                  ackedCallIds.push(entry.offer.callId);
+                  pendingOffers.delete(request.ticket);
+                  return true;
+                }
+                if (request.action === 'delivery-reject') {
+                  if (
+                    entry.offer.callId === revokedOffer.callId &&
+                    ++rejectedOptOutAttempts === 1
+                  )
+                    throw new Error(
+                      'Fixture disconnected before the Guest received the rejection',
                     );
-                  }
-                  const entry = pendingOffers.get(request.ticket);
-                  if (!entry) return null;
-                  if (request.action === 'delivery-read') {
-                    return { ...entry.offer, files: entry.files };
-                  }
-                  if (request.action === 'delivery-live') {
-                    if (entry.offer.callId === revokedOffer.callId)
-                      await setEmployeeScience(false);
-                    return true;
-                  }
-                  if (request.action === 'delivery-ack') {
-                    ackedCallIds.push(entry.offer.callId);
-                    pendingOffers.delete(request.ticket);
-                    return true;
-                  }
-                  if (request.action === 'delivery-reject') {
-                    rejectedCalls.push({
-                      callId: entry.offer.callId,
-                      message: request.message,
-                    });
-                    pendingOffers.delete(request.ticket);
-                    return true;
-                  }
-                  return null;
-                },
+                  rejectedCalls.push({
+                    callId: entry.offer.callId,
+                    message: request.message,
+                  });
+                  pendingOffers.delete(request.ticket);
+                  return true;
+                }
+                return null;
               },
-              receipt: {
-                binding: {
-                  organizationId: env.organizationId,
-                  personId: env.personId,
-                  vmId: env.vmId,
-                  instanceId: env.vmInstanceId,
-                  leaseEpoch: env.leaseEpoch,
-                },
-              },
-              endpoint: {
-                workspaceId: env.workspaceId,
-                employeeInstanceId: env.f.assignment,
-                employeeVersionId: env.f.version,
-              },
-              revoked: stop.signal,
             },
-          ],
+            receipt: {
+              binding: {
+                organizationId: env.organizationId,
+                personId: env.personId,
+                vmId: env.vmId,
+                instanceId: env.vmInstanceId,
+                leaseEpoch: env.leaseEpoch,
+              },
+            },
+            endpoint: {
+              workspaceId: env.workspaceId,
+              employeeInstanceId: env.f.assignment,
+              employeeVersionId: env.f.version,
+            },
+            revoked: stop.signal,
+          },
+        ];
+        const startup: NativeRunJournalOwners = {
+          runJournalOwners: () => journalOwners,
         };
 
         const task = reconcileNativeDeliveries(
@@ -585,7 +621,11 @@ suite(
           await vi.waitFor(
             () => {
               expect(ackedCallIds).toEqual(
-                expect.arrayContaining(['reconcile-warn', 'reconcile-pass']),
+                expect.arrayContaining([
+                  'reconcile-warn',
+                  'reconcile-pass',
+                  ordinaryOffer.callId,
+                ]),
               );
               expect(rejectedCalls.map((item) => item.callId)).toContain(
                 'reconcile-blocked',
@@ -613,6 +653,8 @@ suite(
         // Blocked offer MUST NEVER be acked, and MUST immediately receive
         // structured delivery-reject feedback containing SCIENCE_CITATION_BLOCKED + DOI.
         expect(ackedCallIds).not.toContain('reconcile-blocked');
+        expect(rejectedOptOutAttempts).toBe(2);
+        expect(revokedReads).toBe(2);
         expect(ackedCallIds).not.toContain(revokedOffer.callId);
         await setEmployeeScience(true);
         const blockedReject = rejectedCalls.find(
@@ -700,7 +742,7 @@ suite(
       } finally {
         env.cleanup();
       }
-    });
+    }, 20_000);
 
     it('blocks fabricated DOI 10.9999/fake-test-doi (non-overridable draft receipt) and publishes verified DOI 10.1063/1.4812323', async () => {
       const env = await seedLiveRun(true);

@@ -1728,11 +1728,16 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
           '2026-08-06T00:00:00.123456Z',
           '2026-08-06T00:00:00.123457Z',
         ].entries()) {
+          const captureDeclaration = {
+            ...declaration,
+            replacesFeedbackIds:
+              index === 0 ? declaration.replacesFeedbackIds : latestFeedback,
+          };
           const archived = await publish(
             env,
             60 + index,
             nextPath,
-            declaration,
+            captureDeclaration,
             undefined,
             'blocked',
           );
@@ -1748,11 +1753,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
                   ? {
                       ...draft,
                       revision: {
-                        ...declaration,
-                        replacesFeedbackIds:
-                          index === 0
-                            ? declaration.replacesFeedbackIds
-                            : latestFeedback,
+                        ...captureDeclaration,
                         manifestObjectId: manifest!.draftObjectId!,
                         manifestChecksum: manifest!.candidateDigest,
                       },
