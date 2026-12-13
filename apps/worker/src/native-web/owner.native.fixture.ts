@@ -538,7 +538,7 @@ export async function setupNativeWebFixture(
        export const inject = ['tools', 'fs', 'sessionProjections', 'workingDirectory', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
-         ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : []),
+         'skills',
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountVocationalControl)} ? ['connection'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['fileUploads'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
@@ -827,7 +827,7 @@ export async function setupNativeWebFixture(
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
              brandMedia = createAccountGuestBrandMedia(ctx, config, lifetime.signal, () => brandOrigin, z);
            }
-           const { admitMemoryTools, prepareTeamModelRequest } = await installAccountEmployeeTools(ctx, {
+           const { admitMemoryTools, prepareTeamModelRequest, observeSkillLoadContext } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
              brandMedia, joinContextSections, antCollab, subagents,
              readToolTurn: id => readToolTurn?.(id) ?? 'other',
@@ -862,7 +862,7 @@ export async function setupNativeWebFixture(
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
            ctx.provide('allriceAccountGuestReady', {
-             admitMemoryTools, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
+             admitMemoryTools, observeSkillLoadContext, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
                async prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent) {
                  return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent)) ?? { request };
                },
@@ -905,7 +905,7 @@ export async function setupNativeWebFixture(
          }
          await ctx.plugin(createAccountShellExecutor(modules.shell, new AsyncLocalStorage(), {
            async run() { throw Error('No Linux execution in the account startup fixture'); },
-         }));
+         }, modules.HarnessError));
          // Match the single enrolled fixture employee without Linux provisioning.
          const employee = ${JSON.stringify(principalProfile)};
          ctx.provide('allriceAccountWorkspaceScope', {

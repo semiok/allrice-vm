@@ -1591,7 +1591,7 @@ suite(
     }
 
     it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
-      'reopens installed and upgraded authored Skill cards after logout with the new Cookie and keeps pending drafts private',
+      'reopens and confirms the same owner’s authored drafts across logins and installs once under concurrent confirmation',
       { timeout: 90_000 },
       async () => {
         const organizationSlug = 'authored-history-' + randomUUID();
@@ -1814,9 +1814,10 @@ suite(
         }
         let browser: Browser | undefined;
         const storage = await import('../storage/runtime');
+        const fixtureStorage = runtimeFixtureStorage(f.db);
         const storageMock = vi
           .spyOn(storage, 'getStorageAdapter')
-          .mockReturnValue(runtimeFixtureStorage(f.db));
+          .mockReturnValue(fixtureStorage);
         try {
           const native = await vi.waitFor(
             async () =>
@@ -2057,14 +2058,19 @@ suite(
           await original
             .getByRole('button', { name: '确认安装', exact: true })
             .waitFor();
-          const persisted = () => f.db`select id,archive is not null as pending
+          const persisted =
+            () => f.db`select id,login_session_id,archive is not null as pending
             from allrice_employee_authored_skill_drafts
             where id in ${f.db(drafts.map(({ draftId }) => draftId))}
             order by id`;
           const before = await persisted();
           expect(before).toHaveLength(3);
           expect(before.filter((row) => row.pending)).toEqual([
-            { id: pending.draftId, pending: true },
+            {
+              id: pending.draftId,
+              login_session_id: owner.login.id,
+              pending: true,
+            },
           ]);
           // Read the genuine pending draft before rotating the Cookie.
           const pendingBefore = await original.request.get(
@@ -2158,13 +2164,13 @@ suite(
             })(),
           ]);
           expect(reopened.map((response) => response.status())).toEqual([
-            200, 200, 404,
+            200, 200, 200,
           ]);
           expect(inbound).toEqual(
             expect.arrayContaining([
               { draftId: install.draftId, method: 'GET', status: 200 },
               { draftId: upgrade.draftId, method: 'GET', status: 200 },
-              { draftId: pending.draftId, method: 'GET', status: 404 },
+              { draftId: pending.draftId, method: 'GET', status: 200 },
             ]),
           );
           for (const [response, status, skill] of [
@@ -2185,22 +2191,84 @@ suite(
           await cards.nth(1).getByText('已升级', { exact: true }).waitFor();
           await cards
             .nth(2)
-            .getByText('预览已失效，请让员工重新提交。')
+            .getByRole('button', { name: '确认安装', exact: true })
             .waitFor();
-          expect(
-            await history
-              .getByRole('button', { name: /确认安装|确认升级/ })
-              .count(),
-          ).toBe(0);
-          for (const { draftId } of drafts)
+          expect(await reopened[2]!.json()).toMatchObject({
+            status: 'pending',
+          });
+          const siblingLogin = await createSession(scope.personId);
+          const sibling = await login(siblingLogin.token);
+          const confirm = (page: Page, draftId: string) =>
+            page.request.post(originalUrl(draftId), {
+              headers: headers(owner),
+              data: { enabledEmployeeIds: [] },
+            });
+          // Stop both browsers after their read and preflight, outside PG
+          // locks. Commit the first archive before releasing the second.
+          function archiveGate() {
+            let resolve!: () => void;
+            const promise = new Promise<void>((done) => {
+              resolve = done;
+            });
+            return { promise, resolve };
+          }
+          const staged = [archiveGate(), archiveGate()];
+          const release = [archiveGate(), archiveGate()];
+          const put = fixtureStorage.put.bind(fixtureStorage);
+          let uploads = 0;
+          const pauseArchive = vi
+            .spyOn(fixtureStorage, 'put')
+            .mockImplementation(async (...args) => {
+              const index = uploads++;
+              staged[index]!.resolve();
+              await release[index]!.promise;
+              return put(...args);
+            });
+          const first = apply(history, pending.draftId, '确认安装', '已安装');
+          let second: ReturnType<typeof confirm> | undefined;
+          try {
+            await Promise.race([
+              staged[0]!.promise,
+              first.then(() => {
+                throw Error(
+                  'First confirmation did not reach the archive write gate',
+                );
+              }),
+            ]);
+            second = confirm(sibling, pending.draftId);
+            await Promise.race([
+              staged[1]!.promise,
+              second.then(() => {
+                throw Error(
+                  'Second confirmation did not reach the archive write gate',
+                );
+              }),
+            ]);
+            release[0]!.resolve();
+            const installedPending = await first;
+            release[1]!.resolve();
+            const replayed = await second;
+            expect(replayed.status()).toBe(200);
             expect(
-              (
-                await history.request.post(originalUrl(draftId), {
-                  headers: headers(owner),
-                  data: { enabledEmployeeIds: [] },
-                })
-              ).status(),
-            ).toBe(404);
+              EmployeeAuthoredSkillConfirmResultSchema.parse(
+                await replayed.json(),
+              ).skill,
+            ).toEqual(installedPending);
+            expect(
+              await f.db`select version from allrice_personal_skill_versions
+              where installation_id=${installedPending.id}`,
+            ).toEqual([{ version: 1 }]);
+            expect(
+              await f.db`select request_id from allrice_personal_skill_receipts
+              where request_id=${pending.draftId}`,
+            ).toEqual([{ request_id: pending.draftId }]);
+          } finally {
+            release.forEach((gate) => gate.resolve());
+            await Promise.allSettled([first, second]);
+            pauseArchive.mockRestore();
+          }
+          expect((await confirm(history, install.draftId)).status()).toBe(409);
+          expect((await confirm(sibling, upgrade.draftId)).status()).toBe(200);
           for (const { account, threadId } of otherScopes)
             await expectDenied(history, account, threadId, upgrade.draftId);
           await expectDenied(
@@ -2212,7 +2280,9 @@ suite(
           await archive(true);
           for (const { draftId } of drafts)
             await expectDenied(history, owner, thread.id, draftId, [403, 404]);
-          expect(await persisted()).toEqual(before);
+          expect(await persisted()).toEqual(
+            before.map((row) => ({ ...row, pending: false })),
+          );
           expect(
             await f.db`select version from allrice_personal_skill_versions
             where installation_id=${installed.id} order by version`,

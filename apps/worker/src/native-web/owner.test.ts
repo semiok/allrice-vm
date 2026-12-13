@@ -223,6 +223,21 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
       },
     },
   );
+  const modelFiles = new Map(
+    withPersona.files
+      .filter(({ path }) => path.includes('/model-gateway/'))
+      .map(({ path, contents }) => [path.split('/').at(-1), contents]),
+  );
+  expect(modelFiles.get('dsh-provider.js')).toContain('#model-connection');
+  expect(JSON.parse(modelFiles.get('package.json')!).imports).toEqual({
+    '#model-connection': './model-connection.js',
+  });
+  expect(modelFiles.get('model-connection.js')).toContain(
+    'modelConnectionInterruptedCopy',
+  );
+  expect(modelFiles.get('connection-read.js')).toContain(
+    'isModelConnectionClosed',
+  );
   const layeredPatch = withPersona.files.find(({ path }) =>
     path.endsWith('/owner.patch.json'),
   );

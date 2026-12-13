@@ -244,6 +244,9 @@ export function installPrincipalSkillProvider(
                 ...(whenToUse && { whenToUse }),
                 invocation,
                 ...source,
+                // Private to the loaded definition. The native skill tool
+                // renders instructions without the provider's metadata.
+                metadata: { allriceRevision: candidate.locator },
                 content,
               };
             }

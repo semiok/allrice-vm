@@ -1,4 +1,8 @@
-import type { StorageObject, WorkbenchArtifact } from '@allrice/contracts';
+import {
+  isNativeDeliverySourceText,
+  type StorageObject,
+  type WorkbenchArtifact,
+} from '@allrice/contracts';
 import {
   ArtifactReviewError,
   parseChangesetBytes,
@@ -58,6 +62,11 @@ export async function readStaticArtifactPreview(
     artifact.version?.fileName,
     object.mediaType,
   );
+  const sourceText =
+    extension === 'svg' ||
+    isNativeDeliverySourceText(
+      artifact.version?.fileName ?? `file.${extension}`,
+    );
   const download = (reason: string) => ({
     kind: 'download_only' as const,
     reason,
@@ -71,7 +80,11 @@ export async function readStaticArtifactPreview(
       kind: 'changeset',
       changeset: parseChangesetBytes(await bytes(512_000)),
     };
-  if (!options.source && ['doc', 'docx', 'ppt', 'pptx'].includes(extension)) {
+  if (
+    !sourceText &&
+    !options.source &&
+    ['doc', 'docx', 'ppt', 'pptx'].includes(extension)
+  ) {
     if (object.sizeBytes > limits.officeInputBytes)
       return download('此文档超过 50 MiB 预览上限，请下载查看。');
     let resourceReadFailed = false;
@@ -123,7 +136,11 @@ export async function readStaticArtifactPreview(
       };
     }
   }
-  if (!options.source && ['xlsx', 'xls', 'csv', 'tsv'].includes(extension)) {
+  if (
+    !sourceText &&
+    !options.source &&
+    ['xlsx', 'xls', 'csv', 'tsv'].includes(extension)
+  ) {
     if (object.sizeBytes > limits.excel.maxBytes)
       return download('此表格超过 16 MiB 预览上限，请下载查看。');
     return {
@@ -132,9 +149,11 @@ export async function readStaticArtifactPreview(
       base64: (await bytes(limits.excel.maxBytes)).toString('base64'),
     };
   }
-  const imageMediaType =
-    previewImageMediaTypes[extension as keyof typeof previewImageMediaTypes];
+  const imageMediaType = Object.hasOwn(previewImageMediaTypes, extension)
+    ? previewImageMediaTypes[extension as keyof typeof previewImageMediaTypes]
+    : undefined;
   if (
+    !sourceText &&
     !options.source &&
     (imageMediaType || ['pdf', 'html', 'htm'].includes(extension))
   ) {
@@ -148,10 +167,14 @@ export async function readStaticArtifactPreview(
   if (
     artifact.resource &&
     options.source &&
-    (extension === 'pdf' || (imageMediaType && extension !== 'svg'))
+    !sourceText &&
+    (extension === 'pdf' || imageMediaType)
   )
     return download('此文件格式暂不支持源文本，请下载查看。');
-  if (unviewableBinaryPath(artifact.version?.fileName || `file.${extension}`))
+  if (
+    !sourceText &&
+    unviewableBinaryPath(artifact.version?.fileName || `file.${extension}`)
+  )
     return download('此文件格式暂不支持预览，请下载查看。');
   try {
     const page = artifact.resource
@@ -170,9 +193,11 @@ export async function readStaticArtifactPreview(
     return {
       kind: 'text',
       ...page,
-      mediaType: ['md', 'markdown'].includes(extension)
-        ? 'text/markdown'
-        : object.mediaType,
+      mediaType: sourceText
+        ? 'text/plain'
+        : ['md', 'markdown'].includes(extension)
+          ? 'text/markdown'
+          : object.mediaType,
     };
   } catch (error) {
     if (

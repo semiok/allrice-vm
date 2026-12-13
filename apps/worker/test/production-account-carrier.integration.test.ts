@@ -81,8 +81,6 @@ async function accountResource(
     requestId: randomUUID(),
     profile: { name: '实时会话验收' },
   });
-  const selection = { workspaceId, employeeInstanceId: employee.id };
-  const identity = await requireDEntryNativeIdentity(context, selection);
   const host: DEntryAccountHostKey = {
     organizationId,
     personId,
@@ -94,14 +92,26 @@ async function accountResource(
   const jobId = randomUUID();
   const nativeWorkspaceId = randomUUID();
   await db`insert into person_virtual_machines
-      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt,verified_web_slot_capacity)
       values (${personId},${host.vmId},${organizationId},'running','warm',true,
-        ${host.instanceId},${host.leaseEpoch},'{}')`;
+        ${host.instanceId},${host.leaseEpoch},'{}',20)`;
   await db`insert into allrice_d_entry_account_hosts
       (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
       values (${personId},${organizationId},${host.vmId},${host.instanceId},${host.leaseEpoch},
         ${host.generation},'running',${jobId},clock_timestamp())`;
-  async function createRoot(): Promise<DEntryAccountWorkbenchRoot> {
+  async function createRoot(
+    name?: string,
+  ): Promise<DEntryAccountWorkbenchRoot> {
+    const target = name
+      ? await createEmployeeInstance(context, {
+          expectedOwnerId: personId,
+          workspaceId,
+          requestId: randomUUID(),
+          profile: { name },
+        })
+      : employee;
+    const selection = { workspaceId, employeeInstanceId: target.id };
+    const identity = await requireDEntryNativeIdentity(context, selection);
     const session = await createChatSession(
       context,
       { ...selection, title: '新建对话' },
@@ -115,11 +125,11 @@ async function accountResource(
       nativeWorkspaceId,
       threadId: session.id,
       nativeSessionId: randomUUID(),
-      cwd: '/work/employees/' + employee.id,
+      cwd: '/work/employees/' + target.id,
     };
     const preset = {
       agentPreset: dEntryEmployeeAgentPresetId(
-        employee.id,
+        target.id,
         identity.employeeRevision,
         identity.employeeVersionId,
       ),
@@ -178,9 +188,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await accountResource(db);
       const initial = await createRoot();
       const sibling = await createRoot();
+      const member = await createRoot('委派成员');
       const acceptedMessage = randomUUID();
       await db`insert into allrice_d_entry_task_quotas(person_id,next_position)
-        values (${host.personId},2)`;
+        values (${host.personId},3)`;
       await db`insert into allrice_d_entry_task_queue
         (position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
          thread_id,vm_id,native_session_id,source,request_id,login_session_id,input)
@@ -245,7 +256,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             _context: unknown,
             _binding: unknown,
             identity: { threadId: string },
-          ) => (identity.threadId === initial.threadId ? initial : sibling),
+          ) =>
+            [initial, sibling, member].find(
+              (root) => root.threadId === identity.threadId,
+            ),
           runningControl: async () => ({
             host,
             jobId,
@@ -521,6 +535,79 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).toBe(false);
       await changeAssignment(true);
 
+      // The current selected employee is the only writable root. A delegated
+      // turn additionally needs its issuing prompt and exact execution fence.
+      const [lead] = await db`select id from allrice_d_entry_task_queue
+        where person_id=${host.personId} and position=2`;
+      const delegated = randomUUID();
+      const memberMessage = randomUUID();
+      const memberInput = {
+        delegation: {
+          runId: lead!.id as string,
+          nativeSessionId: initial.nativeSessionId,
+          callId: 'delegate-member',
+        },
+      };
+      await db`insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+         thread_id,vm_id,native_session_id,source,request_id,login_session_id,input)
+        values (${delegated},3,3,${host.personId},${host.organizationId},${member.workspaceId},
+          ${member.employeeInstanceId},${member.threadId},${host.vmId},${member.nativeSessionId},
+          'delegation',${'d'.repeat(64)},${login.id},${db.json(memberInput)})`;
+      await accept(3, memberMessage);
+      expect(await (await cancel(member.nativeSessionId)).json()).toMatchObject(
+        {
+          result: { ok: false },
+        },
+      );
+      await select(member);
+      const memberCancel = () => cancel(member.nativeSessionId);
+      async function expectMissingMemberOccurrence() {
+        expect(await (await memberCancel()).json()).toMatchObject({
+          result: { ok: false, error: { code: 'session/not-found' } },
+        });
+        expect(invokePage).toHaveBeenCalledTimes(2);
+      }
+      await expectMissingMemberOccurrence();
+      await db`insert into allrice_d_entry_account_execution_fences
+        (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+        values (${host.personId},${host.organizationId},${delegated},${host.generation},
+          ${host.vmId},${member.nativeSessionId},'streaming',${memberMessage},1)`;
+      await db`update allrice_d_entry_task_queue set
+        input=${db.json({ ...memberInput, teamReturnToLead: true })} where id=${delegated}`;
+      await expectMissingMemberOccurrence();
+      await db`update allrice_d_entry_task_queue set
+        input=${db.json({ delegation: { ...memberInput.delegation, nativeSessionId: sibling.nativeSessionId } })}
+        where id=${delegated}`;
+      await expectMissingMemberOccurrence();
+      const otherLogin = await createSession(host.personId);
+      await db`update allrice_d_entry_task_queue set
+        input=${db.json(memberInput)},login_session_id=${otherLogin.id} where id=${delegated}`;
+      await expectMissingMemberOccurrence();
+      await db`update allrice_d_entry_task_queue set login_session_id=${login.id}
+        where id=${delegated}`;
+      guestOccurrence = memberMessage;
+      const memberReply = await sendThroughWeb(await memberCancel());
+      expect(memberReply.status).toBe(200);
+      expect(JSON.parse(memberReply.bytes)).toMatchObject({
+        result: { ok: true, value: { accepted: true } },
+      });
+      expect(invokePage).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          endpoint: 'session/cancel',
+          args: {
+            request: { sessionId: member.nativeSessionId },
+            allriceOccurrence: memberMessage,
+          },
+        }),
+        expect.any(AbortSignal),
+      );
+      expect(
+        await db`select state from allrice_d_entry_task_queue where id=${lead!.id}`,
+      ).toEqual([{ state: 'running' }]);
+      expect(invokePage).toHaveBeenCalledTimes(3);
+      await select(initial);
+
       const archived = await post(
         'workspace/archiveSession',
         initial.nativeSessionId,
@@ -541,7 +628,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect((await afterArchive.text()).includes('"accepted":true')).toBe(
         false,
       );
-      expect(invokePage).toHaveBeenCalledTimes(2);
+      expect(invokePage).toHaveBeenCalledTimes(3);
       expect(await sendThroughWeb(stopped)).toMatchObject({ bytes: '' });
       const deniedArchive = await sendThroughWeb(archived, () =>
         changeAssignment(true),

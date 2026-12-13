@@ -18,6 +18,7 @@ import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import {
   EmployeeSkillDraftError,
   loadOfficialAuthoredSkillNames,
+  readEmployeeAuthoredSkillDraft,
   stageEmployeeAuthoredSkill,
 } from './employee-authored-skill-drafts.ts';
 import {
@@ -158,6 +159,72 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
       return { db, context, session, runId, insertWitness, buildInput };
     }
+
+    it('uses the current account login to read the original draft in its pinned thread and employee version', async () => {
+      const { db, context, session, runId, insertWitness, buildInput } =
+        await seedScenario();
+      const callId = randomUUID();
+      const witnessId = await insertWitness(callId);
+      const login = await createSession(session.personId);
+      const current = await authenticateSession(login.token, {
+        organizationId: session.organizationId,
+        workspaceId: session.workspaceId,
+      });
+      expect(current?.sessionId).toBe(login.id);
+      const scope = {
+        threadId: session.threadId,
+        instanceId: session.employeeInstanceId,
+        employeeVersionId: session.preset.employeeVersionId,
+        employeeRevision: session.preset.employeeRevision,
+      };
+      const input = buildInput('cross-login-test');
+      const draftId = await db.begin((tx) =>
+        stageEmployeeAuthoredSkill(
+          tx,
+          context,
+          session,
+          { runId, witnessId, callId },
+          input,
+          new AbortController().signal,
+          { officialSkillNames: new Set() },
+        ),
+      );
+      await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${context.sessionId!}`;
+      await expect(
+        readEmployeeAuthoredSkillDraft(context, scope, draftId),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      const read = await readEmployeeAuthoredSkillDraft(
+        current!,
+        scope,
+        draftId,
+        { archive: true },
+      );
+      expect(read.view).toMatchObject({
+        id: draftId,
+        callId,
+        status: 'pending',
+      });
+      expect(read.bytes).toEqual(Buffer.from(input.archive));
+      for (const wrong of [
+        { threadId: randomUUID() },
+        { instanceId: randomUUID() },
+        { employeeVersionId: randomUUID() },
+        { employeeRevision: scope.employeeRevision + 1 },
+      ])
+        await expect(
+          readEmployeeAuthoredSkillDraft(
+            current!,
+            { ...scope, ...wrong },
+            draftId,
+          ),
+        ).rejects.toMatchObject({ code: 'not_found' });
+      expect(
+        await db`select login_session_id,witness_id from allrice_employee_authored_skill_drafts
+        where id=${draftId}`,
+      ).toEqual([
+        { login_session_id: context.sessionId, witness_id: witnessId },
+      ]);
+    });
 
     it('never performs disk readOfficialSkillSources while holding the authored-skill-drafts advisory lock', async () => {
       const scenario = await seedScenario();

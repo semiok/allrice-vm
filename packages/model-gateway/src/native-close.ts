@@ -27,6 +27,7 @@ type Observation = {
 type OwnedCancellation = {
   cancel(error: unknown): void;
   readonly canceling: boolean;
+  readonly didSubmit?: boolean;
 };
 const dispatches = new AsyncLocalStorage<Observation>();
 const requests = new WeakMap<object, RequestClose>();
@@ -322,6 +323,23 @@ export function observeNativeClose(
         !firstWriteMayHaveFlushed &&
         !wroteBody &&
         observation.requests.size === 1
+      );
+    },
+    /** The owned dispatcher joins its single POST even when a disconnect
+     * happens before sendHeaders. An unowned fetch has no such proof. */
+    async joinedBeforeFirstWrite() {
+      const owned = observation.owned;
+      return (
+        !!owned?.settled &&
+        (await owned.settled.then(
+          () => true,
+          () => false,
+        )) &&
+        (observation.requests.size === 1 ||
+          (observation.requests.size === 0 &&
+            owned.cancellation?.didSubmit === false)) &&
+        !wroteBody &&
+        !firstWriteMayHaveFlushed
       );
     },
     run<T>(operation: () => T): T {

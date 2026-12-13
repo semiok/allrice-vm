@@ -44,7 +44,11 @@ type DraftPreview = z.infer<typeof descriptor>;
 export class EmployeeSkillDraftError extends Error {
   constructor(
     readonly code:
-      'name_conflict' | 'target_changed' | 'version_not_increased' | 'limit',
+      | 'name_conflict'
+      | 'target_changed'
+      | 'version_not_increased'
+      | 'limit'
+      | 'expired',
   ) {
     super(code);
   }
@@ -384,8 +388,8 @@ export async function readEmployeeAuthoredSkillDraft(
   if (!context.sessionId || context.actor.type !== 'user')
     throw new DataAccessError('authorization_denied');
   const db = getDatabase();
-  // Pending drafts and confirmation use the issuing login. Read-only callers
-  // can see the scoped receipt once confirmation has erased the draft archive.
+  // The route pins current employee and thread access before reading and
+  // again before delivery. The draft's login remains execution provenance.
   const [row] = await db<
     {
       archive: Uint8Array | null;
@@ -405,13 +409,13 @@ export async function readEmployeeAuthoredSkillDraft(
     left join allrice_personal_skill_receipts r on r.request_id=d.id
       and r.organization_id=d.organization_id and r.owner_id=d.owner_id
       and r.request_input->>'purpose'='d-entry-authored-skill-confirm-v1'
+    join allrice_sessions login on login.id=${context.sessionId} and login.user_id=d.owner_id
+      and login.revoked_at is null and login.expires_at>clock_timestamp()
     where d.id=${UuidSchema.parse(draftId)} and d.organization_id=${context.organizationId}
       and d.workspace_id=${context.workspaceId} and d.owner_id=${owner(context)}
       and d.employee_instance_id=${scope.instanceId} and d.thread_id=${scope.threadId}
-      and (d.login_session_id=${context.sessionId}
-        or (${!archive} and r.response is not null and d.archive is null))
-      and (r.response is not null or (d.employee_version_id=${scope.employeeVersionId}
-        and d.employee_revision=${scope.employeeRevision}))`;
+      and d.employee_version_id=${scope.employeeVersionId}
+      and d.employee_revision=${scope.employeeRevision}`;
   if (!row) throw new DataAccessError('not_found');
   const preview = descriptor.parse(row.preview);
   const receipt = row.response

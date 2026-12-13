@@ -40,6 +40,7 @@ export {
 } from './transport.ts';
 export { createOwnedModelTransport } from './owned-transport.ts';
 export { observeOwnedModelDispatch } from './native-close.ts';
+export { isModelConnectionClosed } from './connection-read.ts';
 export {
   classifyOpenAiResponses,
   OPENAI_RESPONSES_BASE_URL,

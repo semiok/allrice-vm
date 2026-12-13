@@ -15,6 +15,11 @@ import type {
   BrandMediaMemoryFrames,
 } from '@allrice/contracts';
 import {
+  isModelConnectionFailure,
+  modelConnectionInterruptedCopy,
+} from '#model-connection';
+import { isModelConnectionClosed } from './connection-read.ts';
+import {
   isModelCallReference,
   MODEL_BRAND_MEDIA_MEMORY_FIELD,
   MODEL_BRAND_MEDIA_MEMORY_HEADER,
@@ -53,6 +58,10 @@ type ManagedGuestModelCall = {
   }[];
   readonly historicalModels?: readonly LlmResolvedModelInfo[];
   readonly lifetime?: AbortSignal;
+  observeSkillLoadContext?(
+    request: GenerateOptions,
+    invocation?: AbortSignal,
+  ): void;
   prepareBrandMediaModelRequest?(request: GenerateOptions): Promise<{
     request: GenerateOptions;
     grant?: string;
@@ -359,6 +368,16 @@ export class GatewayLlmAdapter extends LlmAdapter {
           };
         }
       }
+      // The gateway may remove memory-bound history against its live seal.
+      // The Guest cannot use that history as a receipt still visible upstream.
+      this.managed?.observeSkillLoadContext?.(
+        options.messages.some(
+          (message) => MODEL_BRAND_MEDIA_MEMORY_FIELD in message,
+        )
+          ? { ...options, messages: [] }
+          : options,
+        invocation,
+      );
       yield* this.streamRequest(
         options,
         signal,
@@ -368,6 +387,19 @@ export class GatewayLlmAdapter extends LlmAdapter {
         validateToolCallIds,
         recordBrandMediaMemory,
       );
+    } catch (error) {
+      if (
+        !signal?.aborted &&
+        (isModelConnectionClosed(error) ||
+          (error instanceof TypeError &&
+            isModelConnectionFailure(undefined, error.message)))
+      )
+        throw new LlmError(
+          modelConnectionInterruptedCopy,
+          'CONNECTION_CLOSED',
+          { cause: error },
+        );
+      throw error;
     } finally {
       await release?.();
     }
@@ -500,6 +532,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
           yield chunk;
         }
       }
+      if (!terminal && response.ok)
+        throw new LlmError(modelConnectionInterruptedCopy, 'CONNECTION_CLOSED');
       if (buffer.trim() || !terminal)
         throw new LlmError(
           'Host gateway stream ended without terminal',

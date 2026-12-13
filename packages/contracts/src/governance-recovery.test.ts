@@ -33,6 +33,11 @@ describe('unknown usage recovery presentation and input', () => {
     );
     expect(modelGovernanceFailureText('UNRECOGNIZED_SECRET_ERROR')).toBeNull();
   });
+  it('asks the person to inspect current output after a connection interruption', () => {
+    expect(modelGovernanceFailureText('DSH_CONNECTION_CLOSED')).toBe(
+      '模型连接中断。请检查当前输出，再继续对话。',
+    );
+  });
   it('requires explicit acceptance, integer hold and a reason; rejects spoofed scope', () => {
     const data = {
       decisionId: randomUUID(),

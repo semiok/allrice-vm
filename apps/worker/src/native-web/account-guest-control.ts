@@ -1002,6 +1002,7 @@ export async function apply(ctx: Context, config: Configuration) {
     admitMemoryTools,
     admitScienceProxyTool,
     prepareTeamModelRequest,
+    observeSkillLoadContext,
     hasManagedWebSearch,
     hasScienceProxy,
   } = await installAccountEmployeeTools(ctx, {
@@ -2520,6 +2521,7 @@ export async function apply(ctx: Context, config: Configuration) {
     admitMemoryTools,
     admitScienceProxyTool,
     prepareTeamModelRequest,
+    observeSkillLoadContext,
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
     setVocationalTools: vocational.tools.setVocationalTools,

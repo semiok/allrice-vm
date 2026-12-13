@@ -85,3 +85,24 @@ it('retains current login and file authorization before any private byte read', 
   expect(denied.headers.get('content-disposition')).toBeNull();
   expect(ports.stream).not.toHaveBeenCalled();
 });
+
+it('serves a delivered SVG source as a nosniff text attachment', async () => {
+  const source =
+    '<svg xmlns="http://www.w3.org/2000/svg"><title>Diagram</title></svg>';
+  ports.file.mockResolvedValue({
+    object: {
+      ...object,
+      mediaType: 'text/plain',
+      sizeBytes: Buffer.byteLength(source),
+    },
+  });
+  ports.stream.mockImplementation(() => new Blob([source]).stream());
+  const response = await GET(request('diagram.svg'), params);
+  expect(response.status).toBe(200);
+  expect(response.headers.get('content-type')).toBe('text/plain');
+  expect(response.headers.get('content-disposition')).toBe(
+    "attachment; filename*=UTF-8''diagram.svg",
+  );
+  expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(await response.text()).toBe(source);
+});

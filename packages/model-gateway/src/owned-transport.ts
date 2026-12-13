@@ -219,14 +219,17 @@ export function createOwnedModelTransport(
       rejectSettled = reject;
     });
     void settled.catch(() => {});
+    let submitted = false;
     const needsUploadJoin = observeOwnedModelDispatch(settled, {
       cancel,
       get canceling() {
         return cancellation.signal.aborted;
       },
+      get didSubmit() {
+        return submitted;
+      },
     });
     lane.settled = settled;
-    let submitted = false;
     let finished = false;
     let cancelDispatched: ((error: Error) => void) | undefined;
     let sentCancellation = false;

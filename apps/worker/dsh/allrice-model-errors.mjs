@@ -1,3 +1,8 @@
+import {
+  isModelConnectionFailure,
+  modelConnectionInterruptedCopy,
+} from '@allrice/contracts/native-runtime';
+
 // AllRice compatibility at the public llm/stream seam. The pinned pi-ai
 // transport flattens structured provider errors into text; DSH then reports
 // this explicit overload receipt as PI_AI_ERROR. Do not broaden all generic
@@ -7,14 +12,27 @@ const codexOverloadMessage =
 
 export function normalizeModelFailure(chunk, options) {
   if (
-    options.provider !== 'openai-codex' ||
     options.signal?.aborted ||
     chunk.type !== 'finish' ||
-    chunk.reason?.kind !== 'error' ||
-    chunk.reason.failure?.code !== 'PI_AI_ERROR'
+    chunk.reason?.kind !== 'error'
   )
     return chunk;
-  const message = chunk.reason.failure.message;
+  const failure = chunk.reason.failure;
+  if (isModelConnectionFailure(failure?.code, failure?.message))
+    return {
+      ...chunk,
+      reason: {
+        ...chunk.reason,
+        failure: {
+          ...failure,
+          code: 'CONNECTION_CLOSED',
+          message: modelConnectionInterruptedCopy,
+        },
+      },
+    };
+  if (options.provider !== 'openai-codex' || failure?.code !== 'PI_AI_ERROR')
+    return chunk;
+  const message = failure.message;
   const code =
     message === codexOverloadMessage
       ? 'SERVER'

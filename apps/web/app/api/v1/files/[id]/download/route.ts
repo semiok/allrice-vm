@@ -36,6 +36,7 @@ export async function GET(
         'Content-Length': String(file.object.sizeBytes),
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
         'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
       },
     });
   } catch (error) {

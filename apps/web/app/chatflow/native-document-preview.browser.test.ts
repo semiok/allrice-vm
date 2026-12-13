@@ -1356,58 +1356,80 @@ suite('DSH native document previews', () => {
       await page.close();
     }
   }, 60_000);
-  it.each(['gif', 'svg'])(
-    'previews %s in the native image context on mobile',
-    async (format) => {
-      const svg =
-        '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120" onload="parent.previewEscaped=true"><rect width="240" height="120" fill="blue"/><script>parent.previewEscaped=true</script></svg>';
-      const { page, errors } = await mount(
-        [
-          {
-            name: `image.${format}`,
-            preview: {
-              kind: 'image',
-              mediaType: format === 'svg' ? 'image/svg+xml' : 'image/gif',
-              base64:
-                format === 'svg'
-                  ? encode(svg)
-                  : 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
-            },
+  it('previews GIF in the native image context on mobile', async () => {
+    const { page, errors } = await mount(
+      [
+        {
+          name: 'image.gif',
+          preview: {
+            kind: 'image',
+            mediaType: 'image/gif',
+            base64: 'R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7',
           },
-        ],
-        390,
+        },
+      ],
+      390,
+    );
+    try {
+      await loadedImage(page);
+      expect(await page.locator('[data-document-zoom-mode]').count()).toBe(1);
+      const scrollport = (await page
+        .locator('[data-document-zoom-scrollport]')
+        .elementHandle())!;
+      expect(await scrollport.evaluate((node) => node.style.height)).toBe(
+        'round(down, 100%, 1px)',
       );
-      try {
-        await loadedImage(page);
-        expect(
-          await page.evaluate(() => Reflect.get(window, 'previewEscaped')),
-        ).toBeUndefined();
-        expect(await page.locator('[data-document-zoom-mode]').count()).toBe(1);
-        const scrollport = (await page
-          .locator('[data-document-zoom-scrollport]')
-          .elementHandle())!;
-        expect(await scrollport.evaluate((node) => node.style.height)).toBe(
-          'round(down, 100%, 1px)',
-        );
-        await page.evaluate(() => Reflect.get(window, 'setPreviewItems')([]));
-        await expect
-          .poll(() => scrollport.evaluate((node) => node.isConnected))
-          .toBe(false);
-        await expect
-          .poll(() => scrollport.evaluate((node) => node.style.height))
-          .toBe('');
-        expect(
-          await scrollport.evaluate((node) =>
-            node.style.getPropertyPriority('height'),
-          ),
-        ).toBe('');
-        await scrollport.dispose();
-        expect(errors).toEqual([]);
-      } finally {
-        await page.close();
-      }
-    },
-  );
+      await page.evaluate(() => Reflect.get(window, 'setPreviewItems')([]));
+      await expect
+        .poll(() => scrollport.evaluate((node) => node.isConnected))
+        .toBe(false);
+      await expect
+        .poll(() => scrollport.evaluate((node) => node.style.height))
+        .toBe('');
+      expect(
+        await scrollport.evaluate((node) =>
+          node.style.getPropertyPriority('height'),
+        ),
+      ).toBe('');
+      await scrollport.dispose();
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+  it.each([
+    [
+      'diagram.svg',
+      '<svg xmlns="http://www.w3.org/2000/svg"><title>Source diagram</title></svg>',
+    ],
+    ['POSCAR', 'Cell lattice source'],
+    ['analysis.py', 'print("Source file")'],
+  ])('renders %s as read-only source on mobile', async (name, text) => {
+    const { page, errors } = await mount(
+      [
+        {
+          name,
+          preview: {
+            kind: 'text',
+            mediaType: 'text/plain',
+            text,
+            offset: 1,
+            lines: 1,
+            eof: true,
+          },
+        },
+      ],
+      390,
+    );
+    try {
+      await page.getByText(text, { exact: true }).waitFor();
+      expect(await page.locator('img, iframe, object, embed').count()).toBe(0);
+      expect(await page.locator('[contenteditable="true"]').count()).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
   it.each([1440, 390])(
     'renders a stored tool search response and its exact source text at %ipx',
     async (width) => {

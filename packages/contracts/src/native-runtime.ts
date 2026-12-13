@@ -9,6 +9,10 @@ export {
   ReferenceImageFailureSchema,
 } from './reference-image.ts';
 export { ModelTransportFailureCodeSchema } from './model-diagnostics.ts';
+export {
+  isModelConnectionFailure,
+  modelConnectionInterruptedCopy,
+} from './model-connection.ts';
 export { allRiceToolManifest } from './tool-manifest.ts';
 export {
   ReferenceSearchInputSchema,

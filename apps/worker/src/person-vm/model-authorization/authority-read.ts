@@ -1,6 +1,9 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { DEntryAccountHostLeaseBusy } from '@allrice/database';
-import type { ModelDispatchRetryBudget } from '@allrice/model-gateway';
+import {
+  isModelConnectionClosed,
+  type ModelDispatchRetryBudget,
+} from '@allrice/model-gateway';
 import {
   createLinkedAbortSignal,
   type LinkedAbortSignal,
@@ -14,6 +17,7 @@ export class AccountAuthorityLeaseBusy extends PersonVmError {
 }
 
 function authorityConnectionBusy(error: unknown) {
+  if (isModelConnectionClosed(error)) return true;
   if (!(error instanceof Error)) return false;
   if (!('code' in error)) {
     // pg emits these code-less connection and query errors.
@@ -36,7 +40,6 @@ function authorityConnectionBusy(error: unknown) {
         '57014',
         '25P04',
         'CONNECT_TIMEOUT',
-        'CONNECTION_CLOSED',
         'ECONNREFUSED',
         'ECONNRESET',
         'EPIPE',
@@ -72,6 +75,7 @@ export async function awaitAccountAuthorityRead<T>(
   let waiting = signal;
   let budget: ModelDispatchRetryBudget | undefined;
   let retryLifetime: LinkedAbortSignal | undefined;
+  let retriedConnection = false;
   try {
     for (;;) {
       waiting.throwIfAborted();
@@ -83,6 +87,10 @@ export async function awaitAccountAuthorityRead<T>(
       } catch (error) {
         signal.throwIfAborted();
         if (!retry(error)) throw error;
+        if (!budget && isModelConnectionClosed(error)) {
+          if (retriedConnection) throw error;
+          retriedConnection = true;
+        }
         if (
           !budget &&
           error instanceof AccountAuthorityLeaseBusy &&

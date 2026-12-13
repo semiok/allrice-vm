@@ -156,7 +156,11 @@ type Dispatch = () => Promise<unknown>;
 
 /** Produced only by checks that precede the backend operation. */
 export class DEntryVocationalInputError extends HandlerError {
-  constructor(message: string, code = 'TOOL_INPUT_INVALID') {
+  constructor(
+    message: string,
+    code = 'TOOL_INPUT_INVALID',
+    readonly skill?: string,
+  ) {
     super(code, message, false);
   }
 }
@@ -321,14 +325,25 @@ export async function prepareDEntryVocationalBackend(
             const skill = skills.find(
               ({ source }) => source.name === args.skill,
             );
-            const resource = skill?.source.resources.find(
+            if (!skill)
+              throw new DEntryVocationalInputError(
+                '当前无法读取该技能，请使用当前对话中已授权的技能名称。',
+                'TOOL_SKILL_NOT_AVAILABLE',
+              );
+            const resource = skill.source.resources.find(
               ({ path }) => path === args.path,
             );
-            if (!skill || !resource || resource.bytes > 64_000)
-              throw new HandlerError(
-                'TOOL_SOURCE_CHANGED',
-                '技能资源不可用',
-                false,
+            if (!resource)
+              throw new DEntryVocationalInputError(
+                '此相对路径不存在于已授权的技能中，请使用技能说明中的资源路径。',
+                'TOOL_SKILL_RESOURCE_NOT_FOUND',
+                skill.source.name,
+              );
+            if (resource.bytes > 64_000)
+              throw new DEntryVocationalInputError(
+                '此资源超过 64,000 字节的读取上限，请选择较小的资源。',
+                'TOOL_SKILL_RESOURCE_TOO_LARGE',
+                skill.source.name,
               );
             const bytes = await readOfficialResource(
               skill.source,

@@ -14,6 +14,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  EmployeeSkillDraftError,
   PersonalSkillError,
   ReferenceLibraryError,
   getVocationalSkillPanelCatalog,
@@ -122,7 +123,17 @@ function skillWriteError(
   operation: 'confirm' | 'disable' | 'preview' | 'manage' | 'read',
 ) {
   let response: Response;
-  if (error instanceof SkillPreviewError || error instanceof FileArchiveError)
+  if (error instanceof EmployeeSkillDraftError && error.code === 'expired')
+    response = apiProblem({
+      status: 410,
+      code: 'VALIDATION_FAILED',
+      retryable: false,
+      message: '技能预览已过期，请让员工重新提交。',
+    });
+  else if (
+    error instanceof SkillPreviewError ||
+    error instanceof FileArchiveError
+  )
     response = apiProblem({
       status: 422,
       code: 'VALIDATION_FAILED',
@@ -447,6 +458,8 @@ export async function confirmEmployeePanelAuthoredSkill(
         { headers: workbenchFileHeaders },
       );
     }
+    if (draft.view.status === 'expired')
+      throw new EmployeeSkillDraftError('expired');
     if (
       !draft.bytes ||
       draft.view.status !== 'pending' ||

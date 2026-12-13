@@ -38,7 +38,10 @@ import {
   finishReferenceProcessing,
 } from './reference-processing.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
-import { readWorkbenchDeliverables } from './workbench-files.ts';
+import {
+  readWorkbenchDeliverables,
+  readWorkbenchFile,
+} from './workbench-files.ts';
 import { createChatSession } from './workspace/service.ts';
 import {
   createRuntimeFixtureDatabase,
@@ -780,6 +783,35 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
       { version: 1, visibility: 'private', state: 'ready' },
       { version: 2, visibility: 'private', state: 'ready' },
     ]);
+    const sourceNames = ['POSCAR', 'sample.cif', 'analysis.py', 'figure.SVG'];
+    const sourceCapture = {
+      ...capture('source-present', '', 27),
+      files: sourceNames.map((name) => ({
+        path: '/work/' + name,
+        base64: Buffer.from(name).toString('base64'),
+      })),
+    };
+    const sourceDelivery = await publishCapturedDEntryDelivery(
+      candidate,
+      sourceCapture,
+      disk,
+      assertCurrent,
+      signal,
+      db,
+    );
+    expect(sourceDelivery.outcome).toBe('published');
+    const delivered = await db`select v.file_name, v.format, o.id, o.media_type
+      from allrice_deliverable_versions v join allrice_storage_objects o on o.id=v.object_id
+      where v.id in ${db(sourceDelivery.versionIds)}`;
+    expect(delivered).toHaveLength(sourceNames.length);
+    for (const row of delivered) {
+      expect(row).toMatchObject({ format: 'text', media_type: 'text/plain' });
+      expect(sourceNames).toContain(row.file_name);
+      const { object } = await readWorkbenchFile(context, row.id, db);
+      expect(await new Response(await disk.get(object)).text()).toBe(
+        row.file_name,
+      );
+    }
 
     let didLock!: () => void;
     let releaseLock!: () => void;

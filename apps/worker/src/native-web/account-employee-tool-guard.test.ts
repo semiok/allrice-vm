@@ -26,6 +26,7 @@ import {
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
 import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   appendPluginRecord,
@@ -58,6 +59,7 @@ import {
   accountScienceProxyProof,
   accountWebSearchProof,
   createAccountScheduleMutationQueue,
+  createAccountShellExecutor,
   createAccountSubagentAuthority,
   installAccountEmployeeToolGuard,
   installAccountEmployeeTools,
@@ -1195,11 +1197,19 @@ async function managedFixture(
   mode: 'read-only' | 'workspace-write' = 'read-only',
   antCollab?: Parameters<typeof installAccountEmployeeTools>[1]['antCollab'],
   restrictBrandMedia?: true,
+  delegated?: true,
 ) {
   const ctx = new Context();
   await ctx.plugin(SystemPrompt, {});
   await ctx.plugin(SessionProjectionRegistry);
   await ctx.plugin(ToolRuntime, {});
+  if (delegated) {
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(RepeatToolReminder, {
+      thresholds: [3, 5, 8],
+      argumentsPreviewChars: 500,
+    });
+  }
   const lifetime = new AbortController();
   const employeeInstanceId = randomUUID();
   const nativeSessionId = randomUUID();
@@ -1230,7 +1240,9 @@ async function managedFixture(
   const agent = {
     id: nativeSessionId,
     options: {},
-    session: { id: nativeSessionId, header: {}, append },
+    session: delegated
+      ? ctx.sessions.create(SessionId(nativeSessionId), {})
+      : { id: nativeSessionId, header: {}, append },
   } as unknown as Agent;
   const peerEmployeeId = randomUUID();
   const peerBinding = {
@@ -1328,7 +1340,10 @@ async function managedFixture(
     ask: askUserQuestion,
     askTimed: askUserQuestion,
   } as unknown as Context['userQuestions']);
-  ctx.provide('agents', {} as Context['agents']);
+  ctx.provide('agents', {
+    get: (id: string) =>
+      id === agent.id ? agent : id === peer.id ? peer : undefined,
+  } as unknown as Context['agents']);
   await ctx.plugin(SkillRegistry, {});
   const skill = {
     name: 'fixture-vocational-skill',
@@ -1339,6 +1354,7 @@ async function managedFixture(
     content: 'Use the verified source before drawing a conclusion.',
   };
   let enabled = true;
+  let version = '1.0';
   let invalidate: () => void;
   await ctx.plugin({
     inject: ['skills'],
@@ -1356,7 +1372,7 @@ async function managedFixture(
             return enabled &&
               cwd === binding.cwd &&
               candidate.locator === skill.name
-              ? skill
+              ? { ...skill, metadata: { version } }
               : undefined;
           },
         };
@@ -1381,10 +1397,11 @@ async function managedFixture(
         accountBrandMediaDescriptor,
       )
     : undefined;
+  let installed!: Awaited<ReturnType<typeof installAccountEmployeeTools>>;
   await ctx.plugin({
     inject: ['tools'],
     async apply(scope) {
-      await installAccountEmployeeTools(scope, {
+      installed = await installAccountEmployeeTools(scope, {
         modules,
         linux: { run: shell },
         writes: { register, finish },
@@ -1411,6 +1428,7 @@ async function managedFixture(
         antCollab,
         brandMedia,
         readCurrent,
+        ...(delegated && { readToolTurn: () => 'other' as const }),
       });
     },
   });
@@ -1448,6 +1466,13 @@ async function managedFixture(
     append,
     shellArgs,
     skill,
+    installed,
+    changeSkillVersion() {
+      version = '2.0';
+    },
+    invalidateSkillCatalog() {
+      invalidate();
+    },
     disableSkill() {
       enabled = false;
       invalidate();
@@ -1467,6 +1492,123 @@ async function managedFixture(
     },
   };
 }
+
+it('keeps the native reminder visible on a delegated turn and suppresses only committed in-context skill loads', async () => {
+  const h = await managedFixture('read-only', undefined, undefined, true);
+  try {
+    const { session } = h.agent;
+    session.append('turn/start', { turn: 1 });
+    const messages: GenerateOptions['messages'] = [];
+    let step = 0;
+    const load = async (context = messages) => {
+      const invocation = new AbortController().signal;
+      const request: GenerateOptions = {
+        provider: 'fixture',
+        model: 'fixture',
+        sessionId: h.agent.id,
+        messages: [...context],
+        signal: invocation,
+      };
+      const projected = await h.installed.prepareTeamModelRequest!(request);
+      const outbound = projected?.request ?? request;
+      h.installed.observeSkillLoadContext(outbound, invocation);
+      const callId = ToolCallId(randomUUID());
+      const name = 'skill';
+      const args = { name: h.skill.name };
+      session.append(
+        'assistant/message',
+        {
+          message: createAssistantMessage({
+            source: { provider: 'fixture', model: 'fixture' },
+            content: [
+              {
+                type: 'tool-call',
+                id: callId,
+                name,
+                arguments: JSON.stringify(args),
+              },
+            ],
+          }),
+          turn: 1,
+          step: ++step,
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      );
+      const result = await h.ctx.tools.execute({
+        agent: h.agent,
+        name,
+        callId,
+        arguments: args,
+        signal: invocation,
+      });
+      const message = createToolResultMessage({
+        callId,
+        content: result.content,
+        isError: result.isError,
+      });
+      session.append(
+        'tool/result',
+        { turn: 1, step, message },
+        { surfaceOp: 'append' },
+      );
+      messages.push(message, ...(result.additionalContexts ?? []));
+      return { result, outbound };
+    };
+    const first = (await load()).result;
+    expect(first, JSON.stringify(first)).toMatchObject({ isError: false });
+    for (let count = 2; count <= 4; count++) {
+      h.invalidateSkillCatalog();
+      const { result, outbound } = await load();
+      expect(result).toMatchObject({
+        isError: true,
+        error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+      });
+      expect(result.content).toEqual([
+        {
+          type: 'text',
+          text: '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。',
+        },
+      ]);
+      if (count === 4)
+        expect(outbound.messages).toContainEqual(
+          expect.objectContaining({
+            role: 'user',
+            source: {
+              kind: 'repeat-tool-reminder',
+              form: 'notice',
+              summary: 'skill × 3',
+            },
+          }),
+        );
+    }
+    // A removed result must not count even when the original journal survives.
+    expect((await load([])).result).toMatchObject({ isError: false });
+    h.changeSkillVersion();
+    expect((await load()).result).toMatchObject({ isError: false });
+    session.append('compaction/end', {
+      compactionId: CompactionId(randomUUID()),
+      turn: 1,
+    });
+    expect((await load()).result).toMatchObject({ isError: false });
+    session.append(
+      'user/message',
+      createUserMessage({
+        content: [{ type: 'text', text: '检查下一份。' }],
+        source: { kind: 'user' },
+      }),
+      { surfaceOp: 'append' },
+    );
+    expect((await load()).result).toMatchObject({ isError: false });
+    h.disableSkill();
+    const revoked = (await load()).result;
+    expect(revoked).toMatchObject({ isError: true });
+    expect(JSON.stringify(revoked)).not.toContain('SKILL_ALREADY_LOADED');
+    expect(JSON.stringify(revoked)).not.toContain(h.skill.content);
+  } finally {
+    await h.close();
+  }
+});
 
 it('blocks the registered employee tools when a BrandMedia root owns the turn', async () => {
   const fixture = await managedFixture('read-only', undefined, true);
@@ -2071,6 +2213,7 @@ it.each([
   'account-employee-tool-prompt-v16',
   'account-employee-tool-prompt-v17',
   'account-employee-tool-prompt-v18',
+  'account-employee-tool-prompt-v20',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {
@@ -2638,7 +2781,13 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
         ...h.shellArgs,
         workdir: '/work/employees/other',
       }),
-    ).toMatchObject({ isError: true });
+    ).toMatchObject({
+      isError: true,
+      error: {
+        info: { code: 'TOOL_INPUT_INVALID' },
+        message: expect.stringContaining('workdir must be a relative path'),
+      },
+    });
     expect(await h.call('bash', h.shellArgs, { ...h.agent })).toMatchObject({
       isError: true,
     });
@@ -2695,6 +2844,118 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
     expect(await h.call('bash', h.shellArgs)).toMatchObject({ isError: true });
     expect(h.shell).not.toHaveBeenCalled();
   } finally {
+    await h.close();
+  }
+});
+
+it('reports correctable Bash input errors and executes only the corrected call', async () => {
+  const h = await managedFixture();
+  try {
+    for (const [args, field] of [
+      [{ workdir: '../outside' }, 'workdir'],
+      [{ workdir: h.binding.cwd }, 'workdir'],
+      [{ workdir: null }, 'workdir'],
+      [{ timeoutMs: 0 }, 'timeoutMs'],
+      [{ timeoutMs: 'bad' }, 'timeoutMs'],
+    ] as const) {
+      const result = await h.call('bash', { ...h.shellArgs, ...args });
+      expect(result).toMatchObject({
+        isError: true,
+        error: {
+          info: { code: 'TOOL_INPUT_INVALID' },
+          message: expect.stringContaining(field),
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain(h.binding.cwd);
+    }
+    for (const [field, value] of [
+      ['env', {}],
+      ['stdin', ''],
+      ['onExpiry', 'none'],
+      ['sandboxPolicy', {}],
+      ['stdoutMaxBytes', 49_153],
+    ] as const)
+      expect(
+        await h.call('bash', { ...h.shellArgs, [field]: value }),
+      ).toMatchObject({
+        isError: true,
+        error: {
+          info: { code: 'TOOL_INPUT_UNSUPPORTED' },
+          message: expect.stringContaining(field),
+        },
+      });
+    expect(h.shell).not.toHaveBeenCalled();
+    expect(h.register).not.toHaveBeenCalled();
+    await expect(
+      h.call('bash', { ...h.shellArgs, workdir: '.', timeoutMs: 1000 }),
+    ).resolves.toMatchObject({ isError: false });
+    expect(h.shell).toHaveBeenCalledOnce();
+  } finally {
+    await h.close();
+  }
+});
+
+it('classifies unsupported host shell fields and denies callers without a dispatch credential', async () => {
+  const h = await managedFixture();
+  const ctx = new Context();
+  try {
+    const current = new AsyncLocalStorage<{
+      binding: DEntryEmployeeSessionBinding;
+      signal: AbortSignal;
+    }>();
+    const modules = await loadAccountEmployeeToolModules(import.meta.filename);
+    await ctx.plugin(
+      createAccountShellExecutor(
+        modules.shell,
+        current,
+        { run: h.shell },
+        modules.HarnessError,
+      ),
+    );
+    const shell = ctx.get('shell')!;
+    const base = {
+      command: 'printf valid',
+      sandboxPolicy: {
+        mode: 'read-only' as const,
+        workspaceRoot: h.binding.cwd,
+      },
+    };
+    expect(() => shell.resolve({ ...base, env: {} })).toThrow(
+      'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
+    );
+    current.run(
+      { binding: h.binding, signal: new AbortController().signal },
+      () => {
+        for (const [request, field, code] of [
+          [{ ...base, env: {} }, 'env', 'TOOL_INPUT_UNSUPPORTED'],
+          [{ ...base, stdin: '' }, 'stdin', 'TOOL_INPUT_UNSUPPORTED'],
+          [
+            { ...base, onExpiry: 'none' as const },
+            'onExpiry',
+            'TOOL_INPUT_UNSUPPORTED',
+          ],
+          [
+            { ...base, sandboxPolicy: undefined },
+            'sandboxPolicy.mode',
+            'TOOL_INPUT_UNSUPPORTED',
+          ],
+          [
+            { ...base, stdoutMaxBytes: 49_153 },
+            'stdoutMaxBytes',
+            'TOOL_INPUT_INVALID',
+          ],
+        ] as const)
+          expect(() => shell.resolve(request)).toThrow(
+            expect.objectContaining({
+              code,
+              message: expect.stringContaining(field),
+            }),
+          );
+      },
+    );
+    expect(h.shell).not.toHaveBeenCalled();
+  } finally {
+    await ctx.fiber.dispose();
     await h.close();
   }
 });

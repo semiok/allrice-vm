@@ -1954,10 +1954,39 @@ export function createProductionAccountCarrier(
                     and q.claim_generation=${native.host.generation}
                     and q.claim_instance_id=${native.host.instanceId}
                     and q.claim_epoch=${native.host.leaseEpoch}
-                    and q.source='prompt' and q.state='running'
-                    and q.login_session_id=${loginId}
+                    and q.state='running' and q.login_session_id=${loginId}
                     and q.native_generation=${native.host.generation}
-                    and q.native_message_id is not null and q.native_receipt_id is not null`;
+                    and q.native_message_id is not null and q.native_receipt_id is not null
+                    and (
+                      q.source='prompt'
+                      or (
+                        q.source='delegation'
+                        and q.input->>'teamReturnToLead' is distinct from 'true'
+                        and q.native_instance_id=q.claim_instance_id
+                        and q.native_epoch=q.claim_epoch
+                        and exists (
+                          select 1 from allrice_d_entry_task_queue lead
+                          where lead.id=case
+                            when pg_input_is_valid(q.input->'delegation'->>'runId','uuid')
+                            then (q.input->'delegation'->>'runId')::uuid
+                          end
+                            and lead.source='prompt' and lead.login_session_id=q.login_session_id
+                            and lead.person_id=q.person_id and lead.organization_id=q.organization_id
+                            and lead.vm_id=q.vm_id
+                            and lead.native_session_id=q.input->'delegation'->>'nativeSessionId'
+                            and lead.native_session_id<>q.native_session_id
+                            and lead.employee_instance_id<>q.employee_instance_id
+                        )
+                        and exists (
+                          select 1 from allrice_d_entry_account_execution_fences f
+                          where f.execution_id=q.id and f.generation=q.claim_generation
+                            and f.person_id=q.person_id and f.organization_id=q.organization_id
+                            and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+                            and f.message_id=q.native_message_id and f.cursor=q.native_cursor
+                            and f.stage in ('accepted','streaming') and f.superseded_by is null
+                        )
+                      )
+                    )`;
                   checking.throwIfAborted();
                   return task?.native_message_id;
                 },

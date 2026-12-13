@@ -259,7 +259,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
 
       let revision = 0;
-      async function change(operation: 'install' | 'enable' | 'disable') {
+      async function change(
+        operation: 'install' | 'enable' | 'disable',
+        instanceId = employee.id,
+      ) {
         const updating = manageOfficialVocationalSkill(
           context,
           {
@@ -269,7 +272,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             requestId: randomUUID(),
             expectedRevision: revision,
             operation,
-            ...(operation !== 'install' && { instanceId: employee.id }),
+            ...(operation !== 'install' && { instanceId }),
           },
           async (candidate, tx) => {
             await requireEmployeePanelsAccess(candidate, selection, tx, {
@@ -280,7 +283,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
         const [updated] = await Promise.all([updating, readTeamStatus()]);
         revision = updated.revision;
-        expect(updated.enabledEmployeeIds.includes(employee.id)).toBe(
+        expect(updated.enabledEmployeeIds.includes(instanceId)).toBe(
           operation === 'enable',
         );
       }
@@ -296,6 +299,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       const deliveries = new Map<string, Delivery>();
       type NativeCall = { name: string; args: unknown };
+      function expectSkillRepeatReminder(messages: unknown) {
+        expect(messages).toContainEqual(
+          expect.objectContaining({
+            role: 'user',
+            source: {
+              kind: 'repeat-tool-reminder',
+              form: 'notice',
+              summary: 'skill × 3',
+            },
+          }),
+        );
+      }
+      const repeatedSkillResult = {
+        isError: true,
+        text: '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。',
+      };
       type Turn = {
         expected: boolean;
         upstreamUnavailable: boolean;
@@ -1848,6 +1867,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         [receiver.id, 14],
         [second.id, 5],
       ]);
+      await change('enable', colleague.id);
       for (const [delivery, target] of [
         [receiver, colleague],
         [second, secondColleague],
@@ -1994,6 +2014,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       )
                     : undefined;
                 const score = scores.get(task.id);
+                const checksSkillRepeat = task.id === receiver.id;
                 const started = await beginTurn(
                   task,
                   root,
@@ -2001,9 +2022,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     expected: false,
                     upstreamUnavailable: false,
                     runtimeDispatch: true,
-                    nativeCalls: [],
+                    nativeCalls: checksSkillRepeat
+                      ? Array.from({ length: 4 }, () => ({
+                          name: 'skill',
+                          args: { name: market.name },
+                        }))
+                      : [],
                     async reply(messages) {
                       if (score !== undefined) {
+                        if (checksSkillRepeat)
+                          expectSkillRepeatReminder(messages);
                         workersStarted.add(root.nativeSessionId);
                         if (workersStarted.size === 2) bothStarted.resolve();
                         await waitForPromptFact(releaseScores.promise, active);
@@ -2117,6 +2145,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               if (!current) return { kind: 'unknown' };
               const terminal = await finishTurn(current.active);
               expect(terminal.reason).toBe('completed');
+              if (task.id === receiver.id) {
+                expect(current.active.turn.nativeResults).toEqual([
+                  {
+                    isError: false,
+                    text: expect.stringContaining(instructions),
+                  },
+                  repeatedSkillResult,
+                  repeatedSkillResult,
+                  repeatedSkillResult,
+                ]);
+              }
               executing.delete(task.id);
               return {
                 kind: 'succeeded',
@@ -2346,6 +2385,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         releaseScores.resolve();
         await runtime.close();
       }
+      await change('disable', colleague.id);
       expect(
         await teamControl(undefined, receiver.root.nativeSessionId),
       ).toMatchObject({ enabled: true, revision: 1 });
@@ -2479,17 +2519,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
         expect(review.status).toBe(200);
         const differentLogin = await createSession(user);
-        const rejectedPreview = await readEmployeePanelAuthoredSkill(
+        const differentLoginHeaders = {
+          ...headers,
+          cookie: 'allrice_session=' + differentLogin.token,
+        };
+        const reopened = await readEmployeePanelAuthoredSkill(
           new Request(href, {
-            headers: {
-              ...headers,
-              cookie: 'allrice_session=' + differentLogin.token,
-            },
+            headers: differentLoginHeaders,
           }),
           route,
         );
-        expect(rejectedPreview.status).toBe(404);
-        expect(await review.json()).toMatchObject({
+        expect(reopened.status).toBe(200);
+        const preview = await review.json();
+        expect(await reopened.json()).toEqual(preview);
+        expect(preview).toMatchObject({
           id: draftId,
           callId,
           status: 'pending',
@@ -2501,11 +2544,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         return {
           draftId,
-          confirm: (enabledEmployeeIds: string[]) =>
+          confirm: (enabledEmployeeIds: string[], useDifferentLogin = false) =>
             confirmEmployeePanelAuthoredSkill(
               new Request(href, {
                 method: 'POST',
-                headers,
+                headers: useDifferentLogin ? differentLoginHeaders : headers,
                 body: JSON.stringify({ enabledEmployeeIds }),
               }),
               route,
@@ -2578,7 +2621,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).toEqual([]);
       expect((await create.confirm([randomUUID()])).status).toBe(404);
       const [installedSkill, concurrentReplay] = await Promise.all([
-        create.confirm([employee.id]),
+        create.confirm([employee.id], true),
         create.confirm([employee.id]),
       ]);
       expect(installedSkill.status).toBe(200);
@@ -2658,14 +2701,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         signal,
       );
       reads.length = 0;
-      const load = await prompt(false, false, {
-        name: 'skill',
-        args: { name },
+      const loadSkill = { name: 'skill', args: { name } };
+      const load = await prompt(false, false, loadSkill, {
+        moreCalls: [loadSkill, loadSkill, loadSkill],
+        reply(messages) {
+          expectSkillRepeatReminder(messages);
+          return '已按技能完成核对。';
+        },
       });
       expect(load.result, JSON.stringify(reads)).toMatchObject({
         isError: false,
         text: expect.stringContaining(marker),
       });
+      expect(load.terminal.reason).toBe('completed');
+      expect(load.results.slice(1)).toEqual([
+        repeatedSkillResult,
+        repeatedSkillResult,
+        repeatedSkillResult,
+      ]);
       const resource = await submitSkill({
         operation: 'read_resource',
         skillName: name,

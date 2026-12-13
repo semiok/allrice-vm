@@ -3,6 +3,7 @@ import { posix } from 'node:path';
 import type { JSONValue, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import {
+  isNativeDeliverySourceText,
   makeObjectKey,
   type DeliveryFormat,
   type RequestContext,
@@ -65,6 +66,8 @@ const formats = {
 } as const satisfies Record<string, readonly [DeliveryFormat, string]>;
 
 function fileFormat(path: string) {
+  if (isNativeDeliverySourceText(posix.basename(path)))
+    return ['text', 'text/plain'] as const;
   const ext = posix.extname(path).slice(1).toLowerCase();
   return Object.hasOwn(formats, ext)
     ? formats[ext as keyof typeof formats]

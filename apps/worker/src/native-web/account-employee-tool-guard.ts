@@ -29,6 +29,7 @@ import type {
   ContentBlock,
   ContextFormed,
   GenerateOptions,
+  HarnessError,
   ToolSchema,
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
@@ -62,6 +63,7 @@ import {
   type ReadAccountToolLease,
 } from './account-capabilities/team-lease.js';
 import type { AccountScheduleWrite } from './account-host/wire.js';
+import { installSkillLoadGuard } from './account-capabilities/skill-load.js';
 import {
   accountDisclosurePolicy,
   brandMediaCompactionPolicy,
@@ -206,7 +208,7 @@ function withoutHumanAccountTools(
 }
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v20';
+  'account-employee-tool-prompt-v21';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 export const accountScienceProxyProof = 'account-managed-science-proxy-v1';
 
@@ -696,6 +698,35 @@ function outputTail(limit: number) {
 
 const maximumOutputBytes = 48 * 1024;
 const maximumForegroundMs = 60_000;
+const shellWorkdirError = (InputError: typeof HarnessError) =>
+  new InputError(
+    'workdir must be a relative path within the current employee workspace, for example ".". Omit it to use the current directory.',
+    'TOOL_INPUT_INVALID',
+  );
+function assertShellTimeout(
+  timeoutMs: unknown,
+  InputError: typeof HarnessError,
+) {
+  if (
+    typeof timeoutMs !== 'number' ||
+    !Number.isFinite(timeoutMs) ||
+    timeoutMs <= 0
+  )
+    throw new InputError(
+      'timeoutMs must be a positive number in milliseconds. Omit it to use the default.',
+      'TOOL_INPUT_INVALID',
+    );
+}
+function assertSupportedShellFields(
+  fields: readonly string[],
+  InputError: typeof HarnessError,
+) {
+  if (fields.length)
+    throw new InputError(
+      `This host does not support the following command fields: ${fields.join(', ')}. Remove them.`,
+      'TOOL_INPUT_UNSUPPORTED',
+    );
+}
 
 /** Live rc.2 ShellExecutor. Every spec is minted for one native ToolRuntime
  * dispatch. Only the A2 broker can start a command. */
@@ -703,6 +734,7 @@ export function createAccountShellExecutor(
   ShellExecutorBase: ShellExecutorClass,
   current: AsyncLocalStorage<ShellAuthority>,
   linux: Pick<AccountGuest, 'run'>,
+  InputError: typeof HarnessError,
   writes?: AccountEmployeeWriteObservation,
 ): CordisPlugin {
   const resolved = new WeakMap<ShellExecSpec, ShellAuthority>();
@@ -715,32 +747,51 @@ export function createAccountShellExecutor(
       const owner = current.getStore();
       if (!owner) throw Error(unavailable);
       owner.signal.throwIfAborted();
-      const timeoutMs = request.timeoutMs ?? maximumForegroundMs;
-      if (
-        !Number.isFinite(timeoutMs) ||
-        timeoutMs <= 0 ||
-        request.onExpiry === 'none' ||
-        request.stdin !== undefined ||
-        request.env !== undefined
-      )
-        throw Error(unavailable);
       const mode = request.sandboxPolicy?.mode;
+      if (mode === 'workspace-write' && !writes) throw Error(unavailable);
       if (mode !== 'workspace-write' && mode !== 'read-only')
-        throw Error(unavailable);
+        throw new InputError(
+          'sandboxPolicy.mode: this host supports workspace-write and read-only.',
+          'TOOL_INPUT_UNSUPPORTED',
+        );
+      const timeoutMs = request.timeoutMs ?? maximumForegroundMs;
+      assertShellTimeout(timeoutMs, InputError);
+      if (request.onExpiry !== undefined && request.onExpiry !== 'kill')
+        throw new InputError(
+          'onExpiry: this host only supports "kill". Omit onExpiry to use that policy.',
+          'TOOL_INPUT_UNSUPPORTED',
+        );
+      assertSupportedShellFields(
+        (['env', 'stdin'] as const).filter(
+          (field) => request[field] !== undefined,
+        ),
+        InputError,
+      );
       const { cwd } = owner.binding;
       const workdir = posix.resolve(cwd, request.workdir ?? cwd);
       const relative = posix.relative(cwd, workdir);
-      if (relative === '..' || relative.startsWith('../'))
-        throw Error(unavailable);
+      if (
+        relative === '..' ||
+        relative.startsWith('../') ||
+        workdir.includes('\0')
+      )
+        throw shellWorkdirError(InputError);
       const requestedOutput = request.stdoutMaxBytes ?? maximumOutputBytes;
-      if (!Number.isSafeInteger(requestedOutput) || requestedOutput <= 0)
-        throw Error(unavailable);
+      if (
+        !Number.isSafeInteger(requestedOutput) ||
+        requestedOutput <= 0 ||
+        requestedOutput > maximumOutputBytes
+      )
+        throw new InputError(
+          `stdoutMaxBytes must be an integer from 1 to ${maximumOutputBytes}. Omit it to use the default.`,
+          'TOOL_INPUT_INVALID',
+        );
       const spec = Object.freeze({
         command: request.command,
         workdir,
         timeoutMs: Math.min(timeoutMs, maximumForegroundMs),
         onExpiry: 'kill' as const,
-        stdoutMaxBytes: Math.min(requestedOutput, maximumOutputBytes),
+        stdoutMaxBytes: requestedOutput,
         signal: request.signal,
         sandboxPolicy: request.sandboxPolicy,
       });
@@ -1303,6 +1354,8 @@ export function installAccountEmployeeToolGuard(
     readCurrent: ReadCurrent;
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
+    skillLoads?: ReturnType<typeof installSkillLoadGuard>;
+    shellInputError?: typeof HarnessError;
     writes?: AccountEmployeeWriteObservation;
   } & AssemblyReads,
 ) {
@@ -2748,7 +2801,39 @@ export function installAccountEmployeeToolGuard(
       const dispatch = () => {
         exec.signal.throwIfAborted();
         active.throwIfAborted();
-        return next();
+        // DSH passes an absolute path to ShellExecutor after resolving the
+        // model's relative override. Only the raw argument can distinguish them.
+        const args = exec.arguments;
+        if (
+          shell &&
+          options.shellInputError &&
+          args &&
+          typeof args === 'object'
+        ) {
+          // The native Bash body consumes only its declared parameters. Reject
+          // executor-only overrides before that body can silently omit them.
+          assertSupportedShellFields(
+            [
+              'env',
+              'stdin',
+              'onExpiry',
+              'sandboxPolicy',
+              'sandboxMode',
+              'stdoutMaxBytes',
+            ].filter((field) => Object.hasOwn(args, field)),
+            options.shellInputError,
+          );
+          if (
+            'workdir' in args &&
+            (typeof args.workdir !== 'string' || posix.isAbsolute(args.workdir))
+          )
+            throw shellWorkdirError(options.shellInputError);
+          if ('timeoutMs' in args)
+            assertShellTimeout(args.timeoutMs, options.shellInputError);
+        }
+        return exec.name === 'skill' && options.skillLoads
+          ? options.skillLoads.execute(exec, previous, next)
+          : next();
       };
       if (vocational || epoch) await assertCurrent(read);
       else if (access.ant && usesToolLease(access.agent))
@@ -3903,6 +3988,10 @@ export async function installAccountEmployeeTools(
 ) {
   const current = new AsyncLocalStorage<ShellAuthority>();
   const registry = createAccountEmployeeToolRegistry(ctx);
+  const skillLoads = installSkillLoadGuard(
+    ctx,
+    input.modules.renderSkillContent,
+  );
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,
     brandMedia: input.brandMedia,
@@ -3932,12 +4021,15 @@ export async function installAccountEmployeeTools(
     current,
     lifetime: input.lifetime,
     writes: input.writes,
+    skillLoads,
+    shellInputError: input.modules.HarnessError,
   });
   await ctx.plugin(
     createAccountShellExecutor(
       input.modules.shell,
       current,
       input.linux,
+      input.modules.HarnessError,
       input.writes,
     ),
   );
@@ -3951,6 +4043,7 @@ export async function installAccountEmployeeTools(
     admitMemoryTools: registry.admitMemoryTools,
     admitScienceProxyTool: registry.admitScienceProxyTool,
     prepareTeamModelRequest,
+    observeSkillLoadContext: skillLoads.observeContext,
     hasManagedWebSearch: registry.hasManagedWebSearch,
     hasScienceProxy: registry.hasScienceProxy,
   };

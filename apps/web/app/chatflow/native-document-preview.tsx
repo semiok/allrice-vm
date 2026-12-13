@@ -22,7 +22,6 @@ export function hasSourcePreview(preview: ArtifactPreview | null) {
   return (
     preview?.kind === 'text' ||
     preview?.kind === 'html' ||
-    (preview?.kind === 'image' && preview.mediaType === 'image/svg+xml') ||
     (preview?.kind === 'spreadsheet' && ['csv', 'tsv'].includes(preview.format))
   );
 }

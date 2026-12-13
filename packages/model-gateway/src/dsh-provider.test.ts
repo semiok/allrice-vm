@@ -393,6 +393,7 @@ it('keeps the final BrandMedia projection when a Team finalizer returns only pro
     );
   vi.stubGlobal('fetch', transport);
   const resolveCallReference = vi.fn(async () => 'a'.repeat(43));
+  const observeSkillLoadContext = vi.fn();
   const options = {
     ...input(),
     sessionId: modelBinding().native.sessionId as GenerateOptions['sessionId'],
@@ -409,6 +410,7 @@ it('keeps the final BrandMedia projection when a Team finalizer returns only pro
     async prepareBrandMediaModelRequest(request) {
       return { request: { ...request, system: 'Final BrandMedia prompt.' } };
     },
+    observeSkillLoadContext,
     resolveCallReference,
   });
   expect(await collect(adapter, options)).toEqual(chunks);
@@ -418,6 +420,13 @@ it('keeps the final BrandMedia projection when a Team finalizer returns only pro
   );
   expect(JSON.parse(transport.mock.calls[0]![1]!.body as string).system).toBe(
     'Final BrandMedia prompt.',
+  );
+  expect(observeSkillLoadContext).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      system: 'Final BrandMedia prompt.',
+      messages: options.messages,
+    }),
+    options.signal,
   );
 });
 

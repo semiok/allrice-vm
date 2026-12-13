@@ -660,6 +660,14 @@ WebUI 账本 `message-image-send` 记录三份原生文件及一个原生函数�
 
 Run 917f3a15 exposed a pinned pi-ai classification gap: `WebSocket closed 1006` fell through to `PI_AI_ERROR`. Run 4299ba50 also exposed premature close `1000`: pinned pi-ai emits this error only before receiving a response terminal event. The dependency patch maps these observed closes to `TRANSPORT` (1000 must have no reason suffix), reusing DSH’s provider policy (at most two request retries) and existing Worker usage-ledger checks. It does not retry authentication/policy failures, replay tool calls, or restart the whole prompt. After native recovery ends, Worker persists the original failure code as terminal and keeps existing results visible. Remove this patch when the pinned upstream includes equivalent classification.
 
+## 4.2.5+ 员工运行边界修复
+
+- 命令仍由 DSH `bash` 解析、调度和展示。账号执行器在现有授权内返回字段级拒绝，员工工作区和执行回执仍由宿主验证。技能资源继续按已授权的版本和摘要复核。
+- DSH `present` 继续拥有调用、事件和结果。Guest 与宿主同时允许工程和科研源码，交付库复用 `text` 格式。Web 将 SVG 和其余源码交给只读文本预览。
+- DSH `skill` 和重复调用提醒继续拥有原生技能加载、日志及第 3、5、8 次提示。AllRice 工具门卫只在成功结果仍在本轮实际发出的模型上下文、且技能正文、版本与授权仍一致时拦截再次加载。目录刷新后核对当次技能定义与授权凭证。新真人输入、压缩、技能变更或撤权使已有判断失效。上游提供相同的作用域和版本校验时可移除此门卫。
+- 跨员工委派成员继续使用 DSH `session/cancel`。宿主以当前账号、选中根、原委派来源和 A4/A3 执行回执定位 Guest 中的精确轮次。选择变更和撤权仍由现有观察器处理。
+- 当前授权读取断连时可以再读一次。受控 HTTP 阶段在原调度已退出且有零写入证据时复用原计量尝试。发送后连接中断以 `CONNECTION_CLOSED` 结束，沿用原生工作过程和现有的手动续办入口。上游提供等价诊断和写入证明时可移除相应适配。
+
 ## Codex 明确过载的错误归类（2026-10-13）
 
 责任登记：`allrice-codex-overload-normalization-v1`（AllRice 协议扩展）。

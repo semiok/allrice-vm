@@ -15,6 +15,7 @@ import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
 import { ModelGatewayError } from './contract.ts';
+import { isModelConnectionClosed } from './connection-read.ts';
 import type {
   ModelCallBinding,
   ModelGatewayStore,
@@ -994,6 +995,7 @@ export function createMeteredTransport(options: {
                   },
                 );
               let reuseSettledProof = false;
+              let retriedConnection = false;
               for (let retried = false; ; retried = true) {
                 wireSignal.throwIfAborted();
                 retryBudget?.assertCurrent();
@@ -1047,6 +1049,10 @@ export function createMeteredTransport(options: {
                     await setImmediate();
                     continue;
                   }
+                  if (isModelConnectionClosed(error)) {
+                    if (retriedConnection || wireSignal.aborted) throw error;
+                    retriedConnection = true;
+                  }
                   const retry =
                     error === proofPending ||
                     options.retryModelDelivery?.(error);
@@ -1062,26 +1068,30 @@ export function createMeteredTransport(options: {
             } catch (error) {
               stopWire.abort(error);
               releaseBody();
-              dispatched = wire.mayHaveDispatched;
               await sending
                 ?.then((value) => value.body?.cancel(error))
                 .catch(() => {});
+              dispatched = wire.mayHaveDispatched;
               if (
                 !retriedWire &&
                 !requestSignal.aborted &&
-                error === proofPending &&
-                wireProofPending &&
+                !dispatched &&
                 !wireMayHaveQueued &&
-                wire.rejectedBeforeFlush &&
-                (await withLinkedAbortSignal(
-                  [],
-                  (settlement) => wire.waitForSettlement(settlement, true),
-                  { timeoutMs: 3_000 },
-                )) &&
+                ((error === proofPending &&
+                  wireProofPending &&
+                  wire.rejectedBeforeFlush &&
+                  (await withLinkedAbortSignal(
+                    [],
+                    (settlement) => wire.waitForSettlement(settlement, true),
+                    { timeoutMs: 3_000 },
+                  ))) ||
+                  (modelWrite &&
+                    isModelConnectionClosed(error) &&
+                    (await wire.joinedBeforeFirstWrite()))) &&
                 !requestSignal.aborted
               ) {
-                // The original socket is gone and no HTTP write was allowed.
-                // Read a fresh proof outside the rolled-back SQL transaction.
+                // The original lane joined without any HTTP write. Continue
+                // the same metered attempt with a fresh authority proof.
                 wire.dispose();
                 wireLifetime.dispose();
                 reconnectOwned = wire.owned;

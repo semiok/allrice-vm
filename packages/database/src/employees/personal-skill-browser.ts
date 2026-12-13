@@ -119,14 +119,21 @@ async function requireCurrentAuthoredSkillReceipt(
   origin: AuthoredReceiptScope,
   previousSkill: unknown,
 ) {
+  const previous = PersonalSkillItemSchema.parse(previousSkill);
+  if (
+    previous.source.kind !== 'employee_authored' ||
+    previous.source.draftId !== origin.requestId ||
+    previous.source.employeeInstanceId !== employee.id
+  )
+    throw new DataAccessError('authorization_denied');
   const [draft] = await tx`select id from allrice_employee_authored_skill_drafts
     where id=${origin.requestId} and organization_id=${context.organizationId}
       and workspace_id=${context.workspaceId} and owner_id=${owner(context)}
       and employee_instance_id=${employee.id} and thread_id=${origin.threadId}
-      and login_session_id=${context.sessionId ?? null} and employee_version_id=${employee.source.employeeVersionId}
-      and employee_revision=${employee.revision} and archive is null`;
+      and employee_version_id=${employee.source.employeeVersionId}
+      and employee_revision=${employee.revision} and archive is null
+      and digest=${previous.source.originalChecksum}`;
   if (!draft) throw new DataAccessError('authorization_denied');
-  const previous = PersonalSkillItemSchema.parse(previousSkill);
   const [current] = await personalSkillItems(context, tx, previous.id);
   if (
     current?.state !== 'installed' ||
@@ -164,7 +171,10 @@ export async function replayEmployeeAuthoredSkillConfirmation(
       await tx`select response,request_input->'enabledEmployeeIds'=${tx.json([...origin.enabledEmployeeIds])}::jsonb matches
       from allrice_personal_skill_receipts where organization_id=${context.organizationId}
       and owner_id=${owner(context)} and request_id=${origin.requestId}
-      and request_input->>'purpose'='d-entry-authored-skill-confirm-v1'`;
+      and request_input->>'purpose'='d-entry-authored-skill-confirm-v1'
+      and request_input->>'workspaceId'=${context.workspaceId ?? null}
+      and request_input->>'instanceId'=${employee.id}
+      and request_input->>'threadId'=${origin.threadId}`;
     if (!receipt?.matches) throw new PersonalSkillError('conflict');
     const current = await requireCurrentAuthoredSkillReceipt(
       tx,
@@ -360,9 +370,10 @@ async function browserOperation(
           and workspace_id=${context.workspaceId} and owner_id=${owner(context)}
           and employee_instance_id=${instanceId} and thread_id=${authored.threadId}
           and employee_version_id=${instance.source.employeeVersionId}
-          and employee_revision=${instance.revision} and login_session_id=${context.sessionId}
+          and employee_revision=${instance.revision}
           and expires_at>clock_timestamp() and archive is not null
           and digest=${source.originalChecksum}
+          and digest=${attestationDigest}
           and preview->>'definitionDigest'=${definitionChecksum}
           and preview->'target'=${tx.json(target)}
           and preview->>'employeeName'=${source.employeeName}

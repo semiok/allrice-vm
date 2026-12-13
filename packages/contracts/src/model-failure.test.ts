@@ -76,6 +76,7 @@ describe('synthetic provider failures; historical observations only cover auth/s
     ['RATE_LIMIT', 'rate_limit'],
     ['SERVER', 'service'],
     ['TRANSPORT', 'transport'],
+    ['CONNECTION_CLOSED', 'transport'],
     ['TIMEOUT', 'transport'],
     ['STREAM_CLOSED', 'transport'],
     ['CONTEXT_WINDOW_EXCEEDED', 'context'],
@@ -97,6 +98,15 @@ describe('synthetic provider failures; historical observations only cover auth/s
       );
     },
   );
+  it('recognizes the bare native connection diagnostic and its stable code', () => {
+    expect(classifyModelFailure('terminated', undefined, 'PI_AI_ERROR')).toBe(
+      'transport',
+    );
+    expect(classifyModelFailure('terminated', undefined, 'DSH_UNKNOWN')).toBe(
+      'transport',
+    );
+    expect(isModelFailureCode('DSH_CONNECTION_CLOSED')).toBe(true);
+  });
   it('classifies the native pi-ai overflow receipt and preserves historical source proof', () => {
     for (const message of [
       'pi-ai detected context overflow',
