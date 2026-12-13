@@ -2730,20 +2730,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
         { executionGeneration: '4.0' },
       );
-      const nativeSibling = await fixture.owner.createRootFor(
-        context,
-        {},
-        signal,
-      );
-      if (!nativeSibling.ok) throw Error('Missing second native root');
-      const siblingId = nativeSibling.value.sessionId;
-      expect(
-        await fixtureControl(
-          'fixture-session-workspace',
-          { id: siblingId },
-          signal,
-        ),
-      ).toBe(nativeWorkspaceId);
       const currentEmployee = await requireEmployeePanelsAccess(context, {
         workspaceId: workspace,
         employeeInstanceId: employee.id,
@@ -2757,6 +2743,32 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           currentEmployee.employeeVersionId,
         ),
       };
+      const ownMount = await inspectReceiver(
+        sessionId,
+        nativeWorkspaceId,
+        signal,
+      );
+      expect(ownMount.nativeWorkspaceId).toBe(nativeWorkspaceId);
+      if (!ownMount.cwd) throw Error('Missing own native workspace');
+      receiverWorkspaces.set(nativeWorkspaceId, {
+        cwd: ownMount.cwd,
+        employeeId: employee.id,
+      });
+      await receiverSessions.ensurePreset(
+        { ...currentPreset, instructions: 'Second Team conversation fixture' },
+        signal,
+      );
+      const { sessionId: siblingId } = await receiverSessions.create({
+        workspaceId: nativeWorkspaceId,
+        agentPreset: currentPreset.agentPreset,
+      });
+      expect(
+        await receiverSessions.inspect(siblingId, nativeWorkspaceId, signal),
+      ).toMatchObject({
+        nativeWorkspaceId,
+        cwd: exact.cwd,
+        agentPreset: currentPreset.agentPreset,
+      });
       const siblingRoot = await db.begin(async (tx) => {
         const address = { ...exact, threadId: sibling.id };
         await claimDEntryEmployeeSessionRoot(tx, address, {
