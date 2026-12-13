@@ -441,9 +441,8 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
   });
 
   it('uses one fresh grant for the concurrent references in a send and reads again after revocation', async () => {
-    let enabled = true;
     const fetch = vi.fn(async () =>
-      Response.json(makeResponse({ enabledA: enabled })),
+      Response.json(makeResponse({ enabledA: true })),
     );
     const fixture = setupMentionFixture(fetch, makeView(EMP_A, SESSION_A));
     try {
@@ -488,11 +487,30 @@ describe('employee-science-mention & readScopedIndustryPacks', () => {
       ]);
       expect(separateSends).toEqual([serialized, serialized]);
       expect(fetch).toHaveBeenCalledTimes(3);
-      enabled = false;
-      await expect(send(new AbortController().signal)).rejects.toThrow(
-        '当前员工已停用材料科研行业包',
+
+      const staleA = Promise.withResolvers<Response>();
+      const delayedC = Promise.withResolvers<Response>();
+      fetch
+        .mockReturnValueOnce(staleA.promise)
+        .mockResolvedValueOnce(Response.json(makeResponse({ enabledA: false })))
+        .mockReturnValueOnce(delayedC.promise);
+      const first = send(new AbortController().signal);
+      const revoked = send(new AbortController().signal);
+      const last = send(new AbortController().signal);
+      const outcomes = Promise.allSettled([first, revoked, last]);
+      await expect(revoked).rejects.toThrow('当前员工已停用材料科研行业包');
+      staleA.resolve(Response.json(makeResponse({ enabledA: true })));
+      delayedC.resolve(Response.json(makeResponse({ enabledA: true })));
+      expect((await outcomes).map(({ status }) => status)).toEqual([
+        'rejected',
+        'rejected',
+        'rejected',
+      ]);
+      expect(fetch).toHaveBeenCalledTimes(6);
+      await expect(send(new AbortController().signal)).resolves.toEqual(
+        serialized,
       );
-      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(fetch).toHaveBeenCalledTimes(7);
     } finally {
       fixture.dispose();
     }

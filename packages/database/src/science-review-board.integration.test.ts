@@ -537,6 +537,16 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
       oldFigure.versionId,
     ]);
 
+    const receiptIds = [randomUUID(), randomUUID()];
+    for (const [index, verdict] of ['warn', 'blocked'].entries()) {
+      await fixture.db`insert into allrice_science_delivery_receipts
+        (id,organization_id,workspace_id,owner_id,thread_id,run_id,request_id,pack_id,pack_version,
+          manifest_type,candidate_digest,input_tree_digest,output_tree_digest,citation_verdict,citation_summary,env_lock)
+        values (${receiptIds[index]!},${member.organizationId},${member.workspaceId},${member.user.id},${threadId},${runId},
+          ${'awaiting-live-disclosure-' + verdict},${MATERIALS_SCIENCE_PACK_ID},${MATERIALS_SCIENCE_PACK_VERSION},
+          'research-report-delivery',${sha256Digest('candidate')},${sha256Digest('input')},${sha256Digest('output')},
+          ${verdict},'{}','{}')`;
+    }
     const disclosure = {
       workspaceId: member.workspaceId,
       employeeInstanceId,
@@ -551,9 +561,16 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
         fixture.db,
       ),
     ).toBe(true);
+    const drafts = { ...disclosure, versionIds: [], receiptIds };
+    expect(
+      await reauthorizeScienceBoard(member.context, drafts, signal, fixture.db),
+    ).toBe(true);
     await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
     await expect(
       reauthorizeScienceBoard(member.context, disclosure, signal, fixture.db),
+    ).rejects.toMatchObject({ code: 'bundle_not_found' });
+    await expect(
+      reauthorizeScienceBoard(member.context, drafts, signal, fixture.db),
     ).rejects.toMatchObject({ code: 'bundle_not_found' });
   });
 

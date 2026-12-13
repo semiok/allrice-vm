@@ -44,6 +44,7 @@ import {
   listScienceDeliveryReceiptsForThread,
   readScienceBundleSeries,
   recordDEntryBusinessRunOrigin,
+  setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
@@ -412,6 +413,24 @@ suite(
           cursor: env.attempt.cursor,
         };
 
+        const revokedOffer = {
+          ...passOffer,
+          ticket: randomUUID(),
+          callId: 'reconcile-opt-out',
+          callSequence: 23,
+        };
+        const setEmployeeScience = (enabled: boolean) =>
+          setMeIndustryPackEmployees(
+            env.context,
+            MATERIALS_SCIENCE_PACK_ID,
+            {
+              workspaceId: env.workspaceId,
+              employeeIds: [env.f.assignment],
+              enabled,
+            },
+            fixture.db,
+          );
+
         const ackedCallIds: string[] = [];
         const rejectedCalls: { callId: string; message: string }[] = [];
         const pendingOffers = new Map<
@@ -475,6 +494,21 @@ suite(
               ],
             },
           ],
+          [
+            revokedOffer.ticket,
+            {
+              offer: revokedOffer,
+              files: [
+                reportManifest(),
+                {
+                  path: '/work/revoked-report.md',
+                  base64: Buffer.from(
+                    'Ref: https://doi.org/10.1103/verified-si',
+                  ).toString('base64'),
+                },
+              ],
+            },
+          ],
         ]);
 
         const stop = new AbortController();
@@ -498,7 +532,11 @@ suite(
                   if (request.action === 'delivery-read') {
                     return { ...entry.offer, files: entry.files };
                   }
-                  if (request.action === 'delivery-live') return true;
+                  if (request.action === 'delivery-live') {
+                    if (entry.offer.callId === revokedOffer.callId)
+                      await setEmployeeScience(false);
+                    return true;
+                  }
                   if (request.action === 'delivery-ack') {
                     ackedCallIds.push(entry.offer.callId);
                     pendingOffers.delete(request.ticket);
@@ -552,9 +590,18 @@ suite(
               expect(rejectedCalls.map((item) => item.callId)).toContain(
                 'reconcile-blocked',
               );
+              expect(rejectedCalls).toContainEqual(
+                expect.objectContaining({
+                  callId: revokedOffer.callId,
+                  message:
+                    expect.stringContaining(
+                      '当前员工的材料科研能力已停用或变更',
+                    ),
+                }),
+              );
               expect(
                 metrics.filter((m) => m.name === 'science.citation_l1.verdict'),
-              ).toHaveLength(3);
+              ).toHaveLength(4);
             },
             { timeout: 10_000, interval: 50 },
           );
@@ -566,6 +613,8 @@ suite(
         // Blocked offer MUST NEVER be acked, and MUST immediately receive
         // structured delivery-reject feedback containing SCIENCE_CITATION_BLOCKED + DOI.
         expect(ackedCallIds).not.toContain('reconcile-blocked');
+        expect(ackedCallIds).not.toContain(revokedOffer.callId);
+        await setEmployeeScience(true);
         const blockedReject = rejectedCalls.find(
           (item) => item.callId === 'reconcile-blocked',
         );
@@ -615,6 +664,13 @@ suite(
           fixture.db,
         );
         expect(receipts).toHaveLength(5);
+        await expect(
+          findDEntryNativeDelivery(
+            env.context,
+            selection,
+            coordinate([env.rootSessionId, '/work/revoked-report.md']),
+          ),
+        ).rejects.toMatchObject({ code: 'not_found' });
 
         const blockedReceipt = receipts.find(
           (r) => r.citationVerdict === 'blocked',

@@ -15,7 +15,11 @@ import {
   type getDatabase,
   type ScienceGateEvaluation,
 } from '@allrice/database';
-import { FileArchiveError, readFileArchive } from '@allrice/file-archives';
+import {
+  FileArchiveError,
+  fileArchiveMaximumBytes,
+  readFileArchive,
+} from '@allrice/file-archives';
 import { boundedRaster } from '@allrice/storage';
 import {
   createCitationL1Verifier,
@@ -186,6 +190,24 @@ function parseFirstAuthor(record: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function declaredDois(record: Record<string, unknown>): string[] {
+  return [
+    ...new Set(
+      [record.doi, record.DOI]
+        .filter((value): value is string => typeof value === 'string')
+        .map((value) => value.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+function appendCitations(
+  target: CitationVerificationInput[],
+  extracted: readonly CitationVerificationInput[],
+) {
+  for (const citation of extracted) target.push(citation);
+}
+
 function extractStructuredCitationsFromJson(
   data: unknown,
   sourceFile: string,
@@ -219,13 +241,8 @@ function extractStructuredCitationsFromJson(
     }
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
-    const rawDoi =
-      typeof rec.doi === 'string'
-        ? rec.doi
-        : typeof rec.DOI === 'string'
-          ? rec.DOI
-          : undefined;
-    if (!rawDoi || !rawDoi.trim()) continue;
+    const dois = declaredDois(rec);
+    if (!dois.length) continue;
     const id =
       typeof rec.id === 'string' && rec.id.trim()
         ? rec.id.trim()
@@ -238,14 +255,16 @@ function extractStructuredCitationsFromJson(
         : undefined;
     const firstAuthor = parseFirstAuthor(rec);
     const year = parseYear(rec.year ?? rec.publishedYear);
-    extracted.push({
-      id,
-      doi: rawDoi.trim(),
-      ...(title ? { title } : {}),
-      ...(firstAuthor ? { firstAuthor } : {}),
-      ...(year !== undefined ? { year } : {}),
-      sourceFile,
-    });
+    for (const doi of dois) {
+      extracted.push({
+        id,
+        doi,
+        ...(title ? { title } : {}),
+        ...(firstAuthor ? { firstAuthor } : {}),
+        ...(year !== undefined ? { year } : {}),
+        sourceFile,
+      });
+    }
   }
   return extracted;
 }
@@ -446,12 +465,12 @@ function hasReportReferences(raw: unknown): boolean {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry))
         return false;
       const reference = entry as Record<string, unknown>;
-      return [
-        reference.doi,
-        reference.DOI,
-        reference.url,
-        reference.title,
-      ].some((field) => typeof field === 'string' && field.trim() !== '');
+      return (
+        declaredDois(reference).length > 0 ||
+        [reference.url, reference.title].some(
+          (field) => typeof field === 'string' && field.trim() !== '',
+        )
+      );
     })
   );
 }
@@ -513,7 +532,7 @@ export async function extractScienceDeliveryArtifacts(
 
         const memberBase = posix.basename(rel);
         if (memberBase === 'manifest.json') {
-          const parsed = parseJsonSafe(member.bytes, MAX_NATIVE_JSON_BYTES);
+          const parsed = parseJsonSafe(member.bytes, fileArchiveMaximumBytes);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             const obj = parsed as Record<string, unknown>;
             const rawType = obj.type ?? obj.manifestType;
@@ -531,8 +550,9 @@ export async function extractScienceDeliveryArtifacts(
                 ...sanitizeEnvLockObject(obj.envLock ?? obj.environment),
               };
             }
-            structuredCitations.push(
-              ...extractStructuredCitationsFromJson(parsed, member.path, {
+            appendCitations(
+              structuredCitations,
+              extractStructuredCitationsFromJson(parsed, member.path, {
                 allowRootArray: false,
               }),
             );
@@ -544,25 +564,28 @@ export async function extractScienceDeliveryArtifacts(
           const parsed = parseJsonSafe(member.bytes);
           envLock = { ...envLock, ...sanitizeEnvLockObject(parsed) };
         } else if (DEDICATED_CITATION_JSON_FILES.has(memberBase)) {
-          const parsed = parseJsonSafe(member.bytes, MAX_NATIVE_JSON_BYTES);
+          const parsed = parseJsonSafe(member.bytes, fileArchiveMaximumBytes);
           if (memberBase === 'references.json' && hasReportReferences(parsed))
             archiveHasReferences = true;
-          structuredCitations.push(
-            ...extractStructuredCitationsFromJson(parsed, member.path, {
+          appendCitations(
+            structuredCitations,
+            extractStructuredCitationsFromJson(parsed, member.path, {
               allowRootArray: true,
             }),
           );
         } else if (memberBase.endsWith('.json')) {
           const parsed = parseJsonSafe(member.bytes);
-          structuredCitations.push(
-            ...extractStructuredCitationsFromJson(parsed, member.path, {
+          appendCitations(
+            structuredCitations,
+            extractStructuredCitationsFromJson(parsed, member.path, {
               allowRootArray: false,
             }),
           );
         } else if (memberBase.endsWith('.bib')) {
           if (member.bytes.byteLength <= MAX_TEXT_SCAN_BYTES) {
-            structuredCitations.push(
-              ...parseBibtexCitations(
+            appendCitations(
+              structuredCitations,
+              parseBibtexCitations(
                 Buffer.from(member.bytes).toString('utf8'),
                 member.path,
               ),
@@ -574,8 +597,9 @@ export async function extractScienceDeliveryArtifacts(
             memberBase.endsWith('.txt')) &&
           member.bytes.byteLength <= MAX_TEXT_SCAN_BYTES
         ) {
-          fallbackTextCitations.push(
-            ...extractReportTextDois(
+          appendCitations(
+            fallbackTextCitations,
+            extractReportTextDois(
               Buffer.from(member.bytes).toString('utf8'),
               member.path,
             ),
@@ -627,8 +651,9 @@ export async function extractScienceDeliveryArtifacts(
             ...sanitizeEnvLockObject(obj.envLock ?? obj.environment),
           };
         }
-        structuredCitations.push(
-          ...extractStructuredCitationsFromJson(parsed, file.path, {
+        appendCitations(
+          structuredCitations,
+          extractStructuredCitationsFromJson(parsed, file.path, {
             allowRootArray: false,
           }),
         );
@@ -637,8 +662,9 @@ export async function extractScienceDeliveryArtifacts(
       } else if (DEDICATED_CITATION_JSON_FILES.has(base)) {
         if (base === 'references.json' && hasReportReferences(parsed))
           hasTopLevelReferences = true;
-        structuredCitations.push(
-          ...extractStructuredCitationsFromJson(parsed, file.path, {
+        appendCitations(
+          structuredCitations,
+          extractStructuredCitationsFromJson(parsed, file.path, {
             allowRootArray: true,
           }),
         );
@@ -663,8 +689,9 @@ export async function extractScienceDeliveryArtifacts(
             });
           }
         }
-        structuredCitations.push(
-          ...extractStructuredCitationsFromJson(parsed, file.path, {
+        appendCitations(
+          structuredCitations,
+          extractStructuredCitationsFromJson(parsed, file.path, {
             allowRootArray: false,
           }),
         );
@@ -676,8 +703,9 @@ export async function extractScienceDeliveryArtifacts(
       (ext === '.md' || ext === '.markdown' || ext === '.txt') &&
       file.bytes.byteLength <= MAX_TEXT_SCAN_BYTES
     ) {
-      fallbackTextCitations.push(
-        ...extractReportTextDois(file.bytes.toString('utf8'), file.path),
+      appendCitations(
+        fallbackTextCitations,
+        extractReportTextDois(file.bytes.toString('utf8'), file.path),
       );
     }
   }

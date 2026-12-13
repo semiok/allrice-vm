@@ -548,7 +548,9 @@ export async function readEmployeeMaterialsSciencePackState(
 
   let row: Row | undefined;
   if (lockForWrite) {
-    // Follows global lock order: org_industry_packs FOR SHARE -> employee_module_bindings FOR SHARE.
+    // Publication holds pack and employee share locks before checking the
+    // optional binding. The pack writer takes the employee row exclusively
+    // so even the first opt-out cannot bypass a missing binding row.
     const [pack] = await runAbortable(sql<
       {
         pack_version: string;
@@ -564,6 +566,12 @@ export async function readEmployeeMaterialsSciencePackState(
         and enabled = true
       for share`);
     if (!pack) return { enabled: false };
+    const [employee] = await runAbortable(sql<{ id: string }[]>`
+      select id from allrice_employee_instances
+      where id=${employeeInstanceId} and organization_id=${organizationId}
+        and workspace_id=${workspaceId} and owner_id=${ownerId} and archived_at is null
+      for share`);
+    if (!employee) return { enabled: false };
     const [binding] = await runAbortable(sql<{ revoked_at: Date | null }[]>`
       select revoked_at
       from allrice_employee_module_bindings
@@ -1068,7 +1076,6 @@ async function hasNewerArchivedScienceRevision(
   revision: z.infer<typeof ScienceRevisionSchema>,
   nativeSessionId: string,
 ) {
-  const feedback = tx.json(revision.replacesFeedbackIds);
   const [newer] = await tx`
     select later.id
     from allrice_science_delivery_receipts later
@@ -1097,6 +1104,17 @@ async function hasNewerArchivedScienceRevision(
       and companion.immutable and companion.state='ready' and companion.deleted_at is null
       and (companion.retention_until is null or companion.retention_until>clock_timestamp())
       and companion.checksum=manifest.candidate_digest and companion.media_type='application/json'
+    join allrice_deliverable_versions parent on parent.id=${revision.parentVersionId}
+      and parent.organization_id=later.organization_id and parent.workspace_id=later.workspace_id
+      and parent.owner_id=later.owner_id and parent.session_id=later.thread_id
+    join allrice_storage_objects parent_object on parent_object.id=parent.object_id
+    cross join lateral (
+      select case
+        when jsonb_typeof(later.citation_summary #> '{draftDelivery,revision,replacesFeedbackIds}')='array'
+        then later.citation_summary #> '{draftDelivery,revision,replacesFeedbackIds}'
+        else '[]'::jsonb
+      end as ids
+    ) feedback
     where later.organization_id=${receipt.organization_id} and later.workspace_id=${receipt.workspace_id}
       and later.owner_id=${receipt.owner_id} and later.thread_id=${receipt.thread_id}
       and later.pack_id=${receipt.pack_id} and later.citation_verdict='warn'
@@ -1109,8 +1127,16 @@ async function hasNewerArchivedScienceRevision(
       and later.citation_summary #>> '{draftDelivery,mediaType}'=${draft.mediaType}
       and later.citation_summary #>> '{draftDelivery,revision,seriesId}'=${revision.seriesId}
       and later.citation_summary #>> '{draftDelivery,revision,parentVersionId}'=${revision.parentVersionId}
-      and (later.citation_summary #> '{draftDelivery,revision,replacesFeedbackIds}') @> ${feedback}::jsonb
-      and (later.citation_summary #> '{draftDelivery,revision,replacesFeedbackIds}') <@ ${feedback}::jsonb
+      and jsonb_array_length(feedback.ids) between 1 and 20
+      and jsonb_array_length(feedback.ids)=(
+        select count(*) from allrice_artifact_feedback submitted
+        where submitted.organization_id=parent.organization_id and submitted.workspace_id=parent.workspace_id
+          and submitted.artifact_id=parent.id and submitted.actor_id=parent.owner_id
+          and submitted.checksum=parent_object.checksum and submitted.state='submitted'
+          and submitted.comments->0->>'kind'='science_annotation_v1'
+          and submitted.comments->0->>'id'=submitted.id::text
+          and feedback.ids ? submitted.id::text
+      )
       and later.citation_summary->>'blockedCount'='0'
       and not (later.citation_summary ? 'blockedError')
       and not jsonb_path_exists(later.citation_summary,

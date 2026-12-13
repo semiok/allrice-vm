@@ -5,7 +5,7 @@
  *   1. allrice_organizations (FOR NO KEY UPDATE in admin mutations; FOR SHARE in member writes via readContentPrincipal)
  *   2. allrice_workspaces / allrice_users / allrice_sessions / allrice_memberships / allrice_organization_people (FOR SHARE via readContentPrincipal)
  *   3. allrice_organization_industry_packs (FOR UPDATE in admin mutations; FOR SHARE in member opt-out writes)
- *   4. allrice_employee_instances (single-statement ORDER BY id FOR SHARE)
+ *   4. allrice_employee_instances (single-statement ORDER BY id; NO KEY UPDATE for employee pack writes)
  *   5. allrice_employee_module_bindings (single-statement ORDER BY instance_id FOR UPDATE)
  *
  * Transaction discipline (D3):
@@ -758,7 +758,8 @@ export async function setMeIndustryPackEmployees(
     )
       throw new SciencePackError('revision_conflict');
 
-    // Lock 4: all requested employee instances in a single sorted statement (D4.1).
+    // Lock 4: the employee row exists even before the first opt-out binding.
+    // Conflict with share-locked readers of the inherited pack state.
     const ownedInstances = await tx<{ id: string }[]>`
       select i.id
       from unnest(${sortedEmployeeIds}::uuid[]) with ordinality as req(id, ord)
@@ -787,7 +788,7 @@ export async function setMeIndustryPackEmployees(
             and not d.active
         )
       order by i.id
-      for share of i`;
+      for no key update of i`;
     if (ownedInstances.length !== sortedEmployeeIds.length)
       throw new SciencePackError('employee_not_found');
 

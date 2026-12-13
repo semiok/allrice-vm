@@ -1249,7 +1249,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
             db,
           );
         }),
-      ).rejects.toMatchObject(rejected);
+      ).rejects.toMatchObject({ code: 'pack_not_enabled' });
       expect(
         await db`select state,result_artifact_id from allrice_artifact_feedback where id=${last.annotation.id}`,
       ).toMatchObject([{ state: 'submitted', result_artifact_id: null }]);
@@ -1687,9 +1687,14 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     }
   });
 
-  it.each([false, true])(
-    'restores the newest exact warning revision of a legacy raster under either open order (reverse=%s)',
-    async (reverse) => {
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    'restores the newest exact warning revision of a legacy raster under either open order (reverse=%s, newer adds feedback=%s)',
+    async (reverse, extraFeedback) => {
       const env = await prepareDeliveryContext();
       const { db } = fixture;
       try {
@@ -1708,6 +1713,16 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
           threadId: env.f.session,
         };
         expect((await list()).bundles).toEqual([]);
+        const latestFeedback = [...declaration.replacesFeedbackIds];
+        if (extraFeedback) {
+          const secondId = randomUUID();
+          await db`insert into allrice_artifact_feedback
+            (id,organization_id,workspace_id,actor_id,artifact_id,checksum,revision,comments,state,submitted_at)
+            select ${secondId},organization_id,workspace_id,actor_id,artifact_id,checksum,revision,
+              jsonb_set(comments,'{0,id}',to_jsonb(${secondId}::text)),state,clock_timestamp()
+            from allrice_artifact_feedback where id=${latestFeedback[0]!}`;
+          latestFeedback.push(secondId);
+        }
         const warnings = [];
         for (const [index, clock] of [
           '2026-08-06T00:00:00.123456Z',
@@ -1734,6 +1749,10 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
                       ...draft,
                       revision: {
                         ...declaration,
+                        replacesFeedbackIds:
+                          index === 0
+                            ? declaration.replacesFeedbackIds
+                            : latestFeedback,
                         manifestObjectId: manifest!.draftObjectId!,
                         manifestChecksum: manifest!.candidateDigest,
                       },
@@ -1778,12 +1797,15 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
             version: 2,
             versionId,
             parentVersionId: declaration.parentVersionId,
-            replacesFeedbackIds: declaration.replacesFeedbackIds,
+            replacesFeedbackIds: latestFeedback,
           },
           {
             version: 1,
             versionId: declaration.parentVersionId,
-            annotations: [{ state: 'addressed', resultVersionId: versionId }],
+            annotations: latestFeedback.map(() => ({
+              state: 'addressed',
+              resultVersionId: versionId,
+            })),
           },
         ]);
         for (const warning of warnings) {
@@ -1801,8 +1823,8 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         }
         expect(
           await db`select id from allrice_audit_events where reason='science_revision_manifest'
-          and resource_id=any(${declaration.replacesFeedbackIds}::uuid[])`,
-        ).toHaveLength(1);
+          and resource_id=any(${latestFeedback}::uuid[])`,
+        ).toHaveLength(latestFeedback.length);
       } finally {
         env.cleanup();
       }
@@ -1867,6 +1889,116 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     } finally {
       try {
         if (held) await holder`rollback`;
+      } finally {
+        holder.release();
+        env.cleanup();
+      }
+    }
+  });
+
+  it('qualifies first opt-out against a live employee lock and rejects a revoked publication without affecting ordinary files', async () => {
+    const env = await prepareDeliveryContext();
+    const { db } = fixture;
+    const holder = await db.reserve();
+    const {
+      organizationId,
+      workspaceId,
+      personId: ownerId,
+      employeeInstanceId,
+    } = env.owner;
+    const scope = { organizationId, workspaceId, ownerId, employeeInstanceId };
+    const setPack = (enabled: boolean) =>
+      setMeIndustryPackEmployees(
+        env.context,
+        MATERIALS_SCIENCE_PACK_ID,
+        { workspaceId, employeeIds: [employeeInstanceId], enabled },
+        db,
+      );
+    let holding = false;
+    try {
+      expect(
+        await db`select instance_id from allrice_employee_module_bindings
+        where instance_id=${employeeInstanceId} and module_id=${MATERIALS_SCIENCE_PACK_ID}`,
+      ).toEqual([]);
+      await holder`begin`;
+      holding = true;
+      const [holderPid] = await holder`select pg_backend_pid() as id`;
+      expect(
+        await readEmployeeMaterialsSciencePackState(scope, holder, true),
+      ).toMatchObject({ enabled: true });
+      const write = setPack(false);
+      const end = expect(write).resolves.toBeDefined();
+      try {
+        await vi.waitFor(
+          async () => {
+            const blocked =
+              await db`select 1 from pg_stat_activity where ${Number(holderPid!.id)}=any(pg_blocking_pids(pid))`;
+            expect(blocked.length).toBeGreaterThanOrEqual(1);
+          },
+          { interval: 5, timeout: 400 },
+        );
+      } finally {
+        await holder`commit`;
+        holding = false;
+      }
+      await end;
+      expect(
+        await readEmployeeMaterialsSciencePackState(scope, db, false),
+      ).toEqual({ enabled: false });
+      await setPack(true);
+
+      const signal = new AbortController().signal;
+      const publish = (scientific: boolean) =>
+        publishCapturedDEntryDelivery(
+          env.candidate,
+          {
+            ticket: randomUUID(),
+            sessionId: env.rootSessionId,
+            turn: 1,
+            callId: scientific ? 'late-opt-out' : 'ordinary-after-opt-out',
+            callSequence: scientific ? 38 : 39,
+            attemptId: env.attempt.attemptId,
+            cursor: env.attempt.cursor,
+            files: [
+              {
+                path: scientific ? '/work/late-warn.md' : '/work/ordinary.md',
+                base64: Buffer.from(
+                  scientific ? '# Science report' : '# Daily note',
+                ).toString('base64'),
+              },
+            ],
+          },
+          env.storage,
+          (tx) =>
+            assertDEntryNativeDeliveryRun(tx, env.candidate, env.owner, signal),
+          signal,
+          db,
+          scientific
+            ? async () => {
+                await setPack(false);
+              }
+            : undefined,
+          scientific
+            ? { evaluateScienceGate: async () => makeEvaluation('warn') }
+            : undefined,
+        );
+      await expect(publish(true)).rejects.toMatchObject({
+        code: 'pack_not_enabled',
+      });
+      expect(
+        await db`select id from allrice_science_delivery_receipts where run_id=${env.runId}`,
+      ).toEqual([]);
+      expect(
+        await db`select version_id from allrice_workbench_artifacts where run_id=${env.runId}`,
+      ).toEqual([]);
+      expect(await publish(false)).toMatchObject({
+        outcome: 'published',
+        verdict: null,
+        receipts: [],
+      });
+    } finally {
+      try {
+        if (holding) await holder`rollback`;
       } finally {
         holder.release();
         env.cleanup();

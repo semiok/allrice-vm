@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { MATERIALS_SCIENCE_PACK_ID } from '@allrice/contracts';
 import {
   ScienceGateEvaluationSchema,
@@ -274,6 +274,74 @@ describe('delivery-science-gate', () => {
       manifestType: undefined,
       visualFiles: [],
     });
+  });
+
+  it('extracts both DOI aliases from a reference list inside the expanded ZIP limit', async () => {
+    const signal = new AbortController().signal;
+    const prefix = JSON.stringify({
+      citations: [],
+      references: [
+        { doi: ' ', DOI: 'invalid-alias' },
+        { doi: '10.1000/primary', DOI: 'invalid-conflicting-alias' },
+      ],
+      notes: randomBytes(115_000).toString('hex'),
+    });
+    const archive = await createFileArchive([
+      {
+        path: 'references.json',
+        bytes: Buffer.from(prefix.padEnd(8_000_001)),
+      },
+    ]);
+    expect(archive.byteLength).toBeLessThan(8_000_000);
+    const extracted = await extractScienceDeliveryArtifacts(
+      [makeFile('/work/reproduction.zip', archive, 'zip')],
+      signal,
+    );
+    expect(extracted.manifestType).toBe('research-report-delivery');
+    expect(extracted.citations.map(({ doi }) => doi)).toEqual([
+      'invalid-alias',
+      '10.1000/primary',
+      'invalid-conflicting-alias',
+    ]);
+    const verifier = createCitationL1Verifier({
+      retractionWatchReader: createInMemoryRetractionWatchReader([]),
+      fetcher: async () => ({ kind: 'not_found', status: 404 }),
+    });
+    await expect(
+      verifier.verifyBatch(extracted.citations, signal),
+    ).resolves.toMatchObject({
+      verdict: 'blocked',
+      summary: {
+        blockedError: {
+          blockedCitations: expect.arrayContaining([
+            expect.objectContaining({
+              doi: 'invalid-alias',
+              status: 'blocked_fabricated',
+            }),
+            expect.objectContaining({
+              doi: 'invalid-conflicting-alias',
+              status: 'blocked_fabricated',
+            }),
+          ]),
+        },
+      },
+    });
+  });
+
+  it('handles a large ordinary JSON catalog without inferring a research delivery', async () => {
+    const catalog = Buffer.from(
+      JSON.stringify({
+        references: Array.from({ length: 140_000 }, (_, i) => ({
+          doi: `10.1000/ref-${i}`,
+        })),
+      }),
+    );
+    expect(catalog.length).toBeGreaterThan(2 * 1024 * 1024);
+    const result = await extractScienceDeliveryArtifacts(
+      [makeFile('/work/catalog.json', catalog, 'json')],
+      new AbortController().signal,
+    );
+    expect(result).toMatchObject({ manifestType: undefined, visualFiles: [] });
   });
 
   it('parses BibTeX citations cleanly including nested braces and multiple entries', () => {

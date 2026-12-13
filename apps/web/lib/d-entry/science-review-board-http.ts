@@ -462,6 +462,7 @@ export function createScienceReviewBoardHandlers(
             versionIds: result.bundles.map(
               ({ latestVersionId }) => latestVersionId,
             ),
+            receiptIds: result.draftReceipts.map(({ receiptId }) => receiptId),
           },
           request.signal,
         );

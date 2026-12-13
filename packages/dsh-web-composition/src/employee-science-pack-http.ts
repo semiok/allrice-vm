@@ -38,7 +38,6 @@ interface CachedEntry {
 const inflight = new Map<
   string | symbol | AbortSignal,
   {
-    seq: number;
     controller: AbortController;
     waiters: number;
     promise: Promise<MeIndustryPacksResponse>;
@@ -297,7 +296,6 @@ export async function readScopedIndustryPacks(
     latestSeqByKey.set(key, seq);
     const controller = new AbortController();
     const entry = {
-      seq,
       controller,
       waiters: 0,
       promise: (async () => {
@@ -349,14 +347,16 @@ export async function readScopedIndustryPacks(
         ) {
           throw new DOMException('Scope stale', 'AbortError');
         }
-        // Later reads own the cache. Concurrent sends keep their own requests
-        // until the server confirms withdrawal for this employee.
-        if (latestSeqByKey.get(key) === seq) {
-          if (!findEnabledSciencePack(parsed.packs, scope.employeeInstanceId)) {
-            for (const older of inflight.values()) {
-              if (older.seq < seq) older.controller.abort();
-            }
+        // Withdrawal takes precedence over request order, even if a later
+        // request already registered its sequence and is still in flight.
+        if (!findEnabledSciencePack(parsed.packs, scope.employeeInstanceId)) {
+          writeEpoch += 1;
+          for (const pending of inflight.values()) {
+            if (pending.controller !== controller) pending.controller.abort();
           }
+          latestSeqByKey.set(key, seq);
+        }
+        if (latestSeqByKey.get(key) === seq) {
           const cached: CachedEntry = {
             scope: key,
             value: parsed,

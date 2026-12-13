@@ -481,7 +481,7 @@ type ReadAuthorityRow = {
   instance_id: string | null;
   org_pack_enabled: boolean;
   employee_opted_out: boolean;
-  versions_available: boolean;
+  resources_available: boolean;
 };
 
 type BundleListRow = {
@@ -954,6 +954,7 @@ function readBoardAuthorityQuery(
     employeeInstanceId,
   }: BoardReadScope,
   versionIds: readonly string[] = [],
+  receiptIds: readonly string[] = [],
 ) {
   const versionsAvailable = versionIds.length
     ? sql`not exists (
@@ -973,10 +974,31 @@ function readBoardAuthorityQuery(
     )
   )`
     : sql`true`;
+  const receiptsAvailable = receiptIds.length
+    ? sql`not exists (
+      select 1 from unnest(${receiptIds}::uuid[]) as requested(id)
+      where not exists (
+        select 1 from allrice_science_delivery_receipts r
+        join allrice_chat_sessions c on c.id=r.thread_id
+          and c.organization_id=r.organization_id and c.workspace_id=r.workspace_id and c.owner_id=r.owner_id
+          and coalesce(c.employee_instance_id,c.employee_assignment_id)=${employeeInstanceId}
+          and c.archived_at is null
+        where r.id=requested.id and r.organization_id=${organizationId}
+          and r.workspace_id=${workspaceId} and r.owner_id=${viewerId}
+          and r.deliverable_version_id is null and r.citation_verdict in ('warn','blocked')
+          and (r.draft_object_id is null or exists (
+            select 1 from allrice_storage_objects o where o.id=r.draft_object_id
+              and o.organization_id=r.organization_id and o.workspace_id=r.workspace_id and o.owner_id=r.owner_id
+              and o.checksum=r.candidate_digest and o.state='ready' and o.deleted_at is null
+              and (o.retention_until is null or o.retention_until>clock_timestamp())
+          ))
+      )
+    )`
+    : sql`true`;
   return sql<ReadAuthorityRow[]>`
     select
       s.id as session_id,
-      ${versionsAvailable} as versions_available,
+      (${versionsAvailable} and ${receiptsAvailable}) as resources_available,
       (o.id is not null and w.id is not null and exists (
         select 1
         from allrice_memberships m
@@ -1059,7 +1081,7 @@ function assertReadBoardAuthority(row: ReadAuthorityRow | undefined) {
   if (!row.instance_id) throw new DataAccessError('not_found');
   if (!row.org_pack_enabled || row.employee_opted_out)
     throw new ScienceReviewBoardError('pack_not_enabled');
-  if (!row.versions_available)
+  if (!row.resources_available)
     throw new ScienceReviewBoardError('bundle_not_found');
   return row;
 }
@@ -1092,6 +1114,7 @@ export async function reauthorizeScienceBoard(
     employeeInstanceId: string;
     requireRelease?: boolean;
     versionIds?: readonly string[];
+    receiptIds?: readonly string[];
   },
   signal: AbortSignal,
   database: Db = getDatabase(),
@@ -1106,6 +1129,7 @@ export async function reauthorizeScienceBoard(
       database,
       scope,
       input.versionIds,
+      input.receiptIds,
     );
     if (!input.requireRelease) {
       const [row] = await authority;

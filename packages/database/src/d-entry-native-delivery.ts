@@ -24,6 +24,7 @@ import {
 import { scienceVisualCondition } from './science-visual.ts';
 import { allocateWorkbenchFileNames } from './workbench-file-name.ts';
 import {
+  ScienceCitationGateError,
   ScienceGateEvaluationSchema,
   readCommittedScienceDeliveryReceipts,
   readEmployeeMaterialsSciencePackState,
@@ -326,6 +327,22 @@ export async function publishCapturedDEntryDelivery(
     await current(tx);
     signal.throwIfAborted();
   }
+  async function authorizeSciencePublication(tx: TransactionSql) {
+    if (!scienceEvaluation) return;
+    const pack = await readEmployeeMaterialsSciencePackState(
+      {
+        organizationId,
+        workspaceId,
+        ownerId,
+        employeeInstanceId: prompt.employeeInstanceId,
+      },
+      tx,
+      true,
+    );
+    if (!pack.enabled || pack.packVersion !== scienceEvaluation.packVersion)
+      throw new ScienceCitationGateError('pack_not_enabled');
+  }
+
   async function readReservations(tx: TransactionSql) {
     const rows = await tx<
       {
@@ -422,6 +439,7 @@ export async function publishCapturedDEntryDelivery(
     db,
     async (tx) => {
       await authorize(tx);
+      await authorizeSciencePublication(tx);
       const reservations = await readReservations(tx);
       const ready = files.filter(
         ({ object }) => reservations.get(object.id)?.state === 'ready',
@@ -495,20 +513,7 @@ export async function publishCapturedDEntryDelivery(
     db,
     async (tx) => {
       await authorize(tx);
-      if (revision && pending.length) {
-        const pack = await readEmployeeMaterialsSciencePackState(
-          {
-            organizationId,
-            workspaceId,
-            ownerId,
-            employeeInstanceId: prompt.employeeInstanceId,
-          },
-          tx,
-          true,
-        );
-        if (!pack.enabled)
-          throw new ScienceReviewBoardError('invalid_annotation_state');
-      }
+      await authorizeSciencePublication(tx);
       const reservations = await readReservations(tx);
       if (files.some(({ object }) => !reservations.has(object.id)))
         throw new DataAccessError('not_found');
