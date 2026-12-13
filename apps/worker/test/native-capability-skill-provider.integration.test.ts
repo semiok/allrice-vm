@@ -29,6 +29,7 @@ import {
   describe,
   expect,
   it,
+  onTestFinished,
   vi,
 } from 'vitest';
 import { nativeWebSkillSource } from '../src/native-web/skill-source.js';
@@ -434,7 +435,7 @@ suite(
       'first pack withdrawal',
     ] as const)(
       'guards actual provider writes after catalog verification (%s)',
-      async (state, { onTestFinished }) => {
+      async (state) => {
         const { context, identity, installed } = await prepareProduction();
         const signal = AbortSignal.timeout(15_000);
         const materialPack = state === 'first pack withdrawal';
