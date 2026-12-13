@@ -249,6 +249,70 @@ describe('employee-science-review-board pure guards & helpers', () => {
 });
 
 describe('createScienceReviewBoardCache scope isolation & access-loss clearing (D3 / S1)', () => {
+  it('keeps live tab selections independent and clears them on resource withdrawal', () => {
+    const cache = createScienceReviewBoardCache();
+    const scope = makeScope();
+    const key = scienceReviewBoardScopeKey(scope);
+    cache.switchScope(key);
+    const a = new AbortController();
+    const b = new AbortController();
+    const data = {
+      ...scope,
+      canWrite: true,
+      bundles: [],
+      draftReceipts: [],
+      nextCursor: null,
+    };
+    const view = {
+      authority: cache.getScopeSignal(),
+      listData: data,
+      bundles: [],
+      draftReceipts: [],
+      nextCursor: null,
+      warnCursor: null,
+      history: null,
+      historyOpen: false,
+      selectedSeriesId: SERIES_ID,
+      selectedDraftReceiptId: null,
+      seriesData: null,
+      activeVersionId: VER_1,
+      compareVersionId: null,
+      compareMode: 'single' as const,
+      followRequest: false,
+    };
+    cache.rememberBoardView(key, 'delivery-a', view, a.signal);
+    cache.rememberBoardView(
+      key,
+      'delivery-b',
+      {
+        ...view,
+        activeVersionId: VER_2,
+        compareVersionId: VER_1,
+        compareMode: 'side_by_side',
+      },
+      b.signal,
+    );
+    cache.invalidate();
+    expect(
+      cache.peekBoardView(key, 'delivery-a', a.signal)?.activeVersionId,
+    ).toBe(VER_1);
+    expect(cache.peekBoardView(key, 'delivery-b', b.signal)?.compareMode).toBe(
+      'side_by_side',
+    );
+
+    a.abort();
+    expect(cache.peekBoardView(key, 'delivery-a', a.signal)).toBeUndefined();
+    expect(
+      cache.peekBoardView(key, 'delivery-a', new AbortController().signal),
+    ).toBeUndefined();
+    expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeDefined();
+
+    const inFlight = cache.getScopeSignal();
+    cache.evictDeniedResource(scope);
+    expect(inFlight.aborted).toBe(true);
+    expect(cache.peekBoardView(key, 'delivery-b', b.signal)).toBeUndefined();
+  });
+
   it('delivers a late withdrawal even if the other parallel read already failed', async () => {
     const cache = createScienceReviewBoardCache();
     const scope = makeScope();

@@ -1360,6 +1360,58 @@ integration(
       }
     }, 30_000);
 
+    it(
+      'restores each live board tab while its list revalidates',
+      { timeout: 15_000 },
+      async () => {
+        const page = await browser.newPage();
+        const listUrl = '**/science/bundles?*';
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        try {
+          await page.context().addCookies([
+            {
+              name: 'fixture_session',
+              value: memberUser.session.token,
+              url: origin,
+            },
+          ]);
+          await page.goto(`${origin}/?board-tabs`);
+          const toggle = page.getByRole('button', { name: '切换评审标签页' });
+          const figure = page.getByRole('button', {
+            name: /LiFePO4 倍率充放电曲线 · v2/,
+          });
+          await figure.click();
+          await page.getByRole('button', { name: 'v1', exact: true }).click();
+          const selectedFigure = page.getByRole('heading', {
+            name: /LiFePO4 倍率充放电曲线 · v1/,
+          });
+          await selectedFigure.waitFor();
+          await toggle.click();
+          await page
+            .getByRole('button', { name: /Si 多晶 XRD Rietveld 拟合 · v1/ })
+            .click();
+          await page
+            .getByRole('heading', { name: /Si 多晶 XRD Rietveld 拟合 · v1/ })
+            .waitFor();
+          await page.route(listUrl, async (route) => {
+            await held;
+            await route.continue();
+          });
+          const refresh = page.waitForRequest(listUrl);
+          await toggle.click();
+          await refresh;
+          expect(await selectedFigure.isVisible()).toBe(true);
+          expect(await page.getByText('正在加载科研产物…').count()).toBe(0);
+        } finally {
+          release();
+          await page.close();
+        }
+      },
+    );
+
     it('distinguishes pending, opted out and failed pack reads when reopening the DSH pane after cache expiry', async () => {
       const packs = await listMeIndustryPacks(
         memberUser.context,

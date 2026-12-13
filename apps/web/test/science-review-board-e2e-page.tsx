@@ -59,6 +59,12 @@ function ScienceReviewBoardE2EApp() {
   );
   const [composerDraft, setComposerDraft] = useState('');
   const [boardVisible, setBoardVisible] = useState(true);
+  const multipleTabs = location.search === '?board-tabs';
+  const [tabIndex, setTabIndex] = useState(0);
+  const [tabLifetimes] = useState(() => [
+    new AbortController(),
+    new AbortController(),
+  ]);
   const [submitCount, setSubmitCount] = useState(0);
   const [accessLossEvents, setAccessLossEvents] = useState<string[]>([]);
   const composerRef = useRef<HTMLInputElement | null>(null);
@@ -126,6 +132,15 @@ function ScienceReviewBoardE2EApp() {
             >
               切换侧栏
             </Button>
+            {multipleTabs && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setTabIndex((index) => 1 - index)}
+              >
+                切换评审标签页
+              </Button>
+            )}
           </div>
         </header>
 
@@ -181,6 +196,10 @@ function ScienceReviewBoardE2EApp() {
             scope={scope}
             cache={cache}
             threadId={bootstrap.threadId}
+            deliveryTabId={multipleTabs ? String(tabIndex) : undefined}
+            tabLifetime={
+              multipleTabs ? tabLifetimes[tabIndex]?.signal : undefined
+            }
             rasterUrlResolver={(version) =>
               buildScienceRasterUrl(scope, version.preview.rasterObjectId)
             }

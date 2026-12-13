@@ -520,6 +520,8 @@ export type ScienceBoardViewSnapshot = Readonly<{
   selectedDraftReceiptId: string | null;
   seriesData: ScienceBundleSeriesClientResponse | null;
   activeVersionId: string | null;
+  compareVersionId: string | null;
+  compareMode: 'single' | 'side_by_side' | 'overlay';
   followRequest: boolean;
 }>;
 
@@ -533,8 +535,14 @@ export function createScienceReviewBoardCache() {
   let currentScope: ScienceReviewBoardScopeKey | null = null;
   let scopeEpoch = 0;
   let scopeController = new AbortController();
-  let boardView:
-    { key: string; snapshot: ScienceBoardViewSnapshot } | undefined;
+  const boardViews = new Map<
+    AbortSignal | undefined,
+    {
+      key: string;
+      snapshot: ScienceBoardViewSnapshot;
+      detach?: () => void;
+    }
+  >();
   let seqCounter = 0;
   const listCache = new Map<
     string,
@@ -549,12 +557,18 @@ export function createScienceReviewBoardCache() {
   const latestSeq = new Map<string, number>();
   const accessListeners = new Set<AccessLossListener>();
 
-  function abortAndClear(nextScope: ScienceReviewBoardScopeKey | null) {
+  function abortAndClear(
+    nextScope: ScienceReviewBoardScopeKey | null,
+    keepBoardViews = false,
+  ) {
     currentScope = nextScope;
     scopeEpoch += 1;
     scopeController.abort();
     scopeController = new AbortController();
-    boardView = undefined;
+    if (!keepBoardViews) {
+      for (const view of boardViews.values()) view.detach?.();
+      boardViews.clear();
+    }
     for (const item of inflight.values()) item.controller.abort();
     inflight.clear();
     for (const controller of pendingActions) controller.abort();
@@ -570,7 +584,7 @@ export function createScienceReviewBoardCache() {
   }
 
   function invalidate() {
-    abortAndClear(currentScope);
+    abortAndClear(currentScope, true);
   }
 
   function withdraw(
@@ -747,7 +761,7 @@ export function createScienceReviewBoardCache() {
   return {
     switchScope,
     invalidate,
-    evictDeniedFile(scope: ScienceReviewBoardScope) {
+    evictDeniedResource(scope: ScienceReviewBoardScope) {
       const key = scienceReviewBoardScopeKey(scope);
       if (key === currentScope)
         withdraw(
@@ -755,7 +769,7 @@ export function createScienceReviewBoardCache() {
           new ScienceReviewBoardClientError(
             403,
             'item',
-            '有科研文件已不可访问。请刷新科研评审板。',
+            '有资源已不可访问。请刷新科研评审板。',
           ),
         );
     },
@@ -767,21 +781,40 @@ export function createScienceReviewBoardCache() {
     },
     getScopeKey: () => currentScope,
     getScopeSignal: () => scopeController.signal,
-    peekBoardView(scope: ScienceReviewBoardScopeKey, key: string) {
-      return scope === currentScope && boardView?.key === key
-        ? boardView.snapshot
+    peekBoardView(
+      scope: ScienceReviewBoardScopeKey,
+      key: string,
+      tab?: AbortSignal,
+    ) {
+      const view = boardViews.get(tab);
+      return scope === currentScope && !tab?.aborted && view?.key === key
+        ? view.snapshot
         : undefined;
     },
     rememberBoardView(
       scope: ScienceReviewBoardScopeKey,
       key: string,
       snapshot: ScienceBoardViewSnapshot,
+      tab?: AbortSignal,
     ) {
       if (
         scope === currentScope &&
+        !tab?.aborted &&
         snapshot.authority === scopeController.signal
       ) {
-        boardView = { key, snapshot };
+        const previous = boardViews.get(tab);
+        if (previous) {
+          previous.key = key;
+          previous.snapshot = snapshot;
+        } else {
+          const forget = () => boardViews.delete(tab);
+          tab?.addEventListener('abort', forget, { once: true });
+          boardViews.set(tab, {
+            key,
+            snapshot,
+            detach: tab && (() => tab.removeEventListener('abort', forget)),
+          });
+        }
       }
     },
     getCachedCounts: () => ({

@@ -2497,6 +2497,7 @@ export interface ScienceReviewBoardViewProps {
   initialRequestId?: string;
   navigationRevision?: number;
   deliveryTabId?: string;
+  tabLifetime?: AbortSignal;
   rasterUrlResolver?: (
     version: ScienceBundleVersionClient,
   ) => string | undefined;
@@ -2606,6 +2607,7 @@ function ScienceReviewBoardContent({
   initialRequestId,
   navigationRevision,
   deliveryTabId,
+  tabLifetime,
   rasterUrlResolver,
   onInsertDraft,
   onAccessLost,
@@ -2619,7 +2621,7 @@ function ScienceReviewBoardContent({
     navigationRevision,
     deliveryTabId,
   ]);
-  const cached = cache.peekBoardView(scopeKey, viewKey);
+  const cached = cache.peekBoardView(scopeKey, viewKey, tabLifetime);
   const [warm] = useState(Boolean(cached));
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
@@ -2679,8 +2681,12 @@ function ScienceReviewBoardContent({
   const [activeVersionId, setActiveVersionId] = useState<string | null>(
     cached ? cached.activeVersionId : (initialVersionId ?? null),
   );
-  const [compareVersionId, setCompareVersionId] = useState<string | null>(null);
-  const [compareMode, setCompareMode] = useState<CompareMode>('single');
+  const [compareVersionId, setCompareVersionId] = useState<string | null>(
+    cached?.compareVersionId ?? null,
+  );
+  const [compareMode, setCompareMode] = useState<CompareMode>(
+    cached?.compareMode ?? 'single',
+  );
   const [drawTool, setDrawTool] = useState<DrawTool>('browse');
   const [rasterVersionId, setRasterVersionId] = useState<string | null>(null);
   const [activePeakId, setActivePeakId] = useState<string | null>(null);
@@ -2742,21 +2748,29 @@ function ScienceReviewBoardContent({
 
   useLayoutEffect(() => {
     if (!listData || !listAuthority.current) return;
-    cache.rememberBoardView(scopeKey, viewKey, {
-      authority: listAuthority.current,
-      listData,
-      bundles,
-      draftReceipts,
-      nextCursor,
-      warnCursor,
-      history,
-      historyOpen,
-      selectedSeriesId,
-      selectedDraftReceiptId,
-      seriesData: seriesData?.seriesId === selectedSeriesId ? seriesData : null,
-      activeVersionId,
-      followRequest: followRequest.current,
-    });
+    cache.rememberBoardView(
+      scopeKey,
+      viewKey,
+      {
+        authority: listAuthority.current,
+        listData,
+        bundles,
+        draftReceipts,
+        nextCursor,
+        warnCursor,
+        history,
+        historyOpen,
+        selectedSeriesId,
+        selectedDraftReceiptId,
+        seriesData:
+          seriesData?.seriesId === selectedSeriesId ? seriesData : null,
+        activeVersionId,
+        compareVersionId,
+        compareMode,
+        followRequest: followRequest.current,
+      },
+      tabLifetime,
+    );
   });
 
   const handleClientError = useCallback((err: unknown, previewKey?: string) => {
@@ -4563,9 +4577,8 @@ export function bindEmployeeScienceReviewBoard(
                 ? tab.navigation?.revision
                 : undefined
             }
-            deliveryTabId={
-              parsed.requestId || parsed.seriesId ? tab.id : undefined
-            }
+            deliveryTabId={tab.id}
+            tabLifetime={tab.signal}
             rasterUrlResolver={resolveRasterUrl}
             onInsertDraft={handleInsertDraft}
             onAccessLost={handleAccessLost}

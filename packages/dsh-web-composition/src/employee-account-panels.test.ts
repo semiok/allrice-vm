@@ -24,6 +24,10 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 import { bindEmployeePanelsHttp } from './employee-panels';
+import {
+  scienceReviewBoardScopeKey,
+  sharedScienceReviewBoardCache,
+} from './employee-science-review-board-client';
 
 vi.mock('./employee-panels', () => ({ bindEmployeePanelsHttp: vi.fn() }));
 vi.mock('./employee-settings-port', () => ({ bindEmployeeSettings: vi.fn() }));
@@ -571,10 +575,24 @@ it.each([
       expect(view().filePreview).toBeDefined();
       await scope.setData('deliverables', 'private');
       await materials.queryScope!.setData('enterprise-materials', 'sibling');
+      let boardAuthority: AbortSignal | undefined;
+      if (level === 'item') {
+        sharedScienceReviewBoardCache.switchScope(
+          scienceReviewBoardScopeKey({
+            organizationId,
+            workspaceId,
+            employeeInstanceId: firstEmployee,
+            viewerId: personId,
+            loginSessionId: id(19),
+          }),
+        );
+        boardAuthority = sharedScienceReviewBoardCache.getScopeSignal();
+      }
       const cause = await files
         .dataClient!.listDeliverables({ workspaceId }, scope.signal)
         .catch((error: unknown) => error);
       expect(cause).toMatchObject({ status });
+      if (boardAuthority) expect(boardAuthority.aborted).toBe(true);
       if (isWorkbenchReadDeniedStatus(cause))
         clearDeliverablesScopeOnDenial(scope, {
           cause,

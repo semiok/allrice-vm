@@ -246,12 +246,12 @@ it.each([403, 404])(
   },
 );
 
-it('reports item withdrawal from the deliverable reader to its owner', async () => {
+it('reports an item withdrawal during delivery publication to its owner', async () => {
   const f = fixture();
-  const onDeliverableAccessLoss = vi.fn();
+  const onAccessLoss = vi.fn();
   const client = createEmployeePanelsHttpClient(f.selection, {
     fetch: f.fetcher,
-    onDeliverableAccessLoss,
+    onAccessLoss,
   });
   f.fetcher.mockResolvedValueOnce(
     new Response(null, {
@@ -260,15 +260,22 @@ it('reports item withdrawal from the deliverable reader to its owner', async () 
     }),
   );
   await expect(
-    client.downloadDeliverable(
+    client.publishFile(
       {
         workspaceId: f.workspaceId,
-        objectId: randomUUID(),
+        origin: 'file',
+        objectId: f.objectId,
+        requestId: randomUUID(),
+        audience: { scope: 'personal', departmentIds: [] },
+        purpose: '',
       },
       f.signal,
     ),
-  ).rejects.toMatchObject({ status: 404 });
-  expect(onDeliverableAccessLoss).toHaveBeenCalledTimes(1);
+  ).rejects.toMatchObject({
+    operation: 'publish-file',
+    cause: { status: 404 },
+  });
+  expect(onAccessLoss).toHaveBeenCalledExactlyOnceWith('item');
 });
 
 it.each([401, 403, 404])(
