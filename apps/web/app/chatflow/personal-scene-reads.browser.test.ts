@@ -371,16 +371,19 @@ suite(
               await page.evaluate(() =>
                 document.body.setAttribute('data-ds-dark-theme', ''),
               );
+            if (dialog) {
+              await page.getByRole('dialog').waitFor();
+              return;
+            }
             await page
               .getByText('本人 Workflow · 目录与读取记录', { exact: true })
               .click();
-            if (dialog !== 'archived' && dialog !== 'withdrawn')
-              await page
-                .getByRole('button', {
-                  name: '查看当前包：本人周报',
-                  exact: true,
-                })
-                .waitFor();
+            await page
+              .getByRole('button', {
+                name: '查看当前包：本人周报',
+                exact: true,
+              })
+              .waitFor();
             await page.getByRole('region', { name: '准确读取回执' }).waitFor();
           })(),
           initializationFailed,
@@ -727,53 +730,16 @@ suite(
       }
     });
     it.each(['readonly', 'archived', 'withdrawn'] as const)(
-      'keeps owner Workflow audit reachable in the real details dialog when %s',
+      'keeps the retired workflow surfaces out of employee details when %s',
       async (mode) => {
         const { page } = await open(1280, false, mode);
         try {
+          const details = page.getByRole('dialog');
+          await details.waitFor();
+          expect(await details.getByText(/本人 Workflow/).count()).toBe(0);
           expect(
-            await page.getByRole('region', { name: '准确读取回执' }).count(),
-          ).toBe(1);
-          expect(
-            await page
-              .getByText('本人 Workflow · 文件与修改记录', { exact: true })
-              .count(),
+            await details.getByRole('region', { name: '准确读取回执' }).count(),
           ).toBe(0);
-          expect(
-            await page
-              .getByRole('button', { name: '编辑员工', exact: true })
-              .count(),
-          ).toBe(0);
-          if (mode !== 'readonly') {
-            expect(
-              await page
-                .getByRole('button', {
-                  name: '查看当前包：本人周报',
-                  exact: true,
-                })
-                .count(),
-            ).toBe(0);
-            await page
-              .getByRole('button', { name: '查看这次读取的包', exact: true })
-              .click();
-            await expect
-              .poll(() =>
-                page
-                  .getByText('本人 Workflow · 目录与读取记录', { exact: true })
-                  .locator('..')
-                  .getByRole('alert')
-                  .count(),
-              )
-              .toBe(2);
-            expect(
-              await page
-                .getByRole('region', { name: '本人包与精确资源' })
-                .count(),
-            ).toBe(0);
-            expect(
-              await page.getByRole('region', { name: '准确读取回执' }).count(),
-            ).toBe(1);
-          }
         } finally {
           await page.close();
         }

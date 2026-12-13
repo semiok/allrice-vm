@@ -1,7 +1,10 @@
 import { skillSourceErrorHeader } from '@allrice/contracts';
-import { savePersonalSceneSkill } from './personal-scene-skills.ts';
 import {
-  assertOrdinarySkillSceneName,
+  listPersonalSceneSkills,
+  savePersonalSceneSkill,
+} from './personal-scene-skills.ts';
+import {
+  assertNoOfficialSkillNameConflict,
   assertPersonalSceneNamespace,
 } from './personal-scene-names.ts';
 import { sceneSkillFixture } from './employee-scene-skills.fixture.ts';
@@ -682,7 +685,7 @@ suite('browser Skill source preview and confirmation', () => {
       const brand = find('brand-topic');
       expect(brand).toMatchObject({
         title: '品牌选题',
-        category: '工作流程',
+        category: '市场营销',
         tier: 'market',
         state: 'uninstalled',
         enabledEmployeeIds: [],
@@ -726,7 +729,7 @@ suite('browser Skill source preview and confirmation', () => {
       // A preserved Workflow with bundled resources is not a competing native
       // candidate, but the owner can still maintain its original scene.
       await expect(
-        assertOrdinarySkillSceneName(
+        assertNoOfficialSkillNameConflict(
           f.db,
           runContext,
           s.assigned.id,
@@ -740,7 +743,7 @@ suite('browser Skill source preview and confirmation', () => {
           runContext,
           instance,
           [{ sceneId, name: 'doc-coauthoring' }],
-          { includeOfficial: true },
+          { forWrite: true },
         ),
       ).resolves.toBeUndefined();
       await expect(
@@ -749,7 +752,7 @@ suite('browser Skill source preview and confirmation', () => {
           runContext,
           instance,
           [{ sceneId: randomUUID(), name: 'doc-coauthoring' }],
-          { includeOfficial: true },
+          { forWrite: true },
         ),
       ).rejects.toMatchObject({ code: 'version_conflict' });
       const defaults = find('doc-coauthoring');
@@ -1776,7 +1779,7 @@ suite('browser Skill source preview and confirmation', () => {
       ),
     ).toBe(true);
   });
-  it('native names: ordinary install and enable cannot shadow an owned scene, and enabled ordinary Skills block a scene save', async () => {
+  it('legacy scenes no longer reserve ordinary native skill names', async () => {
     const s = await setup(true),
       id = s.assigned.id;
     const installed = await installWeb(s);
@@ -1824,29 +1827,24 @@ suite('browser Skill source preview and confirmation', () => {
       operation: 'disable',
     });
     await savePersonalSceneSkill(s.owner.context, id, input);
-    const before = await counts();
-    await expect(
-      managePersonalSkill(s.owner.context, {
-        workspaceId: s.owner.workspaceId,
-        instanceId: id,
-        installationId: installed.result.skill.id,
-        expectedRevision: disabled.revision,
-        requestId: randomUUID(),
-        operation: 'enable',
-      }),
-    ).rejects.toMatchObject({ code: 'name_conflict' });
-    const preview = await (
-      await send(s.owner.context, id, s.owner.workspaceId, await zip())
-    ).json();
-    expect(
-      (await confirm(s.owner.context, id, s.owner.workspaceId, preview)).status,
-    ).toBe(409);
-    expect(await counts()).toEqual(before);
-    expect(
-      (await listPersonalSkills(s.owner.context))[0]!.bindings.find(
-        (binding) => binding.instanceId === id,
-      )?.enabled,
-    ).toBe(false);
+    const enabled = await managePersonalSkill(s.owner.context, {
+      workspaceId: s.owner.workspaceId,
+      instanceId: id,
+      installationId: installed.result.skill.id,
+      expectedRevision: disabled.revision,
+      requestId: randomUUID(),
+      operation: 'enable',
+    });
+    expect(enabled.bindings).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ instanceId: id, enabled: true }),
+      ]),
+    );
+    expect((await listPersonalSceneSkills(s.owner.context, id)).skills).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ sceneId: input.scene.id }),
+      ]),
+    );
   });
   it('coalesces concurrent confirmation and refuses platform-name shadowing or revoked receipt replay', async () => {
     const s = await setup();

@@ -1,13 +1,9 @@
 import {
-  EmployeePublishedSceneSkillSchema,
-  EmployeeSceneSkillPinSchema,
   EmployeeSkillCatalogSchema,
-  PersonalSceneSkillSchema,
   PersonalSkillItemSchema,
   OfficialSkillViewSchema,
   OfficialSkillWriteSchema,
   VocationalSkillManageRequestSchema,
-  UuidSchema,
   type PersonalSkillItem,
 } from '@allrice/contracts';
 import { z } from 'zod';
@@ -23,40 +19,12 @@ const skillsSchema = z
     official: z.array(OfficialSkillViewSchema).default([]),
   })
   .strict();
-const workflowSummary = z.object({ name: z.string(), description: z.string() });
-const workflowSchema = z.discriminatedUnion('source', [
-  z.object({
-    instanceId: UuidSchema,
-    source: z.literal('personal'),
-    skills: z.array(
-      workflowSummary.extend({
-        sceneId: UuidSchema,
-        version: z.string().optional(),
-        revision: z.number().int().positive(),
-      }),
-    ),
-  }),
-  z.object({
-    instanceId: UuidSchema,
-    source: z.literal('published'),
-    skills: z.array(
-      workflowSummary.extend({
-        pin: EmployeeSceneSkillPinSchema,
-        bundleVersion: z.string(),
-      }),
-    ),
-  }),
-]);
 const mutationSchema = z.object({ skill: PersonalSkillItemSchema }).strict();
 export const vocationalWriteSchema = z.union([
   OfficialSkillWriteSchema,
   VocationalSkillManageRequestSchema,
 ]);
 export type VocationalSkillWrite = z.infer<typeof vocationalWriteSchema>;
-export type VocationalWorkflowRef =
-  | { source: 'personal'; sceneId: string; revision: number }
-  | { source: 'published'; pin: z.infer<typeof EmployeeSceneSkillPinSchema> };
-
 export function vocationalSkillHeaders(scope: VocationalSkillScope) {
   return {
     'x-allrice-organization-id': scope.organizationId,
@@ -87,28 +55,19 @@ export function vocationalRequestError(response: Response) {
   );
 }
 
-function vocationalUrl(
-  scope: VocationalSkillScope,
-  resource: 'vocational-skills' | 'scene-skills' | 'capabilities/workflows',
-  reference?: VocationalWorkflowRef,
-) {
+function vocationalUrl(scope: VocationalSkillScope) {
   const query = new URLSearchParams({
     workspaceId: scope.workspaceId,
     ...(scope.threadId && { threadId: scope.threadId }),
   });
-  if (resource === 'scene-skills') query.set('shelf', '1');
-  if (reference?.source === 'personal') query.set('sceneId', reference.sceneId);
-  if (reference?.source === 'published')
-    for (const [key, value] of Object.entries(reference.pin))
-      query.set(key, value);
-  return `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/${resource}?${query}`;
+  return `/api/v1/d-entry/panels/${encodeURIComponent(scope.employeeInstanceId)}/vocational-skills?${query}`;
 }
 
 export async function verifyVocationalPanelAccess(
   scope: VocationalSkillScope,
   signal: AbortSignal,
 ) {
-  const response = await fetch(vocationalUrl(scope, 'vocational-skills'), {
+  const response = await fetch(vocationalUrl(scope), {
     method: 'HEAD',
     cache: 'no-store',
     credentials: 'same-origin',
@@ -126,12 +85,10 @@ export async function verifyVocationalPanelAccess(
 
 async function request(
   scope: VocationalSkillScope,
-  resource: Parameters<typeof vocationalUrl>[1],
   signal: AbortSignal,
   body?: VocationalSkillWrite,
-  reference?: VocationalWorkflowRef,
 ) {
-  const response = await fetch(vocationalUrl(scope, resource, reference), {
+  const response = await fetch(vocationalUrl(scope), {
     cache: 'no-store',
     credentials: 'same-origin',
     headers: {
@@ -158,7 +115,7 @@ export async function readVocationalCatalog(
   signal: AbortSignal,
 ) {
   const { employee, library, official } = skillsSchema.parse(
-    await request(scope, 'vocational-skills', signal),
+    await request(scope, signal),
   );
   if (
     employee.instanceId !== scope.employeeInstanceId ||
@@ -185,73 +142,13 @@ export type VocationalCatalog = Awaited<
   ReturnType<typeof readVocationalCatalog>
 >;
 
-export async function readVocationalWorkflows(
-  scope: VocationalSkillScope,
-  signal: AbortSignal,
-) {
-  const workflows = workflowSchema.parse(
-    await request(scope, 'scene-skills', signal),
-  );
-  if (workflows.instanceId !== scope.employeeInstanceId)
-    throw new VocationalSkillRequestError(403);
-  return workflows.source === 'personal'
-    ? workflows.skills.map(
-        ({ sceneId, name, description, version, revision }) => ({
-          id: sceneId,
-          name,
-          description,
-          version,
-          ref: { source: 'personal' as const, sceneId, revision },
-        }),
-      )
-    : workflows.skills.map(({ pin, name, description, bundleVersion }) => ({
-        id: JSON.stringify(pin),
-        name,
-        description,
-        version: bundleVersion,
-        ref: { source: 'published' as const, pin },
-      }));
-}
-
-export async function readVocationalWorkflow(
-  scope: VocationalSkillScope,
-  reference: VocationalWorkflowRef,
-  signal: AbortSignal,
-) {
-  const data = await request(
-    scope,
-    'capabilities/workflows',
-    signal,
-    undefined,
-    reference,
-  );
-  if (reference.source === 'personal') {
-    const value = PersonalSceneSkillSchema.parse(data);
-    if (
-      value.sceneId === reference.sceneId &&
-      value.revision === reference.revision
-    )
-      return value.content;
-  } else {
-    const value = EmployeePublishedSceneSkillSchema.parse(data);
-    if (
-      Object.entries(reference.pin).every(
-        ([key, expected]) =>
-          value.pin[key as keyof typeof value.pin] === expected,
-      )
-    )
-      return value.content;
-  }
-  throw new VocationalSkillRequestError(409);
-}
-
 export async function writeVocationalSkill(
   scope: VocationalSkillScope & Pick<EmployeePluginScope, 'threadId'>,
   input: VocationalSkillWrite,
   signal: AbortSignal,
 ) {
   const wanted = vocationalWriteSchema.parse(input);
-  const response = await request(scope, 'vocational-skills', signal, wanted);
+  const response = await request(scope, signal, wanted);
   if ('source' in wanted) {
     const { official } = z
       .strictObject({ official: OfficialSkillViewSchema })

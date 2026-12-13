@@ -637,8 +637,10 @@ export function registerVocationalCatalogTests() {
           let teamWrites = 0;
           let teamRevision = 1;
           let teamEmployees = [target.employeeInstanceId];
+          let subagentInstalled = false;
           let subagentRevision = 1;
           let subagentEmployees = [peer];
+          let holdSubagentRead: (() => Promise<void>) | undefined;
           let failPeerModules = true;
           let brandShelfReads = 0;
           let holdPeerModules = false;
@@ -664,9 +666,9 @@ export function registerVocationalCatalogTests() {
           const teamSaveStarted = Promise.withResolvers<void>();
           const teamSaveReply = Promise.withResolvers<void>();
           const writes: unknown[] = [];
-          const workflowWrite = Promise.withResolvers<void>();
+          const guidedSkillWrite = Promise.withResolvers<void>();
           const previewWrite = Promise.withResolvers<void>();
-          let workflowBlocked = false;
+          let guidedSkillBlocked = false;
           let previews = 0;
           let preview: PersonalSkillPreviewResponse | undefined;
           let confirmations = 0;
@@ -680,7 +682,36 @@ export function registerVocationalCatalogTests() {
             | undefined;
           let lostSkillReplays = 0;
           const repository = 'https://github.com/example/translation-review';
+          const release = materialsSciencePackRelease;
+          const { catalog, releaseDigest, volumes } = release;
+          const installedIndustry = [
+            {
+              packId: release.packId,
+              displayName: release.displayName,
+              shortName: release.shortName,
+              description: release.description,
+              contentVersion: release.contentVersion,
+              contractVersion: release.contractVersion,
+              catalog,
+              releaseDigest,
+              memoryTierMiB: release.defaultMemoryTierMiB,
+              volumes: [...volumes],
+              revision: 1,
+              volumeHealth: 'pending_host_probe',
+              canManage: false,
+              employees: [
+                {
+                  instanceId: target.employeeInstanceId,
+                  enabled: true,
+                  optedOut: false,
+                  bindingRevision: null,
+                  revokedAt: null,
+                },
+              ],
+            },
+          ] satisfies MeIndustryPacksResponse['packs'];
           let industryPacks: MeIndustryPacksResponse['packs'] = [];
+          let pendingIndustry: Promise<void> | undefined;
           let emptyIndustryReads = 0;
           let publishedIndustryReads = 0;
           await page.route('**/api/v1/me/industry-packs?*', async (route) => {
@@ -694,6 +725,7 @@ export function registerVocationalCatalogTests() {
             );
             if (!industryPacks.length) emptyIndustryReads++;
             else publishedIndustryReads++;
+            await pendingIndustry;
             return route.fulfill({
               json: {
                 organizationId: target.organizationId,
@@ -840,8 +872,8 @@ export function registerVocationalCatalogTests() {
               }
               expect(body.expectedRevision).toBe(item.revision);
               if (item.name === 'brand-topic' && body.operation === 'install') {
-                workflowBlocked = true;
-                await workflowWrite.promise;
+                guidedSkillBlocked = true;
+                await guidedSkillWrite.promise;
               }
               item.revision++;
               item.state =
@@ -903,14 +935,6 @@ export function registerVocationalCatalogTests() {
                   receipt: { ...result.receipt, accountOnly: true },
                 },
               });
-            } else if (url.pathname.endsWith('/scene-skills')) {
-              await route.fulfill({
-                json: {
-                  instanceId: target.employeeInstanceId,
-                  source: 'personal',
-                  skills: [],
-                },
-              });
             } else if (url.pathname.endsWith('/team-task-plugin')) {
               if (request.method() === 'POST') {
                 const change = EmployeeApplicationPluginChangeSchema.parse(
@@ -966,13 +990,13 @@ export function registerVocationalCatalogTests() {
                 subagentRevision++;
                 subagentEmployees = [];
               }
-              await route.fulfill({
-                json: {
-                  revision: subagentRevision,
-                  installed: true,
-                  enabledEmployeeIds: subagentEmployees,
-                },
-              });
+              const json = {
+                revision: subagentRevision,
+                installed: subagentInstalled,
+                enabledEmployeeIds: subagentEmployees,
+              };
+              if (request.method() === 'GET') await holdSubagentRead?.();
+              await route.fulfill({ json });
             } else if (
               url.pathname.endsWith('/modules') &&
               request.method() === 'POST'
@@ -1055,6 +1079,58 @@ export function registerVocationalCatalogTests() {
             }
           });
           await routeManagedAccountEntry(page, host.origin);
+          const dockKey = `dsh.sidebar-right.v1.${target.nativeSessionId}`;
+          await page.addInitScript(
+            ({ sessionId, key }) => {
+              if (localStorage.getItem(key)) return;
+              const files = 'allrice-employee-panels.files';
+              const workflow = 'allrice-employee-panels.workflow';
+              localStorage.setItem(
+                key,
+                JSON.stringify({
+                  bySession: {
+                    [sessionId]: {
+                      minted: 3,
+                      layout: {
+                        rootId: 'pane1',
+                        activePaneId: 'pane1',
+                        floats: [],
+                        expanded: false,
+                        mode: 'push',
+                        nodes: {
+                          pane1: {
+                            id: 'pane1',
+                            kind: 'pane',
+                            host: 'dock',
+                            tabs: ['tab2', 'tab3'],
+                            activeTabId: 'tab3',
+                          },
+                        },
+                        tabs: {
+                          tab2: {
+                            id: 'tab2',
+                            kind: files,
+                            contentId: `sidebar://${files}`,
+                            title: '交付成果',
+                          },
+                          tab3: {
+                            id: 'tab3',
+                            kind: workflow,
+                            contentId: `sidebar://${workflow}`,
+                            title: '旧能力标签',
+                          },
+                        },
+                      },
+                    },
+                  },
+                }),
+              );
+            },
+            { sessionId: target.nativeSessionId, key: dockKey },
+          );
+          const licenseRead = Promise.withResolvers<void>();
+          pendingIndustry = licenseRead.promise;
+          holdQueue = true;
           await page.goto(host.origin);
           await page.waitForFunction(() => !!window.__a6Observed);
           expect(
@@ -1062,6 +1138,176 @@ export function registerVocationalCatalogTests() {
               async () => (await window.__a6Runtime.started).state,
             ),
           ).toBe('ready');
+          const welcome = page.getByRole('region', { name: '新建对话引导' });
+          await welcome.getByRole('button', { name: /^使用指南/ }).waitFor();
+          await expect
+            .poll(() =>
+              page.evaluate(
+                ({ sessionId, key }) => {
+                  const saved = JSON.parse(localStorage.getItem(key)!);
+                  const tabs = saved.bySession[sessionId].layout.tabs;
+                  return {
+                    active: window.__a6Observed.inspect().active,
+                    tabs: Object.keys(tabs).sort(),
+                  };
+                },
+                { sessionId: target.nativeSessionId, key: dockKey },
+              ),
+            )
+            .toEqual({ active: target.nativeSessionId, tabs: ['tab2'] });
+          const cardOrder = () =>
+            welcome
+              .locator('[data-guide-page]')
+              .evaluateAll((cards) =>
+                cards.map((card) => card.getAttribute('data-guide-page')),
+              );
+          const updateGuide = (event: string) =>
+            page.evaluate(
+              (name) => window.dispatchEvent(new Event(name)),
+              event,
+            );
+          const subagentChanged = `allrice.subagent-plugin:${target.organizationId}:${target.personId}`;
+          try {
+            await welcome.getByRole('button', { name: /^使用指南/ }).waitFor();
+            expect(await cardOrder()).toEqual(['guide']);
+          } finally {
+            pendingIndustry = undefined;
+            licenseRead.resolve();
+          }
+          industryPacks = installedIndustry;
+          await updateGuide('allrice:industry-pack-changed');
+          await expect.poll(cardOrder).toEqual(['industry', 'guide']);
+          const industryCard = welcome.getByRole('button', {
+            name: /^行业技能包/,
+          });
+          await industryCard.click();
+          await welcome
+            .getByRole('button', { name: new RegExp(release.displayName) })
+            .waitFor();
+          const backFromGuide = welcome.getByRole('button', {
+            name: '返回新会话',
+            exact: true,
+          });
+          await backFromGuide.click();
+          subagentInstalled = true;
+          await updateGuide(subagentChanged);
+          await expect.poll(cardOrder).toEqual(['industry', 'apps', 'guide']);
+          industryPacks = [];
+          await updateGuide('allrice:industry-pack-changed');
+          await expect.poll(cardOrder).toEqual(['apps', 'guide']);
+          await welcome.getByRole('button', { name: /^应用插件/ }).click();
+          expect(
+            await welcome.getByRole('button', { name: /^团队任务/ }).count(),
+          ).toBe(0);
+          await welcome.getByText('当前员工暂无已启用的应用插件。').waitFor();
+          subagentEmployees = [target.employeeInstanceId];
+          await updateGuide(subagentChanged);
+          await welcome.getByRole('button', { name: /^子智能体/ }).click();
+          const subagentExample = page.getByRole('dialog', {
+            name: '子智能体',
+          });
+          await subagentExample.getByText(/并行核对资料中的关键结论/).waitFor();
+          subagentEmployees = [peer];
+          await subagentExample
+            .getByRole('button', { name: '用这个示例' })
+            .click();
+          await welcome.getByText('当前员工暂时无法使用子智能体。').waitFor();
+          subagentEmployees = [target.employeeInstanceId];
+          await updateGuide(subagentChanged);
+          await welcome.getByRole('button', { name: /^子智能体/ }).click();
+          const useExample = subagentExample.getByRole('button', {
+            name: '用这个示例',
+          });
+          const subagentDraft = page.locator(
+            '[data-composer-input][contenteditable="true"]',
+          );
+          const beforeRevocation = await subagentDraft.innerText();
+          const useStarted = Promise.withResolvers<void>();
+          const releaseOldGrant = Promise.withResolvers<void>();
+          const refreshStarted = Promise.withResolvers<void>();
+          const releaseNewGrant = Promise.withResolvers<void>();
+          holdSubagentRead = () => {
+            useStarted.resolve();
+            return releaseOldGrant.promise;
+          };
+          try {
+            await useExample.click();
+            await awaitBrowserGate(
+              useStarted.promise,
+              'subagent example grant',
+            );
+            subagentEmployees = [peer];
+            subagentRevision++;
+            holdSubagentRead = () => {
+              refreshStarted.resolve();
+              return releaseNewGrant.promise;
+            };
+            await page.evaluate(
+              ({ topic, workspaceId, employeeId }) => {
+                const channel = new BroadcastChannel(topic);
+                channel.postMessage({ workspaceId, employees: [employeeId] });
+                channel.close();
+              },
+              {
+                topic: subagentChanged,
+                workspaceId: target.workspaceId,
+                employeeId: target.employeeInstanceId,
+              },
+            );
+            await awaitBrowserGate(
+              refreshStarted.promise,
+              'subagent grant refresh',
+            );
+            // Finish the click while its fresh authorization response is held.
+            releaseOldGrant.resolve();
+            await expect
+              .poll(() =>
+                useExample.evaluateAll((buttons) =>
+                  buttons.every((button) => !button.matches(':disabled')),
+                ),
+              )
+              .toBe(true);
+            expect(await subagentDraft.innerText()).toBe(beforeRevocation);
+          } finally {
+            holdSubagentRead = undefined;
+            releaseOldGrant.resolve();
+            releaseNewGrant.resolve();
+          }
+          await subagentExample.waitFor({ state: 'hidden' });
+          await backFromGuide.click();
+          subagentInstalled = false;
+          await updateGuide(subagentChanged);
+          await expect.poll(cardOrder).toEqual(['guide']);
+          failPeerModules = false;
+          grants.set(
+            peer,
+            EmployeeModuleBindingSchema.parse({
+              organizationId: target.organizationId,
+              ownerId: target.personId,
+              workspaceId: target.workspaceId,
+              instanceId: peer,
+              release: brandMediaRelease,
+              revision: 1,
+              enabledAt: '2026-12-01T16:00:00Z',
+              revokedAt: null,
+            }),
+          );
+          await updateGuide('allrice.employee-plugin-directory-changed');
+          await expect.poll(cardOrder).toEqual(['apps', 'guide']);
+          await welcome.getByRole('button', { name: /^应用插件/ }).click();
+          await welcome.getByText('当前员工暂无已启用的应用插件。').waitFor();
+          expect(
+            await welcome.getByRole('button', { name: /^品牌自媒体/ }).count(),
+          ).toBe(0);
+          await backFromGuide.click();
+          grants.delete(peer);
+          await updateGuide('allrice.employee-plugin-directory-changed');
+          await expect.poll(cardOrder).toEqual(['guide']);
+          failPeerModules = true;
+          // The remaining catalog cases start from the original installed Subagent fixture.
+          subagentInstalled = true;
+          await updateGuide(subagentChanged);
+          await expect.poll(cardOrder).toEqual(['apps', 'guide']);
           const readSession = () =>
             page.evaluate(() => {
               const observed = window.__a6Observed!;
@@ -1083,7 +1329,6 @@ export function registerVocationalCatalogTests() {
             'fixture-plugin/continuation-model-calls.txt',
           );
           await writeFile(continuationProbe, '0');
-          holdQueue = true;
           await expect.poll(() => queueReadsDuringFailure).toBe(1);
           await draft.fill('验证模型中断。');
           await page
@@ -1258,7 +1503,7 @@ export function registerVocationalCatalogTests() {
             .press('ArrowRight');
           expect(
             await tabs
-              .getByRole('tab', { name: /^工作流程 / })
+              .getByRole('tab', { name: /^应用插件 / })
               .getAttribute('aria-selected'),
           ).toBe('true');
           await select(/^通用技能 /);
@@ -1547,12 +1792,14 @@ export function registerVocationalCatalogTests() {
           await card('前端设计')
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
-          await select(/^工作流程 /);
+          await select(/^通用技能 /);
           await card('品牌选题').waitFor();
-          await capture(page, shelf, out, 'workflows', { columns: 3 });
+          await capture(page, shelf, out, 'skills-with-brand-topic', {
+            columns: 3,
+          });
           await card('品牌选题').click({ position: { x: 12, y: 60 } });
           const flow = dialog('品牌选题');
-          await capture(page, flow, out, 'workflow-detail', {
+          await capture(page, flow, out, 'brand-topic-detail', {
             dialogWidth: 640,
           });
           await flow.getByRole('button', { name: '安装', exact: true }).click();
@@ -1564,7 +1811,7 @@ export function registerVocationalCatalogTests() {
             await installFlow
               .getByRole('button', { name: '确认安装', exact: true })
               .click();
-            await expect.poll(() => workflowBlocked).toBe(true);
+            await expect.poll(() => guidedSkillBlocked).toBe(true);
             await page.keyboard.press('Escape');
             expect(await installFlow.isVisible()).toBe(true);
             expect(
@@ -1573,7 +1820,7 @@ export function registerVocationalCatalogTests() {
                 .isDisabled(),
             ).toBe(true);
           } finally {
-            workflowWrite.resolve();
+            guidedSkillWrite.resolve();
           }
           await flow
             .getByRole('switch', { name: '小 A', exact: true })
@@ -1583,11 +1830,11 @@ export function registerVocationalCatalogTests() {
           await expect
             .poll(async () => (await uninstall.boundingBox())?.width)
             .toBe(528);
-          const workflowItem = official.find(
+          const guidedSkillItem = official.find(
             ({ name }) => name === 'brand-topic',
           )!;
-          workflowItem.revision++;
-          workflowItem.state = 'uninstalled';
+          guidedSkillItem.revision++;
+          guidedSkillItem.state = 'uninstalled';
           const confirmUninstall = uninstall.getByRole('button', {
             name: '确认卸载',
             exact: true,
@@ -2032,7 +2279,8 @@ export function registerVocationalCatalogTests() {
                 ),
             )
             .toBe(2);
-          await page.setViewportSize({ width: 1440, height: 420 });
+          // Leave enough scroll distance after removing the retired group.
+          await page.setViewportSize({ width: 1440, height: 320 });
           const empSticky = await shelf.evaluate((el) => {
             el.scrollTop = el.scrollHeight;
             const pageBox = el.getBoundingClientRect();
@@ -2061,11 +2309,11 @@ export function registerVocationalCatalogTests() {
           const skillsGroupToggle = shelf
             .getByRole('region', { name: '通用技能', exact: true })
             .getByRole('button', { name: /^通用技能 / });
-          const workflowGroup = shelf.getByRole('region', {
-            name: '工作流程',
+          const pluginGroup = shelf.getByRole('region', {
+            name: '应用插件',
             exact: true,
           });
-          const workflowBeforeCollapse = (await workflowGroup.boundingBox())!.y;
+          const pluginsBeforeCollapse = (await pluginGroup.boundingBox())!.y;
           expect(await skillsGroupToggle.getAttribute('aria-expanded')).toBe(
             'true',
           );
@@ -2080,8 +2328,8 @@ export function registerVocationalCatalogTests() {
               .locator(`[id="${skillsPanelId}"]`)
               .evaluate((el) => el.hasAttribute('hidden')),
           ).toBe(true);
-          expect((await workflowGroup.boundingBox())!.y).toBeLessThan(
-            workflowBeforeCollapse,
+          expect((await pluginGroup.boundingBox())!.y).toBeLessThan(
+            pluginsBeforeCollapse,
           );
           await page.mouse.move(0, 0);
           await page.screenshot({
@@ -2489,8 +2737,6 @@ export function registerVocationalCatalogTests() {
 
           // Exercise the release through the installed catalog and native composer.
           await shelf.waitFor({ state: 'hidden' });
-          const release = materialsSciencePackRelease;
-          const { catalog, releaseDigest, volumes } = release;
           // The native @ menu also searches the active employee's files.
           await page.route(
             '**/api/v1/d-entry/panels/' +
@@ -2509,32 +2755,7 @@ export function registerVocationalCatalogTests() {
               });
             },
           );
-          industryPacks = [
-            {
-              packId: release.packId,
-              displayName: release.displayName,
-              shortName: release.shortName,
-              description: release.description,
-              contentVersion: release.contentVersion,
-              contractVersion: release.contractVersion,
-              catalog,
-              releaseDigest,
-              memoryTierMiB: release.defaultMemoryTierMiB,
-              volumes: [...volumes],
-              revision: 1,
-              volumeHealth: 'pending_host_probe',
-              canManage: false,
-              employees: [
-                {
-                  instanceId: target.employeeInstanceId,
-                  enabled: true,
-                  optedOut: false,
-                  bindingRevision: null,
-                  revokedAt: null,
-                },
-              ],
-            },
-          ];
+          industryPacks = installedIndustry;
 
           await stale();
           const industryReply = page.waitForResponse(

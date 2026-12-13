@@ -33,13 +33,6 @@ export function syntheticPanelsOwner() {
       refreshKey: 'synthetic',
       onOpen,
     },
-    workflow: () => ({
-      employeeName: 'Rice',
-      scopeKey: 'synthetic',
-      onRead: vi.fn(),
-      showSkills: false,
-      children: null,
-    }),
   };
   const port: EmployeePanelsPort = {
     getSnapshot: (id) => (id === sessionId ? snapshot : null),

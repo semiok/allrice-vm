@@ -39,6 +39,7 @@ import {
   getPersonalSceneSkillResource,
   parsePersonalSceneContentRef,
   personalSceneContentRef,
+  savePersonalSceneSkill,
   savePersonalSceneSkillInTransaction,
   listPersonalSceneSkills,
   listPersonalSceneSkillsInTransaction,
@@ -65,7 +66,7 @@ const suite =
     : describe.skip;
 
 suite(
-  'human file import and update through the personal instance HTTP entry',
+  'personal scene package fixtures and retained history and restore HTTP routes',
   () => {
     let f: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
     let admin: RequestContext;
@@ -126,7 +127,10 @@ suite(
         contexts.push(
           (await authenticateSession(
             (await createSession(person.userId)).token,
-            { organizationId: organization.organizationId, workspaceId },
+            {
+              organizationId: organization.organizationId,
+              workspaceId,
+            },
           ))!,
         );
       const owner = contexts[0]!,
@@ -214,7 +218,7 @@ suite(
     }
     async function http(
       s: Setup,
-      operation: 'preview' | 'save' | 'history' | 'restore-preview' | 'restore',
+      operation: 'history' | 'restore-preview' | 'restore',
       body?: unknown,
       instanceId = s.instance.id,
       origin = 'https://example.test',
@@ -234,45 +238,28 @@ suite(
           params,
         );
       }
-      if (operation === 'save') {
-        const routePath =
-          '../../../../apps/web/app/api/v1/employee-instances/[id]/scene-skills/route.ts';
-        const { POST } = await import(routePath);
-        return POST(
-          new Request(base, {
-            method: 'POST',
-            headers: { origin, 'content-type': 'application/json' },
-            body: JSON.stringify(body),
-          }),
-          params,
-        );
-      }
       const routePath =
         '../../../../apps/web/app/api/v1/employee-instances/[id]/scene-skills/files/route.ts';
-      const { GET, POST } = await import(routePath);
-      return operation === 'history'
-        ? GET(new Request(`${base}/files?workspaceId=${s.workspaceId}`), params)
-        : POST(
-            new Request(`${base}/files`, {
-              method: 'POST',
-              headers: { origin, 'content-type': 'application/json' },
-              body: JSON.stringify(body),
-            }),
-            params,
-          );
+      const { GET } = await import(routePath);
+      return GET(
+        new Request(`${base}/files?workspaceId=${s.workspaceId}`),
+        params,
+      );
     }
     async function install(s: Setup, artifact: PersonalSceneFile) {
+      // Seed revisions with the existing writer for historical reads and restore.
       browser.context = s.owner;
-      const response = await http(s, 'preview', {
+      const preview = await previewPersonalSceneFile(s.owner, s.instance.id, {
         workspaceId: s.workspaceId,
         file: artifact,
       });
-      expect(response.status).toBe(200);
-      const preview = (await response.json()) as PersonalSceneFilePreview;
       const input = saveBody(s, preview);
-      const saved = await http(s, 'save', input);
-      expect(saved.status).toBe(200);
-      return { preview, input, receipt: (await saved.json()).receipt };
+      const receipt = await savePersonalSceneSkill(
+        s.owner,
+        s.instance.id,
+        input,
+      );
+      return { preview, input, receipt };
     }
     function restoreBody(s: Setup, preview: PersonalSceneRestorePreview) {
       if (!('skillPackage' in preview.file.procedure))
@@ -377,7 +364,9 @@ suite(
           file: attempt,
         });
         const before = await snapshot(s);
-        expect((await http(s, 'save', saveBody(s, preview))).status).toBe(409);
+        await expect(
+          savePersonalSceneSkill(s.owner, s.instance.id, saveBody(s, preview)),
+        ).rejects.toMatchObject({ code: 'version_conflict' });
         expect(await snapshot(s)).toEqual(before);
       }
       const next = await install(
@@ -618,17 +607,12 @@ suite(
       void _invalidChecksum;
       invalid.procedure.skillPackage.bundle.checksum =
         skillBundleChecksum(invalidPayload);
-      const invalidResponse = await http(s, 'preview', {
-        workspaceId: s.workspaceId,
-        file: invalid,
-      });
-      expect(invalidResponse.status).toBe(422);
-      expect(await invalidResponse.json()).toMatchObject({
-        error: {
-          code: 'VALIDATION_FAILED',
-          message: '该技能不符合 workflow 规范。',
-        },
-      });
+      await expect(
+        previewPersonalSceneFile(s.owner, s.instance.id, {
+          workspaceId: s.workspaceId,
+          file: invalid,
+        }),
+      ).rejects.toMatchObject({ code: 'workflow_invalid' });
       expect(
         await getPersonalSceneSkill(
           s.owner,
@@ -960,17 +944,15 @@ suite(
           })
         ).status,
       ).toBe(404);
-      expect(
-        (
-          await http(s, 'preview', {
-            workspaceId: s.workspaceId,
-            file: {
-              ...original,
-              references: mixed!.manifest.scenes[0].references,
-            },
-          })
-        ).status,
-      ).toBe(400);
+      await expect(
+        previewPersonalSceneFile(s.owner, s.instance.id, {
+          workspaceId: s.workspaceId,
+          file: {
+            ...original,
+            references: mixed!.manifest.scenes[0].references,
+          },
+        }),
+      ).rejects.toMatchObject({ name: 'ZodError' });
       expect(await snapshot(s)).toEqual(before);
       expect(
         (await getPersonalSceneSkill(s.owner, s.instance.id, original.scene.id))
@@ -1145,14 +1127,27 @@ suite(
       const savePreview = await previewPersonalSceneFile(
         s.owner,
         s.instance.id,
-        { workspaceId: s.workspaceId, file: file('3.0.0', original.scene.id) },
+        {
+          workspaceId: s.workspaceId,
+          file: file('3.0.0', original.scene.id),
+        },
       );
       const before = await snapshot(s);
-      const replies = await Promise.all([
+      const [restore, saveStatus] = await Promise.all([
         http(s, 'restore', input),
-        http(s, 'save', saveBody(s, savePreview)),
+        savePersonalSceneSkill(
+          s.owner,
+          s.instance.id,
+          saveBody(s, savePreview),
+        ).then(
+          () => 200,
+          (error: unknown) => {
+            expect(error).toMatchObject({ code: 'version_conflict' });
+            return 409;
+          },
+        ),
       ]);
-      expect(replies.map((reply) => reply.status).sort()).toEqual([200, 409]);
+      expect([restore.status, saveStatus].sort()).toEqual([200, 409]);
       expect((await snapshot(s))!.revisions).toBe(before!.revisions + 1);
       expect(
         (await http(s, 'restore', { ...input, requestId: randomUUID() }))
@@ -1324,17 +1319,10 @@ suite(
     it('previews the named personal target without writing, then saves current bytes and an exact replay receipt', async () => {
       const s = await setup(),
         artifact = file();
-      browser.context = s.owner;
-      const previewResponse = await http(s, 'preview', {
+      const preview = await previewPersonalSceneFile(s.owner, s.instance.id, {
         workspaceId: s.workspaceId,
         file: artifact,
       });
-      expect(previewResponse.status).toBe(200);
-      expect(previewResponse.headers.get('cache-control')).toBe(
-        'private, no-store',
-      );
-      const preview =
-        (await previewResponse.json()) as PersonalSceneFilePreview;
       expect(preview).toMatchObject({
         instanceId: s.instance.id,
         instanceName: '我的周报助理',
@@ -1348,23 +1336,20 @@ suite(
         await f.db`select count(*)::int as n from allrice_employee_content_requests where actor_id=${s.owner.actor.id}`;
       expect(before!.n).toBe(0);
       const input = saveBody(s, preview);
-      const first = await http(s, 'save', input);
-      expect(first.status).toBe(200);
-      const result = await first.json();
-      expect(await (await http(s, 'save', input)).json()).toEqual(result);
+      const save = (body: typeof input) =>
+        savePersonalSceneSkill(s.owner, s.instance.id, body);
+      const receipt = await save(input);
+      expect(await save(input)).toEqual(receipt);
       expect(
         (await getPersonalSceneSkill(s.owner, s.instance.id, artifact.scene.id))
           .content,
       ).toBe(artifact.procedure.body);
-      expect(
-        (await http(s, 'save', { ...input, changeSummary: 'different' }))
-          .status,
-      ).toBe(409);
+      await expect(
+        save({ ...input, changeSummary: 'different' }),
+      ).rejects.toMatchObject({ code: 'request_conflict' });
       expect(
         (await listPersonalSceneFileHistory(s.owner, s.instance.id)).entries,
-      ).toMatchObject([
-        { contentRef: result.receipt.contentRef, available: true },
-      ]);
+      ).toMatchObject([{ contentRef: receipt.contentRef, available: true }]);
       const [after] =
         await f.db`select count(*)::int as n from allrice_employee_content_requests where actor_id=${s.owner.actor.id}`;
       expect(after!.n).toBe(1);
@@ -1409,6 +1394,7 @@ suite(
       expect(old!.content.body).toBe(original.procedure.body);
       const history = await http(s, 'history');
       expect(history.status).toBe(200);
+      expect(history.headers.get('cache-control')).toBe('private, no-store');
       const entries = (await history.json()).entries;
       expect(
         entries.some(
@@ -1449,8 +1435,11 @@ suite(
       expect(preview.current).toBeNull();
       expect(preview.expectedContentRef).toBe(first.receipt.contentRef);
       expect(preview.currentMetadata).toBeNull();
-      const saved = await http(s, 'save', saveBody(s, preview));
-      expect(saved.status).toBe(200);
+      await savePersonalSceneSkill(
+        s.owner,
+        s.instance.id,
+        saveBody(s, preview),
+      );
       await expect(
         getPersonalSceneSkillResource(
           s.owner,
@@ -1527,21 +1516,24 @@ suite(
         workspaceId: s.workspaceId,
         file: file('2.0.0', original.scene.id),
       });
-      browser.context = s.owner;
-      expect(
-        (
-          await http(s, 'save', {
-            ...saveBody(s, preview),
-            expectedContentRef: null,
-          })
-        ).status,
-      ).toBe(409);
-      const replies = await Promise.all([
-        http(s, 'save', saveBody(s, preview)),
-        http(s, 'save', saveBody(s, preview)),
+      const save = (body = saveBody(s, preview)) =>
+        savePersonalSceneSkill(s.owner, s.instance.id, body);
+      const conflict = { code: 'version_conflict' };
+      await expect(
+        save({ ...saveBody(s, preview), expectedContentRef: null }),
+      ).rejects.toMatchObject(conflict);
+      const replies = await Promise.allSettled([save(), save()]);
+      expect(replies.map((reply) => reply.status).sort()).toEqual([
+        'fulfilled',
+        'rejected',
       ]);
-      expect(replies.map((reply) => reply.status).sort()).toEqual([200, 409]);
-      expect((await http(s, 'save', saveBody(s, preview))).status).toBe(409);
+      expect(replies).toContainEqual(
+        expect.objectContaining({
+          status: 'rejected',
+          reason: expect.objectContaining(conflict),
+        }),
+      );
+      await expect(save()).rejects.toMatchObject(conflict);
     });
 
     it('keeps other owners, instances, tenants, machine callers and cross-origin input outside the entry', async () => {
@@ -1549,26 +1541,34 @@ suite(
         other = await setup(),
         artifact = file();
       const saved = await install(s, artifact);
-      for (const { label, context, expected } of [
-        { label: 'same-workspace peer', context: s.peer, expected: 404 },
+      const input = { workspaceId: s.workspaceId, file: artifact };
+      for (const { label, context, status, code } of [
+        {
+          label: 'same-workspace peer',
+          context: s.peer,
+          status: 404,
+          code: 'not_found',
+        },
         {
           label: 'foreign organization/workspace',
           context: other.owner,
-          expected: 403,
+          status: 403,
+          code: 'authorization_denied',
         },
-        { label: 'unauthenticated', context: null, expected: 401 },
+        {
+          label: 'unauthenticated',
+          context: null,
+          status: 401,
+          code: 'authentication_required',
+        },
       ]) {
         browser.context = context;
-        expect(
-          (
-            await http(s, 'preview', {
-              workspaceId: s.workspaceId,
-              file: artifact,
-            })
-          ).status,
-          label,
-        ).toBe(expected);
-        expect((await http(s, 'history')).status, label).toBe(expected);
+        expect((await http(s, 'history')).status, label).toBe(status);
+        if (context)
+          await expect(
+            previewPersonalSceneFile(context, s.instance.id, input),
+            label,
+          ).rejects.toMatchObject({ code });
       }
       const peerInstance = await createEmployeeInstance(s.owner, {
         workspaceId: s.workspaceId,
@@ -1581,27 +1581,23 @@ suite(
         (await (await http(s, 'history', undefined, peerInstance.id)).json())
           .entries,
       ).toEqual([]);
+      await expect(
+        savePersonalSceneSkill(s.owner, peerInstance.id, {
+          ...saved.input,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          expectedContentRef: saved.receipt.contentRef,
+        }),
+      ).rejects.toMatchObject({ code: 'version_conflict' });
       expect(
         (
           await http(
             s,
-            'save',
+            'restore-preview',
             {
-              ...saved.input,
-              requestId: randomUUID(),
-              expectedRevision: 0,
-              expectedContentRef: saved.receipt.contentRef,
+              workspaceId: s.workspaceId,
+              restoreContentRef: saved.receipt.contentRef,
             },
-            peerInstance.id,
-          )
-        ).status,
-      ).toBe(409);
-      expect(
-        (
-          await http(
-            s,
-            'preview',
-            { workspaceId: s.workspaceId, file: artifact },
             s.instance.id,
             'https://other.test',
           )
@@ -1612,31 +1608,26 @@ suite(
         { sharedTarget: 'company' },
         { legacy: true },
       ])
-        expect(
-          (
-            await http(s, 'preview', {
-              workspaceId: s.workspaceId,
-              file: artifact,
-              ...extra,
-            })
-          ).status,
-        ).toBe(400);
+        await expect(
+          previewPersonalSceneFile(s.owner, s.instance.id, {
+            ...input,
+            ...extra,
+          }),
+        ).rejects.toMatchObject({ name: 'ZodError' });
       await expect(
-        previewPersonalSceneFile({ ...s.owner, sessionId: '' }, s.instance.id, {
-          workspaceId: s.workspaceId,
-          file: artifact,
-        }),
+        previewPersonalSceneFile(
+          { ...s.owner, sessionId: '' },
+          s.instance.id,
+          input,
+        ),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       await f.db`update allrice_employee_assignments set active=false where id=${s.assigned.id}`;
-      expect(
-        (
-          await http(s, 'preview', {
-            workspaceId: s.workspaceId,
-            file: artifact,
-          })
-        ).status,
-      ).toBe(403);
-      expect((await http(s, 'save', saved.input)).status).toBe(403);
+      await expect(
+        previewPersonalSceneFile(s.owner, s.instance.id, input),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      await expect(
+        savePersonalSceneSkill(s.owner, s.instance.id, saved.input),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
     });
 
     it('rejects invalid bytes and ambiguous immutable package identities without guessing an empty target', async () => {
@@ -1647,14 +1638,12 @@ suite(
       browser.context = s.owner;
       const corrupt = file('3.0.0', original.scene.id);
       corrupt.procedure.body += 'tampered';
-      expect(
-        (
-          await http(s, 'preview', {
-            workspaceId: s.workspaceId,
-            file: corrupt,
-          })
-        ).status,
-      ).toBe(409);
+      await expect(
+        previewPersonalSceneFile(s.owner, s.instance.id, {
+          workspaceId: s.workspaceId,
+          file: corrupt,
+        }),
+      ).rejects.toMatchObject({ code: 'validation_failed' });
       const pin = parsePersonalSceneContentRef(b.receipt.contentRef);
       const [stored] =
         await f.db`select manifest from allrice_employee_content_revisions where id=${pin.revisionId}`;
@@ -1704,14 +1693,12 @@ suite(
         candidateRevisionId: revision.candidate.id,
         candidateDigest: revision.candidate.digest,
       });
-      expect(
-        (
-          await http(s, 'preview', {
-            workspaceId: s.workspaceId,
-            file: file('3.0.0', original.scene.id),
-          })
-        ).status,
-      ).toBe(409);
+      await expect(
+        previewPersonalSceneFile(s.owner, s.instance.id, {
+          workspaceId: s.workspaceId,
+          file: file('3.0.0', original.scene.id),
+        }),
+      ).rejects.toMatchObject({ code: 'version_conflict' });
       const [old] =
         await f.db`select content from allrice_company_asset_revisions where id=${parsePersonalSceneContentRef(a.receipt.contentRef).sourceRevisionId}`;
       expect(old!.content.body).toBe(original.procedure.body);

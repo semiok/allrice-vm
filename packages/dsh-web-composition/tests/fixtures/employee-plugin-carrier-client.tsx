@@ -1,4 +1,5 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useSyncExternalStore } from 'react';
+import { EmployeeBrandMediaLauncher } from '../../src/employee-brand-media';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
@@ -40,6 +41,38 @@ export function createCarrierProbe(require: (name: string) => unknown) {
     ],
     apply(ctx: Context) {
       const brandMedia = window.__brandMediaBrowser;
+      if (brandMedia) {
+        // Keep exercising the real launcher and carrier after the old right-pane entry is removed.
+        ctx.slots.inject('shell.overlay', () =>
+          ctx.slots.register(
+            { name: 'shell.overlay', id: 'brand-media-test-launcher' },
+            function BrandMediaTestLauncher() {
+              const mounted = useSyncExternalStore(
+                ctx.sidebarRight.mounted.subscribe,
+                ctx.sidebarRight.mounted.getSnapshot,
+              );
+              const selection = mounted
+                ? window.__ALLRICE_EMPLOYEE_PLUGIN_SELECTION__?.(mounted)
+                : null;
+              return selection ? (
+                <div
+                  style={{
+                    position: 'fixed',
+                    insetBlockStart: 24,
+                    insetInlineEnd: 24,
+                  }}
+                >
+                  <EmployeeBrandMediaLauncher
+                    selection={selection}
+                    active={selection.signal}
+                    carrier={() => ctx.get('allriceEmployeePluginCarrier')}
+                  />
+                </div>
+              ) : null;
+            },
+          ),
+        );
+      }
       const source = 'carrier-browser-reference';
       ctx.effect(() =>
         ctx.inputTriggers.registerSource({

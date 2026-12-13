@@ -37,7 +37,7 @@ it('retains only projections for the exact login, tenant, workspace, employee, t
   const cache = new VocationalPanelCache();
   await cache.load(scope, 'skills', signal, async () => ['skill']);
   expect(cache.get(scope, 'skills')).toEqual(['skill']);
-  expect(cache.get(scope, 'workflows')).toBeUndefined();
+  expect(cache.get(scope, 'team-task')).toBeUndefined();
   for (const field of Object.keys(scope))
     expect(
       cache.get({ ...scope, [field]: 'different' }, 'skills'),
@@ -101,20 +101,6 @@ it('coalesces matching reads across tab lifetimes and refreshes once when stale'
   }
 });
 
-it('coalesces detail requests for the same pin without caching private body text', async () => {
-  const cache = new VocationalPanelCache();
-  const read = vi.fn(async () => 'private detail');
-  const detail = { detail: 'exact workflow pin' };
-  await Promise.all([
-    cache.load(scope, 'workflows', signal, read, detail),
-    cache.load(scope, 'workflows', signal, read, detail),
-  ]);
-  expect(read).toHaveBeenCalledOnce();
-  expect(cache.get(scope, 'workflows')).toBeUndefined();
-  await cache.load(scope, 'workflows', signal, read, detail);
-  expect(read).toHaveBeenCalledTimes(2);
-});
-
 it('isolates a delayed catalog across employee and workspace switches', async () => {
   const cache = new VocationalPanelCache();
   const oldView = new AbortController();
@@ -139,21 +125,21 @@ it('isolates a delayed catalog across employee and workspace switches', async ()
   expect(cache.get(replacement, 'skills')).toBeUndefined();
 });
 
-it('purges a denied workflow without carrying its private list on a late GET', async () => {
+it('purges a denied plugin catalog without carrying its private list on a late GET', async () => {
   const cache = new VocationalPanelCache();
   await cache.load(scope, 'skills', signal, async () => ['allowed skills']);
-  await cache.load(scope, 'workflows', signal, async () => [
+  await cache.load(scope, 'team-task', signal, async () => [
     'private workflow',
   ]);
   const prior = Promise.withResolvers<string[]>();
-  const load = cache.load(scope, 'workflows', signal, () => prior.promise, {
+  const load = cache.load(scope, 'team-task', signal, () => prior.promise, {
     revalidate: true,
   });
   const forbidden = new VocationalSkillRequestError(403);
-  cache.readFailed(scope, 'workflows', forbidden);
+  cache.readFailed(scope, 'team-task', forbidden);
   prior.resolve(['stale workflow']);
   await expect(load).rejects.toMatchObject({ name: 'AbortError' });
-  expect(cache.get(scope, 'workflows')).toBeUndefined();
+  expect(cache.get(scope, 'team-task')).toBeUndefined();
   expect(cache.get(scope, 'skills')).toBeUndefined();
   expect(panelReadRetryable(forbidden)).toBe(false);
 });
@@ -183,93 +169,11 @@ it('retires all read categories and employees of a workspace after its 403', asy
     'private plugin',
   ]);
   const forbidden = new VocationalSkillRequestError(403, 'workspace');
-  cache.readFailed(scope, 'workflows', forbidden);
+  cache.readFailed(scope, 'team-task', forbidden);
   expect(cache.get(scope, 'skills')).toBeUndefined();
   expect(cache.get(colleague, 'subagent')).toBeUndefined();
   expect(cache.blocked(colleague)).toBe(true);
   expect(panelReadRetryable(forbidden)).toBe(false);
-});
-
-it('evicts a withdrawn workflow across the employee threads without cancelling an authority reply', async () => {
-  const cache = new VocationalPanelCache();
-  const otherThread = { ...scope, threadId: 'other-thread' };
-  const colleague = { ...scope, employeeInstanceId: 'colleague' };
-  await cache.load(scope, 'workflows', signal, async () => ['withdrawn']);
-  await cache.load(otherThread, 'workflows', signal, async () => ['withdrawn']);
-  await cache.load(colleague, 'workflows', signal, async () => ['current']);
-  const held = Promise.withResolvers<string[]>();
-  const revalidate = cache.load(
-    scope,
-    'workflows',
-    signal,
-    () => held.promise,
-    {
-      revalidate: true,
-    },
-  );
-  cache.forgetEmployeeResource(otherThread, 'workflows');
-  expect(cache.get(scope, 'workflows')).toBeUndefined();
-  expect(cache.get(otherThread, 'workflows')).toBeUndefined();
-  expect(cache.get(colleague, 'workflows')).toEqual(['current']);
-  const denied = new VocationalSkillRequestError(403, 'workspace');
-  held.reject(denied);
-  await expect(revalidate).rejects.toBe(denied);
-  expect(cache.get(colleague, 'workflows')).toBeUndefined();
-});
-
-it('discards an older successful list after another thread withdraws its detail', async () => {
-  const cache = new VocationalPanelCache();
-  const earlier = Promise.withResolvers<string[]>();
-  const oldRead = cache.load(scope, 'workflows', signal, () => earlier.promise);
-  cache.forgetEmployeeResource({ ...scope, threadId: 'next' }, 'workflows');
-  const current = cache.load(scope, 'workflows', signal, async () => [
-    'current',
-  ]);
-  await expect(current).resolves.toEqual(['current']);
-  earlier.resolve(['withdrawn']);
-  await expect(oldRead).rejects.toMatchObject({ name: 'AbortError' });
-  expect(cache.get(scope, 'workflows')).toEqual(['current']);
-});
-
-it('discards the same workflow detail across threads when another reader sees 404', async () => {
-  const cache = new VocationalPanelCache();
-  const otherThread = { ...scope, threadId: 'other-thread' };
-  const detail = { detail: 'exact workflow pin' };
-  const held = Promise.withResolvers<string>();
-  const inFlight = cache.load(
-    scope,
-    'workflows',
-    signal,
-    () => held.promise,
-    detail,
-  );
-  const discarded = expect(inFlight).rejects.toMatchObject({
-    name: 'AbortError',
-  });
-  const notFound = new VocationalSkillRequestError(404);
-  await expect(
-    cache.load(
-      otherThread,
-      'workflows',
-      signal,
-      async () => {
-        throw notFound;
-      },
-      detail,
-    ),
-  ).rejects.toBe(notFound);
-  held.resolve('withdrawn private body');
-  await discarded;
-  const read = vi.fn(async () => 'current body');
-  await expect(
-    cache.load(scope, 'workflows', signal, read, detail),
-  ).rejects.toMatchObject({
-    name: 'AbortError',
-  });
-  expect(read).not.toHaveBeenCalled();
-  await expect(
-    cache.load(scope, 'workflows', signal, read, { detail: 'unrelated pin' }),
-  ).resolves.toBe('current body');
 });
 
 it('classifies only transient transport failures as retryable', () => {

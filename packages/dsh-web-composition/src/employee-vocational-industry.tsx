@@ -53,7 +53,6 @@ const memberKinds = {
   qualityRules: '交付质检规则',
   examples: '示例任务',
   skills: '通用技能',
-  workflows: '工作流程',
   plugins: '应用插件',
 } as const;
 
@@ -502,14 +501,14 @@ export function independentVocationalEntries<T extends { id: string }>(
 function memberIcon(kind: IndustryMemberKind) {
   if (kind === 'datasets') return <IconSearchOutlineRegular size={16} />;
   if (kind === 'models') return <IconAgentPresetOutlineRegular size={16} />;
-  if (kind === 'qualityRules' || kind === 'workflows')
-    return <IconChecklistOutlineRegular size={16} />;
+  if (kind === 'qualityRules') return <IconChecklistOutlineRegular size={16} />;
   if (kind === 'examples') return <IconListPenOutlineRegular size={16} />;
   return <IconSkillOutlineRegular size={16} />;
 }
 
 export function EmployeeVocationalIndustry({
   packages,
+  initialPackId,
   employees,
   activeEmployeeId,
   loading,
@@ -520,6 +519,7 @@ export function EmployeeVocationalIndustry({
   setEmployees,
 }: {
   packages: readonly VocationalIndustryPackage[];
+  initialPackId?: string;
   employees: readonly { id: string; name: string }[];
   activeEmployeeId?: string;
   loading?: boolean;
@@ -534,7 +534,7 @@ export function EmployeeVocationalIndustry({
     receipt?: EmployeeBindingReceipt,
   ): Promise<boolean | void>;
 }) {
-  const [active, setActive] = useState('');
+  const [active, setActive] = useState(initialPackId ?? '');
   const [activeGroup, setActiveGroup] = useState('all');
   const [opened, setOpened] = useState<{
     packageId: string;

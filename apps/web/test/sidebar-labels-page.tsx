@@ -90,8 +90,7 @@ createRoot(document.getElementById('root')!).render(
       style={{ display: 'flex', justifyContent: 'flex-end', padding: 12 }}
     >
       <WorkbenchEntries
-        counts={{ files: 1, materials: 0, workflow: 0 }}
-        workflow={false}
+        counts={{ files: 1, materials: 0 }}
         open={false}
         onOpen={noop}
         onToggle={noop}

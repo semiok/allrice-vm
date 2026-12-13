@@ -5,7 +5,6 @@ import {
   createWorkbenchQueryDocument,
 } from '@allrice/ui/workbench';
 import { ReferenceSelectionSchema } from '@allrice/contracts';
-import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type {
   PropsRenderSlots,
   PropsRuntime,
@@ -25,7 +24,6 @@ import {
 import {
   assertEmployeePanelsCurrent,
   employeePanelKinds,
-  employeePanelsActions,
   employeePanelsSnapshot,
   EmployeePanelsUnavailableError,
   guardEmployeePanelProps,
@@ -38,7 +36,6 @@ import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-fi
 import { WorkbenchDeliverablePreview } from '../../../apps/web/app/chatflow/workspace-file-preview';
 import { ReferenceSnapshotPreview } from '../../../apps/web/app/chatflow/workbench-reference-preview';
 import { useEmployeePanelDownload } from '../../../apps/web/app/chatflow/use-employee-panel-data';
-import { EmployeeCapabilitiesPanel } from '../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { WorkbenchEntries } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createLauncherMount } from './fixtures/employee-settings/launcher-mount';
 import {
@@ -150,7 +147,7 @@ const headerProps = (
   }) as Parameters<typeof EmployeePanelsHeader>[0];
 
 describe('public registration and owner lifetime', () => {
-  it('registers nothing without an owner, then three page types and one header, restoring cleanly on unload', async () => {
+  it('registers nothing without an owner, then two page types and one header, restoring cleanly on unload', async () => {
     const { ctx, definitions } = setup();
     const contribution = ctx.plugin({ apply });
     await contribution;
@@ -164,20 +161,6 @@ describe('public registration and owner lifetime', () => {
       ctx.slots
         .entries('sidebar.right.pane.tab')
         .map((entry) => entry.options.key);
-    const otherKinds = Object.values(employeePanelKinds).filter(
-      (kind) => kind !== employeePanelKinds.workflow,
-    );
-    expect(paneKeys()).toEqual(otherKinds);
-    // Workflow is the only pane that waits for the native session, composer
-    // and Skill services. Provide their declarative faces without a Host.
-    const skills = { list: vi.fn() };
-    const native = ctx.plugin((scope) => {
-      scope.provide('sessions', {});
-      scope.provide('conversation', {});
-      scope.provide('remote', { skills });
-      scope.provide('remote.skills', skills);
-    });
-    await native;
     expect(paneKeys()).toEqual(Object.values(employeePanelKinds));
     expect(
       ctx.slots.entries('conversation.session.header.actions'),
@@ -194,8 +177,6 @@ describe('public registration and owner lifetime', () => {
     await replacement;
     expect([...definitions.keys()]).toEqual(Object.values(employeePanelKinds));
     expect(paneKeys()).toEqual(Object.values(employeePanelKinds));
-    await native.dispose();
-    expect(paneKeys()).toEqual(otherKinds);
     await contribution.dispose();
     expect(definitions.size).toBe(0);
     expect(ctx.slots.entries('sidebar.right.pane.tab')).toHaveLength(0);
@@ -331,7 +312,6 @@ describe('real components and original header behavior', () => {
     const expected = {
       materials: EnterpriseMaterialsPanel,
       files: WorkbenchFilesPanel,
-      workflow: EmployeeCapabilitiesPanel,
     };
     for (const kind of Object.keys(expected) as Array<keyof typeof expected>) {
       const element = content(ctx, owner, kind);
@@ -354,14 +334,13 @@ describe('real components and original header behavior', () => {
     );
     expect(html[0]).toContain('交付成果');
     expect(html[1]).toContain('企业资料');
-    expect(html[2]).toContain('Rice · 能力');
+    expect(html.join('')).not.toContain('Rice · 能力');
     expect(fetch).not.toHaveBeenCalled();
   });
 
   it('retains the legacy Dock toggle by default and hides only the explicitly disabled toggle', () => {
     const props = {
-      counts: { files: 2, materials: 0, workflow: 0 },
-      workflow: true,
+      counts: { files: 2, materials: 0 },
       open: false,
       onOpen: vi.fn(),
       onToggle: vi.fn(),
@@ -379,7 +358,7 @@ describe('real components and original header behavior', () => {
       createElement(WorkbenchEntries, { ...props, showToggle: false }),
     );
     expect(native).not.toContain('展开工作台');
-    expect((native.match(/type="button"/g) ?? []).length).toBe(3);
+    expect((native.match(/type="button"/g) ?? []).length).toBe(2);
     expect(native).toContain('2 项新增');
   });
 
@@ -397,17 +376,17 @@ describe('real components and original header behavior', () => {
     expect(unknownUnread).toContain('aria-label="交付成果"');
     expect(unknownUnread).toContain('aria-label="企业资料"');
     expect(unknownUnread).not.toContain('项新增');
-    expect((unknownUnread.match(/type="button"/g) ?? []).length).toBe(3);
+    expect((unknownUnread.match(/type="button"/g) ?? []).length).toBe(2);
     owner.publish(null);
     expect(render()).toBe('');
     owner.publish({ ...snapshot, filesUnread: 0 });
     expect(render()).not.toContain('项新增');
-    expect((render().match(/type="button"/g) ?? []).length).toBe(3);
+    expect((render().match(/type="button"/g) ?? []).length).toBe(2);
     owner.lifetime.abort();
     expect(render()).toBe('');
   });
 
-  it('opens all three native kinds and refuses an old Session or authority callback', () => {
+  it('opens both native kinds and refuses an old Session or authority callback', () => {
     const { ctx, right, selectSession } = setup();
     const owner = syntheticPanelsOwner();
     const entries = EmployeePanelsEntries({
@@ -430,7 +409,7 @@ describe('real components and original header behavior', () => {
     expect(() => entries.props.onOpen('files')).toThrow(
       EmployeePanelsUnavailableError,
     );
-    expect(right.openTab).toHaveBeenCalledTimes(3);
+    expect(right.openTab).toHaveBeenCalledTimes(2);
   });
 
   it('does not render a hidden or already-closed native pane', () => {
@@ -460,7 +439,7 @@ describe('real components and original header behavior', () => {
   });
 });
 
-describe('explicit reference and native main bridges', () => {
+describe('explicit reference bridge', () => {
   it('forwards the exact authorized reference, native Session and lifetime to the owner bridge', () => {
     const { ctx, selectSession } = setup();
     const owner = syntheticPanelsOwner();
@@ -512,93 +491,6 @@ describe('explicit reference and native main bridges', () => {
     expect(() => content(ctx, owner, 'files').props.onUse(reference)).toThrow(
       failure,
     );
-  });
-
-  it('opens only the actual registered key returned by the capability owner, with no management fallback', async () => {
-    const { ctx, layout } = setup();
-    const owner = syntheticPanelsOwner();
-    const key = 'actual-business-panel' as MainPanelId;
-    const actions = employeePanelsActions(
-      ctx,
-      owner.binding,
-      owner.sessionId,
-      owner.snapshot(),
-      owner.lifetime.signal,
-    );
-    await expect(actions.openMain(() => null)).rejects.toThrow(
-      EmployeePanelsUnavailableError,
-    );
-    await expect(actions.openMain(() => key)).rejects.toThrow(
-      EmployeePanelsUnavailableError,
-    );
-    expect(layout.selectPanel).not.toHaveBeenCalled();
-    const remove = ctx.slots.register({ name: 'main', key }, () => null);
-    await actions.openMain(() => key);
-    expect(layout.selectPanel).toHaveBeenCalledExactlyOnceWith(key);
-    remove();
-    await expect(actions.openMain(() => key)).rejects.toThrow(
-      EmployeePanelsUnavailableError,
-    );
-    expect(layout.selectPanel).toHaveBeenCalledTimes(1);
-  });
-
-  it('refuses a late capability resolution after scope change, tab close or owner unload', async () => {
-    const { ctx, layout, selectSession } = setup();
-    const owner = syntheticPanelsOwner();
-    const key = 'actual-business-panel' as MainPanelId;
-    ctx.slots.register({ name: 'main', key }, () => null);
-    for (const invalidate of ['scope', 'tab', 'session', 'owner'] as const) {
-      selectSession(owner.sessionId);
-      const tab = new AbortController();
-      const snapshot = owner.snapshot();
-      const actions = employeePanelsActions(
-        ctx,
-        owner.binding,
-        owner.sessionId,
-        snapshot,
-        tab.signal,
-      );
-      let resolve!: (value: MainPanelId) => void;
-      const pending = actions.openMain(
-        () =>
-          new Promise<MainPanelId>((done) => {
-            resolve = done;
-          }),
-      );
-      if (invalidate === 'scope')
-        owner.publish({ ...snapshot, scopeKey: 'new-scope' });
-      else if (invalidate === 'tab') tab.abort();
-      else if (invalidate === 'session') selectSession(undefined);
-      else owner.lifetime.abort();
-      resolve(key);
-      await expect(pending).rejects.toThrow(EmployeePanelsUnavailableError);
-    }
-    expect(layout.selectPanel).not.toHaveBeenCalled();
-  });
-
-  it('passes the scoped navigation bridge to the original capability content owner', async () => {
-    const { ctx, layout } = setup();
-    const owner = syntheticPanelsOwner();
-    const key = 'actual-capability-main' as MainPanelId;
-    ctx.slots.register({ name: 'main', key }, () => null);
-    const base = owner.snapshot();
-    const render = vi.fn(
-      (actions: ReturnType<typeof employeePanelsActions>) => ({
-        ...base.workflow(actions),
-        children: createElement(
-          'button',
-          { onClick: () => actions.openMain(() => key) },
-          'Synthetic owner action',
-        ),
-      }),
-    );
-    owner.publish({ ...base, workflow: (actions) => render(actions) });
-    const element = content(ctx, owner, 'workflow');
-    expect(element.type).toBe(EmployeeCapabilitiesPanel);
-    await (
-      element.props.children as ReactElement<{ onClick: () => Promise<void> }>
-    ).props.onClick();
-    expect(layout.selectPanel).toHaveBeenCalledExactlyOnceWith(key);
   });
 });
 

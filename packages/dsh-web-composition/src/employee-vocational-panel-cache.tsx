@@ -2,12 +2,7 @@ import type { EmployeeWorkbenchQueryHub } from './employee-account-workbench';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 
 export type VocationalPanelRead =
-  | 'skills'
-  | 'workflows'
-  | 'brand-media'
-  | 'team-task'
-  | 'subagent'
-  | 'industry-packs';
+  'skills' | 'brand-media' | 'team-task' | 'subagent' | 'industry-packs';
 
 export interface VocationalPanelCacheOptions {
   queryHub?: EmployeeWorkbenchQueryHub;
@@ -83,13 +78,6 @@ function readKey(
   return JSON.stringify([scopeKey(scope), resource, variant ?? null]);
 }
 
-function employeeResourceEpochKey(
-  employee: string,
-  resource: VocationalPanelRead,
-) {
-  return `${employee}\u0000${resource}`;
-}
-
 type PanelRead = {
   key: string;
   scope: string;
@@ -97,7 +85,6 @@ type PanelRead = {
   workspaceId: string;
   employeeInstanceId: string;
   resource: VocationalPanelRead;
-  detail?: string;
   controller: AbortController;
   result: Promise<unknown>;
   discard: boolean;
@@ -140,13 +127,9 @@ export class VocationalPanelCache {
   #deniedWorkspaces = new Set<string>();
   #revision = 0;
   #skillRevision = 0;
-  #workflowRevision = 0;
-  #withdrawalRevision = 0;
-  #withdrawn = new Set<string>();
   #loginLost = false;
   #resetEpoch = 0;
   #resourceEpochs = new Map<VocationalPanelRead, number>();
-  #employeeResourceEpochs = new Map<string, number>();
   #trackedScopes = new Map<
     string,
     { workspaceId: string; employeeInstanceId: string; keys: Set<string> }
@@ -253,27 +236,9 @@ export class VocationalPanelCache {
   revision = () => this.#revision;
 
   skillRevision = () => this.#skillRevision;
-  workflowRevision = () => this.#workflowRevision;
-
-  withdrawalRevision = () => this.#withdrawalRevision;
-
-  workflowWithdrawn(scope: VocationalSkillScope, detail: string) {
-    const withdrawnKey = JSON.stringify([employeeKey(scope), detail]);
-    if (this.#withdrawn.has(withdrawnKey)) return true;
-    return (
-      this.#queryHub?.document.isWithdrawn('workflow', withdrawnKey) ?? false
-    );
-  }
-
   skillsChanged = () => {
     this.invalidate('skills');
     this.#skillRevision++;
-    for (const listener of this.#listeners) listener();
-  };
-
-  workflowsChanged = () => {
-    this.invalidate('workflows');
-    this.#workflowRevision++;
     for (const listener of this.#listeners) listener();
   };
 
@@ -425,63 +390,8 @@ export class VocationalPanelCache {
     this.#denied.clear();
     this.#deniedEmployees.clear();
     this.#deniedWorkspaces.clear();
-    this.#withdrawn.clear();
     this.#trackedScopes.clear();
     this.#revision++;
-    for (const listener of this.#listeners) listener();
-  }
-
-  /** Do not cancel a pending authority reply when evicting an exact result. */
-  forgetEmployeeResource(
-    scope: VocationalSkillScope,
-    resource: VocationalPanelRead,
-  ) {
-    const employee = employeeKey(scope);
-    const epochKey = employeeResourceEpochKey(employee, resource);
-    this.#employeeResourceEpochs.set(
-      epochKey,
-      (this.#employeeResourceEpochs.get(epochKey) ?? 0) + 1,
-    );
-    const queryScope = this.#queryHub?.peekEmployeeScope(
-      scope.workspaceId,
-      scope.employeeInstanceId,
-      'vocational',
-    );
-    for (const [key, entry] of this.#entries) {
-      if (entry.employee === employee && entry.resource === resource) {
-        this.#entries.delete(key);
-        if (queryScope && !queryScope.signal.aborted)
-          void queryScope.evict(key).catch(() => {});
-      }
-    }
-    for (const request of this.#requests)
-      if (
-        request.employee === employee &&
-        request.resource === resource &&
-        request.detail === undefined
-      )
-        request.discard = true;
-  }
-
-  #withdrawWorkflow(scope: VocationalSkillScope, detail: string) {
-    const employee = employeeKey(scope);
-    const withdrawnKey = JSON.stringify([employee, detail]);
-    this.#withdrawn.add(withdrawnKey);
-    if (this.#queryHub && !this.#queryHub.document.signal.aborted) {
-      this.#queryHub.document.markWithdrawn('workflow', withdrawnKey);
-    }
-    for (const request of this.#requests)
-      if (
-        request.resource === 'workflows' &&
-        request.employee === employee &&
-        request.detail === detail
-      )
-        request.discard = true;
-    if (this.#withdrawn.size > maxEntries) {
-      const [oldest] = this.#withdrawn.keys();
-      this.#withdrawn.delete(oldest!);
-    }
-    this.#withdrawalRevision++;
     for (const listener of this.#listeners) listener();
   }
 
@@ -549,7 +459,6 @@ export class VocationalPanelCache {
     read: (signal: AbortSignal) => Promise<T>,
     options?: {
       revalidate?: true;
-      detail?: string;
       variant?: string;
       store?: false;
     },
@@ -557,14 +466,7 @@ export class VocationalPanelCache {
     signal.throwIfAborted();
     if (this.blocked(scope))
       throw new DOMException('Access lost', 'AbortError');
-    const detail = options?.detail;
-    if (
-      resource === 'workflows' &&
-      detail !== undefined &&
-      this.workflowWithdrawn(scope, detail)
-    )
-      throw new DOMException('Workflow withdrawn', 'AbortError');
-    const key = readKey(scope, resource, detail ?? options?.variant);
+    const key = readKey(scope, resource, options?.variant);
     // A consumer may leave the tab while the document still owns this read.
     // Keep the producer available so the next consumer joins the same request.
     if (scope.loginSessionId) {
@@ -587,7 +489,6 @@ export class VocationalPanelCache {
       key,
       scope: scopeKey(scope),
       resource,
-      detail,
       employee: employeeKey(scope),
       workspaceId: scope.workspaceId,
       employeeInstanceId: scope.employeeInstanceId,
@@ -607,12 +508,9 @@ export class VocationalPanelCache {
     read: (signal: AbortSignal) => Promise<T>,
     store: boolean,
   ) {
-    const { key, resource, employee, controller, detail } = request;
+    const { key, resource, employee, controller } = request;
     const capturedResetEpoch = this.#resetEpoch;
     const capturedResourceEpoch = this.#resourceEpochs.get(resource) ?? 0;
-    const empResKey = employeeResourceEpochKey(employee, resource);
-    const capturedEmployeeResourceEpoch =
-      this.#employeeResourceEpochs.get(empResKey) ?? 0;
     const deadline = AbortSignal.any([
       controller.signal,
       AbortSignal.timeout(8_000),
@@ -627,12 +525,10 @@ export class VocationalPanelCache {
         request.discard ||
         capturedResetEpoch !== this.#resetEpoch ||
         capturedResourceEpoch !== (this.#resourceEpochs.get(resource) ?? 0) ||
-        capturedEmployeeResourceEpoch !==
-          (this.#employeeResourceEpochs.get(empResKey) ?? 0) ||
         this.blocked(scope)
       )
         throw new DOMException('Superseded', 'AbortError');
-      if (scope.loginSessionId && detail === undefined && store) {
+      if (scope.loginSessionId && store) {
         this.#entries.delete(key);
         this.#entries.set(key, {
           scope: request.scope,
@@ -677,15 +573,7 @@ export class VocationalPanelCache {
       }
       return value;
     } catch (error) {
-      if (
-        !controller.signal.aborted &&
-        detail !== undefined &&
-        panelReadStatus(error) === 404 &&
-        !panelReadAccessLoss(error)
-      ) {
-        this.forgetEmployeeResource(scope, resource);
-        if (resource === 'workflows') this.#withdrawWorkflow(scope, detail);
-      } else if (!controller.signal.aborted) {
+      if (!controller.signal.aborted) {
         if (!request.discard && !panelReadRetryable(error)) {
           this.#entries.delete(key);
           const queryScope = this.#queryHub?.peekEmployeeScope(

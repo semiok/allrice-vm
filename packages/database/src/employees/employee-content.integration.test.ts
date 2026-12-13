@@ -317,31 +317,18 @@ suite(
           changeSummary: '本人保存完整周报包',
         };
       }
-      it('saves a complete current package through the human HTTP entry, replays exactly and exposes only the domain contract', async () => {
+      it('replays a personal package save exactly and exposes only the domain contract over HTTP', async () => {
         const s = await setup(),
           body = input(s);
         const routePath =
           '../../../../apps/web/app/api/v1/employee-instances/[id]/scene-skills/route.ts';
-        const { GET, POST } = await import(routePath);
+        const { GET } = await import(routePath);
         const url = `https://example.test/api/v1/employee-instances/${s.instance.id}/scene-skills`;
         const params = { params: Promise.resolve({ id: s.instance.id }) };
+        const submit = () => savePersonalSceneSkill(s.a, s.instance.id, body);
+        const receipt = await submit();
+        expect(await submit()).toEqual(receipt);
         browser.context = s.a;
-        const submit = () =>
-          POST(
-            new Request(url, {
-              method: 'POST',
-              headers: {
-                origin: 'https://example.test',
-                'content-type': 'application/json',
-              },
-              body: JSON.stringify(body),
-            }),
-            params,
-          );
-        const first = await submit();
-        expect(first.status).toBe(200);
-        const result = await first.json();
-        expect(await (await submit()).json()).toEqual(result);
         const current = await GET(
           new Request(`${url}?sceneId=${body.scene.id}`),
           params,
@@ -350,7 +337,7 @@ suite(
         expect(current.headers.get('cache-control')).toBe('private, no-store');
         const pkg = await current.json();
         expect(pkg.content).toBe(body.procedure.body);
-        expect(pkg.contentRef).toBe(result.receipt.contentRef);
+        expect(pkg.contentRef).toBe(receipt.contentRef);
         expect(Object.keys(pkg).sort()).toEqual(
           [
             'sceneId',

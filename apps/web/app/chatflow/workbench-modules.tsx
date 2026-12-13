@@ -18,13 +18,13 @@ import {
 import { z } from 'zod';
 import { workbenchJson } from '../../lib/chatflow/workbench-model';
 import css from './workbench-modules.module.css';
-export type WorkbenchModule = 'files' | 'materials' | 'workflow';
+const workbenchModules = ['files', 'materials'] as const;
+export type WorkbenchModule = (typeof workbenchModules)[number];
 export const moduleLabels = {
   files: '交付成果',
   materials: '企业资料',
-  workflow: '能力',
 };
-export const desktopEmptyPane = `打开${moduleLabels.files}、${moduleLabels.materials}或${moduleLabels.workflow}`;
+export const desktopEmptyPane = `打开${moduleLabels.files}或${moduleLabels.materials}`;
 export function WorkbenchIcon({
   kind,
   size = 20,
@@ -93,13 +93,6 @@ export function WorkbenchIcon({
           <path d="M12 5a3 3 0 0 0-5.8-1 4 4 0 0 0-3 6.5A4 4 0 0 0 5 18a3.5 3.5 0 0 0 7 1V5Zm0 0a3 3 0 0 1 5.8-1 4 4 0 0 1 3 6.5A4 4 0 0 1 19 18a3.5 3.5 0 0 1-7 1" />
           <path d="M8 8a3 3 0 0 1-3-2m11 2a3 3 0 0 0 3-2M7 13a3 3 0 0 0-3 1m13-1a3 3 0 0 1 3 1M8 17a3 3 0 0 0 1-3m7 3a3 3 0 0 1-1-3" />
         </>
-      ) : kind === 'workflow' ? (
-        <>
-          <circle cx="5" cy="5" r="2.5" />
-          <circle cx="5" cy="15" r="2.5" />
-          <circle cx="19" cy="19" r="2.5" />
-          <path d="M7.5 5H16a5 5 0 0 1 0 10H7.5M5 17.5A1.5 1.5 0 0 0 6.5 19h10" />
-        </>
       ) : kind === 'start' ? (
         <>
           <circle cx="12" cy="12" r="9" />
@@ -115,7 +108,6 @@ export function WorkbenchIcon({
 }
 export function WorkbenchEntries(props: {
   counts: Record<WorkbenchModule, number>;
-  workflow: boolean;
   open: boolean;
   selected?: WorkbenchModule | 'schedule' | null;
   schedule?: boolean;
@@ -147,13 +139,7 @@ export function WorkbenchEntries(props: {
   useEffect(() => cancelPrefetch, [cancelPrefetch]);
   return (
     <div className={css.entries} aria-label="工作台入口">
-      {(
-        [
-          'files',
-          'materials',
-          ...(props.workflow ? ['workflow'] : []),
-        ] as WorkbenchModule[]
-      ).map((kind) => {
+      {workbenchModules.map((kind) => {
         return (
           <Tooltip key={kind} label={moduleLabels[kind]} side="bottom" portal>
             <Button
@@ -220,7 +206,6 @@ export function WorkbenchEntries(props: {
   );
 }
 export function WorkbenchStart(props: {
-  workflow: boolean;
   onOpen: (kind: WorkbenchModule) => void;
   terminal?: ReactNode;
   additionalEntry?: ReactNode;
@@ -231,13 +216,7 @@ export function WorkbenchStart(props: {
         <WorkbenchIcon kind="start" size={54} />
       </span>
       <div className={css.cards}>
-        {(
-          [
-            'files',
-            'materials',
-            ...(props.workflow ? ['workflow'] : []),
-          ] as WorkbenchModule[]
-        ).map((kind) => (
+        {workbenchModules.map((kind) => (
           <WorkbenchGuideAction
             key={kind}
             onClick={() => props.onOpen(kind)}
@@ -247,9 +226,7 @@ export function WorkbenchStart(props: {
             description={
               kind === 'materials'
                 ? '公司、部门和你自己可用的参考资料'
-                : kind === 'files'
-                  ? '员工交付的文件和你在对话中上传的文件'
-                  : '打开这位员工的业务工作台'
+                : '员工交付的文件和你在对话中上传的文件'
             }
           />
         ))}

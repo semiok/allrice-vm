@@ -1,12 +1,11 @@
 import { createRoot } from 'react-dom/client';
 import { EnterpriseMaterialsPanel } from '../../../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { WorkbenchFilesPanel } from '../../../../../apps/web/app/chatflow/workbench-files-panel';
-import { EmployeeCapabilitiesPanel } from '../../../../../apps/web/app/chatflow/employee-capabilities-panel';
 import { applyTheme } from '../../../../../apps/web/lib/theme/theme';
 import { syntheticPanelSnapshot } from './presentation-live';
 import { panelStates } from './data';
 
-// Current three-panel component mount and original global styles. This
+// Current component mount and original global styles. This
 // fixture is a visual replay; it neither implements a replacement panel nor
 // claims its inert controller callbacks performed a business operation.
 const query = new URLSearchParams(location.search);
@@ -21,10 +20,6 @@ const scope = syntheticPanelSnapshot(
   state,
   () => {},
 );
-const actions = {
-  signal: new AbortController().signal,
-  openMain: async () => {},
-};
 const content = () => {
   switch (query.get('kind')) {
     case 'materials':
@@ -37,8 +32,6 @@ const content = () => {
       );
     case 'files':
       return <WorkbenchFilesPanel {...scope.files} active onUse={() => {}} />;
-    case 'workflow':
-      return <EmployeeCapabilitiesPanel {...scope.workflow(actions)} active />;
     default:
       throw Error('Unknown live replay kind');
   }

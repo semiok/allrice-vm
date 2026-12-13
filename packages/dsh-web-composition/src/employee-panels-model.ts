@@ -2,7 +2,6 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import type {
-  EmployeePanelsActions,
   EmployeePanelsBinding,
   EmployeePanelsReference,
   EmployeePanelsSnapshot,
@@ -11,7 +10,6 @@ import type {
 export const employeePanelKinds = {
   files: 'allrice-employee-panels.files',
   materials: 'allrice-employee-panels.materials',
-  workflow: 'allrice-employee-panels.workflow',
 } as const;
 export type EmployeePanelKind = keyof typeof employeePanelKinds;
 
@@ -112,31 +110,4 @@ export function insertEmployeePanelReference(
     })
   )
     throw new EmployeePanelsUnavailableError();
-}
-
-export function employeePanelsActions(
-  ctx: Context,
-  binding: EmployeePanelsBinding,
-  sessionId: SessionIdOf,
-  snapshot: EmployeePanelsSnapshot,
-  signal: AbortSignal,
-): EmployeePanelsActions {
-  const current = () => {
-    assertEmployeePanelSession(ctx, sessionId);
-    assertEmployeePanelsCurrent(binding, sessionId, snapshot, signal);
-  };
-  return {
-    signal,
-    async openMain(resolve) {
-      current();
-      const key = await resolve(signal);
-      current();
-      if (
-        !key ||
-        !ctx.slots.entries('main').some((entry) => entry.options.key === key)
-      )
-        throw new EmployeePanelsUnavailableError();
-      ctx.layout.selectPanel(key);
-    },
-  };
 }

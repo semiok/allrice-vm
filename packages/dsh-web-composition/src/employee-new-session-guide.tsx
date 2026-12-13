@@ -4,6 +4,7 @@ import {
   IconChevronRightOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
+import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -20,7 +21,6 @@ import type {
   EmployeeAccountSelection,
 } from './employee-account-workbench';
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
-import { observeBrandMediaGrant } from './employee-brand-media';
 import {
   AppsArt,
   GuideArt,
@@ -29,23 +29,19 @@ import {
 import { NewSessionGuideDetailArt } from './employee-new-session-guide-detail-art';
 import { NewSessionGuideDialog } from './employee-new-session-guide-dialog';
 import {
+  canUseGuidePlugin,
   canShowNewSessionGuide,
   newSessionGuidePages,
+  watchGuideBrandMedia,
+  watchGuidePluginInstallation,
   type IndustryPackGuide,
   type NewSessionGuidePage,
   type NewSessionGuideSources,
 } from './employee-new-session-guide-catalog';
+import { employeePluginGrantChanged } from './employee-plugin-carrier-http';
 import {
-  sameEmployeePluginGrant,
-  type EmployeePluginScope,
-} from './employee-plugin-carrier-authority';
-import {
-  employeePluginGrantChanged,
-  readEmployeePluginDirectory,
-} from './employee-plugin-carrier-http';
-import {
-  requestTeamTaskPlugin,
-  watchTeamTaskPluginChanges,
+  subagentPluginClient,
+  teamTaskPluginClient,
 } from './employee-team-task-plugin-http';
 import {
   assertEmployeePanelSession,
@@ -62,8 +58,8 @@ const cards = {
     Art: IndustryArt,
   },
   apps: {
-    title: '流程与插件',
-    description: '从已启用的流程和插件开始。',
+    title: '应用插件',
+    description: '从已启用的应用插件开始。',
     Art: AppsArt,
   },
   guide: {
@@ -105,93 +101,25 @@ const guide = [
 ] as const;
 
 type GuideItem = (typeof guide)[number];
-type GuideButton = NewSessionGuidePage | GuideItem['id'] | 'brand' | 'team';
+type PluginExample = 'brand' | 'team' | 'subagent';
+type GuideButton = NewSessionGuidePage | GuideItem['id'] | PluginExample;
 type InputDock = PropsRuntime<'conversation.input.dock'>;
 type Insertion = ReturnType<InputDock['inputActions']['captureInsertion']>;
 type Example = {
   title: string;
   description: string;
   example: string;
-  kind: GuideItem['id'] | 'brand' | 'team';
+  kind: GuideItem['id'] | PluginExample;
 };
 type GuideSources = NewSessionGuideSources & {
   readonly teamTasks?: Pick<EmployeeTeamTaskDock, 'getSnapshot' | 'subscribe'>;
 };
-type GuideLayouts = Map<string, readonly NewSessionGuidePage[]>;
+type KnownPluginInstallations = Map<
+  string,
+  { brand?: boolean; team?: boolean; subagent?: boolean }
+>;
 const noTeam = () => null;
 const subscribeNoTeam = () => () => {};
-
-function observeGuideBrandMedia(
-  scope: EmployeePluginScope,
-  signal: AbortSignal,
-  publish: (available: boolean | undefined) => void,
-) {
-  let reading: AbortController | undefined;
-  let available = false;
-
-  function report(next: boolean | undefined) {
-    available = next === true;
-    publish(next);
-  }
-
-  async function refresh() {
-    if (signal.aborted) return;
-    reading?.abort();
-    const controller = new AbortController();
-    reading = controller;
-    const attempt = AbortSignal.any([signal, controller.signal]);
-    report(undefined);
-    try {
-      const directory = await readEmployeePluginDirectory(scope, attempt);
-      if (attempt.aborted || directory === null) return;
-      const grant = directory.find(
-        ({ release }) => release.moduleId === brandMediaRelease.moduleId,
-      );
-      if (
-        !grant?.employee ||
-        !sameEmployeePluginGrant(grant, {
-          ...grant,
-          release: brandMediaRelease,
-        })
-      ) {
-        report(false);
-        return;
-      }
-      // A failed handshake leaves visibility unknown. A ready stream can revoke it.
-      let ready = false;
-      let revoked = false;
-      await observeBrandMediaGrant(
-        { scope, grant, signal: attempt },
-        attempt,
-        () => {
-          if (attempt.aborted) return;
-          revoked = true;
-          if (ready) report(false);
-        },
-      );
-      if (!attempt.aborted) {
-        ready = true;
-        report(!revoked);
-      }
-    } catch {
-      // A failed read leaves the layout pending until a foreground retry.
-    }
-  }
-
-  document.addEventListener(
-    'visibilitychange',
-    () => {
-      if (!document.hidden && !available) void refresh();
-    },
-    { signal },
-  );
-  window.addEventListener(
-    employeePluginGrantChanged(scope),
-    () => void refresh(),
-    { signal },
-  );
-  void refresh();
-}
 
 const brandExample: Example = {
   kind: 'brand',
@@ -206,15 +134,21 @@ const teamExample: Example = {
   description: '开启当前员工的团队任务后，可以把一项工作交给账号内的同事。',
   example: '先看看有哪些同事，再把核对这份资料里关键结论的任务交给合适的同事。',
 };
+const subagentExample: Example = {
+  kind: 'subagent',
+  title: subagentPlugin.name,
+  description: subagentPlugin.description,
+  example: '请使用子智能体并行核对资料中的关键结论和对应证据，再汇总发现。',
+};
 
 export function bindEmployeeNewSessionGuide(
   ctx: Context,
   selection: EmployeeAccountSelection,
   employeeName: (employeeId: string) => string | undefined,
-  sources: GuideSources = {},
+  sources: GuideSources,
 ) {
   // Owned by this signed-in workbench. Only generic card IDs are retained.
-  const layouts: GuideLayouts = new Map();
+  const knownPlugins: KnownPluginInstallations = new Map();
   const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let lastOwnerKey = 0;
   const hero = 'conversation.hero.brand.mark';
@@ -255,7 +189,7 @@ export function bindEmployeeNewSessionGuide(
             selection={selection}
             employeeName={employeeName}
             sources={sources}
-            layouts={layouts}
+            knownPlugins={knownPlugins}
             {...props}
           />
         );
@@ -274,7 +208,7 @@ function NewSessionGuide({
   selection,
   employeeName,
   sources,
-  layouts,
+  knownPlugins,
   sessionId,
   inputActions,
 }: InputDock & {
@@ -283,16 +217,17 @@ function NewSessionGuide({
   selection: EmployeeAccountSelection;
   employeeName: (employeeId: string) => string | undefined;
   sources: GuideSources;
-  layouts: GuideLayouts;
+  knownPlugins: KnownPluginInstallations;
 }) {
   const name = useSyncExternalStore(selection.subscribe, () =>
     employeeName(root.root.target.employeeInstanceId),
   );
-  const [industry, setIndustry] = useState<
-    readonly IndustryPackGuide[] | undefined
-  >(sources.watchIndustry ? undefined : []);
-  const [brandMedia, setBrandMedia] = useState<boolean>();
-  const [teamDirectory, setTeamDirectory] = useState<boolean>();
+  const [industry, setIndustry] = useState<readonly IndustryPackGuide[]>([]);
+  const [brandMedia, setBrandMedia] = useState(false);
+  const [brandInstalled, setBrandInstalled] = useState<boolean>();
+  const [teamInstalled, setTeamInstalled] = useState<boolean>();
+  const [subagentInstalled, setSubagentInstalled] = useState<boolean>();
+  const [subagentAllowed, setSubagentAllowed] = useState(false);
   const team = useSyncExternalStore(
     sources.teamTasks?.subscribe ?? subscribeNoTeam,
     sources.teamTasks?.getSnapshot ?? noTeam,
@@ -344,79 +279,61 @@ function NewSessionGuide({
     const controller = new AbortController();
     const signal = AbortSignal.any([root.signal, controller.signal]);
     const scope = root.root.target;
-    observeGuideBrandMedia(scope, signal, setBrandMedia);
-    sources.watchIndustry?.(scope, signal, (packs) => {
+    const pluginScope = { ...scope, loginSessionId: sources.loginSessionId };
+    watchGuideBrandMedia(
+      scope,
+      sources.loginSessionId,
+      sources.brandEmployees,
+      signal,
+      setBrandInstalled,
+      setBrandMedia,
+    );
+    if (!sources.teamTasks)
+      watchGuidePluginInstallation(
+        teamTaskPluginClient,
+        pluginScope,
+        signal,
+        setTeamInstalled,
+      );
+    watchGuidePluginInstallation(
+      subagentPluginClient,
+      pluginScope,
+      signal,
+      (installed, allowed) => {
+        setSubagentInstalled(installed);
+        setSubagentAllowed(allowed);
+      },
+    );
+    sources.watchIndustry(scope, signal, (packs) => {
       if (!signal.aborted) setIndustry(packs);
     });
     return () => controller.abort();
   }, [root, sources]);
 
-  useEffect(() => {
-    setTeamDirectory(undefined);
-    if (!sources.teamTasks || teamTasks) return;
-    const controller = new AbortController();
-    const signal = AbortSignal.any([root.signal, controller.signal]);
-    const scope = root.root.target;
-    let reading: AbortController | undefined;
-
-    // The dock closes actions while checking its grant. Only a directory
-    // response can distinguish this from an employee without Team Tasks.
-    async function readDirectory() {
-      if (signal.aborted) return;
-      reading?.abort();
-      const read = new AbortController();
-      reading = read;
-      const attempt = AbortSignal.any([signal, read.signal]);
-      setTeamDirectory(undefined);
-      try {
-        const plugin = await requestTeamTaskPlugin(scope, attempt);
-        if (attempt.aborted) return;
-        setTeamDirectory(
-          plugin.installed &&
-            plugin.enabledEmployeeIds.includes(scope.employeeInstanceId),
-        );
-      } catch {
-        // Preserve a known layout while the directory is unavailable.
-      } finally {
-        if (reading === read) reading = undefined;
-      }
-    }
-    const stopChanges = watchTeamTaskPluginChanges(
-      scope,
-      () => void readDirectory(),
-    );
-    document.addEventListener(
-      'visibilitychange',
-      () => {
-        if (!document.hidden && !reading) void readDirectory();
-      },
-      { signal },
-    );
-    void readDirectory();
-    return () => {
-      controller.abort();
-      stopChanges();
-    };
-  }, [root, sources.teamTasks, teamTasks]);
-
   const layoutKey = employeePluginGrantChanged(root.root.target);
-  const teamVisible = sources.teamTasks ? teamTasks || teamDirectory : false;
-  const catalogReady =
-    industry !== undefined &&
-    brandMedia !== undefined &&
-    teamVisible !== undefined;
-  const pages = catalogReady
-    ? newSessionGuidePages(industry, brandMedia, teamVisible)
-    : layouts.get(layoutKey);
+  const knownTeamInstallation = sources.teamTasks
+    ? team?.root === root && (!team.busy || team.installed)
+      ? team.installed
+      : undefined
+    : teamInstalled;
+  const previous = knownPlugins.get(layoutKey);
+  const brand = brandMedia ? true : (brandInstalled ?? previous?.brand);
+  const teamInstallation = knownTeamInstallation ?? previous?.team;
+  const subagent = subagentInstalled ?? previous?.subagent;
+  const pages = newSessionGuidePages(
+    industry,
+    Boolean(brand || teamInstallation || subagent),
+  );
   useLayoutEffect(() => {
-    if (catalogReady && pages && !root.signal.aborted)
-      layouts.set(layoutKey, pages);
-  }, [catalogReady, layoutKey, layouts, pages, root]);
-  const shownPage = page && pages?.includes(page) ? page : undefined;
+    if (!root.signal.aborted)
+      knownPlugins.set(layoutKey, { brand, team: teamInstallation, subagent });
+  }, [brand, teamInstallation, subagent, layoutKey, knownPlugins, root]);
+  const shownPage = page && pages.includes(page) ? page : undefined;
   const shownDetail =
     shownPage &&
     (detail?.kind !== 'brand' || brandMedia) &&
-    (detail?.kind !== 'team' || teamTasks)
+    (detail?.kind !== 'team' || teamTasks) &&
+    (detail?.kind !== 'subagent' || subagentAllowed)
       ? detail
       : undefined;
   const inlineDetail = shownPage === 'guide' ? shownDetail : undefined;
@@ -509,7 +426,8 @@ function NewSessionGuide({
     if (
       shownPage === 'guide' &&
       example.kind !== 'brand' &&
-      example.kind !== 'team'
+      example.kind !== 'team' &&
+      example.kind !== 'subagent'
     )
       returnToGuideItem.current = {
         item: example.kind,
@@ -528,12 +446,34 @@ function NewSessionGuide({
     if (detailRequest.current) return;
     const binding = current();
     const span = draftSpan.current;
-    if (binding && span && example.kind === 'team') {
+    if (
+      binding &&
+      span &&
+      (example.kind === 'team' || example.kind === 'subagent')
+    ) {
+      const scope = root.root.target;
       const operation = new AbortController();
       detailRequest.current = operation;
       setOpening(true);
+      // An invalidation can arrive before the in-flight grant read resolves.
+      const stopWatchingGrant =
+        example.kind === 'subagent'
+          ? subagentPluginClient.watch(scope, () => operation.abort())
+          : undefined;
       try {
-        const allowed = await sources.teamTasks?.verify(root, operation.signal);
+        const allowed =
+          example.kind === 'team'
+            ? await sources.teamTasks?.verify(root, operation.signal)
+            : await subagentPluginClient
+                .request(
+                  { ...scope, loginSessionId: sources.loginSessionId },
+                  AbortSignal.any([root.signal, operation.signal]),
+                )
+                .then(
+                  (plugin) =>
+                    canUseGuidePlugin(plugin, scope.employeeInstanceId),
+                  () => false,
+                );
         if (
           operation.signal.aborted ||
           current() !== binding ||
@@ -542,10 +482,11 @@ function NewSessionGuide({
           return;
         if (!allowed) {
           setDetail(undefined);
-          setNotice('当前员工暂时无法使用团队任务。');
+          setNotice(`当前员工暂时无法使用${example.title}。`);
           return;
         }
       } finally {
+        stopWatchingGrant?.();
         finishDetailRequest(operation);
       }
     }
@@ -729,7 +670,7 @@ function NewSessionGuide({
               {shownPage === 'apps' && (
                 <>
                   <p className={css.intro}>
-                    打开已启用的插件，或把示例带入对话。
+                    打开已启用的应用插件，或把示例带入对话。
                   </p>
                   <div className={css.list}>
                     {(
@@ -743,6 +684,11 @@ function NewSessionGuide({
                           key: 'team',
                           available: teamTasks,
                           example: teamExample,
+                        },
+                        {
+                          key: 'subagent',
+                          available: subagentAllowed,
+                          example: subagentExample,
                         },
                       ] as const
                     ).map(
@@ -767,6 +713,9 @@ function NewSessionGuide({
                         ),
                     )}
                   </div>
+                  {!brandMedia && !teamTasks && !subagentAllowed && (
+                    <p className={css.intro}>当前员工暂无已启用的应用插件。</p>
+                  )}
                 </>
               )}
               {shownPage === 'industry' && (
@@ -792,45 +741,41 @@ function NewSessionGuide({
             </div>
           ) : (
             <>
-              <header className={css.welcome} aria-busy={!pages}>
+              <header className={css.welcome}>
                 <h1>{name ? `你好，我是${name}` : '你好'}</h1>
-                {pages && (
-                  <p>
-                    {pages.length === 1
-                      ? '可以直接写下任务，或先了解工作台的入口。'
-                      : '看一个接近手头工作的例子，或直接写下任务。'}
-                  </p>
-                )}
+                <p>
+                  {pages.length === 1
+                    ? '可以直接写下任务，或先了解工作台的入口。'
+                    : '看一个接近手头工作的例子，或直接写下任务。'}
+                </p>
               </header>
-              {pages && (
-                <div className={css.grid} data-guide-pages={pages.length}>
-                  {pages.map((item) => {
-                    const { title, description, Art } = cards[item];
-                    return (
-                      <Button
-                        key={item}
-                        ref={(node) => rememberButton(item, node)}
-                        className={css.card}
-                        variant="outline"
-                        data-guide-page={item}
-                        onPointerDown={capture}
-                        onClick={() => showPage(item)}
-                      >
-                        <span className={css.visualField}>
-                          <Art />
+              <div className={css.grid} data-guide-pages={pages.length}>
+                {pages.map((item) => {
+                  const { title, description, Art } = cards[item];
+                  return (
+                    <Button
+                      key={item}
+                      ref={(node) => rememberButton(item, node)}
+                      className={css.card}
+                      variant="outline"
+                      data-guide-page={item}
+                      onPointerDown={capture}
+                      onClick={() => showPage(item)}
+                    >
+                      <span className={css.visualField}>
+                        <Art />
+                      </span>
+                      <span className={css.copy}>
+                        <span className={css.title}>
+                          <strong>{title}</strong>
+                          <IconChevronRightOutlineRegular size={14} />
                         </span>
-                        <span className={css.copy}>
-                          <span className={css.title}>
-                            <strong>{title}</strong>
-                            <IconChevronRightOutlineRegular size={14} />
-                          </span>
-                          <span className={css.description}>{description}</span>
-                        </span>
-                      </Button>
-                    );
-                  })}
-                </div>
-              )}
+                        <span className={css.description}>{description}</span>
+                      </span>
+                    </Button>
+                  );
+                })}
+              </div>
             </>
           )}
         </div>

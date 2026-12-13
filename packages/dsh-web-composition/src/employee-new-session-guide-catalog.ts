@@ -1,14 +1,27 @@
-import { brandMediaRelease } from '@allrice/contracts';
+import { brandMediaRelease, type IndustryPackId } from '@allrice/contracts';
+import type { EmployeeApplicationPluginView } from '@allrice/contracts/employee-application-plugin';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import { observeBrandMediaGrant } from './employee-brand-media';
+import { readBrandMediaBindingShelf } from './employee-brand-media-shelf';
 import { sameEmployeePluginGrant } from './employee-plugin-carrier-authority';
 import {
+  employeePluginDirectoryChanged,
   employeePluginGrantChanged,
   readEmployeePluginGrant,
 } from './employee-plugin-carrier-http';
 import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
+import {
+  readScopedIndustryPacks,
+  subscribeIndustryPackChanges,
+} from './employee-science-pack-http';
+import {
+  VocationalSkillRequestError,
+  type VocationalSkillScope,
+} from './employee-vocational-skills-http';
+import type { teamTaskPluginClient } from './employee-team-task-plugin-http';
+import { panelReadDenied } from './employee-vocational-panel-cache';
 
 type InputDock = PropsRuntime<'conversation.input.dock'>;
 
@@ -34,12 +47,12 @@ export function canShowNewSessionGuide(
 export type NewSessionGuidePage = 'industry' | 'apps' | 'guide';
 
 export interface IndustryPackGuide {
-  readonly id: string;
+  readonly id: IndustryPackId;
   readonly releaseRevision: string;
   readonly title: string;
   readonly description: string;
   /** The providing feature rechecks this grant when opening its page. */
-  open(signal: AbortSignal): void;
+  open(signal: AbortSignal): Promise<boolean>;
 }
 
 type WatchCapability<T> = (
@@ -62,75 +75,235 @@ export interface NewSessionGuideSources {
       signal: AbortSignal,
     ): Promise<boolean | undefined>;
   };
-  readonly watchIndustry?: WatchCapability<readonly IndustryPackGuide[]>;
+  readonly brandEmployees: {
+    getIds(scope: EmployeePluginScope): readonly string[];
+    subscribe(listener: () => void): () => void;
+  };
+  readonly watchIndustry: WatchCapability<readonly IndustryPackGuide[]>;
+  readonly loginSessionId: string;
 }
 
 export function newSessionGuidePages(
   industry: readonly IndustryPackGuide[],
-  brandMedia: boolean,
-  teamTasks: boolean,
+  appsInstalled: boolean,
 ): NewSessionGuidePage[] {
   const pages: NewSessionGuidePage[] = [];
   if (industry.length > 0) pages.push('industry');
-  if (brandMedia || teamTasks) pages.push('apps');
+  if (appsInstalled) pages.push('apps');
   return [...pages, 'guide'];
 }
 
 export function watchGuideBrandMedia(
   scope: EmployeePluginScope,
+  loginSessionId: string,
+  employees: NewSessionGuideSources['brandEmployees'],
   signal: AbortSignal,
-  publish: (available: boolean) => void,
+  installed: (value: boolean) => void,
+  allowed: (value: boolean) => void,
 ) {
-  let reading: AbortController | undefined;
-  let available = false;
-
-  function report(next: boolean) {
-    available = next;
-    publish(next);
+  if (signal.aborted) return;
+  function readRoster() {
+    return [
+      ...new Set([scope.employeeInstanceId, ...employees.getIds(scope)]),
+    ].sort();
   }
-
-  function refresh() {
+  let roster = readRoster();
+  let reading: AbortController | undefined;
+  async function refresh() {
     if (signal.aborted) return;
     reading?.abort();
     reading = new AbortController();
     const attempt = AbortSignal.any([signal, reading.signal]);
-    report(false);
-    void readEmployeePluginGrant(scope, brandMediaRelease.moduleId, attempt)
-      .then(async (grant) => {
-        if (
-          attempt.aborted ||
-          !grant?.employee ||
-          !sameEmployeePluginGrant(grant, {
-            ...grant,
-            release: brandMediaRelease,
-          })
-        )
-          return;
-        let revoked = false;
-        await observeBrandMediaGrant(
-          { scope, grant, signal: attempt },
-          attempt,
-          () => {
-            revoked = true;
-            if (!attempt.aborted) report(false);
-          },
-        );
-        if (!revoked && !attempt.aborted) report(true);
-      })
-      .catch(() => {
-        if (!attempt.aborted) report(false);
-      });
+    allowed(false);
+    const bindings = await readBrandMediaBindingShelf(
+      { ...scope, loginSessionId },
+      roster,
+      attempt,
+    ).catch((error) => {
+      if (!attempt.aborted && panelReadDenied(error)) installed(false);
+      return undefined;
+    });
+    if (attempt.aborted) return;
+    if (bindings) {
+      installed([...bindings.values()].some(({ binding }) => !!binding));
+      if (!bindings.get(scope.employeeInstanceId)?.enabled) return;
+    }
+    try {
+      const grant = await readEmployeePluginGrant(
+        scope,
+        brandMediaRelease.moduleId,
+        attempt,
+        loginSessionId,
+      );
+      if (
+        attempt.aborted ||
+        !grant?.employee ||
+        !sameEmployeePluginGrant(grant, {
+          ...grant,
+          release: brandMediaRelease,
+        })
+      )
+        return;
+      let revoked = false;
+      await observeBrandMediaGrant(
+        { scope, grant, signal: attempt },
+        attempt,
+        () => {
+          revoked = true;
+          if (!attempt.aborted) allowed(false);
+        },
+      );
+      if (!attempt.aborted && !revoked) allowed(true);
+    } catch {
+      if (!attempt.aborted) allowed(false);
+    }
   }
-
-  document.addEventListener(
-    'visibilitychange',
-    () => {
-      if (!document.hidden && !available) refresh();
-    },
-    { signal },
-  );
+  const stop = employees.subscribe(() => {
+    const next = readRoster();
+    if (next.join() === roster.join()) return;
+    roster = next;
+    installed(false);
+    void refresh();
+  });
+  signal.addEventListener('abort', stop, { once: true });
   window.addEventListener(employeePluginGrantChanged(scope), refresh, {
     signal,
   });
-  refresh();
+  window.addEventListener(employeePluginDirectoryChanged, refresh, { signal });
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (!document.hidden) void refresh();
+    },
+    { signal },
+  );
+  void refresh();
+}
+
+export function canUseGuidePlugin(
+  plugin: EmployeeApplicationPluginView,
+  employeeInstanceId: string,
+) {
+  return (
+    plugin.installed &&
+    plugin.enabledEmployeeIds.includes(employeeInstanceId.toLowerCase())
+  );
+}
+
+export function watchGuidePluginInstallation(
+  client: typeof teamTaskPluginClient,
+  scope: VocationalSkillScope,
+  signal: AbortSignal,
+  publish: (installed: boolean, allowed: boolean) => void,
+) {
+  if (signal.aborted) return;
+  let reading: AbortController | undefined;
+  async function refresh() {
+    if (signal.aborted) return;
+    reading?.abort();
+    reading = new AbortController();
+    const attempt = AbortSignal.any([signal, reading.signal]);
+    try {
+      const plugin = await client.request(scope, attempt);
+      if (!attempt.aborted)
+        publish(
+          plugin.installed,
+          canUseGuidePlugin(plugin, scope.employeeInstanceId),
+        );
+    } catch (error) {
+      if (
+        !attempt.aborted &&
+        error instanceof VocationalSkillRequestError &&
+        [401, 403, 404].includes(error.status)
+      )
+        publish(false, false);
+    }
+  }
+  const stop = client.watch(scope, refresh, true);
+  signal.addEventListener('abort', stop, { once: true });
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (!document.hidden) void refresh();
+    },
+    { signal },
+  );
+  void refresh();
+}
+
+export function watchGuideIndustry(
+  scope: VocationalSkillScope,
+  signal: AbortSignal,
+  publish: (packs: readonly IndustryPackGuide[]) => void,
+  open: (id: IndustryPackId) => boolean,
+) {
+  let reading: AbortController | undefined;
+  function readEnabled(
+    packs: Awaited<ReturnType<typeof readScopedIndustryPacks>>['packs'],
+  ) {
+    return packs.filter(({ employees }) =>
+      employees.some(
+        (employee) =>
+          employee.instanceId.toLowerCase() ===
+            scope.employeeInstanceId.toLowerCase() && employee.enabled,
+      ),
+    );
+  }
+  async function refresh() {
+    if (signal.aborted) return;
+    reading?.abort();
+    reading = new AbortController();
+    const attempt = AbortSignal.any([signal, reading.signal]);
+    try {
+      const { packs } = await readScopedIndustryPacks(scope, attempt);
+      if (attempt.aborted) return;
+      publish(
+        readEnabled(packs).map((pack) => ({
+          id: pack.packId,
+          releaseRevision: pack.releaseDigest,
+          title: pack.displayName,
+          description: pack.description,
+          async open(caller) {
+            const active = AbortSignal.any([signal, caller]);
+            try {
+              const { packs: latest } = await readScopedIndustryPacks(
+                scope,
+                active,
+                { bypassCache: true },
+              );
+              const enabled = readEnabled(latest).some(
+                (item) =>
+                  item.packId === pack.packId &&
+                  item.releaseDigest === pack.releaseDigest,
+              );
+              if (!active.aborted && enabled) return open(pack.packId);
+              if (!active.aborted) {
+                publish([]);
+                void refresh();
+              }
+            } catch {
+              if (!active.aborted) publish([]);
+            }
+            return false;
+          },
+        })),
+      );
+    } catch {
+      if (!attempt.aborted) publish([]);
+    }
+  }
+  subscribeIndustryPackChanges(() => {
+    reading?.abort();
+    publish([]);
+    // The existing document listeners invalidate the shared cache in this event.
+    queueMicrotask(refresh);
+  }, signal);
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (!document.hidden) void refresh();
+    },
+    { signal },
+  );
+  void refresh();
 }

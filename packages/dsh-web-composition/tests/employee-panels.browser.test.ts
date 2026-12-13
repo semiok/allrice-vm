@@ -89,16 +89,14 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
-const kinds = ['files', 'materials', 'workflow'] as const;
+const kinds = ['files', 'materials'] as const;
 const names = {
   files: '交付成果',
   materials: '企业资料',
-  workflow: 'Rice · 能力',
 };
 const labels = {
   files: '交付成果',
   materials: '企业资料',
-  workflow: '能力',
 };
 const sessions = [
   'session-00000000-0000-4000-8000-000000000036',
@@ -162,7 +160,6 @@ const contentReady = async (page: Page, kind: Kind, state: PanelsState) => {
         {
           files: '还没有交付成果',
           materials: '还没有企业资料',
-          workflow: '暂无插件',
         }[kind],
         { exact: true },
       )
@@ -545,6 +542,13 @@ suite('installed native employee panels with synthetic business owner', () => {
       });
     }
   };
+  const openStart = async () => {
+    const guide = page.getByRole('tab', { name: /^开始/ });
+    if (await guide.isVisible()) await guide.click();
+    else
+      await page.getByRole('button', { name: '新标签页', exact: true }).click();
+    await page.getByRole('tab', { name: /^开始/, selected: true }).waitFor();
+  };
   const changeState = async (value: PanelsState) => {
     if (pending.length) {
       for (const observation of observations.values())
@@ -562,6 +566,9 @@ suite('installed native employee panels with synthetic business owner', () => {
         }
       }
     }
+    // The kept-alive catalog refetches on a new scope if it is still active.
+    // Park on Start before publishing the next fixture scope.
+    if (state !== value) await openStart();
     state = value;
     await command('setState', value);
   };
@@ -585,14 +592,7 @@ suite('installed native employee panels with synthetic business owner', () => {
             .locator('strong')
             .filter({ hasText: new RegExp(`^${labels[kind]}$`) }),
         });
-        if (!(await entry.isVisible())) {
-          const guide = page.getByRole('tab', { name: /^开始/ });
-          if (await guide.isVisible()) await guide.click();
-          else
-            await page
-              .getByRole('button', { name: '新标签页', exact: true })
-              .click();
-        }
+        if (!(await entry.isVisible())) await openStart();
       }
     }
     await Promise.all([catalogResponse(page, kind, state), entry.click()]);
@@ -774,9 +774,9 @@ suite('installed native employee panels with synthetic business owner', () => {
     }
   });
 
-  it('uses three workbench entries and native tabs/close without a badge for an unknown unread count', async () => {
+  it('uses two workbench entries and native tabs/close without a badge for an unknown unread count', async () => {
     const entries = page.locator('[aria-label="工作台入口"]');
-    expect(await entries.getByRole('button').count()).toBe(3);
+    expect(await entries.getByRole('button').count()).toBe(2);
     expect(
       await entries
         .getByRole('button', { name: '交付成果，5 项新增', exact: true })
@@ -794,7 +794,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     });
     await files.waitFor({ state: 'visible' });
     expect((await evidence()).ownerBound).toBe(true);
-    expect(await entries.getByRole('button').count()).toBe(3);
+    expect(await entries.getByRole('button').count()).toBe(2);
     expect(await files.locator('span[aria-hidden="true"]').count()).toBe(0);
     for (const kind of kinds) {
       await open(kind);
@@ -802,10 +802,10 @@ suite('installed native employee panels with synthetic business owner', () => {
       expect(await body(page, kind).count()).toBe(1);
     }
     await page
-      .getByRole('tab', { name: /能力/ })
+      .getByRole('tab', { name: /企业资料/ })
       .getByRole('button', { name: '关闭', exact: true })
       .click();
-    await body(page, 'workflow').waitFor({ state: 'hidden' });
+    await body(page, 'materials').waitFor({ state: 'hidden' });
     await command('unknownFiles', false);
     await entries
       .getByRole('button', { name: '交付成果，5 项新增', exact: true })
@@ -820,11 +820,11 @@ suite('installed native employee panels with synthetic business owner', () => {
     ).toBe(0);
     expect(
       await entries.getByRole('button', { name: '能力', exact: true }).count(),
-    ).toBe(1);
+    ).toBe(0);
   });
 
   it.each([390, 767])(
-    'exposes all three workbench entries in the mobile topbar and opens panels at %ipx',
+    'exposes all two workbench entries in the mobile topbar and opens panels at %ipx',
     async (width) => {
       await page.setViewportSize({ width, height: 1000 });
       await settle(page);
@@ -834,7 +834,7 @@ suite('installed native employee panels with synthetic business owner', () => {
         expect((await evidence()).expanded).toBe(true);
         expect(await body(page, kind).count()).toBe(1);
       }
-      // Also verify collapsing returns the three topbar entries and Start guide still opens.
+      // Also verify collapsing returns both topbar entries and Start guide still opens.
       await page
         .getByRole('button', { name: '收起右侧边栏', exact: true })
         .click();
@@ -1277,32 +1277,7 @@ suite('installed native employee panels with synthetic business owner', () => {
       .waitFor({ state: 'visible' });
   });
 
-  it('rejects detached scope/main intents and disposes/rebinds the explicit owner without duplicate seats', async () => {
-    await open('workflow');
-    await command('setMainMode', 'held');
-    await body(page, 'workflow')
-      .getByRole('button', { name: '品牌内容助手', exact: true })
-      .click();
-    await page.waitForFunction(
-      () => window.__allricePanelsIntegration!.evidence().heldMain,
-    );
-    const previous = (await evidence()).scopeKey;
-    await command('switchScope');
-    await page.waitForFunction(
-      (old) => window.__allricePanelsIntegration!.evidence().scopeKey !== old,
-      previous,
-    );
-    await command('releaseMain');
-    await page.waitForFunction(() =>
-      window
-        .__allricePanelsIntegration!.evidence()
-        .events.some((event) => event.startsWith('main-rejected:')),
-    );
-    expect(
-      await page
-        .locator('section[aria-label="合成能力的实际 native main"]')
-        .count(),
-    ).toBe(0);
+  it('disposes/rebinds the explicit owner without duplicate seats', async () => {
     await command('unload');
     await page
       .locator('[aria-label="工作台入口"]')
@@ -1316,7 +1291,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     await page
       .locator('[aria-label="工作台入口"]')
       .waitFor({ state: 'visible' });
-    expect((await evidence()).panelEntries).toHaveLength(3);
+    expect((await evidence()).panelEntries).toHaveLength(2);
     expect(
       (await evidence()).headerEntries.filter(
         (id) => id === 'allrice-employee-panels.header',
@@ -1334,42 +1309,6 @@ suite('installed native employee panels with synthetic business owner', () => {
     await page
       .locator('[aria-label="工作台入口"]')
       .waitFor({ state: 'hidden' });
-  });
-
-  it('opens only the actually registered capability main and refuses an unknown key', async () => {
-    await open('workflow');
-    await command('setMainMode', 'missing');
-    await body(page, 'workflow')
-      .getByRole('button', { name: '品牌内容助手', exact: true })
-      .click();
-    await page.waitForFunction(() =>
-      window
-        .__allricePanelsIntegration!.evidence()
-        .events.some((event) => event.startsWith('main-rejected:')),
-    );
-    expect(
-      await page
-        .locator('section[aria-label="合成能力的实际 native main"]')
-        .count(),
-    ).toBe(0);
-    expect((await evidence()).registeredMain).toBe(true);
-    await command('setMainMode', 'registered');
-    await body(page, 'workflow')
-      .getByRole('button', { name: '品牌内容助手', exact: true })
-      .click();
-    await page
-      .getByRole('heading', {
-        name: '合成能力 main（仅接线测试）',
-        exact: true,
-      })
-      .waitFor({ state: 'visible' });
-    expect((await evidence()).events).toContain('synthetic-main-selected');
-    await page
-      .getByRole('button', { name: '返回真实原生会话', exact: true })
-      .click();
-    await page
-      .locator('[aria-label="工作台入口"]')
-      .waitFor({ state: 'visible' });
   });
 
   it.each([
@@ -2341,7 +2280,7 @@ suite('installed native employee panels with synthetic business owner', () => {
       .getByRole('button', { name: '交付成果，5 项新增', exact: true })
       .waitFor({ state: 'visible' });
 
-    // Visit files and workflow tabs and tag their kept-alive host DOM nodes.
+    // Visit files and mark its kept-alive host DOM node.
     await open('files');
     const filesSection = body(page, 'files');
     await filesSection.waitFor({ state: 'visible' });
@@ -2365,17 +2304,11 @@ suite('installed native employee panels with synthetic business owner', () => {
     });
     expect(savedScrollTop).toBe(240);
 
-    await open('workflow');
-    const workflowSection = body(page, 'workflow');
-    await workflowSection.waitFor({ state: 'visible' });
-    await workflowSection.evaluate((node) => {
-      node.setAttribute('data-keep-alive-probe', 'workflow-s0');
-    });
     const deliverableReadsBefore = requests.filter((entry) =>
       entry.url.includes('view=deliverables'),
     ).length;
 
-    // Switch to materials tab: visited wrappers & workflow section stay mounted
+    // Switch to materials tab: the files wrapper stays mounted
     // inside [hidden] with ZERO extra deliverable fetches while hidden.
     await open('materials');
     const materialsSection = body(page, 'materials');
@@ -2388,16 +2321,6 @@ suite('installed native employee panels with synthetic business owner', () => {
     expect(
       await hiddenFiles.evaluate((node) => node.hasAttribute('hidden')),
     ).toBe(true);
-    const hiddenWorkflow = page.locator(
-      'section[data-keep-alive-probe="workflow-s0"]',
-    );
-    expect(await hiddenWorkflow.count()).toBe(1);
-    expect(
-      await hiddenWorkflow.evaluate((node) =>
-        Boolean(node.closest('[hidden]')),
-      ),
-    ).toBe(true);
-
     // Fire workbench-files-changed & Escape while files is hidden:
     // ZERO background deliverables fetches, Escape does not hijack active tab, and unread badge is NOT cleared while hidden.
     await page.evaluate(() => {

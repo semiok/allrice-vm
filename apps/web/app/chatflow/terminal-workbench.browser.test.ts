@@ -957,10 +957,43 @@ suite('official terminal browser adapter', { timeout: 30000 }, () => {
       await f.page
         .locator('[data-sidebar-terminal] textarea')
         .waitFor({ state: 'attached' });
+      await f.page.evaluate(() => {
+        const key = Object.keys(localStorage).find((name) =>
+          name.startsWith('dsh.sidebar-right.v1.'),
+        )!;
+        const saved = JSON.parse(localStorage.getItem(key)!);
+        const [surface] = Object.values(saved.bySession) as [
+          {
+            minted: number;
+            layout: {
+              activePaneId: string;
+              nodes: Record<string, { tabs: string[]; activeTabId: string }>;
+              tabs: Record<
+                string,
+                { id: string; kind: string; title: string; contentId: string }
+              >;
+            };
+          },
+        ];
+        const id = `tab${++surface.minted}`;
+        surface.layout.tabs[id] = {
+          id,
+          kind: 'workflow',
+          title: '旧工作流程',
+          contentId: 'page:workflow',
+        };
+        const pane = surface.layout.nodes[surface.layout.activePaneId]!;
+        pane.tabs.push(id);
+        pane.activeTabId = id;
+        localStorage.setItem(key, JSON.stringify(saved));
+      });
       await f.page.reload();
       await f.page
         .locator('[data-sidebar-terminal] textarea')
         .waitFor({ state: 'attached' });
+      expect(
+        await f.page.getByRole('tab', { name: /旧工作流程/ }).count(),
+      ).toBe(0);
       expect(f.state.creates).toBe(1);
       expect([...f.state.processes.keys()]).toEqual([id]);
       await f.page.getByRole('button', { name: '关闭终端标签' }).click();

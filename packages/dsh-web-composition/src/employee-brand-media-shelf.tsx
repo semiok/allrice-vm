@@ -157,7 +157,7 @@ async function requestBrandMedia(
   }
 }
 
-async function readBindingShelf(
+export async function readBrandMediaBindingShelf(
   scope: VocationalSkillScope,
   ids: readonly string[],
   signal: AbortSignal,
@@ -325,7 +325,7 @@ export function useVocationalBrandMedia({
         scope,
         'brand-media',
         signal,
-        (active) => readBindingShelf(scope, roster, active),
+        (active) => readBrandMediaBindingShelf(scope, roster, active),
         { variant },
       )
       .then(

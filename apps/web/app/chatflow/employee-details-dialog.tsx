@@ -25,16 +25,11 @@ import {
   EmployeeReferencePreview,
 } from './employee-details-modal';
 import { EmployeeMemoryEntry } from './employee-memory-entry';
-import { EmployeeSceneList } from './employee-scene-dialog';
 import {
   EmployeeSkillLayerDialog,
   useEmployeeSkillsHostView,
   type EmployeeSkillLayer,
 } from './employee-skills-host';
-import type {
-  EmployeeSceneCatalogController,
-  SceneCatalogEntry,
-} from './use-employee-scene-catalog';
 import {
   EmployeeProfileDetails,
   EmployeeProfileSkeleton,
@@ -49,12 +44,6 @@ import {
 } from './employee-profile-form';
 import { readJson } from './chatflow-utils';
 import { workbenchJson } from '../../lib/chatflow/workbench-model';
-import {
-  PersonalSceneFilePanel,
-  type PersonalSceneFileWriteStore,
-} from './personal-scene-files';
-import { PersonalSceneReadPanel } from './personal-scene-reads';
-
 export { EmployeeReferencePreview } from './employee-details-modal';
 
 function authenticationFailed(cause: unknown) {
@@ -76,10 +65,6 @@ interface EmployeeDetailsDialogProps {
 
   onArchive?: (profile: EmployeeDetailsProfile) => void;
   organizationView?: { organizationId: string; userId: string };
-  sceneCatalog?: EmployeeSceneCatalogController;
-  reuseSceneSnapshot?: boolean;
-  onOpenScene?: (entry: SceneCatalogEntry) => void;
-  onCreateScene?: () => void;
   capabilitiesContent?: ReactNode;
   capabilitiesLayer?: EmployeeSkillLayer | null;
   capabilitiesOwner?: boolean;
@@ -89,9 +74,6 @@ interface EmployeeDetailsDialogProps {
 }
 
 export function EmployeeDetailsDialog(props: EmployeeDetailsDialogProps) {
-  // This dialog component stays mounted when closed. Private writes survive
-  // reader/edit/reference navigation; every entry is scoped by its real viewer.
-  const fileWrites = useRef<PersonalSceneFileWriteStore>(new Map());
   if (!props.open) return null;
   // A different viewer/workspace/instance must never render the previous read,
   // even for the frame before an effect or an aborted request settles.
@@ -104,16 +86,11 @@ export function EmployeeDetailsDialog(props: EmployeeDetailsDialogProps) {
         props.headers['x-allrice-expected-session-id'],
       ])}
       {...props}
-      fileWrites={fileWrites.current}
     />
   );
 }
 
-function EmployeeDetailsReader(
-  props: EmployeeDetailsDialogProps & {
-    fileWrites: PersonalSceneFileWriteStore;
-  },
-) {
+function EmployeeDetailsReader(props: EmployeeDetailsDialogProps) {
   const queryScope = useOptionalWorkbenchQueryScope();
   const evictDetails = useCallback(() => {
     if (queryScope && !queryScope.signal.aborted)
@@ -126,7 +103,6 @@ function EmployeeDetailsReader(
         attempt: number;
         data?: EmployeeDetails;
         historicalCustom?: { name: string };
-        sceneReadDone?: boolean;
         error?: string;
       }
     | undefined
@@ -135,7 +111,6 @@ function EmployeeDetailsReader(
       props.organizationView ||
       props.scopeDenied ||
       !props.instanceId ||
-      (!props.personaOnly && props.sceneCatalog) ||
       !queryScope ||
       queryScope.signal.aborted
     )
@@ -160,32 +135,10 @@ function EmployeeDetailsReader(
   const editRead = useRef<AbortController | null>(null);
   const editWrite = useRef<AbortController | null>(null);
   const writeRequest = useRef<{ payload: string; id: string } | null>(null);
-  const sceneCatalog =
-    props.personaOnly || props.organizationView || !props.instanceId
-      ? undefined
-      : props.sceneCatalog;
-  const latestSceneCatalog = useRef(sceneCatalog);
-  latestSceneCatalog.current = sceneCatalog;
-  const sceneReady =
-    props.reuseSceneSnapshot ||
-    (result?.attempt === attempt && result.sceneReadDone);
-  const data = sceneCatalog
-    ? sceneReady &&
-      sceneCatalog.details?.profile.instanceId === props.instanceId
-      ? sceneCatalog.details
-      : undefined
-    : result?.attempt === attempt
-      ? result.data
-      : undefined;
-  const error = sceneCatalog
-    ? sceneReady && !data && sceneCatalog.error
-      ? '无法读取这位 AI 员工的当前详情，请重新打开或联系管理员核对配发。'
-      : undefined
-    : result?.attempt === attempt
-      ? result.error
-      : undefined;
+  const data = result?.attempt === attempt ? result.data : undefined;
   const historicalCustom =
     result?.attempt === attempt ? result.historicalCustom : undefined;
+  const error = result?.attempt === attempt ? result.error : undefined;
   const readDetails = useCallback(
     (url: string, signal: AbortSignal) =>
       workbenchJson(url, props.headers, { signal }).catch((cause: unknown) => {
@@ -203,8 +156,7 @@ function EmployeeDetailsReader(
     [],
   );
   useEffect(() => {
-    if (props.organizationView || latestSceneCatalog.current || !queryScope)
-      return;
+    if (props.organizationView || !queryScope) return;
     const clearDenied = () => {
       editRead.current?.abort();
       editWrite.current?.abort();
@@ -227,15 +179,6 @@ function EmployeeDetailsReader(
   }, [attempt, props.organizationView, queryScope]);
   useEffect(() => {
     const controller = new AbortController();
-    if (latestSceneCatalog.current) {
-      if (props.reuseSceneSnapshot) latestSceneCatalog.current.ensureLoaded();
-      else
-        void latestSceneCatalog.current.load(true).then(() => {
-          if (!controller.signal.aborted)
-            setResult({ attempt, sceneReadDone: true });
-        });
-      return () => controller.abort();
-    }
     if (!props.instanceId) {
       setResult({ attempt, error: '这位 AI 员工暂不可用，请关闭后重新选择。' });
       return () => controller.abort();
@@ -369,65 +312,15 @@ function EmployeeDetailsReader(
     props.workspaceId,
     readDetails,
     props.organizationView,
-    sceneCatalog?.key,
-    props.reuseSceneSnapshot,
     attempt,
     queryScope,
-  ]);
-  // Preserve the existing owner/history reader when current content is gone.
-  // This is not a fallback catalog and never restores maintenance authority.
-  useEffect(() => {
-    if (
-      !sceneCatalog?.error ||
-      sceneCatalog.instanceReadDenied ||
-      data ||
-      !props.instanceId ||
-      result?.error
-    )
-      return;
-    const controller = new AbortController();
-    void readDetails(
-      `/api/v1/employee-instances/${encodeURIComponent(props.instanceId)}?workspaceId=${encodeURIComponent(props.workspaceId)}`,
-      controller.signal,
-    )
-      .then((value) => {
-        const instance = EmployeeInstanceSchema.parse(
-          value && typeof value === 'object' && 'instance' in value
-            ? value.instance
-            : undefined,
-        );
-        if (
-          instance.id !== props.instanceId ||
-          instance.workspaceId !== props.workspaceId
-        )
-          throw Error('History instance target changed');
-        if (!controller.signal.aborted && instance.kind === 'custom')
-          setResult((previous) => ({
-            ...previous,
-            attempt,
-            historicalCustom: { name: instance.profile.name ?? 'AI 员工' },
-          }));
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [
-    sceneCatalog?.error,
-    sceneCatalog?.instanceReadDenied,
-    sceneCatalog?.key,
-    data,
-    props.instanceId,
-    props.workspaceId,
-    readDetails,
-    attempt,
-    result?.error,
   ]);
   const refresh = () => {
     editRead.current?.abort();
     setEditor(null);
     setPrepareError('');
     setReference(null);
-    if (latestSceneCatalog.current) void latestSceneCatalog.current.load(true);
-    else setAttempt((value) => value + 1);
+    setAttempt((value) => value + 1);
   };
   const instanceUrl = props.instanceId
     ? `/api/v1/employee-instances/${encodeURIComponent(props.instanceId)}`
@@ -488,11 +381,9 @@ function EmployeeDetailsReader(
         if ([401, 403, 404].includes(responseStatus)) {
           if (queryScope && !queryScope.signal.aborted)
             void queryScope.evict('employee-details').catch(() => {});
-          latestSceneCatalog.current?.denyAccess(responseStatus);
           setResult({
             attempt,
             error: message,
-            ...(sceneCatalog ? { sceneReadDone: true } : {}),
           });
         }
       }
@@ -578,7 +469,6 @@ function EmployeeDetailsReader(
       confirmed = 'recorded';
       if (queryScope && !queryScope.signal.aborted) {
         void queryScope.evict('employee-details').catch(() => {});
-        void queryScope.evict('scene-catalog').catch(() => {});
       }
       if (!controller.signal.aborted) {
         props.onProfileUpdated?.(instance);
@@ -593,11 +483,9 @@ function EmployeeDetailsReader(
           if (queryScope && !queryScope.signal.aborted)
             void queryScope.evict('employee-details').catch(() => {});
           setEditor({ loading: false, error: message });
-          latestSceneCatalog.current?.denyAccess(responseStatus);
           setResult({
             attempt,
             error: message,
-            ...(sceneCatalog ? { sceneReadDone: true } : {}),
           });
         } else setEditor({ loading: false, instance: current, error: message });
       }
@@ -620,16 +508,6 @@ function EmployeeDetailsReader(
       );
     }
   }
-  const workflowReadContent =
-    !props.personaOnly && !props.organizationView && props.instanceId ? (
-      <PersonalSceneReadPanel
-        scopeId={props.scopeId}
-        instanceId={props.instanceId}
-        workspaceId={props.workspaceId}
-        headers={props.headers}
-        onAuthenticationRequired={props.onAuthenticationRequired}
-      />
-    ) : null;
   const capabilitiesLayer = props.capabilitiesOwner
     ? skills?.layer
     : props.capabilitiesLayer;
@@ -694,7 +572,6 @@ function EmployeeDetailsReader(
           ) : error ? (
             <>
               <EmployeeDetailsRetry description={error} onRetry={refresh} />
-              {historicalCustom && workflowReadContent}
             </>
           ) : !data ? (
             <EmployeeProfileSkeleton />
@@ -729,20 +606,7 @@ function EmployeeDetailsReader(
                 }
                 view={props.organizationView ? 'shared' : 'personal'}
                 sceneContent={
-                  props.personaOnly
-                    ? null
-                    : (props.capabilitiesContent ??
-                      (sceneCatalog &&
-                      props.onOpenScene &&
-                      props.onCreateScene ? (
-                        <EmployeeSceneList
-                          controller={sceneCatalog}
-                          employeeName={data.profile.name}
-                          embedded
-                          onChoose={props.onOpenScene}
-                          onCreate={props.onCreateScene}
-                        />
-                      ) : undefined))
+                  props.personaOnly ? null : props.capabilitiesContent
                 }
                 memoryEntry={
                   data.profile.canManageMemory === true &&
@@ -759,20 +623,6 @@ function EmployeeDetailsReader(
                       signal={queryScope?.signal}
                       onAccessLost={evictDetails}
                       onAuthenticationRequired={props.onAuthenticationRequired}
-                    />
-                  )
-                }
-                workflowReadContent={workflowReadContent}
-                workflowContent={
-                  !props.personaOnly &&
-                  !props.organizationView &&
-                  props.instanceId && (
-                    <PersonalSceneFilePanel
-                      scopeId={props.scopeId}
-                      instanceId={props.instanceId}
-                      workspaceId={props.workspaceId}
-                      headers={props.headers}
-                      writes={props.fileWrites}
                     />
                   )
                 }

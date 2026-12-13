@@ -79,15 +79,12 @@ export * from './platform-employee-history.ts';
 export * from './content-maintenance.ts';
 export * from './employees/employee-content.ts';
 export * from './employees/employee-scene-skills.ts';
-export * from './employees/d-entry-workflow-skills.ts';
-export { setPersonalSceneActivation } from './employees/personal-scene-activation.ts';
 export * from './employees/personal-scene-files.ts';
 export { parseWorkflowSkillSections } from './employees/workflow-skill.ts';
 export { canUsePersonalEmployeeScenes } from './employees/employee-instance-policy.ts';
 export * from './employees/personal-scene-reads.ts';
 export {
   listPersonalSceneSkills,
-  getPersonalScenePanelDetail,
   getPersonalSceneSkill,
   getPersonalSceneSkillResource,
   savePersonalSceneSkill,

@@ -18,7 +18,6 @@ import {
 import moduleUi from './workbench-modules.module.css';
 import { GUIDE_KIND, pageAddress } from './dsh-upstream/dock/contract/seed';
 import { dockLabels, useNativeDock } from './use-native-dock';
-import { useCapabilityEscape } from './use-capability-escape';
 import { WorkspaceFileTree } from './workspace-file-tree';
 import {
   WorkspaceFilePreview,
@@ -142,7 +141,6 @@ type Props = {
     id?: string;
     title?: string;
   };
-  workflowAvailable?: boolean;
   renderModule?: (
     kind: WorkbenchModule,
     active: boolean,
@@ -227,10 +225,6 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
   function close() {
     props.onClose();
   }
-  const capabilityKeyboard = activeTab?.kind === 'workflow';
-  // Native DOM ownership excludes a confirmation portal. Inline pages consume
-  // their own back action before this surrounding capability pane can close.
-  useCapabilityEscape(panel, props.open && capabilityKeyboard, close);
   terminalClose.current = (id) => {
     const tab = dock.surface.layout.tabs[id];
     if (terminalIdentity && tab?.kind === 'terminal')
@@ -260,7 +254,7 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
     activeModule.current?.(
       !props.open || !activeTab
         ? null
-        : ['files', 'materials', 'workflow'].includes(activeTab.kind)
+        : ['files', 'materials'].includes(activeTab.kind)
           ? (activeTab.kind as WorkbenchModule)
           : ['scheduleTask', 'sessionSchedules'].includes(activeTab.kind)
             ? 'schedule'
@@ -299,7 +293,7 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
         pane?.kind === 'pane' && pane.activeTabId
           ? dock.surface.layout.tabs[pane.activeTabId]
           : null;
-      if (tab && ['files', 'materials', 'workflow'].includes(tab.kind))
+      if (tab && ['files', 'materials'].includes(tab.kind))
         props.onModuleViewed?.(tab.kind as WorkbenchModule);
     }
   }, [props.open, props.desktop, dock.surface.layout, props.onModuleViewed]);
@@ -308,7 +302,6 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
     if (
       (!props.desktop &&
         request?.kind !== 'materials' &&
-        request?.kind !== 'workflow' &&
         !(
           request?.kind === 'reference' && request.id?.startsWith('citation:')
         ) &&
@@ -482,11 +475,9 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
               ? '工作台'
               : activeTab?.kind === 'nativeSubagent'
                 ? '子智能体'
-                : activeTab?.kind === 'workflow'
-                  ? '能力'
-                  : props.taskRequest
-                    ? '任务与交付成果'
-                    : '交付成果'
+                : props.taskRequest
+                  ? '任务与交付成果'
+                  : '交付成果'
         }
         aria-modal={fullscreen ? true : undefined}
         data-fullscreen={fullscreen || undefined}
@@ -511,7 +502,6 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
             // Portal events bubble through React; the foreground native Modal
             // owns Escape and handles it at the document bubble listener.
             if (isBehindModal(event.currentTarget)) return;
-            if (capabilityKeyboard) return;
             event.stopPropagation();
             close();
           }
@@ -588,7 +578,7 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
                       tab.kind === 'nativeSubagent' || undefined
                     }
                   >
-                    {['files', 'materials', 'workflow'].includes(tab.kind) ? (
+                    {['files', 'materials'].includes(tab.kind) ? (
                       <span className={moduleUi[tab.kind]}>
                         <WorkbenchIcon
                           kind={tab.kind as WorkbenchModule}
@@ -707,7 +697,6 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
               )
             ) : props.desktop && tab.kind === GUIDE_KIND ? (
               <WorkbenchStart
-                workflow={!!props.workflowAvailable}
                 terminal={
                   terminalIdentity ? (
                     <TerminalGuide
@@ -745,7 +734,7 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
                   );
                 }}
               />
-            ) : ['files', 'materials', 'workflow'].includes(tab.kind) ? (
+            ) : ['files', 'materials'].includes(tab.kind) ? (
               props.renderModule?.(
                 tab.kind as WorkbenchModule,
                 props.open &&

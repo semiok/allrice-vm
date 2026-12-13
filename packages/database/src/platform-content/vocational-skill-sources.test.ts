@@ -57,7 +57,7 @@ it('opens every published vocational package with the actual rc.2 personal Skill
   const brand = skills.find(({ name }) => name === 'brand-topic');
   expect(brand).toMatchObject({
     title: '品牌选题',
-    category: '工作流程',
+    category: '市场营销',
     tier: 'market',
     resources: [
       { path: 'references/brand-brief.md' },

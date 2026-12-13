@@ -219,12 +219,12 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
     .getByRole('heading', { name: '你好，我是产品策划', exact: true })
     .waitFor();
   await guide
-    .getByText('可以直接写下任务，或先了解工作台的入口。', { exact: true })
+    .getByText('看一个接近手头工作的例子，或直接写下任务。', { exact: true })
     .waitFor();
   expect(await page.locator('[data-allrice-hero-name]').count()).toBe(0);
   expect(
     await guide.locator('[data-guide-pages]').getAttribute('data-guide-pages'),
-  ).toBe('1');
+  ).toBe('2');
 
   const lineEndKey = process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End';
   await editor.fill('前文后文');
@@ -794,17 +794,19 @@ export async function captureNewSessionGuide(
     const detailPage = variant === 'team' ? 'apps' : variant;
     await guide.locator(`[data-guide-detail="${detailPage}"]`).waitFor();
     expect(await guide.locator('img').count()).toBe(0);
-    expect(
-      await guide
-        .locator('svg[data-guide-illustration]')
-        .evaluateAll((nodes) =>
-          nodes.map((node) => node.getAttribute('data-guide-illustration')),
-        ),
-    ).toEqual(
-      variant === 'guide'
-        ? ['files', 'materials', 'skills', 'schedules']
-        : [variant === 'apps' ? 'brand' : 'team'],
-    );
+    await expect
+      .poll(() =>
+        guide
+          .locator('svg[data-guide-illustration]')
+          .evaluateAll((nodes) =>
+            nodes.map((node) => node.getAttribute('data-guide-illustration')),
+          ),
+      )
+      .toEqual(
+        variant === 'guide'
+          ? ['files', 'materials', 'skills', 'schedules']
+          : [variant === 'apps' ? 'brand' : 'team', 'subagent'],
+      );
   }
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;
   const parent = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;

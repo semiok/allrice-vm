@@ -1335,7 +1335,7 @@ suite('native subagent directory and employee sidebar', () => {
     return detail;
   }
 
-  const childScene = '?workbench&icons&no-workflow';
+  const childScene = '?workbench&icons';
   async function selectWorkbench(page: Page, id = 'fork-a') {
     const trigger = page.locator('button[aria-haspopup="tree"]');
     if ((await trigger.getAttribute('aria-expanded')) !== 'true')
