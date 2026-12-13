@@ -4048,6 +4048,7 @@ export async function installAccountEmployeeTools(
     prepareTeamModelRequest,
     prepareSkillHistory: skillLoads.prepareHistory,
     observeSkillLoadContext: skillLoads.observeContext,
+    recordSkillResource: skillLoads.recordSkillResource,
     hasManagedWebSearch: registry.hasManagedWebSearch,
     hasScienceProxy: registry.hasScienceProxy,
   };

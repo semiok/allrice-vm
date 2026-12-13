@@ -128,6 +128,20 @@ export function installSkillLoadGuard(
     { global: true },
   );
   return {
+    recordSkillResource(
+      session: Agent['session'],
+      callId: string,
+      source: { name: string; revision: string },
+      content: unknown,
+    ) {
+      appendHistory?.(session, {
+        version: 1,
+        phase: 'resource',
+        callId,
+        ...source,
+        digest: digest(content),
+      });
+    },
     observeContext(request: GenerateOptions, signal?: AbortSignal) {
       if (signal && request.sessionId && !request.purpose)
         requests.set(signal, request);

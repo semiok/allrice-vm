@@ -828,7 +828,7 @@ export async function setupNativeWebFixture(
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
              brandMedia = createAccountGuestBrandMedia(ctx, config, lifetime.signal, () => brandOrigin, z);
            }
-           const { admitMemoryTools, prepareTeamModelRequest, prepareSkillHistory, observeSkillLoadContext } = await installAccountEmployeeTools(ctx, {
+           const { admitMemoryTools, prepareTeamModelRequest, prepareSkillHistory, observeSkillLoadContext, recordSkillResource } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
              brandMedia, joinContextSections, antCollab, subagents,
              readToolTurn: id => readToolTurn?.(id) ?? 'other',
@@ -864,7 +864,7 @@ export async function setupNativeWebFixture(
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
            ctx.provide('allriceAccountGuestReady', {
-             admitMemoryTools, prepareSkillHistory, observeSkillLoadContext, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
+             admitMemoryTools, prepareSkillHistory, observeSkillLoadContext, recordSkillResource, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
                async prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent) {
                  return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent)) ?? { request };
                },
