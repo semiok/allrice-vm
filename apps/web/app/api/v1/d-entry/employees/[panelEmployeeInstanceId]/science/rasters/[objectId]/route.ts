@@ -1,0 +1,5 @@
+import { scienceReviewBoardHandlers } from '../../../../../../../../../lib/d-entry/science-review-board-http';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+export const GET = scienceReviewBoardHandlers.previewRaster;

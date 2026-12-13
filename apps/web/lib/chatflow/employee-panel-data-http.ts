@@ -502,14 +502,28 @@ export function createEmployeePanelsHttpClient(
       input: { workspaceId: string; coordinate: string; occurrence?: string },
       signal: AbortSignal,
     ) {
+      const query = {
+        coordinate: z.hash('sha256').parse(input.coordinate),
+        occurrence:
+          input.occurrence && z.hash('sha256').parse(input.occurrence),
+      };
+      try {
+        return NativeDeliveryResolutionSchema.parse(
+          await call('/deliverables/native', signal, input, { query }),
+        );
+      } catch (error) {
+        const { status, accessLoss } = panelFailure(error);
+        if (
+          !query.occurrence ||
+          status !== 404 ||
+          (accessLoss && accessLoss !== 'item')
+        )
+          throw error;
+      }
       return NativeDeliveryResolutionSchema.parse(
         await call('/deliverables/native', signal, input, {
-          query: {
-            coordinate: z.hash('sha256').parse(input.coordinate),
-            ...(input.occurrence === undefined
-              ? {}
-              : { occurrence: z.hash('sha256').parse(input.occurrence) }),
-          },
+          query,
+          method: 'POST',
         }),
       );
     },

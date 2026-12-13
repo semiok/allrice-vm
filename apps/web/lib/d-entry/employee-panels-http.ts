@@ -14,6 +14,9 @@ import {
 import {
   DataAccessError,
   resolveDEntryNativeDelivery,
+  restoreScienceWarningDelivery,
+  ScienceCitationGateError,
+  ScienceReviewBoardError,
   quotableWorkbenchFileIds,
   readWorkbenchDeliverableIds,
   ReferenceRuntimeError,
@@ -237,6 +240,52 @@ export function createEmployeePanelsHandlers(
       },
       bindRequestContext,
     );
+  const nativeDelivery = (restore: boolean) =>
+    route(restore, async (scope, _params, request) => {
+      const query = new URL(request.url).searchParams;
+      if (
+        query.getAll('coordinate').length !== 1 ||
+        query.getAll('occurrence').length > 1
+      )
+        throw new DataAccessError('not_found');
+      const coordinate = query.get('coordinate')!;
+      const occurrence = query.get('occurrence') ?? undefined;
+      if (restore) {
+        if (!occurrence || !scope.selection.threadId)
+          throw new DataAccessError('not_found');
+        await scope.requireDeliverables(request.signal);
+        try {
+          await restoreScienceWarningDelivery(
+            scope.context,
+            scope.selection,
+            coordinate,
+            occurrence,
+            undefined,
+            request.signal,
+          );
+        } catch (error) {
+          if (
+            error instanceof ScienceCitationGateError ||
+            error instanceof ScienceReviewBoardError
+          )
+            throw new DataAccessError('not_found');
+          throw error;
+        }
+      }
+      const delivery = await resolveDEntryNativeDelivery(
+        scope.context,
+        scope.selection,
+        coordinate,
+        occurrence,
+      );
+      const resource = await scope.deliverables.download(
+        scope.context,
+        { objectId: delivery.objectId },
+        request.signal,
+      );
+      await resource.reauthorize(request.signal);
+      return delivery;
+    });
   return {
     queryMaterials: route(
       false,
@@ -349,27 +398,8 @@ export function createEmployeePanelsHandlers(
         throw new DataAccessError('authorization_denied');
       return scope.materials.changeSource(scope.context, value, request.signal);
     }),
-    resolveNativeDelivery: route(false, async (scope, _params, request) => {
-      const query = new URL(request.url).searchParams;
-      if (
-        query.getAll('coordinate').length !== 1 ||
-        query.getAll('occurrence').length > 1
-      )
-        throw new DataAccessError('not_found');
-      const delivery = await resolveDEntryNativeDelivery(
-        scope.context,
-        scope.selection,
-        query.get('coordinate')!,
-        query.get('occurrence') ?? undefined,
-      );
-      const resource = await scope.deliverables.download(
-        scope.context,
-        { objectId: delivery.objectId },
-        request.signal,
-      );
-      await resource.reauthorize(request.signal);
-      return delivery;
-    }),
+    resolveNativeDelivery: nativeDelivery(false),
+    restoreNativeDelivery: nativeDelivery(true),
     listDeliverables: route(false, async (scope, _params, request) => {
       const params = new URL(request.url).searchParams;
       if (params.get('projection') === 'unread') {

@@ -60,18 +60,30 @@ function makeFile(
   };
 }
 
+const png = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aH2QAAAAASUVORK5CYII=',
+  'base64',
+);
+
+const researchReport = () =>
+  makeFile(
+    '/work/manifest.json',
+    Buffer.from(JSON.stringify({ type: 'research-report-delivery' })),
+    'json',
+  );
+
 describe('delivery-science-gate', () => {
   it('extracts the same DOI from a first-edition source note or the two-file revision, never a bare PNG', async () => {
     const signal = new AbortController().signal;
-    const figure = makeFile(
-      '/work/figure.png',
-      Buffer.from('89504e470d0a1a0a', 'hex'),
-      'png',
-    );
+    const figure = makeFile('/work/figure.png', png, 'png');
     const doi = '10.1038/s41586-020-2649-2';
     expect(
-      (await extractScienceDeliveryArtifacts([figure], signal)).citations,
-    ).toEqual([]);
+      await extractScienceDeliveryArtifacts([figure], signal),
+    ).toMatchObject({
+      citations: [],
+      visualFiles: [],
+      manifestType: undefined,
+    });
     for (const note of [
       makeFile(
         '/work/sources.md',
@@ -82,6 +94,7 @@ describe('delivery-science-gate', () => {
         '/work/manifest.json',
         Buffer.from(
           JSON.stringify({
+            type: 'research-figure-bundle',
             seriesId: randomUUID(),
             parentVersionId: randomUUID(),
             replacesFeedbackIds: [randomUUID()],
@@ -96,7 +109,117 @@ describe('delivery-science-gate', () => {
         signal,
       );
       expect(result.citations.map((c) => c.doi)).toEqual([doi]);
+      expect(result.visualFiles).toEqual(
+        note.format === 'json'
+          ? [
+              {
+                objectId: figure.object.id,
+                checksum: figure.object.checksum,
+                manifestType: 'research-figure-bundle',
+              },
+            ]
+          : [],
+      );
     }
+  });
+
+  it('requires object-level evidence for images and accepts only validated curve data', async () => {
+    const signal = new AbortController().signal;
+    const image = makeFile('/work/science.png', png, 'png');
+    const ordinary = makeFile(
+      '/work/ordinary.png',
+      Buffer.from('broken or misnamed image'),
+      'png',
+    );
+    const curve = makeFile(
+      '/work/curve.json',
+      Buffer.from(
+        JSON.stringify({
+          manifestType: 'research-figure-bundle',
+          preview: {
+            panelId: 'main',
+            figure: {
+              curves: [
+                {
+                  id: 'curve',
+                  label: 'Observed',
+                  points: [
+                    { x: 1, y: 2 },
+                    { x: 2, y: 4 },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      ),
+      'json',
+    );
+    const manifest = makeFile(
+      '/work/manifest.json',
+      Buffer.from(
+        JSON.stringify({
+          type: 'research-figure-bundle',
+          files: [
+            { path: 'science.png', checksum: image.object.checksum },
+            { path: 'ordinary.png', checksum: image.object.checksum },
+          ],
+        }),
+      ),
+      'json',
+    );
+    const extracted = await extractScienceDeliveryArtifacts(
+      [manifest, ordinary, image, curve],
+      signal,
+    );
+    expect(extracted.visualFiles.map(({ objectId }) => objectId)).toEqual([
+      curve.object.id,
+      image.object.id,
+    ]);
+    expect(
+      extracted.visualFiles[0]?.preview?.figure?.curves[0]?.points,
+    ).toHaveLength(2);
+    const references = makeFile(
+      '/work/references.json',
+      Buffer.from(
+        JSON.stringify({
+          references: [
+            { title: 'Research source', doi: '10.1038/s41586-020-2649-2' },
+          ],
+        }),
+      ),
+      'json',
+    );
+    const otherImage = makeFile('/work/companion.png', png, 'png');
+    expect(
+      await extractScienceDeliveryArtifacts(
+        [image, otherImage, references],
+        signal,
+      ),
+    ).toMatchObject({
+      manifestType: 'research-report-delivery',
+      visualFiles: [{ objectId: image.object.id }],
+    });
+    expect(
+      (await extractScienceDeliveryArtifacts([ordinary, references], signal))
+        .visualFiles,
+    ).toEqual([]);
+    const empty = makeFile(
+      '/work/empty.json',
+      Buffer.from(
+        JSON.stringify({
+          type: 'research-figure-bundle',
+          preview: { panelId: 'main', figure: { curves: [] } },
+        }),
+      ),
+      'json',
+    );
+    expect(
+      await extractScienceDeliveryArtifacts([empty], signal),
+    ).toMatchObject({
+      manifestType: undefined,
+      visualFiles: [],
+    });
   });
 
   it('parses BibTeX citations cleanly including nested braces and multiple entries', () => {
@@ -290,10 +413,27 @@ describe('delivery-science-gate', () => {
         revision: 1,
       }),
     });
+    const ordinaryResult = await enabledEvaluator({
+      candidate,
+      scope,
+      sql: fakeSql,
+      signal: new AbortController().signal,
+      files: [
+        makeFile(
+          '/work/ordinary.md',
+          Buffer.from('DOI:10.1038/s41586-020-2649-2'),
+          'markdown',
+        ),
+        makeFile('/work/ordinary.zip', Buffer.from('bad archive'), 'zip'),
+      ],
+    });
+    expect(ordinaryResult).toBeNull();
+    expect(verifierSpy).not.toHaveBeenCalled();
     const enabledResult = await enabledEvaluator({
       candidate,
       scope,
       files: [
+        researchReport(),
         makeFile(
           '/work/report.md',
           Buffer.from('doi:10.1038/s41586-020-2649-2\ndoi:10.1063/5.0005082'),
@@ -427,6 +567,7 @@ describe('delivery-science-gate', () => {
         employeeRelease: randomUUID(),
       },
       files: [
+        researchReport(),
         makeFile(
           '/work/corrupt-bundle.zip',
           Buffer.from('not-a-valid-zip-header'),
@@ -437,16 +578,21 @@ describe('delivery-science-gate', () => {
       signal: new AbortController().signal,
     });
     expect(corruptResult?.verdict).toBe('warn');
-    expect(corruptResult?.citationSummary.warnCount).toBe(1);
-    expect(corruptResult?.citationSummary.warningIds[0]).toMatch(
-      /^warn:archive:/,
-    );
+    expect(corruptResult?.citationSummary).toMatchObject({
+      verifiedCount: 0,
+      totalCitations: 0,
+      warnCount: 0,
+      warningIds: [],
+      entries: [],
+      archiveWarnings: [
+        { path: '/work/corrupt-bundle.zip', code: expect.any(String) },
+      ],
+    });
     expect(() =>
       ScienceGateEvaluationSchema.parse(corruptResult),
     ).not.toThrow();
 
-    // Regression [P1-2]: 200 valid DOIs + corrupt ZIP archive MUST stay <= 200 entries,
-    // preserve the archive warningId, maintain exact count invariants, and pass Zod schema!
+    // A full citation batch keeps every DOI when the archive inspection fails.
     const twoHundredDois = Array.from(
       { length: 200 },
       (_, i) =>
@@ -497,6 +643,7 @@ describe('delivery-science-gate', () => {
         employeeRelease: randomUUID(),
       },
       files: [
+        researchReport(),
         makeFile(
           '/work/report-200.md',
           Buffer.from(twoHundredDois),
@@ -514,13 +661,14 @@ describe('delivery-science-gate', () => {
     expect(fullAndCorrupt?.verdict).toBe('warn');
     expect(fullAndCorrupt?.citationSummary.entries).toHaveLength(200);
     expect(fullAndCorrupt?.citationSummary.totalCitations).toBe(200);
-    expect(fullAndCorrupt?.citationSummary.verifiedCount).toBe(199);
-    expect(fullAndCorrupt?.citationSummary.warnCount).toBe(1);
-    expect(
-      fullAndCorrupt?.citationSummary.warningIds.some((id) =>
-        id.startsWith('warn:archive:'),
-      ),
-    ).toBe(true);
+    expect(fullAndCorrupt?.citationSummary).toMatchObject({
+      verifiedCount: 200,
+      warnCount: 0,
+      warningIds: [],
+      archiveWarnings: [
+        { path: '/work/corrupt-extra.zip', code: expect.any(String) },
+      ],
+    });
     expect(() =>
       ScienceGateEvaluationSchema.parse(fullAndCorrupt),
     ).not.toThrow();
@@ -567,6 +715,7 @@ describe('delivery-science-gate', () => {
         employeeRelease: randomUUID(),
       },
       files: [
+        researchReport(),
         makeFile(
           `/work/${'nested-dir-'.repeat(14)}long-budget.md`,
           Buffer.from(

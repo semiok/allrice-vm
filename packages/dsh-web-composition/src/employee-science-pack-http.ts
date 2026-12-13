@@ -88,21 +88,13 @@ export function bindSciencePackQueryHub(
       switchIndustryPackScope(null);
       return;
     }
-    for (const [key, entry] of cachedEntries) {
-      const workspaceId = entry.value.workspaceId;
-      const employeeInstanceId = key.split(':')[4];
-      if (
-        hub.document.isDenied({
-          workspaceId,
-          employeeInstanceId,
-        })
-      ) {
+    for (const key of new Set([...cachedEntries.keys(), ...inflight.keys()])) {
+      const [, workspaceId, , , employeeInstanceId] = key.split(':');
+      if (hub.document.isDenied({ workspaceId, employeeInstanceId })) {
         cachedEntries.delete(key);
         const pending = inflight.get(key);
-        if (pending) {
-          inflight.delete(key);
-          pending.controller.abort();
-        }
+        inflight.delete(key);
+        pending?.controller.abort();
       }
     }
   });
@@ -293,7 +285,7 @@ export async function readScopedIndustryPacks(
 
   const capturedEpoch = scopeEpoch;
   const capturedWriteEpoch = writeEpoch;
-  let pending = options?.bypassCache ? undefined : inflight.get(key);
+  let pending = inflight.get(key);
   if (pending?.controller.signal.aborted) {
     inflight.delete(key);
     pending = undefined;
@@ -313,6 +305,14 @@ export async function readScopedIndustryPacks(
           headers: sciencePackHeaders(scope),
           signal: controller.signal,
         });
+        if (
+          capturedEpoch !== scopeEpoch ||
+          capturedWriteEpoch !== writeEpoch ||
+          currentScope !== key ||
+          controller.signal.aborted
+        ) {
+          throw new DOMException('Scope stale', 'AbortError');
+        }
         if (
           response.status === 401 ||
           response.status === 403 ||
@@ -341,7 +341,8 @@ export async function readScopedIndustryPacks(
         if (
           capturedEpoch !== scopeEpoch ||
           capturedWriteEpoch !== writeEpoch ||
-          currentScope !== key
+          currentScope !== key ||
+          controller.signal.aborted
         ) {
           throw new DOMException('Scope stale', 'AbortError');
         }

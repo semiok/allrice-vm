@@ -69,144 +69,41 @@ const CandidateDigestSchema = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const MAX_ANNOTATIONS_PER_VERSION = 100;
 const MAX_SERIES_ANNOTATIONS = 200;
 
-export type ScienceReviewBoardErrorCode =
-  | 'pack_not_enabled'
-  | 'bundle_not_found'
-  | 'annotation_not_found'
-  | 'checksum_mismatch'
-  | 'annotation_conflict'
-  | 'annotation_limit'
-  | 'invalid_annotation_state';
+import { ScienceReviewBoardError } from './science-review-board-error.ts';
+import {
+  ScienceBundlePreviewSchema,
+  ScienceCharacterizationPreviewSchema,
+  ScienceComputationPreviewSchema,
+  ScienceFigurePreviewSchema,
+  SciencePlotAxesSchema,
+  scienceVisualCondition,
+  type ScienceBundlePreview,
+} from './science-visual.ts';
+export {
+  ScienceBundlePreviewSchema,
+  ScienceCharacterizationPreviewSchema,
+  ScienceComputationPreviewSchema,
+  ScienceCurveSeriesSchema,
+  ScienceFigurePreviewSchema,
+  SciencePeakItemSchema,
+  SciencePlotAxesSchema,
+  SciencePointSchema,
+  hasScienceCurves,
+  isScienceRaster,
+  type ScienceBundlePreview,
+  type ScienceCharacterizationPreview,
+  type ScienceComputationPreview,
+  type ScienceCurveSeries,
+  type ScienceFigurePreview,
+  type SciencePeakItem,
+  type SciencePlotAxes,
+  type SciencePoint,
+} from './science-visual.ts';
 
-export class ScienceReviewBoardError extends Error {
-  constructor(readonly code: ScienceReviewBoardErrorCode) {
-    super(code);
-    this.name = 'ScienceReviewBoardError';
-  }
-}
-
-export const SciencePointSchema = z
-  .object({
-    x: z.number().finite(),
-    y: z.number().finite(),
-    err: z.number().finite().nonnegative().optional(),
-  })
-  .strict();
-export type SciencePoint = z.infer<typeof SciencePointSchema>;
-
-export const ScienceCurveSeriesSchema = z
-  .object({
-    id: z.string().min(1).max(80),
-    label: z.string().min(1).max(160),
-    style: z.enum(['solid', 'dashed']).optional(),
-    points: z.array(SciencePointSchema).max(600),
-  })
-  .strict();
-export type ScienceCurveSeries = z.infer<typeof ScienceCurveSeriesSchema>;
-
-export const SciencePlotAxesSchema = z
-  .object({
-    xLabel: z.string().min(1).max(120),
-    yLabel: z.string().min(1).max(120),
-    xUnit: z.string().min(1).max(40).optional(),
-    yUnit: z.string().min(1).max(40).optional(),
-    xMin: z.number().finite(),
-    xMax: z.number().finite(),
-    yMin: z.number().finite(),
-    yMax: z.number().finite(),
-  })
-  .strict()
-  .refine((axes) => axes.xMax > axes.xMin && axes.yMax > axes.yMin);
-export type SciencePlotAxes = z.infer<typeof SciencePlotAxesSchema>;
-
-export const ScienceFigurePreviewSchema = z
-  .object({
-    curves: z.array(ScienceCurveSeriesSchema).max(12),
-    sourceCsv: z.string().min(1).max(255).optional(),
-    sourceCsvSha256: z.string().min(1).max(120).optional(),
-    renderScript: z.string().min(1).max(255).optional(),
-    dpi: z.number().int().positive().max(2400).optional(),
-    numericCheck: z
-      .object({
-        status: z.enum(['pass', 'fail', 'pending']),
-        summary: z.string().min(1).max(300),
-      })
-      .strict()
-      .optional(),
-  })
-  .strict();
-export type ScienceFigurePreview = z.infer<typeof ScienceFigurePreviewSchema>;
-
-export const ScienceComputationPreviewSchema = z
-  .object({
-    solver: z.string().min(1).max(160),
-    envVersion: z.string().min(1).max(160),
-    pseudopotential: z.string().min(1).max(255).optional(),
-    pseudopotentialSha256: z.string().min(1).max(120).optional(),
-    memoryTierMiB: z.number().int().positive().max(65536).optional(),
-    runScope: z.string().min(1).max(160).optional(),
-    converged: z.boolean(),
-    stopReason: z.string().min(1).max(240).optional(),
-    deltaSummary: z.string().min(1).max(240).optional(),
-    thresholdY: z.number().finite().optional(),
-    thresholdLabel: z.string().min(1).max(120).optional(),
-    inputScriptName: z.string().min(1).max(160).optional(),
-    inputScriptPreview: z.string().max(8000).optional(),
-    series: z.array(ScienceCurveSeriesSchema).max(12),
-  })
-  .strict();
-export type ScienceComputationPreview = z.infer<
-  typeof ScienceComputationPreviewSchema
->;
-
-export const SciencePeakItemSchema = z
-  .object({
-    id: z.string().min(1).max(80),
-    label: z.string().min(1).max(120),
-    position: z.number().finite(),
-    intensity: z.number().finite().optional(),
-    fwhm: z.number().finite().nonnegative().optional(),
-    phase: z.string().min(1).max(120).optional(),
-  })
-  .strict();
-export type SciencePeakItem = z.infer<typeof SciencePeakItemSchema>;
-
-export const ScienceCharacterizationPreviewSchema = z
-  .object({
-    instrument: z.string().min(1).max(200),
-    wavelengthOrSource: z.string().min(1).max(160).optional(),
-    calibrationVersion: z.string().min(1).max(120).optional(),
-    softwareVersion: z.string().min(1).max(200).optional(),
-    rawDataFile: z.string().min(1).max(255).optional(),
-    rawDataSha256: z.string().min(1).max(120).optional(),
-    rwp: z.number().finite().nonnegative().optional(),
-    chi2: z.number().finite().nonnegative().optional(),
-    xUnit: z.enum(['2theta_deg', 'eV', 'cm-1']),
-    raw: z.array(SciencePointSchema).max(800),
-    baseline: z.array(SciencePointSchema).max(800),
-    fit: z.array(SciencePointSchema).max(800),
-    residual: z.array(SciencePointSchema).max(800),
-    peaks: z.array(SciencePeakItemSchema).max(60),
-  })
-  .strict();
-export type ScienceCharacterizationPreview = z.infer<
-  typeof ScienceCharacterizationPreviewSchema
->;
-
-export const ScienceBundlePreviewSchema = z
-  .object({
-    panelId: z.string().min(1).max(120),
-    axes: SciencePlotAxesSchema.optional(),
-    rasterObjectId: UuidSchema.optional(),
-    rasterMediaType: z
-      .enum(['image/png', 'image/jpeg', 'image/webp'])
-      .optional(),
-    figure: ScienceFigurePreviewSchema.optional(),
-    computation: ScienceComputationPreviewSchema.optional(),
-    characterization: ScienceCharacterizationPreviewSchema.optional(),
-  })
-  .strict();
-export type ScienceBundlePreview = z.infer<typeof ScienceBundlePreviewSchema>;
+export {
+  ScienceReviewBoardError,
+  type ScienceReviewBoardErrorCode,
+} from './science-review-board-error.ts';
 
 export const ScienceCitationItemSchema = z
   .object({
@@ -234,6 +131,7 @@ export const ScienceCitationSummaryViewSchema = z
     blocked: z.number().int().nonnegative(),
     warningIds: z.array(z.string().min(1).max(120)).max(50).optional(),
     items: z.array(ScienceCitationItemSchema).max(100),
+    archiveWarningCount: z.number().int().nonnegative().optional(),
   })
   .strict();
 export type ScienceCitationSummaryView = z.infer<
@@ -703,12 +601,11 @@ function resolveManifestType(
   receiptManifestType: string | null | undefined,
   provenance: unknown,
 ): ScienceManifestType | null {
-  const receiptParsed =
-    ScienceManifestTypeSchema.safeParse(receiptManifestType);
-  if (receiptParsed.success) return receiptParsed.data;
   const bundle = readScienceBundleProvenance(provenance);
-  const provParsed = ScienceManifestTypeSchema.safeParse(bundle.manifestType);
-  return provParsed.success ? provParsed.data : null;
+  const parsed = ScienceManifestTypeSchema.safeParse(
+    bundle.manifestType ?? receiptManifestType,
+  );
+  return parsed.success ? parsed.data : null;
 }
 
 function resolveBundleTitle(
@@ -791,9 +688,18 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
   const warningIds =
     ScienceCitationSummaryViewSchema.shape.warningIds.safeParse(obj.warningIds);
   const items: ScienceCitationItem[] = [];
+  let legacyArchiveWarnings = 0;
   for (const entry of rawItems) {
-    if (items.length >= 100) break;
     if (!isRecord(entry)) continue;
+    if (
+      typeof entry.id === 'string' &&
+      entry.id.startsWith('warn:archive:') &&
+      typeof entry.doi === 'string' &&
+      entry.doi.startsWith('archive:')
+    ) {
+      legacyArchiveWarnings += 1;
+      continue;
+    }
     const rawDoi = typeof entry.doi === 'string' ? entry.doi.trim() : '';
     if (!rawDoi) continue;
     const verdictRaw = entry.verdict ?? entry.status;
@@ -855,9 +761,11 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
   const verifiedCount =
     count(obj.verifiedCount, obj.verified) ??
     items.filter((item) => item.verdict === 'verified').length;
+  const historicalWarnCount = count(obj.warnCount, obj.warn);
   const warnCount =
-    count(obj.warnCount, obj.warn) ??
-    items.filter((item) => item.verdict === 'warn_unverified').length;
+    historicalWarnCount === undefined
+      ? items.filter((item) => item.verdict === 'warn_unverified').length
+      : Math.max(0, historicalWarnCount - legacyArchiveWarnings);
   const blockedCount =
     count(obj.blockedCount, obj.blocked) ??
     items.filter(
@@ -865,11 +773,16 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
         item.verdict === 'blocked_retracted' ||
         item.verdict === 'blocked_fabricated',
     ).length;
+  const historicalTotal = count(obj.totalCitations, obj.total);
   const totalCount = Math.max(
     items.length,
-    count(obj.totalCitations, obj.total) ??
-      verifiedCount + warnCount + blockedCount,
+    historicalTotal === undefined
+      ? verifiedCount + warnCount + blockedCount
+      : historicalTotal - legacyArchiveWarnings,
   );
+  const archiveWarningCount =
+    legacyArchiveWarnings +
+    (Array.isArray(obj.archiveWarnings) ? obj.archiveWarnings.length : 0);
 
   return ScienceCitationSummaryViewSchema.parse({
     total: totalCount,
@@ -879,20 +792,21 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
     ...(warningIds.success && warningIds.data?.length
       ? { warningIds: warningIds.data }
       : {}),
-    items,
+    items: [
+      ...items.filter(({ verdict }) => verdict !== 'verified'),
+      ...items.filter(({ verdict }) => verdict === 'verified'),
+    ].slice(0, 100),
+    ...(archiveWarningCount && { archiveWarningCount }),
   });
 }
 
 function parseBundlePreview(
   provenance: unknown,
-  envLock: unknown,
   objectId: string,
   mediaType: string,
 ): ScienceBundlePreview {
   const bundle = readScienceBundleProvenance(provenance);
   const rawPreview = asRecord(bundle.preview);
-  const lock = asRecord(envLock);
-
   const panelId =
     typeof rawPreview.panelId === 'string' && rawPreview.panelId.trim()
       ? rawPreview.panelId.trim().slice(0, 120)
@@ -903,10 +817,10 @@ function parseBundlePreview(
   const axesParsed = SciencePlotAxesSchema.safeParse(rawPreview.axes);
   const figureParsed = ScienceFigurePreviewSchema.safeParse(rawPreview.figure);
   const compParsed = ScienceComputationPreviewSchema.safeParse(
-    rawPreview.computation ?? lock.computation,
+    rawPreview.computation,
   );
   const charParsed = ScienceCharacterizationPreviewSchema.safeParse(
-    rawPreview.characterization ?? lock.characterization,
+    rawPreview.characterization,
   );
 
   const safeRasterMediaType =
@@ -1138,6 +1052,127 @@ async function requireReadBoardAuthority(
   );
   const [row] = await readBoardAuthorityQuery(sql, { ...scope, sessionId });
   return { ...scope, writable: assertReadBoardAuthority(row).writable };
+}
+
+const MAX_SCIENCE_RASTER_BYTES = 8_000_000;
+
+/** Qualify and verify the exact immutable board image before serving bytes. */
+export async function openScienceRasterPreview(
+  context: RequestContext,
+  input: { workspaceId: string; employeeInstanceId: string; objectId: string },
+  storage: Pick<StoragePort, 'get'>,
+  signal: AbortSignal,
+  database: Db = getDatabase(),
+) {
+  const scope = boardReadScope(
+    context,
+    input.workspaceId,
+    input.employeeInstanceId,
+  );
+  const { organizationId, workspaceId, viewerId, employeeInstanceId } = scope;
+  const objectId = UuidSchema.parse(input.objectId).toLowerCase();
+  const read = (active: AbortSignal) =>
+    withQueuedDatabaseRead(active, async () => {
+      const [row] = await database<
+        (ReadAuthorityRow & {
+          value: string | null;
+          eligible: boolean;
+          file_name: string | null;
+          object_key: string | null;
+          media_type: string | null;
+          checksum: string | null;
+          size_bytes: string | null;
+          retention_until: Date | null;
+        })[]
+      >`
+      with authority as (${readBoardAuthorityQuery(database, scope)}),
+      release as (${dEntryOrganizationReleaseQuery(database, organizationId, false)})
+      select authority.*, release.*, image.*
+      from authority cross join release
+      left join lateral (
+        select d.file_name, o.object_key, o.media_type, o.checksum, o.size_bytes, o.retention_until
+        from allrice_deliverable_versions d
+        join allrice_storage_objects o on o.id=d.object_id and o.organization_id=d.organization_id
+          and o.workspace_id=d.workspace_id and o.owner_id=d.owner_id
+          and o.state='ready' and o.deleted_at is null and o.immutable and o.visibility='private'
+          and (o.retention_until is null or o.retention_until>clock_timestamp())
+        join allrice_chat_sessions s on s.id=d.session_id and s.organization_id=d.organization_id
+          and s.workspace_id=d.workspace_id and s.owner_id=d.owner_id and s.archived_at is null
+          and coalesce(s.employee_instance_id,s.employee_assignment_id)=${employeeInstanceId}
+        left join allrice_workbench_artifacts a on a.version_id=d.id
+        left join lateral (
+          select r0.manifest_type from allrice_science_delivery_receipts r0
+          where r0.organization_id=d.organization_id and r0.workspace_id=d.workspace_id
+            and r0.owner_id=d.owner_id and r0.thread_id=d.session_id and r0.deliverable_version_id=d.id
+            and r0.candidate_digest=o.checksum
+          order by r0.created_at desc, r0.id desc limit 1
+        ) r on true
+        where d.object_id=${objectId} and d.organization_id=${organizationId}
+          and d.workspace_id=${workspaceId} and d.owner_id=${viewerId}
+          and o.media_type in ('image/png','image/jpeg','image/webp')
+          and o.size_bytes <= ${MAX_SCIENCE_RASTER_BYTES}
+          and ${scienceVisualCondition(database)}
+      ) image on authority.workspace_authorized and authority.instance_id is not null
+        and authority.org_pack_enabled and not authority.employee_opted_out and release.eligible`;
+      assertReadBoardAuthority(row);
+      if (
+        !row ||
+        !resolveDEntryOrganizationRelease(row, {
+          organizationId,
+          personId: viewerId,
+        }).released
+      )
+        throw new DataAccessError('authorization_denied');
+      if (!row.object_key || !row.media_type || !row.checksum || !row.file_name)
+        throw new ScienceReviewBoardError('bundle_not_found');
+      const object: StorageObject = {
+        id: objectId,
+        organizationId,
+        workspaceId,
+        ownerId: viewerId,
+        key: row.object_key,
+        mediaType: row.media_type,
+        checksum: row.checksum,
+        sizeBytes: Number(row.size_bytes),
+        retentionUntil: row.retention_until?.toISOString() ?? null,
+        immutable: true,
+        deletedAt: null,
+      };
+      return { object, fileName: row.file_name };
+    });
+  const initial = await read(signal);
+  const { object } = initial;
+  const reauthorize = async (active: AbortSignal) => {
+    const current = (await read(active)).object;
+    if (
+      current.key !== object.key ||
+      current.checksum !== object.checksum ||
+      current.sizeBytes !== object.sizeBytes ||
+      current.mediaType !== object.mediaType
+    )
+      throw new ScienceReviewBoardError('bundle_not_found');
+    return current;
+  };
+  let opening = true;
+  return {
+    fileName: initial.fileName,
+    mediaType: object.mediaType,
+    sizeBytes: object.sizeBytes,
+    maximum: MAX_SCIENCE_RASTER_BYTES,
+    reauthorize,
+    open: createAuthorizedFileResource({
+      checksum: object.checksum,
+      sizeBytes: object.sizeBytes,
+      signal,
+      recheck(active) {
+        if (!opening) return reauthorize(active);
+        opening = false;
+        return Promise.resolve(object);
+      },
+      openSource: (_active, current) => storage.get(current),
+      changed: () => new ScienceReviewBoardError('bundle_not_found'),
+    }),
+  };
 }
 
 const DraftPreviewInputSchema = z.strictObject({
@@ -1614,6 +1649,8 @@ export async function listScienceBundles(
             where r0.organization_id = d.organization_id
               and r0.workspace_id = d.workspace_id
               and r0.deliverable_version_id = d.id
+              and r0.owner_id = d.owner_id and r0.thread_id = d.session_id
+              and r0.candidate_digest = o.checksum
             order by r0.created_at desc, r0.id desc
             limit 1
           ) r on true
@@ -1621,13 +1658,7 @@ export async function listScienceBundles(
             and d.workspace_id = ${auth.workspaceId}
             and d.owner_id = ${auth.viewerId}
             and (${threadId}::uuid is null or d.session_id = ${threadId})
-            and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
-            and coalesce(r.manifest_type, a.provenance->'scienceBundle'->>'manifestType') in (
-              'research-figure-bundle',
-              'research-computation-bundle',
-              'research-characterization-bundle',
-              'research-report-delivery'
-            )
+            and ${scienceVisualCondition(tx)}
         ),
         ranked_series as (
           select
@@ -1645,7 +1676,7 @@ export async function listScienceBundles(
           where rn = 1
             and (
               ${manifestType}::text is null
-              or coalesce(receipt_manifest_type, provenance->'scienceBundle'->>'manifestType') = ${manifestType}
+              or coalesce(provenance->'scienceBundle'->>'manifestType', receipt_manifest_type) = ${manifestType}
             )
             and (
               ${cursorCreatedAt}::text is null
@@ -1993,6 +2024,8 @@ export async function readScienceBundleSeries(
           where r0.organization_id = d.organization_id
             and r0.workspace_id = d.workspace_id
             and r0.deliverable_version_id = d.id
+              and r0.owner_id = d.owner_id and r0.thread_id = d.session_id
+              and r0.candidate_digest = o.checksum
           order by r0.created_at desc, r0.id desc
           limit 1
         ) r on true
@@ -2016,11 +2049,7 @@ export async function readScienceBundleSeries(
           and d.owner_id = ${auth.viewerId}
           and d.series_id = ${seriesId}
           and (${threadId}::uuid is null or d.session_id = ${threadId})
-          and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
-          and (
-            r.id is not null
-            or (a.provenance ? 'scienceBundle')
-          )
+          and ${scienceVisualCondition(tx)}
         order by d.version desc, d.id desc
         limit ${MAX_SERIES_VERSIONS}`;
 
@@ -2144,7 +2173,6 @@ export async function readScienceBundleSeries(
         replacesFeedbackIds: parseReplacesFeedbackIds(row.provenance),
         preview: parseBundlePreview(
           row.provenance,
-          row.env_lock,
           row.object_id.toLowerCase(),
           row.media_type,
         ),
@@ -2246,6 +2274,8 @@ export async function addScienceBundleAnnotation(
         where r0.organization_id = d.organization_id
           and r0.workspace_id = d.workspace_id
           and r0.deliverable_version_id = d.id
+              and r0.owner_id = d.owner_id and r0.thread_id = d.session_id
+              and r0.candidate_digest = o.checksum
         order by r0.created_at desc, r0.id desc
         limit 1
       ) r on true
@@ -2253,11 +2283,7 @@ export async function addScienceBundleAnnotation(
         and d.organization_id = ${auth.organizationId}
         and d.workspace_id = ${auth.workspaceId}
         and d.owner_id = ${auth.viewerId}
-        and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
-        and (
-          r.id is not null
-          or (a.provenance ? 'scienceBundle')
-        )
+        and ${scienceVisualCondition(tx)}
       for update of d`;
 
     if (
@@ -2486,17 +2512,15 @@ export async function markScienceBundleAnnotationAddressed(
         where r0.organization_id = d.organization_id
           and r0.workspace_id = d.workspace_id
           and r0.deliverable_version_id = d.id
+              and r0.owner_id = d.owner_id and r0.thread_id = d.session_id
+              and r0.candidate_digest = o.checksum
         order by r0.created_at desc, r0.id desc
         limit 1
       ) r on true
       where d.organization_id = ${auth.organizationId}
         and d.workspace_id = ${auth.workspaceId}
         and d.owner_id = ${auth.viewerId}
-        and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
-        and (
-          r.id is not null
-          or (a.provenance ? 'scienceBundle')
-        )
+        and ${scienceVisualCondition(tx)}
       order by d.id
       for share of d`;
 
@@ -2657,6 +2681,7 @@ export async function createScienceRevisionDraft(
           version_id: string;
           series_id: string;
           version: number;
+          next_version: number;
           file_name: string;
           object_checksum: string;
           provenance: unknown;
@@ -2668,6 +2693,8 @@ export async function createScienceRevisionDraft(
           d.id as version_id,
           d.series_id,
           d.version,
+          (select max(v.version) + 1 from allrice_deliverable_versions v
+            where v.series_id = d.series_id) as next_version,
           d.file_name,
           o.checksum as object_checksum,
           a.provenance,
@@ -2713,6 +2740,8 @@ export async function createScienceRevisionDraft(
           where r0.organization_id = d.organization_id
             and r0.workspace_id = d.workspace_id
             and r0.deliverable_version_id = d.id
+              and r0.owner_id = d.owner_id and r0.thread_id = d.session_id
+              and r0.candidate_digest = o.checksum
           order by r0.created_at desc, r0.id desc
           limit 1
         ) r on true
@@ -2720,11 +2749,7 @@ export async function createScienceRevisionDraft(
           and d.organization_id = ${auth.organizationId}
           and d.workspace_id = ${auth.workspaceId}
           and d.owner_id = ${auth.viewerId}
-          and a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
-          and (
-            r.id is not null
-            or (a.provenance ? 'scienceBundle')
-          )
+          and ${scienceVisualCondition(tx)}
         limit 1`;
 
       if (!versionRow) throw new ScienceReviewBoardError('bundle_not_found');
@@ -2766,12 +2791,13 @@ export async function createScienceRevisionDraft(
     versionRow.env_lock,
     versionRow.file_name,
   );
-  const targetVersion = versionRow.version + 1;
+  const targetVersion = versionRow.next_version;
   const orderedIds = annotations.map((a) => a.id);
 
   const lines: string[] = [
     `请基于不可变版本 v${versionRow.version}（${title}，checksum=${versionRow.object_checksum.slice(0, 19)}…）按以下精确坐标批注修订，生成新版本 v${targetVersion}。`,
-    `保留 v${versionRow.version} 原文件，使用新文件名。将修订产物与同目录的 manifest.json 一起用一次 present 交付。`,
+    `保留 v${versionRow.version} 原文件。将使用新文件名的新版图谱 PNG 与同目录的 manifest.json 一起作为顶层文件用一次 present 交付，这一批只包含这两个文件。`,
+    '请将 ZIP、Word、CSV 和报告另批交付。ZIP 包不能替代图谱主件。',
     '将以下字段写入清单顶层，replacesFeedbackIds 中每个批注 ID 都要使用完整的 36 位 UUID。',
     JSON.stringify({
       type: manifestType,

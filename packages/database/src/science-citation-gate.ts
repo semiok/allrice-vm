@@ -1,5 +1,5 @@
 /**
- * 4.2.5 L1 Science Citation Gate storage ledger & human override CAS publisher.
+ * 4.2.5 L1 Science Citation Gate storage ledger and historical warning recovery.
  *
  * Canonical lock order (D4.1 / D4.2, aligned with storage-quota-lock-order.md,
  * d-entry-native-delivery.ts, and science-pack.ts):
@@ -11,7 +11,7 @@
  *   5. allrice_science_delivery_receipts (FOR UPDATE) -> allrice_chat_sessions (FOR SHARE)
  *   6. allrice_storage_objects (ORDER BY id FOR UPDATE)
  *   7. Revision only: parent version FOR SHARE NOWAIT -> submitted feedback ORDER BY id FOR UPDATE NOWAIT
- *   8. allrice_deliverable_versions / allrice_workbench_artifacts / allrice_science_gate_overrides
+ *   8. allrice_deliverable_versions / allrice_workbench_artifacts / receipt link
  *
  * Transaction discipline (D3):
  *   - External citation verification & StoragePort byte I/O ALWAYS happen outside PG transactions.
@@ -20,15 +20,16 @@
  *   - Idempotent inserts use targetless ON CONFLICT DO NOTHING + same-tx read-back verification (D4.5).
  */
 import { createHash, randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import type postgres from 'postgres';
 import { z } from 'zod';
 import {
   DeliveryFormatSchema,
   IndustryPackIdSchema,
   MATERIALS_SCIENCE_PACK_ID,
+  makeObjectKey,
   ScienceCitationVerdictSchema,
   ScienceDeliveryReceiptSummarySchema,
-  ScienceGateOverrideInputSchema,
   ScienceManifestTypeSchema,
   TimestampSchema,
   UuidSchema,
@@ -50,6 +51,11 @@ import {
   ScienceRevisionSchema,
 } from './native-delivery-lineage.ts';
 import { allocateWorkbenchFileName } from './workbench-file-name.ts';
+import {
+  isScienceRaster,
+  ScienceBundlePreviewSchema,
+} from './science-visual.ts';
+import { ScienceReviewBoardError } from './science-review-board-error.ts';
 
 type Db = ReturnType<typeof getDatabase>;
 type Sql = Db | postgres.TransactionSql;
@@ -187,6 +193,15 @@ export const ScienceCitationSummarySchema = z
       .record(z.string().min(1).max(64), z.string().min(1).max(120))
       .optional(),
     entries: z.array(ScienceCitationEntrySchema).max(200),
+    archiveWarnings: z
+      .array(
+        z.strictObject({
+          path: z.string().min(1).max(1024),
+          code: z.string().min(1).max(120),
+        }),
+      )
+      .max(8)
+      .optional(),
     blockedError: ScienceGateBlockedErrorSchema.optional(),
     draftDelivery: ScienceGateDraftDeliveryMetaSchema.optional(),
   })
@@ -205,6 +220,17 @@ export const ScienceGateEvaluationSchema = z
     verdict: ScienceCitationVerdictSchema,
     citationSummary: ScienceCitationSummarySchema,
     envLock: z.record(z.string(), z.unknown()),
+    visualFiles: z
+      .array(
+        z.strictObject({
+          objectId: UuidSchema,
+          checksum: DigestSchema,
+          manifestType: ScienceManifestTypeSchema,
+          preview: ScienceBundlePreviewSchema.optional(),
+        }),
+      )
+      .max(8)
+      .optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -240,7 +266,10 @@ export const ScienceGateEvaluationSchema = z
       return;
     }
     if (value.verdict === 'warn') {
-      if (summary.blockedCount !== 0 || summary.warningIds.length < 1) {
+      if (
+        summary.blockedCount !== 0 ||
+        (!summary.warningIds.length && !summary.archiveWarnings?.length)
+      ) {
         ctx.addIssue({
           code: 'custom',
           message:
@@ -287,27 +316,6 @@ export const ScienceDeliveryReceiptDetailSchema =
   }).strict();
 export type ScienceDeliveryReceiptDetail = z.infer<
   typeof ScienceDeliveryReceiptDetailSchema
->;
-
-export const ScienceGateOverrideResultSchema = z
-  .object({
-    overrideId: UuidSchema,
-    receiptId: UuidSchema,
-    organizationId: UuidSchema,
-    workspaceId: UuidSchema,
-    publishedVersionId: UuidSchema,
-    seriesId: UuidSchema,
-    version: z.number().int().positive(),
-    fileName: z.string().min(1).max(255),
-    candidateDigest: DigestSchema,
-    actorId: UuidSchema,
-    warningIds: z.array(z.string().min(1).max(120)).min(1).max(50),
-    reason: z.string().min(5).max(500),
-    createdAt: TimestampSchema,
-  })
-  .strict();
-export type ScienceGateOverrideResult = z.infer<
-  typeof ScienceGateOverrideResultSchema
 >;
 
 export type EmployeeMaterialsSciencePackState =
@@ -664,11 +672,9 @@ export async function recordScienceDeliveryReceipt(
   if (citationVerdict === 'blocked' && deliverableVersionId !== null) {
     throw new ScienceCitationGateError('receipt_blocked_unoverridable');
   }
-  if (citationVerdict === 'warn' && deliverableVersionId !== null) {
-    throw new ScienceCitationGateError('override_conflict');
-  }
   if (
-    (citationVerdict === 'warn' || citationVerdict === 'blocked') &&
+    (citationVerdict === 'blocked' ||
+      (citationVerdict === 'warn' && deliverableVersionId === null)) &&
     draftObjectId === null
   ) {
     throw new ScienceCitationGateError('receipt_draft_missing');
@@ -1085,7 +1091,7 @@ async function readRevisionEvidence(
     where r.organization_id=${receipt.organization_id} and r.workspace_id=${receipt.workspace_id}
       and r.owner_id=${receipt.owner_id} and r.thread_id=${receipt.thread_id} and r.run_id=${receipt.run_id}
       and r.draft_object_id=${revision.manifestObjectId} and r.candidate_digest=${revision.manifestChecksum}
-      and r.citation_verdict='warn' and r.deliverable_version_id is null
+      and r.citation_verdict='warn'
       and r.citation_summary #>> '{draftDelivery,companionManifest}'='true'
       and r.citation_summary #>> '{draftDelivery,executionId}'=${draft.executionId}`;
   if (!source?.session_id || !source.manifest_prefix)
@@ -1097,33 +1103,33 @@ async function readRevisionEvidence(
   };
 }
 
-/**
- * Human override for a non-blocking L1 `warn` receipt:
- *   - Strictly rejects `blocked` receipts with `receipt_blocked_unoverridable` (403).
- *   - Strictly validates exact warningIds + candidateDigest + active pack + employee ownership.
- *   - Atomically records `allrice_science_gate_overrides`, CAS-publishes the official
- *     `allrice_deliverable_versions` + `allrice_workbench_artifacts` rows from the already-stored
- *     immutable draft object, and links `allrice_science_delivery_receipts.deliverable_version_id`
- *     in a single short PG transaction under canonical global lock order (D4.1-D4.5).
+/** Link an archived warning to its original delivery occurrence on first open.
+ * The original receipt is retained and no human approval is manufactured.
  */
-export async function applyScienceGateOverride(
+export async function restoreScienceWarningDelivery(
   context: RequestContext,
-  panelEmployeeInstanceIdInput: string,
-  receiptIdInput: string,
-  rawInput: unknown,
+  selection: {
+    workspaceId: string;
+    employeeInstanceId: string;
+    threadId?: string;
+  },
+  coordinate: string,
+  occurrence: string,
   database: Db = getDatabase(),
-): Promise<ScienceGateOverrideResult> {
+  signal?: AbortSignal,
+): Promise<void> {
   const ownerId = requireUserActorId(context);
   const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
   const employeeInstanceId = UuidSchema.parse(
-    panelEmployeeInstanceIdInput,
+    selection.employeeInstanceId,
   ).toLowerCase();
-  const receiptId = UuidSchema.parse(receiptIdInput).toLowerCase();
-  const input = ScienceGateOverrideInputSchema.parse(rawInput);
-  const workspaceId = input.workspaceId.toLowerCase();
-  const normalizedInputWarnings = [...new Set(input.warningIds)].sort();
+  const workspaceId = UuidSchema.parse(selection.workspaceId).toLowerCase();
+  const threadId = UuidSchema.parse(selection.threadId).toLowerCase();
+  const requestPrefix = `dsh-delivery:${z.hash('sha256').parse(coordinate)}:`;
+  const requestId = requestPrefix + z.hash('sha256').parse(occurrence);
 
   return database.begin(async (tx) => {
+    signal?.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '2000ms'`;
 
@@ -1212,121 +1218,78 @@ export async function applyScienceGateOverride(
     }
 
     // Lock 5: receipt row (FOR UPDATE) + owning chat session bound to employeeInstanceId (FOR SHARE).
-    const [receipt] = await tx<ReceiptRow[]>`
-      select
-        id,
-        organization_id,
-        workspace_id,
-        owner_id,
-        thread_id,
-        run_id,
-        request_id,
-        pack_id,
-        pack_version,
-        manifest_type,
-        candidate_digest,
-        input_tree_digest,
-        output_tree_digest,
-        deliverable_version_id,
-        draft_object_id,
-        citation_verdict,
-        citation_summary,
-        env_lock,
-        created_at
-      from allrice_science_delivery_receipts
-      where id = ${receiptId}
-        and organization_id = ${organizationId}
-        and workspace_id = ${workspaceId}
-        and owner_id = ${ownerId}
-      for update`;
-    if (!receipt) throw new ScienceCitationGateError('receipt_not_found');
-
-    const [session] = await tx<{ id: string }[]>`
-      select id
-      from allrice_chat_sessions
-      where id = ${receipt.thread_id}
-        and organization_id = ${organizationId}
-        and workspace_id = ${workspaceId}
-        and owner_id = ${ownerId}
-        and coalesce(employee_instance_id, employee_assignment_id) = ${employeeInstanceId}
-        and execution_generation = '4.0'
-        and archived_at is null
-      for share`;
-    if (!session) throw new ScienceCitationGateError('receipt_not_found');
-
-    // Hard security boundary: blocked receipts are NEVER overridable.
-    if (receipt.citation_verdict === 'blocked') {
-      throw new ScienceCitationGateError('receipt_blocked_unoverridable');
-    }
-    if (receipt.citation_verdict !== 'warn') {
-      throw new ScienceCitationGateError('receipt_not_warn');
-    }
-    if (receipt.candidate_digest !== input.candidateDigest) {
-      throw new ScienceCitationGateError('receipt_digest_mismatch');
-    }
-
-    const [existingOverride] = await tx<OverrideRow[]>`
-      select
-        id,
-        organization_id,
-        workspace_id,
-        receipt_id,
-        candidate_digest,
-        actor_id,
-        warning_ids,
-        reason,
-        published_version_id,
-        created_at
-      from allrice_science_gate_overrides
+    const receipts = await tx<ReceiptRow[]>`
+      select * from allrice_science_delivery_receipts
       where organization_id = ${organizationId}
         and workspace_id = ${workspaceId}
-        and receipt_id = ${receipt.id}
-        and candidate_digest = ${receipt.candidate_digest}`;
-    if (receipt.deliverable_version_id !== null || existingOverride) {
-      throw new ScienceCitationGateError('receipt_already_published', {
-        publishedVersionId:
-          receipt.deliverable_version_id ??
-          existingOverride?.published_version_id ??
-          null,
-        overrideId: existingOverride?.id ?? null,
-      });
-    }
+        and owner_id = ${ownerId}
+        and thread_id = ${threadId}
+        and request_id = ${requestId}
+        and citation_verdict = 'warn'
+      order by id limit 2 for update`;
+    const [receipt] = receipts;
+    if (receipts.length !== 1 || !receipt)
+      throw new DataAccessError('not_found');
+    if (receipt.deliverable_version_id !== null) return;
+
+    const [session] = await tx<{ id: string }[]>`
+      select s.id
+      from allrice_chat_sessions s
+      where s.id = ${threadId}
+        and s.organization_id = ${organizationId}
+        and s.workspace_id = ${workspaceId}
+        and s.owner_id = ${ownerId}
+        and coalesce(s.employee_instance_id, s.employee_assignment_id) = ${employeeInstanceId}
+        and s.execution_generation = '4.0'
+        and s.archived_at is null
+        and (s.d_entry_native_root is not null or exists (
+          select 1 from allrice_d_entry_employee_sessions root
+          where root.thread_id=s.id and root.parent_native_session_id is null
+            and root.organization_id=s.organization_id and root.workspace_id=s.workspace_id
+            and root.person_id=s.owner_id and root.employee_instance_id=s.employee_instance_id
+        ))
+      for share of s`;
+    if (!session) throw new DataAccessError('not_found');
 
     const parsedSummary = ScienceCitationSummarySchema.parse(
       parseJsonObject(receipt.citation_summary),
     );
-    const expectedWarnings = [...new Set(parsedSummary.warningIds)].sort();
     if (
-      expectedWarnings.length === 0 ||
-      expectedWarnings.length !== normalizedInputWarnings.length ||
-      expectedWarnings.some(
-        (expected, index) => expected !== normalizedInputWarnings[index],
-      )
-    ) {
-      throw new ScienceCitationGateError('receipt_warning_mismatch');
-    }
-
+      parsedSummary.blockedError ||
+      parsedSummary.blockedCount ||
+      parsedSummary.entries.some(({ status }) => status.startsWith('blocked_'))
+    )
+      throw new DataAccessError('not_found');
     const draftMeta = parsedSummary.draftDelivery;
     if (
       !receipt.draft_object_id ||
       !draftMeta ||
-      !receipt.request_id.startsWith(draftMeta.requestPrefix)
+      draftMeta.requestPrefix !== requestPrefix ||
+      !draftMeta.path.startsWith('/work/') ||
+      posix.basename(draftMeta.path) !== draftMeta.fileName
     ) {
-      throw new ScienceCitationGateError('receipt_draft_missing');
+      throw new DataAccessError('not_found');
     }
 
-    // A companion is immutable evidence, never a separately approvable result.
-    if (draftMeta.companionManifest)
-      throw new ScienceCitationGateError('receipt_not_found');
     const { revision } = draftMeta;
-    const objectIds = revision
-      ? [receipt.draft_object_id, revision.manifestObjectId]
+    const visualRevision =
+      revision && isScienceRaster(draftMeta.format, draftMeta.mediaType)
+        ? revision
+        : undefined;
+    const objectIds = visualRevision
+      ? [receipt.draft_object_id, visualRevision.manifestObjectId]
       : [receipt.draft_object_id];
     // Lock both captured objects in primary-key order under the workspace mutex.
     const objects = await tx<
-      { id: string; checksum: string; size_bytes: string }[]
+      {
+        id: string;
+        checksum: string;
+        size_bytes: string;
+        media_type: string;
+        object_key: string;
+      }[]
     >`
-      select id, checksum, size_bytes
+      select id, checksum, size_bytes, media_type, object_key
       from allrice_storage_objects
       where id=any(${objectIds}::uuid[])
         and organization_id = ${organizationId}
@@ -1341,10 +1304,18 @@ export async function applyScienceGateOverride(
     if (
       !draftObject ||
       draftObject.checksum !== receipt.candidate_digest ||
-      Number(draftObject.size_bytes) !== draftMeta.sizeBytes ||
-      objects.length !== objectIds.length
+      draftObject.media_type !== draftMeta.mediaType ||
+      draftObject.object_key !==
+        makeObjectKey({
+          organizationId,
+          workspaceId,
+          ownerId,
+          category: 'exports',
+          objectId: draftObject.id,
+        }) ||
+      Number(draftObject.size_bytes) !== draftMeta.sizeBytes
     ) {
-      throw new ScienceCitationGateError('receipt_draft_missing');
+      throw new DataAccessError('not_found');
     }
 
     const scope = {
@@ -1353,32 +1324,66 @@ export async function applyScienceGateOverride(
       ownerId,
       threadId: receipt.thread_id,
     };
-    const evidence = revision
-      ? await readRevisionEvidence(tx, receipt, draftMeta, revision)
-      : undefined;
-    const heads = await nativeDeliveryHeads(
-      tx,
-      scope,
-      draftMeta.requestPrefix,
-      evidence,
-    );
-    const matched = heads.get(draftMeta.requestPrefix);
-    const previous =
-      revision && evidence
-        ? await scienceRevisionParent(
-            tx,
-            {
-              ...scope,
-              prompt: { threadId: receipt.thread_id, employeeInstanceId },
-              attempt: { sessionId: evidence.sessionId },
-            },
-            revision,
-            true,
+    let previous: Awaited<ReturnType<typeof scienceRevisionParent>> | undefined;
+    let previousFileName: string | undefined;
+    let attachedRevision: typeof revision;
+    let detachedHistory = Boolean(revision);
+    if (!revision) {
+      const matched = (await nativeDeliveryHeads(tx, scope, requestPrefix)).get(
+        requestPrefix,
+      );
+      if (matched && matched.created_at < receipt.created_at) {
+        previous = matched;
+        previousFileName = matched.file_name;
+      } else {
+        detachedHistory = Boolean(matched);
+      }
+    } else if (visualRevision && objects.length === objectIds.length) {
+      try {
+        const evidence = await readRevisionEvidence(
+          tx,
+          receipt,
+          draftMeta,
+          visualRevision,
+        );
+        const heads = await nativeDeliveryHeads(
+          tx,
+          scope,
+          requestPrefix,
+          evidence,
+        );
+        previous = await scienceRevisionParent(
+          tx,
+          {
+            ...scope,
+            prompt: { threadId, employeeInstanceId },
+            attempt: { sessionId: evidence.sessionId },
+          },
+          visualRevision,
+          true,
+        );
+        previousFileName = heads.get(requestPrefix)?.file_name;
+        attachedRevision = visualRevision;
+        detachedHistory = false;
+      } catch (error) {
+        if (
+          !(
+            error instanceof ScienceReviewBoardError &&
+            error.code === 'invalid_annotation_state'
+          ) &&
+          !(
+            error instanceof ScienceCitationGateError &&
+            error.code === 'receipt_draft_missing'
           )
-        : matched;
+        )
+          throw error;
+      }
+    }
 
+    // Keep a stale occurrence readable by its exact coordinate. It must not
+    // become the head of another delivery or address annotations in that series.
     const fileName =
-      matched?.file_name ??
+      previousFileName ??
       (await allocateWorkbenchFileName(
         tx,
         { organizationId, workspaceId, ownerId },
@@ -1388,7 +1393,6 @@ export async function applyScienceGateOverride(
     const versionId = randomUUID().toLowerCase();
     const seriesId = (previous?.series_id ?? randomUUID()).toLowerCase();
     const version = (previous?.version ?? 0) + 1;
-    const overrideId = randomUUID().toLowerCase();
 
     await tx`
       insert into allrice_deliverable_versions (
@@ -1417,7 +1421,7 @@ export async function applyScienceGateOverride(
         ${receipt.thread_id},
         ${fileName},
         ${draftMeta.format},
-        ${'Science L1 citation warning human override'}
+        ${null}
       )`;
 
     const requestDigest =
@@ -1452,59 +1456,18 @@ export async function applyScienceGateOverride(
             packVersion: receipt.pack_version,
             manifestType: receipt.manifest_type,
             receiptId: receipt.id,
-            overrideId,
             citationVerdict: 'warn',
-            ...revision,
+            ...(draftMeta.companionManifest && { companionManifest: true }),
+            ...(detachedHistory && { detachedHistory: true }),
+            ...attachedRevision,
           },
         })},
         ${receipt.request_id},
         ${requestDigest}
       )`;
 
-    if (revision) await addressScienceRevision(tx, scope, revision, versionId);
-
-    // Targetless ON CONFLICT DO NOTHING + same-tx read-back check (D4.5).
-    const [insertedOverride] = await tx<OverrideRow[]>`
-      insert into allrice_science_gate_overrides (
-        id,
-        organization_id,
-        workspace_id,
-        receipt_id,
-        candidate_digest,
-        receipt_citation_verdict,
-        actor_id,
-        warning_ids,
-        reason,
-        published_version_id
-      )
-      values (
-        ${overrideId},
-        ${organizationId},
-        ${workspaceId},
-        ${receipt.id},
-        ${receipt.candidate_digest},
-        'warn',
-        ${ownerId},
-        ${tx.json(normalizedInputWarnings)},
-        ${input.reason},
-        ${versionId}
-      )
-      on conflict do nothing
-      returning
-        id,
-        organization_id,
-        workspace_id,
-        receipt_id,
-        candidate_digest,
-        actor_id,
-        warning_ids,
-        reason,
-        published_version_id,
-        created_at`;
-
-    if (!insertedOverride) {
-      throw new ScienceCitationGateError('override_conflict');
-    }
+    if (attachedRevision)
+      await addressScienceRevision(tx, scope, attachedRevision, versionId);
 
     // Atomic CAS link on receipt row: only succeeds if deliverable_version_id is still NULL
     // and citation_verdict is still 'warn'.
@@ -1542,38 +1505,20 @@ export async function applyScienceGateOverride(
         ${organizationId},
         ${workspaceId},
         ${ownerId},
-        'science.citation_gate.override_published',
+        'science.citation_gate.warning_restored',
         'science_delivery_receipt',
         ${receipt.id},
         'allowed',
-        ${input.reason},
+        'historical_citation_warning',
         ${context.requestId},
         ${tx.json({
-          overrideId: insertedOverride.id,
-          receiptId: receipt.id,
           employeeInstanceId,
           publishedVersionId: versionId,
           seriesId,
           version,
           candidateDigest: receipt.candidate_digest,
-          warningIds: normalizedInputWarnings,
         })}
       )`;
-
-    return ScienceGateOverrideResultSchema.parse({
-      overrideId: insertedOverride.id,
-      receiptId: receipt.id,
-      organizationId,
-      workspaceId,
-      publishedVersionId: versionId,
-      seriesId,
-      version,
-      fileName,
-      candidateDigest: receipt.candidate_digest,
-      actorId: ownerId,
-      warningIds: normalizedInputWarnings,
-      reason: input.reason,
-      createdAt: insertedOverride.created_at.toISOString(),
-    });
+    signal?.throwIfAborted();
   });
 }

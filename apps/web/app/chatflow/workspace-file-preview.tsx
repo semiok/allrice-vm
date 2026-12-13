@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ReactNode,
 } from 'react';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import {
@@ -102,6 +103,7 @@ export function WorkbenchDeliverablePreview(props: {
   initialDeliverableDenialRevision?: number;
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   onBack: () => void;
+  headerAction?: ReactNode;
   onSource?: (sessionId: string) => void;
   onPublish?: (file: WorkbenchDeliverable) => void;
   onOpenPublication?: (publication: {
@@ -378,6 +380,7 @@ export function WorkspaceFilePreview(props: {
   onAccessDenied?: (cause?: unknown) => void;
   onAuthStatus?: (status: number) => void;
   onBack?: () => void;
+  headerAction?: ReactNode;
   onSource?: (sessionId: string) => void;
   onPublish?: (file: WorkbenchDeliverable) => void;
   onOpenPublication?: (publication: {
@@ -958,7 +961,11 @@ export function WorkspaceFilePreview(props: {
       className={`${reader.reader} ${props.deliverable ? detail.deliveryDetail : ''}`}
     >
       {props.deliverable && props.onBack && (
-        <DocumentBackButton label="交付成果" onClick={props.onBack} />
+        <DocumentBackButton
+          label="交付成果"
+          onClick={props.onBack}
+          action={props.headerAction}
+        />
       )}
       {props.deliverable ? (
         <div className={detail.deliveryReadingArea}>

@@ -65,20 +65,16 @@
   position: relative;
 }
 
-.deliveryPreview {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-}
-
 .deliveryReviewAction {
-  align-self: flex-end;
-  padding: var(--ar-space-2) var(--ar-space-3);
+  flex: none;
+  white-space: nowrap;
+  background: var(--dsw-static-neutral-bluish-750);
+  color: var(--dsw-static-neutral-bluish-00);
+  border: 1px solid var(--dsw-alias-border-l3);
 }
 
-.deliveryPreviewFile {
-  flex: 1;
-  min-height: 0;
+.deliveryReviewAction:hover:not(:disabled) {
+  background: var(--dsw-static-neutral-bluish-800);
 }
 
 .publicationNotice {

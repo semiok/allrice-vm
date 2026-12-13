@@ -2,7 +2,6 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   ScienceAnnotationAnchorSchema,
   ScienceCitationVerdictSchema,
-  ScienceGateOverrideInputSchema,
   ScienceManifestTypeSchema,
   TimestampSchema,
   UuidSchema,
@@ -10,6 +9,7 @@ import {
   type ScienceManifestType,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { sciencePackScopeKey } from './employee-science-pack-http';
 
 export type ScienceReviewBoardScope = Readonly<{
   organizationId: string;
@@ -209,6 +209,7 @@ const ScienceCitationSummaryClientSchema = z
     blocked: z.number().int().nonnegative(),
     warningIds: z.array(z.string().min(1).max(120)).max(50).optional(),
     items: z.array(ScienceCitationItemClientSchema).max(100),
+    archiveWarningCount: z.number().int().nonnegative().optional(),
   })
   .strict();
 
@@ -336,9 +337,6 @@ export type ScienceDraftReceiptClient = z.infer<
 >;
 
 export type ScienceDraftCursor = { createdAt: string; receiptId: string };
-export type ScienceCandidatePreview =
-  { kind: 'image'; blob: Blob } | { kind: 'text'; text: string };
-
 export const ScienceBundleListClientResponseSchema = z
   .object({
     organizationId: UuidSchema,
@@ -472,7 +470,7 @@ const CACHE_TTL_MS = 20_000;
 export function scienceReviewBoardScopeKey(
   scope: ScienceReviewBoardScope,
 ): ScienceReviewBoardScopeKey {
-  return `${scope.organizationId.toLowerCase()}:${scope.workspaceId.toLowerCase()}:${scope.viewerId.toLowerCase()}:${scope.loginSessionId ?? ''}:${scope.employeeInstanceId.toLowerCase()}`;
+  return sciencePackScopeKey({ ...scope, personId: scope.viewerId });
 }
 
 export function scienceReviewBoardHeaders(scope: ScienceReviewBoardScope) {
@@ -508,21 +506,12 @@ export type ScienceBoardViewSnapshot = Readonly<{
   authority: AbortSignal;
   listData: ScienceBundleListClientResponse;
   bundles: ScienceBundleListItemClient[];
-  draftReceipts: ScienceDraftReceiptClient[];
   nextCursor: ScienceBundleListClientResponse['nextCursor'];
-  warnCursor: ScienceDraftCursor | null;
-  history: {
-    rows: ScienceDraftReceiptClient[];
-    cursor: ScienceDraftCursor | null;
-  } | null;
-  historyOpen: boolean;
   selectedSeriesId: string | null;
-  selectedDraftReceiptId: string | null;
   seriesData: ScienceBundleSeriesClientResponse | null;
   activeVersionId: string | null;
   compareVersionId: string | null;
   compareMode: 'single' | 'side_by_side' | 'overlay';
-  followRequest: boolean;
 }>;
 
 /**
@@ -959,57 +948,6 @@ export function createScienceReviewBoardCache() {
       );
     },
 
-    async previewDraft(
-      scope: ScienceReviewBoardScope,
-      draft: ScienceDraftReceiptClient,
-      signal: AbortSignal,
-    ) {
-      signal.throwIfAborted();
-      const scopeKey = scienceReviewBoardScopeKey(scope);
-      if (currentScope !== scopeKey) switchScope(scopeKey);
-      const authority = scopeController.signal;
-      const params = new URLSearchParams({
-        workspaceId: scope.workspaceId,
-        threadId: draft.threadId,
-      });
-      const content = await runScopedRead<ScienceCandidatePreview>(
-        scope,
-        `preview:${draft.threadId}:${draft.receiptId}:${draft.candidateDigest}`,
-        undefined,
-        signal,
-        undefined,
-        (attemptSignal) =>
-          fetch(
-            `/api/v1/d-entry/employees/${encodeURIComponent(scope.employeeInstanceId)}/science/receipts/${encodeURIComponent(draft.receiptId)}/preview?${params}`,
-            {
-              cache: 'no-store',
-              credentials: 'same-origin',
-              headers: {
-                ...scienceReviewBoardHeaders(scope),
-                'x-allrice-expected-employee-id': scope.employeeInstanceId,
-                'x-allrice-candidate-digest': draft.candidateDigest,
-              },
-              signal: attemptSignal,
-            },
-          ),
-        async (response) => {
-          const type = response.headers.get('content-type')?.split(';', 1)[0];
-          if (type === 'image/png' && draft.preview?.mediaType === 'image/png')
-            return { kind: 'image', blob: await response.blob() };
-          if (
-            type === 'text/plain' &&
-            draft.preview &&
-            draft.preview.mediaType !== 'image/png'
-          )
-            return { kind: 'text', text: await response.text() };
-          throw Error('候选文件格式无法预览。');
-        },
-      );
-      authority.throwIfAborted();
-      signal.throwIfAborted();
-      return { content, authority };
-    },
-
     async runScopedAction<T>(
       scope: ScienceReviewBoardScope,
       signal: AbortSignal,
@@ -1197,76 +1135,6 @@ export function createScienceReviewBoardCache() {
           );
           assertScopeMatches(scope, parsed);
           return parsed;
-        },
-      );
-    },
-
-    /** Calls PR-2A's L1 citation warning human override endpoint (strictly never for blocked verdicts). */
-    async overrideCitationWarning(
-      scope: ScienceReviewBoardScope,
-      receiptId: string,
-      input: {
-        candidateDigest: string;
-        warningIds: readonly string[];
-        reason: string;
-      },
-      signal: AbortSignal,
-    ): Promise<unknown> {
-      const validated = ScienceGateOverrideInputSchema.parse({
-        workspaceId: scope.workspaceId,
-        candidateDigest: input.candidateDigest,
-        warningIds: [...input.warningIds],
-        reason: input.reason,
-      });
-      return this.runScopedAction(
-        scope,
-        signal,
-        { invalidateOnSuccess: true },
-        (attemptSignal) =>
-          fetch(
-            `/api/v1/d-entry/employees/${encodeURIComponent(scope.employeeInstanceId)}/science/receipts/${encodeURIComponent(receiptId)}/override`,
-            {
-              method: 'POST',
-              cache: 'no-store',
-              credentials: 'same-origin',
-              headers: {
-                ...scienceReviewBoardHeaders(scope),
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify(validated),
-              signal: attemptSignal,
-            },
-          ),
-        async (response) => {
-          try {
-            const raw: unknown = await response.json();
-            if (
-              raw &&
-              typeof raw === 'object' &&
-              'organizationId' in raw &&
-              'workspaceId' in raw &&
-              'viewerId' in raw &&
-              'employeeInstanceId' in raw
-            ) {
-              const r = raw as {
-                organizationId: string;
-                workspaceId: string;
-                viewerId: string;
-                employeeInstanceId: string;
-              };
-              if (
-                typeof r.organizationId === 'string' &&
-                typeof r.workspaceId === 'string' &&
-                typeof r.viewerId === 'string' &&
-                typeof r.employeeInstanceId === 'string'
-              ) {
-                assertScopeMatches(scope, r);
-              }
-            }
-            return raw;
-          } catch {
-            return { ok: true };
-          }
         },
       );
     },

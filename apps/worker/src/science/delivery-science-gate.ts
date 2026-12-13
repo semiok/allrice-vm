@@ -6,6 +6,9 @@ import {
 } from '@allrice/contracts';
 import {
   readEmployeeMaterialsSciencePackState,
+  hasScienceCurves,
+  isScienceRaster,
+  ScienceBundlePreviewSchema,
   type CapturedDEntryDeliveryFile,
   type DEntryNativeRunCandidate,
   type DEntryNativeRunJournalOwner,
@@ -13,6 +16,7 @@ import {
   type ScienceGateEvaluation,
 } from '@allrice/database';
 import { FileArchiveError, readFileArchive } from '@allrice/file-archives';
+import { boundedRaster } from '@allrice/storage';
 import {
   createCitationL1Verifier,
   normalizeDoi,
@@ -56,6 +60,7 @@ export type DeliveryScienceGateMetricEvent =
       readonly totalCitations: number;
       readonly verifiedCount: number;
       readonly warnCount: number;
+      readonly archiveWarningCount?: number;
       readonly blockedCount: number;
       readonly retractedCount: number;
       readonly fabricatedCount: number;
@@ -413,7 +418,8 @@ function mergeDeduplicatedCitations(
 }
 
 interface ExtractedDeliveryArtifacts {
-  readonly manifestType: ScienceManifestType;
+  readonly manifestType: ScienceManifestType | undefined;
+  readonly visualFiles: NonNullable<ScienceGateEvaluation['visualFiles']>;
   readonly inputTreeDigest: string;
   readonly outputTreeDigest: string;
   readonly envLock: Record<string, unknown>;
@@ -424,6 +430,23 @@ interface ExtractedDeliveryArtifacts {
   }[];
 }
 
+// The native science delivery contract uses references.json with a top-level
+// references array. The filename alone and unstructured text are insufficient.
+function hasReportReferences(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || !('references' in raw)) return false;
+  return (
+    Array.isArray(raw.references) &&
+    raw.references.every((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item))
+        return false;
+      return (
+        (typeof item.doi === 'string' && normalizeDoi(item.doi).valid) ||
+        (typeof item.title === 'string' && item.title.trim().length > 0)
+      );
+    })
+  );
+}
+
 function normalizedArchivePath(entryPath: string): string {
   return entryPath.replace(/^\/+/, '').toLowerCase();
 }
@@ -432,7 +455,16 @@ export async function extractScienceDeliveryArtifacts(
   files: readonly CapturedDEntryDeliveryFile[],
   signal: AbortSignal,
 ): Promise<ExtractedDeliveryArtifacts> {
-  let manifestType: ScienceManifestType = 'research-report-delivery';
+  let manifestType: ScienceManifestType | undefined;
+  let archiveManifestType: ScienceManifestType | undefined;
+  const referenceDeclarations: CapturedDEntryDeliveryFile[] = [];
+  let archiveHasReferences = false;
+  const manifests: {
+    file: CapturedDEntryDeliveryFile;
+    type: ScienceManifestType;
+    entries: readonly unknown[] | undefined;
+  }[] = [];
+  const visualFiles: NonNullable<ScienceGateEvaluation['visualFiles']> = [];
   let declaredInputDigest: string | undefined;
   let envLock: Record<string, unknown> = {};
   const structuredCitations: CitationVerificationInput[] = [];
@@ -477,7 +509,7 @@ export async function extractScienceDeliveryArtifacts(
             const obj = parsed as Record<string, unknown>;
             const rawType = obj.type ?? obj.manifestType;
             const parsedType = ScienceManifestTypeSchema.safeParse(rawType);
-            if (parsedType.success) manifestType = parsedType.data;
+            if (parsedType.success) archiveManifestType ??= parsedType.data;
             if (
               typeof obj.inputTreeDigest === 'string' &&
               SHA256_DIGEST.test(obj.inputTreeDigest)
@@ -504,6 +536,8 @@ export async function extractScienceDeliveryArtifacts(
           envLock = { ...envLock, ...sanitizeEnvLockObject(parsed) };
         } else if (DEDICATED_CITATION_JSON_FILES.has(memberBase)) {
           const parsed = parseJsonSafe(member.bytes);
+          if (memberBase === 'references.json' && hasReportReferences(parsed))
+            archiveHasReferences = true;
           structuredCitations.push(
             ...extractStructuredCitationsFromJson(parsed, member.path, {
               allowRootArray: true,
@@ -554,7 +588,14 @@ export async function extractScienceDeliveryArtifacts(
         const parsedType = ScienceManifestTypeSchema.safeParse(
           obj.type ?? obj.manifestType,
         );
-        if (parsedType.success) manifestType = parsedType.data;
+        if (parsedType.success) {
+          manifestType ??= parsedType.data;
+          manifests.push({
+            file,
+            type: parsedType.data,
+            entries: Array.isArray(obj.files) ? obj.files : undefined,
+          });
+        }
         if (
           typeof obj.inputTreeDigest === 'string' &&
           SHA256_DIGEST.test(obj.inputTreeDigest)
@@ -575,12 +616,34 @@ export async function extractScienceDeliveryArtifacts(
       } else if (base === 'lock.json') {
         envLock = { ...envLock, ...sanitizeEnvLockObject(parsed) };
       } else if (DEDICATED_CITATION_JSON_FILES.has(base)) {
+        if (base === 'references.json' && hasReportReferences(parsed))
+          referenceDeclarations.push(file);
         structuredCitations.push(
           ...extractStructuredCitationsFromJson(parsed, file.path, {
             allowRootArray: true,
           }),
         );
       } else {
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const record = parsed as Record<string, unknown>;
+          const type = ScienceManifestTypeSchema.safeParse(
+            record.type ?? record.manifestType,
+          );
+          const preview = ScienceBundlePreviewSchema.safeParse(record.preview);
+          if (
+            type.success &&
+            preview.success &&
+            hasScienceCurves(type.data, preview.data)
+          ) {
+            manifestType ??= type.data;
+            visualFiles.push({
+              objectId: file.object.id,
+              checksum: file.object.checksum,
+              manifestType: type.data,
+              preview: preview.data,
+            });
+          }
+        }
         structuredCitations.push(
           ...extractStructuredCitationsFromJson(parsed, file.path, {
             allowRootArray: false,
@@ -600,6 +663,56 @@ export async function extractScienceDeliveryArtifacts(
     }
   }
 
+  for (const file of files) {
+    if (
+      !isScienceRaster(file.format, file.object.mediaType) ||
+      !boundedRaster(file.bytes, file.object.mediaType, 'science')
+    )
+      continue;
+    const sources = manifests.filter(({ file: manifest, entries }) => {
+      const relativePath = posix.relative(
+        posix.dirname(manifest.path),
+        file.path,
+      );
+      if (relativePath.startsWith('../')) return false;
+      // The two-file present protocol binds its sole sibling to the manifest.
+      // In a larger batch the manifest must declare this exact object.
+      if (
+        !entries &&
+        files.length === 2 &&
+        posix.dirname(file.path) === posix.dirname(manifest.path)
+      )
+        return true;
+      return entries?.some((entry) => {
+        if (!entry || typeof entry !== 'object') return false;
+        const declaration = entry as Record<string, unknown>;
+        const checksum = declaration.sha256 ?? declaration.checksum;
+        return (
+          declaration.path === relativePath &&
+          (checksum === file.object.checksum ||
+            `sha256:${checksum}` === file.object.checksum)
+        );
+      });
+    });
+    const type =
+      sources.length === 1
+        ? sources[0]!.type
+        : sources.length === 0 &&
+            file === files[0] &&
+            referenceDeclarations.some(
+              (references) =>
+                posix.dirname(references.path) === posix.dirname(file.path),
+            )
+          ? 'research-report-delivery'
+          : undefined;
+    if (type)
+      visualFiles.push({
+        objectId: file.object.id,
+        checksum: file.object.checksum,
+        manifestType: type,
+      });
+  }
+
   outputHashes.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   inputHashes.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
 
@@ -617,7 +730,13 @@ export async function extractScienceDeliveryArtifacts(
     )}`;
 
   return {
-    manifestType,
+    manifestType:
+      manifestType ??
+      archiveManifestType ??
+      (referenceDeclarations.length || archiveHasReferences
+        ? 'research-report-delivery'
+        : undefined),
+    visualFiles,
     inputTreeDigest,
     outputTreeDigest,
     envLock,
@@ -670,68 +789,17 @@ export function createDeliveryScienceGateEvaluator(
     }
 
     const extracted = await extractScienceDeliveryArtifacts(files, signal);
-    const verified = await verifier.verifyBatch(extracted.citations, signal);
+    if (!extracted.manifestType) return null;
 
-    let finalVerdict = verified.verdict;
-    let finalSummary = verified.summary;
-    if (extracted.archiveWarnings.length > 0) {
-      const extraEntries = [...verified.summary.entries];
-      const extraWarningIds = new Set(verified.summary.warningIds);
-      let verifiedCount = verified.summary.verifiedCount;
-      let warnCount = verified.summary.warnCount;
-      for (const archiveWarning of extracted.archiveWarnings) {
-        const warnId =
-          `warn:archive:${sha256(archiveWarning.path).slice(0, 16)}`.slice(
-            0,
-            120,
-          );
-        extraWarningIds.add(warnId);
-        const archiveEntry = {
-          id: warnId,
-          doi: `archive:${posix.basename(archiveWarning.path)}`.slice(0, 256),
-          status: 'warn_unverified' as const,
-          reasons: [`archive_inspection_failed:${archiveWarning.code}`],
-          sources: {
-            crossref: 'skipped' as const,
-            openalex: 'skipped' as const,
-            semanticScholar: 'skipped' as const,
-          },
-          url: null,
-          title: `ZIP archive could not be unpacked for citation inspection (${archiveWarning.code})`,
-        };
-        if (extraEntries.length < 200) {
-          extraEntries.push(archiveEntry);
-          warnCount += 1;
-        } else {
-          // Preserve all blocked entries and stay strictly within schema max(200)
-          // by replacing the last verified entry (if any) so warnCount >= 1 and
-          // totalCitations === verifiedCount + warnCount + blockedCount holds.
-          let replaceIdx = -1;
-          for (let i = extraEntries.length - 1; i >= 0; i -= 1) {
-            if (extraEntries[i]!.status === 'verified') {
-              replaceIdx = i;
-              break;
-            }
-          }
-          if (replaceIdx >= 0) {
-            extraEntries[replaceIdx] = archiveEntry;
-            verifiedCount -= 1;
-            warnCount += 1;
-          }
-        }
-      }
-      finalSummary = {
-        ...verified.summary,
-        totalCitations: extraEntries.length,
-        verifiedCount,
-        warnCount,
-        warningIds: [...extraWarningIds].sort().slice(0, 50),
-        entries: extraEntries,
-      };
-      if (finalVerdict !== 'blocked') {
-        finalVerdict = 'warn';
-      }
-    }
+    const verified = await verifier.verifyBatch(extracted.citations, signal);
+    const hasArchiveWarnings = extracted.archiveWarnings.length > 0;
+    const finalVerdict =
+      hasArchiveWarnings && verified.verdict !== 'blocked'
+        ? 'warn'
+        : verified.verdict;
+    const finalSummary = hasArchiveWarnings
+      ? { ...verified.summary, archiveWarnings: [...extracted.archiveWarnings] }
+      : verified.summary;
 
     if (verified.upstream429Count > 0) {
       emitMetric({
@@ -763,6 +831,9 @@ export function createDeliveryScienceGateEvaluator(
       totalCitations: finalSummary.totalCitations,
       verifiedCount: finalSummary.verifiedCount,
       warnCount: finalSummary.warnCount,
+      ...(hasArchiveWarnings && {
+        archiveWarningCount: extracted.archiveWarnings.length,
+      }),
       blockedCount: finalSummary.blockedCount,
       retractedCount: finalSummary.retractedCount,
       fabricatedCount: finalSummary.fabricatedCount,
@@ -777,6 +848,7 @@ export function createDeliveryScienceGateEvaluator(
       packId: packState.packId,
       packVersion: packState.packVersion,
       manifestType: extracted.manifestType,
+      visualFiles: extracted.visualFiles,
       inputTreeDigest: extracted.inputTreeDigest,
       outputTreeDigest: extracted.outputTreeDigest,
       verdict: finalVerdict,

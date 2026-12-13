@@ -17,6 +17,7 @@ import {
   listScienceBundles,
   markScienceBundleAnnotationAddressed,
   openScienceDraftPreview,
+  openScienceRasterPreview,
   readScienceBundleSeries,
   withQueuedDatabaseRead,
 } from '@allrice/database';
@@ -37,6 +38,7 @@ export interface ScienceReviewBoardHttpDependencies {
   memberContext(request: Request): Promise<RequestContext | null>;
   listBundles: typeof listScienceBundles;
   openDraftPreview: typeof openScienceDraftPreview;
+  openRasterPreview: typeof openScienceRasterPreview;
   storage(): Pick<StoragePort, 'get'>;
   readSeries: typeof readScienceBundleSeries;
   addAnnotation: typeof addScienceBundleAnnotation;
@@ -453,6 +455,59 @@ export function createScienceReviewBoardHandlers(
       }
     },
 
+    async previewRaster(
+      request: Request,
+      route: {
+        params: Promise<{ panelEmployeeInstanceId: string; objectId: string }>;
+      },
+    ): Promise<Response> {
+      try {
+        const context = await withQueuedDatabaseRead(request.signal, () =>
+          dependencies.memberContext
+            ? dependencies.memberContext(request)
+            : getRequestContext(request),
+        );
+        if (!context || context.actor.type !== 'user')
+          throw new DataAccessError('authentication_required');
+        const { panelEmployeeInstanceId, objectId } = await route.params;
+        const employeeInstanceId = UuidSchema.parse(
+          panelEmployeeInstanceId,
+        ).toLowerCase();
+        const workspaceId = UuidSchema.parse(
+          new URL(request.url).searchParams.get('workspaceId'),
+        ).toLowerCase();
+        assertExpectedIdentityHeaders(request, context, workspaceId);
+        assertWorkspaceAuthorized(context, workspaceId);
+        const preview = await (
+          dependencies.openRasterPreview ?? openScienceRasterPreview
+        )(
+          context,
+          { workspaceId, employeeInstanceId, objectId },
+          (dependencies.storage ?? getStorageAdapter)(),
+          request.signal,
+        );
+        const bytes = await readPanelResourceBytes(
+          preview,
+          preview.maximum,
+          request.signal,
+        );
+        if (!boundedRaster(bytes, preview.mediaType, 'science'))
+          throw new ScienceReviewBoardError('bundle_not_found');
+        await preview.reauthorize(request.signal);
+        request.signal.throwIfAborted();
+        return applyHeaders(
+          new Response(bytes, {
+            headers: {
+              'Content-Type': preview.mediaType,
+              'Content-Length': String(bytes.byteLength),
+            },
+          }),
+        );
+      } catch (error) {
+        return mapScienceReviewBoardError(error);
+      }
+    },
+
     async previewDraft(
       request: Request,
       route: {
@@ -513,7 +568,7 @@ export function createScienceReviewBoardHandlers(
         );
         const image = preview.mediaType === 'image/png';
         if (image) {
-          if (!boundedRaster(bytes, 'image/png'))
+          if (!boundedRaster(bytes, 'image/png', 'science'))
             throw new ScienceReviewBoardError('bundle_not_found');
         } else {
           try {

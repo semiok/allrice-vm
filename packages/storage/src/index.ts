@@ -5,3 +5,4 @@ export * from './signed-access.ts';
 export * from './png-artifact.ts';
 export * from './host-history.ts';
 export * from './host-history-source.ts';
+export * from './bounded-raster.ts';

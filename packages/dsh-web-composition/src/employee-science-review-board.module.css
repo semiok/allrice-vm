@@ -129,6 +129,15 @@
   gap: var(--ar-space-1);
 }
 
+.l1Row[data-tone='warn'] {
+  border-color: var(--dsw-alias-state-warn-label);
+}
+
+.l1Verified > summary {
+  font: var(--ar-font-label);
+  cursor: pointer;
+}
+
 .l1RowTop {
   display: flex;
   align-items: center;
@@ -190,22 +199,6 @@
   border-color: var(--dsw-alias-state-error-primary);
 }
 
-.overrideForm {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ar-space-2);
-  padding-top: var(--ar-space-2);
-  border-top: 1px solid var(--dsw-alias-border-l1);
-}
-
-.overrideActions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: var(--ar-space-2);
-  flex-wrap: wrap;
-}
-
 .bundleStrip {
   flex: none;
   padding: var(--ar-space-2) var(--ar-space-3);
@@ -213,15 +206,29 @@
   background: var(--dsw-alias-bg-base);
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: var(--ar-space-1);
-  overflow-x: auto;
-  scrollbar-width: thin;
+  min-width: 0;
+  max-height: 30%;
+  overflow-y: auto;
 }
 
 .bundleChip {
-  flex: none;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.bundleChipText {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.selectionButton[aria-pressed='true'],
+.selectionButton[aria-pressed='true']:hover {
+  background: var(--dsw-static-neutral-bluish-750);
+  color: var(--dsw-static-neutral-bluish-00);
 }
 
 .noticeContent {
@@ -270,12 +277,6 @@
 
 .rbScroll > * {
   flex: none;
-}
-
-.draftBannerRow {
-  display: flex;
-  flex-direction: column;
-  gap: var(--ar-space-2);
 }
 
 .plotShell {
@@ -868,41 +869,4 @@
     transition-duration: 0.01ms;
     animation-duration: 0.01ms;
   }
-}
-
-.partitions {
-  flex: none;
-  min-width: 0;
-  background: var(--dsw-alias-bg-base);
-  border-bottom: 1px solid var(--dsw-alias-border-l1);
-}
-
-.partitionLabel {
-  padding: var(--ar-space-1) var(--ar-space-3);
-  color: var(--dsw-alias-label-secondary);
-  font: var(--ar-font-caption);
-}
-
-summary.partitionLabel {
-  cursor: pointer;
-}
-
-.candidateBanner {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--dsw-alias-bg-base);
-}
-
-.draftImage {
-  display: block;
-  max-width: 100%;
-  height: auto;
-  margin-inline: auto;
-}
-
-.draftText {
-  margin: 0;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }

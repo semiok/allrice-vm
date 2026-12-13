@@ -1,10 +1,12 @@
 import { posix } from 'node:path';
 import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
+import { boundedRaster } from '@allrice/storage';
 import { MATERIALS_SCIENCE_PACK_ID, UuidSchema } from '@allrice/contracts';
 import type { CapturedDEntryDeliveryFile } from './d-entry-native-delivery.ts';
 import type { DEntryNativeRunCandidate } from './d-entry-native-execution.ts';
-import { ScienceReviewBoardError } from './science-review-board.ts';
+import { ScienceReviewBoardError } from './science-review-board-error.ts';
+import { isScienceRaster, scienceVisualCondition } from './science-visual.ts';
 
 type Owner = Pick<
   DEntryNativeRunCandidate,
@@ -28,6 +30,7 @@ export async function nativeDeliveryHeads(
       id: string;
       series_id: string;
       version: number;
+      created_at: Date;
       file_name: string;
     }[]
   >`
@@ -39,11 +42,12 @@ export async function nativeDeliveryHeads(
       where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
         and d.owner_id=${ownerId} and d.session_id=${threadId}
         and left(a.request_id, ${prefix.length})=any(${prefixes}::text[])
+        and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'
       order by prefix, d.version desc
     )
-    select m.prefix, v.id, v.series_id, v.version, m.file_name from matched m
+    select m.prefix, v.id, v.series_id, v.version, v.created_at, m.file_name from matched m
     cross join lateral (
-      select id,series_id,version from allrice_deliverable_versions
+      select id,series_id,version,created_at from allrice_deliverable_versions
       where series_id=m.series_id and organization_id=${organizationId} and workspace_id=${workspaceId}
         and owner_id=${ownerId} and session_id=${threadId}
       order by version desc limit 1
@@ -93,6 +97,9 @@ function invalid(): never {
 // With no public primary-file selector only one sibling is unambiguous.
 export function capturedScienceRevision(
   files: readonly CapturedDEntryDeliveryFile[],
+  isVisual: (file: CapturedDEntryDeliveryFile) => boolean = (file) =>
+    isScienceRaster(file.format, file.object.mediaType) &&
+    boundedRaster(file.bytes, file.object.mediaType, 'science'),
 ) {
   for (const manifest of files) {
     if (posix.basename(manifest.path).toLowerCase() !== 'manifest.json')
@@ -121,7 +128,8 @@ export function capturedScienceRevision(
       files.length !== 2 ||
       !target ||
       posix.dirname(target.path) !== posix.dirname(manifest.path) ||
-      posix.basename(target.path).toLowerCase() === 'manifest.json'
+      posix.basename(target.path).toLowerCase() === 'manifest.json' ||
+      !isVisual(target)
     )
       invalid();
     return {
@@ -156,7 +164,10 @@ export async function scienceRevisionParent(
   const { organizationId, workspaceId, ownerId, prompt, attempt } = candidate;
   const { seriesId, parentVersionId, replacesFeedbackIds } = revision;
   const rows = await tx<{ id: string; series_id: string; version: number }[]>`
-    select d.id, d.series_id, d.version
+    select d.id, d.series_id, (
+      select max(v.version) from allrice_deliverable_versions v
+      where v.series_id=d.series_id
+    ) as version
     from allrice_deliverable_versions d
     join allrice_chat_sessions c on c.id=d.session_id and c.owner_id=d.owner_id
       and c.archived_at is null and coalesce(c.employee_instance_id,c.employee_assignment_id)=${prompt.employeeInstanceId}
@@ -177,8 +188,25 @@ export async function scienceRevisionParent(
     where d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
       and d.owner_id=${ownerId} and d.session_id=${prompt.threadId}
       and d.id=${parentVersionId} and d.series_id=${seriesId}
-      and not exists (select 1 from allrice_deliverable_versions v
-                      where v.series_id=d.series_id and v.version>d.version)
+      and ${scienceVisualCondition(tx)}
+      and not exists (
+        select 1
+        from allrice_deliverable_versions d
+        join allrice_storage_objects o on o.id=d.object_id
+          and o.state='ready' and o.deleted_at is null
+          and (o.retention_until is null or o.retention_until>clock_timestamp())
+        left join allrice_workbench_artifacts a on a.version_id=d.id
+        left join allrice_science_delivery_receipts r on r.deliverable_version_id=d.id
+          and r.organization_id=d.organization_id and r.workspace_id=d.workspace_id
+          and r.owner_id=d.owner_id and r.thread_id=d.session_id and r.candidate_digest=o.checksum
+        where d.series_id=${seriesId}
+          and d.organization_id=${organizationId} and d.workspace_id=${workspaceId}
+          and d.owner_id=${ownerId} and d.session_id=${prompt.threadId}
+          and d.version > (
+            select v.version from allrice_deliverable_versions v where v.id=${parentVersionId}
+          )
+          and ${scienceVisualCondition(tx)}
+      )
       and f.id=any(${replacesFeedbackIds}::uuid[])
     order by f.id
     ${publish ? tx`for share of d nowait for update of f nowait` : tx``}`;

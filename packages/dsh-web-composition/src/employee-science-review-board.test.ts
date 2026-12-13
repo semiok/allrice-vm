@@ -241,7 +241,7 @@ describe('employee-science-review-board pure guards & helpers', () => {
     // Raster URL helper produces safe same-origin authenticated panel download route
     const rasterUrl = buildScienceRasterUrl(makeScope(), OBJ_ID);
     expect(rasterUrl).toBe(
-      `/api/v1/d-entry/panels/${EMP_A}/deliverables/${OBJ_ID}/download?workspaceId=${WS_A}`,
+      `/api/v1/d-entry/employees/${EMP_A}/science/rasters/${OBJ_ID}?workspaceId=${WS_A}`,
     );
     expect(isSafeSameOriginRasterUrl(rasterUrl)).toBe(true);
     expect(buildScienceRasterUrl(makeScope(), undefined)).toBeUndefined();
@@ -479,23 +479,23 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
     }
   });
 
-  it('aborts in-flight write/draft/override actions on scope switch and evicts cache on override 404 (P1-3)', async () => {
+  it('aborts an in-flight revision draft on scope switch and evicts cache when the version is removed (P1-3)', async () => {
     const cache = createScienceReviewBoardCache();
     const scopeA = makeScope();
     const scopeB = makeScope({ employeeInstanceId: EMP_B });
 
     const originalFetch = globalThis.fetch;
+    let missingVersion = false;
     globalThis.fetch = vi.fn((input, init) => {
       const url = String(input);
-      if (url.includes('/override')) {
-        return Promise.resolve(
-          new Response(JSON.stringify({ message: '回执不存在' }), {
-            status: 404,
-            headers: { 'Content-Type': 'application/json' },
-          }),
-        );
-      }
       if (url.includes('/revision-draft')) {
+        if (missingVersion)
+          return Promise.resolve(
+            new Response(JSON.stringify({ message: '版本不存在' }), {
+              status: 404,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
         return new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener(
             'abort',
@@ -538,18 +538,14 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       await expect(pendingDraft).rejects.toMatchObject({ name: 'AbortError' });
       expect(cache.peekList(scopeA, { threadId: THREAD_ID })).toBeUndefined();
 
-      // Re-populate scopeA then trigger 404 on override -> evicts everything
       await cache.listBundles(scopeA, ac.signal);
       expect(cache.getCachedCounts().list).toBe(1);
+      missingVersion = true;
       await expect(
-        cache.overrideCitationWarning(
+        cache.createRevisionDraft(
           scopeA,
-          'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
-          {
-            candidateDigest: CHECKSUM,
-            warningIds: ['warn-1'],
-            reason: 'Verified DOI against publisher PDF',
-          },
+          VER_1,
+          { annotationIds: ['dddddddd-dddd-4ddd-8ddd-dddddddddddd'] },
           ac.signal,
         ),
       ).rejects.toBeInstanceOf(ScienceReviewBoardClientError);
@@ -815,7 +811,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       expect(renderPane()).not.toContain('当前员工未启用材料科研能力包');
       expect(renderPane()).toContain('正在加载科研评审板…');
       // Populate industry pack + science bundles cache for scopeA
-      const waitForPack = () =>
+      const waitForPack = (bypassCache = false) =>
         readScopedIndustryPacks(
           {
             organizationId: ORG_A,
@@ -825,6 +821,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
             loginSessionId: 'session-alpha',
           },
           new AbortController().signal,
+          { bypassCache },
         );
       await waitForPack();
       expect(packReads).toBe(1);
@@ -836,25 +833,22 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
 
       expect(renderPane()).toContain('data-slot="science-review-board"');
 
-      // Join the exact in-flight request issued by the slot, without timing sleeps.
       packResponse = 'failed';
       directoryListener!();
-      expect(renderPane()).toContain('正在加载科研评审板…');
-      await expect(waitForPack()).rejects.toMatchObject({ status: 503 });
-      expect(renderPane()).toContain('暂时无法读取材料科研能力包状态');
-      expect(renderPane()).toContain('role="alert"');
-      expect(renderPane()).toContain('重试加载');
-      expect(renderPane()).not.toContain('当前员工未启用材料科研能力包');
-      expect(renderPane()).not.toContain('data-slot="science-review-board"');
+      expect(renderPane()).toContain('data-slot="science-review-board"');
+      await expect(waitForPack(true)).rejects.toMatchObject({ status: 503 });
+      expect(renderPane()).toContain('data-slot="science-review-board"');
+      expect(renderPane()).not.toContain('正在加载科研评审板…');
 
       packResponse = 'disabled';
       directoryListener!();
-      expect(renderPane()).toContain('正在加载科研评审板…');
-      await waitForPack();
+      expect(renderPane()).toContain('data-slot="science-review-board"');
+      await waitForPack(true);
       expect(renderPane()).toContain('当前员工未启用材料科研能力包');
+      expect(sharedScienceReviewBoardCache.getScopeKey()).toBeNull();
       packResponse = 'enabled';
       directoryListener!();
-      await waitForPack();
+      await waitForPack(true);
       expect(renderPane()).toContain('data-slot="science-review-board"');
       expect(packReads).toBe(4);
 

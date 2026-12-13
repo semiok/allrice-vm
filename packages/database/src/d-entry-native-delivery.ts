@@ -4,7 +4,6 @@ import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
 import {
   makeObjectKey,
-  ScienceManifestTypeSchema,
   type DeliveryFormat,
   type RequestContext,
   type StorageObject,
@@ -15,13 +14,14 @@ import { withRetryableTransaction } from './core/transaction-retries.ts';
 import { DataAccessError } from './data.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import type { DEntryNativeRunCandidate } from './d-entry-native-execution.ts';
-import { ScienceReviewBoardError } from './science-review-board.ts';
+import { ScienceReviewBoardError } from './science-review-board-error.ts';
 import {
   addressScienceRevision,
   capturedScienceRevision,
   nativeDeliveryHeads,
   scienceRevisionParent,
 } from './native-delivery-lineage.ts';
+import { scienceVisualCondition } from './science-visual.ts';
 import { allocateWorkbenchFileName } from './workbench-file-name.ts';
 import {
   ScienceGateEvaluationSchema,
@@ -291,13 +291,20 @@ export async function publishCapturedDEntryDelivery(
     rawScienceEvaluation !== null && rawScienceEvaluation !== undefined
       ? ScienceGateEvaluationSchema.parse(rawScienceEvaluation)
       : null;
-  const isScienceDraftOnly =
-    scienceEvaluation !== null &&
-    (scienceEvaluation.verdict === 'warn' ||
-      scienceEvaluation.verdict === 'blocked');
+  const visualFile = (file: CapturedDEntryDeliveryFile) =>
+    scienceEvaluation?.visualFiles?.find(
+      (entry) =>
+        entry.objectId === file.object.id &&
+        entry.checksum === file.object.checksum,
+    );
   const revision =
     scienceEvaluation && scienceEvaluation.verdict !== 'blocked'
-      ? capturedScienceRevision(files)
+      ? capturedScienceRevision(
+          files,
+          scienceEvaluation?.visualFiles
+            ? (file) => Boolean(visualFile(file))
+            : undefined,
+        )
       : undefined;
   const scope = {
     organizationId,
@@ -538,8 +545,7 @@ export async function publishCapturedDEntryDelivery(
               posix.dirname(sibling.path) === posix.dirname(path) &&
               posix.basename(sibling.path).toLowerCase() !== 'manifest.json',
           );
-        if (isScienceDraftOnly) {
-          const draftVerdict = scienceEvaluation.verdict as 'warn' | 'blocked';
+        if (scienceEvaluation?.verdict === 'blocked') {
           const draftSummary = {
             ...scienceEvaluation.citationSummary,
             draftDelivery: {
@@ -550,7 +556,6 @@ export async function publishCapturedDEntryDelivery(
               requestPrefix: prefix,
               executionId: candidate.executionId,
               sizeBytes: object.sizeBytes,
-              ...(revisionForFile && { revision: revisionForFile }),
               ...(companionManifest && { companionManifest: true as const }),
             },
           };
@@ -572,7 +577,7 @@ export async function publishCapturedDEntryDelivery(
             outputTreeDigest: scienceEvaluation.outputTreeDigest,
             deliverableVersionId: null,
             draftObjectId: object.id,
-            citationVerdict: draftVerdict,
+            citationVerdict: 'blocked',
             citationSummary: draftSummary,
             envLock: scienceEvaluation.envLock,
           });
@@ -582,17 +587,17 @@ export async function publishCapturedDEntryDelivery(
               ${organizationId},
               ${workspaceId},
               ${ownerId},
-              ${draftVerdict === 'blocked' ? 'science.citation_gate.blocked' : 'science.citation_gate.warned'},
+              'science.citation_gate.blocked',
               'science_delivery_receipt',
               ${receipt.id},
-              ${draftVerdict === 'blocked' ? 'denied' : 'allowed'},
-              ${draftVerdict === 'blocked' ? 'citation_l1_blocked' : 'citation_l1_warn'},
+              'denied',
+              'citation_l1_blocked',
               ${tx.json({
                 runId,
                 threadId: prompt.threadId,
                 draftObjectId: object.id,
                 candidateDigest: object.checksum,
-                verdict: draftVerdict,
+                verdict: 'blocked',
                 blockedCount: scienceEvaluation.citationSummary.blockedCount,
                 warnCount: scienceEvaluation.citationSummary.warnCount,
               })}
@@ -620,6 +625,7 @@ export async function publishCapturedDEntryDelivery(
         await tx`insert into allrice_deliverable_versions
           (id, organization_id, workspace_id, owner_id, object_id, series_id, version, parent_version_id, session_id, file_name, format)
           values (${versionId}, ${organizationId}, ${workspaceId}, ${ownerId}, ${object.id}, ${previous?.series_id ?? randomUUID()}, ${(previous?.version ?? 0) + 1}, ${previous?.id ?? null}, ${prompt.threadId}, ${fileName}, ${format})`;
+        const visual = visualFile(file);
         const provenance = scienceEvaluation
           ? {
               kind: 'tool_result',
@@ -629,8 +635,13 @@ export async function publishCapturedDEntryDelivery(
               scienceBundle: {
                 packId: scienceEvaluation.packId,
                 packVersion: scienceEvaluation.packVersion,
-                manifestType: scienceEvaluation.manifestType,
+                manifestType:
+                  visual?.manifestType ?? scienceEvaluation.manifestType,
                 citationVerdict: scienceEvaluation.verdict,
+                ...(scienceEvaluation.visualFiles && {
+                  visual: Boolean(visual),
+                }),
+                ...(visual?.preview && { preview: visual.preview }),
                 ...revisionForFile,
                 ...(companionManifest && { companionManifest: true }),
               },
@@ -780,26 +791,32 @@ export async function resolveDEntryNativeDelivery(
   const sql = getDatabase();
   const exact =
     occurrence === undefined
-      ? sql``
+      ? sql`and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'`
       : sql`and a.request_id=${prefix + z.hash('sha256').parse(occurrence)}`;
   const [object] = await sql<
     {
       object_id: string;
       series_id: string;
       version_id: string;
-      science_type: string | null;
+      science_visual: boolean | null;
     }[]
   >`
-    select v.object_id, v.series_id, v.id as version_id,
-      case when a.provenance #>> '{scienceBundle,companionManifest}' is distinct from 'true'
-        then a.provenance #>> '{scienceBundle,manifestType}' end as science_type
-    from allrice_deliverable_versions v
-    join allrice_workbench_artifacts a on a.version_id=v.id
-    join allrice_chat_sessions s on s.id=v.session_id and s.organization_id=v.organization_id
-      and s.workspace_id=v.workspace_id and s.owner_id=v.owner_id
-    join allrice_storage_objects o on o.id=v.object_id
-    where v.organization_id=${context.organizationId} and v.workspace_id=${selection.workspaceId}
-      and v.owner_id=${context.actor.id} and s.id=${selection.threadId}
+    select d.object_id, d.series_id, d.id as version_id,
+      (${scienceVisualCondition(sql)}) as science_visual
+    from allrice_deliverable_versions d
+    join allrice_workbench_artifacts a on a.version_id=d.id
+    join allrice_chat_sessions s on s.id=d.session_id and s.organization_id=d.organization_id
+      and s.workspace_id=d.workspace_id and s.owner_id=d.owner_id
+    join allrice_storage_objects o on o.id=d.object_id
+    left join lateral (
+      select r0.manifest_type from allrice_science_delivery_receipts r0
+      where r0.organization_id=d.organization_id and r0.workspace_id=d.workspace_id
+        and r0.owner_id=d.owner_id and r0.thread_id=d.session_id and r0.deliverable_version_id=d.id
+        and r0.run_id=a.run_id and r0.request_id=a.request_id and r0.candidate_digest=o.checksum
+      order by r0.created_at desc, r0.id desc limit 1
+    ) r on true
+    where d.organization_id=${context.organizationId} and d.workspace_id=${selection.workspaceId}
+      and d.owner_id=${context.actor.id} and s.id=${selection.threadId}
       and s.execution_generation='4.0' and s.archived_at is null
       and (s.d_entry_native_root is not null or exists (
         select 1 from allrice_d_entry_employee_sessions root
@@ -811,12 +828,12 @@ export async function resolveDEntryNativeDelivery(
       and left(a.request_id, ${prefix.length})=${prefix}
       ${exact}
       and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
-    order by v.version desc limit 1
+    order by d.version desc limit 1
   `;
   if (!object) throw new DataAccessError('not_found');
   return {
     objectId: object.object_id,
-    ...(ScienceManifestTypeSchema.safeParse(object.science_type).success && {
+    ...(object.science_visual && {
       scienceBundle: {
         seriesId: object.series_id,
         versionId: object.version_id,

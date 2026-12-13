@@ -81,12 +81,17 @@
   display: flex;
   flex: none;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-2);
   padding-block: 2px 1px;
   padding-inline: calc(
     var(--document-back-inset, var(--document-side-inset)) - var(--ar-space-2)
   );
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-base);
+}
+.backBar:has(> :nth-child(2)) {
+  padding-inline-end: var(--ar-space-2);
 }
 .backBar > button[data-slot='workbench-button'] {
   /* The chevron artwork has 4px more left whitespace than the file glyph. */

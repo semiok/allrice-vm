@@ -5,12 +5,10 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
 } from '@allrice/contracts';
-import { getPrivateFileStagingReader } from './authorized-file-resource.ts';
 import * as database from './core/client.ts';
 import { transactionRetryCounts } from './core/transaction-retries.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
-  DataAccessError,
   completeStorageDelete,
   getStoredFile,
   prepareStorageDelete,
@@ -42,7 +40,7 @@ import {
   runtimeFixtureStorage,
 } from './runtime.fixture.ts';
 import {
-  applyScienceGateOverride,
+  restoreScienceWarningDelivery,
   getScienceDeliveryReceipt,
   isOrganizationMaterialsSciencePackEnabled,
   listScienceDeliveryReceiptsForThread,
@@ -523,7 +521,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     }
   }, 30_000);
 
-  it('enforces out-of-transaction evaluation (D3), hard-blocks retracted citations, and rejects blocked overrides', async () => {
+  it('enforces out-of-transaction evaluation (D3), hard-blocks retracted citations and rejects historical recovery of blocked files', async () => {
     const env = await prepareDeliveryContext({ enablePack: true });
     try {
       const { db } = fixture;
@@ -623,24 +621,17 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         completeStorageDelete(env.context, blockedReceipt.draftObjectId!),
       ).rejects.toMatchObject({ code: 'not_found' });
 
-      // applyScienceGateOverride MUST reject blocked receipts with receipt_blocked_unoverridable!
+      const [, blockedCoordinate, blockedOccurrence] =
+        blockedReceipt.requestId.split(':');
       await expect(
-        applyScienceGateOverride(
+        restoreScienceWarningDelivery(
           env.context,
-          env.owner.employeeInstanceId,
-          blockedReceipt.id,
-          {
-            workspaceId: env.owner.workspaceId,
-            candidateDigest: blockedReceipt.candidateDigest,
-            warningIds: ['warn:doi:10.1038/retracted-paper'],
-            reason: 'Attempting illegal override of blocked retracted citation',
-          },
+          selection,
+          blockedCoordinate!,
+          blockedOccurrence!,
           db,
         ),
-      ).rejects.toMatchObject({
-        name: 'ScienceCitationGateError',
-        code: 'receipt_blocked_unoverridable',
-      });
+      ).rejects.toMatchObject({ code: 'not_found' });
 
       // Raw DB guard: inserting an override for a blocked receipt violates composite FK (23503).
       await expect(
@@ -753,7 +744,18 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         signal,
         counter.db,
         beforePublish,
-        { evaluateScienceGate: async () => makeEvaluation(verdict) },
+        {
+          evaluateScienceGate: async ({ files }) => ({
+            ...makeEvaluation(verdict),
+            visualFiles: files
+              .filter(({ format }) => format === 'png')
+              .map(({ object }) => ({
+                objectId: object.id,
+                checksum: object.checksum,
+                manifestType: 'research-figure-bundle' as const,
+              })),
+          }),
+        },
       );
     const { workspaceId, employeeInstanceId } = env.owner;
     const firstPath = '/work/si_band_v1.png';
@@ -823,7 +825,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     };
   }
 
-  it('publishes only the reviewed warn revision as v2, keeps the manifest as evidence, and rejects stale approvals', async () => {
+  it('publishes warn revisions with their manifests and skips an old ZIP head without changing history', async () => {
     const env = await prepareDeliveryContext();
     const { db } = fixture;
     try {
@@ -839,157 +841,75 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         declaration,
         list,
       } = await prepareRevision(env);
-      const offer = () =>
-        publish(env, 21, nextPath, declaration, undefined, 'warn');
-      const draft = await offer();
-      const stale = await publish(
-        env,
-        22,
-        '/work/revised.png',
-        declaration,
-        undefined,
-        'warn',
-      );
-      const [report, manifest] = draft.receipts;
-      expect(draft.outcome).toBe('warn_draft');
-      expect(report!.citationSummary.draftDelivery).toMatchObject({
-        revision: {
-          ...declaration,
-          manifestObjectId: manifest!.draftObjectId,
-          manifestChecksum: manifest!.candidateDigest,
-        },
+      const selection = {
+        workspaceId,
+        employeeInstanceId,
+        threadId: env.f.session,
+      };
+      for (const extension of ['zip', 'docx', 'md']) {
+        await expect(
+          publish(env, 21, `/work/replacement.${extension}`, declaration),
+        ).rejects.toMatchObject({ code: 'invalid_annotation_state' });
+      }
+
+      const oldZip = await publish(env, 22, '/work/old-substitute.zip');
+      const zipVersionId = oldZip.versionIds[0]!;
+      await db`update allrice_deliverable_versions
+        set series_id=${seriesId}, version=2, parent_version_id=${parentVersionId}
+        where id=${zipVersionId}`;
+      expect((await list()).bundles).toMatchObject([
+        { seriesId, latestVersion: 1, versionCount: 1 },
+      ]);
+
+      const publishWarn = () =>
+        publish(env, 23, nextPath, declaration, undefined, 'warn');
+      const result = await publishWarn();
+      expect(result.outcome).toBe('published');
+      const [versionId, manifestVersionId] = result.versionIds;
+      const [receipt, manifest] = result.receipts;
+      expect(receipt).toMatchObject({
+        deliverableVersionId: versionId,
+        draftObjectId: null,
+        citationVerdict: 'warn',
+        override: null,
       });
-      expect((await read()).versions[0]!.annotations[0]!.state).toBe(
-        'submitted',
-      );
-      expect(
-        (await list()).draftReceipts.map((r) => r.receiptId).sort(),
-      ).toEqual([report!.id, stale.receipts[0]!.id].sort());
-      const get = vi.fn(env.storage.get.bind(env.storage));
-      const preview = (receipt: (typeof draft.receipts)[number]) =>
-        openScienceDraftPreview(
-          env.context,
-          {
-            workspaceId,
-            employeeInstanceId,
-            threadId: env.f.session,
-            receiptId: receipt.id,
-            candidateDigest: receipt.candidateDigest,
-          },
-          { get },
-          new AbortController().signal,
-          db,
-        );
-      const [, coordinate, occurrence] = report!.requestId.split(':');
+      expect(manifest).toMatchObject({
+        deliverableVersionId: manifestVersionId,
+        draftObjectId: null,
+      });
+      const [, hash, occurrence] = receipt!.requestId.split(':');
       await expect(
-        findDEntryNativeDelivery(
-          env.context,
-          {
-            workspaceId,
-            employeeInstanceId,
-            threadId: env.f.session,
-          },
-          coordinate!,
-          occurrence!,
-        ),
-      ).rejects.toMatchObject({ code: 'not_found' });
-      await expect(preview(manifest!)).rejects.toMatchObject({
-        code: 'bundle_not_found',
-      });
-      expect(get).not.toHaveBeenCalled();
-      const candidate = await preview(report!);
-      const reader = getPrivateFileStagingReader(await candidate.open());
-      const bytes: Uint8Array[] = [];
-      for (
-        let chunk = await reader.read();
-        !chunk.done;
-        chunk = await reader.read()
-      )
-        bytes.push(chunk.value);
-      reader.releaseLock();
-      expect(Buffer.concat(bytes).toString()).toBe('figure-21');
-      await candidate.reauthorize(new AbortController().signal);
-      const release = (receipt: (typeof draft.receipts)[number]) =>
-        applyScienceGateOverride(
-          env.context,
-          employeeInstanceId,
-          receipt.id,
-          {
-            workspaceId,
-            candidateDigest: receipt.candidateDigest,
-            warningIds: receipt.citationSummary.warningIds,
-            reason: 'Manually verified on the publisher website',
-          },
-          db,
-        );
-      await expect(release(manifest!)).rejects.toMatchObject({
-        code: 'receipt_not_found',
-      });
-      const approved = await release(report!);
-      expect(approved).toMatchObject({
-        seriesId,
-        version: 2,
-        fileName: 'si_band_v2.png',
-      });
-      await expect(
-        candidate.reauthorize(new AbortController().signal),
-      ).rejects.toMatchObject({
-        code: 'bundle_not_found',
-      });
-      await expect(preview(report!)).rejects.toMatchObject({
-        code: 'bundle_not_found',
-      });
-      await expect(
-        findDEntryNativeDelivery(
-          env.context,
-          {
-            workspaceId,
-            employeeInstanceId,
-            threadId: env.f.session,
-          },
-          coordinate!,
-          occurrence!,
-        ),
-      ).resolves.toBe(report!.draftObjectId);
-      const resultVersionId = approved.publishedVersionId;
+        resolveDEntryNativeDelivery(env.context, selection, hash!, occurrence!),
+      ).resolves.toMatchObject({ scienceBundle: { seriesId, versionId } });
       expect((await read()).versions).toMatchObject([
         {
-          versionId: resultVersionId,
+          version: 3,
+          versionId,
           parentVersionId,
           replacesFeedbackIds: [annotation.id],
         },
         {
+          version: 1,
           versionId: parentVersionId,
-          annotations: [{ state: 'addressed', resultVersionId }],
+          annotations: [{ state: 'addressed', resultVersionId: versionId }],
         },
       ]);
-      const [artifact] =
-        await db`select provenance->'scienceBundle' as bundle from allrice_workbench_artifacts where version_id=${resultVersionId}`;
-      expect(artifact?.bundle).toMatchObject({
-        ...declaration,
-        manifestObjectId: manifest!.draftObjectId,
-        manifestChecksum: manifest!.candidateDigest,
-        overrideId: approved.overrideId,
-      });
-      await expect(offer()).resolves.toMatchObject({
-        outcome: 'published',
-        versionIds: [resultVersionId],
-      });
-      await expect(release(report!)).rejects.toMatchObject({
-        code: 'receipt_already_published',
-      });
-      await expect(release(stale.receipts[0]!)).rejects.toMatchObject({
-        code: 'invalid_annotation_state',
-      });
       expect((await list()).bundles).toMatchObject([
-        { seriesId, latestVersion: 2 },
-      ]);
-      expect((await list()).draftReceipts.map((r) => r.receiptId)).toEqual([
-        stale.receipts[0]!.id,
+        { seriesId, latestVersion: 3, versionCount: 2 },
       ]);
       expect(
-        await db`select resource_id from allrice_audit_events where action='science.annotation.addressed' and resource_id=${annotation.id}`,
-      ).toHaveLength(1);
+        await db`select version, parent_version_id from allrice_deliverable_versions
+        where id=${zipVersionId}`,
+      ).toEqual([{ version: 2, parent_version_id: parentVersionId }]);
+      expect(await publishWarn()).toMatchObject({
+        outcome: 'published',
+        verdict: 'warn',
+        versionIds: result.versionIds,
+        receipts: [{ id: receipt!.id }, { id: manifest!.id }],
+      });
+      await expect(
+        publish(env, 24, '/work/stale.png', declaration),
+      ).rejects.toMatchObject({ code: 'invalid_annotation_state' });
     } finally {
       env.cleanup();
     }
@@ -1166,9 +1086,6 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
         ),
       ).rejects.toMatchObject({ code: 'bundle_not_found' });
       expect(readBlocked).not.toHaveBeenCalled();
-      await expect(
-        publish(env, 26, nextPath, declaration, undefined, 'warn'),
-      ).resolves.toMatchObject({ outcome: 'warn_draft' });
       expect((await read()).versions).toMatchObject([
         { version: 1, annotations: [{ state: 'submitted' }] },
       ]);
@@ -1203,9 +1120,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       expect(second.versionIds).toHaveLength(2);
       const board = await list();
       expect(board.bundles.map((b) => b.fileName)).toEqual(['si_band_v2.png']);
-      expect(board.draftReceipts.map((r) => r.citationVerdict)).toEqual([
-        'warn',
-      ]);
+      expect(board.draftReceipts).toEqual([]);
       expect(
         (await list('blocked')).draftReceipts.map((r) => r.citationVerdict),
       ).toEqual(['blocked']);
@@ -1326,213 +1241,150 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
     }
   });
 
-  it('publishes warn draft via CAS human override, enforces cross-tenant/opt-out isolation, and serializes concurrent 2-connection overrides deterministically (D4)', async () => {
-    const env = await prepareDeliveryContext({ enablePack: true });
-    const otherTenant = await prepareDeliveryContext({ enablePack: true });
+  it('recovers the exact historical warn object once across concurrent opens and keeps its original receipt', async () => {
+    const env = await prepareDeliveryContext();
+    const other = await prepareDeliveryContext();
+    const { db } = fixture;
     try {
-      const { db } = fixture;
       const signal = new AbortController().signal;
-      const assertCurrent = (tx: postgres.TransactionSql) =>
-        assertDEntryNativeDeliveryRun(tx, env.candidate, env.owner, signal);
-      const warnPath = '/work/warn-report.md';
-      const warnIds = ['warn:doi:10.1038/s41586-020-2649-2'];
-
-      const warnResult = await publishCapturedDEntryDelivery(
-        env.candidate,
-        {
-          ticket: randomUUID(),
-          sessionId: env.rootSessionId,
-          turn: 1,
-          callId: 'call-warn-1',
-          callSequence: 19,
-          attemptId: env.attempt.attemptId,
-          cursor: env.attempt.cursor,
-          files: [
-            {
-              path: warnPath,
-              base64: Buffer.from('# Report with 429 warning').toString(
-                'base64',
-              ),
-            },
-          ],
-        },
-        env.storage,
-        assertCurrent,
-        signal,
-        db,
-        undefined,
-        { evaluateScienceGate: async () => makeEvaluation('warn', warnIds) },
-      );
-
-      expect(warnResult.outcome).toBe('warn_draft');
-      const receipt = warnResult.receipts[0]!;
-      expect(receipt.deliverableVersionId).toBeNull();
-      expect(receipt.draftObjectId).toBeTruthy();
-
+      const path = '/work/historical-report.md';
+      const offer = {
+        ticket: randomUUID(),
+        sessionId: env.rootSessionId,
+        turn: 1,
+        callId: 'historical',
+        callSequence: 19,
+        attemptId: env.attempt.attemptId,
+        cursor: env.attempt.cursor,
+        files: [
+          {
+            path,
+            base64: Buffer.from('# Historical research report').toString(
+              'base64',
+            ),
+          },
+        ],
+      };
+      const publish = (
+        evaluateScienceGate: () => Promise<ScienceGateEvaluation>,
+        capture = offer,
+      ) =>
+        publishCapturedDEntryDelivery(
+          env.candidate,
+          capture,
+          env.storage,
+          (tx) =>
+            assertDEntryNativeDeliveryRun(tx, env.candidate, env.owner, signal),
+          signal,
+          db,
+          undefined,
+          { evaluateScienceGate },
+        );
+      const blocked = await publish(async () => makeEvaluation('blocked'));
+      const original = blocked.receipts[0]!;
+      // Model an archived pre-change warning, retaining the bytes and occurrence
+      // from the real capture path. The fixture has no override row.
+      const citationSummary = {
+        ...makeEvaluation('warn').citationSummary,
+        draftDelivery: original.citationSummary.draftDelivery,
+      };
+      await db`update allrice_science_delivery_receipts set citation_verdict='warn',
+        citation_summary=${db.json(citationSummary)} where id=${original.id}`;
       const selection = {
         workspaceId: env.owner.workspaceId,
         employeeInstanceId: env.owner.employeeInstanceId,
         threadId: env.f.session,
       };
-      // Not yet published to official deliverables AND hidden/undeletable in ordinary storage APIs.
-      await expect(
-        findDEntryNativeDelivery(
+      const [, hash, occurrence] = original.requestId.split(':');
+      const restore = () =>
+        restoreScienceWarningDelivery(
           env.context,
           selection,
-          coordinate([env.rootSessionId, warnPath]),
-        ),
-      ).rejects.toThrow();
-      await expect(
-        getStoredFile(env.context, receipt.draftObjectId!),
-      ).rejects.toMatchObject({ code: 'not_found' });
-      await expect(
-        prepareStorageDelete(env.context, receipt.draftObjectId!),
-      ).rejects.toMatchObject({ code: 'not_found' });
-
-      // Cross-attempt verdict-drift idempotency (P1-1 / D4.5): retrying the
-      // exact same callId after a lost ack when upstream now returns 'pass'
-      // replays the committed 'warn_draft' deterministically WITHOUT throwing
-      // not_found and WITHOUT re-calling evaluateScienceGate!
-      const replayEvalSpy = vi.fn(async () => makeEvaluation('pass'));
-      const replayedWarn = await publishCapturedDEntryDelivery(
-        env.candidate,
-        {
-          ticket: randomUUID(),
-          sessionId: env.rootSessionId,
-          turn: 1,
-          callId: 'call-warn-1',
-          callSequence: 19,
-          attemptId: env.attempt.attemptId,
-          cursor: env.attempt.cursor,
-          files: [
-            {
-              path: warnPath,
-              base64: Buffer.from('# Report with 429 warning').toString(
-                'base64',
-              ),
-            },
-          ],
-        },
-        env.storage,
-        assertCurrent,
-        signal,
-        db,
-        undefined,
-        { evaluateScienceGate: replayEvalSpy },
-      );
-      expect(replayEvalSpy).not.toHaveBeenCalled();
-      expect(replayedWarn.outcome).toBe('warn_draft');
-      expect(replayedWarn.receipts[0]?.id).toBe(receipt.id);
-
-      // Non-user service actor with non-UUID actor.id fails with DataAccessError('authentication_required'), not ZodError (P2-2).
-      const serviceActorError = await applyScienceGateOverride(
-        {
-          ...env.context,
-          actor: { type: 'worker', id: 'worker-daemon' },
-        },
-        env.owner.employeeInstanceId,
-        receipt.id,
-        {
-          workspaceId: env.owner.workspaceId,
-          candidateDigest: receipt.candidateDigest,
-          warningIds: warnIds,
-          reason: 'Service actor should be rejected with auth error',
-        },
-        db,
-      ).catch((error: unknown) => error);
-      expect(serviceActorError).toBeInstanceOf(DataAccessError);
-      expect(serviceActorError).toMatchObject({
-        code: 'authentication_required',
+          hash!,
+          occurrence!,
+          db,
+        );
+      const newer = vi.fn(async () => makeEvaluation('pass'));
+      expect(await publish(newer)).toMatchObject({
+        outcome: 'warn_draft',
+        receipts: [{ id: original.id, citationVerdict: 'warn' }],
       });
-
-      // Cross-tenant override attempt fails closed with receipt_not_found (no existence leak).
+      expect(newer).not.toHaveBeenCalled();
       await expect(
-        applyScienceGateOverride(
-          otherTenant.context,
-          otherTenant.owner.employeeInstanceId,
-          receipt.id,
-          {
-            workspaceId: otherTenant.owner.workspaceId,
-            candidateDigest: receipt.candidateDigest,
-            warningIds: warnIds,
-            reason: 'Cross-tenant override attempt',
-          },
+        findDEntryNativeDelivery(env.context, selection, hash!, occurrence!),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        getStoredFile(env.context, original.draftObjectId!),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        restoreScienceWarningDelivery(
+          { ...env.context, actor: { type: 'worker', id: 'worker-daemon' } },
+          selection,
+          hash!,
+          occurrence!,
           db,
         ),
-      ).rejects.toMatchObject({ code: 'receipt_not_found' });
-
-      // Wrong digest and wrong warningIds rejected.
+      ).rejects.toMatchObject({ code: 'authentication_required' });
       await expect(
-        applyScienceGateOverride(
+        restoreScienceWarningDelivery(
+          other.context,
+          {
+            workspaceId: other.owner.workspaceId,
+            employeeInstanceId: other.owner.employeeInstanceId,
+            threadId: other.f.session,
+          },
+          hash!,
+          occurrence!,
+          db,
+        ),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      await expect(
+        restoreScienceWarningDelivery(
           env.context,
-          env.owner.employeeInstanceId,
-          receipt.id,
-          {
-            workspaceId: env.owner.workspaceId,
-            candidateDigest: sha256('wrong-digest'),
-            warningIds: warnIds,
-            reason: 'Digest mismatch test',
-          },
+          selection,
+          hash!,
+          'a'.repeat(64),
           db,
         ),
-      ).rejects.toMatchObject({ code: 'receipt_digest_mismatch' });
+      ).rejects.toMatchObject({ code: 'not_found' });
 
-      await expect(
-        applyScienceGateOverride(
+      await db`update allrice_science_delivery_receipts set candidate_digest=${sha256('different')} where id=${original.id}`;
+      await expect(restore()).rejects.toMatchObject({ code: 'not_found' });
+      await db`update allrice_science_delivery_receipts set candidate_digest=${original.candidateDigest} where id=${original.id}`;
+
+      const setEnabled = (enabled: boolean) =>
+        setMeIndustryPackEmployees(
           env.context,
-          env.owner.employeeInstanceId,
-          receipt.id,
+          MATERIALS_SCIENCE_PACK_ID,
           {
-            workspaceId: env.owner.workspaceId,
-            candidateDigest: receipt.candidateDigest,
-            warningIds: ['warn:doi:10.1000/different'],
-            reason: 'Warning mismatch test',
+            workspaceId: selection.workspaceId,
+            employeeIds: [selection.employeeInstanceId],
+            enabled,
           },
           db,
-        ),
-      ).rejects.toMatchObject({ code: 'receipt_warning_mismatch' });
+        );
+      await setEnabled(false);
+      await expect(restore()).rejects.toMatchObject({
+        code: 'pack_not_enabled',
+      });
+      await setEnabled(true);
 
-      // Opt-out employee -> pack_not_enabled; restore -> allowed again.
-      await setMeIndustryPackEmployees(
+      const currentReport = await publish(async () => makeEvaluation('pass'), {
+        ...offer,
+        ticket: randomUUID(),
+        callId: 'newer-report',
+        callSequence: 20,
+        files: [
+          { path, base64: Buffer.from('# Later report').toString('base64') },
+        ],
+      });
+      const currentObjectId = await findDEntryNativeDelivery(
         env.context,
-        MATERIALS_SCIENCE_PACK_ID,
-        {
-          workspaceId: env.owner.workspaceId,
-          employeeIds: [env.owner.employeeInstanceId],
-          enabled: false,
-        },
-        db,
+        selection,
+        hash!,
       );
-      await expect(
-        applyScienceGateOverride(
-          env.context,
-          env.owner.employeeInstanceId,
-          receipt.id,
-          {
-            workspaceId: env.owner.workspaceId,
-            candidateDigest: receipt.candidateDigest,
-            warningIds: warnIds,
-            reason: 'Attempt override while employee opted out',
-          },
-          db,
-        ),
-      ).rejects.toMatchObject({ code: 'pack_not_enabled' });
-      await setMeIndustryPackEmployees(
-        env.context,
-        MATERIALS_SCIENCE_PACK_ID,
-        {
-          workspaceId: env.owner.workspaceId,
-          employeeIds: [env.owner.employeeInstanceId],
-          enabled: true,
-        },
-        db,
-      );
+      expect(currentReport.versionIds).toHaveLength(1);
 
-      // Deterministic 2-connection PG interleaving barrier (D4):
-      // Hold workspace storage quota advisory lock while TWO concurrent override calls
-      // line up on the exact same warn receipt, verify both are blocked via pg_blocking_pids,
-      // release the barrier, and prove EXACTLY ONE wins CAS publish while the second fails cleanly
-      // with receipt_already_published (0 deadlocks, 0 raw 23505, 1 version, 1 override).
       let notifyLocked!: (pid: number) => void;
       let releaseBarrier!: () => void;
       const barrierLocked = new Promise<number>((resolve) => {
@@ -1556,31 +1408,7 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       });
 
       const holderPid = await barrierLocked;
-      const overrideA = applyScienceGateOverride(
-        env.context,
-        env.owner.employeeInstanceId,
-        receipt.id,
-        {
-          workspaceId: env.owner.workspaceId,
-          candidateDigest: receipt.candidateDigest,
-          warningIds: warnIds,
-          reason: 'Concurrent override attempt A after manual verification',
-        },
-        db,
-      );
-      const overrideB = applyScienceGateOverride(
-        env.context,
-        env.owner.employeeInstanceId,
-        receipt.id,
-        {
-          workspaceId: env.owner.workspaceId,
-          candidateDigest: receipt.candidateDigest,
-          warningIds: warnIds,
-          reason: 'Concurrent override attempt B after manual verification',
-        },
-        db,
-      );
-
+      const restorations = Promise.all([restore(), restore()]);
       try {
         await vi.waitFor(
           async () => {
@@ -1611,69 +1439,59 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       }
 
       await holderTx;
-      const settled = await Promise.allSettled([overrideA, overrideB]);
-      const fulfilled = settled.filter((r) => r.status === 'fulfilled');
-      const rejected = settled.filter((r) => r.status === 'rejected');
-      expect(fulfilled).toHaveLength(1);
-      expect(rejected).toHaveLength(1);
-      expect(rejected[0]!.reason).toMatchObject({
-        name: 'ScienceCitationGateError',
-        code: 'receipt_already_published',
-      });
-
-      const published = fulfilled[0]!.value;
-      expect(published.receiptId).toBe(receipt.id);
-      expect(published.version).toBe(1);
-      expect(published.fileName).toBe('warn-report.md');
-
-      // Official delivery is now resolvable via both native delivery and getStoredFile,
-      // while ordinary storage delete STILL refuses to delete the published deliverable.
-      const resolved = await resolveDEntryNativeDelivery(
-        env.context,
-        selection,
-        coordinate([env.rootSessionId, warnPath]),
-      );
-      expect(resolved).toEqual({
-        objectId: receipt.draftObjectId,
-        scienceBundle: {
-          seriesId: expect.any(String),
-          versionId: published.publishedVersionId,
-        },
-      });
-      const promotedFile = await getStoredFile(
-        env.context,
-        receipt.draftObjectId!,
-      );
-      expect(promotedFile.object.id).toBe(receipt.draftObjectId);
+      await restorations;
+      expect(
+        await resolveDEntryNativeDelivery(
+          env.context,
+          selection,
+          hash!,
+          occurrence!,
+        ),
+      ).toEqual({ objectId: original.draftObjectId });
+      expect(
+        (await getStoredFile(env.context, original.draftObjectId!)).object
+          .checksum,
+      ).toBe(original.candidateDigest);
       await expect(
-        prepareStorageDelete(env.context, receipt.draftObjectId!),
-      ).rejects.toMatchObject({ code: 'not_found' });
-
-      const refreshed = await getScienceDeliveryReceipt(
+        findDEntryNativeDelivery(env.context, selection, hash!),
+      ).resolves.toBe(currentObjectId);
+      const restored = await getScienceDeliveryReceipt(
         env.context,
         {
-          workspaceId: env.owner.workspaceId,
-          employeeInstanceId: env.owner.employeeInstanceId,
-          receiptId: receipt.id,
+          workspaceId: selection.workspaceId,
+          employeeInstanceId: selection.employeeInstanceId,
+          receiptId: original.id,
         },
         db,
       );
-      expect(refreshed.deliverableVersionId).toBe(published.publishedVersionId);
-      expect(refreshed.override?.id).toBe(published.overrideId);
-
-      const [versionCountRow] = await db<{ count: string }[]>`
-        select count(*)::text as count
-        from allrice_deliverable_versions
-        where object_id = ${receipt.draftObjectId!}`;
-      const [overrideCountRow] = await db<{ count: string }[]>`
-        select count(*)::text as count
-        from allrice_science_gate_overrides
-        where receipt_id = ${receipt.id}`;
-      expect(Number(versionCountRow?.count)).toBe(1);
-      expect(Number(overrideCountRow?.count)).toBe(1);
+      expect(restored).toMatchObject({
+        id: original.id,
+        candidateDigest: original.candidateDigest,
+        citationSummary,
+        override: null,
+        citationVerdict: 'warn',
+      });
+      expect(restored.deliverableVersionId).toEqual(expect.any(String));
+      expect(
+        await db`select id from allrice_deliverable_versions where object_id=${original.draftObjectId}`,
+      ).toEqual([{ id: restored.deliverableVersionId }]);
+      expect(
+        await db`select id from allrice_science_gate_overrides where receipt_id=${original.id}`,
+      ).toEqual([]);
+      expect(
+        await db`select id from allrice_audit_events where action='science.citation_gate.warning_restored'
+        and resource_id=${original.id}`,
+      ).toHaveLength(1);
+      expect(await publish(newer)).toMatchObject({
+        outcome: 'published',
+        verdict: 'warn',
+        versionIds: [restored.deliverableVersionId],
+        receipts: [{ id: original.id, override: null }],
+      });
+      expect(newer).not.toHaveBeenCalled();
     } finally {
       env.cleanup();
-      otherTenant.cleanup();
+      other.cleanup();
     }
   });
 

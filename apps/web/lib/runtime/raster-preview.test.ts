@@ -47,6 +47,24 @@ describe('static raster header gate', () => {
     animated.write('acTL', 37, 'ascii');
     expect(boundedRaster(animated, 'image/png')).toBe(false);
   });
+  it('allows science rasters up to 36 MP with the same 8192 edge and static container checks', () => {
+    const figure = Buffer.from(png);
+    figure.writeUInt32BE(6400, 16);
+    figure.writeUInt32BE(3440, 20);
+    expect(boundedRaster(figure, 'image/png')).toBe(false);
+    expect(boundedRaster(figure, 'image/png', 'science')).toBe(true);
+    expect(boundedRaster(figure.subarray(0, -1), 'image/png', 'science')).toBe(
+      false,
+    );
+    figure.writeUInt32BE(6000, 16);
+    figure.writeUInt32BE(6000, 20);
+    expect(boundedRaster(figure, 'image/png', 'science')).toBe(true);
+    figure.writeUInt32BE(6001, 20);
+    expect(boundedRaster(figure, 'image/png', 'science')).toBe(false);
+    figure.writeUInt32BE(8193, 16);
+    figure.writeUInt32BE(3400, 20);
+    expect(boundedRaster(figure, 'image/png', 'science')).toBe(false);
+  });
   it('bounds JPEG SOF dimensions and fails closed on malformed segments', () => {
     const jpg = Buffer.from([0xff, 0xd8, 0xff, 0xc2, 0, 8, 8, 0, 2, 0, 3, 1]);
     expect(boundedRaster(jpg, 'image/jpeg')).toBe(true);
