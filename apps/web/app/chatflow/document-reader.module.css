@@ -234,7 +234,7 @@
   min-height: 0;
   overflow: auto;
 }
-/* DocumentReadingArea compensates for heading changes above the viewport. */
+/* Keep the native PDF scroll offset when toolbar alerts change. */
 .pdfWithFooter [data-document-zoom-scrollport] {
   overflow-anchor: none;
 }

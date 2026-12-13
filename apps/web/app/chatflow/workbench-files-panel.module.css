@@ -26,47 +26,11 @@
   flex: none;
   min-width: 0;
 }
-[data-document-zoom-scrollport] > .deliveryHeading {
-  position: sticky;
-  left: 0;
-  width: 100%;
-}
-@media (width < 768px) {
-  /* Inserting the heading must not anchor the image a second time. */
-  .deliveryReadingArea
-    [data-document-zoom-scrollport]:has(> [data-image-preview]) {
-    overflow-anchor: none;
-  }
-}
-/* PDF uses its own scrollport for both the heading and the footer. */
-.deliveryReadingArea > .deliveryViewport {
-  grid-area: 2 / 1;
-}
-/* Reserve the visible remainder for the native zoom/sheet viewport. Its
-   ordinary footer overflows the zero track into the same outer scrollport. */
-.deliveryReadingArea:has(> .deliveryViewport),
-.deliveryReadingArea:has(> .deliveryPreview > [data-document-preview-loading]) {
+/* The sheet and image viewport fill the space below the toolbar. */
+.deliveryReadingArea:has(> .deliveryHeading + .deliveryViewport) {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-}
-.deliveryReadingArea:has(> .deliveryViewport) {
   grid-template-rows: auto minmax(50%, 1fr) 0;
-  container-type: size;
-}
-/* Leave a full scrollport from the top of the preview, even when a long
-   purpose or an alert makes the heading taller than the ordinary footer. */
-.deliveryReadingArea:has(> .deliveryHeading + .deliveryViewport)::after {
-  content: '';
-  grid-area: 2 / 1;
-  height: 100cqh;
-  pointer-events: none;
-}
-.footerHost {
-  display: contents;
-}
-.deliveryReadingArea > .footerHost > .detailFooter {
-  grid-area: 3 / 1;
-  align-self: start;
 }
 .deliveryDetail .deliveryPreview {
   box-sizing: border-box;
@@ -74,15 +38,13 @@
   min-height: 0;
   overflow: visible;
 }
-/* Keep the same grid and scrollbar width across the response in WebKit.
-   The initial loader must fit between the purpose and the publication details. */
 .deliveryReadingArea:has(> .deliveryPreview > [data-document-preview-loading]) {
-  grid-template-rows: auto minmax(min-content, 1fr) auto;
-  overflow-y: scroll;
-}
-.deliveryDetail .deliveryPreview:has(> [data-document-preview-loading]) {
   display: flex;
   flex-direction: column;
+}
+.deliveryDetail .deliveryPreview:has(> [data-document-preview-loading]) {
+  flex: 1;
+  min-height: min-content;
 }
 .deliveryDetail .deliveryViewport {
   height: 100%;
@@ -285,7 +247,7 @@
   color: var(--ar-danger-text);
 }
 @media (max-width: 600px) {
-  .deliveryHeading > .error {
+  .deliveryDetail .error {
     margin-inline: var(--ar-space-2, 8px);
   }
 }

@@ -16,14 +16,7 @@ export function useNativePreviewGestures({
     // leave Chromium's native scroll chain stuck at its rounded inner edge.
     if (roundHeight) node.style.setProperty('height', 'round(down, 100%, 1px)');
     let drag:
-      | {
-          id: number;
-          x: number;
-          y: number;
-          left: number;
-          top: number;
-          lastTop: number | undefined;
-        }
+      | { id: number; x: number; y: number; left: number; top: number }
       | undefined;
     const wheel = (event: WheelEvent) => {
       // Chromium pinch is already Ctrl+wheel. Route Command+wheel through
@@ -79,11 +72,6 @@ export function useNativePreviewGestures({
         y: event.clientY,
         left: node.scrollLeft,
         top: node.scrollTop,
-        lastTop:
-          matchMedia('(width < 768px)').matches &&
-          node.querySelector(':scope > [data-image-preview]')
-            ? node.scrollTop
-            : undefined,
       };
       node.setPointerCapture(event.pointerId);
       event.preventDefault();
@@ -91,11 +79,7 @@ export function useNativePreviewGestures({
     const move = (event: PointerEvent) => {
       if (!drag || event.pointerId !== drag.id) return;
       node.scrollLeft = drag.left + drag.x - event.clientX;
-      // Moving the phone heading into the image can adjust scrollTop
-      // between pointer moves. Keep that adjustment for the rest of the drag.
-      if (drag.lastTop !== undefined) drag.top += node.scrollTop - drag.lastTop;
       node.scrollTop = drag.top + drag.y - event.clientY;
-      if (drag.lastTop !== undefined) drag.lastTop = node.scrollTop;
       event.preventDefault();
     };
     const end = () => {

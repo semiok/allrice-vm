@@ -30,10 +30,7 @@ import {
   hasSourcePreview,
 } from './native-document-preview';
 import { DocumentToolbar } from './document-reader';
-import {
-  DocumentPreviewLoading,
-  DocumentReadingArea,
-} from './document-preview-controls';
+import { DocumentPreviewLoading } from './document-preview-controls';
 import css from './document-reader.module.css';
 import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import detail from './workbench-files-panel.module.css';
@@ -285,6 +282,8 @@ export function ReferenceSnapshotPreview(props: {
           readPage={props.dataClient ? readPage : undefined}
           headers={props.headers}
           source={source}
+          heading={pdfFooter ? heading : undefined}
+          footer={pdfFooter ? props.material?.footer : undefined}
         />
       ) : !error ? (
         <DocumentPreviewLoading
@@ -298,13 +297,13 @@ export function ReferenceSnapshotPreview(props: {
       className={`${css.reader} ${props.material ? detail.deliveryDetail : ''}`}
     >
       {props.material ? (
-        <DocumentReadingArea
-          heading={heading}
-          pdf={pdfFooter}
-          footer={props.material.footer}
-        >
+        <div className={detail.deliveryReadingArea}>
+          {!pdfFooter && (
+            <div className={detail.deliveryHeading}>{heading}</div>
+          )}
           {content}
-        </DocumentReadingArea>
+          {!pdfFooter && props.material.footer}
+        </div>
       ) : (
         <>
           {heading}

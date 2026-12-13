@@ -43,7 +43,6 @@ import { DocumentToolbar } from './document-reader';
 import {
   DocumentBackButton,
   DocumentPreviewLoading,
-  DocumentReadingArea,
   DocumentToolbarButton,
 } from './document-preview-controls';
 import { ReferencePrepareStatus } from './reference-prepare-status';
@@ -930,6 +929,8 @@ export function WorkspaceFilePreview(props: {
             readPage={props.dataClient ? readPage : undefined}
             headers={props.tenantHeaders}
             source={source}
+            heading={pdfFooter ? heading : undefined}
+            footer={pdfFooter ? footer : undefined}
             interactive={interactive}
             toolResult={toolResult}
             imageHorizontalInset={props.deliverable ? 16 : undefined}
@@ -960,9 +961,13 @@ export function WorkspaceFilePreview(props: {
         <DocumentBackButton label="交付成果" onClick={props.onBack} />
       )}
       {props.deliverable ? (
-        <DocumentReadingArea heading={heading} pdf={pdfFooter} footer={footer}>
+        <div className={detail.deliveryReadingArea}>
+          {!pdfFooter && (
+            <div className={detail.deliveryHeading}>{heading}</div>
+          )}
           {content}
-        </DocumentReadingArea>
+          {!pdfFooter && footer}
+        </div>
       ) : (
         <>
           {heading}

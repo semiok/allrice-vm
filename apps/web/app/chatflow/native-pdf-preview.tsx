@@ -16,7 +16,7 @@ import styles from './document-canvas.module.css';
 import reader from './document-reader.module.css';
 import detail from './workbench-files-panel.module.css';
 import { loadNativeDocumentModule } from './native-document-module';
-import { DocumentPreviewLoading, PdfSlots } from './document-preview-controls';
+import { DocumentPreviewLoading } from './document-preview-controls';
 import { useNativePreviewGestures } from './native-preview-gestures';
 
 type NativePdfProps = {
@@ -34,19 +34,38 @@ type NativePdfProps = {
 type PdfModule = { PdfBody: React.ComponentType<NativePdfProps> };
 const loadPdf = () => loadNativeDocumentModule<PdfModule>('pdf');
 const retain = () => {};
+const PdfFooterContext = React.createContext<{
+  heading?: React.ReactNode;
+  footer: React.ReactNode;
+  setViewportMounted: (mounted: boolean) => void;
+} | null>(null);
+
 /** Use the native viewport injection seat; only document surfaces are zoomed. */
 function PdfFooterViewport(props: ZoomViewportProps) {
-  const slots = React.useContext(PdfSlots);
+  const integration = React.useContext(PdfFooterContext);
+  const setViewportMounted = integration?.setViewportMounted;
+  React.useLayoutEffect(() => {
+    setViewportMounted?.(true);
+    return () => setViewportMounted?.(false);
+  }, [setViewportMounted]);
   return (
     <ZoomViewport {...props} horizontalInset={12}>
-      <div className={reader.pdfHeading} ref={slots?.heading} />
+      <div className={reader.pdfHeading}>{integration?.heading}</div>
       <div className={reader.pdfPages}>{props.children}</div>
-      <div className={reader.pdfFooter} ref={slots?.footer} />
+      <div className={reader.pdfFooter}>{integration?.footer}</div>
     </ZoomViewport>
   );
 }
 
-export function NativePdfPreview({ base64 }: { base64: string }) {
+export function NativePdfPreview({
+  base64,
+  heading,
+  footer,
+}: {
+  base64: string;
+  heading?: React.ReactNode;
+  footer?: React.ReactNode;
+}) {
   const scrollport = useNativePreviewGestures();
   const data = React.useMemo(
     () => Uint8Array.from(atob(base64), (char) => char.charCodeAt(0)),
@@ -54,7 +73,11 @@ export function NativePdfPreview({ base64 }: { base64: string }) {
   );
   const [module, setModule] = React.useState<PdfModule>();
   const [error, setError] = React.useState('');
-  const slots = React.useContext(PdfSlots);
+  const [viewportMounted, setViewportMounted] = React.useState(false);
+  const integration = React.useMemo(
+    () => ({ heading, footer, setViewportMounted }),
+    [heading, footer],
+  );
   const [store] = React.useState(() => createPdfStore().create());
   const state = React.useSyncExternalStore(
     store.subscribe,
@@ -103,7 +126,7 @@ export function NativePdfPreview({ base64 }: { base64: string }) {
       useStore={(select) => select(state)}
       actions={store.actions}
       retainTab={retain}
-      ZoomViewport={slots ? PdfFooterViewport : ZoomViewport}
+      ZoomViewport={footer ? PdfFooterViewport : ZoomViewport}
       zoomSurfaceClass={zoomSurfaceClass}
       scrollportRef={scrollport}
       t={(key, params) =>
@@ -116,14 +139,15 @@ export function NativePdfPreview({ base64 }: { base64: string }) {
   ) : (
     <DocumentPreviewLoading label="正在加载 PDF 预览…" />
   );
-  if (!slots && (!Body || error)) return body;
-  return slots ? (
-    <div
-      ref={slots.pending}
-      className={`${styles.zoomPreview} ${reader.pdfWithFooter}`}
-    >
-      <div className={reader.pdfRenderer}>{body}</div>
-    </div>
+  if (!footer && (!Body || error)) return body;
+  return footer ? (
+    <PdfFooterContext.Provider value={integration}>
+      <div className={`${styles.zoomPreview} ${reader.pdfWithFooter}`}>
+        {!viewportMounted && heading}
+        <div className={reader.pdfRenderer}>{body}</div>
+        {!viewportMounted && footer}
+      </div>
+    </PdfFooterContext.Provider>
   ) : (
     <div className={styles.zoomPreview}>{body}</div>
   );
