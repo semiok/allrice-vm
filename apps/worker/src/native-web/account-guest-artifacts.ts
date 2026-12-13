@@ -58,6 +58,7 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/guest-control.js',
     'account-capabilities/native-proof.js',
     'account-capabilities/registry.js',
+    'account-capabilities/skill-history.js',
     'account-capabilities/skill-load.js',
     'account-capabilities/team-history.js',
     'account-capabilities/team-lease-wire.js',

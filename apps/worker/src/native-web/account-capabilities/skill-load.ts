@@ -11,6 +11,7 @@ import type {
 } from '@deepseek-ai/dsh-tools';
 import {
   managedSkillProvider,
+  needsLiveSkillProof,
   projectSkillHistory,
   readSkillHistory,
   readSkillLoadProof,
@@ -98,12 +99,12 @@ export function installSkillLoadGuard(
       const events =
         session?.snapshotEvents() ??
         (await ctx.get('sessionController')?.inspect(id, signal))?.events;
-      if (!events) return { request };
+      if (!events) throw Error('Native skill history is unavailable');
       const history = readSkillHistory(events);
       const allowed = new Set<string>();
       const principal = ctx.get('allricePrincipal')?.skills;
       const live =
-        agent && history.inherited.size
+        agent && needsLiveSkillProof(request, history)
           ? await principal?.readCurrent(agent, signal)
           : undefined;
       signal.throwIfAborted();

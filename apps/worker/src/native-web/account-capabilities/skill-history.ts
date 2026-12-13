@@ -202,7 +202,13 @@ export function projectSkillHistory(
 ) {
   const sourcesFor = (message: Message) =>
     (message.id ? history.byMessage.get(message.id) : undefined) ??
-    (readManagedName(message) ? [unknownSource] : noSources);
+    ((message.role === 'tool' ||
+      (message.role === 'user' &&
+        'source' in message &&
+        message.source?.kind === 'skill-invocation')) &&
+    readManagedName(message)
+      ? [unknownSource]
+      : noSources);
   const visible = (message: Message) =>
     sourcesFor(message).every((source) => allowed.has(source));
   const forbiddenCalls = new Set<string>();
@@ -257,4 +263,17 @@ export function projectSkillHistory(
     request: projected ? { ...request, messages } : request,
     exposesSkills: sources.size > 0,
   };
+}
+
+export function needsLiveSkillProof(
+  request: GenerateOptions,
+  history: ReturnType<typeof readSkillHistory>,
+) {
+  return request.messages.some(
+    (message) =>
+      message.id &&
+      history.byMessage
+        .get(message.id)
+        ?.some((source) => source !== unknownSource),
+  );
 }
