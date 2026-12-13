@@ -940,8 +940,12 @@ it.each([500, 503, 0, 403, 404])(
       if (status === 403 || status === 404) {
         expect(output.props.children).toBe('无权访问');
       } else {
+        // Read the latest render: alerts share the scrolling heading with the toolbar.
+        const readingArea = () => output.props.children.props.children;
+        const headingItems = () =>
+          readingArea()[0].props.children.props.children;
         const findError = () =>
-          output.props.children.find(
+          headingItems().find(
             (node: { props?: { children?: string[] } }) =>
               node?.props?.children?.[0] === '预览加载失败',
           );
@@ -953,10 +957,10 @@ it.each([500, 503, 0, 403, 404])(
         });
         await settle();
         expect(previewMaterial).toHaveBeenCalledTimes(2);
-        expect(output.props.children).not.toContain(alert);
+        expect(headingItems()).not.toContain(alert);
         expect(findError()).toBeUndefined();
-        const material = output.props.children.at(-1);
-        const document = material.props.children[0].props.children;
+        const [, content] = readingArea();
+        const document = content.props.children;
         expect(document.type).toBe(NativeDocumentPreview);
         expect(document.props.preview).toMatchObject({
           kind: 'text',

@@ -1,3 +1,8 @@
+import { createPortal } from 'react-dom';
+import {
+  Button,
+  IconChevronLeftOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   useSyncExternalStore,
@@ -93,6 +98,55 @@ function BlankCornerEntries({
   );
 }
 
+// The public layout controller exposes panelInfo, not the frame's layoutInfo.
+// Follow the same session store selector as the native ExpandButton.
+function MobileConversationReturn({
+  ctx,
+  sessionId,
+  useStore,
+}: Pick<ExpandButtonProps, 'sessionId' | 'useStore'> & { ctx: Context }) {
+  const expanded = useStore(
+    (state) => state.bySession[sessionId]?.layout.expanded ?? false,
+  );
+  const { mounted } = ctx.sidebarRight;
+  const current = useSyncExternalStore(mounted.subscribe, mounted.getSnapshot);
+  if (!expanded || current !== sessionId) return null;
+  return createPortal(
+    <Button
+      type="button"
+      size="sm"
+      variant="ghost"
+      className={mobileCss.conversationReturn}
+      onClick={() => {
+        if (
+          mounted.getSnapshot() !== sessionId ||
+          !ctx.sidebarRight.isExpanded()
+        )
+          return;
+        ctx.sidebarRight.toggleExpanded();
+        // Wait for the native expand button to remount. Don't open the keyboard.
+        requestAnimationFrame(() => {
+          if (
+            mounted.getSnapshot() !== sessionId ||
+            ctx.sidebarRight.isExpanded()
+          )
+            return;
+          const controls = document.querySelectorAll<HTMLElement>(
+            '[data-conversation-header-corner] [data-sidebar-right-expand]',
+          );
+          Array.from(controls)
+            .find((el) => el.getClientRects().length)
+            ?.focus({ preventScroll: true });
+        });
+      }}
+    >
+      <IconChevronLeftOutlineRegular size={16} />
+      返回对话
+    </Button>,
+    document.body,
+  );
+}
+
 /** Keep the shipped button, store and shortcuts; Start is a native page open. */
 export function nativeStartCorner(
   ctx: Context,
@@ -132,6 +186,13 @@ export function nativeStartCorner(
     return (
       <>
         {corner}
+        {typeof document !== 'undefined' && (
+          <MobileConversationReturn
+            ctx={ctx}
+            sessionId={props.sessionId}
+            useStore={props.useStore}
+          />
+        )}
         <ConversationScrollToBottomPortal
           store={scrollStore}
           anchorClassName={mobileCss.scrollToBottomAnchor!}

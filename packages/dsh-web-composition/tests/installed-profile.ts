@@ -229,6 +229,7 @@ export function installedFixtureComposition(referenceOnly = false) {
 export async function startInstalledProfile(
   fixtureClient = new URL('./fixtures/client.js', import.meta.url),
   options: {
+    mobileHistory?: boolean;
     fixtureGlobals?: Record<string, unknown>;
     referenceOnly?: boolean;
     stockLayout?: boolean;
@@ -349,7 +350,11 @@ export async function startInstalledProfile(
     expect(hostRequire('@deepseek-ai/dsh/package.json').version).toBe(
       expectedDshVersion,
     );
-    const history = await prepareNativeHistory(hostRequire, root);
+    const history = await prepareNativeHistory(
+      hostRequire,
+      root,
+      options.mobileHistory,
+    );
     const fixture = join(root, 'fixture-plugin');
     await mkdir(fixture);
     await writeFile(

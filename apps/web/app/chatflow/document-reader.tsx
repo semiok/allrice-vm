@@ -1,8 +1,23 @@
 'use client';
 
-import { memo, useMemo, useState, type ReactNode } from 'react';
+import {
+  memo,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   Button,
+  Dialog,
+  DialogBody,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -29,6 +44,87 @@ import { FontNotice } from './dsh-upstream/document/office/FontNotice';
 import { zh as officeZh } from './dsh-upstream/document/office/locales';
 import { DocumentToolbarButton } from './document-preview-controls';
 
+function DocumentIdentity({ title, id }: { title: string; id?: string }) {
+  const identity = useRef<HTMLDivElement>(null);
+  const dialog = useRef<HTMLDivElement>(null);
+  const [clipped, setClipped] = useState(false);
+  const [open, setOpen] = useState(false);
+
+  // Only material and delivery details supply an id. Follow PathLabel's
+  // own fit decision, including changes after the PDF viewport mounts.
+  useLayoutEffect(() => {
+    if (!id) return;
+    const label = identity.current?.querySelector('[data-path-label]');
+    if (!label) return;
+    const sync = () => setClipped(label.hasAttribute('data-path-clipped'));
+    sync();
+    const observer = new MutationObserver(sync);
+    observer.observe(label, { attributeFilter: ['data-path-clipped'] });
+    return () => observer.disconnect();
+  }, [id]);
+
+  function returnFocus() {
+    // An explicit Dialog target must respect focus already moved elsewhere.
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialog.current?.contains(active))
+      return false;
+
+    // Rotation can make PathLabel fit. The download control follows it in
+    // this file's toolbar and remains available without adding a tab stop.
+    const toolbar = identity.current?.closest('header');
+    const target = toolbar?.querySelector<HTMLElement>(
+      '[data-path-label][data-path-clipped][tabindex="0"], [aria-label="下载"]',
+    );
+    return target &&
+      target.tabIndex >= 0 &&
+      !target.matches(':disabled') &&
+      !target.closest('[inert], [hidden]') &&
+      target.getClientRects().length &&
+      getComputedStyle(target).visibility === 'visible'
+      ? target
+      : false;
+  }
+
+  const reveal = !!id && clipped;
+  return (
+    <div className={styles.identity} ref={identity}>
+      <FileTypeIcon path={title} size={id ? 28 : 20} />
+      <PathLabel
+        id={id}
+        path={title}
+        className={styles.name}
+        {...(reveal && {
+          role: 'button',
+          tabIndex: 0,
+          'aria-haspopup': 'dialog',
+          onClick: () => setOpen(true),
+          onKeyDown(event) {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              event.currentTarget.click();
+            }
+          },
+        })}
+      />
+      {id && (
+        <Dialog open={open} onOpenChange={setOpen}>
+          <DialogContent ref={dialog} size="compact" finalFocus={returnFocus}>
+            <DialogHeader>
+              <DialogTitle>文件名</DialogTitle>
+            </DialogHeader>
+            <DialogBody>
+              <DialogDescription>{title}</DialogDescription>
+            </DialogBody>
+            <DialogFooter>
+              <Button onClick={() => setOpen(false)}>关闭</Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
+    </div>
+  );
+}
+
 /** DSH primitives and preview chrome; Allrice only supplies scoped file actions. */
 export function DocumentToolbar(props: {
   title: string;
@@ -44,6 +140,8 @@ export function DocumentToolbar(props: {
   description?: string;
   beforeActions?: ReactNode;
 }) {
+  const titleId = useId();
+  const fileDescription = props.delivery ? titleId : undefined;
   const [open, setOpen] = useState(false);
   const refresh = props.actions.find(
     (action) => action.id === 'refresh' && 'label' in action,
@@ -59,10 +157,7 @@ export function DocumentToolbar(props: {
       className={`${native.header} ${styles.toolbar} ${props.delivery ? styles.deliveryToolbar : ''}`}
       aria-label="文件操作"
     >
-      <div className={styles.identity}>
-        <FileTypeIcon path={props.title} size={props.delivery ? 28 : 20} />
-        <PathLabel path={props.title} className={styles.name} />
-      </div>
+      <DocumentIdentity title={props.title} id={fileDescription} />
       {props.description && (
         <p className={styles.materialPurpose}>{props.description}</p>
       )}
@@ -97,7 +192,11 @@ export function DocumentToolbar(props: {
         />
         <Tooltip label="下载" side="bottom" delayMs={500} portal>
           {props.onDownload ? (
-            <DocumentToolbarButton onClick={props.onDownload} aria-label="下载">
+            <DocumentToolbarButton
+              onClick={props.onDownload}
+              aria-label="下载"
+              aria-describedby={fileDescription}
+            >
               <IconDownloadOutlineRegular size={16} />
             </DocumentToolbarButton>
           ) : (
@@ -106,6 +205,7 @@ export function DocumentToolbar(props: {
               href={props.downloadUrl}
               download
               aria-label="下载"
+              aria-describedby={fileDescription}
             >
               <IconDownloadOutlineRegular size={16} />
             </a>

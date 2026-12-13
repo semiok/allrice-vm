@@ -16,16 +16,6 @@
   box-sizing: border-box;
 }
 
-.headerTrigger {
-  flex: none;
-  color: var(--dsw-alias-label-secondary);
-}
-
-.headerTrigger[aria-pressed='true'] {
-  background: var(--dsw-alias-interactive-bg-active);
-  color: var(--dsw-alias-label-primary);
-}
-
 .rbHead {
   flex: none;
   padding: var(--ar-space-2) var(--ar-space-3);

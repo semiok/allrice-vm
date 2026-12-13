@@ -1,3 +1,4 @@
+import { ScienceHeaderButton } from './employee-science-header';
 import {
   useCallback,
   useEffect,
@@ -18,7 +19,6 @@ import {
   IconCloseCircleFillRegular,
   IconCloseOutlineRegular,
   IconCodeOutlineRegular,
-  IconCompareSplitOutlineRegular,
   IconEditOutlineRegular,
   IconPlusOutlineRegular,
   IconRefreshOutlineRegular,
@@ -4024,14 +4024,7 @@ export function bindEmployeeScienceReviewBoard(
         const { status } = useSessionSciencePack(sessionId, true);
         if (status !== 'enabled') return null;
         return (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className={css.headerTrigger}
-            aria-label="打开科研评审板"
-            title="科研评审板"
-            icon={<IconCompareSplitOutlineRegular size={16} />}
+          <ScienceHeaderButton
             onClick={() => {
               native.sidebarRight.openResource(
                 formatScienceBundleResourceAddress({ sessionId }),

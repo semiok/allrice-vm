@@ -1282,9 +1282,6 @@
         "b6eaf6cccab139d19f21fd3a089bb659fa4cdfa5f0f983e95a72fc3da10bef07",
         "ecb4a33d1536be43ca4ed318a6c7360d6a1d52e9e7d29c60ad536d101dd8e595"
       ],
-      "packages/dsh-web-composition/src/child-pane.cjs": [
-        "0dffc7ff1f1ce0f23a49996ef875f198a34d4f43c1bf1ddf3c3ab10b0a506b20"
-      ],
       "packages/dsh-web-composition/src/employee-brand.css": [
         "229326b74900afff51a0a235bc84739b2ea25cbe01ed00f6c02447c2d7a547f8",
         "30b7f3b05aaf917d6eb4e328577851722f052d1183a672273f648a8806177002",

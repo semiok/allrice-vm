@@ -416,6 +416,9 @@ suite(
               background: style.backgroundColor,
               border: style.borderWidth,
               radius: style.borderRadius,
+              barHeight: button.parentElement!.getBoundingClientRect().height,
+              divider: getComputedStyle(button.parentElement!)
+                .borderBottomWidth,
               icon: icon.outerHTML,
             };
           });
@@ -482,6 +485,8 @@ suite(
             background: 'rgba(0, 0, 0, 0)',
             border: '0px',
             radius: '8px',
+            barHeight: 36,
+            divider: '1px',
           });
           await capture('deliverables-detail');
           await page.evaluate(() =>
@@ -1508,7 +1513,7 @@ suite(
             const geometry = await alert.evaluate((node) => {
               const style = getComputedStyle(node);
               const previous = node.previousElementSibling!;
-              const next = node.nextElementSibling!;
+              const next = node.parentElement!.nextElementSibling!;
               const box = node.getBoundingClientRect();
               const siblingBox = previous.getBoundingClientRect();
               return {

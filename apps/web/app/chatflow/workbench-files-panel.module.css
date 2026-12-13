@@ -22,6 +22,16 @@
   min-width: 0;
   overflow: auto;
 }
+.deliveryHeading {
+  flex: none;
+  min-width: 0;
+}
+/* The sheet and image viewport fill the space below the toolbar. */
+.deliveryReadingArea:has(> .deliveryHeading + .deliveryViewport) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(50%, 1fr) 0;
+}
 .deliveryDetail .deliveryPreview {
   box-sizing: border-box;
   flex: none;
@@ -34,6 +44,7 @@
 }
 .deliveryDetail .deliveryPreview:has(> [data-document-preview-loading]) {
   flex: 1;
+  min-height: min-content;
 }
 .deliveryDetail .deliveryViewport {
   height: 100%;
@@ -236,7 +247,7 @@
   color: var(--ar-danger-text);
 }
 @media (max-width: 600px) {
-  .deliveryDetail > .error {
+  .deliveryDetail .error {
     margin-inline: var(--ar-space-2, 8px);
   }
 }

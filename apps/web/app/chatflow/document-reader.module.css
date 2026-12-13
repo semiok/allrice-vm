@@ -38,6 +38,15 @@
 }
 .deliveryToolbar .identity {
   flex-basis: 100%;
+  gap: var(--ar-space-3);
+}
+.deliveryToolbar .name[data-path-clipped] {
+  cursor: pointer;
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    currentColor var(--ar-space-3)
+  );
 }
 .deliveryToolbar .name {
   font: var(--ar-font-heading);
@@ -64,11 +73,21 @@
 .controls > * {
   flex: none;
 }
-.back.back {
+.backBar {
   flex: none;
-  align-self: flex-start;
-  margin: 12px 12px 4px;
+  padding-block: 2px 1px;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-base);
+}
+@media (pointer: coarse) {
+  .backBar {
+    padding-block: 0;
+  }
+}
+.back.back {
   padding-inline: 10px;
+  width: 100%;
+  justify-content: flex-start;
   border-radius: var(--dsw-radius-sm);
   color: var(--dsw-alias-label-secondary);
   font: var(--ar-font-caption);
@@ -122,6 +141,11 @@
 .deliveryToolbar .download:active {
   background: var(--dsw-alias-interactive-bg-active);
 }
+/* PathLabel masks its own outline along with the filename. */
+.deliveryToolbar .identity:has(.name:focus-visible) .name {
+  outline: none;
+}
+.deliveryToolbar :is(.identity:has(.name:focus-visible)),
 .toolbar a:focus-visible,
 .toolbar button:focus-visible {
   outline: var(--dsw-focus-ring-width, 2px) solid
@@ -210,6 +234,10 @@
   min-height: 0;
   overflow: auto;
 }
+/* Keep the native PDF scroll offset when toolbar alerts change. */
+.pdfWithFooter [data-document-zoom-scrollport] {
+  overflow-anchor: none;
+}
 .pdfWithFooter [data-pdf-preview] {
   padding: 6px;
   padding-top: 12px;
@@ -223,13 +251,28 @@
   height: 100%;
   min-height: 100%;
 }
+/* Keep the loader and publication details in flow until PdfBody mounts. */
+.pdfWithFooter:has(> .pdfRenderer > .previewLoading) {
+  display: flex;
+  flex-direction: column;
+}
+.pdfRenderer:has(> .previewLoading) {
+  flex: 1;
+  min-height: min-content;
+}
 .pdfPages {
   min-height: 100%;
 }
+.pdfHeading {
+  display: flow-root;
+}
+.pdfHeading,
 .pdfFooter {
   position: sticky;
   left: 0;
   width: 100%;
+}
+.pdfFooter {
   padding-bottom: var(--document-zoom-reveal-height);
 }
 

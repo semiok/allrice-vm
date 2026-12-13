@@ -50,10 +50,11 @@ function MobileMenuGlyph() {
       aria-hidden="true"
     >
       <path
-        d="M3 6.5h12M3 11.5h9"
+        d="M7 3 2.75 7.25 7 11.5M3 7.25h6.75a5.5 5.5 0 0 1 5.5 5.5V14"
         stroke="currentColor"
         strokeWidth="1.75"
         strokeLinecap="round"
+        strokeLinejoin="round"
       />
     </svg>
   );

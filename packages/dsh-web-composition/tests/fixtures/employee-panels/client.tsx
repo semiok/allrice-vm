@@ -16,6 +16,10 @@ import type {
   EmployeePanelsPort,
   EmployeePanelsSnapshot,
 } from '../../../src/employee-panels-port';
+import { ScienceHeaderButton } from '../../../src/employee-science-header';
+import type * as SidebarProduct from '../../../src/employee-sidebar';
+import type * as Primitives from '@deepseek-ai/dsh-client-ui-primitives';
+import type { createSidebarFixtureData } from '../sidebar-data.mjs';
 import type * as PanelsProduct from '../../../src/employee-panels';
 import { syntheticMainKey, syntheticPanelSnapshot } from './presentation';
 import {
@@ -54,6 +58,59 @@ export function createFixture(require: (name: string) => unknown) {
       'inputTriggers',
     ],
     apply(ctx: Context) {
+      if (window.__mobileShell) {
+        const { bindEmployeeSidebar } =
+          require('@allrice/dsh-web-composition') as typeof SidebarProduct;
+        const data = window.__mobileShell;
+        const tree = {
+          activeId: 'thread-0',
+          sessions: data.sessions,
+          workspace: {
+            organizationId: uid(4),
+            workspaceId: panelsWorkspace,
+            viewerId: panelsViewer,
+            employees: data.employees,
+            employeeProfiles: [],
+            sessionModels: [],
+          },
+          onNewSession() {},
+          onDetails() {},
+          onEmployeeNavigate() {},
+          onSelectSession() {},
+          onNavigate() {},
+        };
+        const snapshot = { settingsOpen: false, tree };
+        bindEmployeeSidebar(ctx, {
+          getSnapshot: () => snapshot,
+          createEmployee() {},
+          openArchive() {},
+          openEmployeeSettings() {},
+          subscribe: () => () => {},
+        });
+        // Exercise native card layout without needing an authenticated science pack.
+        const { Button } =
+          require('@deepseek-ai/dsh-client-ui-primitives') as typeof Primitives;
+        ctx.slots.inject('conversation.session.header.actions', () =>
+          ctx.slots.register(
+            {
+              name: 'conversation.session.header.actions',
+              id: 'fixture-science',
+              order: 25,
+            },
+            () => <ScienceHeaderButton onClick={() => {}} />,
+          ),
+        );
+        ctx.slots.inject('deliverables.file.actions', () =>
+          ctx.slots.register(
+            { name: 'deliverables.file.actions', id: 'fixture-board' },
+            () => (
+              <Button type="button" size="sm" variant="outline">
+                科研评审板
+              </Button>
+            ),
+          ),
+        );
+      }
       installSyntheticPanelsOwner(ctx, product);
     },
   };
@@ -70,6 +127,7 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
     panelsWorkspace,
     uid(11),
   ].join('/');
+  let filePreview: EmployeePanelsSnapshot['filePreview'];
   let revision = 1,
     state: PanelsState = 'list',
     available = true,
@@ -130,6 +188,23 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
         );
         snapshots.set(id, {
           ...value,
+          ...(window.__mobileShell && {
+            filePreview,
+            files: {
+              ...value.files,
+              onOpen(file) {
+                filePreview = {
+                  objectId: file.objectId,
+                  initialDeliverable: file,
+                  close() {
+                    filePreview = undefined;
+                    refresh();
+                  },
+                };
+                refresh();
+              },
+            },
+          }),
           ...(coldDocument && {
             files: {
               ...value.files,
@@ -509,6 +584,7 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
 export type PanelsIntegration = ReturnType<typeof installSyntheticPanelsOwner>;
 declare global {
   interface Window {
+    __mobileShell?: ReturnType<typeof createSidebarFixtureData>;
     __holdNativeHistory?: boolean;
     __allricePanelsIntegration?: PanelsIntegration;
   }
