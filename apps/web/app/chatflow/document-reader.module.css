@@ -1,5 +1,8 @@
-.reader {
+.reader,
+.backBar {
   --document-side-inset: var(--ar-space-5);
+}
+.reader {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -216,7 +219,8 @@
   font: var(--ar-font-caption);
 }
 @media (max-width: 600px) {
-  .reader {
+  .reader,
+  .backBar {
     --document-side-inset: var(--ar-space-3);
   }
   .toolbar {
