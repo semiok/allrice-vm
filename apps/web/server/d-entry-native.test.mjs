@@ -326,18 +326,24 @@ it('uses the Guest-measured work once and retires only the expired or denied fol
         write();
       },
     );
-    peer.send(
-      JSON.stringify({
-        peer: publicationPeer,
-        proof,
-        frame: JSON.stringify({
-          type: 'item',
-          streamId: 'history',
-          value: 'history page',
+    function historyPage(streamId) {
+      peer.send(
+        JSON.stringify({
+          peer: publicationPeer,
+          proof,
+          frame: JSON.stringify({
+            type: 'item',
+            streamId,
+            value: 'history page',
+          }),
         }),
-      }),
-    );
+      );
+    }
+    historyPage('history');
     await historyEntered.promise;
+    historyPage('queued-history-a');
+    historyPage('queued-history-b');
+    historyPage('queued-history-c');
     let acknowledged = false;
     const live = pinned('live-while-history-waits', 0).then(() => {
       acknowledged = true;
@@ -352,6 +358,9 @@ it('uses the Guest-measured work once and retires only the expired or denied fol
     await vi.waitFor(() =>
       expect(messages.map(({ streamId }) => streamId)).toEqual([
         'history',
+        'queued-history-a',
+        'queued-history-b',
+        'queued-history-c',
         'live-while-history-waits',
       ]),
     );

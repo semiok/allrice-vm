@@ -54,6 +54,8 @@ const followFailureStages = new Set([
   'follow-host-busy',
 ]);
 const followControlPrefix = '{"type":"follow-publication-';
+const accountDownlinkMaxQueuedFrames = 32;
+const accountDownlinkMaxQueuedBytes = 16 * 1024 * 1024;
 
 const navigationRelays = new Map();
 
@@ -486,17 +488,21 @@ export function createDEntryNativeGateway({
           // Subscribe before Worker Upgrade can deliver its first frame.
           // Offers and releases have no content or authorization proof. Acknowledge
           // them on receive, independent of browser writes and their SQL checks.
-          // Application data still observes the existing backpressure and order.
+          // Keep application data ordered and bounded without pausing the Worker
+          // socket. Pausing it would also stop later claims and revocations.
           const followClaims = new Map();
-          const accountFrames = account
-            ? Object.assign(new EventEmitter(), {
-                pause: () => worker.pause(),
-                resume: () => worker.resume(),
-              })
-            : undefined;
-          const accountDownlink = accountFrames && messages(accountFrames);
+          const accountFrames = account ? new EventEmitter() : undefined;
+          const accountDownlink =
+            accountFrames &&
+            on(accountFrames, 'message', {
+              signal: abort.signal,
+              close: ['close'],
+            });
+          let queuedFrames = 0;
+          let queuedBytes = 0;
           const closeAccountFrames = () => accountFrames.emit('close');
           const receiveAccountFrame = (message, binary) => {
+            if (abort.signal.aborted) return;
             if (isAccountRevocation(message, binary)) {
               noteClose('worker-revoked');
               accountCloseCode = 4403;
@@ -563,6 +569,19 @@ export function createDEntryNativeGateway({
                 accountFrames.emit('error', error);
               return;
             }
+            if (
+              queuedFrames >= accountDownlinkMaxQueuedFrames ||
+              (queuedFrames &&
+                queuedBytes + message.length > accountDownlinkMaxQueuedBytes)
+            ) {
+              loseWorker(
+                Error('D_ENTRY_ACCOUNT_DOWNLINK_OVERFLOW'),
+                'downlink-overflow',
+              );
+              return;
+            }
+            queuedFrames++;
+            queuedBytes += message.length;
             accountFrames.emit('message', message, binary);
           };
           if (accountFrames) {
@@ -596,7 +615,7 @@ export function createDEntryNativeGateway({
           );
           const terminate = () => worker.terminate();
           abort.signal.addEventListener('abort', terminate, { once: true });
-          const loseWorker = (reason, cause = 'worker-error') => {
+          function loseWorker(reason, cause = 'worker-error') {
             if (
               account &&
               !abort.signal.aborted &&
@@ -608,7 +627,7 @@ export function createDEntryNativeGateway({
               closeAccountPeer(accountCloseCode);
             }
             stop(reason);
-          };
+          }
           // Let an accepted page owner forward its exact closed/end frames
           // already delivered before the Worker WebSocket close event.
           if ((!page && !account) || input.scopeId) worker.once('close', stop);
@@ -792,6 +811,10 @@ export function createDEntryNativeGateway({
             }
             const forward = async (frames, to) => {
               for await (const [message, binary] of frames) {
+                if (frames === accountDownlink) {
+                  queuedFrames--;
+                  queuedBytes -= message.length;
+                }
                 const frameLog =
                   account && to === peer
                     ? (downlinkFrame = {
