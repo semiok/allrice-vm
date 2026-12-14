@@ -13123,7 +13123,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await navigation.click();
               expect((await actualCatalog).status()).toBe(200);
               await catalog
-                .getByRole('tab', { name: '通用技能 32', exact: true })
+                .getByRole('tab', { name: '通用技能 36', exact: true })
                 .waitFor();
               await catalog
                 .getByRole('button', { name: '返回聊天', exact: true })
@@ -13168,7 +13168,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ).toBe(0);
                 expect(
                   await catalog
-                    .getByRole('tab', { name: '通用技能 32', exact: true })
+                    .getByRole('tab', { name: '通用技能 36', exact: true })
                     .count(),
                 ).toBe(0);
                 expect(
@@ -13187,12 +13187,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('tab', { name: /^通用技能(?: \d+)?$/u })
                 .click();
               const cards = catalog.locator('article');
-              await expect.poll(() => cards.count()).toBe(32);
+              await expect.poll(() => cards.count()).toBe(36);
               const filters = catalog.getByRole('tablist', {
                 name: '通用技能筛选',
               });
               await filters
-                .getByRole('tab', { name: '全部 32', exact: true })
+                .getByRole('tab', { name: '全部 36', exact: true })
                 .waitFor();
               await filters
                 .getByRole('tab', { name: '已安装 9', exact: true })
@@ -13212,7 +13212,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .click();
               expect((await shelfHeading.boundingBox())!.x).toBe(allHeadingX);
               await filters
-                .getByRole('tab', { name: '全部 32', exact: true })
+                .getByRole('tab', { name: '全部 36', exact: true })
                 .click();
               const brandTopic = catalog.getByRole('article', {
                 name: '品牌选题',
@@ -13235,7 +13235,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await cards
                   .getByRole('button', { name: '安装', exact: true })
                   .count(),
-              ).toBe(23);
+              ).toBe(27);
               const alpha = catalog.getByRole('article', {
                 name: 'AlphaEar 股票基本面研究',
                 exact: true,

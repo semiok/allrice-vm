@@ -1,6 +1,7 @@
 import { createFileArchive } from '@allrice/file-archives';
 import { readPersonalSkillArchive } from '@allrice/skill-import';
 import { expect, it } from 'vitest';
+import { employeeMarketRoleSkills } from '../employees/employee-market-role-skills.ts';
 import { skillBytesChecksum } from '../skill-bundles.ts';
 import {
   readOfficialSkillBody,
@@ -69,7 +70,7 @@ it('opens every published vocational package with the actual rc.2 personal Skill
       .filter(({ tier }) => tier === 'preinstalled')
       .map(({ name }) => name),
   ).toEqual(['doc-coauthoring', 'research-synthesis']);
-  expect(skills.filter(({ tier }) => tier === 'market')).toHaveLength(20);
+  expect(skills.filter(({ tier }) => tier === 'market')).toHaveLength(24);
   const brand = skills.find(({ name }) => name === 'brand-topic');
   expect(brand).toMatchObject({
     title: '品牌选题',
@@ -87,7 +88,14 @@ it('opens every published vocational package with the actual rc.2 personal Skill
   );
   const names = skills.map(({ name }) => name);
   expect(names).toEqual(
-    expect.arrayContaining(['frontend-design', 'alphaear-stock']),
+    expect.arrayContaining([
+      'frontend-design',
+      'alphaear-stock',
+      'social-content-writing',
+      'brand-positioning-pr',
+      'growth-campaign-copy',
+      'qa-blackbox-testing',
+    ]),
   );
   for (const deferred of [
     'wechat-research',
@@ -155,7 +163,14 @@ it('validates all seven real managed packages and requires their complete tool s
   const supported = new Set(Object.values(toolSets).flat());
   expect(supported.size).toBe(13);
   const enabled = await readOfficialSkillSources(undefined, supported);
-  expect(enabled.skills).toHaveLength(32);
+  expect(enabled.skills).toHaveLength(36);
+  expect(Object.keys(employeeMarketRoleSkills)).toHaveLength(10);
+  const names = enabled.skills.map(({ name }) => name);
+  expect(names).toEqual(
+    expect.arrayContaining([
+      ...new Set(Object.values(employeeMarketRoleSkills).flat()),
+    ]),
+  );
   const managed = enabled.skills.filter(
     ({ requiredToolRefs }) => requiredToolRefs.length > 0,
   );
