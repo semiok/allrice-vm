@@ -43,6 +43,7 @@ import { createDEntryPageMux } from './d-entry/principal-profile-mux.js';
 import { createDEntryPageRpc } from './d-entry/principal-page-rpc.js';
 import { createDEntryProfile } from './d-entry/profile.js';
 import { createDEntryMuxHandler } from './d-entry/mux.js';
+import { createSidebarBrowserWorkerSocket } from './browser-control/sidebar-socket.js';
 import { createWorkerCurrentBusinessRuntime } from './business-runtime/current-producer.js';
 import {
   createProductionPersonVmHost,
@@ -969,8 +970,11 @@ const cloudPreviewTransport = process.env.ALLRICE_CLOUD_PREVIEW_SOCKET
     )
   : null;
 const httpListenObservation = startup.start('http_listen');
+const sidebarBrowserSocket = createSidebarBrowserWorkerSocket();
 server.on('upgrade', (request, socket, head) => {
-  if (dEntryAccount.matches(request)) {
+  if (sidebarBrowserSocket.matches(request) && !stopping) {
+    void sidebarBrowserSocket.upgrade(request, socket, head);
+  } else if (dEntryAccount.matches(request)) {
     void dEntryAccount.upgrade(request, socket, head, stopping).catch(() => {});
   } else if (dEntryPageMux.matches(request)) {
     void dEntryPageMux.upgrade(request, socket, head).catch(() => {});
@@ -1023,6 +1027,7 @@ function shutdown(signal: string) {
       { name: 'd_entry_page_rpc', run: () => dEntryPageRpc.close() },
       { name: 'd_entry_profile', run: () => dEntryProfile.close() },
       { name: 'd_entry_http', run: () => dEntryHttp.close() },
+      { name: 'sidebar_browser_socket', run: () => sidebarBrowserSocket.close() },
       {
         name: 'maintenance_abort',
         run: () => maintenanceReportingAborter.abort(),

@@ -30,6 +30,8 @@ export const sidebarBrowserView = z.strictObject({
     'taking_over',
     'human',
     'resuming',
+    'closing',
+    'unconfirmed',
     'closed',
   ]),
   address: z.string().max(2048).nullable(),
@@ -85,6 +87,34 @@ export const sidebarBrowserControl = z.strictObject({
   requestId: UuidSchema,
   saveLogin: z.boolean().default(false),
 });
+
+export const sidebarBrowserMessage = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('ready') }),
+  z.strictObject({
+    kind: z.literal('control'),
+    control: sidebarBrowserControl,
+  }),
+  z.strictObject({
+    kind: z.literal('input'),
+    seq: z.int().min(1).max(0xffffffff),
+    input: sidebarBrowserInput,
+  }),
+]);
+
+export const sidebarBrowserPayloadBytes = 4096;
+export const sidebarBrowserFrameBytes = 192 * 1024;
+
+export function parseSidebarBrowserTarget(search: URLSearchParams) {
+  const seen = new Set<string>();
+  for (const key of search.keys()) {
+    if (seen.has(key)) throw Error('BROWSER_TARGET_INVALID');
+    seen.add(key);
+  }
+  return sidebarBrowserBinding.parse({
+    ...Object.fromEntries(search),
+    fence: Number(search.get('fence')),
+  });
+}
 
 export type SidebarBrowserView = z.infer<typeof sidebarBrowserView>;
 export type SidebarBrowserBinding = z.infer<typeof sidebarBrowserBinding>;
