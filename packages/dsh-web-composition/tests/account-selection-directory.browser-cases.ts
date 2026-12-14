@@ -43,6 +43,15 @@ const title = { a: '内部工作计划', b: '季度数据分析', c: '采购交�
 const name = { a: '产品策划', b: '数据分析', c: '采购协调' };
 const pendingPlugin = '[data-allrice-plugin-pending]';
 
+async function openSidebarEmployeeDetails(page: Page, employee: string) {
+  const sidebar = page.locator('#chat-sidebar');
+  await sidebar.getByRole('treeitem', { name: employee, exact: true }).hover();
+  await sidebar
+    .getByRole('button', { name: `${employee}的员工操作`, exact: true })
+    .click();
+  await page.getByRole('menuitem', { name: '员工详情', exact: true }).click();
+}
+
 declare global {
   interface Window {
     __f0Document: {
@@ -1530,12 +1539,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             name: name.a + '员工详情',
             exact: true,
           });
-          await sidebar
-            .getByRole('button', {
-              name: '查看' + name.a + '详情',
-              exact: true,
-            })
-            .click();
+          await openSidebarEmployeeDetails(page, name.a);
           const brand = detail.getByRole('button', {
             name: '品牌自媒体',
             exact: true,
@@ -1952,6 +1956,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(await row.getAttribute('aria-selected')).toBe('false');
         expect(await loading.count()).toBe(0);
         await sidebar
+          .getByRole('treeitem', { name: name.a, exact: true })
+          .hover();
+        await sidebar
           .getByRole('button', {
             name: '和 ' + name.a + ' 开新会话',
           })
@@ -2174,6 +2181,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
           });
         });
+        await page.getByRole('treeitem', { name: name.b, exact: true }).hover();
         await page
           .getByRole('button', {
             name: '和 ' + name.b + ' 开新会话',
@@ -3143,12 +3151,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await page.evaluate(() => window.__f0Document.startFocusCheck());
           await focus.promise;
 
-          await page
-            .getByRole('button', {
-              name: '查看' + name.b + '详情',
-              exact: true,
-            })
-            .click();
+          await openSidebarEmployeeDetails(page, name.b);
           const details = page.getByRole('dialog', {
             name: name.b + '员工详情',
             exact: true,

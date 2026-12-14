@@ -606,3 +606,5 @@ export {
   projectNativePlatformSkills,
   readNativePlatformSkillRows,
 } from './employees/native-skill-catalog.ts';
+
+export { reorderEmployeeSidebar } from './employees/employee-sidebar-order.ts';

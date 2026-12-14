@@ -1106,6 +1106,11 @@ function directoryMateriallyChanged(
 ) {
   if (!previous) return true;
   if (previous.workspace.writable !== next.workspace.writable) return true;
+  if (
+    previous.workspace.employeeOrderRevision !==
+    next.workspace.employeeOrderRevision
+  )
+    return true;
   if (previous.roots.length !== next.roots.length) return true;
   for (let i = 0; i < previous.roots.length; i++) {
     if (
@@ -1125,7 +1130,10 @@ function directoryMateriallyChanged(
     if (
       a.id !== b.id ||
       a.instanceId !== b.instanceId ||
+      a.workCount !== b.workCount ||
       a.currentVersion?.id !== b.currentVersion?.id ||
+      a.currentVersion?.manifest.appearance?.accentColor !==
+        b.currentVersion?.manifest.appearance?.accentColor ||
       a.currentVersion?.manifest.name !== b.currentVersion?.manifest.name
     )
       return true;
@@ -5517,6 +5525,9 @@ export function createAccountWorkbenchBrowser(
         onSessionChanged() {
           if (signal.aborted) return;
           invalidateStartupReadRpcs();
+          void refreshDirectory();
+        },
+        onDirectoryChanged: () => {
           void refreshDirectory();
         },
         onEmployeeChanged: () => {

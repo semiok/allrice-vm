@@ -103,6 +103,7 @@ export function EmployeeDetailsModal({
   onBack,
   closeDisabled,
   focusEditor,
+  restoreFocusOnClose,
   size,
   children,
   form,
@@ -113,6 +114,7 @@ export function EmployeeDetailsModal({
   onBack?: () => void;
   closeDisabled: boolean;
   focusEditor: boolean;
+  restoreFocusOnClose?: boolean;
   size: 'default' | 'wide';
   children: ReactNode;
   form?: boolean;
@@ -246,6 +248,7 @@ export function EmployeeDetailsModal({
           ref={setPopup}
           container={portal}
           size={size}
+          finalFocus={restoreFocusOnClose}
           initialFocus={() =>
             (focusEditor
               ? popup.current?.querySelector<HTMLElement>(

@@ -1,11 +1,18 @@
 import { accountThreadAwaitingFirstPrompt } from './d-entry-first-prompt.ts';
 import { terminalTurnKey } from './d-entry-task-queue/types.ts';
 import type { DEntryTaskQueueState } from '@allrice/contracts';
+import {
+  activeDirectoryAssignments,
+  activeDirectoryDeployment,
+  directoryAssignmentVersion,
+} from './employees/employee-directory-sql.ts';
+import { employeeSidebarOrderJoin } from './employees/employee-sidebar-order.ts';
 import { Buffer } from 'node:buffer';
 import {
   DEntryAccountWorkbenchRootSchema,
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
+  EmployeeAccentColorSchema,
   EmployeeInstanceProfileSchema,
   UuidSchema,
   hasDEntryPersonRelease,
@@ -594,36 +601,52 @@ async function readDirectoryEmployees(
       employee_version_id: string;
       employee_id: string;
       name: string;
+      inherited_accent: string | null;
       is_default: boolean;
+      is_rice: boolean;
+      order_revision: number;
     }[]
   >`
     select i.id,i.kind,i.profile,a.id assignment_id,a.employee_version_id,
-      v.employee_id,v.name,a.is_default
+      v.employee_id,v.name,a.is_default,v.manifest#>>'{appearance,accentColor}' inherited_accent,
+      i.kind='general' and ${personalInstanceNameSql(sql)} is_rice,
+      coalesce(pref.revision,0) order_revision
     from allrice_employee_instances i
+    ${employeeSidebarOrderJoin(sql, identity)}
     ${activeDirectoryAssignments(sql)}
     and i.organization_id=${identity.organizationId} and i.workspace_id=${identity.workspaceId}
     and i.owner_id=${identity.personId}
     ${documentOnly ? sql`and i.id=${identity.employeeInstanceId}` : sql``}
-    order by i.kind desc,i.created_at,i.id`;
-  return rows.map((row) => {
-    const profile = EmployeeInstanceProfileSchema.parse(row.profile);
-    const currentVersion = {
-      id: row.employee_version_id,
-      manifest: {
-        name: profile.name ?? row.name,
-        description: profile.description,
-        appearance: profile.appearance,
-      },
-    };
-    return {
-      id: row.assignment_id,
-      instanceId: row.id,
-      employeeId: row.employee_id,
-      isDefault: row.is_default && row.kind === 'general',
-      currentVersion,
-      versions: [currentVersion],
-    };
-  });
+    order by pref.position nulls last,i.kind desc,i.created_at,i.id`;
+  return {
+    orderRevision: rows[0]?.order_revision ?? 0,
+    employees: rows.map((row) => {
+      const profile = EmployeeInstanceProfileSchema.parse(row.profile);
+      const accentColor =
+        profile.appearance?.accentColor ??
+        EmployeeAccentColorSchema.safeParse(row.inherited_accent).data;
+      const currentVersion = {
+        id: row.employee_version_id,
+        manifest: {
+          name: profile.name ?? row.name,
+          description: profile.description,
+          appearance: accentColor
+            ? { ...profile.appearance, accentColor }
+            : profile.appearance,
+        },
+      };
+      return {
+        id: row.assignment_id,
+        instanceId: row.id,
+        employeeId: row.employee_id,
+        isDefault: row.is_default && row.kind === 'general',
+        canRename: row.kind === 'custom' || row.is_rice,
+        canArchive: !row.is_rice,
+        currentVersion,
+        versions: [currentVersion],
+      };
+    }),
+  };
 }
 
 async function readAccountDirectorySessions(
@@ -670,6 +693,28 @@ async function readAccountDirectorySessions(
     native_task_state: DEntryTaskQueueState | null;
     native_terminal_turn: unknown;
   };
+  const sessionJoins = sql`
+      from allrice_chat_sessions s
+      left join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${vmId}
+        and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
+        and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
+        and n.parent_native_session_id is null
+      join allrice_employee_instances i on i.id=s.employee_instance_id
+      join allrice_employee_versions v on v.id=s.employee_version_id`;
+  const visibleSessions = sql`
+      where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
+        and s.employee_instance_id=any(${employeeIds}::uuid[])
+        and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+        ${candidates ? sql`and n.native_session_id=any(${candidates}::text[])` : sql``}
+        and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
+        and (
+          n.native_session_id is not null
+          or exists (
+            select 1 from person_virtual_machines v
+            where v.person_id=s.owner_id and v.organization_id=s.organization_id
+              and v.vm_id=${vmId} and ${accountThreadOnPurgedPriorDisk(sql)}
+          )
+        )`;
   const queryRows = (
     filterThreadId: string | null,
     pageCursor: ReturnType<typeof decodeAccountDirectoryCursor>,
@@ -708,11 +753,7 @@ async function readAccountDirectorySessions(
         exists(select 1 from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
           join allrice_task_questions q on q.run_id=er.run_id and q.pending
           where er.session_id=s.id and er.owner_id=${personId} and r.state in ('queued','running')) pending_question
-      from allrice_chat_sessions s
-      left join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${vmId}
-        and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
-        and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
-        and n.parent_native_session_id is null
+      ${sessionJoins}
       left join lateral (
         select q.state, case when q.native_message_id is not null and q.native_receipt_id is not null
           then q.input->${terminalTurnKey}::text end as terminal_turn
@@ -726,24 +767,10 @@ async function readAccountDirectorySessions(
           and q.workspace_id=s.workspace_id and q.thread_id=s.id
           and q.employee_instance_id=s.employee_instance_id
       ) task on true
-      join allrice_employee_instances i on i.id=s.employee_instance_id
-      join allrice_employee_versions v on v.id=s.employee_version_id
-      where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
-        and s.employee_instance_id=any(${employeeIds}::uuid[])
-        and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
-        ${candidates ? sql`and n.native_session_id=any(${candidates}::text[])` : sql``}
+      ${visibleSessions}
         ${filterThreadId ? sql`and s.id=${filterThreadId}` : sql``}
-        and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
         and (${draftThreadId ? sql`s.id=${draftThreadId} or ` : sql``}
           not ${accountThreadAwaitingFirstPrompt(sql)})
-        and (
-          n.native_session_id is not null
-          or exists (
-            select 1 from person_virtual_machines v
-            where v.person_id=s.owner_id and v.organization_id=s.organization_id
-              and v.vm_id=${vmId} and ${accountThreadOnPurgedPriorDisk(sql)}
-          )
-        )
         and (
           ${pageCursor?.updatedAt ?? null}::text::timestamptz is null
           or ((s.pinned_at is not null and s.archived_at is null), s.updated_at, s.id)
@@ -774,8 +801,27 @@ async function readAccountDirectorySessions(
       const [anchor] = await queryRows(id, null, 1);
       if (anchor) page.push(anchor);
     }
+  const workCounts =
+    !candidates && !threadId
+      ? new Map(
+          (
+            await sql<{ employee_instance_id: string; count: number }[]>`
+              select s.employee_instance_id,count(*)::int count
+              ${sessionJoins}
+              ${visibleSessions}
+                and not ${accountThreadAwaitingFirstPrompt(sql)}
+                and not ${accountDelegationPrepared(sql)}
+              group by s.employee_instance_id
+            `
+          ).map(({ employee_instance_id, count }) => [
+            employee_instance_id,
+            count,
+          ]),
+        )
+      : undefined;
   const rows = page;
   return {
+    workCounts,
     sessions: rows.map((row) => ({
       id: row.id,
       organizationId,
@@ -936,7 +982,7 @@ export async function readDEntryEmployeeDirectoryProjection(
       throw new DataAccessError('authorization_denied');
     if (options.documentOnly)
       await getEmployeeInstance(scope, identity.employeeInstanceId, sql);
-    const employees = await readDirectoryEmployees(
+    const { employees, orderRevision } = await readDirectoryEmployees(
       sql,
       identity,
       options.documentOnly,
@@ -1002,8 +1048,15 @@ export async function readDEntryEmployeeDirectoryProjection(
           )))
     )
       throw new DataAccessError('not_found');
+    const workCounts = account?.workCounts;
     return {
-      employees,
+      employees: employees.map((employee) => ({
+        ...employee,
+        ...(workCounts && {
+          workCount: workCounts.get(employee.instanceId) ?? 0,
+        }),
+      })),
+      orderRevision,
       sessions,
       roots: account?.roots ?? [],
       nextCursor: account?.nextCursor ?? null,
@@ -1041,6 +1094,7 @@ export async function readDEntryEmployeeDirectoryProjection(
       workspaceId: identity.workspaceId,
       viewerId: identity.personId,
       employees: result.employees,
+      employeeOrderRevision: result.orderRevision,
       sessions: result.sessions,
       ...(options.accountVmId && {
         writable: currentPrincipal?.writable === true,

@@ -1,4 +1,5 @@
 import { nativeSessionVersionCompatible } from '../conversation/current-execution-binding.ts';
+import { updateEmployeeSidebarMembership } from './employee-sidebar-order.ts';
 import { notifyNativeRosterInsert } from './native-roster-notification.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -1244,7 +1245,7 @@ export async function createEmployeeInstance(
   const create = async (tx: Tx) => {
     // A personal instance starts from the authenticated member, without a
     // pre-existing assignment. Keep the legacy path's assignment lock.
-    await authority(scope, tx, assigned ? true : 'update_user');
+    await authority(scope, tx, 'update_user');
     const ownerId = actorId(scope);
     if (!assigned && value.expectedOwnerId !== ownerId)
       throw new DataAccessError('authorization_denied');
@@ -1322,13 +1323,24 @@ export async function createEmployeeInstance(
     });
     if (!assigned && !(await readContentPrincipal(scope, tx))?.writable)
       throw new DataAccessError('authorization_denied');
-    if (released)
+    if (released) {
+      await updateEmployeeSidebarMembership(
+        tx,
+        {
+          organizationId: scope.organizationId,
+          workspaceId: value.workspaceId,
+          personId: ownerId,
+        },
+        [id],
+        'prepend',
+      );
       await prepareTenantCloudGrants(tx, {
         organizationId: scope.organizationId,
         workspaceId: scope.workspaceId,
         personIds: [ownerId],
         kinds: ['browser'],
       });
+    }
     return { result, released, ownerId };
   };
   if (transaction) return (await create(transaction)).result;
@@ -1605,11 +1617,8 @@ export async function changeEmployeeInstanceLifecycle(
     context = { ...contextInput, workspaceId: value.workspaceId };
   const database = getDatabase();
   const mutate = async (tx: Tx) => {
-    await authority(
-      context,
-      tx,
-      value.operation === 'restore' ? 'update_user' : true,
-    );
+    await tx`set local lock_timeout='500ms'`;
+    await authority(context, tx, 'update_user');
     const before = await getEmployeeInstanceForHistory(context, id, tx);
     const restoresNativeEmployee =
       value.operation === 'restore' &&
@@ -1693,6 +1702,17 @@ export async function changeEmployeeInstanceLifecycle(
       );
     const result = await getEmployeeInstanceForHistory(context, id, tx);
     await tx`update allrice_employee_instance_revisions set response=${tx.json(result)} where instance_id=${id} and revision=${revision}`;
+    if (value.operation === 'archive' || restoresNativeEmployee)
+      await updateEmployeeSidebarMembership(
+        tx,
+        {
+          organizationId: context.organizationId,
+          workspaceId: value.workspaceId,
+          personId: actorId(context),
+        },
+        [id],
+        value.operation === 'archive' ? 'remove' : 'prepend',
+      );
     await auditInstance(tx, context, id, value.operation);
     return result;
   };

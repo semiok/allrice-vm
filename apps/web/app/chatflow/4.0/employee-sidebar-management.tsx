@@ -19,9 +19,10 @@ import {
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import css from '../employee-create.module.css';
-import type {
-  EmployeeDetailsProfile,
-  EmployeeInstance,
+import {
+  EmployeeDetailsSchema,
+  type EmployeeDetailsProfile,
+  type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Session, Workspace } from '../chatflow-types';
 import {
@@ -38,6 +39,9 @@ import {
   useSessionArchive,
   type SessionChangeReceipt,
 } from '../use-session-archive';
+import { readJson } from '../chatflow-utils';
+import { EmployeeRenameDialog } from './employee-rename-dialog';
+import { useEmployeeSidebarOrder } from './use-employee-sidebar-order';
 
 const noop = () => {};
 const detailsCacheOwners = new WeakMap<WorkbenchQueryScope, string>();
@@ -67,7 +71,7 @@ export function EmployeeFirstStartActions({
 
 export interface EmployeeSidebarManagement {
   scopeId: string;
-  directoryPages?: { hasMore(): boolean; loadMore(): undefined };
+  directoryPages?: { hasMore(): boolean; loadMore(): void };
   headers: Record<string, string>;
   lifetime?: AbortSignal;
   onAuthenticationRequired?: () => void;
@@ -78,6 +82,7 @@ export interface EmployeeSidebarManagement {
   ) => Promise<Response> | undefined;
   captureSessionChange?: (id: string) => SessionChangeReceipt;
   onEmployeeChanged(instance: EmployeeInstance): void;
+  onDirectoryChanged?(): void;
   onSessionChanged(
     session: Session,
     change?: { title: string },
@@ -182,11 +187,22 @@ export function useEmployeeSidebarManagement(
     instanceId: string;
     returnFocus?: HTMLButtonElement;
     confirmation?: EmployeeDetailsProfile;
+    archiveFromSidebar?: boolean;
   }>();
   const { headers, isCurrentAccount } = useArchiveAccount(management);
   const scope = employeeArchiveScope(workspace, headers);
   const details = inspection?.scope === scope ? inspection : undefined;
   const confirmation = details?.confirmation;
+  const [renameRequest, setRename] = useState<{
+    scope: string;
+    id: string;
+    opener: HTMLButtonElement;
+  }>();
+  const rename = renameRequest?.scope === scope ? renameRequest : undefined;
+  const archiveRead = useRef<AbortController>(null);
+  const [actionError, setActionError] = useState<{ scope: string; message: string }>();
+  const order = useEmployeeSidebarOrder(workspace, management);
+  useLayoutEffect(() => () => archiveRead.current?.abort(), [scope]);
   useLayoutEffect(() => {
     setInspection((old) => (old?.scope === scope ? old : undefined));
   }, [scope]);
@@ -194,19 +210,22 @@ export function useEmployeeSidebarManagement(
     saveEmployeeDetailsOpener(details?.returnFocus);
     setInspection(undefined);
   };
-  const closeDetails = () => {
-    dismissDetails();
-    const button = details?.returnFocus;
+  const restoreFocus = (button?: HTMLButtonElement) => {
     if (!button) return;
     requestAnimationFrame(() => {
       if (
         !management?.lifetime?.aborted &&
+        isCurrentAccount() &&
         button.isConnected &&
         button.getClientRects().length &&
         !document.activeElement?.closest('[aria-modal="true"]')
       )
         button.focus({ preventScroll: true });
     });
+  };
+  const closeDetails = () => {
+    dismissDetails();
+    restoreFocus(details?.returnFocus);
   };
   const archive = useSessionArchive({
     workspace: management ? workspace : null,
@@ -268,15 +287,69 @@ export function useEmployeeSidebarManagement(
       />
     ) : null;
   return {
-    archive: management.directoryPages
-      ? { ...archive, ...management.directoryPages }
-      : archive,
+    archive,
+    directoryPages: management.directoryPages,
     showArchive,
-    dialogOpen: showArchive || !!details || archive.dialogOpen,
+    order,
+    actionError: actionError?.scope === scope ? actionError.message : undefined,
+    openRename(id: string, opener: HTMLButtonElement) {
+      if (isCurrentAccount()) setRename({ scope, id, opener });
+    },
+    async openArchiveConfirmation(id: string, opener: HTMLButtonElement) {
+      if (!isCurrentAccount()) return;
+      setActionError(undefined);
+      archiveRead.current?.abort();
+      const controller = new AbortController();
+      archiveRead.current = controller;
+      const signal = management.lifetime
+        ? AbortSignal.any([controller.signal, management.lifetime])
+        : controller.signal;
+      try {
+        const query = new URLSearchParams({
+          workspaceId: workspace.workspaceId,
+        });
+        const response = await fetch(
+          '/api/v1/employee-instances/' +
+            encodeURIComponent(id) +
+            '/content?' +
+            query,
+          { headers, cache: 'no-store', signal },
+        );
+        const { profile } = EmployeeDetailsSchema.parse(
+          await readJson(response, {
+            read: true,
+            onAuthenticationRequired: management.onAuthenticationRequired,
+          }),
+        );
+        if (signal.aborted || !isCurrentAccount()) return;
+        if (profile.instanceId !== id || !profile.canArchive)
+          throw Error('当前员工无法归档。');
+        setInspection({
+          scope,
+          instanceId: id,
+          returnFocus: opener,
+          confirmation: profile,
+          archiveFromSidebar: true,
+        });
+      } catch (cause) {
+        if (!signal.aborted && isCurrentAccount())
+          setActionError({
+            scope,
+            message: cause instanceof Error ? cause.message : '暂时无法读取员工。',
+          });
+      }
+    },
+    dialogOpen:
+      showArchive ||
+      !!details ||
+      !!rename ||
+      archive.dialogOpen,
     inspectedEmployeeId: details?.instanceId,
     openArchive: () => setShowArchive(true),
     openDetails: (instanceId: string, returnFocus?: HTMLButtonElement) => {
-      if (isCurrentAccount()) setInspection({ scope, instanceId, returnFocus });
+      if (!isCurrentAccount()) return;
+      archiveRead.current?.abort();
+      setInspection({ scope, instanceId, returnFocus });
     },
     overlays: (
       <>
@@ -296,18 +369,34 @@ export function useEmployeeSidebarManagement(
           ) : (
             detailsDialog
           ))}
+        {rename && (
+          <EmployeeRenameDialog
+            key={rename.id}
+            instanceId={rename.id}
+            workspace={workspace}
+            management={management}
+            onClose={() => {
+              setRename(undefined);
+              restoreFocus(rename.opener);
+            }}
+          />
+        )}
         {details && confirmation && (
           <EmployeeArchiveConfirmation
             archive={employeeArchive}
             target={confirmation}
-            onCancel={() =>
+            onCancel={() => {
               setInspection((old) =>
-                old === details ? { ...details, confirmation: undefined } : old,
-              )
-            }
-            onArchived={() =>
-              setInspection((old) => (old === details ? undefined : old))
-            }
+                old !== details ? old : details.archiveFromSidebar
+                  ? undefined
+                  : { ...details, confirmation: undefined },
+              );
+              if (details.archiveFromSidebar) restoreFocus(details.returnFocus);
+            }}
+            onArchived={() => {
+              setInspection((old) => (old === details ? undefined : old));
+              if (details.archiveFromSidebar) restoreFocus(details.returnFocus);
+            }}
           />
         )}
       </>

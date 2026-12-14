@@ -199,8 +199,7 @@ const readingSnapshot = (node: Element) => ({
   retention: window.__allriceSidebarTest!.nativeRetention(),
 });
 
-const avatarSelector =
-  '[data-row-key^="workspace:"] > span:first-child > span:only-child';
+const avatarSelector = '[data-employee-heading] [data-employee-avatar]';
 const pixelTolerance =
   'Exact decoded RGBA except up to 29 pixels, at most one RGB level each, on the left corners of matching avatar tiles in 390px previews on locked Linux Chromium at DPR 1.';
 
@@ -362,19 +361,25 @@ type SidebarGeometry = Awaited<ReturnType<typeof sidebarGeometry>>;
 const sidebarVisualDifferences = (
   before: SidebarGeometry,
   after: SidebarGeometry,
+  compareEmployeeRows = true,
 ) => {
   const differences: string[] = [];
   const box = (
     path: string,
     a: SidebarGeometry['root'],
     b: SidebarGeometry['root'],
+    verticalOffset = 0,
   ) => {
     if (!a || !b) {
       differences.push(`${path}: missing measured element`);
       return;
     }
     for (const key of ['x', 'y', 'width', 'height'] as const)
-      if (Math.abs(a.rect[key] - b.rect[key]) > 0.5)
+      if (
+        Math.abs(
+          a.rect[key] - b.rect[key] - (key === 'y' ? verticalOffset : 0),
+        ) > 0.5
+      )
         differences.push(`${path}.${key}: ${a.rect[key]} / ${b.rect[key]}`);
     for (const key of [
       'clientWidth',
@@ -415,34 +420,42 @@ const sidebarVisualDifferences = (
       differences.push(`group ${index}: identity differs`);
       return;
     }
-    for (const key of ['card', 'row', 'avatar', 'title'] as const)
-      box(`${group.label}.${key}`, group[key], current[key]);
-    if (group.titleLines.length !== current.titleLines.length)
-      differences.push(`${group.label}: title line count differs`);
-    group.titleLines.forEach((line, index) => {
-      const other = current.titleLines[index];
-      for (const key of ['x', 'y', 'width', 'height'] as const)
-        if (!other || Math.abs(line[key] - other[key]) > 0.5)
-          differences.push(`${group.label}.line${index}.${key} differs`);
-    });
-    if (group.actions.length !== current.actions.length)
-      differences.push(`${group.label}: action count differs`);
-    group.actions.forEach((action, index) =>
-      box(
-        `${group.label}.action${index}`,
-        action,
-        current.actions[index] ?? null,
-      ),
-    );
+    if (compareEmployeeRows) {
+      for (const key of ['card', 'row', 'avatar', 'title'] as const)
+        box(`${group.label}.${key}`, group[key], current[key]);
+      if (group.titleLines.length !== current.titleLines.length)
+        differences.push(`${group.label}: title line count differs`);
+      group.titleLines.forEach((line, index) => {
+        const other = current.titleLines[index];
+        for (const key of ['x', 'y', 'width', 'height'] as const)
+          if (!other || Math.abs(line[key] - other[key]) > 0.5)
+            differences.push(`${group.label}.line${index}.${key} differs`);
+      });
+      if (group.actions.length !== current.actions.length)
+        differences.push(`${group.label}: action count differs`);
+      group.actions.forEach((action, index) =>
+        box(
+          `${group.label}.action${index}`,
+          action,
+          current.actions[index] ?? null,
+        ),
+      );
+    }
     if (group.sessions.length !== current.sessions.length)
       differences.push(`${group.label}: session count differs`);
+    // The new employee row moves the whole session list. Keep relative
+    // placement and all other session geometry checked against the baseline.
+    const verticalOffset = compareEmployeeRows
+      ? 0
+      : (group.sessions[0]?.row?.rect.y ?? 0) -
+        (current.sessions[0]?.row?.rect.y ?? 0);
     group.sessions.forEach((session, index) => {
       const other = current.sessions[index];
       if (!other || other.id !== session.id)
         differences.push(`${session.id}: identity differs`);
       else
         for (const key of ['row', 'title', 'time'] as const)
-          box(`${session.id}.${key}`, session[key], other[key]);
+          box(`${session.id}.${key}`, session[key], other[key], verticalOffset);
     });
   });
   return differences;
@@ -807,16 +820,26 @@ suite('real AllRice sidebar in installed native profiles', () => {
     }
     await dialog.getByRole('button', { name: '取消', exact: true }).click();
     await dialog.waitFor({ state: 'detached' });
+    await sidebar.getByRole('treeitem', { name: 'Rice', exact: true }).hover();
     const details = sidebar.getByRole('button', {
-      name: '查看Rice详情',
+      name: 'Rice的员工操作',
       exact: true,
     });
+    const beforeDetails = await page.evaluate(
+      () => window.__allriceSidebarTest!.commands.length,
+    );
     await details.click();
-    expect(
-      await page.evaluate(
-        () => window.__allriceSidebarTest!.commands.at(-1)?.name,
-      ),
-    ).toBe('details');
+    await page
+      .getByRole('menuitem', { name: '员工详情', exact: true })
+      .press('Enter');
+    await expect
+      .poll(() =>
+        page.evaluate(
+          (before) => window.__allriceSidebarTest!.commands.slice(before),
+          beforeDetails,
+        ),
+      )
+      .toContainEqual({ name: 'details', id: 'rice' });
     await sidebar
       .getByRole('button', { name: '收起侧边栏', exact: true })
       .click();
@@ -856,16 +879,18 @@ suite('real AllRice sidebar in installed native profiles', () => {
     expect(first).not.toHaveProperty('assignmentId');
     expect(retries.slice(0, 2)).toEqual([first, first]);
     const card = sidebar.getByRole('region', { name: '资料助手', exact: true });
-    await card.getByText('0 个工作', { exact: true }).waitFor();
+    await card.getByText('空闲待命', { exact: true }).waitFor();
     await card.screenshot({
       path: join(artifacts, 'created-employee-card.png'),
     });
     const employeeDetails = page.getByRole('dialog', {
       name: '资料助手员工详情',
     });
+    await card.getByRole('treeitem', { name: '资料助手', exact: true }).hover();
     await card
-      .getByRole('button', { name: '查看资料助手详情', exact: true })
+      .getByRole('button', { name: '资料助手的员工操作', exact: true })
       .click();
+    await page.getByRole('menuitem', { name: '员工详情', exact: true }).click();
     await employeeDetails.waitFor();
     await employeeDetails.screenshot({
       path: join(artifacts, 'created-employee-details.png'),
@@ -975,9 +1000,12 @@ suite('real AllRice sidebar in installed native profiles', () => {
     await sidebar
       .getByRole('button', { name: '创建员工', exact: true })
       .click();
+    await sidebar.getByRole('treeitem', { name: 'Rice', exact: true }).hover();
     await sidebar
-      .getByRole('button', { name: '查看Rice详情', exact: true })
+      .getByRole('button', { name: 'Rice的员工操作', exact: true })
       .click();
+    await page.getByRole('menuitem', { name: '员工详情', exact: true }).click();
+    await sidebar.getByRole('treeitem', { name: 'Rice', exact: true }).hover();
     await sidebar
       .getByRole('button', { name: '和 Rice 开新会话', exact: true })
       .click();
@@ -1032,6 +1060,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     });
     await automations.click();
     await emptySchedules.waitFor();
+    await sidebar.getByRole('treeitem', { name: 'Rice', exact: true }).hover();
     await sidebar
       .getByRole('button', { name: '和 Rice 开新会话', exact: true })
       .click();
@@ -1878,17 +1907,28 @@ suite('real AllRice sidebar in installed native profiles', () => {
           animations: 'disabled',
           path: join(artifacts, `base3x-${suffix}.png`),
         });
-        // Decoupling ChatSidebarFrame from legacy dsh-saas.module.css (UI-PR2)
-        // intentionally aligns #chat-sidebar's fill to DSH's semantic
-        // --dsw-specific-sidebar-fill and replaces literal `＋` with
-        // <IconPlusOutlineRegular>. Verify exact DSH fill + zero layout/geometry
-        // drift against pinned 3.x, plus zero-pixel parity between native host
-        // and standalone shared ChatSidebarFrame.
+        // R2 replaces the employee tree. Keep the independent pinned 3.x
+        // comparison for the frame and use the R2 row geometry plus full
+        // native/shared-frame pixel parity for the new tree.
         expect.soft(current.root?.backgroundColor).toBe(expectedDshSidebarFill);
         const legacyGeometryDifferences = sidebarVisualDifferences(
           previous,
           current,
-        ).filter((diff) => !diff.startsWith('root.backgroundColor:'));
+          false,
+        ).filter(
+          (diff) =>
+            !diff.startsWith('root.backgroundColor:') &&
+            !diff.startsWith('tree.'),
+        );
+        expect(current.groups.map(({ label }) => label)).toEqual(
+          previous.groups.map(({ label }) => label),
+        );
+        for (const group of current.groups) {
+          expect.soft(group.row?.rect.height, group.label).toBe(48);
+          expect.soft(group.avatar?.rect.width, group.label).toBe(28);
+          expect.soft(group.avatar?.rect.height, group.label).toBe(28);
+          expect.soft(group.avatar?.leafText, group.label).toBeNull();
+        }
 
         // Keep the raw pinned capture. Compare its layout with the installed
         // artwork, and suppress only the new create-employee plus ink.
@@ -1909,6 +1949,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
           content: `
             #chat-sidebar, #chat-sidebar > div:last-child { background-color: ${expectedDshSidebarFill} !important; }
             [data-legacy-plus] { visibility:hidden !important; display:block !important; flex:none !important; width:16px !important; height:16px !important; }
+            #chat-sidebar [role="tree"][aria-label="员工与工作"] { visibility:hidden !important; }
           `,
         });
         const restoreArtwork = await useInstalledSidebarArtwork(old);
@@ -1926,8 +1967,10 @@ suite('real AllRice sidebar in installed native profiles', () => {
             node.removeAttribute('data-legacy-plus'),
           );
         }
-        const hidePlus =
-          '#chat-sidebar button[aria-label="创建员工"] svg {visibility:hidden!important;}';
+        const hidePlus = `
+          #chat-sidebar button[aria-label="创建员工"] svg { visibility:hidden!important; }
+          #chat-sidebar [role="tree"][aria-label="员工与工作"] { visibility:hidden!important; }
+        `;
         const withoutPlus = await native.screenshot({
           path: join(artifacts, `native-without-plus-${suffix}.png`),
           animations: 'disabled',
@@ -1986,21 +2029,21 @@ suite('real AllRice sidebar in installed native profiles', () => {
           `${JSON.stringify(comparison)}\n`,
         );
         if (state === 'preview' && theme === 'light') {
-          // Verify the pixel gate detects a real visual regression on the desktop sidebar.
-          const squareAvatars = await native.screenshot({
+          // Verify each pixel gate detects a mutation in its measured region.
+          const hiddenAvatars = await native.screenshot({
             animations: 'disabled',
-            style: `#chat-sidebar ${avatarSelector} { border-radius: 0 !important; }`,
+            style: `#chat-sidebar ${avatarSelector} { opacity: 0 !important; }`,
           });
           const negativePinned = await native.screenshot({
             animations: 'disabled',
             style:
               hidePlus +
-              `#chat-sidebar ${avatarSelector} { border-radius: 0 !important; }`,
+              '#chat-sidebar button[aria-label="创建员工"] { opacity: 0 !important; }',
           });
           expect
             .soft(compareSidebarPixels(pinned, negativePinned).changedPixels)
             .toBeGreaterThan(0);
-          const negativeDiff = compareSidebarPixels(actual, squareAvatars);
+          const negativeDiff = compareSidebarPixels(actual, hiddenAvatars);
           expect.soft(negativeDiff.dimensionsMatch).toBe(true);
           expect.soft(negativeDiff.changedPixels).toBeGreaterThan(0);
         }
@@ -2307,7 +2350,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
           pixelComparison: pixelTolerance,
           widths: [1440, 390],
           themes: ['light', 'dark'],
-          baseline: `Actual pre-extraction ChatSidebar/EmployeeSidebar/SidebarSettings sources and layout CSS from ${sidebarBaselineHead}; same deterministic sidebar-data.mjs and measured width. Desktop 1440px compares the pinned layout with the DSH sidebar fill, the 16px create-employee plus box and five installed DSH glyphs, and independently compares the native host against the same HEAD standalone ChatSidebarFrame with zero differing pixels; 390px asserts the V2 Codex two-page contract.`,
+          baseline: `Actual pre-extraction ChatSidebar/EmployeeSidebar/SidebarSettings sources and layout CSS from ${sidebarBaselineHead}; same deterministic sidebar-data.mjs and measured width. Desktop 1440px compares the pinned layout with the DSH sidebar fill, the 16px create-employee plus box and five installed DSH glyphs, excluding the redesigned employee tree from the old-layout comparison, and independently compares the native host against the same HEAD standalone ChatSidebarFrame with zero differing pixels; 390px asserts the V2 Codex two-page contract.`,
           errors,
           legacyRequests,
         },
@@ -2320,7 +2363,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
       `<!doctype html><meta charset="utf-8"><title>MET-276 真实侧栏对照</title>
 <style>body{font:16px system-ui;margin:24px;background:#f3f4f6;color:#111}main{display:flex;gap:24px;align-items:flex-start}img{max-width:100%;border:1px solid #bbb}section{min-width:0}p{max-width:900px}select{font:inherit;margin:12px}</style>
 <h1>MET-276 真实 AllRice Frame/View → 原生 sidebar</h1>
-<p>桌面 1440px 下图展示固定 base ${sidebarBaselineHead} 和当前实现的原始截图。独立像素检查对齐 DSH 背景、16px 创建员工加号占位与五种已安装版本的 DSH 图标。另验同一 HEAD 的独立 ChatSidebarFrame 与原生宿主零像素差。390px 验证 V2 Codex 双页切换（View A 全宽聊天 + View B 全屏侧边栏，底部仅保留单一「设置」入口）。</p>
+<p>桌面 1440px 下图展示固定 base ${sidebarBaselineHead} 和当前实现的原始截图。独立像素检查对齐 DSH 背景、16px 创建员工加号占位与五种已安装版本的 DSH 图标，员工树按新版几何单独验收。另验同一 HEAD 的独立 ChatSidebarFrame 与原生宿主零像素差。390px 验证 V2 Codex 双页切换（View A 全宽聊天 + View B 全屏侧边栏，底部仅保留单一「设置」入口）。</p>
 <label>主题<select id="theme"><option>light</option><option>dark</option></select></label>
 <label>列表<select id="expanded"><option value="">预览</option><option value="expanded-">展开其余</option></select></label>
 <main><section><h2>固定 base 的真实 3.x 入口 (1440px)</h2><img id="before"></section><section><h2>原生 sidebar 内实现 (1440px)</h2><img id="after"></section></main>
