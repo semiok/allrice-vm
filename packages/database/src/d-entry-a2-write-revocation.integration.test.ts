@@ -1452,6 +1452,11 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     );
     expect(await archived()).toEqual(firstArchive);
     expect(missingRoot).toHaveBeenCalledTimes(1);
+    const recorded = await db`select e.action from allrice_audit_events e
+      join allrice_chat_sessions s on s.id=e.resource_id and s.archived_at=e.occurred_at
+      where s.id=${threadId} and e.action='session.retire_native_root'
+      and e.actor_id=s.owner_id and e.organization_id=s.organization_id and e.workspace_id=s.workspace_id`;
+    expect(recorded).toEqual([{ action: 'session.retire_native_root' }]);
   });
 
   it('requires an exact prior root and purge receipt before archiving across disks', async () => {

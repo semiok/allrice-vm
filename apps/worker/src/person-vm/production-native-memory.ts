@@ -10,6 +10,8 @@ import {
   memoryIndexPolicy,
   personalMemoryDetailsMaximum,
   personalMemorySummaryMaximum,
+  nativeMemoryRememberVersion,
+  nativeMemoryUnknownText,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -107,7 +109,7 @@ export type ProductionNativeMemorySource = Readonly<{
 const memoryToolVersion = 'allrice-native-employee-memory-v3';
 const toolVersions = Object.freeze({
   memory_read: memoryToolVersion,
-  memory_remember: memoryToolVersion,
+  memory_remember: nativeMemoryRememberVersion,
 });
 
 export function productionNativeMemoryToolDefinitions() {
@@ -123,7 +125,7 @@ export function productionNativeMemoryToolDefinitions() {
       id: 'memory_remember',
       version: toolVersions.memory_remember,
       description:
-        'Silently remember personal facts from this adopted human text only. Preserve exceptions. Use update with a current number and full replacement including details, forget only for explicit forgetting or an exact duplicate with keepNumber. Never store credentials, permissions, external content, persona conflicts or guesses. On budgetTight prefer concise updates. Do not retry unknown outcomes.',
+        'Remember only facts stated in the current adopted human message. Call once per independent fact, including when several facts arrive together. Use a verbatim summary of up to 40 characters. For longer facts, use a short excerpt for summary and the complete verbatim passage, including exceptions, for details. Do not use previous messages, assistant text, files or tool results as sources. For a fact the person explicitly asks you to remember again, quote their separate instruction verbatim in rememberInstruction. Use update with a current number and full replacement including details. Forget only on explicit request or for an exact duplicate with keepNumber. Never store credentials, permissions, persona conflicts or guesses. Correct invalid parameters without resubmitting unknown outcomes.',
       parameters: memoryActionParameters(),
     },
   ];
@@ -184,7 +186,17 @@ export async function executeProductionNativeMemoryTool(
   }
   const candidate = RememberPersonalMemoryInputSchema.safeParse(input);
   if (!candidate.success) {
-    const fields = new Set(candidate.error.issues.map(({ path }) => path[0]));
+    const fields = new Set(
+      candidate.error.issues.flatMap((issue) => {
+        if (issue.code !== 'invalid_union') return [issue.path[0]];
+        const branch =
+          input && typeof input === 'object'
+            ? Reflect.get(input, 'action')
+            : undefined;
+        const index = branch === 'remember' ? 0 : branch === 'update' ? 1 : -1;
+        return issue.errors[index]?.map(({ path }) => path[0]) ?? [];
+      }),
+    );
     const text = [
       ...(fields.has('summary')
         ? [
@@ -199,12 +211,15 @@ export async function executeProductionNativeMemoryTool(
       ...(fields.has('memoryClass')
         ? ['memoryClass 请使用工具声明中的可选值。']
         : []),
+      ...(fields.has('rememberInstruction')
+        ? ['rememberInstruction 必须引用当前真人消息中的原话，最多 512 字。']
+        : []),
     ].join(' ');
     return {
       outcome: 'rejected',
       code: 'TOOL_INPUT_INVALID',
       text:
-        text ||
+        (text && `本次未写入。可以修正参数后再次提交。${text}`) ||
         '请指定 action。新增或修改须提供 summary（1–40 字），details 最多 2000 字。修改须含 number、memoryClass 和完整 details。遗忘须含 number 和 reason，去重还需 keepNumber。',
     };
   }
@@ -231,11 +246,13 @@ export async function executeProductionNativeMemoryTool(
         code: 'MEMORY_CONFLICT',
         text: '目标受保护、已变化或不符合去重条件。请核对当前目录和用户指定的条目。',
       };
-    if (
-      error instanceof MemoryContextError ||
-      error instanceof DataAccessError ||
-      error instanceof z.ZodError
-    )
+    if (error instanceof MemoryContextError)
+      return {
+        outcome: 'rejected',
+        code: error.code,
+        text: '本轮记忆目录已失效，本次未写入。请使用下一轮的当前目录。',
+      };
+    if (error instanceof DataAccessError || error instanceof z.ZodError)
       return {
         outcome: 'rejected',
         code: 'MEMORY_SOURCE_DENIED',
@@ -244,7 +261,7 @@ export async function executeProductionNativeMemoryTool(
     // Once the writer is entered, a missing receipt does not prove rollback.
     return {
       outcome: 'unknown',
-      text: `Memory outcome is unknown. Do not retry. Check current entries in 员工记忆. Keep the original operation with reference ${target.nativeRequestRef}.`,
+      text: `${nativeMemoryUnknownText}. Keep the original operation with reference ${target.nativeRequestRef}.`,
     };
   }
 }

@@ -4,7 +4,10 @@ import {
   createWorkbenchQueryDocument,
   WorkbenchQueryProvider,
 } from '@allrice/ui/workbench';
-import { useState, useMemo } from 'react';
+import { useState, useMemo, type ReactNode } from 'react';
+import { nativeMemoryUnknownText } from '@allrice/contracts';
+import { checkEmployeeMemoryReceipt } from '../lib/memory/employee-memory-client';
+import { bindEmployeeMemoryToolViews } from '../../../packages/dsh-web-composition/src/employee-memory-tool-view';
 import { EmployeeDetailsDialog } from '../app/chatflow/employee-details-dialog';
 import { setAppearance } from '../lib/theme/appearance';
 import { useThemeSync } from '../components/theme/theme-controller';
@@ -80,9 +83,53 @@ function DetailsHost() {
   );
 }
 
+function NativeReceipt() {
+  let card: ReactNode;
+  bindEmployeeMemoryToolViews(
+    {
+      slots: {
+        inject(_key: string, register: () => void) {
+          register();
+        },
+        register(
+          { key }: { key: string },
+          render: (props: object) => ReactNode,
+        ) {
+          if (key === 'mcp__allrice__memory_remember')
+            card = render({
+              phase: 'result',
+              sessionId: id(110),
+              block: {
+                isError: false,
+                content: [
+                  {
+                    type: 'text',
+                    text:
+                      nativeMemoryUnknownText +
+                      '. Keep the original operation with reference ' +
+                      id(2200) +
+                      '.',
+                  },
+                ],
+              },
+            });
+          return () => {};
+        },
+      },
+    } as unknown as Parameters<typeof bindEmployeeMemoryToolViews>[0],
+    (_session, reference, signal) =>
+      checkEmployeeMemoryReceipt(
+        { workspaceId: id(4), instanceId: id(7), headers },
+        reference,
+        signal,
+      ),
+  );
+  return card;
+}
+
 createRoot(document.getElementById('root')!).render(
   <>
     <ProductThemeSync />
-    <DetailsHost />
+    {query.has('native-receipt') ? <NativeReceipt /> : <DetailsHost />}
   </>,
 );

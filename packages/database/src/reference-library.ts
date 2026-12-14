@@ -12,6 +12,7 @@ import {
   REFERENCE_UPLOAD_MAX_BYTES,
   ReferenceActionSchema,
   ReferenceRevisionSchema,
+  ReferenceSelectionSchema,
   ReferenceUploadInputSchema,
   UuidSchema,
   MembershipSchema,
@@ -59,6 +60,7 @@ import {
 import {
   legacyReferenceAuthority,
   assertLegacyReferenceRevision,
+  selectLegacyReferenceRevision,
 } from './reference-company-templates.ts';
 import {
   workbenchReferenceAccess,
@@ -628,6 +630,125 @@ export async function readDeliverableReferenceRevisions(
       purpose: source.purpose,
     });
   });
+}
+
+/** Metadata of exact retained revisions for an already authorized employee
+ * details snapshot. Resolve policy and ownership in the same transaction. */
+export async function readEmployeeReferenceSelections(
+  tx: postgres.TransactionSql,
+  context: ContentIdentity,
+  principal: ContentPrincipal,
+  revisionIds: readonly string[],
+) {
+  const rows = revisionIds.length
+    ? await tx<
+        (SourceRow & {
+          revision_id: string;
+          revision: number;
+          file_name: string;
+          description: string;
+          definition: unknown;
+          digest: string;
+          checksum: string;
+          size_bytes: number | string;
+          text_ready: boolean;
+          retention_until: Date | null;
+          publication: WorkbenchFilePolicy | null;
+        })[]
+      >`
+    select s.*,r.id as revision_id,r.revision,r.file_name,r.description,r.definition,
+      r.checksum digest,o.checksum,o.size_bytes,o.retention_until,
+      coalesce(p.state='ready',false) text_ready,
+      to_jsonb(policy) as publication
+    from allrice_knowledge_revisions r
+    join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
+    join allrice_storage_objects o on o.id=r.file_object_id and o.state='ready'
+      and o.immutable and o.deleted_at is null
+      and (o.retention_until is null or o.retention_until>clock_timestamp())
+    left join allrice_knowledge_processing p on p.revision_id=r.id
+    left join lateral (${selectPublicationPolicy(tx, tx`s.id`)}) policy on s.publication_kind is not null
+    where r.id=any(${[...revisionIds]}::uuid[]) and r.status='published' and s.ownership is not null
+      and (s.organization_id=${principal.organizationId}
+        or (s.publication_kind is null and s.ownership->>'scope'='platform'))
+      and (s.legacy_company_asset_id is null or (
+        exists(select 1 from allrice_company_assets a where a.id=s.legacy_company_asset_id
+          and a.kind='template' and a.state='published')
+        and exists(${selectLegacyReferenceRevision(tx, tx`r.id`, tx`s.legacy_company_asset_id`)})
+      ))
+  `
+    : [];
+  const ownerships = rows.map((row) =>
+    ContentOwnershipSchema.parse(row.ownership),
+  );
+  const access = await readContentOwnershipAccess(tx, principal, ownerships);
+  const platformMaintenance =
+    principal.writable &&
+    ownerships.some((ownership) => ownership.scope === 'platform') &&
+    (await platformReferenceMaintainer(context, tx));
+  const bound = await readDeliverableReferenceAccess(
+    tx,
+    principal,
+    context.workspaceId!,
+    rows
+      .filter((row) => !row.publication_kind && !row.legacy_company_asset_id)
+      .map(({ id }) => id),
+  );
+  const policies = await readWorkbenchFilePolicies(
+    tx,
+    principal,
+    rows.flatMap(({ publication }) =>
+      publication ? [publication.object_id] : [],
+    ),
+  );
+  return new Map(
+    rows.flatMap((row, i) => {
+      const ownership = ownerships[i]!;
+      const binding = bound.get(row.id);
+      const decision = row.publication_kind
+        ? row.publication && policies.get(row.publication.object_id)
+        : (binding ?? access.get(ownership));
+      if (
+        !decision?.canRead ||
+        !Object.values(
+          referenceReadCapabilities({
+            publication: !!row.publication,
+            bound: !!binding,
+            available: true,
+            textReady: row.text_ready,
+            definition: row.definition,
+            checksum: row.checksum,
+            sizeBytes: Number(row.size_bytes),
+          }),
+        ).some(Boolean)
+      )
+        return [];
+      return [
+        [
+          row.revision_id,
+          {
+            selection: ReferenceSelectionSchema.parse({
+              sourceId: row.id,
+              revisionId: row.revision_id,
+              revision: row.revision,
+              fileName: row.file_name,
+              purpose: row.description,
+              digest: row.digest,
+              checksum: row.checksum,
+              ownership,
+            }),
+            publication: row.publication,
+            validBefore: row.retention_until?.getTime() ?? Infinity,
+            canMaintain:
+              !row.legacy_company_asset_id &&
+              (decision.canMaintain ||
+                (!binding &&
+                  ownership.scope === 'platform' &&
+                  platformMaintenance)),
+          },
+        ] as const,
+      ];
+    }),
+  );
 }
 
 export async function getReferenceFile(

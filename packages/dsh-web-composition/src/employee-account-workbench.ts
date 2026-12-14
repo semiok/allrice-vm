@@ -64,6 +64,7 @@ import { watchGuideIndustry } from './employee-new-session-guide-catalog';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
 import { bindEmployeeMemoryToolViews } from './employee-memory-tool-view';
+import { checkEmployeeMemoryReceipt } from '../../../apps/web/lib/memory/employee-memory-client';
 import { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import { bindEmployeeDelegationTeam } from './employee-delegation-team';
 import {
@@ -1875,7 +1876,29 @@ export function bindEmployeeAccountWorkbench(
           ),
         );
         bindEmployeeAccountPanels(native, port, selection);
-        bindEmployeeMemoryToolViews(native);
+        bindEmployeeMemoryToolViews(
+          native,
+          async (sessionId, reference, signal) => {
+            const view = selection.getSnapshot();
+            if (!view || view.root.target.nativeSessionId !== sessionId)
+              return 'unknown';
+            const { workspaceId, employeeInstanceId } = view.root.target;
+            return checkEmployeeMemoryReceipt(
+              {
+                workspaceId,
+                instanceId: employeeInstanceId,
+                headers: {
+                  'x-allrice-organization-id': port.principal.organizationId,
+                  'x-allrice-workspace-id': workspaceId,
+                  'x-allrice-expected-viewer-id': port.principal.personId,
+                  'x-allrice-expected-session-id': loginSessionId,
+                },
+              },
+              reference,
+              AbortSignal.any([signal, view.root.signal, view.signal, active]),
+            );
+          },
+        );
         const bindStopBoundary = port.bindStopBoundary;
         if (bindStopBoundary)
           native.effect(() =>

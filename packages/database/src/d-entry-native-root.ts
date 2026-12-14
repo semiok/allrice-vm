@@ -100,7 +100,16 @@ const deny = (): never => {
 };
 type Sql = ReturnType<typeof getDatabase>;
 
-export function projectPin(raw: unknown, identity: DEntryIdentity) {
+export function projectPin<
+  T extends Pick<
+    DEntryIdentity,
+    | 'organizationId'
+    | 'workspaceId'
+    | 'personId'
+    | 'employeeInstanceId'
+    | 'threadId'
+  >,
+>(raw: unknown, identity: T) {
   const pin = pinSchema.parse(raw);
   const birth = pin.identity;
   // Revision/version/release/instance/epoch at birth remain provenance. Current
@@ -446,6 +455,24 @@ export type DEntryAccountMetadataResult = (
   prior?: true;
 };
 
+async function recordNativeSessionArchive(
+  tx: TransactionSql,
+  threadId: string,
+) {
+  await tx`
+    insert into allrice_audit_events
+      (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at)
+    select s.organization_id,s.workspace_id,s.owner_id,'session.archive_native_root',
+      'chat_session',s.id,'recorded','native_archive_confirmed',s.archived_at
+    from allrice_chat_sessions s where s.id=${threadId} and s.archived_at is not null
+      and not exists (
+        select 1 from allrice_audit_events e where e.organization_id=s.organization_id
+          and e.workspace_id=s.workspace_id and e.actor_id=s.owner_id
+          and e.resource_type='chat_session' and e.resource_id=s.id and e.occurred_at=s.archived_at
+          and e.action in ('session.archive_native_root','session.retire_native_root')
+      )`;
+}
+
 /** Serialize this root's native writes and projection reads on its Worker.
  * PostgreSQL fences the authority snapshots and the final projection only. */
 export async function writeDEntryAccountSessionMetadata(
@@ -618,6 +645,14 @@ export async function writeDEntryAccountSessionMetadata(
            pinned_at=case when ${result.archived} then null else pinned_at end`
             : deny();
       await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
+      if (
+        'archived' in result &&
+        result.archived &&
+        !current.session.archived_at
+      ) {
+        // Record the exact archive generation under the same Session lock.
+        await recordNativeSessionArchive(tx, selection.threadId);
+      }
       if ('title' in result && result.title !== current.session.title) {
         // The directory re-reads on commit. Authority observers only receive
         // the original identity/archive trigger, because a title grants no access.
@@ -735,8 +770,17 @@ export async function archiveUnavailableDEntryAccountSession(
       current.root?.rootOriginDigest !== original.root?.rootOriginDigest
     )
       return deny();
-    await tx`update allrice_chat_sessions set archived_at=clock_timestamp(), pinned_at=null
-      where id=${selection.threadId}`;
+    // The directory uses the same archive timestamp for both operations.
+    // Keep the root-loss reason in the existing audit ledger, atomically.
+    await tx`with retired as (
+      update allrice_chat_sessions set archived_at=clock_timestamp(), pinned_at=null
+      where id=${selection.threadId} returning archived_at
+    )
+    insert into allrice_audit_events
+      (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at)
+    select ${identity.organizationId},${identity.workspaceId},${identity.personId},
+      'session.retire_native_root','chat_session',${selection.threadId},'recorded','native_root_unavailable',archived_at
+    from retired`;
     signal.throwIfAborted();
   });
 }
@@ -923,6 +967,11 @@ async function syncDEntryNativeRootMetadata(
         const [written] = await tx`update allrice_chat_sessions set ${update}
           where id=${identity.threadId} returning id`;
         if (!written) return deny();
+        if ('archived' in metadata && metadata.archived)
+          await recordNativeSessionArchive(
+            tx,
+            UuidSchema.parse(identity.threadId),
+          );
         signal.throwIfAborted();
         return {
           titleChanged: 'title' in metadata && metadata.title !== before.title,

@@ -1,7 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
-import { UuidSchema } from '@allrice/contracts';
+import { NativeMemoryFactProofSchema, UuidSchema } from '@allrice/contracts';
 import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
@@ -108,6 +108,7 @@ export type NativeToolObservation = z.infer<typeof nativeToolObservation>;
 const nativeMemoryToolObservation = nativeToolObservation.extend({
   executionSessionRef: nativeMessageId,
   executionParentRef: nativeMessageId.nullable(),
+  memoryFact: NativeMemoryFactProofSchema.optional(),
 });
 export type NativeMemoryToolObservation = z.infer<
   typeof nativeMemoryToolObservation

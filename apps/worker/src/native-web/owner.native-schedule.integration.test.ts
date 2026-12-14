@@ -1005,7 +1005,7 @@ it.skipIf(!cli).each([
         skillHistoryReplay
           ? {
               memory_read: 'allrice-native-employee-memory-v3',
-              memory_remember: 'allrice-native-employee-memory-v3',
+              memory_remember: 'allrice-native-employee-memory-v4',
             }
           : {
               memory_read: null,

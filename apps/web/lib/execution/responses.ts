@@ -79,16 +79,23 @@ export function extractPgConcurrencyError(
   return null;
 }
 
-export function pgConcurrencyErrorResponse(error: unknown): Response | null {
+export function pgConcurrencyErrorResponse(
+  error: unknown,
+  { log = true, lockUnavailable = false } = {},
+): Response | null {
   const pg = extractPgConcurrencyError(error);
   if (!pg) return null;
-  console.warn('Mapped PostgreSQL concurrency error', {
-    sqlState: pg.code,
-    ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
-    ...(pg.tableName ? { tableName: pg.tableName } : {}),
-  });
+  if (log)
+    console.warn('Mapped PostgreSQL concurrency error', {
+      sqlState: pg.code,
+      ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
+      ...(pg.tableName ? { tableName: pg.tableName } : {}),
+    });
   let response: Response;
-  if (pg.code === '55P03')
+  if (
+    pg.code === '55P03' ||
+    (lockUnavailable && pgRetryableLockCodes.has(pg.code))
+  )
     response = apiProblem({
       status: 503,
       code: 'DEPENDENCY_UNAVAILABLE',

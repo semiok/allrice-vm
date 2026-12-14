@@ -52,7 +52,7 @@ export function validateWorkflowPackageDefinition(
 
 /** No scene selected means common only, never all scenes' runnable references. */
 export function workflowPackageSelectedReferences(
-  snapshot: EmployeeRuntimeContent,
+  snapshot: Pick<EmployeeRuntimeContent, 'layers'>,
   sceneId: string | null,
 ) {
   if (
