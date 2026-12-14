@@ -467,6 +467,74 @@ async function writeAndRead(
   }
 }
 
+it('flushes a witnessed live terminal before its JSONL batch is durable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'allrice-native-run-flush-'));
+  const ctx = new Context();
+  try {
+    await ctx.plugin(JsonlPersistence, { root, compression: 'none' }).await();
+    await ctx.plugin(SessionStore).await();
+    const native = ctx.get('sessionPersistence') as SessionPersistence;
+    const sessions = ctx.get('sessions');
+    if (!sessions) throw Error('Native SessionStore did not mount');
+    const session = sessions.prepare(SessionId(sessionId), {
+      meta: { cwd: root },
+    });
+    const detach = sessions.enter(session);
+    try {
+      sessions.announce(session);
+      const rows = appendTurn(
+        session,
+        1,
+        { kind: 'user', rpcId: selection.nativeRequestId as SessionRequestId },
+        true,
+      );
+      const end = rows.at(-1)!;
+      const selected = { ...selection, cursor: rows[2]!.seq };
+      const active = new AbortController().signal;
+      const current = () => sessions.get(session.id);
+      await using writer = await native.create(session.header);
+      await writer.append(rows.slice(0, -1));
+      await writer.flush();
+      let flushes = 0;
+      ctx.on(
+        'session/flush',
+        async (live) => {
+          expect(live).toBe(session);
+          flushes++;
+          await writer.append([end]);
+          await writer.flush();
+        },
+        { global: true },
+      );
+      const attested = createNativeRunTerminalAttestations((live: Session) =>
+        sessions.flush(live),
+      );
+      const read = () => attested.read(current, native, selected, active);
+      expect(await read()).toBeNull();
+      expect(flushes).toBe(0);
+      attested.observe(session, rows[0]!);
+      attested.observe(session, end);
+      expect(
+        await readPersistedRunTerminal(native, selected, active),
+      ).toBeNull();
+      const terminal = await read();
+      expect(terminal).toMatchObject({
+        sessionId,
+        turn: 1,
+        reason: 'completed',
+        sequence: end.seq,
+      });
+      expect(await read()).toEqual(terminal);
+      expect(flushes).toBe(1);
+    } finally {
+      detach();
+    }
+  } finally {
+    await ctx.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('requires the same attached rc.2 turn and terminal fact as the durable journal', async () => {
   const root = await mkdtemp(join(tmpdir(), 'allrice-native-run-receipt-'));
   const ctx = new Context();

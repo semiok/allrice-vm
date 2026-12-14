@@ -449,7 +449,7 @@ export async function readPersistedRunTerminal(
 /** One observer per managed native owner. Only attached SessionStore events
  * reach observe. Disposal may retain a completed receipt. Reactivation keeps
  * the turn watermark and may attest only a later turn of the new Session. */
-export function createNativeRunTerminalAttestations() {
+export function createNativeRunTerminalAttestations(flushLive) {
   const sessions = new Map();
   const receipts = new Map();
   function matches(state, current) {
@@ -573,12 +573,20 @@ export function createNativeRunTerminalAttestations() {
         cursor >= receipt.end.sequence
       )
         return null;
-      const stored = await readPersistedRunTerminal(
-        persistence,
-        selection,
-        active,
-        receipt.start,
-      );
+      const read = () =>
+        readPersistedRunTerminal(persistence, selection, active, receipt.start);
+      let stored = await read();
+      active.throwIfAborted();
+      if (!stored && flushLive && sameSession()) {
+        const live = currentSession();
+        // The Session event can precede the persistence backend's batch.
+        // Drain the already-observed Session through DSH's own barrier.
+        if (live && (await flushLive(live))) {
+          active.throwIfAborted();
+          if (!sameSession()) return null;
+          stored = await read();
+        }
+      }
       active.throwIfAborted();
       const { end } = receipt;
       return sameSession() &&
