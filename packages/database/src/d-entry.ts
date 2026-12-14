@@ -29,7 +29,10 @@ import {
   readDEntryReleasePolicy,
 } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
-import { readContentPrincipal } from './content-maintenance.ts';
+import {
+  readContentPrincipal,
+  usesContentPrincipalReadSnapshot,
+} from './content-maintenance.ts';
 import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import {
@@ -879,25 +882,33 @@ export async function readDEntryEmployeeDirectoryProjection(
       roots: account?.roots ?? [],
       nextCursor: account?.nextCursor ?? null,
       revision: policy.revision,
+      principal,
     };
   };
   const result = await (options.transaction
     ? read(options.transaction)
     : getDatabase().begin('isolation level repeatable read read only', read));
-  const currentPrincipal =
-    !employee || options.accountVmId
-      ? await readContentPrincipal(scope, options.transaction)
-      : undefined;
-  const current = employee
-    ? sameDEntryIdentity(
-        await requireDEntryNativeIdentity(context, selection),
-        employee,
-      )
-    : Boolean(currentPrincipal);
-  const currentPolicy = await readDEntryReleasePolicy(options.transaction);
+  // The transaction branch uses one repeatable-read snapshot supplied by
+  // account admission. The outer publisher still verifies live authority.
+  let currentPrincipal: Awaited<ReturnType<typeof readContentPrincipal>> =
+    result.principal;
+  if (
+    !options.transaction ||
+    !usesContentPrincipalReadSnapshot(scope, options.transaction)
+  ) {
+    if (!employee || options.accountVmId)
+      currentPrincipal = await readContentPrincipal(scope, options.transaction);
+    const current = employee
+      ? sameDEntryIdentity(
+          await requireDEntryNativeIdentity(context, selection),
+          employee,
+        )
+      : Boolean(currentPrincipal);
+    const currentPolicy = await readDEntryReleasePolicy(options.transaction);
+    if (!current || currentPolicy.revision !== result.revision)
+      throw new DataAccessError('authorization_denied');
+  }
   signal.throwIfAborted();
-  if (!current || currentPolicy.revision !== result.revision)
-    throw new DataAccessError('authorization_denied');
   return {
     workspace: {
       organizationId: identity.organizationId,

@@ -5631,7 +5631,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await expect(
         isolated.db`select person_id from allrice_d_entry_account_hosts
           where person_id=${f.initial.personId} for update nowait`,
-      ).rejects.toMatchObject({ code: '55P03' });
+      ).resolves.toEqual([{ person_id: f.initial.personId }]);
+      await expect(
+        isolated.db`select title from allrice_chat_sessions where id=${first.threadId}
+          for no key update nowait`,
+      ).resolves.toHaveLength(1);
     } finally {
       complete.resolve();
       await renaming;
@@ -5670,7 +5674,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const nativeReadStarted = deferred();
     const allowNativeReturn = deferred();
     let finished = false;
-    const unexpectedAfterDisconnect = vi.fn();
+    const unexpectedAfterConflict = vi.fn();
     const loseProjection = writeDEntryAccountSessionMetadata(
       f.context,
       first,
@@ -5681,13 +5685,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         nativeReadStarted.resolve();
         await allowNativeReturn.promise;
         await beforeNativeWrite();
-        unexpectedAfterDisconnect();
+        unexpectedAfterConflict();
         return { title: 'Unconfirmed projection' };
       },
     ).then(
       () => {
         finished = true;
-        throw Error('Expected interrupted history projection');
+        throw Error('Expected stale history projection');
       },
       (error: unknown) => {
         finished = true;
@@ -5696,23 +5700,43 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
     try {
       await Promise.race([nativeReadStarted.promise, loseProjection]);
-      const holders = await isolated.db<{ pid: number }[]>`
-        select pid from pg_locks where
-          locktype='relation' and relation='allrice_d_entry_account_hosts'::regclass
-          and mode='RowShareLock' and granted and pid<>pg_backend_pid()`;
-      expect(holders).toHaveLength(1);
-      expect(
-        await isolated.db`select pg_terminate_backend(${holders[0]!.pid}, 1000) as terminated`,
-      ).toEqual([{ terminated: true }]);
+      await isolated.db`update allrice_chat_sessions set title='Concurrent projection'
+        where id=${first.threadId}`;
       expect(finished).toBe(false);
     } finally {
       allowNativeReturn.resolve();
-      expect(await loseProjection).toBeInstanceOf(Error);
+      expect(await loseProjection).toMatchObject({
+        message: 'D_ENTRY_ACCOUNT_METADATA_CONFLICT',
+      });
     }
-    expect(unexpectedAfterDisconnect).not.toHaveBeenCalled();
+    expect(unexpectedAfterConflict).not.toHaveBeenCalled();
     expect(
       await isolated.db`select title from allrice_chat_sessions where id=${first.threadId}`,
-    ).toEqual([{ title: 'Renamed in native' }]);
+    ).toEqual([{ title: 'Concurrent projection' }]);
+
+    const acknowledged = vi.fn(async () => {
+      const [row] =
+        await isolated.db`select title from allrice_chat_sessions where id=${first.threadId}`;
+      expect(row?.title).toBe('Reconciled original rename');
+    });
+    await expect(
+      writeDEntryAccountSessionMetadata(
+        f.context,
+        first,
+        f.initial,
+        { archived: true },
+        signal,
+        async (_id, _active, beforeNativeWrite) => {
+          await beforeNativeWrite();
+          return {
+            title: 'Reconciled original rename',
+            prior: true,
+            acknowledge: acknowledged,
+          };
+        },
+      ),
+    ).rejects.toMatchObject({ message: 'D_ENTRY_ACCOUNT_METADATA_CONFLICT' });
+    expect(acknowledged).toHaveBeenCalledOnce();
 
     await writeDEntryAccountSessionMetadata(
       f.context,
@@ -5733,7 +5757,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(archived.sessions).toEqual([
       expect.objectContaining({
         id: first.threadId,
-        title: 'Renamed in native',
+        title: 'Reconciled original rename',
         archivedAt: expect.any(String),
       }),
     ]);

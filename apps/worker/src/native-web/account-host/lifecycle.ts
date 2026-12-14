@@ -884,6 +884,8 @@ export function createAccountHostLifecycle(
           !activity.work.size &&
           !teamBefore.busy &&
           !teamAfter.busy &&
+          !teamBefore.metadataPending &&
+          !teamAfter.metadataPending &&
           teamBefore.revision === teamAfter.revision &&
           !catalog.some(({ status }) => status === 'active') &&
           entry.owner === owner &&

@@ -1,9 +1,20 @@
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
-import type { Context } from '@deepseek-ai/cordis';
+import type {
+  Context,
+  getPropertyDescriptor as NativeGetPropertyDescriptor,
+} from '@deepseek-ai/cordis';
+import type { remoteErrorOf as NativeRemoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type { WorkspaceController } from '@deepseek-ai/dsh-api-workspace-controller';
+import type {} from '@deepseek-ai/dsh-session-title';
+import type {} from '@allrice/d-entry-principal/host';
+import type {
+  AccountMetadataReceipt,
+  AccountMetadataWrite,
+} from './account-metadata.js';
 import {
   createAccountEmployeeWorkspaces,
   type AccountWorkspaceIdentity,
@@ -17,14 +28,178 @@ type DispatchBinding = Parameters<
   typeof installNativeEmployeeExecutionAuthority
 >[1]['finishesDispatchBinding'];
 
+type MetadataNative = {
+  getPropertyDescriptor: typeof NativeGetPropertyDescriptor;
+  remoteErrorOf: typeof NativeRemoteErrorOf;
+};
+
+type MetadataAuthority = { signal: AbortSignal; loginExpiresAt?: number };
+function assertMetadataAuthority({
+  signal,
+  loginExpiresAt,
+}: MetadataAuthority) {
+  signal.throwIfAborted();
+  if (loginExpiresAt !== undefined && Date.now() >= loginExpiresAt)
+    throw new DOMException('Account login expired', 'TimeoutError');
+}
+
 /** Private Host control. Browser traffic never receives this handle. */
-export function accountGuestHistory(ctx: Context) {
+export function accountGuestHistory(
+  ctx: Context,
+  { getPropertyDescriptor, remoteErrorOf }: MetadataNative,
+) {
   const workspace: WorkspaceController = ctx.workspaceController;
+  const stop = new AbortController();
+  const titles = ctx.get('sessionTitle');
+  const titleWrites = new AsyncLocalStorage<
+    MetadataAuthority & { id: SessionId }
+  >();
+  const originalTitle =
+    titles && Object.getOwnPropertyDescriptor(titles, 'rename');
+  const rename =
+    titles &&
+    (getPropertyDescriptor(titles, 'rename')?.value as
+      typeof titles.rename | undefined);
+  const guardedTitle: NonNullable<typeof rename> = function (
+    this: typeof titles,
+    session,
+    title,
+  ) {
+    const active = titleWrites.getStore();
+    if (active?.id === session.id) assertMetadataAuthority(active);
+    return rename!.call(this, session, title);
+  };
+  if (rename)
+    Object.defineProperty(titles, 'rename', {
+      configurable: true,
+      writable: true,
+      value: guardedTitle,
+    });
+  const pending = new Map<string, Promise<AccountMetadataReceipt>>();
+  const unprojected = new Map<string, string>();
+  const receipts = new Map<
+    string,
+    { id: string; result: Promise<AccountMetadataReceipt> }
+  >();
+  ctx.effect(() => async () => {
+    stop.abort();
+    await Promise.allSettled(pending.values());
+    if (
+      titles &&
+      Object.getOwnPropertyDescriptor(titles, 'rename')?.value === guardedTitle
+    ) {
+      if (originalTitle) Object.defineProperty(titles, 'rename', originalTitle);
+      else Reflect.deleteProperty(titles, 'rename');
+    }
+  });
+
+  async function write(
+    { id, loginExpiresAt, ...change }: AccountMetadataWrite,
+    active: AbortSignal,
+  ): Promise<AccountMetadataReceipt> {
+    const sessionId = id as SessionId;
+    const authority = { signal: active, loginExpiresAt };
+    try {
+      assertMetadataAuthority(authority);
+      if ('title' in change) {
+        // DSH rename resolves its Agent asynchronously. Check the caller
+        // at the title writer after that read, using the native rename RPC.
+        const current = ctx.get('sessionTitle');
+        if (
+          !current ||
+          Object.getOwnPropertyDescriptor(current, 'rename')?.value !==
+            guardedTitle
+        )
+          throw Error('Native session title authority unavailable');
+        const value = await titleWrites.run(
+          { ...authority, id: sessionId },
+          () =>
+            ctx.sessionController.rename({ sessionId, title: change.title }),
+        );
+        return { state: 'written', value };
+      }
+      const principal = ctx.get('allricePrincipal');
+      if (!principal)
+        throw Error('Native session archive authority unavailable');
+      const reply = await principal.withArchiveAuthority(
+        sessionId,
+        active,
+        loginExpiresAt,
+        () =>
+          change.archived
+            ? workspace.archiveSession({
+                sessionId,
+                ...(change.stopActivity && { stopActivity: true }),
+              })
+            : workspace.unarchiveSession({ sessionId }),
+      );
+      return {
+        state: 'written',
+        value: { archived: reply.archivedSessionIds.includes(sessionId) },
+      };
+    } catch (error) {
+      const failure = remoteErrorOf(error);
+      return {
+        state: 'rejected',
+        error: failure
+          ? {
+              code: failure.code,
+              message: failure.message,
+              details: { ...failure.details },
+            }
+          : {
+              code: 'gateway/service-unavailable',
+              message: 'Native session metadata change unavailable',
+              details: { endpoint: 'allrice/metadata-write' },
+            },
+      };
+    }
+  }
+
   return {
-    async rename(id: string, title: string, signal: AbortSignal) {
-      signal.throwIfAborted();
-      await ctx.sessionController.rename({ sessionId: id as SessionId, title });
-      signal.throwIfAborted();
+    async writeMetadata(request: AccountMetadataWrite, signal: AbortSignal) {
+      const { id, operationId } = request;
+      if (receipts.has(operationId) || pending.has(id))
+        return { state: 'busy' } as const;
+      const previous = unprojected.get(id);
+      if (previous)
+        return { state: 'unprojected', operationId: previous } as const;
+      if (receipts.size >= 256) {
+        for (const [key, receipt] of receipts) {
+          if (
+            pending.get(receipt.id) === receipt.result ||
+            unprojected.get(receipt.id) === key
+          )
+            continue;
+          receipts.delete(key);
+          break;
+        }
+        if (receipts.size >= 256) return { state: 'busy' } as const;
+      }
+      const result = write(request, AbortSignal.any([signal, stop.signal]));
+      pending.set(id, result);
+      receipts.set(operationId, { id, result });
+      try {
+        const outcome = await result;
+        if (outcome.state === 'written') unprojected.set(id, operationId);
+        return outcome;
+      } finally {
+        pending.delete(id);
+      }
+    },
+    async metadataReceipt(id: string, operationId: string) {
+      const receipt = receipts.get(operationId);
+      return receipt?.id === id
+        ? receipt.result
+        : ({ state: 'missing' } as const);
+    },
+    acknowledgeMetadata(id: string, operationId: string) {
+      if (unprojected.get(id) === operationId) unprojected.delete(id);
+    },
+    metadataPending() {
+      // The existing quiet/upgrade probes must keep this Guest alive until
+      // every committed mutation has a confirmed business projection.
+      return pending.size > 0 || unprojected.size > 0;
     },
     async readTitle(id: string, signal: AbortSignal) {
       const result = await ctx.sessionController.projections(
@@ -35,22 +210,6 @@ export function accountGuestHistory(ctx: Context) {
         typeof result.values.title === 'string'
         ? result.values.title
         : undefined;
-    },
-    async archive(
-      id: string,
-      archived: boolean,
-      stopActivity: boolean,
-      signal: AbortSignal,
-    ) {
-      signal.throwIfAborted();
-      const sessionId = id as SessionId;
-      if (archived)
-        await workspace.archiveSession({
-          sessionId,
-          ...(stopActivity && { stopActivity: true }),
-        });
-      else await workspace.unarchiveSession({ sessionId });
-      signal.throwIfAborted();
     },
     async readArchived(id: string, signal: AbortSignal) {
       signal.throwIfAborted();
@@ -65,6 +224,7 @@ export async function createStageAAccountGuest(
   ctx: Context,
   input: Parameters<typeof LinuxAccount.createLinuxAccountGuest>[0] & {
     linux: typeof LinuxAccount;
+    metadataNative: MetadataNative;
     plugins: PresetDefinition['plugins'];
     /** Roster selected by the Host and provisioned on the same physical boot. */
     employees: readonly AccountWorkspaceIdentity[];
@@ -126,7 +286,7 @@ export async function createStageAAccountGuest(
   return {
     sessions,
     linux,
-    history: accountGuestHistory(ctx),
+    history: accountGuestHistory(ctx, input.metadataNative),
     employeeWorkspace: workspaces.employeeWorkspace,
     enrollEmployee: workspaces.enroll,
   };

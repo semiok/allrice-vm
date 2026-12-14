@@ -46,6 +46,7 @@ import {
   readDEntryEmployeeSessionOriginsWithRoots,
   requireDEntryAccountSessionChangeRoot,
   saveDEntryAccountModelSelection,
+  subscribeDEntryScopedChanges,
   waitForDEntryAccountRead,
   watchDEntryNativeAuthority,
   watchDEntryPrincipalAuthority,
@@ -102,6 +103,7 @@ import { scheduleEndpoints } from '../d-entry/schedules.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { awaitAccountVmShortRead } from '../person-vm/model-authorization/authority-read.js';
 import { sameModelRoute } from '@allrice/model-gateway';
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
 import {
   accountModelSelectionEnabled,
   pinnedAccountModelRoute,
@@ -718,6 +720,7 @@ export function createProductionAccountCarrier(
         }
       | undefined;
     let goalSelection = new AbortController();
+    const childCatalogObservers = new Set<(list: unknown) => void>();
     const selectionObservers = new Set<
       (catalogChanged: boolean, catalogOnly?: boolean) => void
     >();
@@ -1022,37 +1025,6 @@ export function createProductionAccountCarrier(
       return root;
     }
 
-    async function directSubagentParent(
-      id: string,
-      context: RequestContext,
-      signal: AbortSignal,
-    ) {
-      try {
-        const origin = await sessionOriginWithRoot(id, signal);
-        const found = origin.binding;
-        if (
-          found.workspaceId !== input.workspaceId ||
-          !origin.rootNativeSessionId
-        )
-          return undefined;
-        const root = sessionRootInDirectory(
-          await directory(context, signal, [origin.rootNativeSessionId]),
-          found,
-          origin.rootNativeSessionId,
-        );
-        return found.parentNativeSessionId === root.nativeSessionId
-          ? root
-          : undefined;
-      } catch (error) {
-        signal.throwIfAborted();
-        if (
-          !(error instanceof DataAccessError) ||
-          (error.code !== 'authorization_denied' && error.code !== 'not_found')
-        )
-          throw error;
-      }
-    }
-
     async function sidebarSessionList(
       context: RequestContext,
       value: unknown,
@@ -1161,99 +1133,290 @@ export function createProductionAccountCarrier(
     async function projectNativeStreamItem(
       context: RequestContext,
       endpoint: string,
-      item: Parameters<typeof projectAccountCatalog>[1],
+      item: unknown,
       signal: AbortSignal,
       sealed?: Pick<DEntryAccountDirectory, 'roots'>,
-    ): Promise<
-      | {
-          value: JsonValue;
-          childRoot?: AccountRoot;
-          before?: JsonValue;
-        }
-      | undefined
-    > {
-      const managed = (id: string) =>
-        accountModelSelectionEnabled(native.adapter, id);
-      if (sealed) {
-        // Child activity needs a live Guest ancestry pin. The existing
-        // observation is not a hold through an independently delayed Web send.
-        const value = projectAccountCatalog(endpoint, item, sealed, managed);
-        return value === undefined ? undefined : { value };
+    ) {
+      let visible = sealed;
+      if (!visible) {
+        let candidates: string[];
+        if (endpoint === 'workspace/follow') {
+          const { sessions, workspaces } = workspaceTargets(item);
+          for (const root of [selection, ...publishedRoots.values()]) {
+            if (workspaces.delete(root.nativeWorkspaceId))
+              sessions.add(root.nativeSessionId);
+            if (!workspaces.size) break;
+          }
+          candidates = [...sessions];
+        } else candidates = catalogSessions(endpoint, item);
+        visible = await directory(context, signal, candidates);
       }
-      let candidates: string[];
-      if (endpoint === 'workspace/follow') {
-        const { sessions, workspaces } = workspaceTargets(item);
-        // An order/remove or empty Workspace still needs a current employee
-        // binding. Published roots are only lookup hints, never grants.
-        for (const root of [selection, ...publishedRoots.values()]) {
-          if (workspaces.delete(root.nativeWorkspaceId))
-            sessions.add(root.nativeSessionId);
-          if (!workspaces.size) break;
-        }
-        candidates = [...sessions];
-      } else candidates = catalogSessions(endpoint, item);
-      const current = await directory(context, signal, candidates);
-      const value = projectAccountCatalog(endpoint, item, current, managed);
-      if (value !== undefined) return { value };
-      if (endpoint !== '$events') return;
-      const visibleChildParent = (id: string) =>
-        directSubagentParent(id, context, signal);
-      const frame = jsonObject.parse(item);
-      const event = frame.event;
+      return projectAccountCatalog(endpoint, item, visible, (id) =>
+        accountModelSelectionEnabled(native.adapter, id),
+      );
+    }
+
+    async function publishSubagentActivity(
+      socket: Parameters<DEntryAccountDocument['mux']>[0],
+      context: RequestContext,
+      endpoint: string,
+      raw: unknown,
+      scope: DEntryPrincipalControlScope,
+      scopeId: string,
+      streamId: string,
+      signal: AbortSignal,
+    ) {
+      const catalog = endpoint === 'session/list';
+      const frame = jsonObject.parse(raw);
+      const event = endpoint === '$events' ? frame.event : undefined;
+      const removal = event === 'api-session/removed';
+      const control = endpoint === 'session/control';
+      const baseline = control && frame.type === 'baseline';
+      const key = frame.key;
+      const childProjection =
+        key === 'tokenUsage' ||
+        key === 'subagentTiming' ||
+        key === 'subagentCatalog';
       if (
-        event === 'api-session/added' &&
-        Array.isArray(frame.args) &&
-        frame.args.length === 1
-      ) {
-        const summary = jsonObject.parse(frame.args[0]);
-        if (summary.origin !== 'subagent') return;
-        const [child] = nativeSessionList.parse({ items: [summary] }).items;
-        if (child?.origin !== 'subagent' || !child.parentSessionId) return;
-        const childRoot = await visibleChildParent(child.sessionId);
-        if (childRoot?.nativeSessionId === child.parentSessionId)
-          return {
-            childRoot,
-            value: {
+        !catalog &&
+        (control
+          ? !baseline && (frame.type !== 'projection' || !childProjection)
+          : event !== 'api-session/added' &&
+            event !== 'api-session/status' &&
+            !removal)
+      )
+        return;
+      if (
+        event === 'api-session/status' &&
+        !nativeStatusArgs.safeParse(frame.args).success
+      )
+        return;
+      if (removal && !nativeRemovalArgs.safeParse(frame.args).success) return;
+      const ids = catalog
+        ? nativeSessionList
+            .parse(raw)
+            .items.flatMap((row) =>
+              row.origin === 'subagent' &&
+              row.parentSessionId &&
+              publishedRoots.has(row.parentSessionId)
+                ? [row.sessionId]
+                : [],
+            )
+        : catalogSessions(endpoint, raw).filter(
+            (id) => !socket.publication || !publishedRoots.has(id),
+          );
+      if (!ids.length || (baseline && !socket.publication)) return;
+      const origins = await readDEntryEmployeeSessionOriginsWithRoots(
+        {
+          organizationId: native.host.organizationId,
+          personId: native.host.personId,
+          vmId: native.host.vmId,
+        },
+        ids,
+      );
+      const candidates = [...origins.values()].filter(
+        ({ binding, rootNativeSessionId }) =>
+          rootNativeSessionId !== null &&
+          binding.parentNativeSessionId === rootNativeSessionId &&
+          binding.workspaceId === input.workspaceId,
+      );
+      if (!candidates.length) return;
+      const roots = socket.publication
+        ? publishedRoots
+        : new Map(
+            (
+              await directory(
+                context,
+                signal,
+                candidates.map(
+                  ({ rootNativeSessionId }) => rootNativeSessionId!,
+                ),
+              )
+            ).roots.map((root) => [root.nativeSessionId, root]),
+          );
+      signal.throwIfAborted();
+      const children = new Map<string, AccountRoot>();
+      for (const { binding } of candidates) {
+        const root = roots.get(binding.parentNativeSessionId!);
+        if (
+          !root ||
+          root.threadId !== binding.threadId ||
+          root.employeeInstanceId !== binding.employeeInstanceId ||
+          root.nativeWorkspaceId !== binding.nativeWorkspaceId
+        )
+          continue;
+        if (event === 'api-session/added') {
+          const summary =
+            Array.isArray(frame.args) && jsonObject.parse(frame.args[0]);
+          if (
+            !summary ||
+            summary.origin !== 'subagent' ||
+            summary.parentSessionId !== root.nativeSessionId
+          )
+            continue;
+        }
+        children.set(binding.nativeSessionId, root);
+      }
+      if (!children.size) return;
+
+      const render = (
+        list: unknown,
+        removed: readonly string[],
+        allowed = children,
+      ) => {
+        const values: JsonValue[] = [];
+        const projections: Record<string, JsonValue> = {};
+        for (const row of nativeSessionList.parse(list).items) {
+          const root = allowed.get(row.sessionId);
+          if (
+            !root ||
+            row.origin !== 'subagent' ||
+            row.parentSessionId !== root.nativeSessionId
+          )
+            continue;
+          const activity = subagentActivityRow(row, row.parentSessionId);
+          if (!control) {
+            values.push({
               type: 'emit',
-              event,
-              args: [subagentActivityRow(child, child.parentSessionId)],
+              event: 'api-session/added',
+              args: [activity],
+            });
+            if (event === 'api-session/status' && row.agentAvailable)
+              values.push({
+                type: 'emit',
+                event,
+                args: [row.sessionId, row.running],
+              });
+          } else if (activity.projections?.kind === 'sequenced') {
+            const { asOfSeq, values: projected } = activity.projections;
+            if (baseline)
+              projections[row.sessionId] = { asOfSeq, values: projected };
+            else if (childProjection && projected[key] !== undefined)
+              values.push({
+                type: 'projection',
+                sessionId: row.sessionId,
+                seq: asOfSeq,
+                key,
+                value: projected[key],
+              });
+          }
+        }
+        if (Object.keys(projections).length)
+          values.push({ type: 'baseline', value: { projections } });
+        if (removal && removed.length && allowed.has(removed[0]!))
+          values.push({ type: 'emit', event, args: [removed[0]!] });
+        return values.map((value) =>
+          JSON.stringify({ type: 'item', streamId, value }),
+        );
+      };
+      if (socket.publication) {
+        if (!socket.sendPinned) throw denied();
+        const entries = [...children];
+        // Keep native events inside the mux's existing 64-frame batch.
+        // A status event can generate both a summary and the status itself.
+        const batchSize = event === 'api-session/status' ? 32 : 64;
+        for (let offset = 0; offset < entries.length; offset += batchSize) {
+          const batch = new Map(entries.slice(offset, offset + batchSize));
+          const sourceChildren = new Map<AccountRoot, string[]>();
+          for (const [id, root] of batch) {
+            const siblings = sourceChildren.get(root) ?? [];
+            siblings.push(id);
+            sourceChildren.set(root, siblings);
+          }
+          const sources = [...sourceChildren].map(
+            ([root, directSubagentIds]) => ({
+              ...rootSource(root),
+              directSubagentIds,
+            }),
+          );
+          await socket.sendPinned(
+            sources,
+            signal,
+            async (active) => {
+              const started = performance.now();
+              const receipt = await scope.invokePage(
+                {
+                  kind: 'page',
+                  scopeId,
+                  endpoint: 'allrice/subagent-publication',
+                  args: {
+                    targets: [...batch].map(([id, root]) => [
+                      id,
+                      root.nativeSessionId,
+                    ]),
+                    ...(removal && { removal: true }),
+                  },
+                },
+                active,
+              );
+              active.throwIfAborted();
+              if (
+                receipt.endpoint !== 'allrice/subagent-publication' ||
+                receipt.attachments.length
+              )
+                throw denied();
+              if (receipt.value === null) return;
+              const issued = z
+                .strictObject({
+                  observedMs: z
+                    .int()
+                    .nonnegative()
+                    .max(accountPublicationClaimMaxMs),
+                  validForMs: z
+                    .int()
+                    .positive()
+                    .max(accountPublicationPinMaxMs),
+                  list: z.json(),
+                  removed: z.array(z.string().min(1)),
+                })
+                .parse(receipt.value);
+              const frames = render(issued.list, issued.removed, batch);
+              if (!frames.length) return;
+              return {
+                deadline: started + issued.observedMs + issued.validForMs,
+                observedMs: issued.observedMs,
+                validForMs: issued.validForMs,
+                frame: frames,
+              };
             },
-          };
+            streamId,
+            'activity',
+          );
+        }
         return;
       }
-      if (event !== 'api-session/status' && event !== 'api-session/removed')
-        return;
-      const status =
-        event === 'api-session/status'
-          ? nativeStatusArgs.safeParse(frame.args).data
-          : nativeRemovalArgs.safeParse(frame.args).data;
-      if (!status) return;
-      const childRoot = await visibleChildParent(status[0]);
-      if (!childRoot) return;
-      if (status[1] === true) {
-        // Native creation can emit before the Worker records the child.
-        // Start restores the list row once the read-only origin is visible.
-        return {
-          childRoot,
-          value: { type: 'emit', event, args: status },
-          before: {
-            type: 'emit',
-            event: 'api-session/added',
-            args: [
-              {
-                sessionId: status[0],
-                parentSessionId: childRoot.nativeSessionId,
-                origin: 'subagent',
-                running: true,
-                agentAvailable: true,
-                blank: false,
-                updatedAt: 0,
-              },
-            ],
+      const root = children.values().next().value!;
+      const { value } = await scope.invokePage(
+        {
+          kind: 'page',
+          scopeId,
+          endpoint: 'session/list',
+          args: { _request: {} },
+        },
+        signal,
+      );
+      const frames = render(
+        value,
+        removal &&
+          !nativeSessionList
+            .parse(value)
+            .items.some(({ sessionId }) => sessionId === ids[0])
+          ? ids
+          : [],
+      );
+      if (frames.length) {
+        let delivered = 0;
+        await deliverSidebarChild(
+          root,
+          context.sessionId,
+          signal,
+          (checking) => socket.current(checking, { observe: true }),
+          async (guard) => {
+            for (; delivered < frames.length; delivered++)
+              await socket.send(frames[delivered]!, guard, signal);
           },
-        };
+        );
       }
-      return { childRoot, value: { type: 'emit', event, args: status } };
     }
 
     async function deliverSidebarChild(
@@ -1647,12 +1810,12 @@ export function createProductionAccountCarrier(
         signal,
         async (actual, active) => {
           if (actual !== root.nativeSessionId) throw denied();
-          // The first read is only a hint to avoid no-op writes. Source
-          // truth is read again under the same row lock as explicit rename.
+          // Read again in the same Worker queue as explicit rename.
           const title = await readTitle(active);
           if (!title) throw denied();
           return { title };
         },
+        native.jobId,
       );
     }
 
@@ -1854,6 +2017,16 @@ export function createProductionAccountCarrier(
         : undefined;
       const facts =
         checked?.resource.proof ?? (await pin(context, selection, signal));
+      const history = native.history;
+      if (renaming && !history)
+        return rpcFailure(
+          rpcId,
+          new RemoteError(
+            'gateway/service-unavailable',
+            'Native session metadata service unavailable',
+            { endpoint: method },
+          ),
+        );
       return use(context, facts, signal, async (scope, scopeId, active) => {
         try {
           const reply = presentation
@@ -1871,9 +2044,9 @@ export function createProductionAccountCarrier(
                   native.host,
                   facts,
                   args,
-                  scope,
-                  scopeId,
+                  history!,
                   active,
+                  native.jobId,
                 ),
                 attachments: [],
               };
@@ -1896,21 +2069,27 @@ export function createProductionAccountCarrier(
       payload: unknown,
       rpcId: string,
       signal: AbortSignal,
+      teamThreadId?: string,
     ) {
-      const target = selection;
+      const selected = selection;
       const loginId = context.sessionId;
       const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(payload);
       const { allriceTurnStart, ...nativeArgs } = args;
       const { request } = stopTurnInput.parse(nativeArgs);
       stopRequestId.parse(rpcId);
       if (
-        request.sessionId !== target.nativeSessionId ||
+        (teamThreadId
+          ? teamThreadId !== selected.threadId ||
+            request.sessionId === selected.nativeSessionId ||
+            teamCatalog?.signal.aborted ||
+            !teamCatalog?.sessions.has(request.sessionId)
+          : request.sessionId !== selected.nativeSessionId) ||
         !loginId ||
         loginId !== input.context.sessionId ||
         context.actor.type !== 'user' ||
-        context.actor.id !== target.personId ||
-        context.organizationId !== target.organizationId ||
-        context.workspaceId !== target.workspaceId
+        context.actor.id !== selected.personId ||
+        context.organizationId !== selected.organizationId ||
+        context.workspaceId !== selected.workspaceId
       )
         throw denied();
       const boundary = z
@@ -1941,14 +2120,28 @@ export function createProductionAccountCarrier(
       // never sample an A4 successor while the original is still in flight.
       admittedStops.add(rpcId);
       using focus = createLinkedAbortSignal([signal, goalSelection.signal]);
-      const facts = await pin(context, target, focus.signal, true);
+      const delegated = teamThreadId
+        ? await authorize(
+            context,
+            request.sessionId,
+            focus.signal,
+            teamThreadId,
+          )
+        : undefined;
+      const teamLead =
+        delegated?.teamPublication?.delegationTeam?.leadNativeSessionId;
+      if (delegated && teamLead !== selected.nativeSessionId) throw denied();
+      const target = delegated?.root ?? selected;
+      const targetContext = { ...context, workspaceId: target.workspaceId };
+      const facts =
+        delegated?.proof ?? (await pin(context, target, focus.signal, true));
       return await use(
-        context,
+        targetContext,
         facts,
         focus.signal,
         async (scope, scopeId, active) => {
           const authority = await watchDEntryPrincipalAuthority(
-            context,
+            targetContext,
             {
               workspaceId: target.workspaceId,
               employeeInstanceId: target.employeeInstanceId,
@@ -1958,20 +2151,56 @@ export function createProductionAccountCarrier(
             'execute',
             active,
           );
+          let leadAuthority: typeof authority | undefined;
+          let teamChanges:
+            | Awaited<ReturnType<typeof subscribeDEntryScopedChanges>>
+            | undefined;
           try {
+            if (delegated?.teamIdentity)
+              leadAuthority = await watchDEntryPrincipalAuthority(
+                context,
+                {
+                  workspaceId: selected.workspaceId,
+                  employeeInstanceId: selected.employeeInstanceId,
+                  threadId: selected.threadId,
+                },
+                delegated.teamIdentity,
+                'execute',
+                active,
+              );
             const observation = authority.observation;
-            if (!observation) throw denied();
+            const leadObservation = leadAuthority?.observation;
+            if (!observation || (leadAuthority && !leadObservation))
+              throw denied();
             const changed = new AbortController();
+            if (delegated)
+              teamChanges = await subscribeDEntryScopedChanges(
+                selected,
+                loginId,
+                active,
+                () => changed.abort(denied()),
+                (error) => changed.abort(error),
+                selected.threadId,
+                false,
+                true,
+              );
             observation.subscribe(() => changed.abort(denied()));
+            leadObservation?.subscribe(() => changed.abort(denied()));
             const current = AbortSignal.any([
               active,
               authority.revoked,
               changed.signal,
+              ...(leadAuthority ? [leadAuthority.revoked] : []),
             ]);
             const messageId = await awaitAccountVmShortRead(current, () =>
               withDatabaseShortRead(
                 current,
                 async (tx, checking) => {
+                  if (
+                    delegated &&
+                    !(await readTeamTaskPluginGrant(tx, selected))
+                  )
+                    throw denied();
                   const [task] = await tx<{ native_message_id: string }[]>`
                   select q.native_message_id from allrice_d_entry_task_queue q
                   where q.organization_id=${target.organizationId}
@@ -1986,7 +2215,7 @@ export function createProductionAccountCarrier(
                     and q.native_generation=${native.host.generation}
                     and q.native_message_id is not null and q.native_receipt_id is not null
                     and (
-                      q.source='prompt'
+                      (not ${Boolean(teamThreadId)} and q.source='prompt')
                       or (
                         q.source='delegation'
                         and q.input->>'teamReturnToLead' is distinct from 'true'
@@ -2006,6 +2235,7 @@ export function createProductionAccountCarrier(
                             and lead.person_id=q.person_id and lead.organization_id=q.organization_id
                             and lead.vm_id=q.vm_id
                             and lead.native_session_id=q.input->'delegation'->>'nativeSessionId'
+                            and (${teamLead ?? null}::text is null or lead.native_session_id=${teamLead ?? null})
                             and lead.native_session_id<>q.native_session_id
                             and lead.employee_instance_id<>q.employee_instance_id
                         )
@@ -2035,6 +2265,9 @@ export function createProductionAccountCarrier(
             // recheck cannot let this already-pinned occurrence dispatch.
             await authority.assertCurrent(current);
             await observation.observeThroughCommit(current);
+            await leadAuthority?.assertCurrent(current);
+            await leadObservation?.observeThroughCommit(current);
+            await teamChanges?.throughCommit(current);
             current.throwIfAborted();
             const result = await scope.invokePage(
               {
@@ -2053,7 +2286,12 @@ export function createProductionAccountCarrier(
             const { accepted } = stopTurnResult.parse(result.value);
             return encodeResult(rpcId, { accepted }, []);
           } finally {
-            await authority.close();
+            teamChanges?.close();
+            try {
+              await leadAuthority?.close();
+            } finally {
+              await authority.close();
+            }
           }
         },
         true,
@@ -2262,12 +2500,20 @@ export function createProductionAccountCarrier(
             const { method, payload, rpcId } = message;
             if (
               method !== request.endpoint ||
-              (request.teamThreadId && !delegationHistoryReads.has(method))
+              (request.teamThreadId &&
+                method !== 'session/cancel' &&
+                !delegationHistoryReads.has(method))
             )
               throw denied();
             if (method === 'session/cancel') {
               try {
-                return await cancelAccountTurn(context, payload, rpcId, signal);
+                return await cancelAccountTurn(
+                  context,
+                  payload,
+                  rpcId,
+                  signal,
+                  request.teamThreadId,
+                );
               } catch (error) {
                 signal.throwIfAborted();
                 return rpcFailure(rpcId, error);
@@ -3109,6 +3355,9 @@ export function createProductionAccountCarrier(
                     method === 'session/list'
                       ? await sidebarSessionList(context, result.value, active)
                       : undefined;
+                  if (sidebar && hasDEntryAccountPublicationCapture())
+                    for (const notify of childCatalogObservers)
+                      notify(result.value);
                   const team = teamCatalog;
                   let value = sidebar
                     ? sidebar.value
@@ -3474,17 +3723,22 @@ export function createProductionAccountCarrier(
                     if (terminalStarted) return Promise.resolve();
                     terminalStarted = true;
                   }
-                  return socket
-                    .send(
-                      JSON.stringify(value),
-                      assertObserved,
-                      browserCancel.signal,
-                      publish,
-                      socket.publication ? sources : undefined,
-                    )
-                    .catch((error: unknown) => {
-                      if (!browserCancel.signal.aborted) throw error;
-                    });
+                  const serialized = JSON.stringify(value);
+                  const delivery =
+                    endpoint === 'session/follow' &&
+                    value.type !== 'item' &&
+                    socket.finishFollow
+                      ? socket.finishFollow(serialized, browserCancel.signal)
+                      : socket.send(
+                          serialized,
+                          assertObserved,
+                          browserCancel.signal,
+                          publish,
+                          socket.publication ? sources : undefined,
+                        );
+                  return delivery.catch((error: unknown) => {
+                    if (!browserCancel.signal.aborted) throw error;
+                  });
                 };
                 const joined = (async () => {
                   let { payload } = frame;
@@ -4275,6 +4529,20 @@ export function createProductionAccountCarrier(
                           });
                         return refresh;
                       };
+                      const notifyChildCatalog = (list: unknown) => {
+                        void queueRefresh(() =>
+                          publishSubagentActivity(
+                            socket,
+                            context,
+                            'session/list',
+                            list,
+                            scope,
+                            scopeId,
+                            streamId,
+                            delivery,
+                          ),
+                        );
+                      };
                       const notifySchedule = () =>
                         queueRefresh(async () => {
                           // The client rechecks its schedule on this signal.
@@ -4434,6 +4702,17 @@ export function createProductionAccountCarrier(
                                 },
                                 active,
                               );
+                              if (socket.publication)
+                                await publishSubagentActivity(
+                                  socket,
+                                  context,
+                                  'session/list',
+                                  value,
+                                  scope,
+                                  scopeId,
+                                  streamId,
+                                  delivery,
+                                );
                               const list = jsonObject.parse(
                                 projectAccountCatalog(
                                   'session/list',
@@ -4605,21 +4884,51 @@ export function createProductionAccountCarrier(
                                 signal,
                                 delivery,
                               ]);
-                              holding.signal.throwIfAborted();
+                              const assertHolding = () => {
+                                if (!holding.signal.aborted) return;
+                                const failed =
+                                  'failed' in stream
+                                    ? stream.failed
+                                    : undefined;
+                                if (
+                                  failed?.aborted &&
+                                  holding.signal.reason === failed.reason
+                                ) {
+                                  const failure = pageRemoteFailure(
+                                    failed.reason,
+                                  );
+                                  // This signal is owned by the scoped Guest parser,
+                                  // which exposes a plain validated error frame.
+                                  throw Object.assign(
+                                    Error(failure.message),
+                                    failure,
+                                    {
+                                      isDSHRemoteError: true as const,
+                                    },
+                                  );
+                                }
+                                holding.signal.throwIfAborted();
+                              };
+                              assertHolding();
                               const started = performance.now();
-                              const receipt = await scope.invokePage(
-                                {
-                                  kind: 'page',
-                                  scopeId,
-                                  endpoint: 'allrice/follow-publication',
-                                  args: {
-                                    followId: followId!,
-                                    frameId: pinned.allriceFollowFrame,
+                              const receipt = await scope
+                                .invokePage(
+                                  {
+                                    kind: 'page',
+                                    scopeId,
+                                    endpoint: 'allrice/follow-publication',
+                                    args: {
+                                      followId: followId!,
+                                      frameId: pinned.allriceFollowFrame,
+                                    },
                                   },
-                                },
-                                holding.signal,
-                              );
-                              holding.signal.throwIfAborted();
+                                  holding.signal,
+                                )
+                                .catch((error: unknown) => {
+                                  assertHolding();
+                                  throw error;
+                                });
+                              assertHolding();
                               if (
                                 receipt.endpoint !==
                                   'allrice/follow-publication' ||
@@ -4691,42 +5000,28 @@ export function createProductionAccountCarrier(
                                 });
                             }
                           } else {
-                            const projected = await projectNativeStreamItem(
+                            value = await projectNativeStreamItem(
                               current,
                               endpoint,
                               item.value,
                               active,
                               sealed,
                             );
-                            value = projected?.value;
-                            if (projected?.childRoot) {
-                              let seeded = false;
-                              await deliverSidebarChild(
-                                projected.childRoot,
-                                current.sessionId,
+                            if (
+                              value === undefined &&
+                              (endpoint === '$events' ||
+                                endpoint === 'session/control')
+                            )
+                              await publishSubagentActivity(
+                                socket,
+                                current,
+                                endpoint,
+                                item.value,
+                                scope,
+                                scopeId,
+                                streamId,
                                 delivery,
-                                (signal) =>
-                                  socket.current(signal, { observe: true }),
-                                async (guard) => {
-                                  if (projected.before && !seeded) {
-                                    await send(
-                                      {
-                                        type: 'item',
-                                        streamId,
-                                        value: projected.before,
-                                      },
-                                      guard,
-                                    );
-                                    seeded = true;
-                                  }
-                                  await send(
-                                    { type: 'item', streamId, value },
-                                    guard,
-                                  );
-                                },
                               );
-                              continue;
-                            }
                           }
                           active.throwIfAborted();
                           if (value !== undefined) {
@@ -4790,6 +5085,11 @@ export function createProductionAccountCarrier(
                                 const selectedEvent =
                                   catalogEventSession(event) ===
                                   root.nativeSessionId;
+                                if (
+                                  socket.publication &&
+                                  event.type === 'ready'
+                                )
+                                  childCatalogObservers.add(notifyChildCatalog);
                                 await sendEvent(() => {
                                   if (
                                     selectedEvent &&
@@ -4844,6 +5144,21 @@ export function createProductionAccountCarrier(
                                 notify(true, true);
                               }
                             }
+                            if (
+                              sealed &&
+                              endpoint === 'session/control' &&
+                              jsonObject.parse(value).type === 'baseline'
+                            )
+                              await publishSubagentActivity(
+                                socket,
+                                current,
+                                endpoint,
+                                item.value,
+                                scope,
+                                scopeId,
+                                streamId,
+                                delivery,
+                              );
                             if (modelBaseline) {
                               localModelObservers.add(notifyModel);
                               const observers =
@@ -4852,8 +5167,9 @@ export function createProductionAccountCarrier(
                               modelObservers.set(modelOwner, observers);
                               await notifyModel();
                             }
-                            if (endpoint === '$events')
+                            if (endpoint === '$events') {
                               scheduleObservers.add(notifySchedule);
+                            }
                             if (
                               endpoint === '$events' ||
                               endpoint === 'workspace/follow'
@@ -4902,6 +5218,7 @@ export function createProductionAccountCarrier(
                         }
                       } finally {
                         scheduleObservers.delete(notifySchedule);
+                        childCatalogObservers.delete(notifyChildCatalog);
                         selectionObservers.delete(notify);
                         localModelObservers.delete(notifyModel);
                         const observers = modelObservers.get(modelOwner);
@@ -4914,27 +5231,16 @@ export function createProductionAccountCarrier(
                         await socket.current(active, { observe: true });
                       active.throwIfAborted();
                       const end = { type: 'end' as const, streamId };
-                      if (
-                        pinnedFollow &&
-                        !teamPublication &&
-                        socket.sendBatch
-                      ) {
-                        // The source can be withdrawn between its last pin and
-                        // end. A scoped publication failure can still send an
-                        // account-authorized error for this stream.
-                        await socket.sendBatch(
-                          [JSON.stringify(end)],
-                          browserCancel.signal,
-                          source,
-                          streamId,
-                        );
-                        return;
-                      }
                       await send(
                         end,
                         undefined,
                         undefined,
-                        teamPublication ? [] : source,
+                        // The shared native catalog terminal carries no root
+                        // bytes. A withdrawn original selection cannot block
+                        // the account's other still-authorized streams.
+                        teamPublication || (socket.publication && !follow)
+                          ? []
+                          : source,
                       );
                     },
                     socket.publication,

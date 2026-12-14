@@ -349,7 +349,11 @@ export function createAccountHostNative(
     assertCurrent?: (active: AbortSignal) => Promise<void>,
   ) {
     return z
-      .strictObject({ busy: z.boolean(), revision: z.int().nonnegative() })
+      .strictObject({
+        busy: z.boolean(),
+        revision: z.int().nonnegative(),
+        metadataPending: z.boolean().optional(),
+      })
       .parse(
         await call(entry, 'ant-busy', { lead }, signal, owner, assertCurrent),
       );

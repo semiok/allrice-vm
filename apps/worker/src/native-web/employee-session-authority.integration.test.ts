@@ -5,9 +5,11 @@ import {
   authenticateSession,
   createChatSession,
   createDEntryAccountHostStore,
+  createDEntryCutoverGateStore,
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  openDEntryAccountThread,
   readDEntryEmployeeSessionOrigin,
   revokeSession,
 } from '@allrice/database';
@@ -1083,6 +1085,23 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         }),
       };
       const v2Authority = createEmployeeSessionAuthority(v2Port);
+      // The browser's ordinary history path may never use delegated
+      // replacement semantics, even after the old disk was purged.
+      await expect(
+        v2Authority.open(
+          context,
+          v2Host,
+          v2Target,
+          signal,
+          undefined,
+          undefined,
+          'workbench',
+        ),
+      ).rejects.toMatchObject({ code: 'not_found' });
+      expect(v2Creates).toBe(0);
+      expect(
+        await db`select archived_at from allrice_chat_sessions where id=${v2Target.threadId}`,
+      ).toEqual([{ archived_at: null }]);
       await expect(
         v2Authority.open(
           context,
@@ -1111,6 +1130,64 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       expect(
         (await readDEntryEmployeeSessionOrigin(v2Recovered))?.binding,
       ).toEqual(v2Recovered);
+
+      const cutover = createDEntryCutoverGateStore(db);
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, 'b'.repeat(64), async () => 'b'.repeat(64));
+      const operationId = randomUUID();
+      const chosen = await openDEntryAccountThread(
+        context,
+        { workspaceId: f.workspace, employeeInstanceId: emp.id },
+        operationId,
+        signal,
+      );
+      const freshTarget = { ...v2Target, threadId: chosen.threadId };
+      const ordinary = await n.authority.open(
+        context,
+        v2Host,
+        freshTarget,
+        signal,
+        undefined,
+        undefined,
+        'workbench',
+      );
+      const temporaryPort = createEmployeeSessionAuthority({
+        ...n.port,
+        inspect: async () => {
+          throw new DOMException('Guest read timed out', 'TimeoutError');
+        },
+      });
+      await expect(
+        temporaryPort.open(
+          context,
+          v2Host,
+          freshTarget,
+          signal,
+          undefined,
+          undefined,
+          'workbench',
+        ),
+      ).rejects.toMatchObject({ name: 'TimeoutError' });
+      expect(
+        await db`select archived_at from allrice_chat_sessions where id=${operationId}`,
+      ).toEqual([{ archived_at: null }]);
+      expect(
+        await n.authority.open(
+          context,
+          v2Host,
+          freshTarget,
+          signal,
+          undefined,
+          undefined,
+          'workbench',
+        ),
+      ).toEqual(ordinary);
     },
   );
 });

@@ -14,6 +14,7 @@ import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/typ
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
+import type { StageAAccountGuestControl } from './account-runtime.js';
 
 export const accountRpcFailures = new WeakMap<Response, unknown>();
 
@@ -174,9 +175,9 @@ export async function renameAccountSession(
   host: DEntryAccountHostKey,
   root: { identity: DEntryIdentity; rootNativeSessionId: string },
   args: unknown,
-  scope: DEntryPrincipalControlScope,
-  scopeId: string,
+  history: NonNullable<StageAAccountGuestControl['history']>,
   signal: AbortSignal,
+  jobId: string,
 ) {
   const { request } = renameInput.parse(args);
   const { threadId, workspaceId, employeeInstanceId } = root.identity;
@@ -192,19 +193,17 @@ export async function renameAccountSession(
     async (id, active, beforeNativeWrite) => {
       if (id !== request.sessionId)
         throw new DataAccessError('authorization_denied');
-      await beforeNativeWrite();
-      const result = await scope.invokePage(
-        {
-          kind: 'page',
-          endpoint: 'session/rename',
-          scopeId,
-          args: { request: { sessionId: id, title: request.title } },
-        },
+      const result = await history.rename(
+        id,
+        request.title,
         active,
+        beforeNativeWrite,
       );
-      reply = renameResult.parse(result.value);
-      return { title: reply.title };
+      if (!result.prior && 'title' in result && 'seq' in result)
+        reply = renameResult.parse({ title: result.title, seq: result.seq });
+      return result;
     },
+    jobId,
   );
   signal.throwIfAborted();
   if (!reply) throw Error('Missing native rename acknowledgement');

@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   PrincipalSkillClient,
   installPrincipalSkillProvider,
@@ -246,6 +247,11 @@ type FollowWorkspaceRegistry = {
     options?: { stopActivity?: boolean },
   ): Promise<void>;
 };
+type WorkspaceArchiveState = { archivedSessionIds: readonly SessionId[] };
+type WorkspaceDomainGlobal = {
+  get(): WorkspaceArchiveState;
+  set(state: WorkspaceArchiveState): Promise<void>;
+};
 
 function followDenied() {
   return new RemoteError(
@@ -256,6 +262,22 @@ function followDenied() {
       reason: 'session-changed',
     },
   );
+}
+
+function archiveAuthorityUnavailable() {
+  return new RemoteError(
+    'gateway/service-unavailable',
+    'Archive authority unavailable',
+    {
+      endpoint: 'workspace/archiveSession',
+    },
+  );
+}
+
+function followPinExpired() {
+  return new RemoteError('gateway/service-unavailable', 'follow-pin-expired', {
+    endpoint: 'allrice/follow-publication',
+  });
 }
 
 /** A native root's archive writer and publication use the same in-memory
@@ -269,10 +291,44 @@ function installFollowPublicationPins(ctx: Context) {
     ?.value as FollowWorkspaceRegistry['archiveSession'];
   if (!archive) return;
   const original = Object.getOwnPropertyDescriptor(registry, 'archiveSession');
+  const metadata = new AsyncLocalStorage<{
+    id: SessionId;
+    signal: AbortSignal;
+    loginExpiresAt?: number;
+  }>();
+  const assertActive = (signal?: AbortSignal, loginExpiresAt?: number) => {
+    signal?.throwIfAborted();
+    if (loginExpiresAt !== undefined && Date.now() >= loginExpiresAt)
+      throw new DOMException('Account login expired', 'TimeoutError');
+  };
+  const storage = ctx.get('storageDomain') as
+    | {
+        get?(name: string): { global: WorkspaceDomainGlobal } | undefined;
+      }
+    | undefined;
+  const global = storage?.get?.('workspace')?.global;
+  const setGlobal = global?.set;
+  const setArchiveState = (state: WorkspaceArchiveState) => {
+    const active = metadata.getStore();
+    if (
+      active &&
+      global!.get().archivedSessionIds.includes(active.id) !==
+        state.archivedSessionIds.includes(active.id)
+    )
+      assertActive(active.signal, active.loginExpiresAt);
+    return setGlobal!.call(global, state);
+  };
+  if (global && setGlobal) {
+    // Use the public domain handle retained by WorkspaceRegistry. This guard
+    // runs after its native queue and activity check, at storage admission.
+    global.set = setArchiveState;
+  }
   const roots = new Map<
     SessionId,
     { deadline: number; writers: number; timer?: ReturnType<typeof setTimeout> }
   >();
+  const archiveStop = new AbortController();
+  const metadataWrites = new Set<Promise<unknown>>();
   let closed = false;
   function root(id: SessionId) {
     const entry = roots.get(id) ?? { deadline: 0, writers: 0 };
@@ -284,8 +340,18 @@ function installFollowPublicationPins(ctx: Context) {
       const entry = root(id);
       entry.writers++;
       try {
+        const active = metadata.getStore();
+        const signal = active?.id === id ? active.signal : undefined;
         while (performance.now() < entry.deadline)
-          await delay(Math.ceil(entry.deadline - performance.now()));
+          await delay(
+            Math.ceil(entry.deadline - performance.now()),
+            undefined,
+            { signal },
+          );
+        assertActive(
+          signal,
+          active?.id === id ? active.loginExpiresAt : undefined,
+        );
         return await archive.call(this, id, options);
       } finally {
         entry.writers--;
@@ -308,6 +374,8 @@ function installFollowPublicationPins(ctx: Context) {
       guarded;
   ctx.effect(() => async () => {
     closed = true;
+    archiveStop.abort();
+    await Promise.allSettled(metadataWrites);
     const last = Math.max(
       0,
       ...[...roots.values()].map((entry) => entry.deadline),
@@ -318,10 +386,12 @@ function installFollowPublicationPins(ctx: Context) {
       if (original) Object.defineProperty(registry, 'archiveSession', original);
       else Reflect.deleteProperty(registry, 'archiveSession');
     }
+    if (global && setGlobal && global.set === setArchiveState)
+      global.set = setGlobal;
     for (const entry of roots.values()) clearTimeout(entry.timer);
     roots.clear();
   });
-  return (ids: SessionId | Iterable<SessionId>) => {
+  const hold = (ids: SessionId | Iterable<SessionId>) => {
     const targets = typeof ids === 'string' ? [ids] : [...new Set(ids)];
     if (
       closed ||
@@ -349,6 +419,37 @@ function installFollowPublicationPins(ctx: Context) {
       entry.timer = setTimeout(retire, followPublicationMs).unref();
     }
     return deadline;
+  };
+  return {
+    hold,
+    async withArchiveAuthority<T>(
+      id: SessionId,
+      signal: AbortSignal,
+      loginExpiresAt: number | undefined,
+      write: () => Promise<T>,
+    ) {
+      if (
+        closed ||
+        !global ||
+        global.set !== setArchiveState ||
+        !installed(
+          ctx.get('workspaceRegistry') as FollowWorkspaceRegistry | undefined,
+        )
+      )
+        throw archiveAuthorityUnavailable();
+      const active = AbortSignal.any([signal, archiveStop.signal]);
+      assertActive(active, loginExpiresAt);
+      const operation = metadata.run(
+        { id, signal: active, loginExpiresAt },
+        write,
+      );
+      metadataWrites.add(operation);
+      try {
+        return await operation;
+      } finally {
+        metadataWrites.delete(operation);
+      }
+    },
   };
 }
 
@@ -1064,12 +1165,26 @@ class PrincipalService extends TypertRemoteService {
     close(): Promise<void>;
   };
   private graphRetirement = Promise.resolve();
-  private readonly holdPublication: ReturnType<
+  private readonly publicationPins: ReturnType<
     typeof installFollowPublicationPins
   >;
   holdFollowPublication(ids: SessionId | Iterable<SessionId>) {
-    if (!this.holdPublication) throw followDenied();
-    return this.holdPublication(ids);
+    if (!this.publicationPins) throw followDenied();
+    return this.publicationPins.hold(ids);
+  }
+  withArchiveAuthority<T>(
+    id: SessionId,
+    signal: AbortSignal,
+    loginExpiresAt: number | undefined,
+    write: () => Promise<T>,
+  ) {
+    if (!this.publicationPins) throw archiveAuthorityUnavailable();
+    return this.publicationPins.withArchiveAuthority(
+      id,
+      signal,
+      loginExpiresAt,
+      write,
+    );
   }
   constructor(
     private readonly hostContext: Context,
@@ -1078,7 +1193,7 @@ class PrincipalService extends TypertRemoteService {
     },
   ) {
     super(hostContext, 'allricePrincipal');
-    this.holdPublication = Array.isArray(config.profile)
+    this.publicationPins = Array.isArray(config.profile)
       ? installFollowPublicationPins(hostContext)
       : undefined;
     this.skills = installPrincipalSkillProvider(hostContext, this.scopes);
@@ -1527,6 +1642,87 @@ class PrincipalService extends TypertRemoteService {
     );
     const raw = object.parse(input.call);
     const scope = this.scope(z.string().parse(raw.scopeId), invocation.peer);
+    if (
+      raw.kind === 'page' &&
+      raw.endpoint === 'allrice/subagent-publication'
+    ) {
+      if (scope.issue.access !== 'page' || !scope.issue.root)
+        throw followDenied();
+      const { targets, removal } = z
+        .strictObject({
+          targets: z
+            .array(z.tuple([z.string().min(1), z.string().min(1)]))
+            .min(1),
+          removal: z.literal(true).optional(),
+        })
+        .parse(raw.args);
+      if (removal && targets.length !== 1) throw followDenied();
+      const receivedAt = performance.now();
+      return scope.own(async () => {
+        const active = AbortSignal.any([signal, scope.abort.signal]);
+        const endpoint = 'allrice/subagent-publication';
+        return scope.current(async () => {
+          const catalog = await this.ctx.sessionController.list({}, active);
+          active.throwIfAborted();
+          const entries = new Map(
+            catalog.items.map((row) => [String(row.sessionId), row]),
+          );
+          const workspace = this.ctx.get('workspaceRegistry') as
+            FollowWorkspaceRegistry | undefined;
+          const archived = new Set(workspace?.archivedSessionIds);
+          const rows: SessionSummary[] = [];
+          const removed: string[] = [];
+          const pins = new Set<SessionId>();
+          for (const [id, parentId] of targets) {
+            const parent = entries.get(parentId);
+            if (
+              !parent ||
+              parent.origin === 'subagent' ||
+              parent.parentSessionId ||
+              archived.has(parent.sessionId)
+            )
+              continue;
+            const child = entries.get(id);
+            if (
+              child &&
+              (child.origin !== 'subagent' ||
+                child.parentSessionId !== parent.sessionId)
+            )
+              continue;
+            if (child && !archived.has(child.sessionId)) {
+              rows.push(child);
+              pins.add(child.sessionId);
+            } else if (removal) removed.push(id);
+            else continue;
+            pins.add(parent.sessionId);
+          }
+          if (!pins.size)
+            return { kind: 'page', endpoint, value: null, attachments: [] };
+          const descriptor = this.ctx.typert.local.get('session/list');
+          if (!descriptor) throw Error('PRINCIPAL_ENDPOINT_DENIED');
+          const { value, attachments } = encodePageNativeResult(descriptor, {
+            items: rows,
+          });
+          if (value === undefined || attachments.length)
+            throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+          const deadline = this.holdFollowPublication(pins);
+          const issuedAt = performance.now();
+          const validForMs = Math.floor(deadline - issuedAt);
+          if (validForMs <= 0) throw followPinExpired();
+          return {
+            kind: 'page',
+            endpoint,
+            value: {
+              observedMs: Math.floor(issuedAt - receivedAt),
+              validForMs,
+              list: value,
+              removed,
+            },
+            attachments: [],
+          };
+        }, active);
+      });
+    }
     if (raw.kind === 'page' && raw.endpoint === 'allrice/follow-publication') {
       const { followId, frameId } = z
         .strictObject({ followId: UuidSchema, frameId: UuidSchema })
@@ -1540,7 +1736,7 @@ class PrincipalService extends TypertRemoteService {
       signal.throwIfAborted();
       const issuedAt = performance.now();
       const validForMs = Math.floor(deadline - issuedAt);
-      if (validForMs <= 0) throw followDenied();
+      if (validForMs <= 0) throw followPinExpired();
       return {
         kind: 'page',
         endpoint: raw.endpoint,

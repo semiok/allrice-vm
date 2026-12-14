@@ -1,6 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import type { WebSocket } from 'ws';
+import type { publishDEntryAccountOutput } from '@allrice/database';
 
 export function createDEntryNativeGateway(options: {
   port: number;
@@ -9,6 +10,7 @@ export function createDEntryNativeGateway(options: {
     url: URL,
     options: { headers: { authorization: string }; followRedirects: false },
   ) => WebSocket;
+  publishAccount?: typeof publishDEntryAccountOutput;
 }): {
   matches(request: IncomingMessage): boolean;
   upgrade(

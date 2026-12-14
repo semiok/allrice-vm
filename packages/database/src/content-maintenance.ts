@@ -1,4 +1,5 @@
 import type postgres from 'postgres';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   ContentMaintenanceLevelSchema,
   ContentOwnershipSchema,
@@ -18,6 +19,63 @@ export type ContentIdentity = Pick<
 > &
   Partial<Pick<RequestContext, 'sessionId'>>;
 
+type ContentPrincipalSnapshot = {
+  tx: postgres.TransactionSql;
+  personId: string;
+  organizationId: string;
+  workspaceId: string | null;
+  sessionId?: string;
+  active: boolean;
+  principal?: Promise<ContentPrincipal | null>;
+};
+const contentPrincipalSnapshot =
+  new AsyncLocalStorage<ContentPrincipalSnapshot>();
+
+/** Share the exact principal only inside the caller's repeatable-read,
+ * read-only transaction. The caller verifies the live login deadline. */
+export async function withContentPrincipalReadSnapshot<T>(
+  tx: postgres.TransactionSql,
+  identity: ContentIdentity,
+  read: () => Promise<T>,
+): Promise<T> {
+  if (identity.actor.type !== 'user') return read();
+  const snapshot: ContentPrincipalSnapshot = {
+    tx,
+    personId: identity.actor.id,
+    organizationId: identity.organizationId,
+    workspaceId: identity.workspaceId,
+    sessionId: identity.sessionId,
+    active: true,
+  };
+  try {
+    return await contentPrincipalSnapshot.run(snapshot, read);
+  } finally {
+    snapshot.active = false;
+    snapshot.principal = undefined;
+  }
+}
+
+function principalSnapshot(context: ContentIdentity, sql: Sql) {
+  const current = contentPrincipalSnapshot.getStore();
+  if (
+    current?.active &&
+    sql === current.tx &&
+    context.actor.type === 'user' &&
+    context.actor.id === current.personId &&
+    context.organizationId === current.organizationId &&
+    context.workspaceId === current.workspaceId &&
+    context.sessionId === current.sessionId
+  )
+    return current;
+}
+
+export function usesContentPrincipalReadSnapshot(
+  context: ContentIdentity,
+  tx: Sql,
+) {
+  return Boolean(principalSnapshot(context, tx));
+}
+
 /** Never cache this principal in a Session/Run or trust context.memberships.
  * A new read resolves current membership, department and maintenance level.
  * Writes call this inside their transaction, after any storage-quota gate and
@@ -26,6 +84,21 @@ export async function readContentPrincipal(
   context: ContentIdentity,
   sql: Sql = getDatabase(),
   lockForWrite: boolean | 'update_user' = false,
+): Promise<ContentPrincipal | null> {
+  const snapshot = !lockForWrite && principalSnapshot(context, sql);
+  if (snapshot)
+    return (snapshot.principal ??= projectContentPrincipal(
+      context,
+      sql,
+      false,
+    ));
+  return projectContentPrincipal(context, sql, lockForWrite);
+}
+
+async function projectContentPrincipal(
+  context: ContentIdentity,
+  sql: Sql,
+  lockForWrite: boolean | 'update_user',
 ): Promise<ContentPrincipal | null> {
   if (context.actor.type !== 'user') return null;
   if (lockForWrite) {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   type DEntryAccountHostKey,
+  type DEntryEmployeeSessionTarget,
   type DEntryIdentity,
   type DEntrySelectionInput,
   type RequestContext,
@@ -27,6 +28,45 @@ import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
 import { ensureWorkspaceManagedBrowserReady } from './tenant-employee-access.ts';
 
 const denied = () => new DataAccessError('authorization_denied');
+
+/** Record the explicit birth of an ordinary Workbench thread in its creation
+ * transaction. The creation timestamp makes the lookup use tenant/time. */
+async function recordAccountThreadBirth(tx: TransactionSql, threadId: string) {
+  await tx`insert into allrice_audit_events
+    (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at)
+    select organization_id,workspace_id,owner_id,'session.account.initialize',
+      'chat_session',id,'recorded','explicit_creation',created_at
+    from allrice_chat_sessions where id=${threadId}`;
+}
+
+export async function readDEntryAccountRootBirth(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+) {
+  const [birth] = await tx<
+    { explicit: boolean; pending: boolean; prior: boolean }[]
+  >`
+    select exists (
+      select 1 from allrice_audit_events e
+      where e.organization_id=s.organization_id and e.occurred_at=s.created_at
+        and e.workspace_id=s.workspace_id and e.actor_id=s.owner_id and e.resource_id=s.id
+        and e.resource_type='chat_session' and e.action='session.account.initialize'
+    ) as explicit, exists (
+      select 1 from allrice_d_entry_employee_root_claims c
+      where c.thread_id=s.id and c.vm_id=${target.vmId}
+    ) as pending, exists (
+      select 1 from allrice_d_entry_employee_root_claims c
+      where c.thread_id=s.id and c.vm_id<>${target.vmId}
+      union all
+      select 1 from allrice_d_entry_employee_sessions b
+      where b.thread_id=s.id and b.parent_native_session_id is null
+    ) as prior
+    from allrice_chat_sessions s where s.id=${target.threadId}
+      and s.organization_id=${target.organizationId} and s.workspace_id=${target.workspaceId}
+      and s.owner_id=${target.personId} and s.employee_instance_id=${target.employeeInstanceId}
+      and s.visibility='private' and s.execution_generation='4.0' and s.archived_at is null`;
+  return birth;
+}
 
 /** First use is account-wide. An archived employee or a prior create audit
  * keeps a later empty workspace on the manual creation path. */
@@ -145,6 +185,7 @@ export async function createDEntryFirstEmployee(
       { executionGeneration: '4.0' },
       tx,
     );
+    await recordAccountThreadBirth(tx, thread.id);
     signal.throwIfAborted();
     return {
       workspaceId,
@@ -162,7 +203,10 @@ export async function createDEntryFirstEmployee(
 
 function readExistingAccountThread(
   tx: TransactionSql,
-  identity: DEntryIdentity,
+  identity: Pick<
+    DEntryIdentity,
+    'organizationId' | 'workspaceId' | 'personId' | 'employeeInstanceId'
+  >,
   operationId?: string,
   brandMedia = false,
 ) {
@@ -205,7 +249,7 @@ export async function findExistingDEntryAccountThread(
 
 /** Resolve a business thread before exposing its A1 native address. The
  * existing login-row lock serializes explicit creation and retries. */
-export async function openDEntryAccountThread(
+export async function prepareDEntryAccountThread(
   context: RequestContext,
   selection: DEntrySelectionInput,
   operationId: string | undefined,
@@ -220,27 +264,33 @@ export async function openDEntryAccountThread(
     throw denied();
   if (selection.threadId) {
     if (operationId) throw denied();
-    await requireDEntryNativeIdentity(context, selection);
+    const identity = await requireDEntryNativeIdentity(context, selection);
     const sql = getDatabase();
     const [hidden] = await sql`select id from allrice_chat_sessions s
       where id=${selection.threadId} and ${accountBrandMediaRoot(sql)}`;
     if (hidden) throw denied();
-    return { ...selection, threadId: selection.threadId };
+    return { chosen: { ...selection, threadId: selection.threadId }, identity };
   }
   if (purpose && (!authorizeDelegation || !operationId)) throw denied();
-  const identity = await requireDEntryNativeIdentity(context, selection);
-  const scope = { ...context, workspaceId: identity.workspaceId };
-  const { threadId } = await getDatabase().begin(async (tx) => {
+  if (!context.sessionId) throw denied();
+  const scope = { ...context, workspaceId: selection.workspaceId };
+  const target = {
+    organizationId: context.organizationId,
+    personId: context.actor.id,
+    workspaceId: selection.workspaceId,
+    employeeInstanceId: selection.employeeInstanceId,
+  };
+  return getDatabase().begin(async (tx) => {
     await assertDEntryCutoverAdmission(tx, 'account');
     if (
       !(await readContentPrincipal(scope, tx, 'update_user'))?.writable ||
-      !(await readDEntryOrganizationRelease(identity, tx, true)).released
+      !(await readDEntryOrganizationRelease(target, tx, true)).released
     )
       throw denied();
     await authorizeDelegation?.(tx);
     const employee = await getEmployeeInstance(
       scope,
-      identity.employeeInstanceId,
+      target.employeeInstanceId,
       tx,
     );
     signal.throwIfAborted();
@@ -248,7 +298,7 @@ export async function openDEntryAccountThread(
     // account Host use separate generation keys.
     const [existing] = await readExistingAccountThread(
       tx,
-      identity,
+      target,
       operationId,
       purpose === 'brand-media',
     );
@@ -258,7 +308,7 @@ export async function openDEntryAccountThread(
       (await createAssignedChatSession(
         scope,
         {
-          workspaceId: identity.workspaceId,
+          workspaceId: target.workspaceId,
           employeeInstanceId: employee.id,
           employeeAssignmentId: employee.assignmentId,
           title: purpose === 'brand-media' ? '品牌自媒体' : '新建对话',
@@ -273,15 +323,28 @@ export async function openDEntryAccountThread(
     if (authorizeDelegation && !purpose && !existing)
       await tx`insert into allrice_audit_events
         (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
-        values (${identity.organizationId},${identity.workspaceId},${identity.personId},
+        values (${target.organizationId},${target.workspaceId},${target.personId},
           'session.delegation.prepare',
           'chat_session',${thread.id},'recorded','pending_native_queue_receipt')`;
+    if (!existing && !authorizeDelegation)
+      await recordAccountThreadBirth(tx, thread.id);
     signal.throwIfAborted();
-    return { threadId: thread.id };
+    return {
+      chosen: { ...selection, threadId: thread.id },
+      identity: {
+        ...target,
+        threadId: thread.id,
+        employeeRevision: employee.revision,
+        employeeVersionId: employee.source.employeeVersionId,
+      } satisfies DEntryIdentity,
+    };
   });
-  const current = { ...selection, threadId };
-  await requireDEntryNativeIdentity(context, current);
-  return current;
+}
+
+export async function openDEntryAccountThread(
+  ...args: Parameters<typeof prepareDEntryAccountThread>
+) {
+  return (await prepareDEntryAccountThread(...args)).chosen;
 }
 
 /** Addresses are intersected with the 4.0 business directory. An ID in this

@@ -10,7 +10,11 @@ import type {
   ACCOUNT_OPENAI_SOL_HIGH,
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
-import type { Context } from '@deepseek-ai/cordis';
+import type {
+  Context,
+  getPropertyDescriptor as NativeGetPropertyDescriptor,
+} from '@deepseek-ai/cordis';
+import type { remoteErrorOf as NativeRemoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type * as NativeCommands from '@deepseek-ai/dsh-commands';
@@ -34,6 +38,7 @@ import {
 } from './account-employee-tool-guard.js';
 import type { AccountWorkspaceIdentity } from './account-employee-workspaces.js';
 import { createStageAAccountGuest } from './account-guest-runtime.js';
+import { accountMetadataSchemas } from './account-metadata.js';
 import {
   createAccountAntCollab,
   createAccountAntCollabPreferenceStore,
@@ -177,6 +182,7 @@ export const inject = [
   'sessionController',
   'sessionPersistence',
   'sessionProjections',
+  'sessionTitle',
   'sessions',
   'shellEnv',
   'skills',
@@ -659,6 +665,16 @@ export async function apply(ctx: Context, config: Configuration) {
 
   const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
+  const metadata = accountMetadataSchemas(z);
+  const [{ getPropertyDescriptor }, { remoteErrorOf }] = await Promise.all([
+    import(
+      pathToFileURL(nativeRequire.resolve('@deepseek-ai/cordis')).href
+    ) as Promise<{ getPropertyDescriptor: typeof NativeGetPropertyDescriptor }>,
+    import(
+      pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-typert-protocol'))
+        .href
+    ) as Promise<{ remoteErrorOf: typeof NativeRemoteErrorOf }>,
+  ]);
   const carrierOffer = managedCarrierOffer(z);
   let managedCarrier: ManagedCarrierOffer | undefined;
   let readToolTurn: ((id: string) => AccountToolTurn) | undefined;
@@ -726,6 +742,7 @@ export async function apply(ctx: Context, config: Configuration) {
     seal: config.seal,
     lifetime: closing.signal,
     linux,
+    metadataNative: { getPropertyDescriptor, remoteErrorOf },
     plugins: accountEmployeePresetTools(config.plugins),
     employees: config.employees,
     finishesDispatchBinding: turnContext?.finishesDispatchBinding,
@@ -1279,7 +1296,10 @@ export async function apply(ctx: Context, config: Configuration) {
       if (args.lead !== undefined && typeof args.lead !== 'string')
         throw Error('ANT_COLLAB_UNAVAILABLE');
       if (!readAntBusy) throw Error('ANT_COLLAB_UNAVAILABLE');
-      return readAntBusy(args.lead);
+      const sample = await readAntBusy(args.lead);
+      return args.lead === undefined
+        ? { ...sample, metadataPending: guest.history.metadataPending() }
+        : sample;
     },
     'read-ant-collab': (
       args: { id: string; grantEpoch: string },
@@ -1382,27 +1402,19 @@ export async function apply(ctx: Context, config: Configuration) {
       agent.cancel({ kind: 'user' });
       return true;
     },
-    rename: async (
-      args: { id: string; title: string },
-      signal: AbortSignal,
-    ) => {
-      await guest.history.rename(args.id, args.title, signal);
+    'metadata-write': (args: unknown, signal: AbortSignal) =>
+      guest.history.writeMetadata(metadata.write.parse(args), signal),
+    'metadata-receipt': (args: unknown) => {
+      const { id, operationId } = metadata.address.parse(args);
+      return guest.history.metadataReceipt(id, operationId);
+    },
+    'metadata-ack': (args: unknown) => {
+      const { id, operationId } = metadata.address.parse(args);
+      guest.history.acknowledgeMetadata(id, operationId);
       return null;
     },
     'read-title': async (args: { id: string }, signal: AbortSignal) =>
       (await guest.history.readTitle(args.id, signal)) ?? null,
-    archive: async (
-      args: { id: string; archived: boolean; stopActivity: boolean },
-      signal: AbortSignal,
-    ) => {
-      await guest.history.archive(
-        args.id,
-        args.archived,
-        args.stopActivity,
-        signal,
-      );
-      return null;
-    },
     'read-archived': (args: { id: string }, signal: AbortSignal) =>
       guest.history.readArchived(args.id, signal),
     'read-resume': async (

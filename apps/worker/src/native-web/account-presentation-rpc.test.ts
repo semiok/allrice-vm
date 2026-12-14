@@ -4,8 +4,9 @@ import type {
   DEntryIdentity,
   RequestContext,
 } from '@allrice/contracts';
-import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
 import * as database from '@allrice/database';
+import { getPropertyDescriptor, type Context } from '@deepseek-ai/cordis';
+import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import { expect, it, vi } from 'vitest';
 import { deferred } from '../d-entry/native-entry.fixture.js';
 import {
@@ -14,6 +15,7 @@ import {
   renameAccountSession,
 } from './account-presentation-rpc.js';
 import { projectAccountCatalog } from './production-account-carrier.js';
+import { accountGuestHistory } from './account-guest-runtime.js';
 
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
@@ -259,8 +261,25 @@ function fixture() {
     workspaceId: root.identity.workspaceId,
     sessionId: randomUUID(),
   } as RequestContext;
-  const invokePage = vi.fn<DEntryPrincipalControlScope['invokePage']>();
-  const scope = { invokePage } as unknown as DEntryPrincipalControlScope;
+  const nativeRename =
+    vi.fn<
+      (id: string, title: string) => Promise<{ title: string; seq: number }>
+    >();
+  const history = {
+    async rename(
+      id: string,
+      title: string,
+      active: AbortSignal,
+      beforeWrite: () => Promise<void>,
+    ) {
+      await beforeWrite();
+      active.throwIfAborted();
+      return nativeRename(id, title);
+    },
+    archive: vi.fn(),
+    readTitle: vi.fn(),
+    readArchived: vi.fn(),
+  };
   const signal = new AbortController().signal;
   const title = 'New' + ' '.repeat(175) + 'title';
   const rename = (sessionId = root.rootNativeSessionId) =>
@@ -269,31 +288,24 @@ function fixture() {
       host,
       root,
       { request: { sessionId, title } },
-      scope,
-      'scope',
+      history,
       signal,
+      'fixture-job',
     );
-  return { rename, invokePage, signal, title };
+  return { rename, nativeRename, signal, title };
 }
 
-it('joins native rename and commits its accepted title before acknowledging the native sequence', async () => {
+it('commits the exact native rename receipt before acknowledging its sequence', async () => {
   const f = fixture();
   const receipt = { title: 'New title', seq: 17 };
   const nativeFinished = deferred<void>();
   const commit = deferred<void>();
-  f.invokePage.mockResolvedValueOnce({
-    kind: 'page',
-    endpoint: 'session/rename',
-    value: receipt,
-    attachments: [],
-  });
+  f.nativeRename.mockResolvedValueOnce(receipt);
   const fence = vi.fn(async () => {});
   vi.mocked(database.writeDEntryAccountSessionMetadata).mockImplementationOnce(
     async (_ctx, _target, _host, change, signal, write) => {
       expect(change).toEqual({ title: f.title });
-      expect(await write('native-root', signal, fence)).toEqual({
-        title: receipt.title,
-      });
+      expect(await write('native-root', signal, fence)).toEqual(receipt);
       nativeFinished.resolve();
       await commit.promise;
       return null;
@@ -303,15 +315,10 @@ it('joins native rename and commits its accepted title before acknowledging the 
   const result = f.rename();
   void result.then(acknowledge, nativeFinished.reject);
   await nativeFinished.promise;
-  expect(fence).toHaveBeenCalledBefore(f.invokePage);
-  expect(f.invokePage).toHaveBeenCalledWith(
-    {
-      kind: 'page',
-      endpoint: 'session/rename',
-      scopeId: 'scope',
-      args: { request: { sessionId: 'native-root', title: f.title } },
-    },
-    f.signal,
+  expect(fence).toHaveBeenCalledBefore(f.nativeRename);
+  expect(f.nativeRename).toHaveBeenCalledExactlyOnceWith(
+    'native-root',
+    f.title,
   );
   expect(acknowledge).not.toHaveBeenCalled();
   commit.resolve();
@@ -323,13 +330,8 @@ it('refuses a different native session before dispatch and refuses an uncommitte
   await expect(f.rename('native-child')).rejects.toMatchObject({
     code: 'authorization_denied',
   });
-  expect(f.invokePage).not.toHaveBeenCalled();
-  f.invokePage.mockResolvedValueOnce({
-    kind: 'page',
-    endpoint: 'session/rename',
-    value: { title: 'New title', seq: 17 },
-    attachments: [],
-  });
+  expect(f.nativeRename).not.toHaveBeenCalled();
+  f.nativeRename.mockResolvedValueOnce({ title: 'New title', seq: 17 });
   vi.mocked(database.writeDEntryAccountSessionMetadata).mockImplementationOnce(
     async (_ctx, _target, _host, _change, signal, write) => {
       await write('native-root', signal, async () => {});
@@ -337,5 +339,126 @@ it('refuses a different native session before dispatch and refuses an uncommitte
     },
   );
   await expect(f.rename()).rejects.toThrow('SQL commit lost');
-  expect(f.invokePage).toHaveBeenCalledTimes(1);
+  expect(f.nativeRename).toHaveBeenCalledOnce();
 });
+
+it('propagates an unknown rename outcome without projecting a title', async () => {
+  const f = fixture();
+  const lost = new RemoteError(
+    'gateway/service-unavailable',
+    'native receipt unavailable',
+    {
+      endpoint: 'session/rename',
+    },
+  );
+  const projected = vi.fn();
+  f.nativeRename.mockRejectedValueOnce(lost);
+  vi.mocked(database.writeDEntryAccountSessionMetadata).mockImplementationOnce(
+    async (_context, _target, _host, _change, active, invoke) => {
+      projected(await invoke('native-root', active, async () => {}));
+      return null;
+    },
+  );
+  await expect(f.rename()).rejects.toBe(lost);
+  expect(f.nativeRename).toHaveBeenCalledOnce();
+  expect(projected).not.toHaveBeenCalled();
+});
+
+it.each([false, true])(
+  'holds the original Guest metadata slot through completion and projection (aborted = %s)',
+  async (aborted) => {
+    const reached = deferred<void>();
+    const resume = deferred<void>();
+    const applied = vi.fn(() => ({ title: 'New title', seq: 17 }));
+    const titles = { rename: applied };
+    const context = {
+      workspaceController: {},
+      get: () => titles,
+      effect: vi.fn(),
+      sessionController: {
+        async rename({
+          sessionId,
+          title,
+        }: {
+          sessionId: string;
+          title: string;
+        }) {
+          reached.resolve();
+          await resume.promise;
+          return (
+            titles.rename as (session: { id: string }, value: string) => unknown
+          )({ id: sessionId }, title);
+        },
+      },
+    } as unknown as Context;
+    const history = accountGuestHistory(context, {
+      getPropertyDescriptor,
+      remoteErrorOf,
+    });
+    const original = new AbortController();
+    const operationId = randomUUID();
+    const id = 'native-root';
+    const write = history.writeMetadata(
+      { id, operationId, title: 'New title' },
+      original.signal,
+    );
+    await reached.promise;
+    if (aborted) original.abort();
+    expect(history.metadataPending()).toBe(true);
+    await expect(
+      history.writeMetadata(
+        {
+          id,
+          operationId: randomUUID(),
+          archived: false,
+          stopActivity: false,
+        },
+        new AbortController().signal,
+      ),
+    ).resolves.toEqual({ state: 'busy' });
+    await expect(
+      history.metadataReceipt('other-root', operationId),
+    ).resolves.toEqual({ state: 'missing' });
+    expect(applied).not.toHaveBeenCalled();
+    resume.resolve();
+    const exact = await write;
+    expect(exact).toMatchObject({ state: aborted ? 'rejected' : 'written' });
+    await expect(history.metadataReceipt(id, operationId)).resolves.toEqual(
+      exact,
+    );
+    expect(history.metadataPending()).toBe(!aborted);
+    if (aborted) {
+      expect(applied).not.toHaveBeenCalled();
+      return;
+    }
+    expect(applied).toHaveBeenCalledOnce();
+    const inverse = () =>
+      history.writeMetadata(
+        {
+          id,
+          operationId: randomUUID(),
+          archived: false,
+          stopActivity: false,
+        },
+        new AbortController().signal,
+      );
+    history.acknowledgeMetadata(id, randomUUID());
+    await expect(inverse()).resolves.toEqual({
+      state: 'unprojected',
+      operationId,
+    });
+    history.acknowledgeMetadata(id, operationId);
+    expect(history.metadataPending()).toBe(false);
+    await expect(
+      history.writeMetadata(
+        {
+          id,
+          operationId: randomUUID(),
+          title: 'New title',
+        },
+        new AbortController().signal,
+      ),
+    ).resolves.toMatchObject({ state: 'written' });
+    expect(applied).toHaveBeenCalledTimes(2);
+  },
+);

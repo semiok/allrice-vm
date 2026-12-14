@@ -1,8 +1,10 @@
 import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
+import { randomUUID } from 'node:crypto';
 import {
   readContentPrincipal,
   readPersonVmWakeRoster,
   requireDEntryNativeIdentity,
+  type DEntryAccountMetadataAdmission,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
@@ -10,6 +12,7 @@ import {
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import { z } from 'zod';
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import type { StageAAccountGuestControl } from '../account-runtime.js';
 import type { NativeWebOwner } from '../owner.js';
 import { waitForPromptFact } from '../prompt-observation.js';
@@ -22,6 +25,9 @@ import {
 } from './state.js';
 import { createAccountHostTaskRuntime } from './tasks.js';
 import { nativeId } from './wire.js';
+import { accountMetadataSchemas } from '../account-metadata.js';
+
+const { receipt: accountMetadataReceipt } = accountMetadataSchemas(z);
 
 export function createAccountHostInbox(
   input: AccountHostInput,
@@ -84,6 +90,77 @@ export function createAccountHostInbox(
     };
     const current = (active: AbortSignal) =>
       assertCarrier(entry, owner, active);
+    const writeHistory = async (
+      id: string,
+      change: { title: string } | { archived: boolean; stopActivity: boolean },
+      signal: AbortSignal,
+      beforeWrite: DEntryAccountMetadataAdmission,
+    ) => {
+      const address = { id, operationId: randomUUID() };
+      let attempted = false;
+      const attached = async (active: AbortSignal) => {
+        active.throwIfAborted();
+        if (!attempted) await beforeWrite();
+        if (entries.get(entry.host.personId) !== entry || entry.owner !== owner)
+          throw unavailable();
+        active.throwIfAborted();
+      };
+      const observe = (original: { id: string; operationId: string }) =>
+        call(entry, 'metadata-receipt', original, signal, owner, attached).then(
+          (raw) => accountMetadataReceipt.parse(raw),
+        );
+      const first = await call(
+        entry,
+        'metadata-write',
+        { ...address, ...change, loginExpiresAt: beforeWrite.loginExpiresAt },
+        signal,
+        owner,
+        attached,
+        () => {
+          attempted = true;
+        },
+      )
+        .then((raw) => accountMetadataReceipt.parse(raw))
+        .catch(async (error: unknown) => {
+          if (!attempted || signal.aborted) throw error;
+          // A 503 can arrive after Guest dispatch. Observe this operation's
+          // receipt under the same Host generation, without reissuing the write.
+          const observed = await observe(address).catch(() => undefined);
+          if (observed?.state === 'written' || observed?.state === 'rejected')
+            return observed;
+          throw error;
+        });
+      const prior = first.state === 'unprojected';
+      const completed = prior
+        ? { id, operationId: first.operationId }
+        : address;
+      const receipt = prior ? await observe(completed) : first;
+      if (receipt.state === 'written')
+        return {
+          ...receipt.value,
+          ...(prior && { prior: true as const }),
+          async acknowledge() {
+            await call(
+              entry,
+              'metadata-ack',
+              completed,
+              signal,
+              owner,
+              attached,
+            );
+          },
+        };
+      if (receipt.state === 'rejected') {
+        throw Object.assign(Error(receipt.error.message), receipt.error, {
+          isDSHRemoteError: true as const,
+        });
+      }
+      throw new RemoteError(
+        'gateway/service-unavailable',
+        'A native session metadata change has no confirmed receipt',
+        { endpoint: 'allrice/metadata-write' },
+      );
+    };
     const enrollInFlight = new Map<
       string,
       {
@@ -228,8 +305,10 @@ export function createAccountHostInbox(
       },
       sessions,
       history: {
-        async rename(id, title, signal) {
-          z.null().parse(await invoke('rename', { id, title }, signal));
+        async rename(id, title, signal, beforeWrite) {
+          const result = await writeHistory(id, { title }, signal, beforeWrite);
+          if (!result.prior && !('title' in result)) throw unavailable();
+          return result;
         },
         async readTitle(id, signal) {
           return (
@@ -239,10 +318,15 @@ export function createAccountHostInbox(
               .parse(await invoke('read-title', { id }, signal)) ?? undefined
           );
         },
-        async archive(id, archived, stopActivity, signal) {
-          z.null().parse(
-            await invoke('archive', { id, archived, stopActivity }, signal),
+        async archive(id, archived, stopActivity, signal, beforeWrite) {
+          const result = await writeHistory(
+            id,
+            { archived, stopActivity },
+            signal,
+            beforeWrite,
           );
+          if (!result.prior && !('archived' in result)) throw unavailable();
+          return result;
         },
         async readArchived(id, signal) {
           return z
@@ -272,16 +356,16 @@ export function createAccountHostInbox(
           current,
           signal,
         );
+        const team = await antActivity(entry, owner, signal);
         return {
           binding: entry.host,
           observedAt: new Date().toISOString(),
           state: complete ? 'known' : 'unknown',
           activeTurns: Number(work.has('turn') || work.has('goal')),
-          activeJobs: Number(work.has('job') || work.has('schedule')),
-          activeSubtasks: Number(
-            work.has('subagent') ||
-              (await antActivity(entry, owner, signal)).busy,
+          activeJobs: Number(
+            work.has('job') || work.has('schedule') || team.metadataPending,
           ),
+          activeSubtasks: Number(work.has('subagent') || team.busy),
           pendingApprovals: 0,
         };
       },

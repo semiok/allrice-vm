@@ -22,6 +22,8 @@ import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import {
   assertDEntryAccountHostReader,
+  createDEntryAccountReadBudget,
+  type DEntryAccountReadBudget,
   DEntryAccountHostLeaseBusy,
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
@@ -75,6 +77,7 @@ const sourceSchema = z.object({
   nativeSessionId: z.string().min(1).optional(),
   nativeWorkspaceId: z.string().min(1).optional(),
   nativeRowVersion: z.string().optional(),
+  directSubagentIds: z.array(z.string().min(1)).min(1).optional(),
   modelSelectionRevision: z.int().nonnegative().nullable().optional(),
   modelRoutes: z.array(modelRouteSchema).optional(),
   a2WriteOpen: z.literal(true).optional(),
@@ -699,6 +702,14 @@ async function lockSources(
       return deny();
   }
   const threads = sources.filter((source) => source.threadId !== undefined);
+  if (
+    sources.some(
+      (source) =>
+        source.directSubagentIds &&
+        (!source.threadId || !source.nativeSessionId),
+    )
+  )
+    return deny();
   const threadIds = [
     ...new Set(threads.map((source) => source.threadId!)),
   ].sort();
@@ -772,6 +783,9 @@ async function lockSources(
   );
   if (!roots.length) return;
   if (!owner) return deny();
+  const children = [
+    ...new Set(roots.flatMap((root) => root.directSubagentIds ?? [])),
+  ];
   const native = await tx<
     {
       thread_id: string;
@@ -779,13 +793,23 @@ async function lockSources(
       native_session_id: string;
       native_workspace_id: string;
       native_row: string;
+      parent_native_session_id: string | null;
     }[]
-  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,xmin::text as native_row
+  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,
+      xmin::text as native_row,parent_native_session_id
     from allrice_d_entry_employee_sessions
     where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${owner.vmId}
       and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
-      and parent_native_session_id is null order by thread_id for share`;
-  const byThread = new Map(native.map((row) => [row.thread_id, row]));
+      and (parent_native_session_id is null or native_session_id=any(${children}::text[]))
+    order by thread_id,parent_native_session_id nulls first,native_session_id for share`;
+  const byThread = new Map(
+    native
+      .filter(
+        ({ parent_native_session_id }) => parent_native_session_id === null,
+      )
+      .map((row) => [row.thread_id, row]),
+  );
+  const byId = new Map(native.map((row) => [row.native_session_id, row]));
   if (
     roots.some((root) => {
       const row = byThread.get(root.threadId!);
@@ -795,7 +819,16 @@ async function lockSources(
         (root.nativeRowVersion !== undefined &&
           row?.native_row !== root.nativeRowVersion) ||
         (root.nativeWorkspaceId !== undefined &&
-          row?.native_workspace_id !== root.nativeWorkspaceId)
+          row?.native_workspace_id !== root.nativeWorkspaceId) ||
+        root.directSubagentIds?.some((id) => {
+          const child = byId.get(id);
+          return (
+            child?.parent_native_session_id !== root.nativeSessionId ||
+            child?.thread_id !== root.threadId ||
+            child?.employee_instance_id !== root.employeeInstanceId ||
+            child?.native_workspace_id !== row.native_workspace_id
+          );
+        })
       );
     })
   )
@@ -855,6 +888,8 @@ export async function publishDEntryAccountOutput(
   signal: AbortSignal,
   enqueue: () => void,
   sql = getDatabase(),
+  budget?: DEntryAccountReadBudget,
+  streamTerminal?: true,
 ) {
   const scope = DEntryAccountPublicationSchema.parse(input);
   const portal = monotonicPortalDeadline(scope.portalExpiresAt);
@@ -862,7 +897,20 @@ export async function publishDEntryAccountOutput(
     scope.portalExpiresAt !== undefined && Date.now() >= scope.portalExpiresAt;
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
   const { delegation, delegationTeam, sources } = scope;
+  if (
+    streamTerminal &&
+    (!owner ||
+      sources.length ||
+      delegation ||
+      delegationTeam ||
+      brandMedia ||
+      scope.navigation ||
+      scope.renewedAccountId)
+  )
+    return deny();
   if (delegation && (!owner || !sources.length)) return deny();
+  if (delegation && sources.some((source) => source.directSubagentIds))
+    return deny();
   if (
     delegationTeam &&
     (!owner || (delegation !== 'team' && delegation !== 'team-with-grant'))
@@ -910,7 +958,7 @@ export async function publishDEntryAccountOutput(
     (error.code === 'authorization_denied' || error.code === 'not_found');
   async function authorize(tx: TransactionSql, active: AbortSignal) {
     try {
-      if (owner)
+      if (owner) {
         await assertDEntryAccountHostReader(
           tx,
           {
@@ -923,8 +971,14 @@ export async function publishDEntryAccountOutput(
           },
           owner.jobId,
           active,
-        );
-      else await assertDEntryCutoverAdmission(tx, 'account', active);
+        ).catch((error: unknown) => {
+          // The reader already proved this exact VM and job before reporting
+          // transient lease contention. A source-free terminal can still
+          // reach its browser after the login and release checks below.
+          if (!streamTerminal || !(error instanceof DEntryAccountHostLeaseBusy))
+            throw error;
+        });
+      } else await assertDEntryCutoverAdmission(tx, 'account', active);
       let targets = sources;
       if (teamDelegation && owner) {
         const selected = sources[0]!;
@@ -1169,6 +1223,7 @@ export async function publishDEntryAccountOutput(
         const authority = await authorize(tx, publication.signal);
         publication.publish(() => write(authority));
       },
+      { budget },
     );
   } catch (error) {
     // A disconnect can reject BEGIN before its callback returns. Use the
@@ -1187,26 +1242,46 @@ export async function publishDEntryAccountOutput(
   }
 }
 
-/** A physical lease can briefly block a live mux. Retry only if the exact
- * Host reported it busy before any bytes were enqueued. */
+/** Both the PG reads and a physical-lease retry spend the same frame budget. */
 export async function publishDEntryAccountSocketOutput(
   publish: typeof publishDEntryAccountOutput,
   input: DEntryAccountPublication,
   token: string,
   signal: AbortSignal,
   enqueue: () => void,
+  streamTerminal?: true,
 ) {
+  using budget = createDEntryAccountReadBudget(signal);
   for (;;) {
-    signal.throwIfAborted();
+    budget.remaining();
     let sent = false;
     try {
-      return await publish(input, token, signal, () => {
-        sent = true;
-        enqueue();
-      });
+      return await publish(
+        input,
+        token,
+        budget.signal,
+        () => {
+          sent = true;
+          enqueue();
+        },
+        undefined,
+        budget,
+        streamTerminal,
+      );
     } catch (error) {
-      if (sent || !(error instanceof DEntryAccountHostLeaseBusy)) throw error;
-      await delay(100, undefined, { signal, ref: false });
+      if (
+        sent ||
+        !(error instanceof DEntryAccountHostLeaseBusy) ||
+        !budget.canStart()
+      )
+        throw error;
+      await delay(100, undefined, { signal: budget.signal, ref: false }).catch(
+        (cause: unknown) => {
+          signal.throwIfAborted();
+          if (budget.signal.aborted) throw error;
+          throw cause;
+        },
+      );
     }
   }
 }
