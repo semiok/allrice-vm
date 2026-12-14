@@ -1319,43 +1319,15 @@ suite(
         // 1. O(1) SQL count invariance across 0 / 1 / 8 / 50 module bindings.
         let totalSql = 0;
         let packStateSql = 0;
-        const wrapSql = <T extends object>(target: T): T =>
-          new Proxy(target, {
-            apply(fn, thisArg, argArray) {
-              if (Array.isArray(argArray[0]) && 'raw' in argArray[0]) {
-                totalSql += 1;
-                const text = (argArray[0] as readonly string[]).join(' ');
-                if (text.includes('allrice_organization_industry_packs')) {
-                  packStateSql += 1;
-                }
-              }
-              return Reflect.apply(
-                fn as (...args: unknown[]) => unknown,
-                thisArg,
-                argArray,
-              );
-            },
-            get(obj, prop, receiver) {
-              if (prop === 'begin') {
-                return (...args: unknown[]) => {
-                  const cbIndex = typeof args[0] === 'function' ? 0 : 1;
-                  const cb = args[cbIndex] as (tx: object) => Promise<unknown>;
-                  const wrappedArgs = [...args];
-                  wrappedArgs[cbIndex] = (tx: object) => cb(wrapSql(tx));
-                  return (
-                    obj as unknown as {
-                      begin: (...a: unknown[]) => Promise<unknown>;
-                    }
-                  ).begin(...wrappedArgs);
-                };
-              }
-              const value = Reflect.get(obj, prop, receiver);
-              return typeof value === 'function' ? value.bind(obj) : value;
-            },
-          });
-
-        const countingDb = wrapSql(f.db);
-        client.db = countingDb;
+        // Snapshot readers inherit the driver options and use their own
+        // connections. Count the actual SQL on both readers at the driver.
+        readerDb.options.debug = (_connection, text) => {
+          totalSql += 1;
+          if (text.includes('allrice_organization_industry_packs'))
+            packStateSql += 1;
+        };
+        await readerDb`select 1`;
+        client.db = readerDb;
         const vm = { assertCurrentBinding: vi.fn(async () => {}) };
         const accountSource = nativeWebSkillSource(
           context,
