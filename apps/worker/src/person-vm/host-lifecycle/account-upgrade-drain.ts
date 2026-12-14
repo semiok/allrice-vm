@@ -208,6 +208,7 @@ export function withAccountUpgradeAuthority(
   transaction?: BusinessTransaction,
 ) {
   const check = async (tx: BusinessTransaction, active: AbortSignal) => {
+    if (!transaction) await tx`set local statement_timeout = '2000ms'`;
     await assertDEntryCutoverAdmission(tx, 'account', active);
     await requireCurrentPlatformAdmin(context, tx);
     // The first read may have waited on an otherwise unchanged login row.
@@ -247,6 +248,7 @@ export function stopAccountForUpgrade(input: {
     transaction?: BusinessTransaction,
   ) => {
     const check = async (tx: BusinessTransaction, checking: AbortSignal) => {
+      if (!transaction) await tx`set local statement_timeout = '2000ms'`;
       await assertDEntryCutoverAdmission(tx, 'account', checking);
       await input.authorize(checking, tx);
       checking.throwIfAborted();
