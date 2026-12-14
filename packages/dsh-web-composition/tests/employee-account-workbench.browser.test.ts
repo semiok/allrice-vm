@@ -10838,6 +10838,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           phase = 'explicit-new';
           await page.evaluate(recordGuidePaints);
+          const heldGuideRefresh = holdGuideDirectory(
+            employeeInstanceId,
+            'brand-installation',
+          );
           const guideReads: string[] = [];
           const recordNewGuideRead = (request: { url(): string }) => {
             const url = new URL(request.url());
@@ -10961,7 +10965,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
             await guide.locator('[data-guide-pages="2"]').waitFor();
-            expect(guideReads).toEqual([]);
+            // A grant invalidation can refresh the shelf while the new view
+            // mounts. The warm guide must render before that read resolves.
+            expect(guideReads.length).toBeLessThanOrEqual(1);
             expect(
               (await collectGuidePaints(page, created.nativeSessionId)).home,
             ).toEqual([doubleGuide]);
@@ -10995,6 +11001,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             releaseRecheck.resolve();
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
+            heldGuideRefresh.release();
             page.off('request', recordNewGuideRead);
             await page.unroute(selectUrl, holdCreation);
           }

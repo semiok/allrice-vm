@@ -1031,6 +1031,9 @@ async function assertTeamRestored(
       // A simultaneous menu open must join the same authorized roster read.
       await trigger.click();
       await menu.getByText('正在加载团队…', { exact: true }).waitFor();
+      await expect
+        .poll(() => menu.evaluate((node) => node === document.activeElement))
+        .toBe(true);
       // Async composer focus moving away from the trigger while the dialog is
       // open emits Base UI's non-guard focus-out; it must not dismiss the menu.
       await trigger.focus();
