@@ -17,7 +17,11 @@ import {
   watchPersonVmEntryAdmission,
 } from '../../database/src/d-entry-authority.ts';
 import { createPostgresPersonVmScheduledWakeStore } from '../../database/src/capabilities/person-vm-scheduled-wake.ts';
-import { PersonVmError, type PersonVmBinding } from './contract.ts';
+import {
+  PersonVmError,
+  PersonVmUpgradeBlocked,
+  type PersonVmBinding,
+} from './contract.ts';
 import { PersonVmService } from './person-vm.ts';
 import { createPostgresShortReadPool } from './postgres-short-read.ts';
 import { PostgresPersonVmStore, type PersonVmSqlFactory } from './store.ts';
@@ -1330,6 +1334,24 @@ suite(
             }
           },
           upgradeActivity: {
+            async observeJoinedPredecessor(scope, mount, owner) {
+              expect(fenced).toBe(true);
+              expect(scope.binding).toEqual(h.binding);
+              expect(mount).toBe('/synthetic/' + h.binding.vmId);
+              expect(typeof owner).toBe('string');
+              await scope.assertCurrent();
+              samples++;
+              if (mode === 'prior pending delivery')
+                throw new PersonVmUpgradeBlocked(
+                  'ACTIVITY_UNKNOWN',
+                  'PENDING_DELIVERY',
+                );
+              return {
+                sourceId: 'previous-generation',
+                revision:
+                  mode === 'prior census changed' ? String(samples) : '1',
+              };
+            },
             async observe(binding) {
               expect(fenced).toBe(!current);
               samples++;

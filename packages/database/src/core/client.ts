@@ -391,7 +391,7 @@ function getProcessDatabase() {
                 statementTimeoutMs: 1_500,
               });
               const close = () => sql.end({ timeout: 0 });
-              using abort = addAbortListener(
+              const abort = addAbortListener(
                 signal,
                 () => void close().catch(() => {}),
               );
@@ -401,6 +401,7 @@ function getProcessDatabase() {
                   return query(sql);
                 });
               } finally {
+                abort[Symbol.dispose]();
                 await close();
               }
             },
@@ -409,7 +410,7 @@ function getProcessDatabase() {
     const pools: ReaderPools = {
       shortRead: createShortReadPool(database, {
         startupFences: unfinishedGeneralStartups.filter((fence) =>
-          endpoints.has(fence),
+          endpoints.has(fence.endpoint),
         ),
         recoverBackend: custody?.recover,
       }),
@@ -468,8 +469,7 @@ export function databaseShortReadCapacity() {
 export async function initializeAccountPgReaders(signal: AbortSignal) {
   getProcessDatabase();
   const readers = shortReads;
-  if (readers?.custody)
-    await readers.custody.ready(signal, readers.pools.shortRead.project);
+  if (readers?.custody) await readers.custody.ready(signal);
 }
 
 async function requireAccountPgReader(
@@ -490,7 +490,7 @@ async function requireAccountPgReader(
         ? 'DATABASE_ADMISSION_BINDING_READER_CLOSED'
         : 'DATABASE_ACCOUNT_DEDICATED_READER_CLOSED',
     );
-  await current.custody.ready(signal, current.pools.shortRead.project);
+  await current.custody.ready(signal);
   return pool;
 }
 
@@ -760,7 +760,7 @@ async function closeDatabaseOwners() {
       if (kind === 'shortRead')
         unfinishedGeneralStartups = [
           ...unfinishedGeneralStartups.filter(
-            (fence) => !current.endpoints.has(fence),
+            (fence) => !current.endpoints.has(fence.endpoint),
           ),
           ...fences,
         ];

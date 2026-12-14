@@ -346,7 +346,10 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     signal: AbortSignal,
     assertCurrent: () => Promise<void>,
     dispatch?: PersonVmIdleStopDispatch,
-    options?: Readonly<{ verifyPredecessorNames: true }>,
+    options?: Readonly<{
+      verifyPredecessorNames: true;
+      attachedMount?: string;
+    }>,
   ): Promise<void>;
   assertStopped?(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
   releaseDiskHome?(
@@ -1316,22 +1319,20 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     paths: NativePaths,
     signal: AbortSignal,
   ) {
-    const output = await this.runWithPaths(
-      paths,
-      ['list', '--format', 'json'],
-      signal,
+    const inventory = this.parseInventory(
+      await this.runWithPaths(paths, ['list', '--format', 'json'], signal),
     );
     const name = this.name(binding, paths);
     const legacy = this.legacyName(binding);
     const alternate = name === legacy ? legacy + '-web' : legacy;
-    const other = this.lifecycleState(this.parseStatus(alternate, output));
+    const other = this.lifecycleState(inventory.get(alternate));
     if (
       other !== 'absent' &&
       !(paths.upgrade === 'complete' && other === 'stopped')
     )
       throw new PersonVmError('ACTIVITY_UNKNOWN');
     return {
-      selected: this.lifecycleState(this.parseStatus(name, output)),
+      selected: this.lifecycleState(inventory.get(name)),
       retainedLegacy: other === 'stopped' ? legacy : undefined,
     };
   }
@@ -1406,7 +1407,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       ['list', '--format', 'json'],
       signal,
     );
-    return this.parseStatus(name, output);
+    return this.parseInventory(output).get(name);
   }
   private async namedStatus(
     binding: PersonVmBinding,
@@ -1418,19 +1419,26 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       await this.rawStatus(binding, signal, paths, name),
     );
   }
-  private parseStatus(name: string, output: string) {
+  private parseInventory(output: string) {
     const rows: unknown = JSON.parse(output);
     if (!Array.isArray(rows)) throw new PersonVmError('PROVIDER_FAILED');
-    const matches = rows.filter(
-      (value: unknown) =>
-        value &&
-        typeof value === 'object' &&
-        'name' in value &&
-        value.name === name,
-    );
-    if (matches.length === 0) return undefined;
-    if (matches.length !== 1) throw new PersonVmError('PROVIDER_FAILED');
-    return (matches[0] as { status?: string }).status ?? 'Unknown';
+    const status = new Map<string, string>();
+    for (const row of rows as unknown[]) {
+      if (
+        !row ||
+        typeof row !== 'object' ||
+        !('name' in row) ||
+        typeof row.name !== 'string' ||
+        !row.name ||
+        status.has(row.name) ||
+        !('status' in row) ||
+        typeof row.status !== 'string' ||
+        !row.status
+      )
+        throw new PersonVmError('ACTIVITY_UNKNOWN');
+      status.set(row.name, row.status);
+    }
+    return status;
   }
   async status(binding: PersonVmBinding, signal: AbortSignal) {
     return this.lifecycleState(await this.rawStatus(binding, signal));
@@ -2301,27 +2309,36 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     assertCurrent: () => Promise<void>,
     dispatch?: PersonVmIdleStopDispatch,
-    options?: Readonly<{ verifyPredecessorNames: true }>,
+    options?: Readonly<{
+      verifyPredecessorNames: true;
+      attachedMount?: string;
+    }>,
   ) {
-    const paths = this.homes.get(binding.vmId);
-    if (options && !paths) throw new PersonVmError('PROVIDER_FAILED');
+    const paths =
+      options?.attachedMount === undefined
+        ? this.homes.get(binding.vmId)
+        : await this.readAttachedPaths(binding, options.attachedMount);
+    if (!paths) throw new PersonVmError('PROVIDER_FAILED');
+    const name = this.name(binding, paths);
+    const stopNamed = (target: string, active: AbortSignal) =>
+      this.runWithPaths(paths, ['stop', target], active);
     const prior = options
-      ? await this.predecessorStatuses(binding, paths!, signal)
+      ? await this.predecessorStatuses(binding, paths, signal)
       : undefined;
     const status =
-      prior?.selected ??
-      this.lifecycleState(await this.rawStatus(binding, signal));
+      prior?.selected ?? (await this.namedStatus(binding, name, signal, paths));
     if (status !== 'running') throw new PersonVmError('ACTIVITY_UNKNOWN');
     // Join the stopped legacy runtime before acquiring the authorization
     // transaction for dispatch to the live Web runtime.
     if (prior?.retainedLegacy) {
       await assertCurrent();
       signal.throwIfAborted();
-      await this.command(binding, ['stop', prior.retainedLegacy], signal);
+      await stopNamed(prior.retainedLegacy, signal);
       const state = await this.namedStatus(
         binding,
         prior.retainedLegacy,
         signal,
+        paths,
       );
       if (state !== 'stopped' && state !== 'absent')
         throw new PersonVmError('CLEANUP_INCOMPLETE');
@@ -2330,7 +2347,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal.throwIfAborted();
     let commandJoined = false;
     const stop = async (active: AbortSignal) => {
-      await this.command(binding, ['stop', this.name(binding)], active);
+      // The native runner starts synchronously. Dispatch authority can return
+      // the transaction as soon as this hands back the command's join promise.
+      await stopNamed(name, active);
       commandJoined = true;
     };
     if (dispatch) {
@@ -2343,7 +2362,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       }
       if (!commandJoined) throw new PersonVmError('ACTIVITY_UNKNOWN');
     } else await stop(signal);
-    if ((await this.rawStatus(binding, signal)) !== 'Stopped')
+    if ((await this.rawStatus(binding, signal, paths, name)) !== 'Stopped')
       throw new PersonVmError('CLEANUP_INCOMPLETE');
   }
   async assertStopped(binding: PersonVmBinding, signal: AbortSignal) {

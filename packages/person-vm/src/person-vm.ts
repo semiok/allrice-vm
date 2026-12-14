@@ -144,6 +144,7 @@ type PredecessorStop = Readonly<{
 type IdleStopGuard = Readonly<{
   auditAction?: 'stop.upgrade-dispatch';
   verifyPredecessorNames?: true;
+  predecessorMount?: string;
   dispatch?: PersonVmIdleStopDispatch;
   requestId: string;
   signal: AbortSignal;
@@ -153,6 +154,7 @@ type IdleStopGuard = Readonly<{
 type PrepareUpgradeWake = (
   request: Pick<PersonVmIdleStopRequest, 'binding' | 'assertStopCurrent'> & {
     requestId: string;
+    withLeaseTransaction?: VmLease['withTransaction'];
   },
   signal: AbortSignal,
 ) => Promise<{
@@ -333,7 +335,15 @@ export class PersonVmService
       upgradeActivity?: Pick<
         PersonVmNativeActivityPort,
         'observe' | 'assertSampleCurrent'
-      >;
+      > & {
+        /** Exact terminal Guest job evidence, obtained under the physical
+         * lease and the predecessor's gateway fence. */
+        observeJoinedPredecessor?(
+          scope: PersonVmStartingScope,
+          mount: string,
+          leaseOwner: string,
+        ): Promise<PersonVmActivityCursor>;
+      };
       settleSupersededBinding?: (
         binding: PersonVmBinding,
         signal: AbortSignal,
@@ -2640,6 +2650,7 @@ export class PersonVmService
       audit?: VmAudit;
       idle?: IdleStopGuard;
       nativeAlreadyJoined?: boolean;
+      confirmedPredecessorStopped?: true;
       requireNativeStopped?: boolean;
       predecessorStop?: PredecessorStop;
       /** This attempt never dispatched, and the prior epoch already released. */
@@ -2650,13 +2661,17 @@ export class PersonVmService
   ) {
     const { idle, onDetached } = completion ?? {};
     const predecessor = completion?.predecessorStop;
-    const predecessorCleanup = predecessor || idle?.verifyPredecessorNames;
+    const predecessorCleanup =
+      predecessor ||
+      idle?.verifyPredecessorNames ||
+      completion?.confirmedPredecessorStopped;
     const predecessorReceipt = predecessorCleanup ? row.egressReceipt : null;
     const retainedDeletion = reason === 'delete' && row.phase === 'deleted';
     const platformDetach = reason === 'delete' && onDetached !== undefined;
     let failed = false;
     let egressJoined = true;
-    let stopped: 'stopped' | 'absent' | undefined;
+    let stopped: 'stopped' | 'absent' | undefined =
+      completion?.confirmedPredecessorStopped ? 'stopped' : undefined;
     let canCarryWake = false;
     let failedCarryStop: ErrorOptions | undefined;
     const stopAndConfirm = async (signal: AbortSignal) => {
@@ -2682,7 +2697,7 @@ export class PersonVmService
         idle.signal,
         AbortSignal.timeout(this.options.cleanupTimeoutMs),
       ]);
-      await this.mounted(row, signal, lease);
+      if (!idle.predecessorMount) await this.mounted(row, signal, lease);
       if (!this.options.native.stopIdle)
         throw new PersonVmError('ACTIVITY_UNKNOWN');
       // A denied recheck must leave egress and the running VM intact. Keep
@@ -2719,7 +2734,10 @@ export class PersonVmService
                 // with the original plan and request.
                 if (!idle.auditAction) await recordJoin();
               })),
-          idle.verifyPredecessorNames && { verifyPredecessorNames: true },
+          idle.verifyPredecessorNames && {
+            verifyPredecessorNames: true,
+            attachedMount: idle.predecessorMount,
+          },
         );
         if (!dispatchApproved) throw new PersonVmError('ACTIVITY_UNKNOWN');
         // Record the provider's completed, joined stop before any egress or
@@ -3360,8 +3378,12 @@ export class PersonVmService
     };
     if (!recoverPredecessor) await assertNoPermits();
     signal.throwIfAborted();
+    const authorize = (active: AbortSignal) =>
+      assertAuthority && lease.withTransaction
+        ? lease.withTransaction((tx) => assertAuthority(active, tx))
+        : assertAuthority?.(active);
     const stop = async () => {
-      await assertAuthority?.(signal);
+      await authorize(signal);
       signal.throwIfAborted();
       await lease.guard();
       let mount = await this.options.disk.verifyAttachedMount?.(
@@ -3409,7 +3431,16 @@ export class PersonVmService
           throw unknownControl(error);
         });
       if (state === 'running' && !dispatchUpgradeStop) {
-        if (!recoverPredecessor || !prepareWake || !assertAuthority)
+        const inspect = this.options.upgradeActivity?.observeJoinedPredecessor;
+        const attachedMount = mount;
+        const owner = lease.ownerToken;
+        if (
+          !recoverPredecessor ||
+          !prepareWake ||
+          !assertAuthority ||
+          !inspect ||
+          !owner
+        )
           throw unknownControl();
         await assertNoPermits();
         const guard = await this.prepareUpgradeIdleStop(
@@ -3419,15 +3450,39 @@ export class PersonVmService
           signal,
           assertAuthority,
           prepareWake,
-          true,
+          (active) =>
+            inspect(
+              {
+                binding,
+                signal: active,
+                assertCurrent: async () => {
+                  active.throwIfAborted();
+                  await lease.guard();
+                  active.throwIfAborted();
+                },
+              },
+              attachedMount,
+              owner,
+            ).catch((error: unknown) => {
+              active.throwIfAborted();
+              if (error instanceof PersonVmUpgradeBlocked) throw error;
+              throw new PersonVmUpgradeBlocked(
+                error instanceof PersonVmError && error.code === 'VM_ACTIVE'
+                  ? 'VM_ACTIVE'
+                  : 'ACTIVITY_UNKNOWN',
+                error instanceof PersonVmError && error.code === 'VM_ACTIVE'
+                  ? 'PREDECESSOR_ACTIVE'
+                  : 'PREDECESSOR_ACTIVITY_UNCONFIRMED',
+                { cause: error },
+              );
+            }),
         );
-        const stopped = await this.commitStop(
-          requestId,
-          lease,
-          row,
-          guard,
-          'stop.upgrade',
-        );
+        // Keep the normal account dispatch/join/detach protocol. The exact
+        // predecessor names still qualify the physical stop underneath it.
+        const stopped = await this.commitStop(requestId, lease, row, {
+          ...guard,
+          predecessorMount: attachedMount,
+        });
         await this.options.observeOwnedStop?.(binding);
         return stopped;
       }
@@ -3445,7 +3500,7 @@ export class PersonVmService
       } else if (recoverPredecessor) await assertNoPermits();
       const assertCurrent = async (active: AbortSignal) => {
         await lease.guard();
-        await assertAuthority?.(active);
+        await authorize(active);
         active.throwIfAborted();
       };
       await assertCurrent(signal);
@@ -3547,30 +3602,48 @@ export class PersonVmService
     signal: AbortSignal,
     assertAuthority?: PersonVmPrewarmFence['assertAuthority'],
     prepareWake?: PrepareUpgradeWake,
-    predecessor = false,
+    observePredecessor?: (
+      signal: AbortSignal,
+    ) => Promise<PersonVmActivityCursor>,
   ): Promise<IdleStopGuard> {
     const activity = this.options.upgradeActivity;
     const assertSample = activity?.assertSampleCurrent;
     const unknown = () =>
       new PersonVmUpgradeBlocked(
         'ACTIVITY_UNKNOWN',
-        predecessor
+        observePredecessor
           ? 'PREDECESSOR_ACTIVITY_UNCONFIRMED'
           : 'CURRENT_ACTIVITY_UNCONFIRMED',
       );
-    if (!activity || !assertSample || !prepareWake) throw unknown();
+    if (!prepareWake || (!observePredecessor && (!activity || !assertSample)))
+      throw unknown();
     const assertStopCurrent = async (probe: AbortSignal) => {
       const active = AbortSignal.any([probe, signal]);
-      await assertAuthority?.(active);
+      if (assertAuthority && lease.withTransaction)
+        await lease.withTransaction((tx) => assertAuthority(active, tx));
+      else await assertAuthority?.(active);
       await lease.guard();
       active.throwIfAborted();
     };
-    const preparation = { binding, requestId, assertStopCurrent };
+    const preparation = {
+      binding,
+      requestId,
+      assertStopCurrent,
+      withLeaseTransaction: lease.withTransaction,
+    };
     const sample = async (
       active: AbortSignal,
       wake: Awaited<ReturnType<PrepareUpgradeWake>>,
     ) => {
-      const native = await activity
+      if (observePredecessor) {
+        if (wake.nextWakeAt !== null || wake.scheduleFingerprints.length)
+          throw new PersonVmUpgradeBlocked(
+            'ACTIVITY_UNKNOWN',
+            'PENDING_DELIVERY',
+          );
+        return observePredecessor(active);
+      }
+      const native = await activity!
         .observe(binding, active, 'inspection')
         .catch((error: unknown) => {
           if (
@@ -3607,25 +3680,19 @@ export class PersonVmService
           native.activity.pendingApprovals,
         ].some((value) => value !== 0)
       )
-        throw new PersonVmUpgradeBlocked(
-          'VM_ACTIVE',
-          predecessor ? 'PREDECESSOR_ACTIVE' : 'CURRENT_ACTIVE',
-        );
+        throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
       return native.coverage.cursor;
     };
     await assertStopCurrent(signal);
     const wake = await prepareWake(preparation, signal);
     // A fenced predecessor must have two matching samples. The final
     // cursor is checked again after the wake and dispatch authority gates.
-    const first = predecessor ? await sample(signal, wake) : undefined;
+    const first = observePredecessor ? await sample(signal, wake) : undefined;
     let cursor: PersonVmActivityCursor | undefined;
     const now = this.now;
     return {
       requestId,
-      ...(predecessor && {
-        verifyPredecessorNames: true,
-        auditAction: 'stop.upgrade-dispatch',
-      }),
+      ...(observePredecessor && { verifyPredecessorNames: true }),
       signal: lease.signal,
       async assertCurrent(probe) {
         const active = AbortSignal.any([probe, signal]);
@@ -3653,7 +3720,7 @@ export class PersonVmService
               'PENDING_DELIVERY',
             );
           if (!cursor) throw unknown();
-          assertSample(binding, cursor, fenced);
+          if (!observePredecessor) assertSample!(binding, cursor, fenced);
           wake.beforeStop?.();
           return stop(fenced);
         }),
@@ -4499,27 +4566,57 @@ export class PersonVmService
     )
       return;
     const binding = bindingOf(row);
+    const previous =
+      row.egressReceipt && this.needsUpgradeStop(row)
+        ? row.egressReceipt
+        : undefined;
     const finish = async () => {
-      await this.mounted(row, signal, lease);
       await lease.guard();
-      // This receipt already records a joined native stop. Revalidate the
-      // exact terminal instance without dispatching another stop.
-      if (!this.options.native.assertStopped)
-        throw new PersonVmError('ACTIVITY_UNKNOWN');
+      if (previous) {
+        const disk = { vmId: row.vmId, tier: row.diskTier };
+        let mount = await this.options.disk.verifyAttachedMount?.(disk, signal);
+        if (!mount) {
+          if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
+            throw new PersonVmError('PROVIDER_FAILED');
+          mount = await this.options.disk.attach(disk, signal);
+        }
+        // The durable join authorizes reading the old configuration and
+        // restoring its alias after a lost detach acknowledgement.
+        const state = await this.options.native.readAttachedStatus?.(
+          binding,
+          mount,
+          signal,
+          {
+            requireUnambiguousName: true,
+            restoreSocketAlias: true,
+          },
+        );
+        if (state !== 'stopped') throw new PersonVmError('ACTIVITY_UNKNOWN');
+      } else {
+        await this.mounted(row, signal, lease);
+        if (!this.options.native.assertStopped)
+          throw new PersonVmError('ACTIVITY_UNKNOWN');
+        await this.options.native.assertStopped(binding, signal);
+      }
+      await lease.guard();
       signal.throwIfAborted();
-      await this.options.native.assertStopped(binding, signal);
       const stoppedAudit: VmAudit | undefined = attempt.completed
         ? undefined
         : { requestId: attempt.requestId, action: 'stop', result: 'succeeded' };
       await this.cleanup(row, lease, 'takeover', true, {
         audit: stoppedAudit,
         nativeAlreadyJoined: true,
+        ...(previous && { confirmedPredecessorStopped: true }),
       });
     };
-    const fence = this.options.withPreviousGatewayFenced;
-    if (fence && row.egressReceipt && this.needsUpgradeStop(row)) {
-      const ports = this.receipt(binding, row.egressReceipt).gatewayPorts;
-      await fence(binding, ports, signal, finish);
+    if (previous) {
+      const receipt = this.previousGatewayReceipt(row, binding);
+      await this.options.withPreviousGatewayFenced!(
+        binding,
+        receipt.gatewayPorts,
+        signal,
+        finish,
+      );
     } else await finish();
   }
 
@@ -4535,7 +4632,7 @@ export class PersonVmService
 
   private async recoverIdleStop(
     binding: PersonVmBinding,
-    assertAuthority: (signal: AbortSignal) => Promise<void>,
+    assertAuthority: NonNullable<PersonVmPrewarmFence['assertAuthority']>,
     signal: AbortSignal,
   ) {
     const store = this.options.store;
@@ -4562,7 +4659,9 @@ export class PersonVmService
       const row = this.required(lease.row);
       if (!row.instanceId || !sameVmBinding(bindingOf(row), binding))
         throw new PersonVmError('LEASE_LOST');
-      await assertAuthority(current);
+      if (lease.withTransaction)
+        await lease.withTransaction((tx) => assertAuthority(current, tx));
+      else await assertAuthority(current);
       await lease.assertAdmissionOpen(true);
       await lease.guard();
       const latest = await lease.idleStopReceipt?.(binding);

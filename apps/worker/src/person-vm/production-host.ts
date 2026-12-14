@@ -2058,9 +2058,13 @@ export function createProductionPersonVmHost(input: {
           );
           const active = budget.signal;
           active.throwIfAborted();
-          const authorize = async (current: AbortSignal) => {
+          const authorize = async (
+            current: AbortSignal,
+            tx?: BusinessTransaction,
+          ) => {
             current.throwIfAborted();
-            if (accountWorkbench)
+            if (tx) await requireCurrentPlatformAdmin(context, tx, false);
+            else if (accountWorkbench)
               await withAccountUpgradeDatabase(
                 trustedDatabase,
                 current,
@@ -2159,12 +2163,13 @@ export function createProductionPersonVmHost(input: {
                     signal: deadline,
                     withBrowserFence: accountWorkbench.withUpgradeBrowserFence,
                     authorize,
-                    withDispatchAuthority: (checking, dispatch) =>
+                    withDispatchAuthority: (checking, dispatch, tx) =>
                       withAccountUpgradeAuthority(
                         trustedDatabase,
                         context,
                         checking,
                         dispatch,
+                        tx,
                       ),
                     assertNoCommittedWake,
                   });

@@ -55,6 +55,10 @@ export async function legacyReaderOwnerExited(
     return 'unknown';
   const workerEntry =
     /(?:^|\s)(?:\S+\/)?apps\/worker\/(?:dist\/index\.js|src\/index\.ts)(?:\s|$)/;
+  // The release loader supplies the same owner environment to Web. Only
+  // the exact managed Web entrypoint is disjoint from reader custody.
+  const webEntry =
+    /^(?:\S+\/)?node(?:js)?\s+\S*\/apps\/web\/server\.mjs(?:\s|$)/;
   const parents = new Map(rows.map(({ pid, parent }) => [pid, parent]));
   function currentWorkerTree(pid: number) {
     let current = pid;
@@ -69,6 +73,7 @@ export async function legacyReaderOwnerExited(
       row.pid !== self.pid &&
       row.uid === self.uid &&
       row.live &&
+      !webEntry.test(row.command) &&
       ((sameOwner(row.command) &&
         (workerEntry.test(row.command) || !currentWorkerTree(row.pid))) ||
         (!/\bALLRICE_ACCOUNT_PG_READER_OWNER=[0-9a-f-]{36}(?:\s|$)/i.test(
