@@ -701,9 +701,37 @@ const maximumOutputBytes = 48 * 1024;
 const maximumForegroundMs = 60_000;
 const shellWorkdirError = (InputError: typeof HarnessError) =>
   new InputError(
-    'workdir must be a relative path within the current employee workspace, for example ".". Omit it to use the current directory.',
+    'workdir must resolve within the current employee workspace, for example ".". Omit it to use the current directory.',
     'TOOL_INPUT_INVALID',
   );
+
+function normalizeShellWorkdir(
+  cwd: string,
+  input: unknown,
+  InputError: typeof HarnessError,
+) {
+  if (typeof input !== 'string' || input.includes('\0'))
+    throw shellWorkdirError(InputError);
+  const parts = input.split('/').filter((part) => part && part !== '.');
+  if (posix.isAbsolute(input)) {
+    const root = cwd.split('/').filter(Boolean);
+    if (!root.every((part, index) => parts[index] === part))
+      throw shellWorkdirError(InputError);
+    parts.splice(0, root.length);
+  }
+  const relative: string[] = [];
+  for (const part of parts) {
+    if (part === '..') {
+      if (!relative.length) throw shellWorkdirError(InputError);
+      relative.pop();
+    } else relative.push(part);
+  }
+  return relative.join('/') || '.';
+}
+
+function quoteShellPath(path: string) {
+  return "'" + path.replaceAll("'", "'\\''") + "'";
+}
 function assertShellTimeout(
   timeoutMs: unknown,
   InputError: typeof HarnessError,
@@ -769,14 +797,10 @@ export function createAccountShellExecutor(
         InputError,
       );
       const { cwd } = owner.binding;
-      const workdir = posix.resolve(cwd, request.workdir ?? cwd);
-      const relative = posix.relative(cwd, workdir);
-      if (
-        relative === '..' ||
-        relative.startsWith('../') ||
-        workdir.includes('\0')
-      )
-        throw shellWorkdirError(InputError);
+      const workdir = posix.resolve(
+        cwd,
+        normalizeShellWorkdir(cwd, request.workdir ?? cwd, InputError),
+      );
       const requestedOutput = request.stdoutMaxBytes ?? maximumOutputBytes;
       if (
         !Number.isSafeInteger(requestedOutput) ||
@@ -830,14 +854,13 @@ export function createAccountShellExecutor(
         : undefined;
       let execution;
       try {
-        // workdir is bound below the authorized employee root. Shell reads
-        // and directory changes still occur inside the A2 namespace.
+        // Resolve symlinks in the A2 namespace and run from that same open
+        // directory. Checking a path in a separate process would leave a race.
         const command =
           spec.workdir === cwd
             ? spec.command
-            : "cd -- '" +
-              spec.workdir.replaceAll("'", "'\\''") +
-              "' || exit $?\n" +
+            : `cd -P -- ${quoteShellPath(spec.workdir)} || exit $?\n` +
+              `case "$PWD" in ${quoteShellPath(cwd)}|${quoteShellPath(cwd)}/*) ;; *) printf '%s\\n' 'workdir is outside the employee workspace' >&2; exit 1;; esac\n` +
               spec.command;
         if (operationId) {
           let acknowledged = false;
@@ -2832,16 +2855,23 @@ export function installAccountEmployeeToolGuard(
             ].filter((field) => Object.hasOwn(args, field)),
             options.shellInputError,
           );
-          if (
-            'workdir' in args &&
-            (typeof args.workdir !== 'string' || posix.isAbsolute(args.workdir))
-          )
-            throw shellWorkdirError(options.shellInputError);
+          if ('workdir' in args)
+            normalizeShellWorkdir(
+              binding.cwd,
+              args.workdir,
+              options.shellInputError,
+            );
           if ('timeoutMs' in args)
             assertShellTimeout(args.timeoutMs, options.shellInputError);
         }
         return exec.name === 'skill' && options.skillLoads
-          ? options.skillLoads.execute(exec, previous, next)
+          ? options.skillLoads.execute(
+              exec,
+              previous,
+              binding,
+              committed?.id,
+              next,
+            )
           : next();
       };
       if (vocational || epoch) await assertCurrent(read);

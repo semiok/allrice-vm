@@ -2,13 +2,14 @@ import {
   EmployeeModuleScopeSchema,
   PersonalSkillDefinitionSchema,
   PersonalSkillPinSchema,
+  personalSkillLimits,
   RequestContextSchema,
   type PersonalSkillDefinition,
   type PersonalSkillPackage,
   type PersonalSkillPin,
   type RequestContext,
 } from '@allrice/contracts';
-import type { Sql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import type { z } from 'zod';
 import { DataAccessError } from '../data.ts';
 import {
@@ -131,6 +132,75 @@ function decodePackage(
   };
 }
 
+const catalogDefinition = PersonalSkillDefinitionSchema.omit({ content: true });
+
+/** Selection in the caller's already-authorized employee catalog snapshot.
+ * Only a named body read selects the immutable instructions. */
+export function readCurrentPersonalSkillCatalog(
+  tx: TransactionSql,
+  scope: {
+    organizationId: string;
+    workspaceId: string;
+    personId: string;
+    employeeInstanceId: string;
+  },
+  signal: AbortSignal,
+  name?: string,
+) {
+  return joined(signal, async (query) => {
+    const rows = await query(tx<
+      (PackageVersionRow & {
+        binding_id: string;
+        installation_id: string;
+        epoch: number;
+        version_id: string;
+      })[]
+    >`select b.id binding_id,b.installation_id,b.epoch,v.id version_id,v.version,
+        ${name === undefined ? tx`v.definition - 'content'` : tx`v.definition`} as definition,
+        v.definition_checksum,v.resource_manifest,v.package_checksum,v.source->>'kind' source_kind
+      from allrice_personal_skill_bindings b
+      join allrice_personal_skill_installations i on i.id=b.installation_id and i.state='installed'
+        and i.organization_id=b.organization_id and i.owner_id=b.owner_id
+      join allrice_personal_skill_versions v on v.id=i.current_version_id and v.installation_id=i.id
+        and v.organization_id=i.organization_id and v.owner_id=i.owner_id
+      where b.organization_id=${scope.organizationId} and b.workspace_id=${scope.workspaceId}
+        and b.owner_id=${scope.personId} and b.instance_id=${scope.employeeInstanceId} and b.enabled
+        ${name === undefined ? tx`` : tx`and i.name=${name}`}
+      order by b.id limit ${personalSkillLimits.enabledPerInstance + 1}`);
+    if (rows.length > personalSkillLimits.enabledPerInstance)
+      return unavailable();
+    return rows.map((row) => {
+      const pin = PersonalSkillPinSchema.parse({
+        organizationId: scope.organizationId,
+        ownerId: scope.personId,
+        instanceId: scope.employeeInstanceId,
+        installationId: row.installation_id,
+        versionId: row.version_id,
+        bindingId: row.binding_id,
+        bindingEpoch: row.epoch,
+        definitionChecksum: row.definition_checksum,
+        ...(row.package_checksum !== null && {
+          packageChecksum: row.package_checksum,
+        }),
+      });
+      const decoded = name === undefined ? undefined : decodePackage(pin, row);
+      return {
+        pin,
+        definition:
+          decoded?.definition ?? catalogDefinition.parse(row.definition),
+        manifest:
+          validPackage(
+            row.resource_manifest,
+            row.package_checksum,
+            row.definition_checksum,
+          ) ?? null,
+        employeeAuthored: row.source_kind === 'employee_authored',
+        content: decoded?.definition.content,
+      };
+    });
+  });
+}
+
 /** Concrete owner storage source, not a production identity/provider mount.
  * The host supplies current authority; parsing context/pins grants no rights.
  * Caller retains its SQL client. This factory opens no background resources. */
@@ -140,59 +210,6 @@ export function createPostgresPersonalSkillPackageSource(db: Sql, host: Host) {
   const requireCurrent = host.requireCurrent;
   const context = { ...originalContext, workspaceId: scope.workspaceId };
   return {
-    /** A scoped statement snapshot for callers that verify the catalog again
-     * before use. Bodies and their exact installation/binding pins are read
-     * together, without one round trip per binding. */
-    async observeCurrentPackages(
-      signal: AbortSignal,
-    ): Promise<PersonalSkillPackageRead[]> {
-      return joined(signal, async (query) => {
-        if (context.actor.type !== 'user')
-          throw new DataAccessError('authentication_required');
-        if (
-          originalContext.workspaceId !== null &&
-          originalContext.workspaceId.toLowerCase() !== scope.workspaceId
-        )
-          throw new DataAccessError('authorization_denied');
-        if (typeof requireCurrent !== 'function') return unavailable();
-        await requireCurrent(signal);
-        const rows = await query(db<
-          (PackageVersionRow & {
-            binding_id: string;
-            installation_id: string;
-            epoch: number;
-            version_id: string;
-          })[]
-        >`select b.id binding_id,b.installation_id,b.epoch,v.id version_id,v.version,
-            v.definition,v.definition_checksum,v.resource_manifest,v.package_checksum,v.source->>'kind' source_kind
-          from allrice_personal_skill_bindings b
-          join allrice_personal_skill_installations i on i.id=b.installation_id and i.state='installed'
-            and i.organization_id=b.organization_id and i.owner_id=b.owner_id
-          join allrice_personal_skill_versions v on v.id=i.current_version_id and v.installation_id=i.id
-            and v.organization_id=i.organization_id and v.owner_id=i.owner_id
-          where b.organization_id=${context.organizationId} and b.workspace_id=${context.workspaceId}
-            and b.owner_id=${context.actor.id} and b.instance_id=${scope.instanceId} and b.enabled
-          order by b.id`);
-        return rows.map((row) =>
-          decodePackage(
-            PersonalSkillPinSchema.parse({
-              organizationId: context.organizationId,
-              ownerId: context.actor.id,
-              instanceId: scope.instanceId,
-              installationId: row.installation_id,
-              versionId: row.version_id,
-              bindingId: row.binding_id,
-              bindingEpoch: row.epoch,
-              definitionChecksum: row.definition_checksum,
-              ...(row.package_checksum === null
-                ? {}
-                : { packageChecksum: row.package_checksum }),
-            }),
-            row,
-          ),
-        );
-      });
-    },
     /** First-statement selectors, not a transferable grant or a globally fresh
      * catalog. Exact reads still recheck authority and each binding. */
     async listPackagePins(signal: AbortSignal): Promise<PersonalSkillPin[]> {

@@ -52,6 +52,32 @@ import {
   type Selection,
 } from './vocational-skill-selection.ts';
 
+// Operation/renewal callers already hold a transaction when they reach the
+// policy. Load the immutable release descriptors before any of them can run.
+// A broken release catalog leaves vocational operations unavailable.
+const sealedToolSources = await readOfficialSkillSources(
+  undefined,
+  vocationalManagedTools,
+).catch(() => undefined);
+
+export function readActiveOfficialToolSkills(
+  context: ContentIdentity & Pick<RequestContext, 'requestId'>,
+  instanceId: string,
+  signal: AbortSignal,
+  tx: ContentTx,
+  target?: { name?: string; identityVerified: true },
+) {
+  if (!sealedToolSources) throw new DataAccessError('authorization_denied');
+  return readActiveOfficialSkillState(
+    context,
+    instanceId,
+    signal,
+    tx,
+    sealedToolSources,
+    target,
+  );
+}
+
 function project(
   source: OfficialSkillSource,
   state: Selection,
@@ -188,7 +214,9 @@ export async function prepareActiveOfficialSkillRead(
   signal: AbortSignal,
   registeredTools?: ReadonlySet<string>,
 ) {
-  const sources = await readOfficialSkillSources(signal, registeredTools);
+  const sources =
+    (registeredTools === vocationalManagedTools && sealedToolSources) ||
+    (await readOfficialSkillSources(signal, registeredTools));
   return (
     context: ContentIdentity & Pick<RequestContext, 'requestId'>,
     instanceId: string,
@@ -203,12 +231,14 @@ async function readActiveOfficialSkillState(
   signal: AbortSignal,
   tx: ContentTx | undefined,
   sources: Awaited<ReturnType<typeof readOfficialSkillSources>>,
+  target?: { name?: string; identityVerified: true },
 ) {
   const { skills, read } = sources;
   signal.throwIfAborted();
   const select = async (transaction: ContentTx) => {
     if ((await readDEntryCutoverState(transaction)) !== 'new-open') return null;
-    await getEmployeeInstance(context, instanceId, transaction);
+    if (!target?.identityVerified)
+      await getEmployeeInstance(context, instanceId, transaction);
     const states = await readSelections(transaction, context);
     const occupied = await invocableSkillNames(
       transaction,
@@ -232,6 +262,7 @@ async function readActiveOfficialSkillState(
     // Whole-account installation changes and this employee's toggles fence
     // old body locators independently of writes to a sibling employee.
     skills: skills.flatMap((source) => {
+      if (target?.name && source.name !== target.name) return [];
       const state = current(source, states);
       if (occupied.has(source.name) || !active(source, state, instanceId))
         return [];
@@ -301,12 +332,11 @@ async function cancelRemovedOfficialOperations(
       let candidates = active.get(key);
       if (!candidates) {
         try {
-          ({ skills: candidates } = await readActiveOfficialSkills(
+          ({ skills: candidates } = await readActiveOfficialToolSkills(
             { ...context, workspaceId },
             instanceId,
             AbortSignal.timeout(3_000),
             tx,
-            vocationalManagedTools,
           ));
         } catch (error) {
           if (!(
@@ -351,6 +381,12 @@ export async function manageOfficialVocationalSkill(
   const source = skills.find(({ id }) => id === args.installationId);
   if (!source || source.tier === 'builtin')
     throw new PersonalSkillError('unavailable');
+  // A replay still returns its original receipt. A new install/enable
+  // requires bytes verified outside the employee-content transaction.
+  const verification =
+    args.operation === 'install' || args.operation === 'enable'
+      ? await Promise.allSettled([verifyOfficialSkillPackage(source, read)])
+      : [];
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     await assertDEntryCutoverAdmission(tx, 'account');
     const personId = owner(context);
@@ -393,8 +429,7 @@ export async function manageOfficialVocationalSkill(
       if (personal.some(({ name }) => name === source.name))
         throw new PersonalSkillError('name_conflict');
     }
-    if (args.operation === 'install' || args.operation === 'enable')
-      await verifyOfficialSkillPackage(source, read);
+    if (verification[0]?.status === 'rejected') throw verification[0].reason;
     const revision = previous.revision + 1;
     const next = {
       revision,

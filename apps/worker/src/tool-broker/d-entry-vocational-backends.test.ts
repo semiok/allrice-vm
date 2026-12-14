@@ -59,7 +59,14 @@ it('classifies skill resource errors before reading any bytes and retains the ch
     ],
   };
   mocks.withDEntryDataAction.mockImplementation((_tx, _input, _tool, execute) =>
-    execute({}, { skills: [{ source }], readSkillAsset }),
+    execute(
+      {},
+      {
+        skills: [{ source, revision: 'current' }],
+        readSkillAsset,
+        officeInstructions: true,
+      },
+    ),
   );
   const read = async (skill: string, path: string) => {
     const input = {
@@ -86,10 +93,12 @@ it('classifies skill resource errors before reading any bytes and retains the ch
   await expect(read('unavailable', 'small.txt')).rejects.toMatchObject({
     code: 'TOOL_SKILL_NOT_AVAILABLE',
     skill: undefined,
+    message: expect.stringContaining('office，正文附有 references/docx.md'),
   });
   await expect(read(source.name, 'missing.txt')).rejects.toMatchObject({
     code: 'TOOL_SKILL_RESOURCE_NOT_FOUND',
     skill: source.name,
+    message: expect.stringContaining('small.txt'),
   });
   await expect(read(source.name, 'large.txt')).rejects.toMatchObject({
     code: 'TOOL_SKILL_RESOURCE_TOO_LARGE',

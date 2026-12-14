@@ -196,8 +196,6 @@ function trimCatalog(
 ) {
   const { message, source, pins, revisions } = catalog;
   const keep = pins.map((pin) => pin === null || allowed.has(pin));
-  if (keep.every(Boolean)) return message;
-  if (!keep.some(Boolean)) return;
   const body = message.content[0];
   if (message.content.length !== 1 || body?.type !== 'text') return;
   // The native renderer uses one escaped line per normalized source entry.
@@ -214,6 +212,8 @@ function trimCatalog(
     )
   )
     return;
+  if (keep.every(Boolean)) return message;
+  if (!keep.some(Boolean)) return;
   const content = [
     {
       ...body,

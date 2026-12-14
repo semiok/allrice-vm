@@ -1,5 +1,4 @@
 import {
-  vocationalManagedTools,
   type DEntryAccountHostKey,
   type RequestContext,
   type RuntimeActionBinding,
@@ -19,7 +18,7 @@ import {
   withDEntryBusinessAuthority,
   type DEntryBusinessScope,
 } from './d-entry-business-authority.ts';
-import { readActiveOfficialSkills } from './employees/vocational-skill-state.ts';
+import { readActiveOfficialToolSkills } from './employees/vocational-skill-state.ts';
 import {
   runtimePolicyDigest,
   RuntimePolicyError,
@@ -36,8 +35,11 @@ export type CurrentNativeToolCall<
   scope: DEntryBusinessScope;
   context: RequestContext;
   expiresAt: Date;
-  skills: Awaited<ReturnType<typeof readActiveOfficialSkills>>['skills'];
-  readSkillAsset: Awaited<ReturnType<typeof readActiveOfficialSkills>>['read'];
+  skills: Awaited<ReturnType<typeof readActiveOfficialToolSkills>>['skills'];
+  readSkillAsset: Awaited<
+    ReturnType<typeof readActiveOfficialToolSkills>
+  >['read'];
+  officeInstructions: boolean;
   signal: AbortSignal;
 };
 
@@ -278,12 +280,11 @@ async function withDEntryNativeToolCallAuthority<
       if (!exact) throw denied();
       await transaction`select pg_advisory_xact_lock_shared(hashtextextended(${'employee-content:' + session.organizationId}, 0))`;
       if (!vocationalToolFeatureEnabled(proof.tool)) throw denied();
-      const { skills, read } = await readActiveOfficialSkills(
+      const { skills, read } = await readActiveOfficialToolSkills(
         context,
         session.employeeInstanceId,
         active,
         transaction,
-        vocationalManagedTools,
       );
       const pinned = skills.filter(
         ({ source: skill, revision }) =>
@@ -304,6 +305,12 @@ async function withDEntryNativeToolCallAuthority<
         expiresAt,
         skills: pinned,
         readSkillAsset: read,
+        officeInstructions:
+          proof.tool === 'workspace.skill.read' &&
+          skills.some(
+            ({ source }) =>
+              source.name === 'office' && source.tier === 'builtin',
+          ),
         signal: active,
       });
       const [valid] = await transaction`select 1

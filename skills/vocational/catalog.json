@@ -24,8 +24,8 @@
       "tier": "builtin",
       "version": "1.7.9",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:0534fef5a087b519831f6bd416f190785fcb14eb5475553f9b7054a0b75ab6bf",
-      "contentChecksum": "sha256:964d2eb38c47ef1142b5d6cf331f5aed78c4dded7375774dd887a6273b675579",
+      "sourceChecksum": "sha256:ca8c55c84c90f8a7c638d499427939b147baf530c37da4d6679fb0a65060cc49",
+      "contentChecksum": "sha256:f44c20404a14b5083c9bd6fdcff03b8142c4fdf52c55b7f22248bef8ad959076",
       "resources": [
         {
           "path": "references/LICENSE.dsh",
@@ -34,8 +34,8 @@
         },
         {
           "path": "references/docx.md",
-          "bytes": 6185,
-          "checksum": "sha256:b639a10f34f3bd1621fd46a87da4fce3c28cd7c179c66d293a981c884cf5cdb9"
+          "bytes": 6422,
+          "checksum": "sha256:34ac647d259857e69e188be3166e1f0531fb9f28f821db82e49d5ca46955ff1c"
         },
         {
           "path": "references/pptx.md",

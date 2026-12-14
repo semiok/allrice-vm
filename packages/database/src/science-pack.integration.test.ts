@@ -22,6 +22,7 @@ import {
   ensureBootstrapPortalPrincipal,
 } from './identity.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { readEmployeeMaterialsSciencePackState } from './science-citation-gate.ts';
 import {
   SciencePackError,
   listAdminOrganizationIndustryPacks,
@@ -909,6 +910,93 @@ suite('4.2.5 science industry pack PostgreSQL integration (0281)', () => {
 
     expect(results[1]!.restoreAllSql).toBe(results[8]!.restoreAllSql);
     expect(results[8]!.restoreAllSql).toBe(results[50]!.restoreAllSql);
+  });
+
+  it('orders an inherited skill disclosure before the first opt-out or organization disable', async () => {
+    const { db } = fixture;
+    const tenant = await createPrincipal('Skill reader tenant', 'member');
+    const { organizationId, workspaceId, user } = tenant;
+    const scope = { organizationId, workspaceId, ownerId: user.id };
+    const [optOut, orgDisable] = await seedActiveEmployees(
+      scope,
+      2,
+      'SkillReader',
+    );
+    const setOrg = (enabled: boolean, expectedRevision: number) =>
+      setOrganizationIndustryPack(
+        platformAdmin.context,
+        organizationId,
+        {
+          packId: MATERIALS_SCIENCE_PACK_ID,
+          enabled,
+          memoryTierMiB: 4096,
+          expectedRevision,
+          reason: 'Verify the order of skill disclosure and withdrawal',
+        },
+        undefined,
+        db,
+      );
+    await setOrg(true, 0);
+    const disclosure = vi.fn();
+    for (const [employeeInstanceId, withdraw] of [
+      [
+        optOut!,
+        () =>
+          setMeIndustryPackEmployees(
+            tenant.context,
+            MATERIALS_SCIENCE_PACK_ID,
+            {
+              workspaceId,
+              employeeIds: [optOut!],
+              enabled: false,
+            },
+            db,
+          ),
+      ],
+      [orgDisable!, () => setOrg(false, 1)],
+    ] as const) {
+      const current = { ...scope, employeeInstanceId };
+      let release!: () => void;
+      let ready!: (pid: number) => void;
+      const hold = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const locked = new Promise<number>((resolve) => {
+        ready = resolve;
+      });
+      const reader = db.begin(async (tx) => {
+        expect(
+          await readEmployeeMaterialsSciencePackState(current, tx, 'nowait'),
+        ).toMatchObject({ enabled: true });
+        const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() pid`;
+        ready(row!.pid);
+        await hold;
+        disclosure();
+      });
+      const pid = await Promise.race([locked, reader.then(() => -1)]);
+      const writer = withdraw();
+      void writer.catch(() => {});
+      try {
+        await vi.waitFor(
+          async () => {
+            const [row] = await db`select 1 from pg_stat_activity
+            where ${pid}=any(pg_blocking_pids(pid))`;
+            expect(row).toBeDefined();
+          },
+          { timeout: 400, interval: 5 },
+        );
+      } finally {
+        release();
+        await Promise.all([reader, writer]);
+      }
+      // A second synchronous disclosure would use the same admission test.
+      const revoked = await db.begin((tx) =>
+        readEmployeeMaterialsSciencePackState(current, tx, 'nowait'),
+      );
+      if (revoked.enabled) disclosure();
+      expect(revoked).toEqual({ enabled: false });
+    }
+    expect(disclosure).toHaveBeenCalledTimes(2);
   });
 
   it('serializes opposite-order batches, first-time opt-out races, and admin disable vs member opt-out deterministically with pg_blocking_pids (D4)', async () => {

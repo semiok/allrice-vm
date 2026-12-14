@@ -30,16 +30,19 @@ export type DEntryDataTool =
   | 'market.history';
 
 /** A data-only effect belongs to the authenticated native call and its
- * canonical argument bytes. The scoped Run lock is also the event/CAS fence. */
+ * canonical argument bytes. Writers also hold the Run event/CAS fence. */
 export async function withDEntryDataAction<T>(
   tx: TransactionSql,
   input: DEntryDataAction,
   tool: DEntryDataTool,
   execute: (
     task: ReturnType<typeof RuntimeTaskRefSchema.parse>,
-    source: Pick<CurrentNativeToolCall, 'skills' | 'readSkillAsset'>,
+    source: Pick<
+      CurrentNativeToolCall,
+      'skills' | 'readSkillAsset' | 'officeInstructions'
+    >,
   ) => Promise<T>,
-  waitForRun = false,
+  runLock: boolean | 'read' = false,
 ) {
   const { runId, claim, signal } = input;
   const { organizationId, workspaceId, personId, threadId } = claim.session;
@@ -51,6 +54,7 @@ export async function withDEntryDataAction<T>(
     claim.argumentsDigest !== runtimePolicyDigest(input.arguments)
   )
     throw denied();
+  if (runLock === 'read') await tx`set local lock_timeout = '500ms'`;
   const authorize = await lockDEntryToolHost(tx, claim);
   const [run] = await tx<{ execution_spec: unknown }[]>`
     select execution_spec from allrice_runs where id=${runId}
@@ -58,7 +62,7 @@ export async function withDEntryDataAction<T>(
       and owner_id=${personId} and state='running' and visibility='private'
       and execution_spec->>'generation'='4.0'
       and ${claim.expiresAt}::timestamptz>clock_timestamp()
-    for no key update ${waitForRun ? tx`` : tx`nowait`}`;
+    ${runLock === 'read' ? tx`for share` : tx`for no key update ${runLock ? tx`` : tx`nowait`}`}`;
   if (!run) throw denied();
   const task = RuntimeTaskRefSchema.parse({
     scope: { organizationId, workspaceId, projectId: null },
@@ -74,8 +78,17 @@ export async function withDEntryDataAction<T>(
   return authorize(
     task,
     input.requestId,
-    async ({ signal: authority, skills, readSkillAsset }) => {
-      const result = await execute(task, { skills, readSkillAsset });
+    async ({
+      signal: authority,
+      skills,
+      readSkillAsset,
+      officeInstructions,
+    }) => {
+      const result = await execute(task, {
+        skills,
+        readSkillAsset,
+        officeInstructions,
+      });
       authority.throwIfAborted();
       signal.throwIfAborted();
       return result;

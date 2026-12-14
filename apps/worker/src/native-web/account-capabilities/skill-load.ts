@@ -1,4 +1,5 @@
 import type {} from '@allrice/d-entry-principal/host';
+import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -7,6 +8,7 @@ import type { renderSkillContent } from '@deepseek-ai/dsh-skill';
 import type {
   ToolDispatchExecution,
   ToolExecution,
+  ToolExecutionFailure,
   ToolExecutionResult,
   ToolExecutionSuccess,
 } from '@deepseek-ai/dsh-tools';
@@ -38,14 +40,45 @@ type TurnContext = {
     { name: string; proof?: Omit<CommittedLoad, 'messageId'> }
   >;
   committed: Map<string, CommittedLoad>;
+  attempts: Map<
+    string,
+    {
+      settled: Promise<void>;
+      failed: Map<string | symbol, ToolExecutionFailure>;
+      revision?: string;
+    }
+  >;
 };
 type SkillLookup = { cwd: string; signal: AbortSignal; scope: Agent };
 const newTurnContext = (): TurnContext => ({
   pending: new Map(),
   committed: new Map(),
+  attempts: new Map(),
 });
 const repeatMessage =
   '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。';
+const stoppedMessage =
+  '同一技能已连续两次加载失败，本轮已停止。请核对当前技能目录后再继续。';
+
+function loadFailure(
+  message: string,
+  code: 'SKILL_ALREADY_LOADED' | 'SKILL_LOAD_LIMIT',
+): ToolExecutionResult {
+  return {
+    isError: true,
+    error: {
+      message,
+      info: {
+        name:
+          code === 'SKILL_ALREADY_LOADED'
+            ? 'SkillAlreadyLoaded'
+            : 'SkillLoadError',
+        code,
+      },
+    },
+    content: [{ type: 'text', text: message }],
+  };
+}
 
 /** The native result proves a successful load. The final model projection
  * proves that its content was still supplied in this turn. */
@@ -120,18 +153,18 @@ export function installSkillLoadGuard(
       const current = turns.get(session);
       if (event.type === 'turn/end') {
         turns.delete(session);
-      } else if (
-        event.type === 'turn/start' ||
-        (current &&
-          (event.type === 'compaction/start' ||
-            event.type === 'compaction/end' ||
-            event.type === 'compaction/prune' ||
-            (event.type === 'user/message' &&
-              ['user', 'user-question-reply'].includes(
-                event.data.source.kind,
-              ))))
-      ) {
+      } else if (event.type === 'turn/start') {
         turns.set(session, newTurnContext());
+      } else if (
+        current &&
+        (event.type === 'compaction/start' ||
+          event.type === 'compaction/end' ||
+          event.type === 'compaction/prune' ||
+          (event.type === 'user/message' &&
+            ['user', 'user-question-reply'].includes(event.data.source.kind)))
+      ) {
+        current.pending.clear();
+        current.committed.clear();
       } else if (current && event.type === 'tool/result') {
         const { message } = event.data;
         const pending = current.pending.get(message.toolCallId);
@@ -310,7 +343,7 @@ export function installSkillLoadGuard(
           ? await readAdmittedInputs?.()
           : undefined;
       const live =
-        needsProof && agent && !admittedInputs?.independentOfHuman
+        needsProof && agent
           ? await principal?.readCurrent(agent, signal)
           : undefined;
       // The Owner proves the current native input. The Host reauthorizes its
@@ -343,9 +376,8 @@ export function installSkillLoadGuard(
               skillHistorySource(entry.name, entry.revision, 'user'),
             )),
       );
-      // Catalog notifications invalidate a local snapshot, including on
-      // unrelated employee changes. The Host authorizes actual provider
-      // writes against the scoped fence, under the same transaction.
+      // The Host pins the recipient's observed catalog through the first
+      // provider write and protected response delivery.
       live?.changed.throwIfAborted();
       return {
         request: projection.request,
@@ -359,14 +391,14 @@ export function installSkillLoadGuard(
     async execute(
       exec: ToolDispatchExecution,
       invocation: AbortSignal,
+      binding: DEntryEmployeeSessionBinding,
+      assistantId: string | undefined,
       next: () => Promise<ToolExecutionResult>,
     ): Promise<ToolExecutionResult> {
       const { agent, arguments: args, signal } = exec;
       const request = requests.get(invocation);
       if (
         !agent ||
-        exec.parent ||
-        request?.sessionId !== agent.id ||
         !args ||
         typeof args !== 'object' ||
         !('name' in args) ||
@@ -374,105 +406,157 @@ export function installSkillLoadGuard(
       )
         return next();
       const { name } = args;
-      let current = turns.get(agent.session);
-      if (!current) {
-        if (agent.status !== 'running') return next();
-        current = newTurnContext();
-        turns.set(agent.session, current);
-      }
-      const skills = ctx.get('skills');
-      const workingDirectory = ctx.get('workingDirectory');
-      if (!skills || !workingDirectory) return next();
+      const current = turns.get(agent.session);
+      if (!current) return next();
       const sameContext = () => turns.get(agent.session) === current;
-      const original = current.committed.get(name);
-      const visible =
-        original &&
-        request.messages.find(
-          (message) =>
-            message.role === 'tool' && message.id === original.messageId,
-        );
-      let lookup: SkillLookup | undefined;
-      if (original && visible && digest(visible.content) === original.content) {
-        lookup = {
-          cwd: await workingDirectory.ensure(agent, signal),
-          signal,
-          scope: agent,
-        };
-        const winner = (await skills.list(lookup)).find(
-          (candidate) => candidate.name === name,
-        );
-        const revision =
-          winner?.invocation.modelInvocable &&
-          (original.managed
-            ? isPrincipalSkill(winner) &&
-              ctx.get('allricePrincipal')?.skills.observedModelRevision(name)
-            : !isPrincipalSkill(winner) && (await localRevision(name, lookup)));
+      const key = JSON.stringify([
+        binding.organizationId,
+        binding.personId,
+        binding.employeeInstanceId,
+        agent.id,
+        name.trim().toLowerCase(),
+      ]);
+      const lane = current.attempts.get(key) ?? {
+        settled: Promise.resolve(),
+        failed: new Map<string | symbol, ToolExecutionFailure>(),
+        revision: undefined,
+      };
+      current.attempts.set(key, lane);
+      const previous = lane.settled;
+      let release!: () => void;
+      lane.settled = new Promise<void>((done) => {
+        release = done;
+      });
+      try {
+        await previous;
         signal.throwIfAborted();
-        if (sameContext() && revision === original.revision)
-          return {
-            isError: true,
-            error: {
-              message: repeatMessage,
-              info: {
-                name: 'SkillAlreadyLoaded',
-                code: 'SKILL_ALREADY_LOADED',
-              },
-            },
-            content: [{ type: 'text', text: repeatMessage }],
-          };
-        current.committed.delete(name);
+        if (!sameContext()) return next();
+        if (lane.failed.size >= 2)
+          return loadFailure(stoppedMessage, 'SKILL_LOAD_LIMIT');
+        const call = assistantId
+          ? JSON.stringify([assistantId, exec.callId])
+          : exec.token;
+        const replay = lane.failed.get(call);
+        return replay ?? (await executeCurrent(agent, current, call));
+      } finally {
+        release();
       }
-      const result = await next();
-      if (result.isError || !sameContext()) return result;
-      const value = result.value;
-      if (!value || typeof value !== 'object' || Array.isArray(value))
-        return result;
-      if (isPrincipalSkill(value)) {
-        // The final result listener pairs the principal provider's receipt
-        // with this call. The guard needs no second body read.
-        current.pending.set(exec.callId, { name });
-      } else {
-        lookup ??= {
-          cwd: await workingDirectory.ensure(agent, signal),
-          signal,
-          scope: agent,
-        };
-        const revision = await localRevision(name, lookup, result.content);
-        if (revision && sameContext())
-          current.pending.set(exec.callId, {
-            name,
-            proof: {
-              revision,
-              managed: false,
-              content: digest(result.content),
-            },
-          });
-      }
-      return result;
 
-      async function localRevision(
-        name: string,
-        lookup: SkillLookup,
-        content?: ContentBlock[],
-      ) {
-        try {
-          const definition = await skills!.get(name, lookup);
-          if (
-            !definition?.invocation.modelInvocable ||
-            isPrincipalSkill(definition)
-          )
-            return;
-          if (
-            content &&
-            digest(content) !==
-              digest([{ type: 'text', text: render(definition) }])
-          )
-            return;
-          return digest(definition);
-        } catch {
+      async function executeCurrent(
+        agent: Agent,
+        current: TurnContext,
+        call: string | symbol,
+      ): Promise<ToolExecutionResult> {
+        const skills = ctx.get('skills');
+        const workingDirectory = ctx.get('workingDirectory');
+        const original =
+          request?.sessionId === agent.id && !exec.parent
+            ? current.committed.get(name)
+            : undefined;
+        const visible =
+          original &&
+          request?.messages.find(
+            (message) =>
+              message.role === 'tool' && message.id === original.messageId,
+          );
+        let lookup: SkillLookup | undefined;
+        if (
+          skills &&
+          workingDirectory &&
+          original &&
+          visible &&
+          digest(visible.content) === original.content
+        ) {
+          lookup = {
+            cwd: await workingDirectory.ensure(agent, signal),
+            signal,
+            scope: agent,
+          };
+          const catalog = await skills.snapshot(lookup);
+          const winner = catalog.complete
+            ? catalog.skills.find((candidate) => candidate.name === name)
+            : undefined;
+          const revision =
+            winner?.invocation.modelInvocable &&
+            (original.managed
+              ? isPrincipalSkill(winner) &&
+                ctx.get('allricePrincipal')?.skills.observedModelRevision(name)
+              : !isPrincipalSkill(winner) &&
+                (await localRevision(name, lookup)));
           signal.throwIfAborted();
-          // Native provider metadata can be opaque. Leave the tool usable.
-          return;
+          if (sameContext() && revision === original.revision)
+            return loadFailure(repeatMessage, 'SKILL_ALREADY_LOADED');
+          current.committed.delete(name);
+        }
+        const result = await next();
+        if (!sameContext() || signal.aborted) return result;
+        if (result.isError) {
+          const revision = ctx
+            .get('allricePrincipal')
+            ?.skills.observedSkillAvailability(name);
+          if (revision !== undefined) {
+            if (lane.revision !== undefined && lane.revision !== revision)
+              lane.failed.clear();
+            lane.revision = revision;
+          }
+          lane.failed.set(call, result);
+          if (lane.failed.size < 2) return result;
+          agent.cancel(
+            { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
+            { keepInbox: true },
+          );
+          return loadFailure(stoppedMessage, 'SKILL_LOAD_LIMIT');
+        }
+        const value = result.value;
+        if (!value || typeof value !== 'object' || Array.isArray(value))
+          return result;
+        if (isPrincipalSkill(value)) {
+          // The final result listener pairs the principal provider's receipt
+          // with this call. The guard needs no second body read.
+          current.pending.set(exec.callId, { name });
+        } else if (skills && workingDirectory) {
+          lookup ??= {
+            cwd: await workingDirectory.ensure(agent, signal),
+            signal,
+            scope: agent,
+          };
+          const revision = await localRevision(name, lookup, result.content);
+          if (revision && sameContext())
+            current.pending.set(exec.callId, {
+              name,
+              proof: {
+                revision,
+                managed: false,
+                content: digest(result.content),
+              },
+            });
+        }
+        return result;
+
+        async function localRevision(
+          name: string,
+          lookup: SkillLookup,
+          content?: ContentBlock[],
+        ) {
+          try {
+            const definition = await skills!.get(name, lookup);
+            if (
+              !definition?.invocation.modelInvocable ||
+              isPrincipalSkill(definition)
+            )
+              return;
+            if (
+              content &&
+              digest(content) !==
+                digest([{ type: 'text', text: render(definition) }])
+            )
+              return;
+            return digest(definition);
+          } catch {
+            signal.throwIfAborted();
+            // Native provider metadata can be opaque. Leave the tool usable.
+            return;
+          }
         }
       }
     },

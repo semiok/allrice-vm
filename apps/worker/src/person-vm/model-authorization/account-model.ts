@@ -98,7 +98,10 @@ import {
   teamReturnPreferenceMatches,
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
-import { matchesSkillDispatchFence } from '../../native-web/skill-dispatch-fence.js';
+import {
+  matchesSkillDispatchFence,
+  SkillAuthorityError,
+} from '../../native-web/skill-dispatch-fence.js';
 import {
   sameManagedRecipient,
   type ManagedStreamSelection,
@@ -1342,7 +1345,7 @@ export function createProductionAccountModel(
         assertSourcesCurrent?.();
       };
     }
-    async function withTeamReturnDelivery(
+    async function withProtectedDelivery(
       signal: AbortSignal,
       write: (active: AbortSignal) => Promise<void>,
       allowSucceededTerminal = false,
@@ -1361,66 +1364,71 @@ export function createProductionAccountModel(
           if (written) return denied();
           const warm = retrying;
           retrying = true;
-          await withTeamFirstWrite(
-            signal,
-            async () => {
-              const disconnected = new AbortController();
-              const pinned = firstWrite.getStore()?.signal;
-              using activeLink = createLinkedAbortSignal(
-                pinned
-                  ? [signal, disconnected.signal, pinned]
-                  : [signal, disconnected.signal],
-              );
-              const active = activeLink.signal;
-              let locked: Promise<void> | undefined;
-              try {
-                await getDatabase().begin((tx) => (locked = authorize(tx)));
-              } catch (error) {
-                disconnected.abort(error);
-                if (written) canceled.abort(error);
-                await Promise.allSettled([locked]);
-                throw error;
-              }
+          const queueResponse = async () => {
+            const disconnected = new AbortController();
+            const pinned = firstWrite.getStore()?.signal;
+            using activeLink = createLinkedAbortSignal([
+              signal,
+              disconnected.signal,
+              guest.revoked,
+              ...(pinned ? [pinned] : []),
+            ]);
+            const active = activeLink.signal;
+            let locked: Promise<void> | undefined;
+            try {
+              await getDatabase().begin((tx) => (locked = authorize(tx)));
+            } catch (error) {
+              disconnected.abort(error);
+              if (written) canceled.abort(error);
+              await Promise.allSettled([locked]);
+              throw error;
+            }
 
-              async function authorize(tx: BusinessTransaction) {
-                await boundBusinessFirstWrite(tx);
-                if (
-                  !(await readPersonVmWakeRoster(
-                    tx,
-                    binding,
-                    [identity],
-                    'dispatch',
-                  ))
-                )
-                  return denied();
-                const assertCurrent = await lockAdmission(
-                  active,
+            async function authorize(tx: BusinessTransaction) {
+              await boundBusinessFirstWrite(tx);
+              if (
+                !(await readPersonVmWakeRoster(
                   tx,
-                  undefined,
-                  allowSucceeded,
-                  'delivery',
-                );
-                const [running] = await tx`select id from allrice_runs
+                  binding,
+                  [identity],
+                  'dispatch',
+                ))
+              )
+                return denied();
+              // Team returns keep their existing Guest preference and
+              // attribution proofs. Ordinary skill delivery only needs
+              // the current Task and skill rows on this transaction.
+              const assertCurrent = teamReturnTask
+                ? await lockAdmission(
+                    active,
+                    tx,
+                    undefined,
+                    allowSucceeded,
+                    'delivery',
+                  )
+                : (await lockTaskAdmission(active, tx), undefined);
+              const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
               and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
               and ${allowSucceeded ? tx`state in ('running', 'succeeded')` : tx`state='running'`} for share`;
-                if (!running) return denied();
-                const deadline = await readDEntryLoginDispatchDeadline(
-                  tx,
-                  context,
-                );
-                await assertSkillContext(active, tx, 'delivery');
-                active.throwIfAborted();
-                assertCurrent?.();
-                if (performance.now() >= deadline) return denied();
-                // The gateway calls response.write synchronously. Join any
-                // downstream drain after releasing the disclosure row locks.
-                written = write(responseSignal);
-                void written.catch(() => {});
-              }
-            },
-            warm,
-          );
+              if (!running) return denied();
+              const deadline = await readDEntryLoginDispatchDeadline(
+                tx,
+                context,
+              );
+              await assertSkillContext(active, tx);
+              active.throwIfAborted();
+              assertCurrent?.();
+              if (performance.now() >= deadline) return denied();
+              // The gateway calls response.write synchronously. Join any
+              // downstream drain after releasing the disclosure row locks.
+              written = write(responseSignal);
+              void written.catch(() => {});
+            }
+          };
+          if (teamReturnTask)
+            await withTeamFirstWrite(signal, queueResponse, warm);
+          else await queueResponse();
         });
       } catch (error) {
         canceled.abort(error);
@@ -1579,19 +1587,26 @@ export function createProductionAccountModel(
     async function assertSkillContext(
       signal: AbortSignal,
       tx: BusinessTransaction,
-      phase: 'first-write' | 'delivery',
     ) {
-      if (
-        wanted.skillHistoryFence &&
-        !(await matchesSkillDispatchFence(
-          session,
-          wanted.skillHistoryFence,
-          signal,
-          tx,
-          phase,
-        ))
-      )
-        return denied();
+      if (!wanted.skillHistoryFence) return;
+      try {
+        if (
+          !(await matchesSkillDispatchFence(
+            session,
+            wanted.skillHistoryFence,
+            signal,
+            tx,
+          ))
+        )
+          return denied();
+      } catch (error) {
+        if (
+          error instanceof SkillAuthorityError &&
+          error.reason === 'lock_busy'
+        )
+          throw new AccountAuthorityLeaseBusy();
+        throw error;
+      }
     }
     async function lockPluginModelDispatch(
       signal: AbortSignal,
@@ -1612,7 +1627,7 @@ export function createProductionAccountModel(
         await assertFirstWriteRecipient(signal, tx);
       // The Guest's catalog result is only a proposal. Compare it while
       // holding the relevant SQL locks through the existing socket gate.
-      if (phase === 'first-write') await assertSkillContext(signal, tx, phase);
+      if (phase === 'first-write') await assertSkillContext(signal, tx);
       if (!pinned) return assertCurrent;
       return () => {
         pinned.signal.throwIfAborted();
@@ -1950,9 +1965,10 @@ export function createProductionAccountModel(
         wanted.skillHistoryFence
           ? lockPluginModelDispatch
           : undefined,
-      withTeamReturnDelivery: teamReturnTask
-        ? withTeamReturnDelivery
-        : undefined,
+      withTeamReturnDelivery:
+        teamReturnTask || wanted.skillHistoryFence
+          ? withProtectedDelivery
+          : undefined,
       withPreparedScheduleWrite: messages
         ? async (signal: AbortSignal, write: () => Promise<void>) => {
             const ids = new Set(

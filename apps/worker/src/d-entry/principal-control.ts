@@ -1,7 +1,8 @@
 import { addAbortListener } from 'node:events';
 import { dEntryStartupTiming } from './startup-timing.js';
 import { sameDEntryIdentity } from '@allrice/contracts';
-import { createLinkedAbortSignal } from '@allrice/person-vm';
+import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
+import { DataAccessError } from '@allrice/database';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PromptContentPart } from '@deepseek-ai/dsh-api-session-controller/types';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
@@ -32,6 +33,8 @@ import {
   type PrincipalSkillRead,
   type PrincipalSkillResult,
 } from '@allrice/d-entry-principal/types';
+import { SkillAuthorityError } from '../native-web/skill-dispatch-fence.js';
+import { accountAuthorityTemporarilyUnavailable } from '../person-vm/model-authorization/authority-read.js';
 
 type StreamFrame =
   | DEntryScopedStreamFrame
@@ -180,6 +183,17 @@ function boundedSkillResult(
     content: part,
     ...(end < content.length && { next: end }),
   };
+}
+
+function skillReadFailure(error: unknown) {
+  if (error instanceof SkillAuthorityError) return error.reason;
+  if (accountAuthorityTemporarilyUnavailable(error)) return 'lock_busy';
+  if (
+    error instanceof DataAccessError ||
+    (error instanceof PersonVmError && error.code === 'AUTHORIZATION_DENIED')
+  )
+    return 'scope_lost';
+  return 'read_failed';
 }
 
 export type PrincipalInvocationObservation = Readonly<{
@@ -755,16 +769,11 @@ export function createDEntryPrincipalControl(
                           const watch = await watchSkills(skillSource);
                           if (read.kind === 'list' && read.page)
                             catalog ??= '[]';
-                          // A same-VM notification need not change this page's
-                          // catalog. Give the picker one fresh cut before rc.2
-                          // caches an empty result for this connection.
                           const attempts =
                             read.kind === 'list' && read.page ? 2 : 1;
-                          for (
-                            let attempt = 0;
-                            attempt < attempts && !feedLost;
-                            attempt++
-                          ) {
+                          for (let attempt = 0; attempt < attempts; attempt++) {
+                            if (feedLost)
+                              throw new SkillAuthorityError('feed_lost');
                             const generation = skillGeneration;
                             const readResult = await skillSource.read(
                               read,
@@ -772,15 +781,30 @@ export function createDEntryPrincipalControl(
                             );
                             // This listener cut joins commits during the SQL
                             // reads, before a catalog or body can escape.
-                            await watch.throughCommit(active);
-                            if (!feedLost && generation === skillGeneration) {
-                              result = boundedSkillResult(read, readResult);
-                              break;
+                            try {
+                              await watch.throughCommit(active);
+                            } catch {
+                              active.throwIfAborted();
+                              throw new SkillAuthorityError('feed_lost');
                             }
+                            if (feedLost)
+                              throw new SkillAuthorityError('feed_lost');
+                            if (generation !== skillGeneration) {
+                              if (attempt + 1 < attempts) continue;
+                              throw new SkillAuthorityError('catalog_changed');
+                            }
+                            result = readResult;
+                            break;
                           }
                         }
-                      } catch {
-                        // Only the fixed unavailable result crosses the owner wire.
+                      } catch (error) {
+                        if (!active.aborted)
+                          console.warn('[d-entry skill read] unavailable', {
+                            reason: feedLost
+                              ? 'feed_lost'
+                              : skillReadFailure(error),
+                            kind: read.kind,
+                          });
                       }
                       if (!active.aborted) {
                         if (
@@ -789,7 +813,27 @@ export function createDEntryPrincipalControl(
                           result.kind === 'catalog'
                         )
                           catalog = pageCatalog(result);
-                        handle.send({ type: 'skill-result', id, result });
+                        let part = boundedSkillResult(read, result);
+                        handle.send({ type: 'skill-result', id, result: part });
+                        // A body without an offset is a single authorized
+                        // read. Queue all bounded frames at the same commit
+                        // cut, before returning control to the event loop.
+                        if (read.kind === 'body' && read.offset === undefined) {
+                          while (
+                            part.kind === 'body' &&
+                            part.next !== undefined
+                          ) {
+                            part = boundedSkillResult(
+                              { ...read, offset: part.next },
+                              result,
+                            );
+                            handle.send({
+                              type: 'skill-result',
+                              id,
+                              result: part,
+                            });
+                          }
+                        }
                       }
                     })
                     .finally(() => {

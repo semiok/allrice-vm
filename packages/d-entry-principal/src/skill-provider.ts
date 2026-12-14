@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import {
@@ -47,6 +48,8 @@ export class PrincipalSkillClient {
     active.throwIfAborted();
     const id = randomUUID();
     return new Promise<PrincipalSkillResult>((resolve, reject) => {
+      const parts: string[] = [];
+      let length = 0;
       const finish = () => {
         this.reads.delete(id);
         active.removeEventListener('abort', cancel);
@@ -58,6 +61,24 @@ export class PrincipalSkillClient {
         reject(active.reason);
       };
       this.reads.set(id, (result) => {
+        if (
+          command.kind === 'body' &&
+          command.offset === undefined &&
+          result.kind === 'body'
+        ) {
+          length += result.content.length;
+          if (
+            !result.content.length ||
+            length > PRINCIPAL_SKILL_BODY_MAX_LENGTH ||
+            (result.next !== undefined && result.next !== length)
+          ) {
+            result = { kind: 'unavailable' };
+          } else {
+            parts.push(result.content);
+            if (result.next !== undefined && !active.aborted) return;
+            result = { kind: 'body', content: parts.join('') };
+          }
+        }
         finish();
         if (active.aborted) reject(active.reason);
         else resolve(result);
@@ -73,20 +94,9 @@ export class PrincipalSkillClient {
   }
 
   async readBody(name: string, revision: string, signal: AbortSignal) {
-    const parts: string[] = [];
-    let offset = 0;
-    for (;;) {
-      const part = await this.read(
-        { kind: 'body', name, revision, offset },
-        signal,
-      );
-      if (part.kind !== 'body' || !part.content.length) return;
-      parts.push(part.content);
-      offset += part.content.length;
-      if (offset > PRINCIPAL_SKILL_BODY_MAX_LENGTH) return;
-      if (part.next === undefined) return parts.join('');
-      if (part.next !== offset) return;
-    }
+    const changed = this.revisionSignal();
+    const result = await this.read({ kind: 'body', name, revision }, signal);
+    if (!changed.aborted && result.kind === 'body') return result.content;
   }
 
   receive(
@@ -116,6 +126,11 @@ const opaque = {
 };
 
 type LoadedSkill = { revision: string; content: string };
+type CatalogProof = {
+  entries: readonly PrincipalSkillSummary[];
+  changed: AbortSignal;
+  fence: string;
+};
 
 function sourceScope(message: {
   source: { kind: string };
@@ -202,6 +217,7 @@ export function installPrincipalSkillProvider(
         scope: Scope;
         signal: AbortSignal;
         page: boolean;
+        agent?: Agent;
         loads: Map<string, LoadedSkill>;
         firstCatalogChange?: AbortSignal;
         catalog?: {
@@ -212,7 +228,10 @@ export function installPrincipalSkillProvider(
       }
     | undefined
   >();
-  const turns = new WeakMap<Agent, { turn: number; scope?: Scope }>();
+  const turns = new WeakMap<
+    Agent,
+    { turn: number; scope?: Scope; catalog?: CatalogProof }
+  >();
   const completedLoads = new WeakMap<
     ToolExecution,
     LoadedSkill & { name: string }
@@ -249,7 +268,7 @@ export function installPrincipalSkillProvider(
       invalidate();
       const accepted = bound(scope);
       return await current.run(
-        accepted && { scope: accepted, signal, page, loads },
+        accepted && { scope: accepted, signal, page, agent, loads },
         next,
       );
     } finally {
@@ -280,10 +299,21 @@ export function installPrincipalSkillProvider(
           async list({ cwd, signal }) {
             const claim = current.getStore();
             const changed = claim?.scope.skills.revisionSignal();
-            const result = await read({ kind: 'list' }, signal);
+            const result = await read({ kind: 'list', history: true }, signal);
             if (claim && changed && result?.kind === 'catalog') {
               claim.firstCatalogChange ??= changed;
               claim.catalog = { entries: result.entries, changed, cwd };
+              const turn = claim.agent && turns.get(claim.agent);
+              if (
+                turn?.scope === claim.scope &&
+                !changed.aborted &&
+                result.fence
+              )
+                turn.catalog = {
+                  entries: result.entries,
+                  changed,
+                  fence: result.fence,
+                };
             }
             // The native model catalog updates only for a complete observation.
             // A successful Worker reply is complete within this discovery turn.
@@ -369,7 +399,19 @@ export function installPrincipalSkillProvider(
           const authorized = inputs.map((message) => {
             const scopeId = sourceScope(message);
             const scope = scopeId ? bound(scopes.get(scopeId)) : undefined;
-            if (scope) return scope;
+            const rootId =
+              scope?.issue.access === 'execute'
+                ? scope.issue.root.nativeSessionId
+                : undefined;
+            const rootAgent = rootId && target.agents.get(rootId as SessionId);
+            // A principal carried by a native input is usable by its exact
+            // recipient or a DSH-owned child of that recipient. A delegated
+            // employee has a separate root and must present its own input.
+            if (
+              rootId === agent.id ||
+              (rootAgent && target.agents.isOwnedBy(agent.id, rootAgent))
+            )
+              return scope;
             const source = message.source;
             const principal =
               'principal' in source ? source.principal : undefined;
@@ -570,6 +612,15 @@ export function installPrincipalSkillProvider(
           )?.revision
         : undefined;
     },
+    observedSkillAvailability(name: string) {
+      const catalog = current.getStore()?.catalog;
+      if (!catalog || catalog.changed.aborted) return;
+      return (
+        catalog.entries.find(
+          (skill) => skill.name === name && skill.modelInvocable,
+        )?.revision ?? 'missing'
+      );
+    },
     async readCurrent(agent: Agent, signal: AbortSignal) {
       const claim = turns.get(agent);
       if (!claim) return;
@@ -577,6 +628,8 @@ export function installPrincipalSkillProvider(
       for (let attempt = 0; attempt < 2; attempt++) {
         const scope = bound(claim.scope);
         if (!scope || turns.get(agent) !== claim) throw unavailable();
+        if (claim.catalog && !claim.catalog.changed.aborted)
+          return claim.catalog;
         const changed = scope.skills.revisionSignal();
         const result = await scope.skills.read(
           { kind: 'list', history: true },
@@ -588,8 +641,14 @@ export function installPrincipalSkillProvider(
           !changed.aborted &&
           bound(scope) &&
           turns.get(agent) === claim
-        )
-          return { entries: result.entries, changed, fence: result.fence };
+        ) {
+          claim.catalog = {
+            entries: result.entries,
+            changed,
+            fence: result.fence,
+          };
+          return claim.catalog;
+        }
         if (attempt === 0) await delay(75, undefined, { signal });
       }
       throw unavailable();

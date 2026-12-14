@@ -207,7 +207,9 @@ export async function prepareDEntryVocationalBackend(
     const tool = claim.tool;
     const args = z.record(z.string(), z.unknown()).parse(input.arguments);
     const authorize = () =>
-      db.begin((tx) => withDEntryDataAction(tx, input, tool, async () => {}));
+      db.begin((tx) =>
+        withDEntryDataAction(tx, input, tool, async () => {}, 'read'),
+      );
     const record = (
       outcome: 'succeeded' | 'failed' | 'canceled',
       itemCount?: number,
@@ -275,8 +277,12 @@ export async function prepareDEntryVocationalBackend(
     const args = dEntryDocumentReadArguments.parse(input.arguments);
     const authorize = () =>
       db.begin((tx) =>
-        withDEntryDataAction(tx, input, 'workspace.document.read', () =>
-          readDEntryRunInputFile(tx, input.runId, claim, args),
+        withDEntryDataAction(
+          tx,
+          input,
+          'workspace.document.read',
+          () => readDEntryRunInputFile(tx, input.runId, claim, args),
+          'read',
         ),
       );
     return async () => {
@@ -315,27 +321,43 @@ export async function prepareDEntryVocationalBackend(
   }
   if (claim.tool === 'workspace.skill.read') {
     const args = dEntrySkillReadArguments.parse(input.arguments);
-    return () =>
+    const authorize = () =>
       db.begin((tx) =>
         withDEntryDataAction(
           tx,
           input,
           'workspace.skill.read',
-          async (_task, { skills, readSkillAsset }) => {
+          async (_task, { skills, readSkillAsset, officeInstructions }) => {
+            const office = officeInstructions
+              ? ' Word 指南请用原生 skill 加载 office，正文附有 references/docx.md。'
+              : '';
             const skill = skills.find(
               ({ source }) => source.name === args.skill,
             );
-            if (!skill)
+            if (!skill) {
+              const allowed = skills.map(
+                ({ source }) =>
+                  source.name +
+                  ': ' +
+                  source.resources.map(({ path }) => path).join(', '),
+              );
               throw new DEntryVocationalInputError(
-                '当前无法读取该技能，请使用当前对话中已授权的技能名称。',
+                '当前无法读取该技能。可用的技能 ID 与资源路径：' +
+                  allowed.join('；') +
+                  office,
                 'TOOL_SKILL_NOT_AVAILABLE',
               );
+            }
             const resource = skill.source.resources.find(
               ({ path }) => path === args.path,
             );
             if (!resource)
               throw new DEntryVocationalInputError(
-                '此相对路径不存在于已授权的技能中，请使用技能说明中的资源路径。',
+                '技能 ' +
+                  skill.source.name +
+                  ' 的可用资源路径：' +
+                  skill.source.resources.map(({ path }) => path).join(', ') +
+                  office,
                 'TOOL_SKILL_RESOURCE_NOT_FOUND',
                 skill.source.name,
               );
@@ -345,20 +367,36 @@ export async function prepareDEntryVocationalBackend(
                 'TOOL_SKILL_RESOURCE_TOO_LARGE',
                 skill.source.name,
               );
-            const bytes = await readOfficialResource(
-              skill.source,
-              resource,
-              readSkillAsset,
-            );
-            return {
-              skill: args.skill,
-              path: args.path,
-              checksum: resource.checksum,
-              content: new TextDecoder('utf8', { fatal: true }).decode(bytes),
-            };
+            return { skill, resource, readSkillAsset };
           },
+          'read',
         ),
       );
+    return async () => {
+      const { skill, resource, readSkillAsset } = await authorize();
+      const bytes = await readOfficialResource(
+        skill.source,
+        resource,
+        readSkillAsset,
+      );
+      signal.throwIfAborted();
+      const current = await authorize();
+      if (
+        current.skill.revision !== skill.revision ||
+        current.resource.checksum !== resource.checksum
+      )
+        throw new HandlerError(
+          'TOOL_SOURCE_CHANGED',
+          '技能资源版本已变更',
+          false,
+        );
+      return {
+        skill: args.skill,
+        path: args.path,
+        checksum: resource.checksum,
+        content: new TextDecoder('utf8', { fatal: true }).decode(bytes),
+      };
+    };
   }
   if (claim.tool === 'workspace.export.create')
     return async () => {

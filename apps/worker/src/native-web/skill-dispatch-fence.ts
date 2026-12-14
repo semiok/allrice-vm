@@ -1,6 +1,7 @@
 import {
   DataAccessError,
   getDatabase,
+  readEmployeeMaterialsSciencePackState,
   skillBytesChecksum,
 } from '@allrice/database';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
@@ -12,6 +13,19 @@ type EmployeeScope = {
   employeeInstanceId: string;
 };
 
+export class SkillAuthorityError extends Error {
+  constructor(
+    readonly reason:
+      | 'lock_busy'
+      | 'catalog_changed'
+      | 'feed_lost'
+      | 'scope_lost'
+      | 'revision_changed',
+  ) {
+    super('Principal skill authority unavailable');
+  }
+}
+
 /** Bind a verified catalog to the scoped database facts it observed. The
  * installed repository sources are already pinned by the Host release. The
  * first-write caller locks the mutable facts until it queues the request. */
@@ -20,6 +34,7 @@ export async function readSkillDispatchFence(
   signal: AbortSignal,
   sql: ReturnType<typeof getDatabase> | BusinessTransaction = getDatabase(),
   lock?: { materialPack?: true },
+  loginId?: string,
 ) {
   const { organizationId, workspaceId, personId, employeeInstanceId } = scope;
   signal.throwIfAborted();
@@ -28,19 +43,18 @@ export async function readSkillDispatchFence(
     // First write already holds admission locks, so never wait for this gate.
     const [gate] = await sql<{ acquired: boolean }[]>`
       select pg_try_advisory_xact_lock_shared(hashtextextended(${`employee-content:${organizationId}`},0)) acquired`;
-    if (!gate?.acquired) throw new DataAccessError('authorization_denied');
+    if (!gate?.acquired) throw new SkillAuthorityError('lock_busy');
     if (lock.materialPack) {
-      // The first opt-out can insert a previously absent employee row. Pin
-      // its parent before the next READ COMMITTED statement takes a snapshot.
-      const [pack] = await sql`
-        select p.pack_id from allrice_organization_industry_packs p
-        where p.organization_id=${organizationId} and p.pack_id='allrice.materials-science'
-          and current_setting('transaction_isolation')='read committed'
-        for no key update of p nowait`;
-      if (!pack) throw new DataAccessError('authorization_denied');
+      const pack = await readEmployeeMaterialsSciencePackState(
+        { ...scope, ownerId: personId },
+        sql,
+        'nowait',
+        signal,
+      );
+      if (!pack.enabled) throw new SkillAuthorityError('revision_changed');
     }
   }
-  const query = sql<{ facts: unknown }[]>`
+  const query = sql<{ facts: unknown; login_current: boolean }[]>`
     with settings as materialized (
       select s.scope_type as kind,s.xmin::text revision,s.value
       from allrice_settings s
@@ -67,7 +81,7 @@ export async function readSkillDispatchFence(
       select b.module_id,b.xmin::text revision from allrice_employee_module_bindings b
       where b.organization_id=${organizationId} and b.workspace_id=${workspaceId} and b.owner_id=${personId}
         and b.instance_id=${employeeInstanceId} and b.module_id='allrice.materials-science'
-      ${lock ? sql`for share of b nowait` : sql``}
+      ${lock && !lock.materialPack ? sql`for share of b nowait` : sql``}
     ), personal as materialized (
       select b.id,b.xmin::text binding_revision,i.xmin::text installation_revision,v.xmin::text version_revision
       from allrice_personal_skill_bindings b
@@ -98,7 +112,16 @@ export async function readSkillDispatchFence(
       (select jsonb_agg(modules order by module_id) from modules),
       (select jsonb_agg(personal order by id) from personal),
       (select jsonb_agg(platform order by id,source_id) from platform)
-    ) facts`;
+    ) facts,
+    ${
+      loginId
+        ? sql`exists (
+        select 1 from allrice_sessions
+        where id=${loginId} and user_id=${personId} and revoked_at is null
+          and expires_at>clock_timestamp()
+      )`
+        : sql`true`
+    } login_current`;
   const cancel = () => query.cancel();
   signal.addEventListener('abort', cancel, { once: true });
   try {
@@ -106,6 +129,7 @@ export async function readSkillDispatchFence(
     const [row] = await query;
     signal.throwIfAborted();
     if (!row) throw new DataAccessError('authorization_denied');
+    if (!row.login_current) throw new SkillAuthorityError('scope_lost');
     return skillBytesChecksum(
       JSON.stringify([
         organizationId,
@@ -125,18 +149,22 @@ export async function matchesSkillDispatchFence(
   expected: string,
   signal: AbortSignal,
   tx: BusinessTransaction,
-  phase: 'first-write' | 'delivery' = 'first-write',
 ) {
   const materialPack = expected.endsWith(':pack');
-  const actual = await readSkillDispatchFence(
-    scope,
-    signal,
-    tx,
-    phase === 'delivery'
-      ? undefined
-      : materialPack
-        ? { materialPack: true }
-        : {},
-  );
-  return expected === (materialPack ? `${actual}:pack` : actual);
+  try {
+    const actual = await readSkillDispatchFence(
+      scope,
+      signal,
+      tx,
+      materialPack ? { materialPack: true } : {},
+    );
+    return expected === (materialPack ? `${actual}:pack` : actual);
+  } catch (error) {
+    if (
+      error instanceof SkillAuthorityError &&
+      error.reason === 'revision_changed'
+    )
+      return false;
+    throw error;
+  }
 }

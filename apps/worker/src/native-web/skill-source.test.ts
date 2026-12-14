@@ -3,40 +3,50 @@ import type { RequestContext } from '@allrice/contracts';
 import type * as DatabaseModule from '@allrice/database';
 import type { DEntryScopeIssue } from '@allrice/d-entry-principal/types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type * as SkillFence from './skill-dispatch-fence.js';
 
 const mocks = vi.hoisted(() => ({
   packState: { enabled: false } as { enabled: boolean },
   packStateError: undefined as Error | undefined,
   packStateSpy: vi.fn(),
   readActiveOfficialSkills:
-    vi.fn<typeof DatabaseModule.readActiveOfficialSkills>(),
+    vi.fn<typeof DatabaseModule.readActiveOfficialToolSkills>(),
   readOfficialSkillBody: vi.fn<typeof DatabaseModule.readOfficialSkillBody>(),
-  requireCurrentWorkspaceWriteAuthority: vi.fn(async () => {}),
   requireDEntryNativeIdentity: vi.fn(),
   subscribeDEntrySkillChanges: vi.fn(),
-  observePersonalPackages: vi.fn(async () => [] as unknown[]),
+  observePersonalPackages: vi.fn<(...args: unknown[]) => Promise<unknown[]>>(
+    async () => [],
+  ),
   platformRows: [] as unknown[],
+  readFence: vi.fn(async () => 'fence'),
+}));
+
+vi.mock('./skill-dispatch-fence.js', async (original) => ({
+  ...(await original<typeof SkillFence>()),
+  readSkillDispatchFence: mocks.readFence,
 }));
 
 vi.mock('@allrice/database', async (original) => {
   const actual = await original<typeof DatabaseModule>();
-  const fakeSql = Object.assign(() => {
-    const promise = Promise.resolve(mocks.platformRows) as Promise<
-      unknown[]
-    > & { cancel: () => void };
-    promise.cancel = () => {};
-    return promise;
-  }, {});
+  const fakeSql = Object.assign(
+    () => {
+      const promise = Promise.resolve(mocks.platformRows) as Promise<
+        unknown[]
+      > & { cancel: () => void };
+      promise.cancel = () => {};
+      return promise;
+    },
+    {
+      begin: async (_isolation: string, read: (tx: unknown) => unknown) =>
+        read(fakeSql),
+    },
+  );
   return {
     ...actual,
     getDatabase: () => fakeSql,
-    createPostgresPersonalSkillPackageSource: () => ({
-      observeCurrentPackages: mocks.observePersonalPackages,
-    }),
-    readActiveOfficialSkills: mocks.readActiveOfficialSkills,
+    readCurrentPersonalSkillCatalog: mocks.observePersonalPackages,
+    readActiveOfficialToolSkills: mocks.readActiveOfficialSkills,
     readOfficialSkillBody: mocks.readOfficialSkillBody,
-    requireCurrentWorkspaceWriteAuthority:
-      mocks.requireCurrentWorkspaceWriteAuthority,
     requireDEntryNativeIdentity: mocks.requireDEntryNativeIdentity,
     subscribeDEntrySkillChanges: mocks.subscribeDEntrySkillChanges,
     readEmployeeMaterialsSciencePackState: vi.fn(async (...args: unknown[]) => {
@@ -106,7 +116,8 @@ beforeEach(() => {
   });
   mocks.readOfficialSkillBody.mockReset();
   mocks.observePersonalPackages.mockReset().mockResolvedValue([]);
-  mocks.requireDEntryNativeIdentity.mockResolvedValue(identity);
+  mocks.requireDEntryNativeIdentity.mockReset().mockResolvedValue(identity);
+  mocks.readFence.mockReset().mockResolvedValue('fence');
   vm.assertCurrentBinding.mockReset().mockResolvedValue(undefined);
 });
 
@@ -134,6 +145,10 @@ it('serves the bundled web-research skill only while it is in the current sessio
     kind: 'catalog',
     entries: [],
   });
+  expect(mocks.requireDEntryNativeIdentity).toHaveBeenCalledTimes(1);
+  expect(mocks.readActiveOfficialSkills).toHaveBeenCalledTimes(1);
+  expect(mocks.observePersonalPackages).toHaveBeenCalledTimes(1);
+  expect(mocks.readFence).toHaveBeenCalledTimes(2);
   expect(await catalog.read(lookup, signal)).toEqual({ kind: 'unavailable' });
   expect(mocks.readOfficialSkillBody).not.toHaveBeenCalled();
 
@@ -150,6 +165,15 @@ it('serves the bundled web-research skill only while it is in the current sessio
   expect(await catalog.read(lookup, signal)).toEqual({
     kind: 'body',
     content: expect.stringContaining('子会话自身的工具和技能目录'),
+  });
+  expect(mocks.readActiveOfficialSkills.mock.lastCall?.[4]).toMatchObject({
+    name: source.name,
+  });
+  expect(mocks.observePersonalPackages.mock.lastCall?.[3]).toBe(source.name);
+  expect(mocks.readOfficialSkillBody).toHaveBeenCalledTimes(1);
+  mocks.readFence.mockResolvedValueOnce('old').mockResolvedValueOnce('new');
+  await expect(catalog.read(lookup, signal)).rejects.toMatchObject({
+    reason: 'revision_changed',
   });
 });
 

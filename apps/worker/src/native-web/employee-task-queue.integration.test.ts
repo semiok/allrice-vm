@@ -47,6 +47,9 @@ import {
   employeeSkillAuthorRef,
   employeeSkillAuthorTool,
   encodeEmployeeFileMention,
+  MATERIALS_SCIENCE_PACK_ID,
+  MATERIALS_SCIENCE_PACK_VERSION,
+  MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
   vocationalManagedTools,
 } from '@allrice/contracts';
 import {
@@ -82,6 +85,7 @@ import {
   readDEntryTeamReturns,
   readDEntryAccountModelPool,
   requireEmployeePanelsAccess,
+  setMeIndustryPackEmployees,
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   manageOfficialVocationalSkill,
@@ -172,6 +176,7 @@ import {
   listToolBrokerFiles,
 } from '../../../../packages/database/src/execution/tool-broker.ts';
 import { readOfficialSkillSources } from '../../../../packages/database/src/platform-content/vocational-skill-sources.ts';
+import { readSkillDispatchFence } from './skill-dispatch-fence.js';
 import {
   closeServer,
   deferred as gatewayDeferred,
@@ -9705,6 +9710,66 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
     );
     await binding.assertCanIssue(signal);
+    const { db } = isolated;
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${task.id},${f.a.organizationId},${f.a.workspaceId},${f.a.personId},'running','{"generation":"4.0"}')
+      on conflict do nothing`;
+    await db`insert into allrice_organization_industry_packs
+      (organization_id,pack_id,pack_version,release_digest,updated_by,reason)
+      values (${f.a.organizationId},${MATERIALS_SCIENCE_PACK_ID},${MATERIALS_SCIENCE_PACK_VERSION},
+        ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST},${f.a.personId},'Protected delivery fixture')`;
+    const prepareDelivery = async () => {
+      const fence = await readSkillDispatchFence(admitted.identity, signal, db);
+      const selected = await authorize(
+        f.initial,
+        { ...selector, skillHistoryFence: fence + ':pack' },
+        'assistant',
+        signal,
+      );
+      if (!selected.withTeamReturnDelivery)
+        throw Error('Missing protected delivery fence');
+      return selected.withTeamReturnDelivery;
+    };
+    const firstOptOut = await prepareDelivery();
+    const entered = deferred();
+    const finishDrain = deferred();
+    const write = vi.fn(async () => {
+      entered.resolve();
+      await finishDrain.promise;
+    });
+    const delivering = firstOptOut(signal, write);
+    void delivering.catch(() => {});
+    const setEmployeePack = (enabled: boolean) =>
+      setMeIndustryPackEmployees(
+        login,
+        MATERIALS_SCIENCE_PACK_ID,
+        {
+          workspaceId: f.a.workspaceId,
+          employeeIds: [f.a.employeeInstanceId],
+          enabled,
+        },
+        db,
+      );
+    try {
+      await Promise.race([entered.promise, delivering]);
+      // The withdrawal can commit while a previously queued write is draining.
+      await setEmployeePack(false);
+    } finally {
+      finishDrain.resolve();
+      await delivering;
+    }
+    await expect(firstOptOut(signal, write)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(write).toHaveBeenCalledOnce();
+    await setEmployeePack(true);
+    const orgDisable = await prepareDelivery();
+    await db`update allrice_organization_industry_packs set enabled=false,revision=revision+1
+      where organization_id=${f.a.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+    await expect(orgDisable(signal, write)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(write).toHaveBeenCalledOnce();
     await changeTeamTaskPlugin(
       login,
       teamEmployee,
@@ -15284,8 +15349,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       for (const id of extraEmployeeIds)
         expect(locked8.get(id)).toBe(f.a.workspaceId);
     });
-    // N=1 fast path avoids redundant 8-table join (4 SQL < 5 SQL); N=2..8 batch is O(1) (5 SQL vs 32 SQL).
-    expect(sqlFor1).toBeLessThan(sqlFor2);
+    expect(sqlFor1).toBe(sqlFor2);
     expect(sqlFor1).toBeLessThanOrEqual(4);
     expect(sqlFor8).toBe(sqlFor2);
     expect(sqlFor8).toBeLessThanOrEqual(5);

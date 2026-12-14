@@ -955,6 +955,42 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           } finally {
             readStorage.mockRestore();
           }
+          // Both witness writes precede the storage read. Hold a third
+          // shared Run lock while the two readers reauthorize delivery.
+          const reading = deferred();
+          const continueReads = deferred();
+          const storageGet = LocalStorageAdapter.prototype.get;
+          let landed = 0;
+          const gatedStorage = vi
+            .spyOn(LocalStorageAdapter.prototype, 'get')
+            .mockImplementation(async function (
+              this: LocalStorageAdapter,
+              ...args
+            ) {
+              if (++landed === 2) reading.resolve();
+              await continueReads.promise;
+              return storageGet.apply(this, args);
+            });
+          const parallel = Promise.all([
+            executeVocationalCall(documentCall({ objectId: word.objectId })),
+            executeVocationalCall(documentCall({ objectId: word.objectId })),
+          ]);
+          void parallel.catch(() => {});
+          try {
+            await Promise.race([reading.promise, parallel]);
+            await db.begin(async (tx) => {
+              await tx`select id from allrice_runs where id=${runId} for share`;
+              continueReads.resolve();
+              expect((await parallel).map(({ outcome }) => outcome)).toEqual([
+                'result',
+                'result',
+              ]);
+            });
+          } finally {
+            continueReads.resolve();
+            await Promise.allSettled([parallel]);
+            gatedStorage.mockRestore();
+          }
           await expect(executeVocationalCall(call)).rejects.toThrow(
             'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
           );

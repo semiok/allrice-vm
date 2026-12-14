@@ -452,9 +452,10 @@ export async function subscribeDEntryScopedChanges(
           )
             return;
           if (
-            threadId &&
             change.table === 'allrice_chat_sessions' &&
-            change.id !== threadId
+            (includeOfficialSkillChanges
+              ? !threadId || change.id !== threadId
+              : threadId && change.id !== threadId)
           )
             return;
           if (
@@ -474,9 +475,18 @@ export async function subscribeDEntryScopedChanges(
 }
 
 export function subscribeDEntrySkillChanges(
-  ...[identity, loginId, signal, changed, lost]: Parameters<
-    typeof subscribeDEntryScopedChanges
-  >
+  identity: Pick<
+    DEntryIdentity,
+    | 'organizationId'
+    | 'workspaceId'
+    | 'personId'
+    | 'employeeInstanceId'
+    | 'threadId'
+  >,
+  loginId: string | undefined,
+  signal: AbortSignal,
+  changed: () => void,
+  lost: (error: unknown) => void,
 ) {
   return subscribeDEntryScopedChanges(
     identity,
@@ -484,7 +494,7 @@ export function subscribeDEntrySkillChanges(
     signal,
     changed,
     lost,
-    undefined,
+    identity.threadId,
     true,
   );
 }
