@@ -567,16 +567,21 @@ suite('A4 replay of rows persisted before the queue split', () => {
       ),
     ).toBeNull();
     await db`update person_virtual_machines set phase='deleted', disk_retained=false where vm_id=${vmId}`;
-    expect(
-      await live.readPromptReceipt(
-        freshContext,
-        binding.threadId,
-        failedRequestId,
-      ),
-    ).toBeNull();
-    expect(
-      (await live.read(freshContext, undefined, binding.threadId)).firstPrompt,
-    ).toBeUndefined();
+    try {
+      expect(
+        await live.readPromptReceipt(
+          freshContext,
+          binding.threadId,
+          failedRequestId,
+        ),
+      ).toBeNull();
+      expect(
+        (await live.read(freshContext, undefined, binding.threadId))
+          .firstPrompt,
+      ).toBeUndefined();
+    } finally {
+      await db`update person_virtual_machines set phase='running', disk_retained=true where vm_id=${vmId}`;
+    }
     await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${binding.threadId}`;
     await expect(
       live.readPromptReceipt(context, binding.threadId, requestId),
