@@ -121,6 +121,8 @@ export async function readReferenceSelection(
       bound,
       available: true,
       textReady: !!p,
+      quoteOriginal:
+        readKind === 'quote-original' || readKind === 'input-selection',
       definition: r.definition,
       checksum: o.checksum,
       sizeBytes: Number(o.size_bytes),
@@ -395,6 +397,7 @@ export async function readReferenceInputSelection(
   context: ContentIdentity,
   workspaceId: string,
   revisionId: string,
+  includePublication = false,
 ) {
   UuidSchema.parse(workspaceId);
   UuidSchema.parse(revisionId);
@@ -421,7 +424,8 @@ export async function readReferenceInputSelection(
       selection: current.selection,
       canReference: true,
       readCapabilities: current.readCapabilities,
-      ...(current.publication && { publication: true as const }),
+      ...(includePublication &&
+        current.publication && { publication: true as const }),
     };
   });
 }

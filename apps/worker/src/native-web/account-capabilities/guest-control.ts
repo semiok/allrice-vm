@@ -489,7 +489,7 @@ export function createAccountGuestBrandMedia(
             requestId: source.requestId,
             messageId: source.messageId,
             cursor: source.cursor,
-            read: { grant, input },
+            read: { ...(grant && { grant }), input },
           },
           active,
         );

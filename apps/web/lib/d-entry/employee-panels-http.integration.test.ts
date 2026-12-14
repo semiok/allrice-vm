@@ -4294,11 +4294,14 @@ suite(
             },
           };
           const requests: Record<string, unknown>[] = [];
+          let receivedBytes = 0;
           const upstream = createServer((request, response) => {
             void (async () => {
               const chunks: Buffer[] = [];
-              for await (const chunk of request)
+              for await (const chunk of request) {
+                receivedBytes += Buffer.byteLength(chunk);
                 chunks.push(Buffer.from(chunk));
+              }
               requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
               response.writeHead(200, { 'content-type': 'text/event-stream' });
               const item = {
@@ -4465,9 +4468,7 @@ suite(
                 signal(),
               );
               const { startInstalledProfile } = await vi.importActual<{
-                startInstalledProfile(
-                  client: URL,
-                ): Promise<{
+                startInstalledProfile(client: URL): Promise<{
                   root: string;
                   origin: string;
                   authUrl: string;
@@ -4717,6 +4718,7 @@ suite(
             expect(visualParts()[0]!.image_url).not.toBe(pdfPageOne);
             expect(JSON.stringify(requests.at(-1))).toContain('"page\\":2');
             const beforeFailures = requests.length;
+            const bytesBeforeFailures = receivedBytes;
             await expect(
               collect(jpeg!.messages, 'x'.repeat(maxModelInputBytes - 1500)),
             ).resolves.toMatchObject([
@@ -4816,6 +4818,7 @@ suite(
             });
             expect(audienceChanged).toBe(true);
             expect(requests).toHaveLength(beforeFailures);
+            expect(receivedBytes).toBe(bytesBeforeFailures);
             expect(await authorizeHistory()).toEqual([]);
             await change(first, 'delete');
             get.mockClear();
@@ -4824,6 +4827,7 @@ suite(
               reason: { kind: 'error' },
             });
             expect(requests).toHaveLength(beforeFailures);
+            expect(receivedBytes).toBe(bytesBeforeFailures);
             expect(get).not.toHaveBeenCalled();
             adopted = false;
             expect((await collect(first!.messages)).at(-1)).toMatchObject({

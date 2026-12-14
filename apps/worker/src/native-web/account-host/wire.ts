@@ -2,6 +2,7 @@ import {
   DEntryDelegationToolInputSchema,
   BrandMediaToolReadSchema,
   BrandMediaHistoryReadSchema,
+  isEmployeeMaterialHistoryProof,
   DEntryGoalMutationReceiptSchema,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
@@ -184,10 +185,20 @@ export const reverseRequest = z.discriminatedUnion('command', [
       requestId: nativeId,
       messageId: nativeId,
       cursor: z.int().nonnegative(),
-      read: z.strictObject({
-        grant: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
-        input: brandMediaReadInput,
-      }),
+      read: z
+        .strictObject({
+          grant: z
+            .string()
+            .regex(/^sha256:[a-f0-9]{64}$/u)
+            .optional(),
+          input: brandMediaReadInput,
+        })
+        .refine(
+          ({ grant, input }) =>
+            grant !== undefined ||
+            ('history' in input &&
+              input.history.every(isEmployeeMaterialHistoryProof)),
+        ),
     }),
   }),
   z.strictObject({

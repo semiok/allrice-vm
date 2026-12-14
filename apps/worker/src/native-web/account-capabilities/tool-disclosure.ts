@@ -23,6 +23,7 @@ export type BrandMediaFrame = {
   sameGrant: boolean;
   replayed: boolean;
   memoryDigest?: string;
+  scheduled?: true;
   unproven?: true;
 };
 const emptyMemoryDigest =
@@ -46,7 +47,7 @@ export function requiresHumanAccountInput(name: string) {
 }
 type BrandMediaHistoryIdentity = {
   sessionId: string;
-  grant: string;
+  grant: string | null;
 };
 type BrandMediaHistoryGrant = BrandMediaHistoryIdentity & {
   version: 1;
@@ -121,6 +122,7 @@ export function readAccountToolDisclosure(
   const brandSources = new Map<string, BrandMediaHistoryProof[]>();
   const brandFrames = new Map<string, BrandMediaFrame>();
   const restrictedSequences = new Set<number>();
+  const fileHistorySequences = new Set<number>();
   const memorySequences = new Set<number>();
   const calls = new Map<string, boolean>();
   const toolResults = new Map<
@@ -130,6 +132,7 @@ export function readAccountToolDisclosure(
       brandDataTool?: string;
       independentData?: boolean;
       memory?: boolean;
+      fileHistory?: boolean;
     }
   >();
   const repeated = new Map<string, boolean>();
@@ -155,9 +158,11 @@ export function readAccountToolDisclosure(
     | undefined;
   let afterRestrictedCall: boolean = false;
   let afterMemoryFrame = false;
+  let afterFileHistory = false;
   const turnSources = new Map<string, BrandMediaHistoryProof>();
   let unprovenBrandData = false;
   let hasUnprovenFileInput = false;
+  let scheduledInput = false;
   let hasIndependentData = false;
   let firstInput = true;
   const hide = (id: string, sequence: number) => {
@@ -251,10 +256,17 @@ export function readAccountToolDisclosure(
             Array.isArray(input) &&
             history.length === input.length
           ) {
+            const sameSession =
+              brandMediaGrant.sessionId === brandMedia?.sessionId;
+            const materialOnly =
+              sameSession &&
+              brandMediaGrant.grant === null &&
+              brandMediaGrant.human === true &&
+              isEmployeeMaterialHistoryCandidate(history);
             const sameGrant = Boolean(
-              brandMedia &&
-              brandMediaGrant.sessionId === brandMedia.sessionId &&
-              brandMediaGrant.grant === brandMedia.grant,
+              sameSession &&
+              typeof brandMediaGrant.grant === 'string' &&
+              brandMediaGrant.grant === brandMedia?.grant,
             );
             step.authorized =
               sameGrant &&
@@ -263,7 +275,7 @@ export function readAccountToolDisclosure(
               memoryDigest !== undefined;
             const replayed = brandMediaGrant.replayed === true;
             step.brandFrame = {
-              branded: true,
+              branded: !materialOnly,
               history,
               sameGrant,
               replayed,
@@ -278,9 +290,11 @@ export function readAccountToolDisclosure(
         firstInput = true;
         afterRestrictedCall = false;
         afterMemoryFrame = false;
+        afterFileHistory = false;
         turnSources.clear();
         unprovenBrandData = false;
         hasUnprovenFileInput = false;
+        scheduledInput = false;
         step = undefined;
         calls.clear();
         brandDataCalls.clear();
@@ -356,6 +370,8 @@ export function readAccountToolDisclosure(
             }
             if (kind === 'goal' && inputs.length > 0)
               restrictedSequences.add(event.seq);
+            if (kind === 'brand-media' && inputs.length > 0)
+              fileHistorySequences.add(event.seq);
           } else {
             hasUnprovenFileInput = true;
             if (kind === 'goal') restrictedSequences.add(event.seq);
@@ -369,6 +385,7 @@ export function readAccountToolDisclosure(
           restrictedSequences.add(event.seq);
         }
         if (inputKind === 'schedule' || inputKind === 'goal') {
+          if (inputKind === 'schedule') scheduledInput = true;
           if (firstInput) boundaries.add(id);
           firstInput = false;
         } else if (inputKind === 'user') {
@@ -395,7 +412,9 @@ export function readAccountToolDisclosure(
                 ) &&
                 sources.some(
                   (seq) =>
-                    restrictedSequences.has(seq) || memorySequences.has(seq),
+                    restrictedSequences.has(seq) ||
+                    memorySequences.has(seq) ||
+                    fileHistorySequences.has(seq),
                 )
               : true
           )
@@ -468,11 +487,19 @@ export function readAccountToolDisclosure(
           brandFrames.set(id, {
             ...frame,
             history: frameHistory,
-            ...(unprovenSource && {
+            ...(scheduledInput && { scheduled: true as const }),
+            ...((unprovenSource ||
+              (!frame.branded &&
+                frameHistory.length > 0 &&
+                hasIndependentData)) && {
               unproven: true as const,
             }),
           });
         }
+        afterFileHistory =
+          kind === 'brand-media' &&
+          Boolean(frameHistory?.length || unprovenSource);
+        if (afterFileHistory) fileHistorySequences.add(event.seq);
         if (currentStep) {
           currentStep.memoryDigest = undefined;
           currentStep.brandFrame = undefined;
@@ -544,20 +571,28 @@ export function readAccountToolDisclosure(
           event.surfaceOp.endSeq === source
             ? toolResults.get(source)
             : undefined;
-        const { restricted, brandDataTool, independentData, memory } =
-          previous ?? {
-            restricted: calls.get(toolCallId) ?? afterRestrictedCall,
-            brandDataTool: brandDataCalls.get(toolCallId),
-            independentData: independentCalls.has(toolCallId),
-            memory: afterMemoryFrame,
-          };
+        const {
+          restricted,
+          brandDataTool,
+          independentData,
+          memory,
+          fileHistory,
+        } = previous ?? {
+          restricted: calls.get(toolCallId) ?? afterRestrictedCall,
+          brandDataTool: brandDataCalls.get(toolCallId),
+          independentData: independentCalls.has(toolCallId),
+          memory: afterMemoryFrame,
+          fileHistory: afterFileHistory,
+        };
         toolResults.set(event.seq, {
           restricted,
           brandDataTool,
           independentData,
           memory,
+          fileHistory,
         });
         if (memory) memorySequences.add(event.seq);
+        if (fileHistory) fileHistorySequences.add(event.seq);
         if (restricted) hide(id, event.seq);
         // Earlier memory and vocational results can remain model input or
         // be restated in later assistant text. Brand proof cannot regrant them.
@@ -590,6 +625,31 @@ export function readAccountToolDisclosure(
 }
 
 export const brandMediaHistoryLimit: typeof ContractBrandMediaHistoryLimit = 256;
+
+/** The staged Guest nominates locators. The Host validates the complete
+ * pin, thread and current authority before the projection can use them. */
+export function isEmployeeMaterialHistoryCandidate(
+  history: readonly BrandMediaHistoryProof[],
+) {
+  return (
+    history.length > 0 &&
+    history.every((proof) => {
+      if (proof.kind === 'link') return true;
+      if (proof.kind !== 'quote') return false;
+      const prefix = '[allrice-file:v1:';
+      if (!proof.encoded.startsWith(prefix) || !proof.encoded.endsWith(']'))
+        return false;
+      try {
+        return (
+          JSON.parse(decodeURIComponent(proof.encoded.slice(prefix.length, -1)))
+            ?.pin?.kind === 'material'
+        );
+      } catch {
+        return false;
+      }
+    })
+  );
+}
 
 /** The isolated Guest carries locators only. The authenticated Worker
  * resolves and validates each locator using the actual business contracts. */

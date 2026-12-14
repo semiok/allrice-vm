@@ -539,16 +539,15 @@ export function createProductionFileMentionContext(
           if (remaining <= 0) throw deny();
           // Compare wall-clock retention as close to the guarded body write
           // as possible. The transport already has a three-second write bound.
-          using retention =
-            remaining <= 3000
-              ? createLinkedAbortSignal(
-                  [active, ...(referenceSignal ? [referenceSignal] : [])],
-                  {
-                    timeoutMs: remaining,
-                    timeoutReason: deny(),
-                  },
-                )
-              : undefined;
+          using retention = Number.isFinite(remaining)
+            ? createLinkedAbortSignal(
+                [active, ...(referenceSignal ? [referenceSignal] : [])],
+                {
+                  timeoutMs: Math.min(remaining, 2_147_483_647),
+                  timeoutReason: deny(),
+                },
+              )
+            : undefined;
           await dispatch(tx, retention?.signal ?? referenceSignal);
         }
         if (business) {

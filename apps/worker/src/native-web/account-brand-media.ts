@@ -18,6 +18,7 @@ import {
   brandMediaHistoryGrants,
   brandMediaHistoryKey,
   brandMediaHistoryLimit,
+  isEmployeeMaterialHistoryCandidate,
   projectedBrandRequests,
   readAccountToolDisclosure,
   readBrandMediaHistoryProof,
@@ -127,7 +128,7 @@ type AccountBrandMediaAuthority = {
   ): Promise<string | null>;
   read(
     agent: Agent,
-    grant: string,
+    grant: string | undefined,
     input: unknown,
     signal: AbortSignal,
   ): Promise<unknown>;
@@ -599,12 +600,15 @@ export function createAccountBrandMedia(
               toolNames.includes(name) ||
               isBrandSkillCall(name, args, skillName),
             'brand-media',
-            historyGrant && {
-              ...historyGrant,
-              readTool: readTool.name,
-              dataTools: toolNames,
-              restoreHistory: memoryFrames !== undefined,
-            },
+            proof && (historyGrant || memoryFrames)
+              ? {
+                  sessionId: proof.agent.id,
+                  grant: historyGrant?.grant ?? null,
+                  readTool: readTool.name,
+                  dataTools: toolNames,
+                  restoreHistory: memoryFrames !== undefined,
+                }
+              : undefined,
           )
         : undefined;
       const sources = new Map<string, BrandMediaHistoryProof>();
@@ -657,9 +661,19 @@ export function createAccountBrandMedia(
           for (const pin of disclosure?.brandSources.get(id) ?? [])
             sources.set(brandMediaHistoryKey(pin), pin);
       }
+      function canRestore(frame: BrandMediaFrame) {
+        if (!memoryFrames || !frame.memoryDigest || frame.unproven)
+          return false;
+        if (frame.branded) return frame.sameGrant;
+        return (
+          Boolean(historyGrant) ||
+          (!frame.scheduled &&
+            isEmployeeMaterialHistoryCandidate(frame.history))
+        );
+      }
       collect(currentResults.keys());
       for (const frame of sourceFrames.values())
-        if (historyGrant && memoryFrames && (!frame.branded || frame.sameGrant))
+        if (canRestore(frame))
           for (const pin of frame.history)
             sources.set(brandMediaHistoryKey(pin), pin);
       collect(
@@ -673,7 +687,9 @@ export function createAccountBrandMedia(
           .reverse(),
       );
       const live = new Set<string>();
-      if (admitted && sources.size) {
+      const sourceReader =
+        admitted?.agent ?? (memoryFrames && proof ? proof.agent : undefined);
+      if (sourceReader && sources.size) {
         // Leave room for the authenticated control/reference envelope.
         let availableBytes = 44 * 1024;
         const requested = new Map<string, BrandMediaHistoryProof>();
@@ -686,8 +702,8 @@ export function createAccountBrandMedia(
         }
         try {
           const result = await authority.read(
-            admitted.agent,
-            admitted.grant,
+            sourceReader,
+            admitted?.grant,
             {
               history: [...requested.values()],
             },
@@ -715,14 +731,7 @@ export function createAccountBrandMedia(
         ),
       );
       for (const [id, frame] of sourceFrames)
-        if (
-          !historyGrant ||
-          !memoryFrames ||
-          (frame.branded && !frame.sameGrant) ||
-          !frame.memoryDigest ||
-          frame.unproven ||
-          !current(frame.history)
-        )
+        if (!canRestore(frame) || !current(frame.history))
           withheldFrames.add(id);
       if (memoryFrames) {
         // Reserve the reference envelope for the newest proved frames.
@@ -827,9 +836,16 @@ export function createAccountBrandMedia(
           carried.set(brandMediaHistoryKey(pin), pin);
       }
       const carriedHistory = carried.size ? [...carried.values()] : undefined;
-      if (historyGrant && proof)
+      if (
+        proof &&
+        (historyGrant ||
+          (memoryFrames &&
+            carriedHistory &&
+            isEmployeeMaterialHistoryCandidate(carriedHistory)))
+      )
         brandMediaHistoryGrants.set(projected, {
-          ...historyGrant,
+          sessionId: proof.agent.id,
+          grant: historyGrant?.grant ?? null,
           version: 1,
           human: proof.human,
           replayed,

@@ -5,6 +5,8 @@ import {
   BrandMediaArticleSchema,
   BrandMediaFileSchema,
 } from './brand-media.ts';
+import { decodeEmployeeFileMention } from './employee-file-mention.ts';
+import { parseReferenceLink } from './reference-links.ts';
 
 export const BrandMediaCandidatesSchema = z
   .object({
@@ -45,6 +47,17 @@ export const BrandMediaHistoryProofSchema = z.discriminatedUnion('kind', [
 export type BrandMediaHistoryProof = z.infer<
   typeof BrandMediaHistoryProofSchema
 >;
+
+export function isEmployeeMaterialHistoryProof(proof: BrandMediaHistoryProof) {
+  if (proof.kind === 'link') return Boolean(parseReferenceLink(proof.url));
+  if (proof.kind !== 'quote') return false;
+  try {
+    return decodeEmployeeFileMention(proof.encoded)?.pin.kind === 'material';
+  } catch {
+    return false;
+  }
+}
+
 export const brandMediaHistoryLimit = 256;
 export const BrandMediaHistoryReadSchema = z.strictObject({
   history: z

@@ -390,7 +390,7 @@ export function createEmployeePanelsHttpClient(
           `/materials/revisions/${value.revisionId}/selection`,
           signal,
           value,
-          { revisions: [value.revisionId] },
+          { revisions: [value.revisionId], query: { projection: 'quote' } },
         ),
       );
     },

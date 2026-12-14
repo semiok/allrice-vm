@@ -21,7 +21,8 @@ export const ReferenceReadImageInputSchema = z
   })
   .strict();
 
-/** Wire validation of the public DSH ImageAttachmentRef after normalization. */
+/** Wire validation of the public DSH ImageAttachmentRef, including normalized
+ * WebP output. The source media admission remains static PNG/JPEG only. */
 export const ReferenceImageAttachmentSchema = z
   .object({
     attachmentId: ChecksumSchema,

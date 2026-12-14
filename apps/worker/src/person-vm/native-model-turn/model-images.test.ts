@@ -41,12 +41,11 @@ it('scopes in-memory references to their model stream and honors the native targ
       });
       yield { type: 'finish', reason: { kind: 'stop' } };
     }
+    const ownedStream = images.stream(call, signal, operation, [raster]);
+    const unrelatedStream = images.stream(other, signal, operation);
     const [active, unrelated] = await Promise.allSettled([
-      images
-        .stream(call, signal, operation, [raster])
-        [Symbol.asyncIterator]()
-        .next(),
-      images.stream(other, signal, operation)[Symbol.asyncIterator]().next(),
+      ownedStream[Symbol.asyncIterator]().next(),
+      unrelatedStream[Symbol.asyncIterator]().next(),
     ]);
     expect(active).toMatchObject({
       status: 'fulfilled',

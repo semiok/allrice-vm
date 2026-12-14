@@ -11,7 +11,7 @@ import {
   type ReferenceImageFacts,
 } from '@allrice/contracts';
 
-export function isReferenceWebp(bytes: Buffer) {
+function isReferenceWebp(bytes: Buffer) {
   return (
     bytes.length >= 12 &&
     bytes.readUInt32BE(0) === 0x52494646 && // RIFF
@@ -185,6 +185,7 @@ export function referenceReadCapabilities(input: {
   bound?: boolean;
   available: boolean;
   textReady: boolean;
+  quoteOriginal?: boolean;
   definition: unknown;
   checksum: string;
   sizeBytes: number;
@@ -204,8 +205,13 @@ export function referenceReadCapabilities(input: {
     fact.data.width <= referenceImagePolicy.maximumDimension &&
     fact.data.height <= referenceImagePolicy.maximumDimension &&
     fact.data.width * fact.data.height <= referenceImagePolicy.maximumPixels;
+  // The Broker image capability uses the durable PNG/JPEG attachment path.
   const image =
-    (input.publication || !!input.bound) && input.available && validImageFacts;
+    (input.publication || !!input.bound) &&
+    input.available &&
+    validImageFacts &&
+    (fact.data.mediaType !== 'image/webp' ||
+      (input.publication && input.quoteOriginal === true));
   const archiveFact = ReferenceArchiveFactsSchema.safeParse(
     definition?.referenceArchiveFacts,
   );

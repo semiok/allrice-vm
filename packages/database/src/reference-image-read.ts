@@ -8,7 +8,6 @@ import {
   referenceImagePolicy,
   type ReferenceImageAttachment,
   type ReferenceImageError,
-  type ReferenceImageFacts,
 } from '@allrice/contracts';
 import type { ReferenceFullText } from './reference-fulltext.ts';
 import type { StoragePort, StorageObject } from '@allrice/contracts';
@@ -18,7 +17,7 @@ import {
   readReferenceSelection,
   ReferenceRuntimeError,
 } from './reference-runtime.ts';
-import { inspectReferenceImage, isReferenceWebp } from './reference-image.ts';
+import { inspectReferenceImage } from './reference-image.ts';
 
 /** Private Worker binding, never a model argument or a transferable capability. */
 export interface ReferenceImagePort {
@@ -27,7 +26,7 @@ export interface ReferenceImagePort {
   route(): Promise<{ supported: true } | { error: ReferenceImageError }>;
   save(input: {
     data: Buffer;
-    mediaType: ReferenceImageFacts['mediaType'];
+    mediaType: 'image/png' | 'image/jpeg';
     name: string;
   }): Promise<
     { image: ReferenceImageAttachment } | { error: ReferenceImageError }
@@ -209,19 +208,19 @@ export async function prepareReferenceImageBytes(
     .subarray(0, 8)
     .equals(Buffer.from('89504e470d0a1a0a', 'hex'));
   const jpeg = data.length >= 2 && data.readUInt16BE(0) === 0xffd8;
-  if (!png && !jpeg && !isReferenceWebp(data))
+  if (!png && !jpeg)
     throw new ReferenceImageReadError({
       code: 'REFERENCE_READ_UNSUPPORTED',
       reason: 'media_type',
-      message: '当前企业资料看图支持静态 PNG、JPEG 和 WebP。',
+      message: '当前企业资料看图只支持静态 PNG 或 JPEG。',
       retryable: false,
     });
   const facts = inspectReferenceImage(data, false);
-  if (!facts)
+  if (!facts || facts.mediaType === 'image/webp')
     throw new ReferenceImageReadError({
       code: 'REFERENCE_READ_INVALID',
       reason: 'image_decode',
-      message: '该图片无法确认为完整的静态 PNG、JPEG 或 WebP，未返回图片内容。',
+      message: '该图片无法确认为完整的静态 PNG 或 JPEG，未返回图片内容。',
       retryable: false,
     });
   if (

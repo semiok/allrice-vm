@@ -79,7 +79,7 @@ export async function referenceImageOperation(server, operation, params) {
     params.data.length > Math.ceil(referenceImagePolicy.maximumBytes / 3) * 4 ||
     !/^[A-Za-z0-9+/]*={0,2}$/.test(params.data) ||
     params.data.length % 4 ||
-    !['image/png', 'image/jpeg', 'image/webp'].includes(params.mediaType) ||
+    !['image/png', 'image/jpeg'].includes(params.mediaType) ||
     typeof params.name !== 'string' ||
     !params.name ||
     params.name.length > 255

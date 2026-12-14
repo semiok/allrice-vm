@@ -9,6 +9,7 @@ import {
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
   decodeEmployeeFileMention,
+  isEmployeeMaterialHistoryProof,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
   type BrandMediaHistoryProof,
@@ -1073,7 +1074,9 @@ export function createProductionAccountModel(
     }
     const brandMediaAi = task.input.brandMediaAi;
     const brandMediaHistoryScope =
-      wanted.brandMediaGrant &&
+      (wanted.brandMediaGrant ||
+        (task.source === 'prompt' &&
+          wanted.brandMediaHistory?.every(isEmployeeMaterialHistoryProof))) &&
       request.source.kind === 'human' &&
       task.input.teamReturnToLead !== true &&
       !brandMediaAi &&
@@ -1235,19 +1238,20 @@ export function createProductionAccountModel(
             tx !== undefined,
           );
           if (grant !== wanted.brandMediaGrant) return denied();
-          if (wanted.brandMediaHistory) {
-            const history = await authorizeAccountBrandMediaHistory(
-              sql,
-              context,
-              teamEmployee,
-              wanted.brandMediaHistory,
-              tx !== undefined,
-              readLockedPrincipal,
-            );
-            if (history.allowed.length !== wanted.brandMediaHistory.length)
-              return denied();
-            assertSourcesCurrent = history.assertCurrent;
-          }
+          active.throwIfAborted();
+        }
+        if (wanted.brandMediaHistory) {
+          const history = await authorizeAccountBrandMediaHistory(
+            sql,
+            context,
+            teamEmployee,
+            wanted.brandMediaHistory,
+            tx !== undefined,
+            readLockedPrincipal,
+          );
+          if (history.allowed.length !== wanted.brandMediaHistory.length)
+            return denied();
+          assertSourcesCurrent = history.assertCurrent;
           active.throwIfAborted();
         }
         if (wanted.subagentGrantEpoch) {
@@ -1291,6 +1295,7 @@ export function createProductionAccountModel(
       if (tx) await readGrants(tx, signal);
       else if (
         wanted.brandMediaGrant ||
+        wanted.brandMediaHistory ||
         wanted.subagentGrantEpoch ||
         wanted.teamGrantEpoch
       )
@@ -1936,7 +1941,9 @@ export function createProductionAccountModel(
             loginSessionId: task.loginSessionId,
           }
         : undefined,
-      brandMediaGrant: wanted.brandMediaGrant,
+      requiresCompleteModelRequest: Boolean(
+        wanted.brandMediaGrant || wanted.brandMediaHistory,
+      ),
       brandMediaAi: Boolean(brandMediaAi),
       session,
       root: root.binding,
@@ -1972,6 +1979,7 @@ export function createProductionAccountModel(
         teamReturnTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
+        wanted.brandMediaHistory ||
         wanted.subagentGrantEpoch ||
         wanted.skillHistoryFence
           ? lockPluginModelDispatch

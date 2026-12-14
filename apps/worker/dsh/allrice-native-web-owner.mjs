@@ -4436,7 +4436,8 @@ export function applyNativeWebOwner(
                 !selection.teamGrantEpoch &&
                 !selection.teamHistorySubjects &&
                 !selection.teamHistoryReturns &&
-                !selection.brandMediaGrant
+                !selection.brandMediaGrant &&
+                !selection.brandMediaHistory
               ) {
                 const agent = scope.agents.get(selection.sessionId);
                 const opening = assistantOpenings.get(

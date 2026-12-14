@@ -70,6 +70,7 @@ import {
   listWorkspaceFiles,
   cancelBrandMediaAiRun,
   brandMediaAiThread,
+  changeReferencePublication,
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
@@ -8557,6 +8558,33 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           status: 200,
           body: { result: history },
         });
+        const materialHistory = [
+          {
+            kind: 'link',
+            url:
+              'https://example.test/chatflow?' +
+              new URLSearchParams({
+                referenceSource: enterprise.pin.sourceId,
+                referenceRevision: enterprise.pin.revisionId,
+                workspaceId: root.workspaceId,
+              }),
+          },
+        ];
+        const readMaterialHistory = () =>
+          reverse.request('brand-media', {
+            ...request,
+            read: { input: { history: materialHistory } },
+          });
+        await expect(readMaterialHistory()).resolves.toMatchObject({
+          status: 200,
+          body: { result: materialHistory },
+        });
+        await expect(
+          reverse.request('brand-media', {
+            ...request,
+            read: { input: { history } },
+          }),
+        ).rejects.toThrow();
         const one = await pinHistory();
         expect(one.allowed).toEqual(history);
         const many = [
@@ -8589,6 +8617,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
         await db`delete from allrice_brand_media_topics where source_run_id=${orphan}`;
         await enterprise.revoke();
+        await expect(readMaterialHistory()).resolves.toMatchObject({
+          status: 200,
+          body: { result: [] },
+        });
         await expect(readGrant(root)).resolves.toEqual({
           status: 200,
           body: { grant },
@@ -16638,6 +16670,52 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(plainTeamWriteRan).toBe(1);
       expect(inspectCalls - inspectBeforePlainTeam).toBe(0);
       expect(inTxInspectCalls).toBe(0);
+
+      // An ordinary follow-up carries the material source under the same
+      // first-write fence even when the employee has no BrandMedia binding.
+      expect(
+        await db.begin((tx) => readAccountBrandMediaGrant(tx, f.a)),
+      ).toBeNull();
+      const historyCall = await resolveAndRedeem({
+        sessionId: f.a.nativeSessionId,
+        adapterId: guest.modelAdapterId,
+        recipient: activeAttempt.recipient,
+        provider: route.provider,
+        model: route.model,
+        brandMediaHistory: [{ kind: 'quote', encoded: mention }],
+      });
+      expect(exec.authority.requiresCompleteModelRequest!(historyCall)).toBe(
+        true,
+      );
+      const writeHistory = vi.fn(async () => {});
+      const dispatchHistory = () =>
+        db.begin((tx) =>
+          withDEntryAccountFirstModelDispatch(
+            f.context,
+            f.a,
+            active,
+            writeHistory,
+            tx,
+            (locked, checking, readLockedPrincipal) =>
+              exec.authority.lockAccountExecution!(
+                historyCall,
+                checking,
+                locked,
+                readLockedPrincipal,
+              ),
+          ),
+        );
+      await dispatchHistory();
+      await changeReferencePublication(f.context, published.sourceId, {
+        workspaceId: f.a.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        action: 'delete',
+      });
+      await expect(dispatchHistory()).rejects.toMatchObject({
+        code: 'AUTHORIZATION_DENIED',
+      });
+      expect(writeHistory).toHaveBeenCalledOnce();
     } finally {
       await attached.close();
       currentAuthority.close();

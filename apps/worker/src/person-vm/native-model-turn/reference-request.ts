@@ -2,7 +2,10 @@ import { type AccountModelAdmissionStage } from '../production-account-model.js'
 import { accountControlDiagnostic } from '../../native-web/startup-diagnostic.js';
 import type { IncomingMessage } from 'node:http';
 import { z } from 'zod';
-import { BrandMediaHistoryReadSchema } from '@allrice/contracts';
+import {
+  BrandMediaHistoryReadSchema,
+  isEmployeeMaterialHistoryProof,
+} from '@allrice/contracts';
 import { DataAccessError, IdentityError } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
 import { ModelGatewayError } from '@allrice/model-gateway';
@@ -44,7 +47,11 @@ const wireSelection = z
     Boolean(teamGrantEpoch || (!teamHistorySubjects && !teamHistoryReturns)),
   )
   .refine(({ brandMediaGrant, brandMediaHistory }) =>
-    Boolean(brandMediaGrant || !brandMediaHistory),
+    Boolean(
+      brandMediaGrant ||
+      !brandMediaHistory ||
+      brandMediaHistory.every(isEmployeeMaterialHistoryProof),
+    ),
   );
 
 export async function readSelection(

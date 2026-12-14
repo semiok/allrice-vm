@@ -385,7 +385,11 @@ export function createEmployeePanelsHandlers(
     selectMaterial: route(false, (scope, params, request) =>
       scope.materials.captureSelection(
         scope.context,
-        materialInput(scope, params),
+        {
+          ...materialInput(scope, params),
+          ...(new URL(request.url).searchParams.get('projection') ===
+            'quote' && { includePublication: true as const }),
+        },
         request.signal,
       ),
     ),
