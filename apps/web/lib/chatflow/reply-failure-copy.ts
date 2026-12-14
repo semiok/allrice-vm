@@ -150,6 +150,7 @@ export function presentReplyFailure(input: {
   const visualFailure = employeeVisualMentionFailureText(input.code);
   if (visualFailure)
     return {
+      // r1-exempt(display): 仅把服务端固定的通用错误正文换成错误码对应的视觉引用提示
       body: input.text === savedGenericFailure ? visualFailure : input.text,
       notice: visualFailure,
     };
