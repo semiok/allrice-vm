@@ -393,7 +393,12 @@ export async function subscribeDEntryScopedChanges(
   threadId?: DEntryIdentity['threadId'],
   includeOfficialSkillChanges = false,
   accountTeam = false,
-  browser?: { browserId: string; grantId: string; targetId: string },
+  browser?: {
+    browserId: string;
+    grantId: string;
+    targetId: string;
+    checkVm?: () => void;
+  },
 ) {
   signal.throwIfAborted();
   const [row] = await getDatabase()<
@@ -451,6 +456,10 @@ export async function subscribeDEntryScopedChanges(
         )
           return;
         if (change.personId && change.personId !== identity.personId) return;
+        if (change.table === 'person_virtual_machines' && browser?.checkVm) {
+          browser.checkVm();
+          return;
+        }
         if (change.table === dEntryTeamTaskPluginChange) {
           if (accountTeam) changed();
           return;

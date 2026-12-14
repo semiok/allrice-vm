@@ -1,8 +1,8 @@
 import type { TransactionSql } from 'postgres';
 
-export function browserAccountCapacity(env = process.env) {
-  const scope = env.ALLRICE_BROWSER_QUOTA_SCOPE ?? 'per_user';
-  const limit = Number(env.ALLRICE_BROWSER_QUOTA_LIMIT ?? 1);
+export function browserAccountCapacity() {
+  const scope = process.env.ALLRICE_BROWSER_QUOTA_SCOPE ?? 'per_user';
+  const limit = Number(process.env.ALLRICE_BROWSER_QUOTA_LIMIT ?? 1);
   if (
     (scope !== 'per_user' && scope !== 'per_employee') ||
     !Number.isSafeInteger(limit) ||

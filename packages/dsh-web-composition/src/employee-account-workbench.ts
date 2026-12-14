@@ -132,6 +132,7 @@ export interface EmployeeAccountWorkbenchPort {
   readonly sessionKeepaliveCapacity?: number;
   readonly loginSessionId?: string;
   readonly accountId?: string;
+  readonly sidebarBrowserEnabled?: boolean;
   /** Retire this document on a successful logout of its exact login session. */
   confirmLogout?(expectedSessionId: string): boolean;
   bindStopBoundary?(

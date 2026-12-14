@@ -8,7 +8,8 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
-  manageSidebarBrowserLogins,
+  clearSidebarBrowserLogins,
+  listSidebarBrowserLogins,
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
 } from '@allrice/database';
@@ -61,7 +62,7 @@ export async function GET(request: Request) {
     const { context, identity, target, params } = await selected(request);
     if (params.get('view') === 'logins') {
       return Response.json(
-        { logins: await manageSidebarBrowserLogins(context, { type: 'list' }) },
+        { logins: await listSidebarBrowserLogins(context) },
         { headers },
       );
     }
@@ -117,10 +118,7 @@ export async function POST(request: Request) {
       .parse(JSON.parse(raw));
     return Response.json(
       {
-        logins: await manageSidebarBrowserLogins(context, {
-          type: 'clear',
-          origin: body.origin,
-        }),
+        logins: await clearSidebarBrowserLogins(context, body.origin),
       },
       { headers },
     );

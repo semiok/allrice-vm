@@ -28,6 +28,17 @@ import {
 } from './runtime-policy.ts';
 import type * as Client from './core/client.ts';
 import { assertRuntimeFixtureDatabase } from './runtime-fixture-database.ts';
+import { tryBrowserAccountLock } from './browser-capacity.ts';
+import {
+  createManagedBrowserTask,
+  startManagedBrowserTask,
+} from './execution/p1-runtime.ts';
+import {
+  loadSidebarBrowserLogin,
+  clearSidebarBrowserLogins,
+  listSidebarBrowserLogins,
+  saveSidebarBrowserLogin,
+} from './sidebar-browser-login.ts';
 
 let db: ReturnType<typeof postgres>,
   admin: ReturnType<typeof postgres>,
@@ -185,6 +196,153 @@ suite(
       if (storageRoot?.includes('/allrice-browser-locks-'))
         await rm(storageRoot, { recursive: true, force: true });
       vi.unstubAllEnvs();
+    });
+
+    it('serializes account capacity with a real advisory lock, in persisted FIFO order', async () => {
+      vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
+      vi.stubEnv('ALLRICE_BROWSER_QUOTA_SCOPE', 'per_user');
+      vi.stubEnv('ALLRICE_BROWSER_QUOTA_LIMIT', '1');
+      const create = async () => {
+        const f = await createLocalBrowserFixture(db, storageRoot, {
+          open: false,
+        });
+        await db`update allrice_execution_targets set concurrency_limit=5,timeout_seconds=240,
+          capabilities=capabilities || '["browser.navigate"]'::jsonb where id=${f.target}`;
+        const [job] = await db<{ attempt: number; lease_token: string }[]>`
+          update allrice_jobs set lease_expires_at=clock_timestamp()+interval '2 minutes'
+          where id=${f.execution.jobId} returning attempt,lease_token`;
+        const lease = { attempt: job!.attempt, leaseToken: job!.lease_token };
+        const put = () =>
+          createManagedBrowserTask(
+            f.execution,
+            {
+              runId: f.run,
+              targetId: f.target,
+              startUrl: 'https://example.com/',
+              allowedDomains: ['example.com'],
+              steps: [],
+              toolCallId: randomUUID(),
+            },
+            lease,
+          );
+        const start = (taskId: string) =>
+          startManagedBrowserTask({ context: f.execution, taskId, lease });
+        return { f, put, start };
+      };
+      try {
+        const { f, put, start } = await create();
+        const first = await put();
+        const second = await put();
+        const third = await put();
+        const foreign = await create();
+        const independent = await foreign.put();
+        const acquired = deferred<void>();
+        const release = deferred<void>();
+        const holder = db.begin(async (tx) => {
+          expect(await tryBrowserAccountLock(tx, f.user)).toBe(true);
+          acquired.resolve();
+          await release.promise;
+        });
+        await acquired.promise;
+        try {
+          await expect(start(first.id)).rejects.toThrow();
+          await expect(foreign.start(independent.id)).resolves.toMatchObject({
+            task: { status: 'running' },
+          });
+        } finally {
+          release.resolve();
+          await holder;
+        }
+        await expect(start(third.id)).rejects.toThrow();
+        await expect(start(first.id)).resolves.toMatchObject({
+          task: { status: 'running' },
+        });
+        await expect(start(second.id)).rejects.toThrow();
+        // The fixture can release the physical slot. The production proof
+        // path itself remains covered in the browser lifecycle tests.
+        await db`update allrice_managed_browser_tasks set status='succeeded',completed_at=clock_timestamp() where id=${first.id}`;
+        await expect(start(third.id)).rejects.toThrow();
+        await expect(start(second.id)).resolves.toMatchObject({
+          task: { status: 'running' },
+        });
+        vi.stubEnv('ALLRICE_BROWSER_QUOTA_LIMIT', '2');
+        await expect(start(third.id)).resolves.toMatchObject({
+          task: { status: 'running' },
+        });
+      } finally {
+        vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', undefined);
+        vi.stubEnv('ALLRICE_BROWSER_QUOTA_SCOPE', undefined);
+        vi.stubEnv('ALLRICE_BROWSER_QUOTA_LIMIT', undefined);
+      }
+    });
+
+    it('lists only private login metadata and clears the encrypted site state', async () => {
+      const f = await createLocalBrowserFixture(db, storageRoot, {
+        open: false,
+      });
+      await db`insert into allrice_sessions(id,user_id,token_hash,expires_at)
+        values(${f.context.sessionId},${f.user},${runtimePolicyDigest(f.user).slice(7)},clock_timestamp()+interval '5 minutes')`;
+      const owner = {
+        personId: f.user,
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      };
+      const cookie = {
+        name: 'session',
+        value: 'synthetic-sensitive-cookie',
+        domain: 'example.com',
+        path: '/',
+        expires: -1,
+        sameSite: 'Lax',
+        httpOnly: true,
+        secure: true,
+      };
+      await expect(
+        db.begin((tx) =>
+          saveSidebarBrowserLogin(tx, owner, 'https://example.com', [cookie]),
+        ),
+      ).resolves.toBe(true);
+      const [row] =
+        await db`select envelope from allrice_sidebar_browser_logins where owner_id=${f.user}`;
+      expect(JSON.stringify(row)).not.toContain(cookie.value);
+      expect(
+        JSON.stringify(await listSidebarBrowserLogins(f.context, db)),
+      ).not.toContain(cookie.value);
+      await expect(
+        loadSidebarBrowserLogin(owner, 'https://example.com', db),
+      ).resolves.toEqual([cookie]);
+      await expect(
+        loadSidebarBrowserLogin(owner, 'https://sub.example.com', db),
+      ).resolves.toEqual([]);
+      async function assertCurrentAuthorityRequired() {
+        await expect(listSidebarBrowserLogins(f.context, db)).rejects.toThrow(
+          'BROWSER_LOGIN_STATE_UNAVAILABLE',
+        );
+        await expect(
+          clearSidebarBrowserLogins(f.context, 'https://example.com', db),
+        ).rejects.toThrow('BROWSER_LOGIN_STATE_UNAVAILABLE');
+      }
+      await db`update allrice_memberships set role='viewer'
+        where organization_id=${f.org} and user_id=${f.user}`;
+      await assertCurrentAuthorityRequired();
+      await db`update allrice_memberships set role='member'
+        where organization_id=${f.org} and user_id=${f.user}`;
+      await db`update allrice_organizations set archived_at=clock_timestamp() where id=${f.org}`;
+      await assertCurrentAuthorityRequired();
+      await db`update allrice_organizations set archived_at=null where id=${f.org}`;
+      await expect(
+        loadSidebarBrowserLogin(owner, 'https://example.com', db),
+      ).resolves.toEqual([cookie]);
+      await expect(
+        clearSidebarBrowserLogins(f.context, 'https://example.com', db),
+      ).resolves.toEqual([]);
+      await expect(
+        loadSidebarBrowserLogin(owner, 'https://example.com', db),
+      ).resolves.toEqual([]);
+      await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${f.context.sessionId}`;
+      await expect(listSidebarBrowserLogins(f.context, db)).rejects.toThrow(
+        'BROWSER_LOGIN_STATE_UNAVAILABLE',
+      );
     });
 
     it.each([

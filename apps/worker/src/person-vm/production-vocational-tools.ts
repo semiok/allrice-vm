@@ -619,6 +619,7 @@ export async function executeVocationalCall(input: {
     toolSchemaDigest: declaration.schemaDigest,
     argumentsDigest: runtimePolicyDigest(args),
   };
+  const witnessId = randomUUID();
   let backendAdmissionStarted = false;
   let personalResourceSource: { name: string; revision: string } | undefined;
   const prepare = async (transaction: BusinessTransaction) => {
@@ -632,7 +633,6 @@ export async function executeVocationalCall(input: {
       and owner_id=${run.ownerId} and state='running' and visibility='private'
       and execution_spec->>'generation'='4.0' for no key update`;
     if (!locked) throw unavailable();
-    const witnessId = randomUUID();
     const [prior] =
       await transaction`select 1 from allrice_run_events where run_id=${run.runId}
       and event_type='harness.native' and payload @> ${transaction.json({
@@ -842,12 +842,18 @@ export async function executeVocationalCall(input: {
       }
     };
   };
-  // An act can hit the open workspace's heartbeat at Root NOWAIT. Recheck
-  // admission and rewrite the witness together. Never replay the driver call.
+  // Retry the complete SQL admission together with its witness. The
+  // physical dispatch remains outside both the transaction and its retry.
   const prepared =
-    browserCommand === 'act'
+    browserCommand === 'act' ||
+    browserCommand === 'open' ||
+    browserCommand === 'verify' ||
+    tool.ref === 'browser.run'
       ? withRetryableTransaction(db, prepare, {
-          site: 'd_entry_browser_action',
+          site:
+            browserCommand === 'act'
+              ? 'd_entry_browser_action'
+              : 'd_entry_browser_registration',
           signal,
           retryLockTimeout: true,
         })

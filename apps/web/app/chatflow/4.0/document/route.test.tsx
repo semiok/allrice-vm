@@ -170,6 +170,22 @@ it('retires the old carrier and stops HEAD before either startup path', () => {
   expect(requestAccount).not.toHaveBeenCalled();
 });
 
+it.each(['0', '1'])(
+  'only advertises the cloud sidebar when enabled (%s)',
+  async (enabled) => {
+    vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', enabled);
+    try {
+      const response = await account(request());
+      expect(response.status).toBe(200);
+      expect(
+        (await response.text()).includes('"sidebarBrowserEnabled":true'),
+      ).toBe(enabled === '1');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
 it.each([
   [query + '&nativeSessionId=forged', 'document'],
   [query + '&workspaceId=' + selection.workspaceId, 'document'],

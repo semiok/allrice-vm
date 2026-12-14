@@ -82,10 +82,10 @@ describe('click retains its bounded causal navigation barrier', () => {
       const handle = {
         isVisible: async () => true,
         dispose: async () => {},
-        evaluate: async (_fn: unknown, id?: string) =>
-          id
+        evaluate: async (_fn: unknown, selection?: { id: string }) =>
+          selection
             ? {
-                id,
+                id: selection.id,
                 tag: 'button',
                 inputType: '',
                 sensitive: false,

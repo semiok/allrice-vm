@@ -413,7 +413,10 @@ export async function startAllRiceWeb({
   portalEntries();
   const handle = createDevRequestHandler(lifecycle, app.getRequestHandler());
   if (transportServer) {
-    transportServer.sidebarBrowserGateway = createSidebarBrowserGateway({ port, browserSession });
+    transportServer.sidebarBrowserGateway = createSidebarBrowserGateway({
+      port,
+      browserSession,
+    });
     transportServer.nativeFollowGateway = createNativeSubagentFollowGateway({
       port,
     });

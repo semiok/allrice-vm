@@ -142,40 +142,69 @@ export async function loadSidebarBrowserLogin(
   }
 }
 
-export function manageSidebarBrowserLogins(
+type LoginQuery = ReturnType<typeof getDatabase> | TransactionSql;
+
+function loginPrincipal(context: RequestContext) {
+  const { actor, organizationId, workspaceId, sessionId } = context;
+  if (actor.type !== 'user' || !workspaceId || !sessionId)
+    throw Error('BROWSER_LOGIN_STATE_UNAVAILABLE');
+  return { personId: actor.id, organizationId, workspaceId, sessionId };
+}
+
+function loginAuthority(
+  db: LoginQuery,
+  owner: ReturnType<typeof loginPrincipal>,
+) {
+  const { personId, organizationId, workspaceId, sessionId } = owner;
+  return db`
+    select s.id from allrice_sessions s
+    join allrice_users u on u.id=s.user_id and u.status='active'
+    join allrice_organizations o on o.id=${organizationId} and o.archived_at is null
+    join allrice_workspaces w on w.id=${workspaceId} and w.organization_id=o.id and w.archived_at is null
+    where s.id=${sessionId} and s.user_id=${personId} and s.revoked_at is null and s.expires_at>clock_timestamp()
+      and exists(select 1 from allrice_memberships m where m.user_id=s.user_id and m.organization_id=o.id
+        and (m.workspace_id is null or m.workspace_id=w.id) and m.active and m.role in ('admin','member'))`;
+}
+
+export async function listSidebarBrowserLogins(
   context: RequestContext,
-  action: { type: 'list' } | { type: 'clear'; origin: string | null },
+  db: LoginQuery = getDatabase(),
+) {
+  const owner = loginPrincipal(context);
+  const { personId, organizationId, workspaceId } = owner;
+  // Authorize and read metadata in one statement. The outer row distinguishes
+  // an authenticated empty list from an expired or revoked login.
+  const rows = await db<{ origin: string | null; last_used_at: Date | null }[]>`
+    select saved.origin,saved.last_used_at from (${loginAuthority(db, owner)}) admitted
+    left join lateral (
+      select origin,last_used_at from allrice_sidebar_browser_logins
+      where organization_id=${organizationId} and workspace_id=${workspaceId}
+        and owner_id=${personId} and expires_at>clock_timestamp()
+      order by last_used_at desc,origin limit 50
+    ) saved on true
+    order by saved.last_used_at desc,saved.origin`;
+  if (!rows.length) throw Error('BROWSER_LOGIN_STATE_UNAVAILABLE');
+  return rows.flatMap(({ origin, last_used_at }) =>
+    origin && last_used_at
+      ? [{ origin, lastUsedAt: last_used_at.toISOString() }]
+      : [],
+  );
+}
+
+export function clearSidebarBrowserLogins(
+  context: RequestContext,
+  site: string | null,
   db = getDatabase(),
 ) {
-  const { actor, organizationId, workspaceId, sessionId } = context;
-  if (actor.type !== 'user' || !workspaceId)
-    throw Error('BROWSER_LOGIN_STATE_UNAVAILABLE');
-  const origin =
-    action.type === 'clear' && action.origin
-      ? sidebarLoginOrigin(action.origin)
-      : null;
-  // Recheck the authenticated scope in the same transaction as the metadata read or deletion.
+  const owner = loginPrincipal(context);
+  const { personId, organizationId, workspaceId } = owner;
+  const origin = site ? sidebarLoginOrigin(site) : null;
   return db.begin(async (tx) => {
-    const [current] = await tx`
-      select s.id from allrice_sessions s
-      join allrice_users u on u.id=s.user_id and u.status='active'
-      join allrice_workspaces w on w.id=${workspaceId} and w.organization_id=${organizationId} and w.archived_at is null
-      where s.id=${sessionId} and s.user_id=${actor.id} and s.revoked_at is null and s.expires_at>clock_timestamp()
-        and exists(select 1 from allrice_memberships m where m.user_id=s.user_id and m.organization_id=w.organization_id
-          and (m.workspace_id is null or m.workspace_id=w.id) and m.active)
-      for share of s`;
+    const [current] = await tx`${loginAuthority(tx, owner)} for share of s`;
     if (!current) throw Error('BROWSER_LOGIN_STATE_UNAVAILABLE');
-    if (action.type === 'clear') {
-      await tx`delete from allrice_sidebar_browser_logins where organization_id=${organizationId}
-        and workspace_id=${workspaceId} and owner_id=${actor.id} and (${origin}::text is null or origin=${origin})`;
-    }
-    const list = await tx<{ origin: string; last_used_at: Date }[]>`
-      select origin,last_used_at from allrice_sidebar_browser_logins where organization_id=${organizationId}
-        and workspace_id=${workspaceId} and owner_id=${actor.id} and expires_at>clock_timestamp()
-      order by last_used_at desc,origin limit 50`;
-    return list.map((row) => ({
-      origin: row.origin,
-      lastUsedAt: row.last_used_at.toISOString(),
-    }));
+    await tx`delete from allrice_sidebar_browser_logins where organization_id=${organizationId}
+      and workspace_id=${workspaceId} and owner_id=${personId} and (${origin}::text is null or origin=${origin})
+      and exists(${loginAuthority(tx, owner)})`;
+    return listSidebarBrowserLogins(context, tx);
   });
 }

@@ -176,12 +176,14 @@ export * from './browser-control-authority.ts';
 export {
   createDEntryBrowserRun,
   createDEntryBrowserAction,
+  readDEntryBrowserHandoff,
   finishDEntryBrowserAction,
   listDEntryBrowserProfiles,
   recordDEntryBrowserObservation,
   requestDEntryBrowserClose,
   reserveDEntryBrowserRun,
   finishDEntryBrowserRun,
+  recordRecoveredDEntryBrowserStop,
   requestDEntrySidebarControl,
   acknowledgeDEntrySidebarControl,
 } from './d-entry-browser-run.ts';

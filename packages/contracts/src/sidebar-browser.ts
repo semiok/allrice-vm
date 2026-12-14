@@ -5,8 +5,8 @@ import { DEntrySelectionInputSchema } from './d-entry.ts';
 export const sidebarBrowserSocketPath = '/api/v1/d-entry/sidebar-browser';
 export const sidebarBrowserWorkerPath = '/internal/d-entry/sidebar-browser';
 
-export function sidebarBrowserEnabled(env = process.env) {
-  return env.ALLRICE_SIDEBAR_BROWSER_ENABLED === '1';
+export function sidebarBrowserEnabled() {
+  return process.env.ALLRICE_SIDEBAR_BROWSER_ENABLED === '1';
 }
 
 export const sidebarBrowserSelection = DEntrySelectionInputSchema.extend({
@@ -85,7 +85,7 @@ export const sidebarBrowserControl = z.strictObject({
   action: z.enum(['takeover', 'return', 'close']),
   fence: sidebarBrowserBinding.shape.fence,
   requestId: UuidSchema,
-  saveLogin: z.boolean().default(false),
+  saveLoginOrigin: z.string().max(512).url().nullable().default(null),
 });
 
 export const sidebarBrowserMessage = z.discriminatedUnion('kind', [

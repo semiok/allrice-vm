@@ -62,7 +62,8 @@ export async function readDEntrySidebarBrowser(
       and e.payload#>>'{session,parentNativeSessionId}' is null
       and (${target?.id ?? null}::uuid is null or (w.id=${target?.id ?? null} and w.control_fence=${target?.fence ?? null}
         and w.expires_at>clock_timestamp() and t.status='running' and w.state in ('agent','human','paused')))
-    order by (w.state not in ('closed','unknown')) desc,w.created_at desc,w.id desc limit 1`;
+    order by (t.status='running' and w.state not in ('closed','unknown')) desc,
+      (w.state not in ('closed','unknown')) desc,w.created_at desc,w.id desc limit 1`;
   if (!row) return null;
   const mode =
     row.task_status === 'queued' && row.state === 'starting'

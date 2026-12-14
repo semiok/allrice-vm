@@ -33,6 +33,7 @@ import {
 import {
   startBrowserControlDriver,
   type BrowserDriver,
+  type BrowserDriverFactory,
   type BrowserRequestEffect,
 } from './driver.js';
 type Database = ReturnType<typeof getDatabase>;
@@ -131,7 +132,7 @@ export function startBrowserWorkspaceController(
     storage: StoragePort;
     signal?: AbortSignal;
     database?: Database;
-    driver?: typeof startBrowserControlDriver;
+    driver?: BrowserDriverFactory;
   },
 ): BrowserController {
   if (!initial.task_id) throw Error('BROWSER_CLOUD_TARGET_REQUIRED');

@@ -1,7 +1,10 @@
+import { constants } from 'node:fs';
+import { access } from 'node:fs/promises';
 import { chromium, type Browser, type BrowserContext } from 'playwright-core';
 import { browserOriginAllowed } from '@allrice/contracts';
 import {
   createControlledBrowserRenderer,
+  type BrowserDriver,
   type BrowserDriverOptions as RendererOptions,
   type LiveBrowserDriver,
 } from '@allrice/browser-control';
@@ -24,9 +27,20 @@ export type BrowserDriverOptions = Omit<RendererOptions, 'authorizeUrl'> & {
   /** The native stream requires the Chromium revision bundled with Playwright. */
   live?: true;
   loginCookies?: Awaited<ReturnType<BrowserContext['cookies']>>;
+  onChromiumProcess?: (pid: number) => Promise<void>;
 };
+export type BrowserDriverFactory = (
+  options: BrowserDriverOptions,
+) => Promise<BrowserDriver | LiveBrowserDriver>;
 
 let nodeBrowsers = 0;
+const connectedBrowsers = new Map<Browser, boolean>();
+
+export function hasConnectedBrowserDriver(live: boolean) {
+  return [...connectedBrowsers].some(
+    ([browser, streamed]) => live === streamed && browser.isConnected(),
+  );
+}
 
 function nodeBrowserLimit() {
   const configured = Number(process.env.ALLRICE_BROWSER_NODE_LIMIT ?? 4);
@@ -40,10 +54,12 @@ export async function startBrowserControlDriver(
   options: BrowserDriverOptions,
 ): Promise<LiveBrowserDriver> {
   const executablePath = options.live
-    ? undefined
+    ? chromium.executablePath()
     : await resolveManagedBrowserExecutable();
-  if (!options.live && !executablePath)
+  if (!executablePath) throw Error('BROWSER_EXECUTABLE_MISSING');
+  await access(executablePath, constants.X_OK).catch(() => {
     throw Error('BROWSER_EXECUTABLE_MISSING');
+  });
   const origins = new Set(
     options.profile.origins.map((o) => new URL(o).hostname),
   );
@@ -71,7 +87,8 @@ export async function startBrowserControlDriver(
     options.onStarting?.();
     starting = true;
     browser = await chromium.launch({
-      executablePath,
+      executablePath: options.live ? undefined : executablePath,
+      channel: options.live ? 'chromium' : undefined,
       headless: true,
       chromiumSandbox,
       proxy: {
@@ -85,8 +102,22 @@ export async function startBrowserControlDriver(
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1',
         '--proxy-bypass-list=<-loopback>',
+        ...(options.live
+          ? ['--disable-breakpad', '--disable-crash-reporter']
+          : []),
       ],
     });
+    if (options.onChromiumProcess) {
+      const admin = await browser.newBrowserCDPSession();
+      try {
+        const { processInfo } = await admin.send('SystemInfo.getProcessInfo');
+        const main = processInfo.find(({ type }) => type === 'browser');
+        if (!main) throw Error('BROWSER_PROCESS_PROOF_UNAVAILABLE');
+        await options.onChromiumProcess(main.id);
+      } finally {
+        await admin.detach();
+      }
+    }
     context = await browser.newContext({
       acceptDownloads: options.profile.allowDownloads,
       serviceWorkers: 'block',
@@ -100,12 +131,15 @@ export async function startBrowserControlDriver(
       options,
       proxy.close,
     );
+    const connected = browser;
+    connectedBrowsers.set(connected, Boolean(options.live));
     let timer: NodeJS.Timeout | undefined;
     let active = 0;
     let closing: Promise<void> | undefined;
     const idleTimeout = options.idleTimeoutMs ?? 120_000;
     const close = () => {
       clearTimeout(timer);
+      connectedBrowsers.delete(connected);
       return (closing ??= renderer.close().then(() => {
         nodeBrowsers--;
         options.onClosed?.();
@@ -138,7 +172,7 @@ export async function startBrowserControlDriver(
       input: (event) => run(() => renderer.input(event)),
       close,
     };
-  } catch {
+  } catch (error) {
     const closed = await Promise.allSettled([
       (async () => {
         try {
@@ -151,8 +185,14 @@ export async function startBrowserControlDriver(
     ]);
     // A failed launch can have crossed the process start boundary without
     // returning a Browser. Keep the operation charged until it can be proven.
+    const beforeSpawn =
+      !browser &&
+      error instanceof Error &&
+      /^browserType\.launch:\s*(?:Executable doesn't exist at|Host system is missing dependencies to run browsers)/.test(
+        error.message,
+      );
     if (
-      (!starting || browser) &&
+      (!starting || browser || beforeSpawn) &&
       closed.every(({ status }) => status === 'fulfilled')
     ) {
       nodeBrowsers--;

@@ -146,6 +146,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
   );
   const cancel = () =>
     op.ledger.cancelDEntryOperation(scope, operationId, randomUUID());
+  let unsubscribe: (() => Promise<void>) | undefined;
   try {
     if (op.snapshot.status === 'waiting_user')
       await requestRuntimeActionApproval(
@@ -210,7 +211,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
     monitor.unref();
     let changed = new AbortController();
     const wake = () => changed.abort();
-    const unsubscribe = sidebar
+    unsubscribe = sidebar
       ? subscribeDEntryTaskWakeups(op.claim.session.personId, {
           receive: wake,
           rescan: wake,
@@ -268,7 +269,6 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       outcome = closed ? (lifetime.aborted ? 'canceled' : 'failed') : 'unknown';
     } finally {
       clearInterval(monitor);
-      await unsubscribe?.();
       subscription.close();
       await Promise.all(pending);
     }
@@ -327,5 +327,6 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
   } finally {
     subscription.close();
     await Promise.all(pending);
+    await unsubscribe?.();
   }
 }

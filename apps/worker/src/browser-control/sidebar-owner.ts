@@ -2,7 +2,6 @@ import { randomUUID } from 'node:crypto';
 import {
   acknowledgeDEntrySidebarControl,
   requestDEntrySidebarControl,
-  sidebarLoginOrigin,
   type createDEntryBrowserRun,
   type getDatabase,
 } from '@allrice/database';
@@ -23,6 +22,11 @@ type Viewer = {
   point(point: Point): void;
   stop(): void;
 };
+export type SidebarViewerConnection = {
+  detach(): void;
+  input(event: SidebarBrowserInput): Promise<void>;
+  control(request: SidebarBrowserControl): Promise<void>;
+};
 
 export class SidebarBrowserOwner {
   mode: SidebarBrowserView['mode'] = 'starting';
@@ -30,7 +34,9 @@ export class SidebarBrowserOwner {
   latest: BrowserObservation | null = null;
   driver?: LiveBrowserDriver;
   private viewer?: Viewer;
+  private inputViewer?: Viewer;
   private viewing?: Promise<void>;
+  private draining?: Promise<void>;
   private inputInFlight?: Promise<void>;
   private aiInFlight?: Promise<void>;
   private returned?: (value: BrowserObservation) => void;
@@ -48,15 +54,33 @@ export class SidebarBrowserOwner {
   }
 
   async assertHuman(fence: number) {
-    this.requireHuman(fence);
+    const viewer = this.inputViewer;
+    this.requireHuman(fence, viewer);
     await this.check();
-    this.requireHuman(fence);
+    this.requireHuman(fence, viewer);
   }
 
-  private requireHuman(fence: number) {
+  private requireHuman(fence: number, viewer?: Viewer) {
     this.signal.throwIfAborted();
-    if (this.mode !== 'human' || this.fence !== fence || this.transition)
+    if (
+      !viewer ||
+      this.viewer !== viewer ||
+      this.mode !== 'human' ||
+      this.fence !== fence ||
+      this.transition
+    )
       throw Error('BROWSER_HUMAN_REQUIRED');
+  }
+
+  assertModelObservation(fence: number) {
+    this.signal.throwIfAborted();
+    if (
+      this.fence !== fence ||
+      (this.mode !== 'resuming' &&
+        (this.transition ||
+          (this.mode !== 'agent' && this.mode !== 'starting')))
+    )
+      throw Error('BROWSER_CONTROL_CHANGED');
   }
 
   beginAgent(fence: number) {
@@ -77,10 +101,11 @@ export class SidebarBrowserOwner {
     };
   }
 
-  waitForReturn(signal = this.signal) {
+  waitForReturn(caller = this.signal) {
+    const signal = AbortSignal.any([this.signal, caller]);
+    signal.throwIfAborted();
     if (this.mode === 'agent' && this.latest)
       return Promise.resolve(this.latest);
-    signal.throwIfAborted();
     return new Promise<BrowserObservation>((resolve, reject) => {
       const fail = () => {
         this.returned = undefined;
@@ -139,22 +164,37 @@ export class SidebarBrowserOwner {
   private disconnect() {
     const current = this.viewer;
     this.viewer = undefined;
-    current?.stop();
+    this.inputViewer = undefined;
     const driver = this.driver;
+    if (current && driver) {
+      this.draining = Promise.all([
+        this.draining,
+        this.inputInFlight?.catch(() => undefined),
+      ])
+        .then(() => driver.clearInput())
+        .catch(() => {
+          if (!this.signal.aborted)
+            this.abort(Error('BROWSER_INPUT_STATE_UNKNOWN'));
+        });
+    }
+    current?.stop();
     this.viewing = driver?.stopScreencast().catch(() => {
       if (!this.signal.aborted)
         this.abort(Error('BROWSER_SCREENCAST_STOP_FAILED'));
     });
   }
 
-  async attach(fence: number, viewer: Viewer) {
+  async attach(
+    fence: number,
+    viewer: Viewer,
+  ): Promise<SidebarViewerConnection> {
     await this.check();
     const driver = this.driver;
     if (!driver || !this.canView(fence) || this.viewer)
       throw Error('BROWSER_VIEW_UNAVAILABLE');
     this.viewer = viewer;
     try {
-      await this.viewing;
+      await Promise.all([this.viewing, this.draining]);
       if (this.viewer !== viewer || !this.canView(fence))
         throw Error('BROWSER_VIEW_UNAVAILABLE');
       await driver.startScreencast((frame) => {
@@ -166,19 +206,12 @@ export class SidebarBrowserOwner {
       if (this.viewer === viewer) this.disconnect();
       throw Error('BROWSER_VIEW_UNAVAILABLE');
     }
-    return () => {
-      if (this.viewer !== viewer) return;
-      this.disconnect();
-      const clear = () =>
-        driver.clearInput().catch(() => {
-          if (!this.signal.aborted)
-            this.abort(Error('BROWSER_INPUT_STATE_UNKNOWN'));
-        });
-      this.inputInFlight = Promise.resolve(this.inputInFlight).then(clear);
-      const pending = this.inputInFlight;
-      void pending.finally(() => {
-        if (this.inputInFlight === pending) this.inputInFlight = undefined;
-      });
+    return {
+      detach: () => {
+        if (this.viewer === viewer) this.disconnect();
+      },
+      input: (event) => this.input(fence, viewer, event),
+      control: (request) => this.control(viewer, request),
     };
   }
 
@@ -187,10 +220,15 @@ export class SidebarBrowserOwner {
       this.viewer?.point(point);
   }
 
-  async input(fence: number, event: SidebarBrowserInput) {
-    this.requireHuman(fence);
+  private async input(
+    fence: number,
+    viewer: Viewer,
+    event: SidebarBrowserInput,
+  ) {
+    this.requireHuman(fence, viewer);
     const driver = this.driver;
     if (!driver || this.inputInFlight) throw Error('BROWSER_INPUT_BUSY');
+    this.inputViewer = viewer;
     const pending = driver.input(event);
     this.inputInFlight = pending;
     try {
@@ -200,11 +238,12 @@ export class SidebarBrowserOwner {
     }
   }
 
-  async control(request: SidebarBrowserControl) {
+  private async control(viewer: Viewer, request: SidebarBrowserControl) {
     const driver = this.driver;
     const oldMode = this.mode;
     if (
       !driver ||
+      this.viewer !== viewer ||
       !this.canView(request.fence) ||
       (request.action === 'return'
         ? oldMode !== 'human'
@@ -218,9 +257,9 @@ export class SidebarBrowserOwner {
     try {
       if (request.action === 'return') {
         await this.inputInFlight;
-        await driver.clearInput();
-        if (await driver.needsLogin()) throw Error('BROWSER_LOGIN_REQUIRED');
+        await driver.prepareForReturn();
       }
+      if (this.viewer !== viewer) throw Error('BROWSER_CONTROL_CHANGED');
       this.fence = await requestDEntrySidebarControl(
         this.opening,
         this.leaseToken,
@@ -244,7 +283,7 @@ export class SidebarBrowserOwner {
         this.abort(Error('BROWSER_CLOSE_REQUESTED'));
         return;
       }
-      await Promise.all([this.aiInFlight, this.inputInFlight, this.viewing]);
+      await Promise.all([this.aiInFlight, this.draining, this.viewing]);
       this.signal.throwIfAborted();
       if (request.action === 'takeover') {
         await acknowledgeDEntrySidebarControl(
@@ -257,10 +296,11 @@ export class SidebarBrowserOwner {
         this.mode = 'human';
       } else {
         const observation = await driver.observeText(this.fence);
-        const origin = request.saveLogin
-          ? sidebarLoginOrigin(driver.address())
-          : null;
-        const cookies = origin ? await driver.loginCookies(origin) : null;
+        const origin = request.saveLoginOrigin;
+        const cookies =
+          origin && driver.siteOrigin() === origin
+            ? await driver.loginCookies(origin).catch(() => null)
+            : null;
         this.latest = await acknowledgeDEntrySidebarControl(
           this.opening,
           this.leaseToken,

@@ -80,6 +80,7 @@ files:
     - apps/worker/src/native-web/owner.sealed-profile.integration.test.ts
     - apps/worker/src/native-web/transport.test.ts
     - apps/web/server/native-subagent-follow.test.mjs
+    - apps/web/server/sidebar-browser.test.mjs
     - apps/worker/dsh/allrice-native-accounting.test.mjs
     - apps/rice-bridge/src/credential-files.test.ts
     - apps/rice-bridge/src/dependency-preparation.test.ts
@@ -135,6 +136,7 @@ files:
     - apps/web/server/project-preview.test.mjs
     - scripts/m1/smoke-reply.browser.test.mjs
   browser+db:
+    - apps/worker/src/native-web/a5-vocational-backends.integration.test.ts
     - packages/dsh-web-composition/tests/employee-account-workbench.browser.test.ts
     - apps/web/lib/d-entry/employee-panels-http.integration.test.ts
     - apps/web/app/chatflow/candidate-memory.browser.test.ts
@@ -154,7 +156,6 @@ files:
   db:
     - apps/worker/src/d-entry/account-stream-authority.integration.test.ts
     - apps/worker/src/worker-database-readiness.integration.test.ts
-    - apps/worker/src/native-web/a5-vocational-backends.integration.test.ts
     - apps/worker/src/native-web/account-authority-cache.integration.test.ts
     - apps/worker/src/native-web/account-host-supervisor.integration.test.ts
     - apps/worker/src/native-web/employee-session-authority.integration.test.ts

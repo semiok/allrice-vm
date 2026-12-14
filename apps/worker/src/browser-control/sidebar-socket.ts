@@ -18,18 +18,26 @@ import {
 import type { BrowserScreencastFrame } from '@allrice/browser-control';
 import { dEntryBearer } from '../d-entry/http.js';
 import { currentSidebarBrowserOwner } from './d-entry-workspace.js';
+import type { SidebarViewerConnection } from './sidebar-owner.js';
 
 const intervalMs = 1000 / 18;
+const bytesPerMillisecond = 1125; // 9 Mbit/s sustained JPEG budget.
 
 /** Each peer has one pending JPEG. Slow readers drop frames at the source. */
 export function sidebarFrameSender(
-  peer: Pick<WebSocket, 'readyState' | 'bufferedAmount' | 'send'>,
+  peer: {
+    readonly readyState: number;
+    readonly bufferedAmount: number;
+    send(packet: Buffer, options: { binary: true; compress: false }): void;
+  },
   fence: number,
   current: () => boolean,
 ) {
   let pending: Buffer | undefined;
   let timer: NodeJS.Timeout | undefined;
   let next = 0;
+  let credit = sidebarBrowserFrameBytes;
+  let creditedAt = performance.now();
   let stopped = false;
   const flush = () => {
     timer = undefined;
@@ -38,12 +46,26 @@ export function sidebarFrameSender(
       return;
     }
     if (!pending) return;
-    next = performance.now() + intervalMs;
+    const now = performance.now();
+    credit = Math.min(
+      sidebarBrowserFrameBytes,
+      credit + (now - creditedAt) * bytesPerMillisecond,
+    );
+    creditedAt = now;
     if (peer.bufferedAmount !== 0) {
       timer = setTimeout(flush, Math.ceil(intervalMs)).unref();
       return;
     }
+    if (credit < pending.length) {
+      timer = setTimeout(
+        flush,
+        Math.ceil((pending.length - credit) / bytesPerMillisecond),
+      ).unref();
+      return;
+    }
     const packet = Buffer.allocUnsafe(4 + pending.length);
+    credit -= pending.length;
+    next = now + intervalMs;
     packet.writeUInt32BE(fence);
     pending.copy(packet, 4);
     pending = undefined;
@@ -92,6 +114,8 @@ export function createSidebarBrowserWorkerSocket() {
       let stopFrames: (() => void) | undefined;
       let detach: (() => void) | undefined;
       let unwatch: (() => void) | undefined;
+      let suspended = false;
+      let generation = 0;
       const close = () => {
         if (signal.aborted) return;
         controller.abort();
@@ -149,7 +173,16 @@ export function createSidebarBrowserWorkerSocket() {
           identity.threadId,
           true,
           false,
-          authorized.watch,
+          {
+            ...authorized.watch,
+            checkVm() {
+              const check = ++generation;
+              suspended = true;
+              void owner.check().then(() => {
+                if (generation === check && !signal.aborted) suspended = false;
+              }, close);
+            },
+          },
         );
         unwatch = watched.close;
         await watched.throughCommit(signal);
@@ -163,7 +196,7 @@ export function createSidebarBrowserWorkerSocket() {
         const frames = sidebarFrameSender(
           ws,
           target.fence,
-          () => !signal.aborted && owner.canView(target.fence),
+          () => !signal.aborted && !suspended && owner.canView(target.fence),
         );
         stopFrames = frames.close;
         const send = (value: unknown) => {
@@ -175,6 +208,7 @@ export function createSidebarBrowserWorkerSocket() {
             ws.send(JSON.stringify(value), { compress: false });
         };
         let ready = false;
+        let connection: SidebarViewerConnection | undefined;
         let busy = false;
         let seq = 0;
         let address: string | null = null;
@@ -193,9 +227,11 @@ export function createSidebarBrowserWorkerSocket() {
             signal.throwIfAborted();
             if (message.kind === 'ready' && !ready) {
               ready = true;
-              const detachViewer = await owner.attach(target.fence, {
+              const viewer = await owner.attach(target.fence, {
                 frame: (frame) => {
+                  if (suspended) return;
                   frames.offer(frame);
+                  if (!connection) return;
                   const view = owner.view();
                   if (view.address !== address) {
                     address = view.address;
@@ -206,17 +242,20 @@ export function createSidebarBrowserWorkerSocket() {
                 stop: close,
               });
               if (signal.aborted) {
-                detachViewer();
+                viewer.detach();
                 return;
               }
-              detach = detachViewer;
-              send({ kind: 'state', view: owner.view() });
-            } else if (!ready || !owner.canView(target.fence)) {
+              connection = viewer;
+              detach = viewer.detach;
+              const view = owner.view();
+              address = view.address;
+              send({ kind: 'state', view });
+            } else if (!connection || !ready || !owner.canView(target.fence)) {
               close();
             } else if (message.kind === 'input' && message.seq > seq) {
               seq = message.seq;
               try {
-                await owner.input(target.fence, message.input);
+                await connection.input(message.input);
                 send({ kind: 'ack', seq });
               } catch {
                 send({ kind: 'ack', seq, failed: true });
@@ -226,13 +265,15 @@ export function createSidebarBrowserWorkerSocket() {
               message.control.fence === target.fence
             ) {
               try {
-                await owner.control(message.control);
+                await connection.control(message.control);
               } catch (error) {
+                const reason = error instanceof Error ? error.message : '';
                 const code =
-                  error instanceof Error &&
-                  error.message === 'BROWSER_LOGIN_REQUIRED'
+                  reason === 'BROWSER_LOGIN_REQUIRED'
                     ? 'LOGIN_REQUIRED'
-                    : 'CONTROL_CHANGED';
+                    : reason === 'BROWSER_PRIVATE_INPUT_LIMIT'
+                      ? 'PRIVATE_INPUT_LIMIT'
+                      : 'CONTROL_CHANGED';
                 send({ kind: 'notice', code });
               }
             } else close();

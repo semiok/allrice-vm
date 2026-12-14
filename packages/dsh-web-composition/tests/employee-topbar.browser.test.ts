@@ -8,6 +8,7 @@ import {
   type BrowserContext,
   type Locator,
   type Page,
+  type WebSocketRoute,
 } from 'playwright-core';
 import {
   afterAll,
@@ -26,9 +27,14 @@ import {
 } from './fixtures/employee-panels/data';
 import type { PanelsIntegration } from './fixtures/employee-panels/client';
 import { childPaneBrowserCases } from './child-pane.browser-cases';
+import type {
+  SidebarBrowserInput,
+  SidebarBrowserView,
+} from '@allrice/contracts';
 
 declare global {
   interface Window {
+    __sidebarBrowserFixture?: boolean;
     __allriceCompositionTest?: {
       openSession: (id: string) => void;
       setTheme: (mode: 'light' | 'dark') => void;
@@ -62,6 +68,14 @@ suite('installed employee topbar and native Start', () => {
   let browser: Browser, context: BrowserContext, page: Page;
   let host: Awaited<ReturnType<typeof startInstalledProfile>>;
   let artifacts: string;
+  let browserView: SidebarBrowserView | undefined;
+  let sidebarJpeg: Buffer | undefined;
+  let sidebarSocket: WebSocketRoute | undefined;
+  let dropNextReturn = false;
+  const returnRequests: Array<string | null> = [];
+  const browserInput: SidebarBrowserInput[] = [];
+  const wireTrace: string[] = [];
+  let savedLogins: Array<{ origin: string; lastUsedAt: string }>;
   const runtimeErrors: string[] = [];
   const command = <K extends keyof PanelsIntegration>(
     name: K,
@@ -214,12 +228,76 @@ suite('installed employee topbar and native Start', () => {
     );
   }, 180_000);
   beforeEach(async ({ task }) => {
+    browserView = task.name.startsWith('opens and hands off the cloud sidebar')
+      ? {
+          id: '00000000-0000-4000-8000-000000000099',
+          fence: 1,
+          mode: 'agent',
+          address: 'https://climate-archive.test/studies',
+          occupyingEmployee: null,
+        }
+      : undefined;
+    savedLogins = [
+      {
+        origin: 'https://climate-archive.test',
+        lastUsedAt: '2026-12-14T08:00:00.000Z',
+      },
+    ];
     context = await browser.newContext({
       viewport: { width: 1440, height: 1000 },
       deviceScaleFactor: 1,
       reducedMotion: 'reduce',
       timezoneId: 'UTC',
     });
+    sidebarJpeg = undefined;
+    sidebarSocket = undefined;
+    dropNextReturn = false;
+    returnRequests.length = 0;
+    browserInput.length = 0;
+    wireTrace.length = 0;
+    if (browserView)
+      await context.routeWebSocket(
+        (url) => url.pathname === '/api/v1/d-entry/sidebar-browser',
+        (socket) => {
+          sidebarSocket = socket;
+          wireTrace.push('fixture attached');
+          socket.onMessage((raw) => {
+            const message = JSON.parse(raw.toString());
+            wireTrace.push(message.kind);
+            if (message.kind === 'ready' && sidebarJpeg) {
+              socket.send(JSON.stringify({ kind: 'state', view: browserView }));
+              const packet = Buffer.alloc(4 + sidebarJpeg.length);
+              packet.writeUInt32BE(browserView!.fence);
+              packet.set(sidebarJpeg, 4);
+              socket.send(packet);
+            } else if (message.kind === 'input') {
+              browserInput.push(message.input);
+              socket.send(JSON.stringify({ kind: 'ack', seq: message.seq }));
+            } else if (message.kind === 'control') {
+              expect(message.control.fence).toBe(browserView!.fence);
+              if (message.control.action === 'return') {
+                returnRequests.push(message.control.saveLoginOrigin);
+                if (dropNextReturn) {
+                  dropNextReturn = false;
+                  void socket.close({ code: 1012 });
+                  return;
+                }
+              }
+              browserView = {
+                ...browserView!,
+                fence: browserView!.fence + 1,
+                mode:
+                  message.control.action === 'takeover'
+                    ? 'human'
+                    : message.control.action === 'return'
+                      ? 'agent'
+                      : 'closed',
+              };
+              void socket.close({ code: 1000 });
+            }
+          });
+        },
+      );
     await context.addInitScript((clock) => {
       Date.now = () => Date.parse(clock);
       // The reviewed child helper uses this older fixture name. Delegate only
@@ -243,12 +321,30 @@ suite('installed employee topbar and native Start', () => {
       await context.addInitScript(() => {
         window.__holdNativeHistory = true;
       });
+    if (browserView)
+      await context.addInitScript(() => {
+        window.__sidebarBrowserFixture = true;
+      });
     page = await context.newPage();
     page.setDefaultTimeout(15_000);
     page.on('pageerror', (error) => runtimeErrors.push(error.message));
     await page.route('**/api/v1/**', async (route) => {
       const request = route.request(),
         url = new URL(request.url());
+      if (browserView && url.pathname === '/api/v1/d-entry/sidebar-browser') {
+        if (request.method() === 'POST') {
+          const origin = request.postDataJSON().origin;
+          savedLogins = savedLogins.filter(
+            (login) => origin !== null && login.origin !== origin,
+          );
+        }
+        await route.fulfill({
+          json: url.searchParams.has('view')
+            ? { logins: savedLogins }
+            : { view: browserView },
+        });
+        return;
+      }
       if (request.method() !== 'GET') {
         await route.fulfill({
           status: 403,
@@ -280,6 +376,242 @@ suite('installed employee topbar and native Start', () => {
     );
     await command('clearInput');
   });
+
+  it(
+    'opens and hands off the cloud sidebar in the native DSH workbench',
+    { timeout: 30_000 },
+    async () => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      page.on('console', (message) => {
+        if (message.type() === 'error') wireTrace.push(message.text());
+      });
+      page.on('websocket', (socket) => {
+        if (socket.url().includes('sidebar-browser')) {
+          wireTrace.push(`opened ${socket.url()}`);
+          socket.on('socketerror', (error) => wireTrace.push(error));
+        }
+      });
+      const jpeg = await page.evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 320;
+        canvas.height = 180;
+        const context = canvas.getContext('2d')!;
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, 320, 180);
+        context.fillStyle = '#151517';
+        context.font = 'bold 16px sans-serif';
+        context.fillText('Climate archive · Studies', 16, 30);
+        context.font = '12px sans-serif';
+        context.fillText('Public research index', 16, 58);
+        return canvas.toDataURL('image/jpeg').split(',')[1];
+      });
+      sidebarJpeg = Buffer.from(jpeg!, 'base64');
+      await page
+        .getByRole('button', { name: '云端浏览器', exact: true })
+        .click();
+      await tab('云端浏览器').waitFor();
+      const panel = page.getByRole('region', {
+        name: '云端浏览器',
+        exact: true,
+      });
+      await panel
+        .getByRole('button', { name: '接管操作', exact: true })
+        .waitFor();
+      expect(
+        await panel.evaluate((node) => {
+          const surface = getComputedStyle(node.parentElement!);
+          return { position: surface.position, minHeight: surface.minHeight };
+        }),
+      ).toEqual({ position: 'relative', minHeight: '0px' });
+      await page
+        .waitForFunction(
+          () =>
+            (
+              document.querySelector(
+                'canvas[aria-label="实时网页画面"]',
+              ) as HTMLCanvasElement
+            )?.width === 320,
+          undefined,
+          { timeout: 5000 },
+        )
+        .catch(async (error: unknown) => {
+          await writeFile(
+            join(artifacts, 'sidebar-wire.json'),
+            JSON.stringify(
+              {
+                wireTrace,
+                location: await page.evaluate(() => ({
+                  url: location.href,
+                  hidden: document.hidden,
+                })),
+              },
+              null,
+              2,
+            ),
+          );
+          throw error;
+        });
+      await shot('sidebar-browser-1440-light-agent');
+      const geometry = (selector: string) =>
+        panel
+          .getByRole('button', { name: selector, exact: true })
+          .evaluate((node) => {
+            const style = getComputedStyle(node);
+            const swatch = document.createElement('canvas').getContext('2d')!;
+            swatch.fillStyle = style.backgroundColor;
+            swatch.fillRect(0, 0, 1, 1);
+            return {
+              height: node.getBoundingClientRect().height,
+              radius: style.borderRadius,
+              foreground: style.color,
+              fill: Array.from(swatch.getImageData(0, 0, 1, 1).data),
+            };
+          });
+      const takeover = await geometry('接管操作');
+      expect(takeover).toEqual({
+        height: 28,
+        radius: '8px',
+        foreground: 'rgb(255, 255, 255)',
+        fill: [18, 19, 22, 255],
+      });
+      browserView = { ...browserView!, mode: 'login' };
+      await panel.getByText('需要登录后继续', { exact: true }).waitFor();
+      await shot('sidebar-browser-1440-light-login');
+      await panel
+        .getByRole('button', { name: '接管操作', exact: true })
+        .last()
+        .click();
+      await panel.getByText('隐私保护中', { exact: true }).waitFor();
+      await page.mouse.move(24, 130);
+      await expect.poll(() => geometry('交还给 AI')).toEqual(takeover);
+      const giveBack = panel.getByRole('button', {
+        name: '交还给 AI',
+        exact: true,
+      });
+      const inputSink = panel.getByRole('textbox', { name: '网页键盘输入' });
+      await expect
+        .poll(() => giveBack.isEnabled(), { timeout: 7000 })
+        .toBe(true);
+      await inputSink.evaluate((input) => {
+        const events: string[] = [];
+        for (const type of [
+          'focus',
+          'blur',
+          'compositionstart',
+          'compositionupdate',
+          'compositionend',
+          'input',
+        ]) {
+          input.addEventListener(type, (event) => {
+            events.push(type + '/' + ((event as InputEvent).data ?? ''));
+            input.dataset.imeEvents = JSON.stringify(events);
+          });
+        }
+      });
+      await panel.locator('canvas[aria-label="实时网页画面"]').click();
+      const keyboard = await context.newCDPSession(page);
+      try {
+        await keyboard.send('Input.imeSetComposition', {
+          text: 'nihao',
+          selectionStart: 5,
+          selectionEnd: 5,
+        });
+        await expect
+          .poll(() =>
+            browserInput.some(
+              (event) => event.type === 'composition' && event.text === 'nihao',
+            ),
+          )
+          .toBe(true);
+        await keyboard.send('Input.insertText', { text: '你好' });
+        await keyboard.send('Input.insertText', { text: ' AllRice' });
+        await expect
+          .poll(() =>
+            browserInput.filter(
+              ({ type }) => type === 'commit' || type === 'text',
+            ),
+          )
+          .toEqual([
+            { type: 'commit', text: '你好' },
+            { type: 'text', text: ' AllRice' },
+          ]);
+        expect(
+          await inputSink.evaluate((node) => node === document.activeElement),
+        ).toBe(true);
+        expect(browserInput.some(({ type }) => type === 'blur')).toBe(false);
+      } catch (error) {
+        await writeFile(
+          join(artifacts, 'sidebar-ime-events.json'),
+          JSON.stringify(
+            {
+              native: await inputSink.getAttribute('data-ime-events'),
+              browserInput,
+            },
+            null,
+            2,
+          ),
+        );
+        throw error;
+      } finally {
+        await keyboard.detach();
+      }
+      await inputSink.blur();
+      await shot('sidebar-browser-1440-light-human');
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await shot('sidebar-browser-1280-light-human');
+      await page.setViewportSize({ width: 390, height: 844 });
+      await command('setTheme', 'dark');
+      await shot('sidebar-browser-390-dark-human');
+      const saveLogin = panel.getByRole('checkbox', {
+        name: '保存此站点的登录状态',
+      });
+      await saveLogin.check();
+      browserView = { ...browserView!, address: 'https://another.test/' };
+      sidebarSocket!.send(JSON.stringify({ kind: 'state', view: browserView }));
+      await panel.getByText('another.test/', { exact: true }).waitFor();
+      expect(await saveLogin.isChecked()).toBe(false);
+
+      dropNextReturn = true;
+      await giveBack.click();
+      await expect.poll(() => returnRequests.slice()).toEqual([null]);
+      // The first return never reached the owner. The original human fence
+      // becomes actionable after reconnect, without replaying that return.
+      await expect
+        .poll(() => giveBack.isEnabled(), { timeout: 7000 })
+        .toBe(true);
+      expect(returnRequests).toEqual([null]);
+      await saveLogin.check();
+      await giveBack.click();
+      await expect
+        .poll(() => returnRequests.slice())
+        .toEqual([null, 'https://another.test']);
+      await panel.getByText('已交还给 AI', { exact: true }).waitFor();
+      await shot('sidebar-browser-390-dark-return');
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await command('setTheme', 'light');
+      browserView = {
+        ...browserView!,
+        mode: 'queued',
+        occupyingEmployee: '自媒体内容官',
+      };
+      await panel.getByText('云端浏览器正由 自媒体内容官 使用中').waitFor();
+      await shot('sidebar-browser-1440-light-queue');
+      browserView = { ...browserView, mode: 'closed' };
+      await panel.getByText('云端实例已释放', { exact: true }).waitFor();
+      await shot('sidebar-browser-1440-light-closed');
+      await panel.getByRole('button', { name: '浏览器更多操作' }).click();
+      await page.getByRole('button', { name: '已保存的登录状态' }).click();
+      const dialog = page.getByRole('dialog', { name: '已保存的登录状态' });
+      await dialog.getByText('climate-archive.test', { exact: true }).waitFor();
+      await shot('sidebar-browser-1440-light-logins');
+      await dialog
+        .getByRole('button', { name: '清除 climate-archive.test 的登录态' })
+        .click();
+      await dialog.getByRole('button', { name: '确认清除' }).click();
+      await dialog.getByText('暂无已保存的登录状态', { exact: true }).waitFor();
+      expect(runtimeErrors).toEqual([]);
+    },
+  );
   afterEach(async (test) => {
     if (test.task.result?.state === 'fail') {
       const id = test.task.id.replace(/\W/g, '-');

@@ -314,6 +314,7 @@ export function createAccountWorkbenchBrowser(
   bootstrap: AccountBootstrap,
   loginSessionId: string,
   assets: ReleasedAssets,
+  sidebarBrowserEnabled = false,
 ) {
   const owner = new AbortController();
   const { signal } = owner;
@@ -2036,6 +2037,7 @@ export function createAccountWorkbenchBrowser(
     get accountId() {
       return accountId;
     },
+    sidebarBrowserEnabled,
     confirmLogout(expectedSessionId) {
       if (signal.aborted || expectedSessionId !== loginSessionId) return false;
       broadcastAuthEpoch('logout', authSourceId);
