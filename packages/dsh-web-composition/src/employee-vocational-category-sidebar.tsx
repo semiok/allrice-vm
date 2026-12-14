@@ -30,12 +30,14 @@ export function VocationalCategorySidebar({
   label,
   categories,
   active,
+  fallback,
   onSelect,
   children,
 }: {
   label: string;
   categories: readonly VocationalCategory[];
   active: string;
+  fallback?: string;
   onSelect(id: string): void;
   children(active: string): ReactNode;
 }) {
@@ -45,9 +47,10 @@ export function VocationalCategorySidebar({
     () => narrowLayout().matches,
     () => false,
   );
-  const value = categories.some(({ id }) => id === active)
-    ? active
-    : categories[0]?.id;
+  const value =
+    categories.find(({ id }) => id === active)?.id ??
+    categories.find(({ id }) => id === fallback)?.id ??
+    categories[0]?.id;
   if (!value) return null;
   function selectCategory(next: string) {
     onSelect(next);

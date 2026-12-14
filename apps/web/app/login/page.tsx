@@ -10,7 +10,7 @@ import {
 import { LoginForm } from './login-form';
 import { buildLoginFallbackScript } from './login-fallback-script';
 import { LoginWorkspace } from './login-workspace';
-import '../styles/auth.css';
+import './login-v1.css';
 
 export const dynamic = 'force-dynamic';
 

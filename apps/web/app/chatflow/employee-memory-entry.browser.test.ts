@@ -530,27 +530,62 @@ suite('U1 employee details personal-memory entry', () => {
       await page.close();
     }
   });
-  it('keeps the employee list available when the original DELETE never arrived', async () => {
-    const { page, button, deletions, deleteChecks, releaseDelete } =
-      await fixture(390, 'unreceived-delete');
+  it.each([
+    { width: 390, height: 844 },
+    { width: 320, height: 200 },
+  ])(
+    'keeps memory rows actionable at $width × $height while deletion needs reconciliation',
+    async ({ width, height }) => {
+      const { page, button, deletions, deleteChecks, releaseDelete } =
+        await fixture(width, 'unreceived-delete', height);
+      try {
+        await button('员工记忆').click();
+        const memory = page.getByRole('button', { name: /^周报偏好/ });
+        await memory.click();
+        await button('删除').click();
+        await button('确认删除').click();
+        await expect.poll(() => deletions.length).toBe(1);
+        releaseDelete();
+        await button('核对删除结果').waitFor();
+        await page.reload();
+        await button('员工记忆').click();
+        await memory.waitFor();
+        const list = page.getByRole('region', {
+          name: '记忆条目',
+          exact: true,
+        });
+        expect(
+          await list.evaluate((element) => element.clientHeight),
+        ).toBeGreaterThanOrEqual(44);
+        await memory.click();
+        await page.getByRole('dialog', { name: '记忆详情' }).waitFor();
+        await button('返回记忆列表').click();
+        await button('核对删除结果').click();
+        await expect.poll(() => deleteChecks.length).toBe(2);
+        await memory.waitFor();
+        expect(deletions).toHaveLength(1);
+      } finally {
+        releaseDelete();
+        await page.close();
+      }
+    },
+  );
+  it('can reach and cancel clear confirmation at 320 × 200', async () => {
+    const { page, button, clears } = await fixture(320, '', 200);
     try {
       await button('员工记忆').click();
-      const memory = page.getByRole('button', { name: /^周报偏好/ });
-      await memory.click();
-      await button('删除').click();
-      await button('确认删除').click();
-      await expect.poll(() => deletions.length).toBe(1);
-      releaseDelete();
-      await button('核对删除结果').waitFor();
-      await page.reload();
-      await button('员工记忆').click();
-      await memory.waitFor();
-      await button('核对删除结果').click();
-      await expect.poll(() => deleteChecks.length).toBe(2);
-      await memory.waitFor();
-      expect(deletions).toHaveLength(1);
+      await page.getByRole('button', { name: /^周报偏好/ }).click();
+      await button('返回记忆列表').click();
+      await button('清空员工记忆').click();
+      const confirm = button('确认清空');
+      await confirm.scrollIntoViewIfNeeded();
+      const bounds = await confirm.boundingBox();
+      expect(bounds!.y).toBeGreaterThanOrEqual(0);
+      expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(200);
+      await button('取消').click();
+      await button('清空员工记忆').waitFor();
+      expect(clears).toHaveLength(0);
     } finally {
-      releaseDelete();
       await page.close();
     }
   });

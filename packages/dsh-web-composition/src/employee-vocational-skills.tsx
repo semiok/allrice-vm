@@ -1506,6 +1506,7 @@ function VocationalView({
           count: entries.length,
         }))}
         active={filters[key]}
+        fallback="all"
         onSelect={(value) =>
           setFilters((current) => ({ ...current, [key]: value }))
         }

@@ -44,7 +44,7 @@ suite('auth submission before and after hydration', () => {
     const cssBuilt = await build({
       absWorkingDir: process.cwd(),
       stdin: {
-        contents: `import './app/dsh-upstream/design-platform.css'; import './app/dsh-upstream/base.css'; import '@allrice/ui/tokens.css'; import './app/styles/base.css'; import './app/styles/auth.css';`,
+        contents: `import './app/dsh-upstream/design-platform.css'; import './app/dsh-upstream/base.css'; import '@allrice/ui/tokens.css'; import './app/styles/base.css'; import './app/styles/auth.css'; import './app/login/login-v1.css';`,
         resolveDir: resolve('apps/web'),
         loader: 'ts',
       },
@@ -1012,6 +1012,16 @@ suite('login V1 layout, teams and failures in plain words', () => {
             return [css.animationDuration, css.animationTimingFunction];
           });
         expect(await duration(0)).toEqual(['2.4s', 'ease-in-out']);
+        const account = page.getByRole('textbox', {
+          name: '账号',
+          exact: true,
+        });
+        await account.focus();
+        await expect.poll(() => relay.getAttribute('data-paused')).toBe('');
+        expect(await duration(0)).toEqual(['0s', 'ease']);
+        await account.blur();
+        await expect.poll(() => relay.getAttribute('data-paused')).toBeNull();
+        expect(await duration(0)).toEqual(['2.4s', 'ease-in-out']);
         await page.clock.runFor(2400);
         await relay.getByText('正在制作品牌提案', { exact: true }).waitFor();
         expect(await duration(1)).toEqual(['2.4s', 'ease-in-out']);
@@ -1042,6 +1052,10 @@ suite('login V1 layout, teams and failures in plain words', () => {
           else
             await tabs.getByRole('tab', { name: label, exact: true }).click();
           await expect.poll(activeTab).toBe(label);
+          if (index === 1) {
+            await page.clock.runFor(620);
+            expect(await relay.getAttribute('data-switching')).toBeNull();
+          }
           const result = relay.getByRole('button', {
             name: '预览' + title,
             exact: true,

@@ -32,6 +32,12 @@
     gap: var(--ar-space-2);
   }
 
+  /* Leave room for a row when the fixed controls fill the dialog body. */
+  .fixedList > .list {
+    min-block-size: calc(2 * var(--ar-space-10));
+    overscroll-behavior-y: auto;
+  }
+
   .fixedList .footer {
     padding-block-start: var(--ar-space-2);
   }

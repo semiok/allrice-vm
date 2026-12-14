@@ -9,6 +9,7 @@ import '@allrice/ui/tokens.css';
 import '../app/styles/base.css';
 import '../app/styles/auth.css';
 import '../app/styles/focus.css';
+import '../app/login/login-v1.css';
 
 if (new URLSearchParams(location.search).get('theme') === 'dark')
   document.body.setAttribute('data-ds-dark-theme', '');

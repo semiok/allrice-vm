@@ -42,6 +42,7 @@ export function EmployeeShowcase() {
   const previewHost = useRef<HTMLDivElement>(null);
   const [selected, setSelected] = useState<ShowcaseTeamId>();
   const [phase, setPhase] = useState(0);
+  const [switching, setSwitching] = useState(false);
   const [motion, setMotion] = useState<'paused' | 'playing' | 'reduced'>(
     'paused',
   );
@@ -98,6 +99,12 @@ export function EmployeeShowcase() {
     return () => window.clearTimeout(timer);
   }, [motion, phase, teamId]);
 
+  useEffect(() => {
+    if (!selected) return;
+    const timer = window.setTimeout(() => setSwitching(false), 620);
+    return () => window.clearTimeout(timer);
+  }, [selected]);
+
   return (
     <>
       <section
@@ -116,6 +123,7 @@ export function EmployeeShowcase() {
               if (value === teamId) return;
               setSelected(value);
               setPhase(0);
+              setSwitching(true);
             }}
             label="选择团队"
             className="auth-team-tabs"
@@ -129,7 +137,7 @@ export function EmployeeShowcase() {
               aria-labelledby={`auth-team-${teamId}`}
               data-team={teamId}
               data-step={step}
-              data-switching={selected !== undefined ? '' : undefined}
+              data-switching={switching ? '' : undefined}
               data-paused={motion !== 'playing' ? '' : undefined}
             >
               <svg

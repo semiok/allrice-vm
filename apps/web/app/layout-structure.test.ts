@@ -65,6 +65,20 @@ describe('root layout structure', () => {
     );
   });
 
+  it('loads the login showcase and its artwork from the login route', () => {
+    const login = readFileSync(
+      new URL('./login/page.tsx', import.meta.url),
+      'utf8',
+    );
+    expect(login).toContain("import './login-v1.css';");
+    expect(layoutSource).not.toContain('login-v1.css');
+    const sharedAuth = readFileSync(
+      new URL('./styles/auth.css', import.meta.url),
+      'utf8',
+    );
+    expect(sharedAuth).not.toMatch(/url\s*\(/);
+  });
+
   it('does not retain selectors for deleted shell surfaces', () => {
     expect(sharedStyles).not.toMatch(
       /\.app-shell|\.app-sidebar|\.employee-panel-only|\.automation-shell|\.automation-main|\.automation-context/,
