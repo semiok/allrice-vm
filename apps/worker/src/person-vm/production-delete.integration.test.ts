@@ -5012,6 +5012,8 @@ suite(
         { createDEntryNativeGateway },
         { controlAccountWorkbench, renderAccountWorkbenchDocument },
         { POST: createConversation },
+        { default: employeeEntryPage },
+        { accountSelectionCookie },
       ] = await Promise.all([
         vi.importActual<{
           AllRiceHttpServer: new (
@@ -5045,9 +5047,20 @@ suite(
           ): Promise<Response>;
           renderAccountWorkbenchDocument(request: Request): Promise<Response>;
         }>('../../../web/lib/d-entry/account-workbench-http.ts'),
-        vi.importActual<
-          typeof import('../../../web/app/api/v1/sessions/route.ts')
-        >('../../../web/app/api/v1/sessions/route.ts'),
+        vi.importActual<{
+          POST(request: Request): Promise<Response>;
+        }>('../../../web/app/api/v1/sessions/route.ts'),
+        vi.importActual<{
+          default(input: {
+            searchParams: Promise<Record<string, string>>;
+          }): Promise<{ props: { href?: string; selection?: unknown } }>;
+        }>('../../../web/app/chatflow/4.0/page.tsx'),
+        vi.importActual<{
+          accountSelectionCookie(
+            organizationId: string,
+            personId: string,
+          ): string;
+        }>('../../../web/lib/d-entry/account-selection.ts'),
       ]);
 
       const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
@@ -5077,7 +5090,18 @@ suite(
               () =>
                 workUnitAsyncStorage.run(
                   createRequestStoreForAPI(request, url),
-                  () => {
+                  async () => {
+                    if (url.pathname === '/chatflow/4.0') {
+                      const { props } = await employeeEntryPage({
+                        searchParams: Promise.resolve(
+                          Object.fromEntries(url.searchParams),
+                        ),
+                      });
+                      return Response.json({
+                        href: props.href,
+                        selection: props.selection,
+                      });
+                    }
                     if (url.pathname === '/api/v1/d-entry/account/document')
                       return renderAccountWorkbenchDocument(webReq);
                     if (url.pathname === '/api/v1/sessions')
@@ -5187,6 +5211,17 @@ suite(
           workspaceId: f.owner.workspaceId,
           employeeInstanceId: f.employee!.id,
         };
+        const savedSelection =
+          accountSelectionCookie(f.owner.organizationId, f.personId) +
+          '=' +
+          encodeURIComponent(JSON.stringify(sel1));
+        const defaultEntry = () =>
+          fetch(`${webOrigin}/chatflow/4.0`, {
+            headers: {
+              ...webHeaders,
+              cookie: webHeaders.cookie + '; ' + savedSelection,
+            },
+          });
 
         // Open BOTH threads on V1 through real Web + Worker path.
         await f.waitForPrepare('ready');
@@ -5215,6 +5250,10 @@ suite(
           expect(v1Root2).toBeTruthy();
           mux1.close();
 
+          const priorEntry = await defaultEntry();
+          expect(priorEntry.status).toBe(200);
+          expect(await priorEntry.json()).toMatchObject({ selection: sel1 });
+
           // Purge V1!
           nativeStates.set(initial.vmId, 'stopped');
           await f.purge(initial.vmId);
@@ -5239,6 +5278,11 @@ suite(
           await expect(
             findExistingDEntryAccountThread(f.owner, employeeSelection),
           ).resolves.toBeNull();
+          const recoveredEntry = await defaultEntry();
+          expect(recoveredEntry.status).toBe(200);
+          expect(await recoveredEntry.json()).toEqual({
+            selection: employeeSelection,
+          });
           const operationId = randomUUID();
           const created = await fetch(
             `${webOrigin}/api/v1/sessions?entry=4.1`,

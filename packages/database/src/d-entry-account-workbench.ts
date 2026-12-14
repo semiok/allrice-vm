@@ -20,6 +20,8 @@ import { accountDelegationPrepared } from './d-entry-delegation.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import { observeAccountRead } from './d-entry-account-observation.ts';
 import {
+  accountThreadRootOnDisk,
+  accountThreadRootRecorded,
   hasDEntryActiveAssignment,
   readDEntryEmployeeDirectoryProjection,
   requireDEntryNativeIdentity,
@@ -230,19 +232,8 @@ function readExistingAccountThread(
           ? tx`and s.id=${operationId}`
           : tx`and not ${accountDelegationPrepared(tx)} and (
             v.vm_id is null
-            or (not (v.phase='deleted' and not v.disk_retained) and exists (
-              select 1 from allrice_d_entry_employee_root_claims c
-                where c.thread_id=s.id and c.vm_id=v.vm_id
-              union all
-              select 1 from allrice_d_entry_employee_sessions b
-                where b.thread_id=s.id and b.parent_native_session_id is null and b.vm_id=v.vm_id
-            ))
-            or (${explicitAccountThreadBirth(tx)} and not exists (
-              select 1 from allrice_d_entry_employee_root_claims c where c.thread_id=s.id
-              union all
-              select 1 from allrice_d_entry_employee_sessions b
-                where b.thread_id=s.id and b.parent_native_session_id is null
-            ))
+            or ${accountThreadRootOnDisk(tx)}
+            or (${explicitAccountThreadBirth(tx)} and not ${accountThreadRootRecorded(tx)})
           )`
       }
     order by s.pinned_at desc nulls last,s.updated_at desc,s.id desc limit 1`;

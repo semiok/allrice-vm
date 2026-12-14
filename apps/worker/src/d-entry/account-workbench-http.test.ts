@@ -2881,7 +2881,8 @@ it('binds follow pins to their streams and isolates source denial, failed claims
     ),
   ).rejects.toBeInstanceOf(DEntryA2WriteFrozenError);
   const guestDenied = new RemoteError('remote-access/denied', 'Guest denied', {
-    endpoint: 'session/follow',
+    action: 'session/follow',
+    reason: 'method-unavailable',
   });
   await expect(
     capturedSocket!.sendPinned!(

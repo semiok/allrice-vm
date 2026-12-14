@@ -5,6 +5,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import type { DEntryPrincipalControlScope } from '@allrice/d-entry-principal/types';
 import { getPropertyDescriptor, type Context } from '@deepseek-ai/cordis';
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import { expect, it, vi } from 'vitest';
@@ -232,7 +233,7 @@ it('routes only allowed native presentation revision hints to the account event 
   }
 });
 
-function fixture() {
+function fixture(withHistory = true) {
   const organizationId = randomUUID();
   const personId = randomUUID();
   const root = {
@@ -281,6 +282,9 @@ function fixture() {
     readArchived: vi.fn(),
   };
   const signal = new AbortController().signal;
+  const scopeId = randomUUID();
+  const invokePage = vi.fn<DEntryPrincipalControlScope['invokePage']>();
+  const scope = { invokePage, revoked: signal } as DEntryPrincipalControlScope;
   const title = 'New' + ' '.repeat(175) + 'title';
   const rename = (sessionId = root.rootNativeSessionId) =>
     renameAccountSession(
@@ -288,11 +292,13 @@ function fixture() {
       host,
       root,
       { request: { sessionId, title } },
-      history,
+      scope,
+      scopeId,
       signal,
       'fixture-job',
+      withHistory ? history : undefined,
     );
-  return { rename, nativeRename, signal, title };
+  return { rename, nativeRename, invokePage, scopeId, signal, title };
 }
 
 it('commits the exact native rename receipt before acknowledging its sequence', async () => {
@@ -361,7 +367,34 @@ it('propagates an unknown rename outcome without projecting a title', async () =
   );
   await expect(f.rename()).rejects.toBe(lost);
   expect(f.nativeRename).toHaveBeenCalledOnce();
+  expect(f.invokePage).not.toHaveBeenCalled();
   expect(projected).not.toHaveBeenCalled();
+});
+
+it('uses the scoped native rename for a carrier without a history port', async () => {
+  const f = fixture(false);
+  const receipt = { title: 'New title', seq: 17 };
+  const fence = vi.fn(async () => {});
+  f.invokePage.mockResolvedValueOnce({ value: receipt, attachments: [] });
+  vi.mocked(database.writeDEntryAccountSessionMetadata).mockImplementationOnce(
+    async (_ctx, _target, _host, _change, signal, invoke) => {
+      expect(await invoke('native-root', signal, fence)).toEqual({
+        title: receipt.title,
+      });
+      return null;
+    },
+  );
+  await expect(f.rename()).resolves.toEqual(receipt);
+  expect(fence).toHaveBeenCalledBefore(f.invokePage);
+  expect(f.invokePage).toHaveBeenCalledExactlyOnceWith(
+    {
+      kind: 'page',
+      endpoint: 'session/rename',
+      scopeId: f.scopeId,
+      args: { request: { sessionId: 'native-root', title: f.title } },
+    },
+    f.signal,
+  );
 });
 
 it.each([false, true])(
