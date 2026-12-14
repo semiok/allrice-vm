@@ -2017,16 +2017,6 @@ export function createProductionAccountCarrier(
         : undefined;
       const facts =
         checked?.resource.proof ?? (await pin(context, selection, signal));
-      const history = native.history;
-      if (renaming && !history)
-        return rpcFailure(
-          rpcId,
-          new RemoteError(
-            'gateway/service-unavailable',
-            'Native session metadata service unavailable',
-            { endpoint: method },
-          ),
-        );
       return use(context, facts, signal, async (scope, scopeId, active) => {
         try {
           const reply = presentation
@@ -2044,9 +2034,11 @@ export function createProductionAccountCarrier(
                   native.host,
                   facts,
                   args,
-                  history!,
+                  scope,
+                  scopeId,
                   active,
                   native.jobId,
+                  native.history,
                 ),
                 attachments: [],
               };

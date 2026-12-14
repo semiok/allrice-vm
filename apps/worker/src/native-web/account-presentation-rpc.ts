@@ -175,9 +175,11 @@ export async function renameAccountSession(
   host: DEntryAccountHostKey,
   root: { identity: DEntryIdentity; rootNativeSessionId: string },
   args: unknown,
-  history: NonNullable<StageAAccountGuestControl['history']>,
+  scope: DEntryPrincipalControlScope,
+  scopeId: string,
   signal: AbortSignal,
   jobId: string,
+  history?: StageAAccountGuestControl['history'],
 ) {
   const { request } = renameInput.parse(args);
   const { threadId, workspaceId, employeeInstanceId } = root.identity;
@@ -193,6 +195,22 @@ export async function renameAccountSession(
     async (id, active, beforeNativeWrite) => {
       if (id !== request.sessionId)
         throw new DataAccessError('authorization_denied');
+      if (!history) {
+        // A directly supplied Principal carrier exposes the native page RPC.
+        // Production Guest carriers supply the receipt-aware history port.
+        await beforeNativeWrite();
+        const result = await scope.invokePage(
+          {
+            kind: 'page',
+            endpoint: 'session/rename',
+            scopeId,
+            args: { request: { sessionId: id, title: request.title } },
+          },
+          active,
+        );
+        reply = renameResult.parse(result.value);
+        return { title: reply.title };
+      }
       const result = await history.rename(
         id,
         request.title,

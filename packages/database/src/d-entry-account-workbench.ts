@@ -39,6 +39,15 @@ async function recordAccountThreadBirth(tx: TransactionSql, threadId: string) {
     from allrice_chat_sessions where id=${threadId}`;
 }
 
+function explicitAccountThreadBirth(tx: TransactionSql) {
+  return tx`exists (
+    select 1 from allrice_audit_events e
+    where e.organization_id=s.organization_id and e.occurred_at=s.created_at
+      and e.workspace_id=s.workspace_id and e.actor_id=s.owner_id and e.resource_id=s.id
+      and e.resource_type='chat_session' and e.action='session.account.initialize'
+  )`;
+}
+
 export async function readDEntryAccountRootBirth(
   tx: TransactionSql,
   target: DEntryEmployeeSessionTarget,
@@ -46,12 +55,7 @@ export async function readDEntryAccountRootBirth(
   const [birth] = await tx<
     { explicit: boolean; pending: boolean; prior: boolean }[]
   >`
-    select exists (
-      select 1 from allrice_audit_events e
-      where e.organization_id=s.organization_id and e.occurred_at=s.created_at
-        and e.workspace_id=s.workspace_id and e.actor_id=s.owner_id and e.resource_id=s.id
-        and e.resource_type='chat_session' and e.action='session.account.initialize'
-    ) as explicit, exists (
+    select ${explicitAccountThreadBirth(tx)} as explicit, exists (
       select 1 from allrice_d_entry_employee_root_claims c
       where c.thread_id=s.id and c.vm_id=${target.vmId}
     ) as pending, exists (
@@ -210,18 +214,38 @@ function readExistingAccountThread(
   operationId?: string,
   brandMedia = false,
 ) {
+  // A cold entry can use the existing explicit-create screen when every
+  // historical root belongs to an erased or replaced disk. Keep the rows in
+  // the directory and let a targeted restore return its usual unavailable.
   return tx<{ id: string }[]>`
-    select id from allrice_chat_sessions s where organization_id=${identity.organizationId}
-      and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
-      and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0'
-      and archived_at is null and visibility='private'
+    select s.id from allrice_chat_sessions s
+    ${operationId ? tx`` : tx`left join person_virtual_machines v on v.person_id=s.owner_id and v.organization_id=s.organization_id`}
+    where s.organization_id=${identity.organizationId}
+      and s.workspace_id=${identity.workspaceId} and s.owner_id=${identity.personId}
+      and s.employee_instance_id=${identity.employeeInstanceId} and s.execution_generation='4.0'
+      and s.archived_at is null and s.visibility='private'
       and ${brandMedia}=${accountBrandMediaRoot(tx)}
       ${
         operationId
-          ? tx`and id=${operationId}`
-          : tx`and not ${accountDelegationPrepared(tx)}`
+          ? tx`and s.id=${operationId}`
+          : tx`and not ${accountDelegationPrepared(tx)} and (
+            v.vm_id is null
+            or (not (v.phase='deleted' and not v.disk_retained) and exists (
+              select 1 from allrice_d_entry_employee_root_claims c
+                where c.thread_id=s.id and c.vm_id=v.vm_id
+              union all
+              select 1 from allrice_d_entry_employee_sessions b
+                where b.thread_id=s.id and b.parent_native_session_id is null and b.vm_id=v.vm_id
+            ))
+            or (${explicitAccountThreadBirth(tx)} and not exists (
+              select 1 from allrice_d_entry_employee_root_claims c where c.thread_id=s.id
+              union all
+              select 1 from allrice_d_entry_employee_sessions b
+                where b.thread_id=s.id and b.parent_native_session_id is null
+            ))
+          )`
       }
-    order by pinned_at desc nulls last,updated_at desc,id desc limit 1`;
+    order by s.pinned_at desc nulls last,s.updated_at desc,s.id desc limit 1`;
 }
 
 export async function findExistingDEntryAccountThread(

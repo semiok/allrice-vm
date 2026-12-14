@@ -843,7 +843,7 @@ function accountMuxSource(source) {
     throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item');
   const itemBody = source.slice(first, last);
   const continues = itemBody.split('continue;');
-  if (continues.length !== 3)
+  if (continues.length !== 2)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED account-mux-item-continue');
   return replaceObservation(
     source,
@@ -1335,18 +1335,13 @@ function followClaimSource(source) {
 function workerPublicationSource(source) {
   const start = source.indexOf('async function claimFrame(delivery, claim) {');
   const end = source.indexOf(
-    'async function sendPinned(sources, caller, claim, streamId) {',
+    'async function sendPinned(sources, caller, claim, streamId, mode) {',
     start,
   );
   if (start < 0 || end < start)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication');
   let section = source.slice(start, end);
-  const publish =
-    /if \(pin\)\s+await publishAccount\(proof, token, delivery, enqueue\);/u.exec(
-      section,
-    )?.[0];
-  if (!publish)
-    throw Error('BENCH_TRACE_ANCHOR_CHANGED worker-publication-pg-start');
+  const publish = 'await publishAccount(proof, token, pinned, enqueue).catch(';
   for (const [anchor, insertion, after, phase] of [
     [
       'const id = randomUUID();',

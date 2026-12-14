@@ -31,7 +31,6 @@ import {
   readCurrentEmployeeBindingTargets,
   resolveEmployeeSessionInstance,
 } from './employees/employee-instances.ts';
-import { subscribeDEntryScopedChanges } from './d-entry-authority.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
 import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
@@ -564,10 +563,17 @@ export async function writeDEntryAccountSessionMetadata(
             Math.max(0, Math.min(loginExpiresAt - Date.now(), 2_147_483_647)),
           ).unref();
     let feed:
-      Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
+      | Awaited<
+          ReturnType<
+            typeof import('./d-entry-authority.ts').subscribeDEntryScopedChanges
+          >
+        >
+      | undefined;
     async function beforeNativeWrite() {
-      if (jobId && context.sessionId) {
-        feed ??= await subscribeDEntryScopedChanges(
+      if (jobId && context.sessionId && !feed) {
+        const { subscribeDEntryScopedChanges } =
+          await import('./d-entry-authority.ts');
+        feed = await subscribeDEntryScopedChanges(
           original.root.identity,
           context.sessionId,
           active,
