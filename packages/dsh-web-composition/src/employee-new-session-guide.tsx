@@ -152,7 +152,7 @@ export function bindEmployeeNewSessionGuide(
   employeeName: (employeeId: string) => string | undefined,
   sources: GuideSources,
 ) {
-  const cache = createGuideCatalogCache((scope, signal, update) => {
+  const cache = createGuideCatalogCache((scope, signal, update, visibility) => {
     const pluginScope = { ...scope, loginSessionId: sources.loginSessionId };
     watchGuideBrandMedia(
       scope,
@@ -168,6 +168,7 @@ export function bindEmployeeNewSessionGuide(
         pluginScope,
         signal,
         (teamInstalled) => update({ teamInstalled }),
+        visibility,
       );
     watchGuidePluginInstallation(
       subagentPluginClient,
@@ -175,6 +176,7 @@ export function bindEmployeeNewSessionGuide(
       signal,
       (subagentInstalled, subagentAllowed) =>
         update({ subagentInstalled, subagentAllowed }),
+      visibility,
     );
     sources.watchIndustry(scope, signal, (industry) => update({ industry }));
   });
@@ -267,7 +269,7 @@ function NewSessionGuide({
   );
   useEffect(() => {
     if (catalogKey && catalogAuthority)
-      cache.watch(catalogKey, catalogAuthority, root.root.target);
+      return cache.watch(catalogKey, catalogAuthority, root.root.target);
   }, [cache, catalogKey, catalogAuthority, root]);
   const team = useSyncExternalStore(
     sources.teamTasks?.subscribe ?? subscribeNoTeam,

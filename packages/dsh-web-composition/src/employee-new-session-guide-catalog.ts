@@ -205,41 +205,63 @@ export function canUseGuidePlugin(
   );
 }
 
+type GuideVisibility = {
+  current(): boolean;
+  subscribe(listener: () => void): () => void;
+};
+
 export function watchGuidePluginInstallation(
   client: typeof teamTaskPluginClient,
   scope: VocationalSkillScope,
   signal: AbortSignal,
   publish: (installed: boolean, allowed: boolean) => void,
+  visibility: GuideVisibility,
 ) {
   if (signal.aborted) return;
   let reading: AbortController | undefined;
+  let stale = true;
+  let installed = false;
   async function refresh() {
-    if (signal.aborted) return;
-    reading?.abort();
-    reading = new AbortController();
-    const attempt = AbortSignal.any([signal, reading.signal]);
+    if (signal.aborted || !stale || !visibility.current()) return;
+    stale = false;
+    const controller = new AbortController();
+    reading = controller;
+    const attempt = AbortSignal.any([signal, controller.signal]);
     try {
       const plugin = await client.request(scope, attempt);
-      if (!attempt.aborted)
-        publish(
-          plugin.installed,
-          canUseGuidePlugin(plugin, scope.employeeInstanceId),
-        );
+      if (!attempt.aborted) {
+        installed = plugin.installed;
+        publish(installed, canUseGuidePlugin(plugin, scope.employeeInstanceId));
+      }
     } catch (error) {
+      if (attempt.aborted) return;
       if (
-        !attempt.aborted &&
         error instanceof VocationalSkillRequestError &&
         [401, 403, 404].includes(error.status)
-      )
+      ) {
+        installed = false;
         publish(false, false);
+      } else stale = true;
+    } finally {
+      if (reading === controller) reading = undefined;
     }
   }
-  const stop = client.watch(scope, refresh, true);
+  function invalidate() {
+    reading?.abort();
+    stale = true;
+    publish(installed, false);
+    void refresh();
+  }
+  const stop = client.watch(scope, invalidate, true);
+  const off = visibility.subscribe(() => {
+    if (visibility.current()) void refresh();
+  });
   signal.addEventListener('abort', stop, { once: true });
+  signal.addEventListener('abort', off, { once: true });
   document.addEventListener(
     'visibilitychange',
     () => {
-      if (!document.hidden) void refresh();
+      if (!document.hidden) invalidate();
     },
     { signal },
   );
@@ -370,16 +392,23 @@ export function createGuideCatalogCache(
     scope: EmployeePluginScope,
     signal: AbortSignal,
     update: (patch: Partial<GuideCatalog>) => void,
+    visibility: GuideVisibility,
   ) => void,
 ) {
   type Entry = {
     authority: AbortSignal;
     stop: AbortController;
     catalog: GuideCatalog;
+    views: number;
+    visibilityListeners: Set<() => void>;
   };
   const entries = new Map<string, Entry>();
   const listeners = new Set<() => void>();
   const notify = () => listeners.forEach((listener) => listener());
+  function enter(entry: Entry) {
+    if (++entry.views === 1)
+      entry.visibilityListeners.forEach((listener) => listener());
+  }
   return {
     get(key: string | undefined, authority: AbortSignal | undefined) {
       const entry = key && entries.get(key);
@@ -393,31 +422,55 @@ export function createGuideCatalogCache(
     },
     watch(key: string, authority: AbortSignal, scope: EmployeePluginScope) {
       if (authority.aborted) return;
-      const existing = entries.get(key);
-      if (existing?.authority === authority) {
+      let entry = entries.get(key);
+      if (entry?.authority === authority) {
         entries.delete(key);
-        entries.set(key, existing);
-        return;
+        entries.set(key, entry);
+        enter(entry);
+        return () => {
+          entry.views--;
+        };
       }
-      existing?.stop.abort();
+      entry?.stop.abort();
       if (entries.size >= 8) entries.values().next().value?.stop.abort();
       const stop = new AbortController();
       const signal = AbortSignal.any([authority, stop.signal]);
-      const entry = { authority, stop, catalog: emptyGuideCatalog };
-      entries.set(key, entry);
+      entry = {
+        authority,
+        stop,
+        catalog: emptyGuideCatalog,
+        views: 1,
+        visibilityListeners: new Set(),
+      };
+      const current = entry;
+      entries.set(key, current);
       signal.addEventListener(
         'abort',
         () => {
-          if (entries.get(key) === entry) entries.delete(key);
+          if (entries.get(key) === current) entries.delete(key);
           notify();
         },
         { once: true },
       );
-      watch(scope, signal, (patch) => {
-        if (signal.aborted) return;
-        entry.catalog = { ...entry.catalog, ...patch };
-        notify();
-      });
+      watch(
+        scope,
+        signal,
+        (patch) => {
+          if (signal.aborted) return;
+          current.catalog = { ...current.catalog, ...patch };
+          notify();
+        },
+        {
+          current: () => current.views > 0,
+          subscribe(listener) {
+            current.visibilityListeners.add(listener);
+            return () => current.visibilityListeners.delete(listener);
+          },
+        },
+      );
+      return () => {
+        current.views--;
+      };
     },
     dispose() {
       for (const entry of entries.values()) entry.stop.abort();
