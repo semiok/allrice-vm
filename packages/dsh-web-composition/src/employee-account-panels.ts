@@ -481,6 +481,7 @@ export function bindEmployeeAccountPanels(
         signal: active,
       };
     },
+    { sidebarBrowserEnabled: workbench.sidebarBrowserEnabled },
   );
 
   if (loginSessionId)

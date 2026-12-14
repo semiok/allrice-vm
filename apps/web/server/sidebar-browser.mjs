@@ -1,5 +1,12 @@
 /* global AbortController, AbortSignal, fetch */
 import { once } from 'node:events';
+import process from 'node:process';
+import {
+  clearInterval,
+  clearTimeout,
+  setInterval,
+  setTimeout,
+} from 'node:timers';
 import { URL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -64,6 +71,8 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
       const signal = controller.signal;
       let upstream, client, unwatch, expires, revalidate;
       let denied = false;
+      let suspended = false;
+      let generation = 0;
       const stop = () => {
         if (signal.aborted) return;
         controller.abort();
@@ -151,7 +160,17 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             false,
             signal,
             undefined,
-            authorized.watch,
+            {
+              ...authorized.watch,
+              checkVm() {
+                const check = ++generation;
+                suspended = true;
+                void verifyPortal().then(() => {
+                  if (generation === check && !signal.aborted)
+                    suspended = false;
+                }, stop);
+              },
+            },
           );
           unwatch = watched.close;
           await watched.throughCommit(signal);
@@ -208,7 +227,8 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             if (signal.aborted || client.readyState !== WebSocket.OPEN) return;
             if (
               binary &&
-              (frame.length < 6 ||
+              (suspended ||
+                frame.length < 6 ||
                 frame.readUInt32BE() !== fence ||
                 frame.length > sidebarBrowserFrameBytes + 4 ||
                 client.bufferedAmount !== 0)

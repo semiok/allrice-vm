@@ -1,12 +1,18 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BrowserProfileSchema } from '@allrice/contracts';
 import {
   attachControlledContext,
+  startBrowserControlDriver,
   type BrowserDriverOptions,
 } from './driver.js';
+import { sidebarFrameSender } from './sidebar-socket.js';
+import { browserProcessPresent } from './sidebar-recovery.js';
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe.sequential
@@ -34,6 +40,66 @@ suite(
     }, 30000);
     afterAll(async () => {
       await browser?.close();
+    });
+    it('releases the node slot and the temporary Chromium files on idle', async () => {
+      const root = await mkdtemp(join(tmpdir(), 'allrice-sidebar-node-test-'));
+      function noop() {}
+      let onClosed = noop;
+      let pid: number | undefined;
+      const stopped = new Promise<void>((resolve) => {
+        onClosed = resolve;
+      });
+      vi.stubEnv('TMPDIR', root);
+      vi.stubEnv('ALLRICE_BROWSER_NODE_LIMIT', '1');
+      const options = {
+        profileId: randomUUID(),
+        profile: BrowserProfileSchema.parse({ version: 1, origins: [origin] }),
+        live: true as const,
+        idleTimeoutMs: 250,
+        onIdle: noop,
+        onClosed: () => onClosed(),
+        onChromiumProcess: async (id: number) => {
+          pid = id;
+        },
+        assertCurrent: async () => {},
+        requestApproval: async () => ({ complete: async () => {} }),
+        requestSent: noop,
+        requestStarted: () => noop,
+      };
+      let driver:
+        Awaited<ReturnType<typeof startBrowserControlDriver>> | undefined;
+      try {
+        const onStarting = vi.fn();
+        const executable = vi
+          .spyOn(chromium, 'executablePath')
+          .mockReturnValue(join(root, 'missing-chromium'));
+        try {
+          await expect(
+            startBrowserControlDriver({ ...options, onStarting }),
+          ).rejects.toThrow('BROWSER_EXECUTABLE_MISSING');
+          expect(onStarting).not.toHaveBeenCalled();
+          expect(await readdir(root)).toEqual([]);
+        } finally {
+          executable.mockRestore();
+        }
+        driver = await startBrowserControlDriver(options);
+        expect(pid).toBeDefined();
+        expect(browserProcessPresent(-pid!)).toBe(true);
+        await expect(startBrowserControlDriver(options)).rejects.toThrow(
+          'BROWSER_NODE_CAPACITY',
+        );
+        await stopped;
+        await driver.close();
+        expect(await readdir(root)).toEqual([]);
+        expect(browserProcessPresent(-pid!)).toBe(false);
+        const reopened = await startBrowserControlDriver(options);
+        await reopened.close();
+        expect(await readdir(root)).toEqual([]);
+      } finally {
+        await driver?.close();
+        vi.unstubAllEnvs();
+        await rm(root, { recursive: true, force: true });
+      }
     });
     async function setup(
       overrides: Partial<BrowserDriverOptions> = {},
@@ -143,6 +209,205 @@ suite(
         await pinned.close();
       }
     });
+
+    it('joins a real login submission and observes only fresh redacted text after private IME input', async () => {
+      const pinned = await chromium.launch({ chromiumSandbox: true });
+      try {
+        let human = false;
+        let fence = 1;
+        const { driver, context, requests } = await setup(
+          {
+            assertHuman: async () => {
+              if (!human) throw Error('HUMAN_REQUIRED');
+            },
+            assertModelObservation: (requested) => {
+              if (human || requested !== fence) throw Error('CONTROL_CHANGED');
+            },
+            requestApproval: async () => {
+              throw Error('READ_ONLY');
+            },
+          },
+          `<!doctype html><meta charset="utf-8"><title>Protected studies</title>
+          <form action="/submit" method="post"><input name="username"><input name="password" type="password">
+          <button type="submit">Sign in</button></form>`,
+          pinned,
+        );
+        const page = context.pages()[0]!;
+        const screenshot = vi.spyOn(page, 'screenshot');
+        await driver.perform({ type: 'navigate', url: origin }, null);
+        await expect(driver.observeText(fence)).rejects.toThrow(
+          'BROWSER_LOGIN_REQUIRED',
+        );
+        human = true;
+        fence++;
+        await expect(driver.observeText(fence)).rejects.toThrow(
+          'CONTROL_CHANGED',
+        );
+        await expect(driver.observe(fence)).rejects.toThrow(
+          'BROWSER_LIVE_PNG_DISABLED',
+        );
+        const viewport = page.viewportSize()!;
+        const click = async (selector: string) => {
+          const box = (await page.locator(selector).boundingBox())!;
+          await driver.input({
+            type: 'click',
+            x: (box.x + box.width / 2) / (viewport.width - 1),
+            y: (box.y + box.height / 2) / (viewport.height - 1),
+          });
+        };
+        await click('[name=username]');
+        await driver.input({ type: 'composition', text: 'ni' });
+        await driver.input({ type: 'composition', text: 'nihao' });
+        await expect
+          .poll(() => page.locator('[name=username]').inputValue())
+          .toBe('nihao');
+        await driver.input({ type: 'commit', text: '你好' });
+        await driver.input({ type: 'text', text: ' AllRice' });
+        expect(await page.locator('[name=username]').inputValue()).toBe(
+          '你好 AllRice',
+        );
+        expect(
+          await page.evaluate(
+            () => (document.activeElement as HTMLInputElement).name,
+          ),
+        ).toBe('username');
+        await click('[name=password]');
+        await driver.input({ type: 'text', text: 'o' });
+        await driver.input({ type: 'text', text: '.synthetic-secret-502x' });
+        await driver.input({ type: 'key', key: 'Backspace' });
+        expect(driver.siteOrigin()).toBe(origin);
+        expect(driver.address()).toBe(origin);
+        expect(await page.locator('[name=password]').inputValue()).toBe(
+          'o.synthetic-secret-502',
+        );
+        await click('button');
+        await page.waitForURL(origin + '/submit');
+        const writes = requests.filter((request) => request.method === 'POST');
+        expect(writes).toHaveLength(1);
+        expect(
+          new URLSearchParams(writes[0]!.body.toString()).get('username'),
+        ).toBe('你好 AllRice');
+        await page.evaluate(() => {
+          document.body.textContent += ' · o.synthetic-secret-502';
+          document.title = ' '.repeat(198) + 'o.synthetic-secret-502';
+          history.replaceState(null, '', '/private/o.synthetic-secret-502');
+        });
+        human = false;
+        fence++;
+        await expect(driver.observeText(fence - 1)).rejects.toThrow(
+          'CONTROL_CHANGED',
+        );
+        const fresh = await driver.observeText(fence);
+        expect(fresh.text).toContain('saved:synthetic');
+        expect(fresh.url).toBe(origin);
+        expect(fresh.title).not.toContain('o.');
+        expect(JSON.stringify(fresh)).not.toContain('o.synthetic-secret-502');
+        expect(fresh.screenshotObjectId).toBeNull();
+        expect(screenshot).not.toHaveBeenCalled();
+        await driver.close();
+      } finally {
+        await pinned.close();
+      }
+    });
+
+    it('keeps long private edits redacted and refuses a truly oversized return', async () => {
+      let human = true;
+      const { driver, context } = await setup(
+        {
+          assertHuman: async () => {
+            if (!human) throw Error('HUMAN_REQUIRED');
+          },
+          assertModelObservation: () => {
+            if (human) throw Error('CONTROL_CHANGED');
+          },
+        },
+        '<meta charset="utf-8"><title>Public article</title><input id="typed" value=" · preset"><input id="pasted"><output></output>',
+      );
+      try {
+        const page = context.pages()[0]!;
+        await driver.perform({ type: 'navigate', url: origin }, null);
+        const field = page.locator('#typed');
+        await field.focus();
+        await field.evaluate((node) =>
+          (node as HTMLInputElement).setSelectionRange(0, 0),
+        );
+        const typed = 'draft text with private details '.repeat(5);
+        const typedValue = typed + ' · preset';
+        const pasted = 'private pasted data '.repeat(8);
+        for (const character of typed)
+          await driver.input({ type: 'text', text: character });
+        await driver.input({ type: 'key', key: 'Tab' });
+        await driver.input({ type: 'text', text: pasted });
+        expect(await field.inputValue()).toBe(typedValue);
+        expect(await page.locator('#pasted').inputValue()).toBe(pasted);
+        await page.locator('output').evaluate(
+          (output, values) => {
+            output.textContent = 'Published result · ' + values.join(' · ');
+          },
+          [typedValue, pasted],
+        );
+        await expect(driver.prepareForReturn()).resolves.toBeUndefined();
+        human = false;
+        const observation = await driver.observeText(2);
+        expect(observation.text).toContain('Published result');
+        expect(observation.text).not.toContain(typed);
+        expect(observation.text).not.toContain(pasted);
+
+        human = true;
+        for (let chunk = 0; chunk < 9; chunk++)
+          await driver.input({ type: 'text', text: 'z'.repeat(512) });
+        await expect(driver.prepareForReturn()).rejects.toThrow(
+          'BROWSER_PRIVATE_INPUT_LIMIT',
+        );
+        expect(page.isClosed()).toBe(false);
+      } finally {
+        await driver.close();
+      }
+    }, 30000);
+
+    it('redacts earlier values that the page retains after equal and longer rewrites', async () => {
+      let human = true;
+      const { driver, context } = await setup(
+        {
+          assertHuman: async () => {
+            if (!human) throw Error('HUMAN_REQUIRED');
+          },
+          assertModelObservation: () => {
+            if (human) throw Error('CONTROL_CHANGED');
+          },
+        },
+        '<title>Public article</title><input><output>Search history </output>',
+      );
+      try {
+        const page = context.pages()[0]!;
+        await driver.perform({ type: 'navigate', url: origin }, null);
+        const field = page.locator('input');
+        await field.focus();
+        await field.evaluate((node) => {
+          const field = node as HTMLInputElement;
+          field.addEventListener('input', () => {
+            if (field.value.length >= 8)
+              document.querySelector('output')!.append(field.value + ' ');
+          });
+        });
+        await driver.input({ type: 'text', text: 'case-741' });
+        await driver.input({ type: 'key', key: 'Backspace' });
+        await driver.input({ type: 'text', text: '2' });
+        await driver.input({ type: 'key', key: 'Backspace' });
+        await driver.input({ type: 'text', text: '3-extended' });
+        const values = ['case-741', 'case-742', 'case-743-extended'];
+        const rendered = await page.locator('output').textContent();
+        for (const value of values) expect(rendered).toContain(value);
+        await driver.prepareForReturn();
+        human = false;
+        const fresh = await driver.observeText(2);
+        expect(fresh.text).toContain('Search history');
+        for (const value of values) expect(fresh.text).not.toContain(value);
+      } finally {
+        await driver.close();
+      }
+    });
+
     it.each(['reject', 'close-before-late-approval'] as const)(
       'actual Chromium form navigation retains ownership and sends zero writes on %s',
       async (outcome) => {
@@ -381,3 +646,39 @@ suite(
     }, 30000);
   },
 );
+
+it('drops superseded JPEGs under backpressure and discards the pending frame on revoke', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  let valid = true;
+  const sent: Buffer[] = [];
+  const peer = {
+    readyState: 1,
+    bufferedAmount: 7,
+    send: (packet: Buffer) => {
+      sent.push(packet);
+    },
+  };
+  const flow = sidebarFrameSender(peer, 3, () => valid);
+  const frame = (id: number) => ({
+    data: Buffer.from([0xff, 0xd8, id]),
+    timestamp: id,
+    viewportWidth: 1,
+    viewportHeight: 1,
+  });
+  try {
+    flow.offer(frame(1));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sent).toHaveLength(0);
+    for (const id of [2, 3, 4]) flow.offer(frame(id));
+    peer.bufferedAmount = 0;
+    await vi.advanceTimersByTimeAsync(60);
+    expect(sent).toEqual([Buffer.from([0, 0, 0, 3, 0xff, 0xd8, 4])]);
+    flow.offer(frame(5));
+    valid = false;
+    await vi.advanceTimersByTimeAsync(60);
+    expect(sent).toHaveLength(1);
+  } finally {
+    flow.close();
+    vi.useRealTimers();
+  }
+});

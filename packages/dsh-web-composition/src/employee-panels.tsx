@@ -13,6 +13,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
   IconChecklistOutlineRegular,
+  IconGlobeOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PropsRuntime,
@@ -99,6 +100,186 @@ import {
 
 import { sciencePackScopeKey } from './employee-science-pack-http';
 import { formatScienceBundleResourceAddress } from './employee-science-review-board-client';
+import {
+  SidebarBrowserCard,
+  SidebarBrowserPanel,
+} from './sidebar-browser-panel';
+import { sidebarBrowserStatus } from './sidebar-browser-connection';
+
+const sidebarBrowserTab = 'allrice-cloud-sidebar-browser';
+type SidebarScope = ReturnType<typeof createSidebarScope>;
+const browserScopes = new WeakMap<
+  EmployeePanelsBinding,
+  Map<string, SidebarScope>
+>();
+
+function createSidebarScope(
+  binding: EmployeePanelsBinding,
+  snapshot: EmployeePanelsSnapshot,
+  threadId: string,
+) {
+  const { organizationId, employeeInstanceId } =
+    snapshot.publicationManagement!;
+  const selection = {
+    organizationId,
+    employeeInstanceId,
+    threadId,
+    workspaceId: snapshot.files.workspaceId,
+  };
+  const owner = snapshot.dataAuthority;
+  const signal = owner
+    ? AbortSignal.any([binding.signal, owner])
+    : binding.signal;
+  return {
+    owner,
+    signal,
+    selection,
+    status: sidebarBrowserStatus(selection, signal),
+    requestOpen: undefined as ((url: string) => boolean) | undefined,
+  };
+}
+
+function sidebarScope(
+  binding: EmployeePanelsBinding,
+  snapshot: EmployeePanelsSnapshot | null,
+) {
+  if (
+    !binding.sidebarBrowserEnabled ||
+    !snapshot?.publicationManagement?.threadId ||
+    binding.signal.aborted ||
+    snapshot.dataAuthority?.aborted ||
+    (snapshot.loginSessionId && !snapshot.dataAuthority)
+  )
+    return null;
+  let scopes = browserScopes.get(binding);
+  if (!scopes) browserScopes.set(binding, (scopes = new Map()));
+  const found = scopes.get(snapshot.scopeKey);
+  if (found && found.owner === snapshot.dataAuthority && !found.signal.aborted)
+    return found;
+  const browser = createSidebarScope(
+    binding,
+    snapshot,
+    snapshot.publicationManagement.threadId,
+  );
+  scopes.set(snapshot.scopeKey, browser);
+  browser.signal.addEventListener(
+    'abort',
+    () => {
+      if (scopes.get(snapshot.scopeKey) === browser)
+        scopes.delete(snapshot.scopeKey);
+    },
+    { once: true },
+  );
+  return browser;
+}
+
+function SidebarBrowserEntry({
+  browser,
+  open,
+  inGuide = false,
+}: {
+  browser: SidebarScope;
+  open(): void;
+  inGuide?: boolean;
+}) {
+  const status = useSyncExternalStore(
+    browser.status.subscribe,
+    browser.status.snapshot,
+    browser.status.snapshot,
+  );
+  if (status.pending || status.denied) return null;
+  return inGuide ? (
+    <WorkbenchGuideAction
+      icon={<IconGlobeOutlineRegular size={27} />}
+      title="云端浏览器"
+      description="查看 AI 浏览并接管网页"
+      onClick={open}
+    />
+  ) : (
+    <Button
+      size="sm"
+      variant="ghost"
+      aria-label="云端浏览器"
+      title="云端浏览器"
+      onClick={open}
+    >
+      <IconGlobeOutlineRegular size={16} />
+    </Button>
+  );
+}
+
+function SidebarBrowserPane({
+  binding,
+  sessionId,
+  useTabInfo,
+}: PropsRuntime<'sidebar.right.pane.tab'> & {
+  binding: EmployeePanelsBinding;
+}) {
+  const snapshot = useOwner(binding, sessionId);
+  const browser = sidebarScope(binding, snapshot);
+  const { tab } = useTabInfo();
+  const authority = useMemo(
+    () =>
+      browser ? AbortSignal.any([browser.signal, tab.signal]) : tab.signal,
+    [browser, tab.signal],
+  );
+  if (!browser || !tab.visible || authority.aborted) return null;
+  return (
+    <EmployeePanelSurface part="body" key={snapshot?.scopeKey}>
+      <SidebarBrowserPanel
+        selection={browser.selection}
+        source={browser.status}
+        authority={authority}
+        requestOpen={(url) => browser.requestOpen?.(url) ?? false}
+      />
+    </EmployeePanelSurface>
+  );
+}
+
+function SidebarBrowserDock({
+  ctx,
+  binding,
+  sessionId,
+  input,
+  inputActions,
+}: PropsRuntime<'conversation.input.dock'> & {
+  ctx: Context;
+  binding: EmployeePanelsBinding;
+}) {
+  const snapshot = useOwner(binding, sessionId);
+  const browser = sidebarScope(binding, snapshot);
+  useEffect(() => {
+    if (!browser || !snapshot) return;
+    const open = (url: string) => {
+      assertEmployeePanelSession(ctx, sessionId);
+      assertEmployeePanelsCurrent(binding, sessionId, snapshot, browser.signal);
+      if (input.phase !== 'plain' || input.draft || input.attachmentIds.length)
+        return false;
+      if (
+        !inputActions.insertText(
+          `请在云端浏览器中打开 ${url}，保持页面打开，交由我操作。`,
+          inputActions.captureInsertion(),
+        )
+      )
+        return false;
+      inputActions.submit();
+      return true;
+    };
+    browser.requestOpen = open;
+    return () => {
+      if (browser.requestOpen === open) browser.requestOpen = undefined;
+    };
+  }, [binding, browser, ctx, input, inputActions, sessionId, snapshot]);
+  return browser ? (
+    <SidebarBrowserCard
+      source={browser.status}
+      open={() => {
+        assertEmployeePanelSession(ctx, sessionId);
+        ctx.sidebarRight.openTab(sidebarBrowserTab);
+      }}
+    />
+  ) : null;
+}
 
 const ReferencePublicationDialog = lazy(() =>
   import('../../../apps/web/app/chatflow/reference-publication-dialog').then(
@@ -488,6 +669,7 @@ export function EmployeePanelsHeader({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const filesUnread = useEmployeePanelsUnread(snapshot);
+  const browser = sidebarScope(binding, snapshot);
   useEffect(() => {
     // The native store is adopted during render, after the selection signal.
     const sidebar = ctx.sidebarRight;
@@ -504,6 +686,21 @@ export function EmployeePanelsHeader({
         snapshot={snapshot}
         filesUnread={filesUnread}
       />
+      {browser && (
+        <SidebarBrowserEntry
+          browser={browser}
+          open={() => {
+            assertEmployeePanelSession(ctx, sessionId);
+            assertEmployeePanelsCurrent(
+              binding,
+              sessionId,
+              snapshot,
+              browser.signal,
+            );
+            ctx.sidebarRight.openTab(sidebarBrowserTab);
+          }}
+        />
+      )}
     </EmployeePanelSurface>
   ) : null;
 }
@@ -659,31 +856,50 @@ export function EmployeePanelsGuide({
   const snapshot = useOwner(binding, sessionId);
   const { tab } = useTabInfo();
   const sciencePack = ctx.get?.('allriceScienceReviewPack');
+  const browser = sidebarScope(binding, snapshot);
   if (!snapshot || !tab.visible) return null;
   return (
     <EmployeePanelSurface part="body">
       <WorkbenchStart
         additionalEntry={
-          sciencePack && (
-            <EmployeeScienceReviewEntry
-              pack={sciencePack}
-              sessionId={sessionId}
-              visible={tab.visible}
-              open={() => {
-                assertEmployeePanelSession(ctx, sessionId);
-                assertEmployeePanelsCurrent(
-                  binding,
-                  sessionId,
-                  snapshot,
-                  tab.signal,
-                );
-                tab.actions.openResource(
-                  formatScienceBundleResourceAddress({ sessionId }),
-                  { replaceTab: true },
-                );
-              }}
-            />
-          )
+          <>
+            {browser && (
+              <SidebarBrowserEntry
+                browser={browser}
+                inGuide
+                open={() => {
+                  assertEmployeePanelSession(ctx, sessionId);
+                  assertEmployeePanelsCurrent(
+                    binding,
+                    sessionId,
+                    snapshot,
+                    tab.signal,
+                  );
+                  tab.actions.openTab(sidebarBrowserTab, { replaceTab: true });
+                }}
+              />
+            )}
+            {sciencePack && (
+              <EmployeeScienceReviewEntry
+                pack={sciencePack}
+                sessionId={sessionId}
+                visible={tab.visible}
+                open={() => {
+                  assertEmployeePanelSession(ctx, sessionId);
+                  assertEmployeePanelsCurrent(
+                    binding,
+                    sessionId,
+                    snapshot,
+                    tab.signal,
+                  );
+                  tab.actions.openResource(
+                    formatScienceBundleResourceAddress({ sessionId }),
+                    { replaceTab: true },
+                  );
+                }}
+              />
+            )}
+          </>
         }
         onOpen={(kind) => {
           assertEmployeePanelSession(ctx, sessionId);
@@ -1829,6 +2045,35 @@ export function apply(ctx: Context) {
           );
         registerBody(scope);
       }
+      if (binding.sidebarBrowserEnabled) {
+        scope.effect(() =>
+          scope.sidebarRightTabs.register({
+            id: sidebarBrowserTab,
+            kind: sidebarBrowserTab,
+            title: () => '云端浏览器',
+          }),
+        );
+        scope.slots.inject('sidebar.right.pane.tab', () =>
+          scope.slots.register(
+            { name: 'sidebar.right.pane.tab', key: sidebarBrowserTab },
+            (props: PropsRuntime<'sidebar.right.pane.tab'>) => (
+              <SidebarBrowserPane {...props} binding={binding} />
+            ),
+          ),
+        );
+        scope.slots.inject('conversation.input.dock', () =>
+          scope.slots.register(
+            {
+              name: 'conversation.input.dock',
+              id: 'allrice-sidebar-browser-status',
+              order: 15,
+            },
+            (props: PropsRuntime<'conversation.input.dock'>) => (
+              <SidebarBrowserDock {...props} ctx={scope} binding={binding} />
+            ),
+          ),
+        );
+      }
       scope.slots.inject('conversation.session.header.utilities', () =>
         scope.slots.register(
           {
@@ -1859,6 +2104,9 @@ export function bindEmployeePanels(
   ctx: Context,
   port: EmployeePanelsPort,
   resolve: EmployeePanelsDataResolver = () => null,
+  {
+    sidebarBrowserEnabled,
+  }: Pick<EmployeePanelsBinding, 'sidebarBrowserEnabled'> = {},
 ) {
   return ctx.plugin({
     apply(owner: Context) {
@@ -1867,6 +2115,7 @@ export function bindEmployeePanels(
       owner.provide('allriceEmployeePanels', {
         port: createEmployeePanelsDataPort(port, resolve, lifetime.signal),
         signal: lifetime.signal,
+        sidebarBrowserEnabled,
       });
     },
   });
@@ -1885,10 +2134,11 @@ export function bindEmployeePanelsHttp(
   ctx: Context,
   port: EmployeePanelsPort,
   resolve: EmployeePanelsHttpOwnerResolver = () => null,
-  options: Pick<
-    EmployeePanelsHttpOptions,
-    'fetch' | 'beginWrite' | 'recordWrite'
-  > = {},
+  {
+    sidebarBrowserEnabled,
+    ...options
+  }: Pick<EmployeePanelsHttpOptions, 'fetch' | 'beginWrite' | 'recordWrite'> &
+    Pick<EmployeePanelsBinding, 'sidebarBrowserEnabled'> = {},
 ) {
   return ctx.plugin({
     async apply(owner: Context) {
@@ -1898,6 +2148,7 @@ export function bindEmployeePanelsHttp(
         owner,
         port,
         createEmployeePanelsHttpResolver(resolve, lifetime.signal, options),
+        { sidebarBrowserEnabled },
       );
     },
   });

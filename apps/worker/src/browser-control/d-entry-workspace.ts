@@ -20,8 +20,13 @@ import {
   type DEntryDataAction,
   type getDatabase,
 } from '@allrice/database';
-import { startBrowserControlDriver } from './driver.js';
+import {
+  startBrowserControlDriver,
+  type BrowserDriver,
+  type BrowserDriverFactory,
+} from './driver.js';
 import { SidebarBrowserOwner } from './sidebar-owner.js';
+import { createSidebarBrowserProof } from './sidebar-recovery.js';
 import {
   dEntryBrowserApprovalClosed,
   runDEntryBrowserPhysicalOperation,
@@ -41,7 +46,7 @@ type View = {
 type Controller = {
   opening: Opening;
   ready: Promise<View>;
-  driver: Awaited<ReturnType<typeof startBrowserControlDriver>> | undefined;
+  driver: BrowserDriver | undefined;
   checkAction: (() => Promise<void>) | undefined;
   busy: boolean;
   closed: boolean;
@@ -104,7 +109,7 @@ export function openDEntryBrowserWorkspace(
   storage: StoragePort,
   signal: AbortSignal,
   db: DB,
-  open = startBrowserControlDriver,
+  open: BrowserDriverFactory = startBrowserControlDriver,
 ) {
   const previous = owned.get(op.workspaceId);
   if (previous) {
@@ -146,6 +151,7 @@ export function openDEntryBrowserWorkspace(
     done: Promise.resolve(false),
   };
   owned.set(op.workspaceId, controller);
+  let proof: Awaited<ReturnType<typeof createSidebarBrowserProof>> | undefined;
   controller.done = runDEntryBrowserPhysicalOperation(op, abort.signal, db, {
     async run({
       signal: lifetime,
@@ -161,9 +167,10 @@ export function openDEntryBrowserWorkspace(
       let close: Promise<void> | undefined;
       const closeDriver = () => {
         if (controller.driver && !close)
-          close = controller.driver.close().then(() => {
+          close = controller.driver.close().then(async () => {
             controller.closed = true;
             onClosed();
+            await proof?.stop().catch(() => undefined);
           });
         return close;
       };
@@ -186,6 +193,7 @@ export function openDEntryBrowserWorkspace(
             )
           : undefined;
         controller.live = live;
+        if (live) proof = await createSidebarBrowserProof(op, leaseToken);
         const driver = await open({
           profileId,
           onStarting,
@@ -198,10 +206,14 @@ export function openDEntryBrowserWorkspace(
                   op.claim.session,
                   capacity.args.url,
                   db,
-                )
+                ).catch(() => [])
               : undefined,
           assertHuman: live ? () => live.assertHuman(live.fence) : undefined,
+          assertModelObservation: live
+            ? (currentFence) => live.assertModelObservation(currentFence)
+            : undefined,
           onAgentPoint: live ? (point) => live.point(point) : undefined,
+          onChromiumProcess: proof?.bind,
           profile: {
             ...capacity.profile,
             allowDownloads: false,
@@ -223,13 +235,16 @@ export function openDEntryBrowserWorkspace(
           },
         });
         controller.driver = driver;
-        if (live) live.driver = driver;
+        if (live) {
+          if (!('observeText' in driver)) throw unavailable();
+          live.driver = driver;
+        }
         lifetime.throwIfAborted();
         await driver.perform(capacity.payload.action, null);
         let observation: BrowserObservation;
         if (live) {
           try {
-            const sampled = await driver.observeText(fence);
+            const sampled = await live.driver!.observeText(fence);
             observation = await recordDEntryBrowserObservation(
               op,
               leaseToken,
@@ -278,7 +293,10 @@ export function openDEntryBrowserWorkspace(
     },
   })
     .then(
-      ({ physicallyStopped }) => physicallyStopped,
+      async ({ physicallyStopped }) => {
+        if (physicallyStopped) await proof?.release().catch(() => undefined);
+        return physicallyStopped;
+      },
       () => false,
     )
     .finally(() => {
@@ -415,7 +433,7 @@ export async function actDEntryBrowserWorkspace(
       await controller.checkAction();
       await driver.perform(op.command.action, op.observation);
       if (live) {
-        observation = await driver.observeText(op.command.fence);
+        observation = await live.driver!.observeText(op.command.fence);
       } else {
         const frame = await driver.observe(op.command.fence);
         observation = frame.observation;
@@ -495,6 +513,21 @@ export function currentSidebarBrowserOwner(
   )
     throw unavailable();
   return owner;
+}
+
+export function assertSidebarBrowserHandoff(
+  view: { workspaceId: string; fence: number; observation: BrowserObservation },
+  workerId: string,
+) {
+  const owner = owned.get(view.workspaceId)?.live;
+  if (
+    !owner ||
+    owner.opening.workerId !== workerId ||
+    owner.mode !== 'agent' ||
+    !owner.canView(view.fence) ||
+    owner.latest?.id !== view.observation.id
+  )
+    throw unavailable();
 }
 
 export async function closeDEntryBrowserWorkspace(

@@ -439,7 +439,12 @@ export async function subscribeDEntryScopedChanges(
   accountTeam = false,
   setup?: AbortSignal,
   semanticVm = setup !== undefined,
-  browser?: { browserId: string; grantId: string; targetId: string },
+  browser?: {
+    browserId: string;
+    grantId: string;
+    targetId: string;
+    checkVm?: () => void;
+  },
 ) {
   const row = semanticVm
     ? await withQueuedDatabaseRead(setup ?? signal, () =>
@@ -460,8 +465,10 @@ export async function subscribeDEntryScopedChanges(
           if (
             (!semanticVm || !row.scoped_vm) &&
             change.personId === identity.personId
-          )
-            changed(change);
+          ) {
+            if (browser?.checkVm) browser.checkVm();
+            else changed(change);
+          }
           return;
         }
         if (change.schema !== row.schema) return;
@@ -502,6 +509,10 @@ export async function subscribeDEntryScopedChanges(
         )
           return;
         if (change.personId && change.personId !== identity.personId) return;
+        if (change.table === 'person_virtual_machines' && browser?.checkVm) {
+          browser.checkVm();
+          return;
+        }
         if (change.table === dEntryTeamTaskPluginChange) {
           if (accountTeam) changed(change);
           return;

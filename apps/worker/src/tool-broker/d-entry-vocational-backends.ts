@@ -7,6 +7,7 @@ import {
   ProjectWorkspaceError,
   RuntimePolicyError,
   createDEntryBrowserAction,
+  readDEntryBrowserHandoff,
   createDEntryCloudOperation,
   DEntryCloudOperationUnsettled,
   createDEntryReconciliationExport,
@@ -41,10 +42,11 @@ import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
 import { verifyDEntryStaticBrowser } from '../browser-control/d-entry-static.js';
 import {
   actDEntryBrowserWorkspace,
+  assertSidebarBrowserHandoff,
   closeDEntryBrowserWorkspace,
   openDEntryBrowserWorkspace,
 } from '../browser-control/d-entry-workspace.js';
-import type { startBrowserControlDriver } from '../browser-control/driver.js';
+import type { BrowserDriverFactory } from '../browser-control/driver.js';
 import { BrowserWorkspaceToolInputSchema } from '../browser-control/tool-input.js';
 import {
   runCloudCommandOperation,
@@ -400,7 +402,7 @@ export async function prepareDEntryVocationalBackend(
   options: {
     db?: ReturnType<typeof getDatabase>;
     cloud?: CloudRunnerBackend;
-    browser?: typeof startBrowserControlDriver;
+    browser?: BrowserDriverFactory;
     workspaceExport?: Parameters<typeof exportDEntryWorkspaceData>[3];
   } = {},
 ): Promise<Dispatch> {
@@ -781,6 +783,16 @@ export async function prepareDEntryVocationalBackend(
         );
     }
     if (args.command === 'act') {
+      const handoff = await readDEntryBrowserHandoff(input, db);
+      if (handoff)
+        return async () => {
+          const current = await db.begin((transaction) =>
+            readDEntryBrowserHandoff({ ...input, transaction }, db),
+          );
+          if (!current) throw Error('BROWSER_CONTROL_CHANGED');
+          assertSidebarBrowserHandoff(current, input.workerId);
+          return current;
+        };
       const created = await createDEntryBrowserAction(input, db);
       return () => actDEntryBrowserWorkspace(created, input, storage, db);
     }

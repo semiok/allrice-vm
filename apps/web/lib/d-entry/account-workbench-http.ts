@@ -33,6 +33,7 @@ import {
   dEntrySavedThreadUnavailable,
   DSH_INSTALLED_DISTRIBUTION,
   type DEntrySelectionInput,
+  sidebarBrowserEnabled,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -1802,6 +1803,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       bootstrap,
       loginSessionId: input.context.sessionId,
       assets: { root: assets.root, bundles: assets.bundles },
+      ...(sidebarBrowserEnabled() && { sidebarBrowserEnabled: true }),
     }).replaceAll('<', '\\u003c');
     const styles = required
       .slice(0, -1)
