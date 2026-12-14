@@ -2220,13 +2220,21 @@ it.skipIf(!cli)(
 
 it
   .skipIf(!cli)
-  .each(['remember', 'update', 'file', 'parallel', 'after-result'] as const)(
+  .each([
+    'remember',
+    'update',
+    'file',
+    'parallel',
+    'after-result',
+    'tool-only',
+  ] as const)(
   'fences the sealed account memory tool to its exact native occurrence (%s)',
   { tags: [tag], timeout: 45000 },
   async (mode) => {
     const fileReference = mode === 'file';
-    const afterResult = mode === 'after-result';
-    const denied = fileReference || afterResult;
+    const toolOnly = mode === 'tool-only';
+    const afterResult = mode === 'after-result' || toolOnly;
+    const denied = fileReference || toolOnly;
     const memoryAttempt = afterResult ? 2 : 1;
     const signal = AbortSignal.timeout(35000);
     const source = deferred<{
@@ -2247,8 +2255,8 @@ it
         ? { action: 'update', number: 1 }
         : { action: 'remember' }),
       memoryClass: 'work_note',
-      summary: '周报先写结论',
-      details: '按用户原话保存',
+      summary: toolOnly ? '品牌自媒体使用说明' : '周报先写结论',
+      details: toolOnly ? null : '周报先写结论，并标注负责人。',
     };
     const result = JSON.stringify({
       status: 'applied',
@@ -2285,7 +2293,7 @@ it
               proofState: 'adopted',
               memoryToolVersions: {
                 memory_read: 'allrice-native-employee-memory-v3',
-                memory_remember: 'allrice-native-employee-memory-v3',
+                memory_remember: 'allrice-native-employee-memory-v4',
               },
             });
             expect(native?.recipient).toBe(body.recipient);
@@ -2319,6 +2327,19 @@ it
                   expect(fact.name).toBe('mcp__allrice__memory_remember');
                   expect(fact.human.occurrence).toEqual(occurrence);
                   expect(argumentsFromTool?.value).toMatchObject(candidate);
+                  if (toolOnly) {
+                    expect(fact.memoryFact).toBeUndefined();
+                    return {
+                      outcome: 'rejected',
+                      code: 'MEMORY_SOURCE_DENIED',
+                      text: '仅可使用当前唯一已采用的真人纯文本。',
+                    };
+                  }
+                  expect(fact.memoryFact).toMatchObject({
+                    actionDigest: expect.stringMatching(
+                      /^sha256:[0-9a-f]{64}$/,
+                    ),
+                  });
                   writes++;
                   return { outcome: 'result', text: result };
                 },
@@ -2466,7 +2487,9 @@ it
                     type: 'text',
                     text: fileReference
                       ? '记住，[allrice-file:v1:file]'
-                      : '记住，以后周报先写结论。',
+                      : toolOnly
+                        ? '现在开始写周报。'
+                        : `记住，${candidate.details}`,
                   },
                 ],
               },

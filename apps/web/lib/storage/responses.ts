@@ -3,6 +3,7 @@ import {
   LegacyScheduleRetiredError,
   EmployeeInstanceError,
   EmployeeMemoryConflict,
+  EmployeeMemoryWriteOutcomeUnknown,
   EmployeeRuntimeContentError,
   IdentityError,
 } from '@allrice/database';
@@ -26,6 +27,15 @@ export function storageErrorResponse(
   error: unknown,
   options: StorageErrorOptions = {},
 ) {
+  if (error instanceof EmployeeMemoryWriteOutcomeUnknown) {
+    options.onUnexpectedError?.(error);
+    return apiProblem({
+      status: 500,
+      code: 'INTERNAL_ERROR',
+      message: '暂时无法确认记忆操作结果。请核对原操作。',
+      retryable: false,
+    });
+  }
   if (error instanceof EmployeeMemoryConflict) {
     const response = apiProblem({
       status: 409,

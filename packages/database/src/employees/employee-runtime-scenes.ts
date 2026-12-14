@@ -4,7 +4,9 @@ import {
 } from '@allrice/contracts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
 
-export function employeeRuntimeScenes(snapshot: EmployeeRuntimeContent) {
+export function employeeRuntimeScenes(
+  snapshot: Pick<EmployeeRuntimeContent, 'layers'>,
+) {
   const scenes = new Map<
     string,
     {

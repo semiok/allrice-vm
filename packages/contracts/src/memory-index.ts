@@ -58,6 +58,9 @@ export const MemoryIndexPinSchema = z
     revision: z.number().int().positive(),
     pairDigest: digest,
     hasDetails: z.boolean(),
+    // Present only when an independent, already archived origin was admitted
+    // when this Run's index was issued. Old pins still require a live origin.
+    sourceArchive: z.string().min(1).optional(),
   })
   .strict();
 export type MemoryIndexPin = z.infer<typeof MemoryIndexPinSchema>;

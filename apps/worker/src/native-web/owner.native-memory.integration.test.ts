@@ -13,11 +13,20 @@ import {
 } from '@allrice/model-gateway';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import { createFileArchive } from '@allrice/file-archives';
+import {
+  PersonalSkillConfirmResponseSchema,
+  PersonalSkillPreviewResponseSchema,
+  type RequestContext,
+} from '@allrice/contracts';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { traceMemory } from '../../../../packages/database/src/memory-performance.fixture.ts';
-import { readLockedDEntryNativeRootPin } from '../../../../packages/database/src/d-entry-native-root.ts';
+import {
+  readLockedDEntryNativeRootPin,
+  syncDEntryNativeRootArchive,
+} from '../../../../packages/database/src/d-entry-native-root.ts';
 import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
 import { createNativeEmployeeMemoryHost } from '../../../../packages/database/src/employee-memory-runtime.ts';
 import {
@@ -31,14 +40,20 @@ import {
 } from '../../../../packages/database/src/identity.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { closeDEntryAuthorityFeeds } from '../../../../packages/database/src/d-entry-authority.ts';
+import { manageVocationalSkill } from '../../../../packages/database/src/employees/personal-skills.ts';
+import { requireEmployeePanelsAccess } from '../../../../packages/database/src/employee-panels-access.ts';
 import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
 import { lockEmployeeMemoryOrder } from '../../../../packages/database/src/employee-memory-management.ts';
+import { listPersonalEmployeeMemories } from '../../../../packages/database/src/employee-memory-management.ts';
+import { clearEmployeeMemory } from '../../../../packages/database/src/employee-memory-clear.ts';
 import { checkMemoryReceipt } from '../../../../packages/database/src/employee-memory-receipt.ts';
 import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import { memoryPairDigest } from '../../../../packages/database/src/workspace/employee-memory-primitives.ts';
 import {
   correctManagedEmployeeMemory,
   createChatSession,
+  deleteManagedEmployeeMemory,
 } from '../../../../packages/database/src/workspace/service.ts';
 import {
   listen,
@@ -67,7 +82,11 @@ import {
   type MemoryRootObservation,
 } from '../person-vm/production-native-memory.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
-import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
+import {
+  deferredPromptFact,
+  waitForPromptFact,
+  type NativeMemoryToolResult,
+} from './prompt-observation.js';
 
 const cli = process.env.ALLRICE_NATIVE_WEB_TEST_CLI;
 const recallCode = 'QA-MEMORY-WILLOW-61';
@@ -75,7 +94,7 @@ const updatedRecallCode = 'QA-MEMORY-MAPLE-62';
 const casualPrompt = '今天 btc 大跌，我惨了';
 const candidate = {
   action: 'remember',
-  summary: 'Keep the isolated acceptance note',
+  summary: 'This is a confirmed acceptance note.',
   details: `Recall code: ${recallCode}\nThis is a confirmed acceptance note.`,
 };
 const confirmed = {
@@ -106,9 +125,9 @@ const nativeMemory = it.skipIf(
 );
 nativeMemory.each(['host unknown', 'lost reply'] as const)(
   'commits both sealed rc.2 tool occurrences, fences retries after %s and denies revoked or mismatched evidence',
-  { tags: ['manual:NATIVE_MEMORY_POSTGRES'], timeout: 45_000 },
+  { tags: ['manual:NATIVE_MEMORY_POSTGRES'], timeout: 60_000 },
   async (delivery) => {
-    const { db, close } = await createRuntimeFixtureDatabase({
+    const { db, close, storageRoot } = await createRuntimeFixtureDatabase({
       ownSchemaOnly: true,
     });
     const database = vi.spyOn(client, 'getDatabase').mockReturnValue(db);
@@ -226,7 +245,96 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
           },
         );
       });
-      const signal = AbortSignal.timeout(35_000);
+      const signal = AbortSignal.timeout(52_000);
+      const skillName = 'doc-coauthoring';
+      const toolText = 'Office workflow marker MET-308';
+      if (delivery === 'host unknown') {
+        const [namespace] = await db<
+          { schema: string }[]
+        >`select current_schema() schema`;
+        const isolatedURL = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
+        isolatedURL.searchParams.set(
+          'options',
+          `-csearch_path=${namespace!.schema}`,
+        );
+        vi.stubEnv('DATABASE_URL', isolatedURL.toString());
+        vi.stubEnv('ALLRICE_STORAGE_ROOT', storageRoot);
+        vi.stubEnv('ALLRICE_STORAGE_SIGNING_SECRET', randomUUID());
+        const selection = {
+          workspaceId: f.workspace,
+          employeeInstanceId: employee.id,
+          threadId: primary.id,
+        };
+        const verify = async (
+          candidate: RequestContext,
+          tx: Parameters<Parameters<typeof manageVocationalSkill>[2]>[1],
+        ) => {
+          await requireEmployeePanelsAccess(candidate, selection, tx, {
+            activeThread: true,
+          });
+        };
+        const bytes = await createFileArchive([
+          {
+            path: 'SKILL.md',
+            bytes: Buffer.from(
+              `---\nname: ${skillName}\ndescription: Prepare a report.\n---\n\n${toolText}\n`,
+            ),
+          },
+        ]);
+        const previewModule =
+          '../../../../apps/web/lib/skills/personal-skill-preview.ts';
+        const confirmModule =
+          '../../../../apps/web/lib/skills/personal-skill-confirm.ts';
+        const { previewPersonalSkillSource } = await import(previewModule);
+        const { confirmPersonalSkillSource } = await import(confirmModule);
+        const preview = PersonalSkillPreviewResponseSchema.parse(
+          await previewPersonalSkillSource(
+            context,
+            employee.id,
+            {
+              workspaceId: f.workspace,
+              target: { operation: 'install' },
+              source: { kind: 'zip', fileName: 'memory-fixture.zip' },
+            },
+            bytes,
+            signal,
+          ),
+        );
+        const { skill } = PersonalSkillConfirmResponseSchema.parse(
+          await confirmPersonalSkillSource(
+            context,
+            employee.id,
+            {
+              workspaceId: f.workspace,
+              requestId: randomUUID(),
+              previewId: preview.previewId,
+              digest: preview.digest,
+            },
+            signal,
+            (
+              candidate: RequestContext,
+              target: string,
+              tx: Parameters<typeof verify>[1],
+            ) => {
+              expect(target).toBe(employee.id);
+              return verify(candidate, tx);
+            },
+            { vocational: true },
+          ),
+        );
+        await manageVocationalSkill(
+          context,
+          {
+            workspaceId: f.workspace,
+            installationId: skill.id,
+            expectedRevision: skill.revision,
+            instanceId: employee.id,
+            requestId: randomUUID(),
+            operation: 'enable',
+          },
+          verify,
+        );
+      }
       // Next.js imports belong to the Web project's bundler typecheck.
       const fixture = '../../../web/test/native-memory-receipt-http.fixture.ts';
       const {
@@ -351,6 +459,17 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
       let indexDocument: string | undefined;
       let assistantCalls = 0;
       let recallBrandGrantReads = 0;
+      type ScriptedCall = { name: string; args: Record<string, unknown> };
+      type Script = {
+        batches: ScriptedCall[][];
+        position: number;
+        results: NativeMemoryToolResult[];
+        documents: string[];
+        inputs: string[];
+        dropNextRememberReply?: boolean;
+        lostReference?: string;
+      };
+      let script: Script | undefined;
 
       const recall: {
         binding?: ModelCallBinding;
@@ -517,8 +636,10 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         };
         if (recalled) {
           const issued = await publication.root(context, input, signal);
-          expect(issued.memoryIndexDocument).toContain(candidate.summary);
-          expect(issued.memoryIndexDocument).not.toContain(candidate.details);
+          if (!script) {
+            expect(issued.memoryIndexDocument).toContain(candidate.summary);
+            expect(issued.memoryIndexDocument).not.toContain(candidate.details);
+          }
           expect(
             await bindNativeMemoryExecutionRef(
               receipt,
@@ -670,7 +791,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
       }
 
       const humanText =
-        'Remember the isolated acceptance note. Recall code: ' + recallCode;
+        'Remember the isolated acceptance note.\n' + candidate.details;
       const server = createServer((request, response) => {
         void (async () => {
           const chunks: Buffer[] = [];
@@ -723,6 +844,61 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
           if (request.url !== '/v1/stream' || title === undefined)
             throw Error('Unknown test model request');
           if (!title) assistantCalls++;
+          if (!title && script) {
+            if (!recall.memory)
+              throw Error(
+                'The scripted attempt must issue memory before starting',
+              );
+            await host.dispatchRoot(
+              context,
+              recall.memory,
+              signal,
+              undefined,
+              ({ memoryIndexDocument }) => {
+                script!.documents.push(memoryIndexDocument);
+              },
+            );
+            script.inputs.push(Buffer.concat(chunks).toString('utf8'));
+            const calls = script.batches[script.position++] ?? [];
+            const frames = calls.length
+              ? calls.map(({ name, args }, index) => ({
+                  type: 'tool-call-delta',
+                  index,
+                  id: randomUUID(),
+                  name,
+                  argumentsDelta: JSON.stringify(args),
+                }))
+              : [
+                  {
+                    type: 'text-delta',
+                    index: 0,
+                    text: 'Memory regression fixture completed.',
+                  },
+                ];
+            response
+              .writeHead(200, { 'content-type': 'application/x-ndjson' })
+              .end(
+                [
+                  ...frames,
+                  {
+                    type: 'usage',
+                    usage: {
+                      inputTokens: 15,
+                      outputTokens: 5,
+                      cacheReadTokens: 0,
+                      totalTokens: 20,
+                    },
+                  },
+                  {
+                    type: 'finish',
+                    reason: { kind: calls.length ? 'tool-calls' : 'stop' },
+                  },
+                ]
+                  .map((value) => JSON.stringify(value) + '\n')
+                  .join(''),
+              );
+            return;
+          }
           if (!title && recall.current) {
             if (!recall.forward) throw Error('Missing owned recall gateway');
             await recall.forward(Buffer.concat(chunks), response);
@@ -764,6 +940,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
               expect(modelInput).toContain(confirmed.details);
             else {
               expect(modelInput).toContain(retryCallId);
+              expect(modelInput).toContain('本项未执行');
               results.resolve();
             }
           }
@@ -904,7 +1081,8 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
                   if (
                     delivery === 'host unknown' &&
                     toolId === 'memory_remember' &&
-                    !unknownWrite
+                    !unknownWrite &&
+                    !script
                   ) {
                     // The real tool event is durable but there is no operation yet.
                     await expect(
@@ -920,28 +1098,31 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
                     ).resolves.toEqual({ status: 'unknown' });
                     expect(await webReceipt(ref)).toEqual(unknown);
                   }
-                  const toolActions = unknownWrite
-                    ? {
-                        ...host,
-                        remember: () => commitWithoutDelivery(ref, args.value),
-                      }
-                    : toolId === 'memory_remember'
+                  const toolActions = script
+                    ? host
+                    : unknownWrite
                       ? {
                           ...host,
-                          async remember(
-                            ...request: Parameters<typeof host.remember>
-                          ) {
-                            if (delivery === 'host unknown')
-                              return raceReceipt(ref, ...request);
-                            const trace = await traceMemory(db);
-                            return trace
-                              .measure('rc2-write', 1, () =>
-                                host.remember(...request),
-                              )
-                              .finally(() => trace.close());
-                          },
+                          remember: () =>
+                            commitWithoutDelivery(ref, args.value),
                         }
-                      : host;
+                      : toolId === 'memory_remember'
+                        ? {
+                            ...host,
+                            async remember(
+                              ...request: Parameters<typeof host.remember>
+                            ) {
+                              if (delivery === 'host unknown')
+                                return raceReceipt(ref, ...request);
+                              const trace = await traceMemory(db);
+                              return trace
+                                .measure('rc2-write', 1, () =>
+                                  host.remember(...request),
+                                )
+                                .finally(() => trace.close());
+                            },
+                          }
+                        : host;
                   const result = await executeProductionNativeMemoryTool(
                     toolActions,
                     toolId,
@@ -950,6 +1131,19 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
                     args.value,
                     active,
                   );
+                  if (script) {
+                    script.results.push(result);
+                    if (
+                      script.dropNextRememberReply &&
+                      toolId === 'memory_remember'
+                    ) {
+                      expect(result.outcome).toBe('result');
+                      script.dropNextRememberReply = false;
+                      script.lostReference = nativeRequestRef;
+                      return null;
+                    }
+                    return result;
+                  }
                   delivered.set(ref, {
                     id: toolId,
                     value: unknownWrite
@@ -1120,10 +1314,9 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
       }
       // The second dispatch is a committed no_change. Even when the model
       // retries with a new call ID the Guest must not dispatch a third write.
-      const expected = delivery === 'host unknown' ? otherRef : undefined;
-      expect(modelReferences).toEqual([[expected], [expected, expected]]);
+      expect(modelReferences).toEqual([[otherRef], [otherRef]]);
       if (delivery === 'host unknown') {
-        const reference = z.string().uuid().parse(modelReferences[1]![1]);
+        const reference = z.string().uuid().parse(modelReferences[1]![0]);
         expect(reference).not.toBe(ref);
         await expect(
           checkMemoryReceipt(
@@ -1677,29 +1870,39 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         }
         response.end();
       };
-      async function sendRecallThreadPrompt(text: string) {
+      const recallTarget = {
+        threadId: recallThread.id,
+        sessionId: recallId,
+        rootOriginDigest: recallPin.rootOriginDigest,
+        scope: recallScope,
+        scopeId: recallScopeId,
+      };
+      async function sendRecallThreadPrompt(
+        text: string,
+        destination = recallTarget,
+      ) {
         const prompt = {
-          threadId: recallThread.id,
-          sessionId: recallId,
+          threadId: destination.threadId,
+          sessionId: destination.sessionId,
           runId: randomUUID(),
           requestId: randomUUID(),
-          rootOriginDigest: recallPin.rootOriginDigest,
+          rootOriginDigest: destination.rootOriginDigest,
           turn: deferredPromptFact<number>(),
         };
         recall.binding = undefined;
         recall.memory = undefined;
         recall.current = prompt;
         await expect(
-          recallScope.invoke(
+          destination.scope.invoke(
             {
               endpoint: 'session/prompt',
-              scopeId: recallScopeId,
+              scopeId: destination.scopeId,
               args: Native.methods['session/prompt']
                 .input({ strict: true })
                 .create()
                 .parse({
                   request: {
-                    sessionId: recallId,
+                    sessionId: destination.sessionId,
                     requestId: prompt.requestId,
                     content: [{ type: 'text', text }],
                     mode: 'queue',
@@ -1716,7 +1919,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         await expect(
           owner.waitNativeTurnEnd(
             context,
-            { kind: 'session', sessionId: recallId },
+            { kind: 'session', sessionId: destination.sessionId },
             turn,
             signal,
           ),
@@ -1760,6 +1963,393 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
       ).toMatchObject({ toolReads: 1 });
       expect(upstream.requests).toHaveLength(6);
       expect(recallBrandGrantReads).toBeGreaterThan(0);
+      if (delivery === 'host unknown') {
+        const facts = [
+          '代号白鹭',
+          '周报先列风险',
+          '陈一负责审核',
+          '版本采用 v2',
+          '周二发布',
+          '以人民币对账',
+        ];
+        const remember = (
+          summary: string,
+          rememberInstruction?: string,
+        ): ScriptedCall => ({
+          name: 'mcp__allrice__memory_remember',
+          args: {
+            action: 'remember',
+            summary,
+            ...(rememberInstruction && { rememberInstruction }),
+          },
+        });
+        const scripted = async (
+          text: string,
+          batches: ScriptedCall[][],
+          destination = recallTarget,
+          dropNextRememberReply = false,
+        ) => {
+          const current = {
+            batches,
+            position: 0,
+            results: [],
+            documents: [],
+            inputs: [],
+            dropNextRememberReply,
+          } satisfies Script;
+          script = current;
+          try {
+            await sendRecallThreadPrompt(text, destination);
+            expect(current.position).toBe(batches.length + 1);
+            return current as Script;
+          } finally {
+            script = undefined;
+          }
+        };
+        const originalDetails = '本次项目的代号白鹭，仅适用本周。';
+        const captured = await scripted(
+          [originalDetails, ...facts.slice(1)].join('。'),
+          [
+            [{ name: 'skill', args: { name: skillName } }],
+            [
+              {
+                ...remember(facts[0]!),
+                args: {
+                  action: 'remember',
+                  summary: facts[0],
+                  details: originalDetails,
+                },
+              },
+              ...facts.slice(1).map((fact) => remember(fact)),
+              remember(toolText),
+            ],
+          ],
+        );
+        const nativeResult = JSON.parse(captured.inputs[1]!).messages.find(
+          (message: { role: string; content?: { text?: string }[] }) =>
+            message.role === 'tool' &&
+            message.content?.some(({ text }) => text?.includes(toolText)),
+        );
+        expect(nativeResult).toMatchObject({ isError: false });
+        expect(
+          captured.results.filter(({ outcome }) => outcome === 'result'),
+        ).toHaveLength(6);
+        expect(
+          captured.results.filter(({ outcome }) => outcome === 'rejected'),
+        ).toEqual([expect.objectContaining({ code: 'MEMORY_SOURCE_DENIED' })]);
+        const newRows = await db<
+          { id: string; summary: string; revision: number }[]
+        >`
+          select id,summary,revision from allrice_memories where instance_id=${employee.id}
+          and archived_at is null and summary=any(${[...facts, toolText]}::text[])`;
+        expect(newRows.map(({ summary }) => summary).sort()).toEqual(
+          [...facts].sort(),
+        );
+        const lost = await scripted(
+          '本月对账用欧元。周会只给项目负责人。',
+          [[remember('本月对账用欧元')], [remember('周会只给项目负责人')]],
+          recallTarget,
+          true,
+        );
+        expect(lost.results).toHaveLength(1);
+        expect(lost.lostReference).toBeDefined();
+        expect(lost.inputs.at(-1)).toContain('本项未执行');
+        expect(await webReceipt(lost.lostReference!)).toEqual({
+          status: 200,
+          body: { status: 'applied', current: true },
+        });
+
+        const original = newRows.find(({ summary }) => summary === facts[0])!;
+        await deleteManagedEmployeeMemory(context, f.workspace, original.id, {
+          instanceId: employee.id,
+          idempotencyKey: randomUUID(),
+          expectedRevision: original.revision,
+          pairDigest: memoryPairDigest({
+            summary: original.summary,
+            details: originalDetails,
+          }),
+        });
+        const unrelated = await scripted('现在讨论 BETA-222。', [
+          [remember(original.summary)],
+        ]);
+        expect(unrelated.results).toEqual([
+          expect.objectContaining({ code: 'MEMORY_SOURCE_DENIED' }),
+        ]);
+        // The user mentioned the same fact as context but did not request that
+        // the deleted entry be remembered again.
+        const mention = await scripted(
+          original.summary + '。继续讨论 BETA-222。',
+          [[remember(original.summary)]],
+        );
+        expect(mention.results).toEqual([
+          expect.objectContaining({ code: 'MEMORY_CONFLICT' }),
+        ]);
+        const confirmation = '请重新记住这个事实';
+        const reauthorized = await scripted(
+          original.summary + '。' + confirmation,
+          [[remember(original.summary, confirmation)]],
+        );
+        expect(reauthorized.results).toEqual([
+          expect.objectContaining({ outcome: 'result' }),
+        ]);
+        const [restored] =
+          await db`select id from allrice_memories where summary=${original.summary}
+          and instance_id=${employee.id} and archived_at is null`;
+        expect(restored?.id).toBeDefined();
+        expect(restored?.id).not.toBe(original.id);
+        expect(
+          (
+            await db`select archived_at from allrice_memories where id=${original.id}`
+          )[0]?.archived_at,
+        ).toBeTruthy();
+
+        const held = deferredPromptFact<number>();
+        const release = deferredPromptFact<void>();
+        const archive = db.begin(async (tx) => {
+          await tx`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${primary.id}`;
+          const [row] = await tx<
+            { pid: number }[]
+          >`select pg_backend_pid() pid`;
+          held.resolve(row!.pid);
+          await release.promise;
+        });
+        const blocker = await held.promise;
+        const start = vi.fn();
+        const dispatch = expect(
+          host.dispatchRoot(context, originalRecall, signal, undefined, start),
+        ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
+        try {
+          await expect
+            .poll(
+              async () =>
+                (
+                  await db`select pid from pg_stat_activity where
+            ${blocker}=any(pg_blocking_pids(pid))`
+                ).length,
+              { timeout: 2_000 },
+            )
+            .toBeGreaterThan(0);
+        } finally {
+          release.resolve();
+          await archive;
+          await dispatch;
+        }
+        expect(start).not.toHaveBeenCalled();
+        // The pre-upgrade retirement path wrote the same archive timestamp
+        // as an ordinary archive. Without positive evidence, only this source
+        // is withheld and the rest of the employee can still chat.
+        const afterAmbiguousArchive = await scripted('继续处理周报。', []);
+        expect(afterAmbiguousArchive.documents[0]).not.toContain(
+          candidate.summary,
+        );
+        expect(afterAmbiguousArchive.documents[0]).toContain(facts[1]);
+        await syncDEntryNativeRootArchive(
+          context,
+          nativePin,
+          owner.binding,
+          async () => true,
+          signal,
+        );
+        const afterOneArchive = await scripted('归档后继续工作。', []);
+        expect(afterOneArchive.documents[0]).toContain(candidate.summary);
+        expect(afterOneArchive.documents[0]).not.toContain(humanText);
+
+        // New chat AFTER both source dialogs were archived.
+        await syncDEntryNativeRootArchive(
+          context,
+          recallPin,
+          owner.binding,
+          async () => true,
+          signal,
+        );
+        const thread = await createChatSession(
+          context,
+          {
+            workspaceId: f.workspace,
+            employeeInstanceId: employee.id,
+            title: 'New after both archives',
+          },
+          { executionGeneration: '4.0' },
+        );
+        const fresh = await owner.createRootFor(context, {}, signal);
+        if (!fresh.ok) throw Error('The new native root was not created');
+        const pin = await pinRoot(thread.id, fresh.value.sessionId, {
+          ...identity,
+          threadId: thread.id,
+        });
+        const freshScopeId = randomUUID();
+        const freshOwner = owner.acquirePrincipal(
+          {
+            access: 'execute',
+            scopeId: freshScopeId,
+            identity: { ...identity, threadId: thread.id },
+            root: {
+              nativeSessionId: fresh.value.sessionId,
+              rootOriginDigest: pin.rootOriginDigest,
+              rootBindingRef: pin.rootBindingRef,
+            },
+          },
+          signal,
+          context,
+        );
+        cleanup.push(() => freshOwner.close());
+        const destination = {
+          threadId: thread.id,
+          sessionId: fresh.value.sessionId,
+          rootOriginDigest: pin.rootOriginDigest,
+          scopeId: freshScopeId,
+          scope: await freshOwner.run(signal),
+        };
+        const afterBothArchives = await scripted(
+          '两段来源对话归档后继续工作。',
+          [],
+          destination,
+        );
+        for (const fact of [candidate.summary, ...facts])
+          expect(afterBothArchives.documents[0]).toContain(fact);
+        const managed = await listPersonalEmployeeMemories(
+          context,
+          f.workspace,
+          employee.id,
+        );
+        expect(
+          managed.active
+            .filter(({ resident }) => resident)
+            .map(({ summary }) => summary),
+        ).toEqual(expect.arrayContaining([candidate.summary, ...facts]));
+
+        // A known retirement and one unverifiable old row are isolated. The
+        // previously sealed document is rejected and other proven origins work.
+        const sealedAfterArchives = recall.memory!;
+        await db.begin(async (tx) => {
+          await tx`select id from allrice_chat_sessions where id=${primary.id} for no key update`;
+          await tx`insert into allrice_audit_events
+            (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at)
+            select organization_id,workspace_id,owner_id,'session.retire_native_root','chat_session',id,
+              'recorded','native_root_unavailable',archived_at
+            from allrice_chat_sessions where id=${primary.id}`;
+          await tx`update allrice_memories bad
+            set metadata=good.metadata from allrice_memories good
+            where bad.id=${newRows.find(({ summary }) => summary === facts[5])!.id}
+              and good.id=${newRows.find(({ summary }) => summary === facts[1])!.id}`;
+          await tx`update allrice_memories set summary='未对应任何修订的内容'
+            where id=${newRows.find(({ summary }) => summary === facts[4])!.id}`;
+        });
+        await expect(
+          host.dispatchRoot(
+            context,
+            sealedAfterArchives,
+            signal,
+            undefined,
+            start,
+          ),
+        ).rejects.toMatchObject({ code: 'MEMORY_CONTEXT_UNAVAILABLE' });
+        expect(start).not.toHaveBeenCalled();
+        const afterRetirement = await scripted(
+          '继续使用已核对的记忆。',
+          [],
+          destination,
+        );
+        expect(afterRetirement.documents[0]).not.toContain(candidate.summary);
+        expect(afterRetirement.documents[0]).not.toContain(facts[5]);
+        expect(afterRetirement.documents[0]).not.toContain(
+          '未对应任何修订的内容',
+        );
+        for (const fact of facts.slice(0, 4))
+          expect(afterRetirement.documents[0]).toContain(fact);
+
+        const row = managed.active.find(({ summary }) => summary === facts[3])!;
+        const corrected = await correctManagedEmployeeMemory(
+          context,
+          f.workspace,
+          row.id,
+          {
+            instanceId: employee.id,
+            expectedRevision: row.revision,
+            pairDigest: row.pairDigest,
+            idempotencyKey: randomUUID(),
+            summary: '版本由本人更正为 v3',
+            details: null,
+            reason: '核对发布说明',
+          },
+        );
+        expect(corrected.revision).toBe(row.revision + 1);
+        const afterCorrection = await scripted('继续。', [], destination);
+        expect(afterCorrection.documents[0]).toContain('版本由本人更正为 v3');
+        const ordinal = afterCorrection.documents[0]!.split('\n')
+          .find((line) => line.includes(facts[2]!))
+          ?.match(/\[(\d+)\]/u)?.[1];
+        expect(ordinal).toBeDefined();
+        const replacement = '陈二接手审核';
+        const changed = await scripted(
+          replacement,
+          [
+            [
+              {
+                name: 'mcp__allrice__memory_remember',
+                args: {
+                  action: 'update',
+                  number: Number(ordinal),
+                  memoryClass: 'work_note',
+                  summary: replacement,
+                  details: null,
+                },
+              },
+            ],
+          ],
+          destination,
+        );
+        expect(changed.results).toEqual([
+          expect.objectContaining({ outcome: 'result' }),
+        ]);
+        const [result] = await db<{ ref: string }[]>`
+          select metadata#>>'{allriceEmployeeMemoryV4,nativeCall,callRef}' ref from allrice_memories
+          where instance_id=${employee.id} and summary=${replacement} and archived_at is null`;
+        await expect(
+          checkMemoryReceipt(
+            context,
+            {
+              workspaceId: f.workspace,
+              instanceId: employee.id,
+              reference: result!.ref,
+            },
+            signal,
+          ),
+        ).resolves.toEqual({ status: 'applied', current: true });
+
+        // A clear invalidates frozen pins and blocks exact re-extraction from
+        // a different native occurrence. An ordinary new chat still completes.
+        await db`update allrice_chat_sessions set archived_at=null where id in (${primary.id},${recallThread.id})`;
+        const beforeClear = await listPersonalEmployeeMemories(
+          context,
+          f.workspace,
+          employee.id,
+        );
+        await clearEmployeeMemory(context, {
+          workspaceId: f.workspace,
+          instanceId: employee.id,
+          idempotencyKey: randomUUID(),
+          collectionVersion: beforeClear.collectionVersion,
+        });
+        const oldOperation = await checkMemoryReceipt(
+          context,
+          {
+            workspaceId: f.workspace,
+            instanceId: employee.id,
+            reference: ref,
+          },
+          signal,
+        );
+        expect(oldOperation).toEqual({ status: 'applied', current: false });
+        const afterClear = await scripted(
+          original.summary + '。聊聊其他工作。',
+          [[remember(original.summary)]],
+        );
+        expect(afterClear.documents[0]).toBe('');
+        expect(afterClear.results).toEqual([
+          expect.objectContaining({ code: 'MEMORY_CONFLICT' }),
+        ]);
+      }
       const transcript = recallScope.stream(
         {
           endpoint: 'session/follow',
@@ -1880,6 +2470,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         ...roots.map(
           (root) => () => rm(root, { recursive: true, force: true }),
         ),
+        closeDEntryAuthorityFeeds,
         close,
       ]) {
         try {

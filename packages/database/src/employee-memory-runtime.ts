@@ -1,5 +1,6 @@
 import {
-  residentRows,
+  qualifiedResidentRows,
+  residentCandidates,
   touchRecalled,
 } from './workspace/employee-memory-read.ts';
 /** Memory-owned native operations. Workflow's original dedicated caller owns
@@ -18,6 +19,9 @@ import {
   PersonalMemoryPairSchema,
   RememberPersonalMemoryInputSchema,
   MemoryClassSchema,
+  NativeMemoryFactProofSchema,
+  nativeMemoryActionFields,
+  nativeMemoryRememberVersion,
   type MemoryIndexPin,
   RunMemoryContextV2StateSchema,
   StoredHumanSourceSelectorProjectionSchema,
@@ -30,7 +34,6 @@ import {
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
 import { retrySqlTransaction } from './core/transaction-retries.ts';
-import { prepareMemoryOrigins } from './memory-pins.ts';
 import { getDatabase } from './core/client.ts';
 import {
   bindCallerSourceQueries,
@@ -40,6 +43,7 @@ import {
 } from './business-runtime/caller-transaction.ts';
 import { DataAccessError } from './data.ts';
 import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
+import type { SourceQualifier } from './memory-pins.ts';
 import { renderNativeMemoryIndexV2 } from './memory-context-render.ts';
 import {
   prepareMemoryContext,
@@ -51,11 +55,10 @@ import {
 import {
   memoryBusinessScope,
   nativeMemoryMetadataKey,
+  nativeMemoryOperationKey,
   nativeMemorySource,
-  requireStoredNativeMemorySource,
   sameMemoryBusinessScope,
   sourceMetadata,
-  type NativeMemorySource,
 } from './memory-native-source.ts';
 import {
   MemoryRuntimeModuleOriginSchema,
@@ -75,7 +78,6 @@ import { MemoryContextError } from './run-memory-context.ts';
 import {
   EmployeeMemoryContractChanged,
   employeeMemoryAccess,
-  memoryContentDigest,
   type EmployeeMemoryScope,
 } from './workspace/employee-memory.ts';
 import {
@@ -154,6 +156,7 @@ const ExecutionFactSchema = z
     parentSessionRef: z.string().min(1).nullable(),
     moduleConfigRevisionRef: z.string().min(1),
     moduleOrigin: MemoryRuntimeModuleOriginSchema,
+    memoryFact: NativeMemoryFactProofSchema.optional(),
   })
   .strict();
 
@@ -255,29 +258,7 @@ function requireSource(
   return source;
 }
 
-/** Independent native namespace. Content, source proof and current revisions
- * do not change this original-call key. Opaque original refs retain all bytes.
- * This is memory's operation identity, not a claimed producer key format. */
-export function nativeMemoryOperationKey(source: NativeMemorySource) {
-  const c = source.nativeCall;
-  return `candidate:native:v1:${memoryContentDigest(
-    JSON.stringify([
-      source.canonicalTool,
-      source.b,
-      source.nativeOwnerRef,
-      source.nativeProfileRef,
-      source.threadId,
-      source.executionBoundaryRef,
-      source.rootOriginRef,
-      c.rootSessionRef,
-      c.parentSessionRef,
-      c.sessionRef,
-      c.callRef,
-      c.toolId,
-      c.toolVersion,
-    ]),
-  )}`;
-}
+export { nativeMemoryOperationKey } from './memory-native-source.ts';
 
 type BoundMemory = {
   principal: Awaited<ReturnType<typeof employeeMemoryAccess>>['principal'];
@@ -287,11 +268,6 @@ type BoundMemory = {
   reads: MemoryRuntimeOwnerReads;
   sources: ReturnType<typeof bindCallerSourceQueries>;
   current: CurrentEmployeeBusinessProjection;
-};
-type MemoryOrigin = {
-  source_type: string;
-  source_id: string | null;
-  metadata: unknown;
 };
 async function caller<T>(
   context: RequestContext,
@@ -377,33 +353,11 @@ async function caller<T>(
     await deniedAudit?.();
   }
 }
-function qualifier(bound: BoundMemory, signal: AbortSignal) {
-  return async (rows: MemoryOrigin[], roots: ReadonlyMap<string, unknown>) => {
-    const stored = rows.flatMap((row) => {
-      const x = nativeMemorySource(row.metadata);
-      return x ? [x] : [];
-    });
-    if (!stored.length) return bound.principal;
-    const keys = new Map(
-      stored.map((x) => [
-        x.nativeCall.callRef,
-        StoredHumanSourceSelectorProjectionSchema.strip().parse(x),
-      ]),
-    );
-    const current = await bound.reads.storedSources([...keys.values()], roots);
-    const byRef = new Map(current.map((x) => [x.nativeCall.callRef, x]));
-    for (const row of rows)
-      await requireStoredNativeMemorySource(
-        {
-          async storedSource(s) {
-            return byRef.get(s.nativeCall.callRef) ?? denied();
-          },
-        },
-        bound.scope,
-        row,
-        signal,
-      );
-    return bound.principal;
+function qualifier(bound: BoundMemory, signal: AbortSignal): SourceQualifier {
+  return async (rows, roots) => {
+    const { allowed } = await bound.reads.qualifyStoredSources(rows, roots);
+    signal.throwIfAborted();
+    return { allowed, principal: bound.principal };
   };
 }
 async function executionFor(
@@ -468,7 +422,17 @@ async function draft(
   execution: MemoryRuntimeExecution,
   signal: AbortSignal,
 ): Promise<MemoryContextStorageDraft> {
-  const { rows: ordinary } = await residentRows(bound.tx, bound.scope, true);
+  const candidates = await residentCandidates(bound.tx, bound.scope);
+  const ordinary = await qualifiedResidentRows(
+    bound.tx,
+    bound.scope,
+    candidates,
+    {
+      lock: true,
+      qualify: qualifier(bound, signal),
+      keepFileForStrictPinCheck: true,
+    },
+  );
   signal.throwIfAborted();
   const pairs = ordinary.map((row) => {
     const pair = PersonalMemoryPairSchema.parse({
@@ -485,12 +449,14 @@ async function draft(
     revision: row.revision,
     pairDigest: memoryPairDigest(pairs[i]!),
     hasDetails: row.details !== null,
+    ...(row.sourceArchive && { sourceArchive: row.sourceArchive }),
   }));
   const document = renderNativeMemoryIndexV2(pairs, pins);
   const bytes = Buffer.byteLength(document, 'utf8');
   if (bound.current.module.kind !== 'builtin') return denied();
   return {
     origin: contextOrigin(execution),
+    candidates: candidates.map(({ id, revision }) => ({ id, revision })),
     document,
     state: RunMemoryContextV2StateSchema.parse({
       schemaVersion: 2,
@@ -686,6 +652,14 @@ export async function rememberNativeEmployeeMemory(
     async (bound) => {
       const execution = await executionFor(bound, target, signal);
       const selector = callSelector(execution);
+      const hasFactProof =
+        execution.memoryFact?.actionDigest ===
+        runtimePolicyDigest(nativeMemoryActionFields(pair));
+      if (
+        selector.nativeCall.toolVersion === nativeMemoryRememberVersion &&
+        !hasFactProof
+      )
+        return denied();
       const source = requireSource(
         selector,
         await bound.reads.adopted(selector),
@@ -717,6 +691,13 @@ export async function rememberNativeEmployeeMemory(
           metadata: { [nativeMemoryMetadataKey]: metadata },
           sourceDigest: runtimePolicyDigest(metadata),
           factSource: runtimePolicyDigest([source.threadId, source.sourceRef]),
+          ...(hasFactProof &&
+            execution.memoryFact && {
+              nativeFactDigest: execution.memoryFact.actionDigest,
+            }),
+          ...(hasFactProof &&
+            pair.action !== 'forget' &&
+            pair.rememberInstruction && { reauthorizedBy: source.b }),
         },
         check,
         async () => {
@@ -1020,12 +1001,13 @@ async function nativeOperation(
   const metadata = sourceMetadata(source, execution),
     key = nativeMemoryOperationKey(metadata),
     s = bound.scope;
-  const check = await prepareMemoryOrigins(
+  const { check } = await prepareMemoryContext(
     bound.tx,
-    s,
-    [],
+    storageKey(bound, execution),
     qualifier(bound, signal),
+    undefined,
     key,
+    true,
   );
   await lockEmployeeMemoryOrder(bound.tx, s);
   const result = await originalOperation(

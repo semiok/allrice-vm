@@ -27,8 +27,10 @@ import {
   changeReference,
   prepareReferenceUpload,
   readReferenceWriteReceipt,
+  readEmployeeReferenceSelections,
 } from './reference-library.ts';
 import { readReferenceSelection } from './reference-runtime.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
 import { captureCompanyRunAssets } from './company-run-assets.ts';
 import {
   finishReferenceProcessing,
@@ -1018,6 +1020,43 @@ suite(
       expect(
         await f.db`select id from allrice_knowledge_revisions where legacy_company_revision_id=${draftId}`,
       ).toHaveLength(0);
+      // A historical bad binding must not borrow the valid publication on
+      // the same asset when the caller asks for a batch of exact revisions.
+      const rollback = Error('discard corrupt legacy fixture');
+      await expect(
+        f.db.begin(async (tx) => {
+          const badId = randomUUID();
+          await tx`insert into allrice_knowledge_revisions
+          (id,organization_id,workspace_id,knowledge_source_id,revision,name,description,
+           status,definition,checksum,created_by,file_object_id,file_name,request_id,
+           request_input,legacy_company_asset_id,legacy_company_revision_id,published_at)
+        select ${badId},organization_id,workspace_id,knowledge_source_id,revision+1,name,description,
+          status,definition,checksum,created_by,file_object_id,file_name,${randomUUID()},
+          request_input,legacy_company_asset_id,${draftId},published_at
+        from allrice_knowledge_revisions where id=${mapped!.id}`;
+          await tx`update allrice_knowledge_processing set state='ready' where revision_id=${mapped!.id}`;
+          await tx`insert into allrice_knowledge_processing(revision_id,state) values(${badId},'ready')`;
+          const principal = await readContentPrincipal(owner, tx);
+          const batch = await readEmployeeReferenceSelections(
+            tx,
+            owner,
+            principal!,
+            [mapped!.id, badId],
+          );
+          const scalar = await readReferenceSelection(
+            owner,
+            mapped!.id,
+            tx,
+            false,
+          );
+          expect(batch.get(mapped!.id)?.selection).toEqual(scalar.selection);
+          expect(batch.has(badId)).toBe(false);
+          await expect(
+            readReferenceSelection(owner, badId, tx, false),
+          ).rejects.toThrow();
+          throw rollback;
+        }),
+      ).rejects.toBe(rollback);
       await expect(
         changeReference(owner, sourceId, {
           workspaceId: owner.workspaceId,

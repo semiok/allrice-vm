@@ -21,6 +21,7 @@ import {
   type StoredHumanSourceSelectorProjection,
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
+import type { SourceQualifier } from './memory-pins.ts';
 import { z } from 'zod';
 
 /** Immutable original application version adopted for this memory execution.
@@ -47,6 +48,7 @@ export interface MemoryRuntimeExecution {
   parentSessionRef: string | null;
   moduleConfigRevisionRef: string;
   moduleOrigin: z.infer<typeof MemoryRuntimeModuleOriginSchema>;
+  memoryFact?: { actionDigest: string };
 }
 export interface MemoryRuntimeOwnerReads {
   /** Current authority locks precede memory-order. */
@@ -69,10 +71,7 @@ export interface MemoryRuntimeOwnerReads {
   adopted(
     input: ActualNativeCallSelectorProjection,
   ): Promise<AdoptedHumanSourceProjection>;
-  storedSources(
-    selectors: StoredHumanSourceSelectorProjection[],
-    roots: ReadonlyMap<string, unknown>,
-  ): Promise<AdoptedHumanSourceProjection[]>;
+  qualifyStoredSources: SourceQualifier;
   storedSource(
     input: StoredHumanSourceSelectorProjection,
   ): Promise<AdoptedHumanSourceProjection>;

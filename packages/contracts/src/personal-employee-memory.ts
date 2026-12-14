@@ -32,7 +32,8 @@ export const PersonalMemoryPairSchema = z
     details: PersonalMemoryDetailsSchema,
   })
   .strict();
-/** Model arguments carry content only; source and operation identity are Worker-owned. */
+/** Model arguments carry content and a literal quote only. The Host owns
+ * adoption, source validation and operation identity. */
 const modelPair = PersonalMemoryPairSchema.extend({
   summary: PersonalMemorySummarySchema.meta({
     anyOf: [
@@ -68,13 +69,18 @@ export const MemoryAdoptionSchema = z.strictObject({
 });
 export type MemoryAdoption = z.infer<typeof MemoryAdoptionSchema>;
 const ordinal = z.number().int().positive();
+export const nativeMemoryRememberVersion = 'allrice-native-employee-memory-v4';
+export const nativeMemoryUnknownText =
+  'Memory outcome is unknown. Do not retry. Check current entries in 员工记忆';
+const rememberInstruction = storageText.trim().min(1).max(512).optional();
 export const RememberPersonalMemoryInputSchema = z.union([
-  modelPair.extend({ action: z.literal('remember') }),
+  modelPair.extend({ action: z.literal('remember'), rememberInstruction }),
   modelPair.extend({
     action: z.literal('update'),
     number: ordinal,
     details: PersonalMemoryDetailsSchema.meta(modelPair.shape.details.meta()!),
     memoryClass: MemoryClassSchema,
+    rememberInstruction,
   }),
   z.strictObject({
     action: z.literal('forget'),
@@ -114,11 +120,40 @@ export function memoryActionParameters() {
       number: { type: 'integer', minimum: 1 },
       keepNumber: { type: 'integer', minimum: 1 },
       reason: { type: 'string', enum: ['explicit', 'duplicate'] },
+      rememberInstruction: {
+        type: 'string',
+        maxLength: 512,
+        description:
+          'When the person explicitly asks to record the fact again, quote their instruction from the current message verbatim, separately from the fact.',
+      },
     },
   };
 }
 export type MemoryAction = z.output<typeof RememberPersonalMemoryInputSchema>;
-export const MemoryReceiptQuerySchema = z.strictObject({
+export const NativeMemoryFactProofSchema = z.strictObject({
+  actionDigest: ChecksumSchema,
+});
+
+/** Guest and Worker seal the same normalized action tuple. No quoted human
+ * text leaves the tool invocation in the execution evidence. */
+export function nativeMemoryActionFields(action: MemoryAction) {
+  return action.action === 'forget'
+    ? [
+        action.action,
+        action.number,
+        action.reason,
+        'keepNumber' in action ? action.keepNumber : null,
+      ]
+    : [
+        action.action,
+        'number' in action ? action.number : null,
+        action.summary,
+        action.details,
+        action.memoryClass,
+        action.rememberInstruction ?? null,
+      ];
+}
+const MemoryRunReceiptQuerySchema = z.strictObject({
   workspaceId: UuidSchema,
   instanceId: UuidSchema,
   reference: z.union([
@@ -195,6 +230,15 @@ export const EmployeeMemoryMutationInputSchema = z
     idempotencyKey: UuidSchema,
   })
   .strict();
+export const MemoryDeleteReceiptQuerySchema =
+  EmployeeMemoryMutationInputSchema.extend({
+    workspaceId: UuidSchema,
+    memoryId: UuidSchema,
+  });
+export const MemoryReceiptQuerySchema = z.union([
+  MemoryRunReceiptQuerySchema,
+  MemoryDeleteReceiptQuerySchema,
+]);
 export const EmployeeMemoryCountsSchema = z
   .object({
     active: z.number().int().nonnegative(),
