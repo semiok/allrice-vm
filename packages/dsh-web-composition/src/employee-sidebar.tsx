@@ -74,6 +74,7 @@ export interface EmployeeSidebarSnapshot {
   tree: Omit<Tree, 'collapsed' | 'onVisibleSessionsChange' | 'archive'> &
     Required<Pick<Tree, 'onNewSession' | 'onEmployeeNavigate'>>;
   nativeSessionIds?: ReadonlyMap<string, SidebarNativeSessionId>;
+  activeNativeEmployee?: { sessionId: string; employeeInstanceId: string };
   archive?: NonNullable<Frame['archive']>;
   employeeArchiveOpen?: boolean;
   settingsOpen: boolean;

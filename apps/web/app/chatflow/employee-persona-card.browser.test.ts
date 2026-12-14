@@ -291,9 +291,8 @@ suite('U1 employee persona card', () => {
             range.selectNodeContents(element);
             return range.getClientRects()[0]!.top;
           };
-          const avatarStyle = getComputedStyle(
-            node.querySelector('span[aria-hidden="true"]')!,
-          );
+          const avatar = node.querySelector('svg[data-employee-avatar]')!;
+          const avatarStyle = getComputedStyle(avatar);
           const personaStyle = getComputedStyle(node.querySelector('dl')!);
           return {
             name: styleOf(node.querySelector('h3')!),
@@ -309,7 +308,7 @@ suite('U1 employee persona card', () => {
             avatar: {
               width: avatarStyle.width,
               height: avatarStyle.height,
-              size: avatarStyle.fontSize,
+              color: avatar.getAttribute('data-employee-avatar'),
             },
             cardRadius: getComputedStyle(node).borderRadius,
             personaSpacing: {
@@ -345,11 +344,11 @@ suite('U1 employee persona card', () => {
           for (const offset of measured.firstLineOffsets)
             expect(Math.abs(offset)).toBeLessThan(1);
         }
-        expect(measured.avatar).toEqual(
-          width < 700
-            ? { width: '40px', height: '40px', size: '16px' }
-            : { width: '44px', height: '44px', size: '16px' },
-        );
+        expect(measured.avatar).toEqual({
+          width: '48px',
+          height: '48px',
+          color: 'violet',
+        });
         expect(measured.cardRadius).toBe(width < 700 ? '12px' : '16px');
         expect(measured.personaSpacing).toEqual(
           width < 700

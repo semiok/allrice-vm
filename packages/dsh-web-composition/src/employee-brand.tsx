@@ -6,6 +6,7 @@ import {
   employeeChoice,
   sessionEmployeeKey,
 } from '../../../apps/web/app/chatflow/employee-instances';
+import { bindEmployeeChatAvatar } from './employee-chat-avatar';
 import './employee-brand.css';
 
 const brand = '@allrice/dsh-web-composition/employee-brand';
@@ -166,6 +167,9 @@ export function apply(ctx: Context) {
   });
   ctx.inject(['allriceEmployeeSidebar'], (scope) => {
     scope.effect(() => bindAccent(scope), 'AllRice current employee accent');
+  });
+  ctx.inject(['allriceEmployeeSidebar', 'slots'], (scope) => {
+    bindEmployeeChatAvatar(scope);
   });
 
   ctx.effect(() => {

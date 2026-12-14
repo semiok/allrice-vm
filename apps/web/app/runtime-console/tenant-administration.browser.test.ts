@@ -1949,8 +1949,17 @@ integration('MET-151 management UI -> HTTP -> real isolated PostgreSQL', () => {
         name: '员工配色',
         exact: true,
       });
-      expect(await palette.getByRole('radio').count()).toBe(10);
-      await palette.getByRole('radio', { name: '鸢尾紫', exact: true }).check();
+      expect(await palette.getByRole('radio').count()).toBe(12);
+      const slate = palette.getByRole('radio', { name: '暖石板', exact: true });
+      await palette.getByRole('radio', { name: '梅紫', exact: true }).waitFor();
+      const violet = palette.getByRole('radio', {
+        name: '鸢尾紫',
+        exact: true,
+      });
+      await violet.check();
+      await slate.check();
+      expect(await slate.isChecked()).toBe(true);
+      expect(await violet.isChecked()).toBe(false);
       if (process.env.ALLRICE_EMPLOYEE_COLORS_SCREENSHOT)
         await palette.screenshot({
           path: process.env.ALLRICE_EMPLOYEE_COLORS_SCREENSHOT,
@@ -1984,11 +1993,7 @@ integration('MET-151 management UI -> HTTP -> real isolated PostgreSQL', () => {
         .filter({ hasText: 'MET151 UI fixture' })
         .click();
       await page.getByRole('button', { name: '人设', exact: true }).click();
-      expect(
-        await page
-          .getByRole('radio', { name: '鸢尾紫', exact: true })
-          .isChecked(),
-      ).toBe(true);
+      expect(await slate.isChecked()).toBe(true);
       const unreviewed = await context.request.post(
         `${origin}/api/v1/admin/platform-employees/${f.employeeId}/publish`,
         {
@@ -2086,7 +2091,7 @@ integration('MET-151 management UI -> HTTP -> real isolated PostgreSQL', () => {
         select v.manifest from allrice_employee_assignments a
         join allrice_employee_versions v on v.id=a.employee_version_id
         where a.workspace_id=${f.workspaceId} and a.active`;
-      expect(published?.manifest.appearance.accentColor).toBe('violet');
+      expect(published?.manifest.appearance.accentColor).toBe('slate');
       expect(
         await fixture.db`select id from allrice_memberships where user_id=${platform.user.id} and organization_id=${f.organizationId}`,
       ).toHaveLength(0);

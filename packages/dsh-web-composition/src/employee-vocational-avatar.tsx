@@ -1,6 +1,5 @@
 import type { EmployeeVersion } from '../../../apps/web/app/chatflow/chatflow-types';
-import { employeeAccentStyle } from '../../../apps/web/app/chatflow/employee-navigation';
-import sidebarCss from '../../../apps/web/app/chatflow/employee-sidebar.module.css';
+import { EmployeeAvatar } from '../../../apps/web/app/chatflow/employee-avatar';
 
 export function EmployeeVocationalAvatar({
   name,
@@ -12,14 +11,11 @@ export function EmployeeVocationalAvatar({
   className?: string;
 }) {
   return (
-    <span
-      className={
-        className ? `${sidebarCss.initial} ${className}` : sidebarCss.initial
-      }
-      aria-hidden="true"
-      style={employeeAccentStyle(name, appearance?.accentColor)}
-    >
-      {Array.from(name)[0] || '员'}
-    </span>
+    <EmployeeAvatar
+      name={name}
+      accentColor={appearance?.accentColor}
+      size={28}
+      className={className}
+    />
   );
 }

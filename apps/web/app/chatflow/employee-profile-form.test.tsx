@@ -104,7 +104,7 @@ describe('shared employee profile form', () => {
     expect(canEditEmployeePersona(profile)).toBe(false);
   });
 
-  it('keeps creation fields while applying the approved edit label and ten colors', () => {
+  it('keeps creation fields while applying the approved edit label and twelve colors', () => {
     for (const mode of ['create', 'edit'] as const) {
       const html = renderToStaticMarkup(
         <EmployeeProfileForm
@@ -114,7 +114,7 @@ describe('shared employee profile form', () => {
           onCancel={() => {}}
         />,
       );
-      expect(html.match(/type="radio"/g)).toHaveLength(10);
+      expect(html.match(/type="radio"/g)).toHaveLength(12);
       for (const { label } of Object.values(employeeColorPalette))
         expect(html).toContain(label);
       for (const label of [

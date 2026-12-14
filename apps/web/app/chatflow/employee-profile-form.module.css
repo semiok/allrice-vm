@@ -23,14 +23,9 @@
 
 .nameRow {
   display: flex;
-  align-items: end;
+  align-items: center;
   gap: var(--ar-space-3);
   min-inline-size: 0;
-}
-
-.nameRow .formAvatar {
-  inline-size: 44px;
-  block-size: 44px;
 }
 
 .nameField {
@@ -60,10 +55,21 @@
   margin-block: var(--ar-space-4);
 }
 
+.paletteHeading {
+  margin-block-end: var(--ar-space-2);
+  font: var(--ar-font-label);
+}
+
+.paletteHeading span {
+  margin-inline-start: var(--ar-space-1);
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
 .palette {
   display: grid;
-  grid-template-columns: repeat(10, minmax(0, 1fr));
-  gap: var(--ar-space-1);
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 7px var(--ar-space-1);
 }
 
 .colorChoice {
@@ -73,7 +79,7 @@
   align-items: center;
   gap: var(--ar-space-1);
   min-inline-size: 0;
-  padding-block: var(--ar-space-2);
+  padding-block: var(--ar-space-1);
   border-radius: var(--ar-radius-sm);
   color: var(--ar-text-secondary);
   font: var(--ar-font-caption);
@@ -97,16 +103,20 @@
   cursor: pointer;
 }
 
-.palette .swatch {
-  inline-size: var(--ar-space-4);
-  block-size: var(--ar-space-4);
-  border-radius: var(--ar-radius-xs);
-  font: var(--ar-font-caption);
+.swatch {
+  display: inline-flex;
+  padding: 3px;
+  border: 1px solid transparent;
+  border-radius: 50%;
+}
+
+.colorChoice:has(input:checked) {
+  color: var(--ar-text);
+  font-weight: var(--ar-font-weight-medium);
 }
 
 .colorChoice:has(input:checked) .swatch {
-  outline: 2px solid var(--ar-text);
-  outline-offset: 2px;
+  border-color: var(--ar-text);
 }
 
 .colorChoice:has(input:focus-visible) .swatch {
@@ -136,17 +146,21 @@
   margin-inline-end: auto;
 }
 
-@media (max-width: 600px) {
-  .palette {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: var(--ar-space-2);
-  }
-}
-
 @media (max-width: 600px), (pointer: coarse) {
   .nameField input,
   .field textarea {
     font: var(--ar-font-heading);
     font-weight: var(--ar-font-weight-regular);
+  }
+}
+
+@media (max-width: 410px) {
+  .swatch {
+    padding: 2px;
+  }
+
+  .swatch svg {
+    inline-size: 26px;
+    block-size: 26px;
   }
 }

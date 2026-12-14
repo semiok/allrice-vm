@@ -25,6 +25,7 @@ import {
   employeeTranslate,
   readEmployeeExpansion,
 } from './employee-navigation';
+import { EmployeeAvatar } from './employee-avatar';
 import css from './employee-sidebar.module.css';
 import workspaceCss from './dsh-upstream/archive/WorkspaceBrowser.module.css';
 import {
@@ -223,6 +224,10 @@ export function EmployeeSidebarView({
         );
         const color = employee?.currentVersion.manifest.appearance?.accentColor;
         const accent = employeeAccent(group.label, color);
+        const working = group.sessions.some(
+          (session) =>
+            session.running || (session.runningSubagentCount ?? 0) > 0,
+        );
         if (collapsed) {
           const history: Session[] = [];
           if (rail === group.key) {
@@ -262,7 +267,12 @@ export function EmployeeSidebarView({
                   setRail(group.key);
                 }}
               >
-                {Array.from(group.label)[0]}
+                <EmployeeAvatar
+                  name={group.label}
+                  accentColor={color}
+                  size={28}
+                  working={working}
+                />
               </Button>
               {rail === group.key && (
                 <div
@@ -371,9 +381,12 @@ export function EmployeeSidebarView({
                     </span>
                   }
                   leading={
-                    <span className={css.initial}>
-                      {Array.from(group.label)[0]}
-                    </span>
+                    <EmployeeAvatar
+                      name={group.label}
+                      accentColor={color}
+                      size={28}
+                      working={working}
+                    />
                   }
                   onToggle={() => {
                     setExpansion((current) => ({
