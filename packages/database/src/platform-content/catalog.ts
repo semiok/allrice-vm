@@ -1,6 +1,15 @@
 import { createHash } from 'node:crypto';
 import { lstat, open, realpath } from 'node:fs/promises';
-import { constants } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  type Stats,
+} from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -236,8 +245,22 @@ export async function createPlatformSkillAssetReader(
   const directory = resolve(canonicalRoot, 'skills');
   if ((await lstat(directory)).isSymbolicLink())
     throw Error('platform_skill_resource_symlink');
-  const skillsRoot = `${directory}${sep}`;
+  return platformSkillAssetReader(canonicalRoot, signal);
+}
 
+function assertSafeSkillAsset(stat: Stats, expected = stat) {
+  if (
+    !stat.isFile() ||
+    stat.nlink !== 1 ||
+    stat.size > 900000 ||
+    stat.dev !== expected.dev ||
+    stat.ino !== expected.ino
+  )
+    throw Error('platform_skill_resource_unsafe');
+}
+
+function platformSkillAssetReader(canonicalRoot: string, signal?: AbortSignal) {
+  const skillsRoot = `${resolve(canonicalRoot, 'skills')}${sep}`;
   return async (contentFile: string) => {
     signal?.throwIfAborted();
     const absolutePath = resolve(canonicalRoot, contentFile);
@@ -253,8 +276,7 @@ export async function createPlatformSkillAssetReader(
     // Reject special files before opening: O_RDONLY can otherwise block forever
     // on a FIFO. Recheck the opened descriptor to close the leaf replacement race.
     const expected = await lstat(absolutePath);
-    if (!expected.isFile() || expected.nlink !== 1 || expected.size > 900000)
-      throw Error('platform_skill_resource_unsafe');
+    assertSafeSkillAsset(expected);
     signal?.throwIfAborted();
     const handle = await open(
       absolutePath,
@@ -266,14 +288,7 @@ export async function createPlatformSkillAssetReader(
     try {
       signal?.throwIfAborted();
       const stat = await handle.stat();
-      if (
-        !stat.isFile() ||
-        stat.nlink !== 1 ||
-        stat.size > 900000 ||
-        stat.dev !== expected.dev ||
-        stat.ino !== expected.ino
-      )
-        throw Error('platform_skill_resource_unsafe');
+      assertSafeSkillAsset(stat, expected);
       signal?.throwIfAborted();
       bytes = await handle.readFile({ signal });
       signal?.throwIfAborted();
@@ -297,6 +312,36 @@ export async function createPlatformSkillAssetReader(
       );
     if (readFailures.length) throw readFailures[0];
     return bytes!;
+  };
+}
+
+/** Resolve the installed release before any request or database transaction. */
+export function createPlatformSkillReleaseReader() {
+  const root = realpathSync(repositoryRoot);
+  const skills = resolve(root, 'skills');
+  if (lstatSync(skills).isSymbolicLink())
+    throw Error('platform_skill_resource_symlink');
+  return {
+    read: platformSkillAssetReader(root),
+    readRelease(contentFile: string) {
+      const file = resolve(root, contentFile);
+      if (!file.startsWith(`${skills}${sep}`))
+        throw Error(`platform_skill_catalog_path_escaped:${contentFile}`);
+      if (realpathSync(file) !== file)
+        throw Error('platform_skill_resource_symlink');
+      const expected = lstatSync(file);
+      assertSafeSkillAsset(expected);
+      const handle = openSync(
+        file,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        assertSafeSkillAsset(fstatSync(handle), expected);
+        return readFileSync(handle);
+      } finally {
+        closeSync(handle);
+      }
+    },
   };
 }
 

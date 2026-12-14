@@ -44,7 +44,7 @@ import { assertDEntryCloudProject } from './d-entry-cloud-project.ts';
 import { readDEntryProjectSourceFact } from './d-entry-project-workspace.ts';
 import { readDEntryRunInputFile } from './d-entry-operation-files.ts';
 import {
-  readOfficialResource,
+  readOfficialResourceAtBoot,
   readSealedOfficialSkillSources,
 } from './platform-content/vocational-skill-sources.ts';
 import {
@@ -600,25 +600,26 @@ export const dEntryFrozenCloudCommandArguments = z
 
 // Both admission and renewal use this immutable release script. The current
 // operation's skill pin still authorizes the exact manifest resource.
-const reconciliationScript = await (async () => {
-  const { skills, read } = readSealedOfficialSkillSources(
-    vocationalManagedTools,
-  );
-  const source = skills.find(({ name }) => name === 'business-reconciliation');
-  const resource = source?.resources.find(
-    ({ path }) => path === 'scripts/reconcile.mjs',
-  );
-  if (!source || !resource) throw new Error('reconciliation_release_missing');
-  const script = new TextDecoder('utf-8', { fatal: true }).decode(
-    await readOfficialResource(source, resource, read),
-  );
-  return { source, resource, script };
-})().then(
-  (value) => ({ value }),
-  (cause: unknown) => ({
-    error: new Error('reconciliation_release_unavailable', { cause }),
-  }),
-);
+const reconciliationScript = (() => {
+  try {
+    const { skills } = readSealedOfficialSkillSources(vocationalManagedTools);
+    const source = skills.find(
+      ({ name }) => name === 'business-reconciliation',
+    );
+    const resource = source?.resources.find(
+      ({ path }) => path === 'scripts/reconcile.mjs',
+    );
+    if (!source || !resource) throw new Error('reconciliation_release_missing');
+    const script = new TextDecoder('utf-8', { fatal: true }).decode(
+      readOfficialResourceAtBoot(source, resource),
+    );
+    return { value: { source, resource, script } };
+  } catch (cause) {
+    return {
+      error: new Error('reconciliation_release_unavailable', { cause }),
+    };
+  }
+})();
 
 /** The model call is preserved separately from the command we hand to gVisor.
  * Recheck the active sealed package bytes instead of accepting a script in

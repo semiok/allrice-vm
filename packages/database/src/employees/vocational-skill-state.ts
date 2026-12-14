@@ -22,6 +22,7 @@ import {
   dEntryOfficialSkillChange,
 } from '../d-entry-authority-channel.ts';
 import {
+  readOfficialSkillSources,
   readSealedOfficialSkillSources,
   verifyOfficialSkillPackage,
 } from '../platform-content/vocational-skill-sources.ts';
@@ -134,7 +135,7 @@ export async function prepareOfficialVocationalSkillShelf(
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
-  const { skills } = readSealedOfficialSkillSources(registeredTools);
+  const { skills } = await readOfficialSkillSources(signal, registeredTools);
   return async (context: RequestContext, tx: ContentSql) => {
     if ((await readDEntryCutoverState(tx)) !== 'new-open') return [];
     const states = await readSelections(tx, context);
