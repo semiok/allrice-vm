@@ -10383,28 +10383,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           try {
             if (!(await sessionRow(threadId).isVisible()))
               await employeeHeader(/产品策划.*个工作/).click();
-            const transition = await composerTeam.evaluate(
-              async (element, id) => {
-                const button = element as HTMLButtonElement;
-                const other = document.querySelector<HTMLElement>(
-                  `[data-row-key="session:${id}"]`,
-                )!;
-                const start = performance.now();
-                button.click();
-                await new Promise((resolve) => setTimeout(resolve, 12));
-                const checked = button.getAttribute('aria-checked');
-                const elapsedMs = performance.now() - start;
-                other.click();
-                return { checked, elapsedMs };
-              },
-              threadId,
-            );
+            const transition = await composerTeam.evaluate(async (element) => {
+              const button = element as HTMLButtonElement;
+              const start = performance.now();
+              button.click();
+              await new Promise((resolve) => setTimeout(resolve, 12));
+              const checked = button.getAttribute('aria-checked');
+              const elapsedMs = performance.now() - start;
+              return { checked, elapsedMs };
+            });
             expect(transition.checked).toBe('true');
             console.info(
-              'Team toggle to employee switch (ms):',
+              'Team toggle optimistic frame before switching (ms):',
               transition.elapsedMs,
             );
-            await whileFixtureOpen(issued.promise);
+            await waitForAccountFixture(
+              'the dispatched second employee write',
+              whileFixtureOpen(issued.promise),
+            );
+            await sessionRow(threadId).click();
             await editor(roots[0]!).waitFor();
             await composerTeamState(true).waitFor();
             await clickComposerAndWaitForSave(false);
@@ -11171,6 +11168,41 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
+          // A request rejected before enqueue returns the original question to
+          // the editor. New reuses that authorized blank instead of adding a row.
+          const rejectedQuestion = '请保留这条明确未接收的首问。';
+          let rejectedRequestId: string | undefined;
+          const rejectFirstPrompt = async (route: Route) => {
+            const data = route.request().postDataJSON();
+            if (data?.endpoint !== 'session/prompt') return route.fallback();
+            const request = JSON.parse(data.envelope).payload.args.request;
+            rejectedRequestId = request.requestId;
+            expect(request.sessionId).toBe(created.nativeSessionId);
+            await route.fulfill({ status: 422 });
+          };
+          await page.route(teamRpcUrl, rejectFirstPrompt);
+          try {
+            await createdEditor.fill(rejectedQuestion);
+            await page
+              .getByRole('button', { name: '发送消息', exact: true })
+              .click();
+            await sessionRow(created.threadId)
+              .locator('[data-session-outcome="failed"]')
+              .waitFor();
+            expect(rejectedRequestId).toEqual(expect.any(String));
+            await expect
+              .poll(() => createdEditor.textContent())
+              .toBe(rejectedQuestion);
+            await page
+              .getByRole('button', { name: /和 产品策划 开新会话/ })
+              .click();
+            await waitForThreadAddress(created.threadId);
+            await createdEditor.waitFor();
+            expect(explicitCreates).toHaveLength(1);
+            await clearGuideDraft(createdEditor);
+          } finally {
+            await page.unroute(teamRpcUrl, rejectFirstPrompt);
+          }
           phase = 'committed-history-switch';
           const socketCount = sockets.length;
           await page.evaluate(() => history.back());

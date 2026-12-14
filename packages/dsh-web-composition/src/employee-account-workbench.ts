@@ -1589,6 +1589,20 @@ export function bindEmployeeAccountWorkbench(
         let unsubscribeOpen: (() => void) | undefined;
         function open(admitted: AccountWorkbenchRoot, checkHost = false) {
           unsubscribeOpen?.();
+          const revoked = () => {
+            if (signal.aborted || !currentIntent()) return;
+            dispatched = false;
+            current.abort();
+            withdrawCurrent(false, false);
+          };
+          admitted.signal.addEventListener('abort', revoked, {
+            once: true,
+            signal,
+          });
+          if (admitted.signal.aborted) {
+            revoked();
+            return;
+          }
           const tryOpen = () => {
             if (signal.aborted || committing || rechecking) return;
             const root = rootFor(admitted.target);
