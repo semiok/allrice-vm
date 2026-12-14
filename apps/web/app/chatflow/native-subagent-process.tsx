@@ -1,3 +1,4 @@
+import { StatusNotice } from './workbench-panel-alert';
 import { useRef } from 'react';
 import type { NativeSubagentSnapshot } from './native-subagent-follow';
 import {
@@ -148,7 +149,9 @@ export function NativeSubagentProcess({
             {snapshot.window.omittedRows} 行。
           </p>
         )}
-        {!snapshot.stream.complete && <p role="status">当前实时文字不完整。</p>}
+        {!snapshot.stream.complete && (
+          <StatusNotice>当前实时文字不完整。</StatusNotice>
+        )}
         {parts.map((row) =>
           row.kind === 'tools' ? (
             <ToolGroup

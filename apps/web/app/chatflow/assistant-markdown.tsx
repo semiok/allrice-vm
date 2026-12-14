@@ -7,6 +7,7 @@ import {
 import type { WorkbenchArtifact } from '@allrice/contracts';
 import { markdownDeliveryText } from '../../lib/chatflow/markdown-delivery';
 import { artifactForDownloadLink } from '../../lib/chatflow/artifact-download-link';
+import { displaySearchCitations } from '../../lib/chatflow/document-reader-model';
 
 export const ArtifactLinkResolver = createContext<
   ((href: string) => Promise<boolean>) | undefined
@@ -44,19 +45,18 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({
 }) {
   const resolveLink = useContext(ArtifactLinkResolver);
   const origin = typeof location === 'undefined' ? undefined : location.origin;
-  const rendered = useMemo(
-    () =>
-      streaming && allowRemoteImages
-        ? text
-        : markdownDeliveryText(
-            text,
-            artifacts,
-            allowRemoteImages,
-            origin,
-            accessibleFiles,
-          ),
-    [text, artifacts, accessibleFiles, allowRemoteImages, streaming, origin],
-  );
+  const rendered = useMemo(() => {
+    const display = displaySearchCitations(text, streaming);
+    return streaming && allowRemoteImages
+      ? display
+      : markdownDeliveryText(
+          display,
+          artifacts,
+          allowRemoteImages,
+          origin,
+          accessibleFiles,
+        );
+  }, [text, artifacts, accessibleFiles, allowRemoteImages, streaming, origin]);
   const openLink = useCallback(
     (href: string) => {
       const artifact = artifactForDownloadLink(href, artifacts);

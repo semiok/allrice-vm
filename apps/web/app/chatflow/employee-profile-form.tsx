@@ -1,7 +1,12 @@
 'use client';
 
 import { useId, useLayoutEffect, useRef, useState } from 'react';
-import { Button, DialogBody, DialogFooter } from '@allrice/ui/workbench';
+import {
+  StatusNotice,
+  Button,
+  DialogBody,
+  DialogFooter,
+} from '@allrice/ui/workbench';
 import { Input } from '@deepseek-ai/dsh-client-ui-primitives';
 import { SelectField } from '../../components/select-field';
 import { DshTextarea } from '../../components/dsh-textarea';
@@ -377,7 +382,7 @@ export function EmployeeProfileForm({
           </div>
         </fieldset>
         {error || submitError ? (
-          <p role="alert">{error || submitError}</p>
+          <StatusNotice tone="danger">{error || submitError}</StatusNotice>
         ) : null}
       </DialogBody>
       <DialogFooter>

@@ -13,8 +13,8 @@
 }
 .fields > div {
   display: grid;
-  grid-template-columns: 5em minmax(0, 1fr);
-  gap: var(--ar-space-3);
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--ar-space-2);
 }
 .fields dt {
   color: var(--ar-text-tertiary);

@@ -261,6 +261,8 @@ export function employeeMemoryClient(
     check(lifetimeSignal);
     const slot = `${scope}/${action}/${row?.id ?? 'new'}/${fingerprint}`;
     let identity = writes.get(slot);
+    if (action === 'delete' && identity?.inFlight)
+      throw new MemoryClientError(memoryUnknown);
     if (!identity) {
       identity = {
         fingerprint,
@@ -309,7 +311,11 @@ export function employeeMemoryClient(
           action === 'edit' ? 'PATCH' : action === 'delete' ? 'DELETE' : 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify(body),
-        signal: lifetimeSignal,
+        // The pre-dispatch check binds this DELETE to the live panel. Once
+        // sent, closing the panel must not cancel its idempotent receipt.
+        ...(action === 'delete'
+          ? { keepalive: true }
+          : { signal: lifetimeSignal }),
       });
       if (!response.ok) await rejectResponse(response);
       if (action === 'delete') {

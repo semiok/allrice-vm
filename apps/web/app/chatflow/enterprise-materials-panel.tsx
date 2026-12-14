@@ -740,7 +740,7 @@ export function EnterpriseMaterialsPanel(props: {
         aria-label="企业资料"
         hidden={!props.active || undefined}
       >
-        <p>无权访问</p>
+        <StatusNotice>无权访问</StatusNotice>
       </section>
     );
 

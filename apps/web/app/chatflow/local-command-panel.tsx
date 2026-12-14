@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   RuntimeLocalCommandResultSchema,
@@ -333,12 +334,12 @@ export function LocalCommandPanel({
     );
   if (!operations.length && !error && !children) return null;
   const feedback = error && (
-    <p role="alert">
+    <StatusNotice tone="danger">
       {error}{' '}
       <button type="button" onClick={() => setRevision((v) => v + 1)}>
         重试
       </button>
-    </p>
+    </StatusNotice>
   );
   const cards = operations.map((op) => {
     const id = op.snapshot.binding.attempt.operationId,
@@ -582,17 +583,17 @@ export function LocalCommandPanel({
           </p>
         )}
         {!children && result.success && result.data.dependencies && (
-          <p role="status">
+          <StatusNotice>
             依赖准备：
             {result.data.dependencies.status ===
             'installed_and_verification_succeeded'
               ? '安装及指定验证命令成功'
               : '安装或指定验证命令未成功'}
             ；临时环境已停止，原工作区未修改。
-          </p>
+          </StatusNotice>
         )}
         {!children && result.success && result.data.projectPreparation && (
-          <p role="status">
+          <StatusNotice>
             依赖安装：
             {result.data.projectPreparation.installation === 'succeeded'
               ? '已完成'
@@ -602,7 +603,7 @@ export function LocalCommandPanel({
             ；复用已校验归档 {result.data.projectPreparation.archiveHits} /{' '}
             {result.data.projectPreparation.packageCount}。命令退出码{' '}
             {result.data.exitCode}；原工作区未修改。
-          </p>
+          </StatusNotice>
         )}
         {!children && result.success && result.data.diagnostics && (
           <section aria-label="项目环境诊断结果">
@@ -670,9 +671,9 @@ export function LocalCommandPanel({
           </details>
         )}
         {op.snapshot.status === 'unknown' && (
-          <p role="status">
+          <StatusNotice>
             尚未取得可信完成回执，不会自动重跑；请恢复 AllRice 助手连接后核实。
-          </p>
+          </StatusNotice>
         )}
       </article>
     );

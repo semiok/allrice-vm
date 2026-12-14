@@ -85,3 +85,49 @@
   text-align: center;
   box-shadow: var(--dsw-elevation-soft);
 }
+
+.deliveryGroups {
+  display: grid;
+  gap: var(--ar-space-1);
+}
+
+.groupedDelivery {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+  min-block-size: 40px;
+  padding-inline: var(--ar-space-3);
+  border-radius: var(--dsw-radius-md);
+}
+
+.groupedDelivery[data-primary] {
+  min-block-size: 60px;
+  padding-block: var(--ar-space-2);
+  border: 1px solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+}
+
+.groupedDelivery > svg {
+  flex: none;
+}
+
+.groupedDeliveryText {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.groupedDeliveryText > * {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.groupedDeliveryText small {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--ar-font-caption);
+}
+
+.groupedDeliveryToggle {
+  justify-self: start;
+}

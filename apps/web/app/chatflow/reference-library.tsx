@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import {
@@ -407,7 +408,7 @@ export function ReferenceLibrary({
                     : '资料已停用。'}
                 </p>
               ) : previewError ? (
-                <p role="alert">{previewError}</p>
+                <StatusNotice tone="danger">{previewError}</StatusNotice>
               ) : preview ? (
                 <NativeDocumentPreview
                   preview={preview}
@@ -416,7 +417,7 @@ export function ReferenceLibrary({
                   headers={headers}
                 />
               ) : (
-                <p>正在加载预览…</p>
+                <StatusNotice>正在加载预览…</StatusNotice>
               )}
               {latest && (
                 <p className={css.hint}>
@@ -623,8 +624,8 @@ function LegacyReferenceDetails({
       });
     return () => controller.abort();
   }, [base, headers, identity.assetId]);
-  if (error) return <p role="alert">{error}</p>;
-  if (!asset) return <p>正在读取资料…</p>;
+  if (error) return <StatusNotice tone="danger">{error}</StatusNotice>;
+  if (!asset) return <StatusNotice>正在读取资料…</StatusNotice>;
   return (
     <CompanyAssetRevisionView
       initial={asset}

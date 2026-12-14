@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useState } from 'react';
 import type { SessionReference } from '@allrice/contracts';
 import type { Session } from './chatflow-types';
@@ -98,7 +99,7 @@ export function SessionReferencePicker({
         }}
       />
       <div className={css.list} aria-busy={loading}>
-        {error && <p role="alert">{error}</p>}
+        {error && <StatusNotice tone="danger">{error}</StatusNotice>}
         {visible.map((row) => {
           const checked = selected.some((item) => item.sessionId === row.id);
           return (

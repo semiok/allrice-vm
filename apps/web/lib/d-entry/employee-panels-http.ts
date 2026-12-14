@@ -25,6 +25,8 @@ import { workbenchFileError, workbenchFileHeaders } from '../workbench-files';
 import { apiProblem } from '../api-error-response';
 import { bindRequestContext } from '../identity/session';
 import { readStaticArtifactPreview } from '../runtime/static-artifact-preview';
+import { previewPhase } from '../runtime/preview-diagnostics';
+import { activePreviewDiagnostics } from '../../server/preview-diagnostics.mjs';
 import {
   requireEmployeePanelsContext,
   employeePanelsDependencies,
@@ -96,22 +98,28 @@ export function createEmployeePanelsHandlers(
       finalGate: 'route' | 'materials-query' = 'route',
     ) =>
     async (request: Request, input: PanelRoute) => {
+      const diagnostic = activePreviewDiagnostics();
       try {
         const authenticate = bindContext?.(request);
         const params = await input.params;
-        const scope = await requireEmployeePanelsContext(
-          request,
-          params.panelEmployeeInstanceId,
-          write,
-          authenticate
-            ? { ...dependencies, context: () => authenticate() }
-            : dependencies,
+        const scope = await previewPhase(diagnostic, 'panel-access', () =>
+          requireEmployeePanelsContext(
+            request,
+            params.panelEmployeeInstanceId,
+            write,
+            authenticate
+              ? { ...dependencies, context: () => authenticate() }
+              : dependencies,
+          ),
         );
         const result = await action(scope, params, request);
         try {
           // Both directory projections finish by rechecking the original
           // request and module inside the materials owner.
-          if (finalGate === 'route') await scope.current();
+          if (finalGate === 'route')
+            await previewPhase(diagnostic, 'panel-final-access', () =>
+              scope.current(),
+            );
         } catch (error) {
           if (result instanceof Response) {
             try {
@@ -186,11 +194,11 @@ export function createEmployeePanelsHandlers(
   }
   const preview = (kind: 'material' | 'file') =>
     route(false, async (scope, params, request) => {
-      const { original, checksum, objectId, authorize } = await resource(
-        scope,
-        params,
-        request,
-        kind,
+      const diagnostic = activePreviewDiagnostics();
+      const { original, checksum, objectId, authorize } = await previewPhase(
+        diagnostic,
+        'resource-access',
+        () => resource(scope, params, request, kind),
       );
       const query = new URL(request.url).searchParams;
       const source =
@@ -200,25 +208,29 @@ export function createEmployeePanelsHandlers(
         .int()
         .positive()
         .parse(Number(query.get('offset') ?? 1));
-      const result = await readStaticArtifactPreview(
-        {
-          object: {
-            id: objectId,
-            checksum,
-            mediaType: original.mediaType,
-            sizeBytes: original.sizeBytes,
+      const result = await previewPhase(diagnostic, 'preview-resource', () =>
+        readStaticArtifactPreview(
+          {
+            object: {
+              id: objectId,
+              checksum,
+              mediaType: original.mediaType,
+              sizeBytes: original.sizeBytes,
+            },
+            kind: 'file',
+            version: { fileName: original.fileName },
+            resource: {
+              open: (signal) => original.open(signal),
+              bytes: (maximum) =>
+                readPanelResourceBytes(original, maximum, request.signal),
+            },
           },
-          kind: 'file',
-          version: { fileName: original.fileName },
-          resource: {
-            open: (signal) => original.open(signal),
-            bytes: (maximum) =>
-              readPanelResourceBytes(original, maximum, request.signal),
-          },
-        },
-        { source, offset, signal: request.signal },
+          { source, offset, signal: request.signal, diagnostic },
+        ),
       );
-      await authorize(request.signal);
+      await previewPhase(diagnostic, 'resource-final-access', () =>
+        authorize(request.signal),
+      );
       return result;
     });
   const download = (kind: 'material' | 'file') =>
@@ -284,7 +296,15 @@ export function createEmployeePanelsHandlers(
         request.signal,
       );
       await resource.reauthorize(request.signal);
-      return delivery;
+      // Older installed clients decode the original response strictly.
+      if (query.get('previewMetadata') !== '1') return delivery;
+      return {
+        ...delivery,
+        previewFile: {
+          fileName: resource.fileName,
+          mediaType: resource.mediaType,
+        },
+      };
     });
   return {
     queryMaterials: route(

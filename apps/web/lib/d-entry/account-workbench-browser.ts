@@ -895,7 +895,13 @@ export function createAccountWorkbenchBrowser(
   }
 
   async function request(
-    path: 'select' | 'rpc' | 'bundle' | 'status' | 'delegation',
+    path:
+      | 'select'
+      | 'rpc'
+      | 'bundle'
+      | 'status'
+      | 'delegation'
+      | 'delegation?metrics=1',
     fields: Record<string, unknown>,
     caller?: AbortSignal | null,
   ) {
@@ -2038,7 +2044,7 @@ export function createAccountWorkbenchBrowser(
       ]);
       await confirmDelegationRoot(root, active);
       const reply = await request(
-        'delegation',
+        'delegation?metrics=1',
         {
           workspaceId: root.workspaceId,
           threadId: root.threadId,

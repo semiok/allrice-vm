@@ -1,4 +1,4 @@
-/* global exports, URL, URLSearchParams, queueMicrotask */
+/* global exports, URL, URLSearchParams, queueMicrotask, MutationObserver, setTimeout, clearTimeout */
 /**
  * MET-278: native child catalog/body; only navigation, read-only presentation and
  * live title change. The authenticated Host must enforce MET-271 separately.
@@ -50,6 +50,10 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
           { kind: 'subagentchat', preferNewPane: false },
         );
       };
+      const Catalog =
+        /** @type {import('@deepseek-ai/dsh-client-ui-slots').SlotComponent<import('@deepseek-ai/dsh-client-ui-subagent/client').SubagentCatalogActionProps>} */ (
+          native.component
+        );
       remove = ctx.slots.register(
         {
           ...native.options,
@@ -66,9 +70,64 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
             openChildAside: open,
           }),
         },
-        /** @type {import('@deepseek-ai/dsh-client-ui-slots').SlotComponent<import('@deepseek-ai/dsh-client-ui-subagent/client').SubagentCatalogActionProps>} */ (
-          native.component
-        ),
+        function EmployeeChildCatalog(props) {
+          const seat = React.useRef(
+            /** @type {HTMLSpanElement | null} */ (null),
+          );
+          React.useEffect(() => {
+            const root = seat.current;
+            if (!root) return;
+            // The sealed control stream is root-only. While the native tree
+            // is open, refresh its one authorized summary list in place.
+            let open = false;
+            let reading = false;
+            let disposed = false;
+            /** @type {ReturnType<typeof setTimeout> | undefined} */
+            let timer;
+            const refresh = async () => {
+              if (disposed || !open || reading) return;
+              reading = true;
+              try {
+                await ctx.sessions.refresh();
+              } catch {
+                // The native catalog retains its last valid snapshot.
+              } finally {
+                reading = false;
+                if (open && !disposed) timer = setTimeout(refresh, 2000);
+              }
+            };
+            const observe = () => {
+              const next = !!root.querySelector(
+                '[aria-haspopup="tree"][aria-expanded="true"]',
+              );
+              if (next === open) return;
+              open = next;
+              clearTimeout(timer);
+              if (open) void refresh();
+            };
+            const observer = new MutationObserver(observe);
+            observer.observe(root, {
+              subtree: true,
+              childList: true,
+              attributes: true,
+              attributeFilter: ['aria-expanded'],
+            });
+            observe();
+            return () => {
+              disposed = true;
+              observer.disconnect();
+              clearTimeout(timer);
+            };
+          }, [props.sessionId]);
+          return React.createElement(
+            'span',
+            {
+              ref: seat,
+              'data-allrice-child-catalog': '',
+            },
+            React.createElement(Catalog, props),
+          );
+        },
       );
       replacement = ctx.slots
         .entries(name)

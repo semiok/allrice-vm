@@ -34,8 +34,11 @@ export interface EmployeePanelsSnapshot {
   readonly files: Omit<Files, 'active' | 'onUse'>;
   readonly filePreview?: {
     readonly objectId: string;
+    readonly resolvedPreviewFile?: { fileName: string; mediaType: string };
+    readonly resolvedPreviewRevision?: number;
     readonly initialDeliverable?: WorkbenchDeliverable;
     readonly initialDeliverableDenialRevision?: number;
+    onAccessDenied?(): void;
     close(): void;
   };
 }

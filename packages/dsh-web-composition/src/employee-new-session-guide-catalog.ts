@@ -146,14 +146,24 @@ export function watchGuideBrandMedia(
         return;
       let revoked = false;
       await observeBrandMediaGrant(
-        { scope, grant, signal: attempt },
+        { scope, grant, signal: attempt, loginSessionId },
         attempt,
         () => {
           revoked = true;
           if (!attempt.aborted) allowed(false);
         },
       );
-      if (!attempt.aborted && !revoked) allowed(true);
+      if (attempt.aborted || revoked) return;
+      // A ready frame can be followed by EOF while the browser is preparing
+      // the guide's next paint. Keep the action hidden until that frame.
+      const frame = window.requestAnimationFrame(() => {
+        attempt.removeEventListener('abort', cancelPaint);
+        if (!attempt.aborted && !revoked) allowed(true);
+      });
+      function cancelPaint() {
+        window.cancelAnimationFrame(frame);
+      }
+      attempt.addEventListener('abort', cancelPaint, { once: true });
     } catch {
       if (!attempt.aborted) allowed(false);
     }

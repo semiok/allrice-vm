@@ -1,6 +1,8 @@
-import type { ReactNode } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
 import { StatusNotice } from '@allrice/ui/workbench';
 import css from './workbench-files-panel.module.css';
+
+export { StatusNotice };
 
 export function WorkbenchPanelAlert(props: {
   children: ReactNode;
@@ -18,13 +20,13 @@ export function WorkbenchPanelAlert(props: {
   );
 }
 
-export function WorkbenchToastNotice(props: {
-  children: ReactNode;
-  className?: string;
-}) {
+export function WorkbenchToastNotice({
+  className,
+  ...notice
+}: ComponentProps<typeof StatusNotice>) {
   return (
-    <div className={props.className}>
-      <StatusNotice tone="neutral">{props.children}</StatusNotice>
+    <div className={className}>
+      <StatusNotice {...notice} />
     </div>
   );
 }

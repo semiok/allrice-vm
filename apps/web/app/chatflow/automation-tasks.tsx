@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import {
   useCallback,
   useEffect,
@@ -1160,7 +1161,9 @@ function AutomationDetailBody({
   if (!task)
     return (
       <div className={native.empty}>
-        <p role={error ? 'alert' : 'status'}>{error || '正在加载任务…'}</p>
+        <StatusNotice tone={error ? 'danger' : 'neutral'}>
+          {error || '正在加载任务…'}
+        </StatusNotice>
         <Button
           variant="outline"
           size="sm"

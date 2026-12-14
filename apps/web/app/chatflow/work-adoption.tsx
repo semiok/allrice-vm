@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useState } from 'react';
 import { SelectField } from '../../components/select-field';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -70,7 +71,7 @@ function AdoptionEditor(props: Parameters<typeof WorkAdoption>[0]) {
         只记录你明确采用的这个成果版本。同一项业务分多轮完成时，归并到同一业务标识；人工投入包含准备、复核和返工。
       </p>
       {(list.error || linked.error) && (
-        <p role="alert">{list.error || linked.error}</p>
+        <StatusNotice tone="danger">{list.error || linked.error}</StatusNotice>
       )}
       <Field label="业务工作">
         <SelectField
@@ -303,7 +304,7 @@ function WorkForm({
       <Button className={styles.button} type="submit" disabled={busy}>
         {busy ? '正在保存…' : '保存登记'}
       </Button>
-      {message && <p role="status">{message}</p>}
+      {message && <StatusNotice>{message}</StatusNotice>}
     </form>
   );
 }

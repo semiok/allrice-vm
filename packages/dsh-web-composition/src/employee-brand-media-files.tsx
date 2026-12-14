@@ -529,7 +529,7 @@ function BrandMediaFileRow({
             {preview.kind === 'pdf' ? (
               <BrandMediaPdfPreview base64={preview.base64} name={name} />
             ) : preview.kind === 'spreadsheet' ? (
-              <p>请下载查看表格原件。</p>
+              <StatusNotice>请下载查看表格原件。</StatusNotice>
             ) : (
               <NativeDocumentPreview
                 preview={preview}

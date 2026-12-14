@@ -27,6 +27,7 @@ declare module '@deepseek-ai/cordis' {
 
 type SessionId = SessionReference['sessionId'];
 type KeptSession = {
+  root: AccountWorkbenchRoot;
   current(): boolean;
   release(): void;
 };
@@ -58,10 +59,10 @@ export function bindEmployeeSessionKeepalive(
   const kept = new Map<SessionId, KeptSession>();
   const offscreenLimit = () => Math.max(0, capacity - 1);
 
-  function trim(limit: number) {
-    for (const entry of kept.values()) {
+  function trim(limit: number, opening?: SessionId) {
+    for (const [id, entry] of kept) {
       if (kept.size <= limit) break;
-      entry.release();
+      if (id !== opening) entry.release();
     }
   }
 
@@ -74,12 +75,29 @@ export function bindEmployeeSessionKeepalive(
     trim(0);
   }
 
+  function hasWorkspaceSession(root: AccountWorkbenchRoot, id: SessionId) {
+    return workspaces.list
+      .getSnapshot()
+      .items.some(
+        (row) =>
+          row.workspaceId === root.target.nativeWorkspaceId &&
+          row.sessionIds.includes(id),
+      );
+  }
+
   function park(root: AccountWorkbenchRoot, next: SessionId, version: number) {
     const { target } = root;
     const id = sessions.list
       .getSnapshot()
       .ids.find((candidate) => candidate === target.nativeSessionId);
-    if (!id || id === next || kept.has(id) || !offscreenLimit()) return;
+    if (
+      !id ||
+      id === next ||
+      kept.has(id) ||
+      !offscreenLimit() ||
+      !hasWorkspaceSession(root, id)
+    )
+      return;
     const binding = sessions.binding(id);
     if (!binding || !sessions.retainInfo(id).getSnapshot().retainedBy.mainView)
       return;
@@ -90,12 +108,13 @@ export function bindEmployeeSessionKeepalive(
       ...(read ? [read] : []),
     ]);
     const current = () => {
+      const list = sessions.list.getSnapshot();
       if (
         version !== withdrawal ||
         authority.aborted ||
         sessions.binding(id) !== binding ||
         binding.session.getSnapshot().openState !== 'open' ||
-        !sessions.list.getSnapshot().ids.includes(id) ||
+        (list.phase !== 'pending' && !list.ids.includes(id)) ||
         findAccountWorkbenchRoot(
           port.principal,
           port.getDirectory(),
@@ -106,11 +125,7 @@ export function bindEmployeeSessionKeepalive(
       const catalog = workspaces.list.getSnapshot();
       return (
         !catalog.archivedSessionIds.includes(id) &&
-        catalog.items.some(
-          (row) =>
-            row.workspaceId === target.nativeWorkspaceId &&
-            row.sessionIds.includes(id),
-        )
+        (catalog.state === 'loading' || hasWorkspaceSession(root, id))
       );
     };
     if (!current()) return;
@@ -134,6 +149,7 @@ export function bindEmployeeSessionKeepalive(
       return;
     }
     const entry: KeptSession = {
+      root,
       current,
       release() {
         if (kept.get(id) !== entry) return;
@@ -164,6 +180,11 @@ export function bindEmployeeSessionKeepalive(
   if (lifetime.aborted) dispose();
 
   return {
+    warmSession(root: AccountWorkbenchRoot): SessionId | undefined {
+      const id = root.target.nativeSessionId as SessionId;
+      const entry = kept.get(id);
+      if (entry?.root === root && entry.current()) return id;
+    },
     setCapacity(nextCapacity: number) {
       capacity = normalizeCapacity(nextCapacity);
       trim(offscreenLimit());
@@ -185,8 +206,10 @@ export function bindEmployeeSessionKeepalive(
         parked?.release();
         throw error;
       }
-      kept.get(id)?.release();
-      trim(offscreenLimit());
+      if (sessions.retainInfo(id).getSnapshot().retainedBy.mainView)
+        kept.get(id)?.release();
+      // Keep the incoming window if mounting its main view is deferred.
+      trim(offscreenLimit(), id);
     },
     clear,
   };

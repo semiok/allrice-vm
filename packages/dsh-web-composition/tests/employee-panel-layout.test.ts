@@ -28,21 +28,23 @@ beforeAll(async () => {
   css = result.outputFiles.find((file) =>
     file.path.endsWith('/employee-panel-data-page.css'),
   )!.text;
-  const js = result.outputFiles.find((file) =>
-    file.path.endsWith('/employee-panel-data-page.js'),
-  )!.text;
-  for (const match of js.matchAll(
-    /\/\/ ([^\n]+\.module\.css)\nvar \w+ = \{([^}]+)\};/g,
+  // CSS module bindings can be in the entry or a shared lazy chunk.
+  for (const file of result.outputFiles.filter((file) =>
+    file.path.endsWith('.js'),
   )) {
-    modules.set(
-      match[1]!,
-      Object.fromEntries(
-        [...match[2]!.matchAll(/"?([\w-]+)"?: "([^"]+)"/g)].map((entry) => [
-          entry[1]!,
-          entry[2]!,
-        ]),
-      ),
-    );
+    for (const match of file.text.matchAll(
+      /\/\/ ([^\n]+\.module\.css)\nvar \w+ = \{([^}]+)\};/g,
+    )) {
+      modules.set(
+        match[1]!,
+        Object.fromEntries(
+          [...match[2]!.matchAll(/"?([\w-]+)"?: "([^"]+)"/g)].map((entry) => [
+            entry[1]!,
+            entry[2]!,
+          ]),
+        ),
+      );
+    }
   }
 });
 

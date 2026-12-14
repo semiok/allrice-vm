@@ -142,6 +142,12 @@ suite('U1 employee details personal-memory entry', () => {
     page.setDefaultTimeout(5500);
     const reads: string[] = [];
     const clears: Array<{ check: boolean; key: string; version: string }> = [];
+    const deletions: unknown[] = [];
+    let deleted = false;
+    let releaseDelete!: () => void;
+    const deleteGate = new Promise<void>((resolve) => {
+      releaseDelete = resolve;
+    });
     let releaseFirstDetail!: () => void;
     const firstDetail = new Promise<void>((resolve) => {
       releaseFirstDetail = resolve;
@@ -185,6 +191,12 @@ suite('U1 employee details personal-memory entry', () => {
       }
       if (!path.includes('/memories')) return route.fulfill(json({}, 404));
       expect(request.headers()['x-allrice-expected-session-id']).toBe(id(100));
+      if (request.method() === 'DELETE') {
+        deletions.push(request.postDataJSON());
+        await deleteGate;
+        deleted = true;
+        return route.fulfill({ status: 204 });
+      }
       if (path.endsWith('clear')) {
         const body = request.postDataJSON();
         expect(body.instanceId).toBe(id(7));
@@ -232,7 +244,7 @@ suite('U1 employee details personal-memory entry', () => {
           resident: false,
         });
       }
-      if (url.searchParams.has('search')) list.active = [];
+      if (deleted || url.searchParams.has('search')) list.active = [];
       return route.fulfill(json(list));
     });
     await page.goto(origin + '/?' + mode);
@@ -243,6 +255,8 @@ suite('U1 employee details personal-memory entry', () => {
       reads,
       button,
       clears,
+      deletions,
+      releaseDelete,
       detailsReads: () => detailsReads,
       releaseFirstDetail,
       denyDetails: () => {
@@ -253,6 +267,43 @@ suite('U1 employee details personal-memory entry', () => {
       },
     };
   }
+
+  it('keeps a delete in flight through dismissal and refresh, and submits it once with the original CAS', async () => {
+    const { page, button, deletions, releaseDelete } = await fixture(390);
+    try {
+      await button('员工记忆').click();
+      const memory = page.getByRole('button', { name: /^周报偏好/ });
+      await memory.click();
+      await button('删除').click();
+      const confirm = button('确认删除');
+      await confirm.evaluate((element: HTMLElement) => {
+        element.click();
+        element.click();
+      });
+      await expect
+        .poll(() => deletions)
+        .toEqual([
+          expect.objectContaining({
+            idempotencyKey: expect.any(String),
+            expectedRevision: 1,
+            pairDigest: 'sha256:' + 'a'.repeat(64),
+          }),
+        ]);
+      await page.keyboard.press('Escape');
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event('allrice:memory-changed')),
+      );
+      await confirm.waitFor();
+      expect(await confirm.isDisabled()).toBe(true);
+      releaseDelete();
+      await page.getByText('还没有员工记忆', { exact: true }).waitFor();
+      expect(deletions).toHaveLength(1);
+      expect(await memory.count()).toBe(0);
+    } finally {
+      releaseDelete();
+      await page.close();
+    }
+  });
   it.each([320, 390, 1280])(
     'opens lazily without persona edit rights, protects drafts and restores focus at %d px',
     async (width) => {

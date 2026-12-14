@@ -17,7 +17,9 @@ import {
 import type {
   WorkbenchDeliverable,
   EmployeeAccentColor,
+  NativeDeliveryResolutionSchema,
 } from '@allrice/contracts';
+import type { z } from 'zod';
 import {
   Button,
   StatusNotice,
@@ -33,6 +35,7 @@ import {
   NativeDocumentPreview,
   hasSourcePreview,
   hasNativeViewport,
+  preloadNativePdfPreview,
 } from './native-document-preview';
 import {
   parseArtifactPreview,
@@ -88,8 +91,8 @@ class DeliverableDeniedError extends Error {
   }
 }
 
-/** Used by business file cards as well as the owner directory. Resolve metadata
- * before the toolbar mounts, including when an old card points at a denied file. */
+/** An exact native delivery already passed the download authority gate. Its
+ * preview can start while the directory supplies quoting and publication data. */
 export function WorkbenchDeliverablePreview(props: {
   scope: string;
   viewerId?: string;
@@ -101,6 +104,10 @@ export function WorkbenchDeliverablePreview(props: {
   queryScope?: WorkbenchQueryScope;
   initialDeliverable?: WorkbenchDeliverable;
   initialDeliverableDenialRevision?: number;
+  resolvedPreviewFile?: z.infer<
+    typeof NativeDeliveryResolutionSchema
+  >['previewFile'];
+  resolvedPreviewRevision?: number;
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   onBack: () => void;
   headerAction?: ReactNode;
@@ -111,6 +118,7 @@ export function WorkbenchDeliverablePreview(props: {
     revisionId: string;
   }) => void;
   onAuthStatus?: (status: number) => void;
+  onAccessDenied?: () => void;
   fileActions?: Pick<
     WorkbenchFileReferenceProps,
     'sessionId' | 'readOnly' | 'onUse' | 'onTemplate'
@@ -142,13 +150,20 @@ export function WorkbenchDeliverablePreview(props: {
   );
   const onAuthStatusRef = useRef(props.onAuthStatus);
   onAuthStatusRef.current = props.onAuthStatus;
+  const onAccessDeniedRef = useRef(props.onAccessDenied);
+  onAccessDeniedRef.current = props.onAccessDenied;
   const key = `${props.scope}/${props.objectId}`;
   const [deniedKey, setDeniedKey] = useState<string | null>(null);
   const denied = deniedKey === key;
+  const resolved =
+    props.resolvedPreviewRevision === denialRevision
+      ? props.resolvedPreviewFile
+      : undefined;
 
   const forgetPreview = useCallback(
     (cause?: unknown) => {
       setDeniedKey(key);
+      onAccessDeniedRef.current?.();
       clearDeliverablesScopeOnDenial(queryScope, {
         cause,
         onAuthStatus: onAuthStatusRef.current,
@@ -203,16 +218,13 @@ export function WorkbenchDeliverablePreview(props: {
     expectedSeedRevision,
   ]);
 
-  const detailQuery = useWorkbenchQuery<DeliverableDetailCacheEntry>(
-    {
+  const detailRead = useMemo(
+    () => ({
       resource: WORKBENCH_FILE_DETAIL_RESOURCE,
       params: [props.objectId],
       staleTime: WORKBENCH_LIST_STALE_MS,
       gcTime: WORKBENCH_LIST_GC_MS,
-      initialData: initialSeed,
-      initialDataUpdatedAt: initialSeed ? 0 : undefined,
-      enabled: props.active && !denied,
-      async read(signal) {
+      async read(signal: AbortSignal): Promise<DeliverableDetailCacheEntry> {
         try {
           const catalog = await data.listDeliverables(
             { workspaceId: props.workspaceId, objectId: props.objectId },
@@ -244,25 +256,97 @@ export function WorkbenchDeliverablePreview(props: {
           throw cause;
         }
       },
+    }),
+    [data, props.objectId, props.viewerId, props.workspaceId, queryScope],
+  );
+  const [retry, setRetry] = useState(0);
+  const visit = useMemo(
+    () => ({ key, revision: denialRevision }),
+    [key, denialRevision, detailRead, props.active, retry],
+  );
+  const [admission, setAdmission] = useState<{
+    visit: typeof visit;
+    accepted: boolean;
+  }>();
+  const currentAdmission = admission?.visit === visit ? admission : undefined;
+  const canPreview =
+    props.active && (!!resolved || currentAdmission?.accepted === true);
+  const detailQuery = useWorkbenchQuery<DeliverableDetailCacheEntry>(
+    {
+      ...detailRead,
+      initialData: initialSeed,
+      initialDataUpdatedAt: initialSeed ? 0 : undefined,
+      enabled: canPreview && !denied,
     },
     undefined,
     queryScope,
   );
 
   useEffect(() => {
-    if (detailQuery.error && accessDenied(detailQuery.error)) {
+    if (!denied && detailQuery.error && accessDenied(detailQuery.error)) {
       forgetPreview(detailQuery.error);
     }
-  }, [detailQuery.error, forgetPreview]);
+  }, [denied, detailQuery.error, forgetPreview]);
 
   const wasActive = useRef(props.active);
   useEffect(() => {
     const reopened = props.active && !wasActive.current;
     wasActive.current = props.active;
-    if (reopened && !denied && !detailQuery.error) {
+    if (reopened && resolved && !denied && !detailQuery.error) {
       void detailQuery.refetch().catch(() => {});
     }
-  }, [props.active, denied, detailQuery.error, detailQuery.refetch]);
+  }, [props.active, resolved, denied, detailQuery.error, detailQuery.refetch]);
+
+  useEffect(() => {
+    if (!props.active || resolved || denied || scopeAborted) return;
+    const pending = new AbortController();
+    const signal = AbortSignal.any([pending.signal, queryScope.signal]);
+    const current = () =>
+      !signal.aborted && queryScope.denialRevision === visit.revision;
+    async function readProof() {
+      const proof: {
+        detail?: DeliverableDetailCacheEntry;
+        signal?: AbortSignal;
+      } = {};
+      const detail = await queryScope.fetch({
+        ...detailRead,
+        staleTime: 0,
+        async read(readSignal) {
+          const fresh = await detailRead.read(readSignal);
+          proof.detail = fresh;
+          proof.signal = readSignal;
+          return fresh;
+        },
+      });
+      return proof.detail === detail && proof.signal?.aborted === false;
+    }
+    async function authorize() {
+      // Keep the query scope's write ordering. Its result can be restored
+      // from cache on cancellation, so admission needs this read's proof.
+      if (!current()) return;
+      let accepted = await readProof();
+      if (!accepted && current()) accepted = await readProof();
+      if (current()) setAdmission({ visit, accepted });
+    }
+    // React can dispose and restart mount effects in the same commit.
+    queueMicrotask(() => {
+      void authorize().catch((cause: unknown) => {
+        if (!current()) return;
+        if (accessDenied(cause)) forgetPreview(cause);
+        else setAdmission({ visit, accepted: false });
+      });
+    });
+    return () => pending.abort();
+  }, [
+    props.active,
+    resolved,
+    denied,
+    scopeAborted,
+    queryScope,
+    detailRead,
+    visit,
+    forgetPreview,
+  ]);
 
   useEffect(() => {
     if (!props.active) return;
@@ -304,20 +388,26 @@ export function WorkbenchDeliverablePreview(props: {
 
   const reloadMetadata = useCallback(() => {
     setDeniedKey(null);
-    void detailQuery.refetch().catch(() => {});
-  }, [detailQuery.refetch]);
+    if (resolved) void detailQuery.refetch().catch(() => {});
+    else setRetry((value) => value + 1);
+  }, [resolved, detailQuery.refetch]);
 
-  const metadataError = !!detailQuery.error && !accessDenied(detailQuery.error);
-  const snapshot = scopeAborted || denied ? undefined : detailQuery.data;
+  const metadataError =
+    currentAdmission?.accepted === false ||
+    (!!detailQuery.error && !accessDenied(detailQuery.error));
+  const snapshot =
+    canPreview && !scopeAborted && !denied ? detailQuery.data : undefined;
+  const fileName = resolved?.fileName ?? snapshot?.file.fileName;
 
+  if (!props.active) return null;
   if (
     scopeAborted ||
     denied ||
     (detailQuery.error && accessDenied(detailQuery.error))
   ) {
-    return <p className={detail.empty}>无权访问</p>;
+    return <StatusNotice className={detail.empty}>无权访问</StatusNotice>;
   }
-  if (metadataError && !snapshot) {
+  if (metadataError && !fileName) {
     return (
       <WorkbenchPanelAlert>
         预览加载失败{' '}
@@ -332,26 +422,28 @@ export function WorkbenchDeliverablePreview(props: {
       </WorkbenchPanelAlert>
     );
   }
-  if (!snapshot) return <DocumentPreviewLoading />;
+  if (!fileName) return <DocumentPreviewLoading />;
   return (
     <div
       className={reader.reader}
-      data-document-id={snapshot.file.artifact?.id ?? snapshot.file.objectId}
+      data-document-id={snapshot?.file.artifact?.id ?? props.objectId}
     >
       <WorkspaceFilePreview
         key={key}
         {...props}
         queryScope={queryScope}
         ownerKey={props.scope}
-        title={snapshot.file.fileName}
+        title={fileName}
+        mediaType={resolved?.mediaType ?? snapshot?.file.mediaType}
         unified
-        deliverable={snapshot.file}
+        resolvedDelivery={!!resolved}
+        deliverable={snapshot?.file}
         onPublish={
-          snapshot.publicationViewerId === props.viewerId
+          snapshot && snapshot.publicationViewerId === props.viewerId
             ? props.onPublish
             : undefined
         }
-        quotable={snapshot.quotable}
+        quotable={snapshot?.quotable}
         metadataError={metadataError}
         onReloadMetadata={reloadMetadata}
         onAccessDenied={forgetPreview}
@@ -366,12 +458,14 @@ export function WorkspaceFilePreview(props: {
   ownerKey?: string;
   viewerId?: string;
   title: string;
+  mediaType?: string;
   workspaceId: string;
   tenantHeaders: Record<string, string>;
   active?: boolean;
   dataClient?: EmployeePanelDataClient;
   queryScope?: WorkbenchQueryScope;
   unified?: boolean;
+  resolvedDelivery?: boolean;
   deliverable?: WorkbenchDeliverable;
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   quotable?: boolean;
@@ -520,6 +614,8 @@ export function WorkspaceFilePreview(props: {
       enabled: previewActive,
       async read(signal) {
         try {
+          if (props.resolvedDelivery)
+            preloadNativePdfPreview(props.title, props.mediaType);
           const raw = props.dataClient
             ? await data.previewDeliverable(
                 {
@@ -636,7 +732,9 @@ export function WorkspaceFilePreview(props: {
   };
   const toolResult = isToolResultFile(props.title, props.objectId);
 
-  if (scopeAborted || denied) return <p className={detail.empty}>无权访问</p>;
+  if (scopeAborted || denied)
+    return <StatusNotice className={detail.empty}>无权访问</StatusNotice>;
+  const deliveryLayout = !!props.deliverable || props.resolvedDelivery;
   const footer = props.deliverable ? (
     <footer className={detail.detailFooter}>
       <dl className={detail.metadata}>
@@ -675,7 +773,7 @@ export function WorkspaceFilePreview(props: {
                 <Button
                   type="button"
                   variant="ghost"
-                  size="sm"
+                  size="inline"
                   className={detail.sourceLink}
                   key={sourceItem.sessionId}
                   onClick={() => props.onSource?.(sourceItem.sessionId)}
@@ -769,14 +867,12 @@ export function WorkspaceFilePreview(props: {
   const actionError = reference.error || download.error || favorite.error;
   const nativeViewport = hasNativeViewport(preview) && !source;
   const pdfFooter =
-    !!props.deliverable && !error && preview?.kind === 'pdf' && !source;
+    deliveryLayout && !error && preview?.kind === 'pdf' && !source;
   const heading = (
     <>
       <DocumentToolbar
-        key={
-          props.deliverable ? `${props.objectId}/${props.active}` : undefined
-        }
-        delivery={!!props.deliverable}
+        key={deliveryLayout ? `${props.objectId}/${props.active}` : undefined}
+        delivery={!!deliveryLayout}
         missingFonts={
           preview?.kind === 'pdf' ? preview.missingFonts : undefined
         }
@@ -810,7 +906,7 @@ export function WorkspaceFilePreview(props: {
         downloadUrl={props.dataClient ? undefined : downloadUrl}
         onDownload={props.dataClient ? downloadFile : undefined}
         quickActions={
-          props.deliverable ? (
+          deliveryLayout ? (
             <Tooltip label="引用到对话" side="bottom" portal>
               <span>
                 <DocumentToolbarButton
@@ -876,7 +972,7 @@ export function WorkspaceFilePreview(props: {
           ) : undefined
         }
         actions={[
-          ...(!props.deliverable ? [{ id: 'refresh', label: '刷新文件' }] : []),
+          ...(!deliveryLayout ? [{ id: 'refresh', label: '刷新文件' }] : []),
           ...(preview?.kind === 'html'
             ? [
                 {
@@ -901,8 +997,8 @@ export function WorkspaceFilePreview(props: {
       {actionError && <WorkbenchPanelAlert>{actionError}</WorkbenchPanelAlert>}
       {(props.metadataError || error) && (
         <WorkbenchPanelAlert>
-          {props.deliverable ? '预览加载失败' : error}
-          {props.deliverable && (
+          {deliveryLayout ? '预览加载失败' : error}
+          {deliveryLayout && (
             <Button
               type="button"
               variant="outline"
@@ -920,7 +1016,7 @@ export function WorkspaceFilePreview(props: {
   );
   const content = (
     <div
-      className={`${reader.content} ${nativeViewport ? reader.officeContent : ''} ${props.deliverable ? detail.deliveryPreview : ''} ${props.deliverable && nativeViewport ? detail.deliveryViewport : ''} ${props.deliverable ? documentPreviewPresentation(preview, source) : ''}`}
+      className={`${reader.content} ${nativeViewport ? reader.officeContent : ''} ${deliveryLayout ? detail.deliveryPreview : ''} ${deliveryLayout && nativeViewport ? detail.deliveryViewport : ''} ${deliveryLayout ? documentPreviewPresentation(preview, source) : ''}`}
     >
       {preview ? (
         <>
@@ -936,9 +1032,9 @@ export function WorkspaceFilePreview(props: {
             footer={pdfFooter ? footer : undefined}
             interactive={interactive}
             toolResult={toolResult}
-            imageHorizontalInset={props.deliverable ? 16 : undefined}
+            imageHorizontalInset={deliveryLayout ? 16 : undefined}
           />
-          {props.deliverable &&
+          {deliveryLayout &&
             preview.kind === 'download_only' &&
             preview.retryable === true && (
               <Button
@@ -958,16 +1054,16 @@ export function WorkspaceFilePreview(props: {
   );
   return (
     <div
-      className={`${reader.reader} ${props.deliverable ? detail.deliveryDetail : ''}`}
+      className={`${reader.reader} ${deliveryLayout ? detail.deliveryDetail : ''}`}
     >
-      {props.deliverable && props.onBack && (
+      {deliveryLayout && props.onBack && (
         <DocumentBackButton
           label="交付成果"
           onClick={props.onBack}
           action={props.headerAction}
         />
       )}
-      {props.deliverable ? (
+      {deliveryLayout ? (
         <div className={detail.deliveryReadingArea}>
           {!pdfFooter && (
             <div className={detail.deliveryHeading}>{heading}</div>

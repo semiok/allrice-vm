@@ -555,7 +555,7 @@ export function EmployeeVocationalIndustry({
   if (failed && !packages.length) {
     return (
       <div className={css.empty}>
-        <p role="alert">暂时无法读取行业解决方案。</p>
+        <StatusNotice tone="danger">暂时无法读取行业解决方案。</StatusNotice>
         {failed === 'retry' && onRetry && (
           <Button type="button" variant="outline" onClick={onRetry}>
             重试

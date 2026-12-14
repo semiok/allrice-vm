@@ -1,3 +1,5 @@
+import { fromMarkdown } from 'mdast-util-from-markdown';
+
 export function isToolResultFile(fileName: string, objectId: string) {
   return (
     fileName.startsWith('tool-result-') && fileName.endsWith(`-${objectId}.txt`)
@@ -34,8 +36,7 @@ export function searchResultDocument(text: string) {
     // Provider citation tokens are opaque outside the original model response.
     return {
       query: record.query,
-      body: record.output
-        .replace(/\uE200[^\uE201]*\uE201/g, '')
+      body: displaySearchCitations(record.output)
         .replace(/\[wordlim:\s*\d+\]/g, '')
         // Search snippets contain currency, not authored TeX. Preserve prices
         // when the native Markdown renderer would otherwise pair dollar signs.
@@ -44,4 +45,54 @@ export function searchResultDocument(text: string) {
   } catch {
     return null;
   }
+}
+const citation = /\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201/g;
+const pendingCitation =
+  /\uE200(?:c(?:i(?:t(?:e(?:\uE202[\da-z\uE202]*)?)?)?)?)?$/;
+
+export function displayCitationText(text: string, streaming: boolean) {
+  const display = text.replace(citation, '');
+  return streaming ? display.replace(pendingCitation, '') : display;
+}
+
+type MarkdownNode = {
+  type: string;
+  position?: { start: { offset?: number }; end: { offset?: number } };
+  children?: readonly MarkdownNode[];
+};
+
+/** Display projection of provider markers. Preserve source offsets, authored
+ * Markdown, math, code and the normal links produced by Responses annotations. */
+export function displaySearchCitations(text: string, streaming = false) {
+  if (!text.includes('\uE200')) return text;
+  const ast = fromMarkdown(text);
+  const edits: { start: number; end: number; display: string }[] = [];
+  function visit(node: MarkdownNode) {
+    if (node.type !== 'text') {
+      node.children?.forEach(visit);
+      return;
+    }
+    const start = node.position?.start.offset;
+    const end = node.position?.end.offset;
+    if (start === undefined || end === undefined) return;
+    const original = text.slice(start, end);
+    // TeX delimiters written as Markdown escapes also belong to the author.
+    const parts = original.split(
+      /(\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|(?<!\\)\$\$[\s\S]*?(?<!\\)\$\$|(?<![\\$])\$(?!\s|\$)[^\n]*?(?<![\\\s])\$(?!\d|\$))/,
+    );
+    const display = parts
+      .map((part, index) => {
+        if (index % 2) return part;
+        return displayCitationText(
+          part,
+          streaming && end === text.length && index === parts.length - 1,
+        );
+      })
+      .join('');
+    if (display !== original) edits.push({ start, end, display });
+  }
+  ast.children.forEach(visit);
+  for (const { start, end, display } of edits.reverse())
+    text = text.slice(0, start) + display + text.slice(end);
+  return text;
 }

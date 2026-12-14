@@ -2,7 +2,7 @@
 
 import { useId } from 'react';
 import type { EmployeeSkillCatalog } from '@allrice/contracts';
-import { Button } from '@allrice/ui/workbench';
+import { StatusNotice, Button } from '@allrice/ui/workbench';
 import {
   EmployeeCapabilityAddButton,
   EmployeeCapabilityDanger,
@@ -76,7 +76,7 @@ export function EmployeeSkillsSection({
       )}
       {view.status === 'error' && (
         <div className={css.feedback}>
-          <p role="alert">{view.message}</p>
+          <StatusNotice tone="danger">{view.message}</StatusNotice>
           {view.onRetry && (
             <Button type="button" variant="outline" onClick={view.onRetry}>
               重试

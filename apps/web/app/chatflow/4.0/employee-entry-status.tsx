@@ -1,7 +1,7 @@
 'use client';
 
 import { useLayoutEffect, useRef } from 'react';
-import { Button } from '@allrice/ui/workbench';
+import { StatusNotice, Button } from '@allrice/ui/workbench';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import { accountEntryWaitingCss } from '../../../lib/d-entry/account-entry-waiting-style';
 import styles from './employee-entry-status.module.css';
@@ -218,7 +218,9 @@ export function EmployeeFirstConversationPrompt({
         >
           {creating ? '正在创建会话' : '新建会话'}
         </Button>
-        {failed && <p role="alert">暂时无法创建会话，请重试。</p>}
+        {failed && (
+          <StatusNotice tone="danger">暂时无法创建会话，请重试。</StatusNotice>
+        )}
       </section>
     </main>
   );

@@ -506,6 +506,7 @@ export function createEmployeePanelsHttpClient(
         coordinate: z.hash('sha256').parse(input.coordinate),
         occurrence:
           input.occurrence && z.hash('sha256').parse(input.occurrence),
+        previewMetadata: '1',
       };
       try {
         return NativeDeliveryResolutionSchema.parse(

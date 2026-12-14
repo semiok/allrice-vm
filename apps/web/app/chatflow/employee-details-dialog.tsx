@@ -8,7 +8,10 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { useOptionalWorkbenchQueryScope } from '@allrice/ui/workbench';
+import {
+  StatusNotice,
+  useOptionalWorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import {
   EmployeeDetailsSchema,
   EmployeeInstanceSchema,
@@ -561,7 +564,7 @@ function EmployeeDetailsReader(props: EmployeeDetailsDialogProps) {
         <>
           {editor ? (
             editor.loading ? (
-              <p role="status">正在读取员工设置…</p>
+              <StatusNotice>正在读取员工设置…</StatusNotice>
             ) : (
               <EmployeeDetailsRetry
                 editor
@@ -590,7 +593,9 @@ function EmployeeDetailsReader(props: EmployeeDetailsDialogProps) {
             />
           ) : (
             <>
-              {prepareError && <p role="alert">{prepareError}</p>}
+              {prepareError && (
+                <StatusNotice tone="danger">{prepareError}</StatusNotice>
+              )}
               <EmployeeProfileDetails
                 key={attempt}
                 details={data}

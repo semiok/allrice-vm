@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import {
   DockLayout,
   type PaneId,
@@ -117,9 +118,9 @@ class DiffBoundary extends Component<
   }
   override render() {
     return this.state.failed ? (
-      <p role="status">
+      <StatusNotice>
         修改对比没有加载出来，可以刷新页面再试，或下载这个版本查看。
-      </p>
+      </StatusNotice>
     ) : (
       this.props.children
     );
@@ -766,7 +767,7 @@ export const ArtifactWorkbench = memo(function ArtifactWorkbench(props: Props) {
                     }
                   />
                 ) : (
-                  <p role="status">引用来源暂未加载。</p>
+                  <StatusNotice>引用来源暂未加载。</StatusNotice>
                 );
               })()
             ) : tab.kind === 'reference' ? (
@@ -1157,7 +1158,9 @@ export function ReadOnlyArtifactPreview({
           <section key={file.path}>
             <h5>{file.path}</h5>
             <DiffBoundary>
-              <Suspense fallback={<p>正在加载修改对比…</p>}>
+              <Suspense
+                fallback={<StatusNotice>正在加载修改对比…</StatusNotice>}
+              >
                 <RichDiff
                   path={file.path}
                   before={file.before?.text ?? null}
@@ -1495,7 +1498,9 @@ function ArtifactReview({
         </div>
       ) : null}
       {!artifact ? (
-        <p role="status">{readError ? '文件暂未加载。' : '正在读取文件…'}</p>
+        <StatusNotice>
+          {readError ? '文件暂未加载。' : '正在读取文件…'}
+        </StatusNotice>
       ) : (
         <>
           <DocumentToolbar
@@ -1715,7 +1720,9 @@ function ArtifactReview({
                 </div>
                 <div className={styles.preview}>
                   <DiffBoundary key={`${artifact.id}/${path}`}>
-                    <Suspense fallback={<p>正在加载修改对比…</p>}>
+                    <Suspense
+                      fallback={<StatusNotice>正在加载修改对比…</StatusNotice>}
+                    >
                       <RichDiff
                         key={`${artifact.id}/${path}/${previous?.artifact.id ?? ''}`}
                         path={file?.path ?? artifact.version.fileName}
@@ -1791,7 +1798,7 @@ function ArtifactReview({
                   </button>
                 </div>
               ) : (
-                <p role="status">正在读取安全预览…</p>
+                <StatusNotice>正在读取安全预览…</StatusNotice>
               )
             ) : null}
             {artifact.kind === 'plan' && !readOnly ? (

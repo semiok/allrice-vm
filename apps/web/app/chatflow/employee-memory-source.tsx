@@ -82,15 +82,15 @@ function Source(props: Props) {
         ) : source ? (
           <dl className={css.fields}>
             <div>
-              <dt>来源类型</dt>
+              <dt>来源类型：</dt>
               <dd>{copy?.type}</dd>
             </div>
             <div>
-              <dt>来源说明</dt>
+              <dt>来源说明：</dt>
               <dd>{copy?.label}</dd>
             </div>
             <div>
-              <dt>记录于</dt>
+              <dt>记录于：</dt>
               <dd>
                 <time dateTime={source.capturedAt}>
                   {captureTime(source.capturedAt)}

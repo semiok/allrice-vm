@@ -2,6 +2,7 @@
 
 import { useId, useLayoutEffect, useRef, useState } from 'react';
 import {
+  StatusNotice,
   Button,
   Dialog,
   DialogBody,
@@ -103,9 +104,9 @@ export function SessionRenameDialog({
                 onChange={(event) => setValue(event.target.value)}
               />
               {error && (
-                <p id={id + '-error'} role="alert">
+                <StatusNotice tone="danger" id={id + '-error'}>
                   {error}
-                </p>
+                </StatusNotice>
               )}
             </form>
           </DialogBody>

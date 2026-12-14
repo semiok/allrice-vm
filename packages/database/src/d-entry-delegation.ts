@@ -620,6 +620,51 @@ export async function readDEntryDelegationTeamMembers(
   return tasks;
 }
 
+/** A task's model Run uses the queue id. Aggregate after the board has applied
+ * its participant grants. Auth refresh attempts and never-dispatched calls
+ * are outside the token count. The clock starts with the first model attempt. */
+async function readDelegationTaskMetrics(
+  tx: TransactionSql,
+  host: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'>,
+  ids: string[],
+) {
+  if (!ids.length)
+    return new Map<string, { tokenUsage?: number; durationMs?: number }>();
+  const rows = await tx<
+    { id: string; tokenUsage: number | null; durationMs: number | null }[]
+  >`select q.id,
+      case when bool_and(jsonb_typeof(a.receipt#>'{usage,totalTokens}')='number' and
+            a.receipt#>>'{usage,totalTokens}' is not null)
+        then sum(case when jsonb_typeof(a.receipt#>'{usage,totalTokens}')='number'
+          then (a.receipt#>>'{usage,totalTokens}')::numeric end)::float8 end as "tokenUsage",
+      floor(greatest(0, extract(epoch from (
+        case when q.state in ('succeeded','failed','cancelled') then q.updated_at else statement_timestamp() end
+        - min(a.intent_at))) * 1000))::float8 as "durationMs"
+    from allrice_d_entry_task_queue q
+    join allrice_model_gateway_calls c on c.person_id=q.person_id and c.organization_id=q.organization_id
+      and c.binding->'execution'->>'runId'=q.id::text
+      and c.binding->>'allriceThreadRef'=q.thread_id::text
+      and c.binding#>>'{vm,vmId}'=q.vm_id::text
+    join allrice_model_gateway_attempts a on a.call_id=c.id and a.person_id=q.person_id
+      and a.kind='model' and a.receipt->>'dispatchObserved' is distinct from 'false'
+    where q.id=any(${ids}::uuid[]) and q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+      and q.vm_id=${host.vmId} and q.native_message_id is not null
+    group by q.id`;
+  return new Map(
+    rows.map(({ id, tokenUsage, durationMs }) => [
+      id,
+      {
+        ...(tokenUsage !== null &&
+          Number.isSafeInteger(tokenUsage) &&
+          tokenUsage >= 0 && { tokenUsage }),
+        ...(durationMs !== null &&
+          Number.isSafeInteger(durationMs) &&
+          durationMs >= 0 && { durationMs }),
+      },
+    ]),
+  );
+}
+
 async function lockAccountHistoryRoots(
   tx: TransactionSql,
   host: DEntryAccountHostKey,
@@ -782,13 +827,13 @@ export async function readDEntryDelegationTeam(
       if (!leadRoot) throw deny();
       const [activity] = read?.targetThreadId
         ? []
-        : await tx<{ running: boolean }[]>`
-      select exists (
-        select 1 from allrice_d_entry_task_queue
+        : await tx<{ id: string; running: boolean }[]>`
+        select id, (state in ('dispatching','running','recovering')) as running
+        from allrice_d_entry_task_queue
         where person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and native_session_id=${leadRoot.nativeSessionId}
-          and state in ('dispatching','running','recovering')
-      ) as running`;
+          and thread_id=${leadRoot.threadId}
+        order by running desc, position desc limit 1`;
       const participants = await readDEntryDelegationRoots(
         tx,
         host,
@@ -811,10 +856,15 @@ export async function readDEntryDelegationTeam(
         { targetThreadId: read?.targetThreadId },
         check,
       );
+      const metrics = await readDelegationTaskMetrics(tx, host, [
+        ...tasks.map(({ id }) => id),
+        ...(activity ? [activity.id] : []),
+      ]);
+      check();
       const board = DEntryDelegationTeamSchema.parse({
-        lead,
+        lead: activity ? { ...lead, ...metrics.get(activity.id) } : lead,
         leadRunning: activity?.running === true,
-        tasks,
+        tasks: tasks.map((task) => ({ ...task, ...metrics.get(task.id) })),
       });
       const write = read?.write;
       if (write) {

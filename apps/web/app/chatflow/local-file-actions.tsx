@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState } from 'react';
 import { SelectField } from '../../components/select-field';
 import type {
@@ -339,13 +340,13 @@ export function LocalArtifactFileDialog({
             </button>
           )}
         </div>
-        {command && <p role="status">{localFileStatus(command)}</p>}
+        {command && <StatusNotice>{localFileStatus(command)}</StatusNotice>}
         {saved &&
           command?.output?.status === 'inspected' &&
           saved.file.checksum !== artifact.object.checksum && (
             <p>当前文件与平台成果的字节不同，不视为已保存此版本。</p>
           )}
-        {error && <p role="alert">{error}</p>}
+        {error && <StatusNotice tone="danger">{error}</StatusNotice>}
       </div>
     </DshDialog>
   );

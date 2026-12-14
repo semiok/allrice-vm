@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState } from 'react';
 import {
   canonicalRuntimeBridgeJson,
@@ -177,10 +178,10 @@ export function LocalServiceCard({
       </p>
       {service && (
         <>
-          <p role="status">
+          <StatusNotice>
             {states[service.state] ?? service.state} · 截止{' '}
             {new Date(service.hardDeadlineAt).toLocaleTimeString()}
-          </p>
+          </StatusNotice>
           <small>Process：{service.processId}</small>
           {previewState.visible && (
             <section aria-label="项目预览">
@@ -262,7 +263,7 @@ export function LocalServiceCard({
             )}
         </>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
     </section>
   );
 }

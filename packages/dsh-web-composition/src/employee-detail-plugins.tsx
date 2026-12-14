@@ -15,7 +15,7 @@ import {
 } from './employee-brand-media-reads';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
-import { Button, CapabilityGrid } from '@allrice/ui/workbench';
+import { StatusNotice, Button, CapabilityGrid } from '@allrice/ui/workbench';
 import {
   IconChevronRightOutlineRegular,
   IconListPenOutlineRegular,
@@ -849,12 +849,12 @@ export function bindEmployeeDetailPlugins(
           ))}
         </CapabilityGrid>
         <div className={css.feedback}>
-          {loading && <p role="status">正在读取应用插件…</p>}
+          {loading && <StatusNotice>正在读取应用插件…</StatusNotice>}
           {failed && (
             <>
-              <p role="alert">
+              <StatusNotice tone="danger">
                 暂时无法读取{allowed.length ? '部分' : ''}应用插件。
-              </p>
+              </StatusNotice>
               <Button
                 variant="outline"
                 onClick={() => setRefresh((count) => count + 1)}
@@ -865,13 +865,15 @@ export function bindEmployeeDetailPlugins(
           )}
           {!loading && !failed && !allowed.length && (
             <>
-              <p>暂无可在此打开的应用插件。</p>
+              <StatusNotice>暂无可在此打开的应用插件。</StatusNotice>
               <Button variant="outline" onClick={openManagement}>
                 前往职业技能
               </Button>
             </>
           )}
-          {error && !canShowTeam && <p role="alert">{error}</p>}
+          {error && !canShowTeam && (
+            <StatusNotice tone="danger">{error}</StatusNotice>
+          )}
         </div>
         {canShowTeam && teamState && (
           <EmployeeDetailsSubview

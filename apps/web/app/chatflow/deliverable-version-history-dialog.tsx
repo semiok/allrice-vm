@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import type { DeliverableVersion } from '@allrice/contracts';
 
 import type { WorkspaceFile } from './chatflow-types';
@@ -35,7 +36,7 @@ export function DeliverableVersionHistoryDialog({
           <strong>{file.fileName}</strong>
           <small>每次修改都会生成不可变的新版本，旧版本可以随时下载。</small>
         </header>
-        {loading ? <p>正在加载版本历史…</p> : null}
+        {loading ? <StatusNotice>正在加载版本历史…</StatusNotice> : null}
         {versions.map((version) => (
           <article key={version.id}>
             <div>
@@ -54,7 +55,7 @@ export function DeliverableVersionHistoryDialog({
           </article>
         ))}
         {!loading && versions.length === 0 ? (
-          <p>还没有可用的历史版本。</p>
+          <StatusNotice>还没有可用的历史版本。</StatusNotice>
         ) : null}
       </div>
     </DshDialog>

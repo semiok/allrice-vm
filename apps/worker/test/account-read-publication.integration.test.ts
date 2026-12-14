@@ -400,7 +400,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           await tx`insert into allrice_d_entry_task_queue(id,position,dispatch_position,person_id,
               organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
-              source,request_id,login_session_id,input,state,native_message_id,native_cursor)
+              source,request_id,login_session_id,input,state,native_message_id,native_cursor,updated_at)
             values(${id},${position},${position},${personId},${organizationId},${workspaceId},
               ${employee.id},${thread.id},${host.vmId},${seeded.nativeSessionId},'delegation',
               ${randomUUID()},${f.context.sessionId!},${tx.json({
@@ -412,7 +412,23 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 request: {
                   content: [{ type: 'text', text: 'Delegated ' + position }],
                 },
-              })},'succeeded',${randomUUID()},1)`;
+              })},'succeeded',${randomUUID()},1,'2026-01-01T00:01:49Z')`;
+          const callId = randomUUID();
+          await tx`insert into allrice_model_gateway_calls(id,native_key,person_id,organization_id,binding,request_digest)
+              values(${callId},${callId},${personId},${organizationId},${tx.json(
+                {
+                  allriceThreadRef: thread.id,
+                  vm: { vmId: host.vmId },
+                  execution: { runId: id },
+                },
+              )},'test-digest')`;
+          await tx`insert into allrice_model_gateway_attempts(id,call_id,person_id,owner_id,kind,protocol,intent_at,receipt,closed_at)
+              values(${randomUUID()},${callId},${personId},'test','model','openai-responses','2026-01-01T00:00:00Z',
+                '{"dispatchObserved":true,"usage":{"totalTokens":40000}}','2026-01-01T00:00:09Z'),
+              (${randomUUID()},${callId},${personId},'test','model','openai-responses','2026-01-01T00:00:30Z',
+                '{"dispatchObserved":true,"usage":{"totalTokens":21800}}','2026-01-01T00:01:47Z'),
+              (${randomUUID()},${callId},${personId},'test','model','openai-responses','2026-01-01T00:00:15Z',
+                '{"dispatchObserved":false,"usage":{}}','2026-01-01T00:00:16Z')`;
           return seeded;
         });
         return {
@@ -678,8 +694,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         function read(
           fields: { id: string } | { threadId: string; statusIds?: string[] },
           org = organizationId,
+          metrics = true,
         ) {
-          return fetch(web + path, {
+          return fetch(web + path + (metrics ? '?metrics=1' : ''), {
             method: 'POST',
             headers: {
               origin: web,
@@ -811,7 +828,22 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           statements.length = 0;
           const team = await read({ threadId: root.threadId });
           expect(team.status).toBe(200);
-          expect((await team.json()).tasks).toHaveLength(count);
+          const board = await team.json();
+          expect(board.tasks).toHaveLength(count);
+          expect(board.tasks).toEqual(
+            [...ids].reverse().map((id) =>
+              expect.objectContaining({
+                id,
+                tokenUsage: 61_800,
+                durationMs: 109_000,
+              }),
+            ),
+          );
+          expect(
+            statements.filter(({ query }) =>
+              query.includes("a.receipt#>'{usage,totalTokens}'"),
+            ),
+          ).toHaveLength(1);
           const teamCost = cost();
           firstTeamBudget ??= teamCost;
           expect(teamCost.sql).toBeLessThanOrEqual(firstTeamBudget.sql + 1);
@@ -834,6 +866,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
         expect(workerWrites).toBe(9);
         expect(webWrites).toBe(9);
+        const original = await read(
+          { threadId: root.threadId },
+          organizationId,
+          false,
+        );
+        expect(original.status).toBe(200);
+        const legacyBoard = await original.json();
+        expect(legacyBoard.tasks[0]).toMatchObject({ id: cards.at(-1)?.id });
+        expect(legacyBoard.tasks[0]).not.toHaveProperty('tokenUsage');
+        expect(legacyBoard.tasks[0]).not.toHaveProperty('durationMs');
+        expect(workerWrites).toBe(10);
+        expect(webWrites).toBe(10);
         expect((await read({ id: cards[0]!.id.toUpperCase() })).status).toBe(
           200,
         );

@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './sidebar-settings.module.css';
@@ -170,8 +171,8 @@ export function BrowserLoginSettings({
           )}
         </>
       )}
-      {message && <p role="status">{message}</p>}
-      {error && <p role="alert">{error}</p>}
+      {message && <StatusNotice>{message}</StatusNotice>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
     </div>
   );
 }

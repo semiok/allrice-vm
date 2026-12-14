@@ -30,10 +30,15 @@ import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import { DelegationTeamPopover } from './employee-delegation-popover';
+import { durationText } from '../../../apps/web/lib/chatflow/cloud-operation-presenter';
 import css from './employee-delegation-team.module.css';
 
 const header = 'conversation.session.header.actions';
 const panelGap = 5;
+const compactTokens = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
 const status: Record<DEntryTaskQueueState, [string, StateDotState]> = {
   queued: ['待处理', 'idle'],
   reserved: ['准备中', 'ongoing'],
@@ -140,6 +145,19 @@ function MemberCard({
           </span>
           <small>{label}</small>
         </span>
+        {(member.tokenUsage !== undefined ||
+          member.durationMs !== undefined) && (
+          <small className={css.memberMetrics}>
+            {member.tokenUsage !== undefined && (
+              <span>{compactTokens.format(member.tokenUsage)} tok</span>
+            )}
+            {member.durationMs !== undefined && (
+              <span className={css.memberDuration}>
+                {durationText(member.durationMs)}
+              </span>
+            )}
+          </small>
+        )}
       </Button>
     </Tooltip>
   );
