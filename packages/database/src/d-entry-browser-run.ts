@@ -13,6 +13,7 @@ import {
   staticBrowserDocumentUrl,
   runtimePolicyActionDecision,
   browserOriginAllowed,
+  sidebarBrowserEnabled,
   RuntimeActionBindingSchema,
   RuntimeOperationSnapshotSchema,
   runtimeContractEqual,
@@ -32,7 +33,10 @@ import {
   browserControlEnabled,
 } from './browser-control-authority.ts';
 import { browserGrantOriginDenial } from './browser-control-origin.ts';
-import { createBrowserOperationLedger } from './browser-control.ts';
+import {
+  advanceDEntryBrowserFence,
+  createBrowserOperationLedger,
+} from './browser-control.ts';
 import { cloudStableId } from './cloud-execution.ts';
 import { getDatabase } from './core/client.ts';
 import {
@@ -48,6 +52,12 @@ import {
   type DEntryDataAction,
 } from './d-entry-data-action.ts';
 import { assertDEntryOperationLease } from './d-entry-operation-lease.ts';
+import {
+  hasBrowserAccountSlot,
+  tryBrowserAccountLock,
+} from './browser-capacity.ts';
+import { stageDEntryTaskWake } from './d-entry-task-queue/wakeups.ts';
+import { saveSidebarBrowserLogin } from './sidebar-browser-login.ts';
 import { prepareTenantCloudGrants } from './employees/development-cloud-grants.ts';
 import { ensureRuntimeOperationRoot } from './runtime-ledger/root-service.ts';
 import { readArtifact } from './artifact-review.ts';
@@ -227,6 +237,7 @@ export async function checkDEntryBrowserRun(
   tx: TransactionSql,
   ctx: RuntimePolicyPrincipal,
   binding: RuntimeActionBinding,
+  reserving = false,
 ) {
   if (
     !browserControlEnabled() ||
@@ -239,6 +250,11 @@ export async function checkDEntryBrowserRun(
       and binding=${tx.json(binding)} for share`;
   if (!saved) throw denied();
   const command = BrowserCommandSchema.parse(saved.payload);
+  const queuedDeadline = tx`least(w.expires_at,
+    case when ${sidebarBrowserEnabled()} and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
+      then coalesce(task.started_at,clock_timestamp())+t.timeout_seconds*interval '1 second'
+      else task.created_at+t.timeout_seconds*interval '1 second'
+    end)`;
   const [row] = await tx<
     {
       a5_call_id: string;
@@ -259,7 +275,7 @@ export async function checkDEntryBrowserRun(
   >`
     select w.a5_call_id,w.worker_id,t.id as target_id,w.grant_id,w.grant_version,
       w.profile_id,w.profile,w.execution_context,w.expires_at,w.observation,w.state,w.acknowledged_fence,
-      least(w.expires_at,task.created_at+t.timeout_seconds*interval '1 second') as deadline,
+      ${queuedDeadline} as deadline,
       task.id as task_id
     from allrice_browser_workspaces w
     join allrice_managed_browser_tasks task on task.id=w.task_id and task.run_id=w.run_id
@@ -276,14 +292,19 @@ export async function checkDEntryBrowserRun(
       and (t.metadata->>'healthManaged' is distinct from 'true'
         or t.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp())
     where w.id=${command.workspaceId} and w.profile_id=${command.profileId}
-      and w.control_fence=${command.fence} and w.desired_control='agent'
-      and w.job_id is null and w.transport='cloud' and w.state in ('starting','agent')
+      and w.job_id is null and w.transport='cloud'
+      and (
+        (w.control_fence=${command.fence} and w.desired_control='agent' and w.state in ('starting','agent'))
+        or (${sidebarBrowserEnabled()} and w.a5_call_id=${binding.policy.snapshotId}
+          and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
+          and w.state in ('agent','takeover_pending','human','resume_pending','paused'))
+      )
       and w.organization_id=${ctx.organizationId} and w.workspace_id=${ctx.workspaceId}
       and w.owner_id=${ctx.actor.id} and w.run_id=${binding.task.runId}
       and w.session_id=${binding.task.chatSessionId} and w.a5_call_id is not null
       and task.status in ('queued','running') and task.cancel_requested_at is null
-      and least(w.expires_at,task.created_at+t.timeout_seconds*interval '1 second')>clock_timestamp()
-    for share of w,task,g,t`;
+      and ${queuedDeadline}>clock_timestamp()
+    for share of w,task,g ${reserving ? tx`` : tx`for share of t`}`;
   if (!row) throw denied();
   const recorded = source.parse(row.execution_context);
   const profile = BrowserProfileSchema.parse(row.profile);
@@ -653,6 +674,10 @@ export async function createDEntryBrowserRun(
       },
       tx,
     );
+    // The task insert already acquired the target FK lock. Never wait for an
+    // account holder while this transaction still owns its upstream locks.
+    if (sidebarBrowserEnabled() && !(await tryBrowserAccountLock(tx, personId)))
+      throw Object.assign(Error('BROWSER_QUEUE_RETRY'), { code: '55P03' });
     signal.throwIfAborted();
     return {
       snapshot,
@@ -671,6 +696,94 @@ export async function createDEntryBrowserRun(
 }
 
 type Created = Awaited<ReturnType<typeof createDEntryBrowserRun>>;
+
+export function requestDEntrySidebarControl(
+  op: Created,
+  leaseToken: string,
+  request: {
+    effect: 'takeover' | 'return' | 'close' | 'login';
+    fence: number;
+    requestId: string;
+  },
+  db: Database = getDatabase(),
+) {
+  return db.begin(async (tx) => {
+    await checkDEntrySidebarLease(tx, op, leaseToken);
+    return advanceDEntryBrowserFence(
+      tx,
+      op.workspaceId,
+      request.fence,
+      request.requestId,
+      request.effect,
+    );
+  });
+}
+
+async function checkDEntrySidebarLease(
+  tx: TransactionSql,
+  op: Created,
+  leaseToken: string,
+) {
+  if (
+    !sidebarBrowserEnabled() ||
+    op.intent.kind !== 'd-entry-a5-browser-workspace'
+  )
+    throw denied();
+  const { binding } = op.snapshot;
+  await assertDEntryOperationLease(tx, { binding, leaseToken });
+  await createRuntimePolicyAdmission(op.ledger.policyOptions)({
+    transaction: tx,
+    binding,
+    phase: 'replay',
+    now: new Date(),
+  });
+}
+
+export function acknowledgeDEntrySidebarControl(
+  op: Created,
+  leaseToken: string,
+  fence: number,
+  observation: BrowserObservation | null,
+  db: Database = getDatabase(),
+  save?: { origin: string; cookies: unknown },
+) {
+  return db.begin(async (tx) => {
+    await checkDEntrySidebarLease(tx, op, leaseToken);
+    const parsed = observation && BrowserObservationSchema.parse(observation);
+    if (
+      parsed &&
+      (parsed.screenshotObjectId !== null ||
+        !browserObservationCurrent(parsed, {
+          profileId: op.snapshot.binding.execution.workCopy.id,
+          fence,
+          now: Date.now(),
+        }))
+    )
+      throw denied();
+    const [changed] = await tx`update allrice_browser_workspaces
+      set state=desired_control,acknowledged_fence=control_fence,observation=${parsed ? tx.json(parsed) : null},
+        last_heartbeat_at=clock_timestamp()
+      where id=${op.workspaceId} and worker_id=${op.workerId} and control_fence=${fence} and
+        state=${parsed ? 'resume_pending' : 'takeover_pending'} and
+        desired_control=${parsed ? 'agent' : 'human'} returning id`;
+    if (!changed) throw denied();
+    if (parsed && save && op.profile.allowHumanCredentials) {
+      // Optional persistence must leave the acknowledged return intact if the
+      // site's cookies are ineligible or login-state storage is unavailable.
+      await tx
+        .savepoint((storage) =>
+          saveSidebarBrowserLogin(
+            storage,
+            op.claim.session,
+            save.origin,
+            save.cookies,
+          ),
+        )
+        .catch(() => undefined);
+    }
+    return parsed;
+  });
+}
 
 export async function listDEntryBrowserProfiles(
   input: DEntryDataAction,
@@ -789,7 +902,8 @@ export async function createDEntryBrowserAction(
           attemptId: cloudStableId(key + ':attempt'),
           attemptNumber: 1,
           generation: input.claim.leaseEpoch,
-          fence: command.fence,
+          // Each ledger operation starts at 1; the command binds browser control.
+          fence: 1,
         },
         requestedBy: ctx.actor,
         execution: opening.execution,
@@ -859,6 +973,83 @@ export async function createDEntryBrowserAction(
         claim: input.claim,
         workerId: input.workerId,
         command,
+        observation,
+      };
+    },
+    true,
+  );
+}
+
+/** A read using the old fence can discover a verified handoff. The old
+ * fence never authorizes a click, navigation, or new physical observation. */
+export async function readDEntryBrowserHandoff(
+  input: Parameters<typeof createDEntryBrowserRun>[0],
+  db: Database = getDatabase(),
+) {
+  if (!sidebarBrowserEnabled()) return null;
+  const args = workspaceAct.parse(input.arguments);
+  if (args.action.type !== 'observe') return null;
+  const { organizationId, workspaceId, personId, threadId } =
+    input.claim.session;
+  const tx = input.transaction;
+  const [changed] = await tx`select id from allrice_browser_workspaces
+    where id=${args.workspaceId} and organization_id=${organizationId} and workspace_id=${workspaceId}
+      and owner_id=${personId} and session_id=${threadId} and run_id=${input.runId}
+      and profile_id=${args.profileId} and control_fence>${args.fence} and state='agent'`;
+  if (!changed) return null;
+  await tx`select root_run_id from allrice_runtime_roots where root_run_id=${input.runId}
+    and organization_id=${organizationId} and workspace_id=${workspaceId} for update nowait`;
+  return withDEntryDataAction(
+    tx,
+    input,
+    'browser.workspace',
+    async () => {
+      const [row] = await tx<
+        { binding: unknown; observation: unknown; control_fence: number }[]
+      >`
+      select i.binding,w.observation,w.control_fence from allrice_browser_workspaces w
+      join allrice_browser_operation_inputs i on i.operation_id=(w.execution_context->>'operationId')::uuid
+        and i.browser_workspace_id=w.id
+      join allrice_run_events e on e.id=w.a5_call_id and e.run_id=w.run_id
+        and e.payload->'session'=${tx.json(input.claim.session)}
+        and e.payload->>'loginSessionId'=${input.claim.loginSessionId}
+      join allrice_runtime_operations o on o.id=i.operation_id and o.run_id=w.run_id
+        and o.snapshot->>'status'='running' and o.snapshot->>'cancelRequestId' is null
+        and o.lease_expires_at>clock_timestamp()
+      where w.id=${args.workspaceId} and w.profile_id=${args.profileId}
+        and w.organization_id=${organizationId} and w.workspace_id=${workspaceId}
+        and w.owner_id=${personId} and w.session_id=${threadId} and w.run_id=${input.runId}
+        and w.worker_id=${input.workerId} and w.expires_at>clock_timestamp()
+        and w.control_fence>${args.fence} and w.control_fence=w.acknowledged_fence
+        and w.state='agent' and w.desired_control='agent' and w.observation is not null
+      for share of w,i`;
+      if (!row) throw denied();
+      const binding = RuntimeActionBindingSchema.parse(row.binding);
+      const ctx = {
+        organizationId,
+        workspaceId,
+        actor: { type: 'user' as const, id: personId },
+        requestId: input.requestId,
+      };
+      const ledger = createBrowserOperationLedger(ctx, db);
+      await createRuntimePolicyAdmission(ledger.policyOptions)({
+        transaction: tx,
+        binding,
+        phase: 'replay',
+        now: new Date(),
+      });
+      const observation = BrowserObservationSchema.parse(row.observation);
+      if (
+        observation.screenshotObjectId !== null ||
+        observation.fence !== row.control_fence
+      )
+        throw denied();
+      return {
+        workspaceId: args.workspaceId,
+        profileId: args.profileId,
+        fence: row.control_fence,
+        executionLocation: 'cloud' as const,
+        trusted: false as const,
         observation,
       };
     },
@@ -1099,12 +1290,12 @@ export function reserveDEntryBrowserRun(
   const { scope } = binding.task;
   return db.begin(async (tx) => {
     await assertDEntryOperationLease(tx, { binding, leaseToken });
+    const current = await checkDEntryBrowserRun(tx, op.ctx, binding, true);
     const [target] = await tx<{ concurrency_limit: number }[]>`
       select concurrency_limit from allrice_execution_targets
       where id=${binding.execution.targetId} and organization_id=${scope.organizationId}
-        and workspace_id=${scope.workspaceId} and state='online' for update`;
+        and workspace_id=${scope.workspaceId} and state='online' for no key update nowait`;
     if (!target) throw denied();
-    const current = await checkDEntryBrowserRun(tx, op.ctx, binding);
     if (
       current.taskId !== op.taskId ||
       !('intent' in current) ||
@@ -1116,6 +1307,16 @@ export function reserveDEntryBrowserRun(
       where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
         and target_id=${binding.execution.targetId} and status='running'`;
     if ((load?.active ?? 0) >= target.concurrency_limit) return null;
+    if (
+      sidebarBrowserEnabled() &&
+      !(await hasBrowserAccountSlot(
+        tx,
+        op.claim.session.personId,
+        op.taskId,
+        op.claim.session.employeeInstanceId,
+      ))
+    )
+      return null;
     const [reserved] = await tx`
       update allrice_managed_browser_tasks set status='running',started_at=clock_timestamp()
       where id=${current.taskId} and run_id=${binding.task.runId}
@@ -1235,6 +1436,11 @@ export function finishDEntryBrowserRun(
         set status=${outcome},completed_at=clock_timestamp()
         where id=${op.taskId} and a5_call_id=${binding.policy.snapshotId}
           and status in ('queued','running')`;
+    if (stopped && sidebarBrowserEnabled())
+      await stageDEntryTaskWake(tx, {
+        personId: op.claim.session.personId,
+        kind: 'settled',
+      });
     if (op.intent.kind === 'd-entry-a5-static-browser') {
       const failed = stopped && !verified;
       const failure = failed
@@ -1319,5 +1525,56 @@ export function finishDEntryBrowserRun(
       }
     }
     return recorded;
+  });
+}
+
+/** A same-node physical stop proof only releases the original expired lease.
+ * The native tool result remains unknown when no original receipt survived. */
+export function recordRecoveredDEntryBrowserStop(
+  proof: {
+    workspaceId: string;
+    workerId: string;
+    operationId: string;
+    organizationId: string;
+    tenantWorkspaceId: string;
+    rootRunId: string;
+    leaseDigest: string;
+  },
+  db: Database = getDatabase(),
+) {
+  return db.begin(async (tx) => {
+    await tx`set local lock_timeout='250ms'`;
+    const [root] = await tx`select root_run_id from allrice_runtime_roots
+      where root_run_id=${proof.rootRunId} and organization_id=${proof.organizationId}
+        and workspace_id=${proof.tenantWorkspaceId} for update`;
+    if (!root) return false;
+    const [attempt] = await tx<{ live: boolean }[]>`select
+      coalesce(o.lease_expires_at>clock_timestamp() and o.snapshot->>'status' in ('dispatched','running','cancel_requested'),false) live
+      from allrice_runtime_operations o where o.id=${proof.operationId} and o.root_run_id=${proof.rootRunId}
+        and o.organization_id=${proof.organizationId} and o.workspace_id=${proof.tenantWorkspaceId}
+        and o.lease_token_hash=${proof.leaseDigest} for update`;
+    if (!attempt || attempt.live) return false;
+    const [workspace] = await tx<
+      { stopped_at: Date | null; task_id: string; owner_id: string }[]
+    >`
+      select w.stopped_at,w.task_id,w.owner_id from allrice_browser_workspaces w
+      join allrice_browser_operation_inputs i on i.browser_workspace_id=w.id and i.operation_id=${proof.operationId}
+      where w.id=${proof.workspaceId} and w.worker_id=${proof.workerId} and w.organization_id=${proof.organizationId}
+        and w.workspace_id=${proof.tenantWorkspaceId} and w.run_id=${proof.rootRunId}
+        and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
+        and w.execution_context->>'operationId'=${proof.operationId}
+        and encode(sha256(convert_to(i.lease_token,'UTF8')),'hex')=${proof.leaseDigest}
+      for update of w`;
+    if (!workspace) return false;
+    if (workspace.stopped_at) return true;
+    await tx`update allrice_browser_workspaces set state='closed',desired_control='closed',
+      observation=null,control_fence=control_fence+1,stopped_at=clock_timestamp() where id=${proof.workspaceId}`;
+    await tx`update allrice_managed_browser_tasks set status='canceled',completed_at=clock_timestamp()
+      where id=${workspace.task_id} and status in ('queued','running')`;
+    await stageDEntryTaskWake(tx, {
+      personId: workspace.owner_id,
+      kind: 'settled',
+    });
+    return true;
   });
 }

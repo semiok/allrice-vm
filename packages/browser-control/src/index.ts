@@ -3,6 +3,7 @@ export { verifyStaticBrowser } from './static-verification.ts';
 import type {
   Browser,
   BrowserContext,
+  CDPSession,
   ElementHandle,
   Request,
 } from 'playwright-core';
@@ -18,6 +19,7 @@ import {
   type BrowserAction,
   type BrowserObservation,
   type BrowserProfile,
+  type SidebarBrowserInput,
 } from '@allrice/contracts';
 const hash = (value: string | Buffer) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
@@ -55,6 +57,10 @@ export type BrowserDriverOptions = {
   /** Trusted, authenticated immutable artifact adapter. This context has no
    * network, cookies, uploads/downloads, live service or user filesystem. */
   staticDocument?: StaticBrowserDocument;
+  /** Trusted live owner. Returns only while the exact human fence is current. */
+  assertHuman?: () => Promise<void>;
+  assertModelObservation?: (fence: number) => void;
+  onAgentPoint?: (point: { x: number; y: number }) => void;
   /** P23 trusted process adapter only. Reserved origins NEVER fall back to
    * normal network/DNS, and this hook runs after the same current-authority
    * and exact write-request approval gates as ordinary browser traffic. */
@@ -83,13 +89,37 @@ export type BrowserDriver = {
   close: () => Promise<void>;
 };
 
+export type BrowserScreencastFrame = {
+  data: Buffer;
+  timestamp: number;
+  viewportWidth: number;
+  viewportHeight: number;
+};
+
+export type LiveBrowserDriver = BrowserDriver & {
+  observeText: (fence: number) => Promise<BrowserObservation>;
+  startScreencast: (
+    onFrame: (frame: BrowserScreencastFrame) => void,
+  ) => Promise<void>;
+  stopScreencast: () => Promise<void>;
+  needsLogin: () => Promise<boolean>;
+  input: (event: SidebarBrowserInput) => Promise<void>;
+  clearInput: () => Promise<void>;
+  prepareForReturn: () => Promise<void>;
+  address: () => string;
+  siteOrigin: () => string | null;
+  loginCookies: (
+    origin: string,
+  ) => Promise<Awaited<ReturnType<BrowserContext['cookies']>>>;
+};
+
 /** Pure renderer: no DB, no browser attachment, no network-policy defaults. */
 export async function createControlledBrowserRenderer(
   context: BrowserContext,
   browser: Browser,
   options: BrowserDriverOptions,
   closeProxy: () => Promise<void>,
-): Promise<BrowserDriver> {
+): Promise<LiveBrowserDriver> {
   const staticDocument = options.staticDocument
     ? StaticBrowserDocumentSchema.parse(options.staticDocument)
     : null;
@@ -117,12 +147,60 @@ export async function createControlledBrowserRenderer(
     revision = 0,
     requestCount = 0,
     observedDomDigest = '';
+  let closing: Promise<void> | undefined;
+  let stream: symbol | undefined;
+  let streamTransition = Promise.resolve();
+  let cdp: CDPSession | undefined;
+  let imeActive = false;
+  let loginSubmission: { url: string; expires: number } | undefined;
+  let submissionRequest: Request | undefined;
   const transientRedactions: string[] = [];
-  const redact = (s: string) =>
-    transientRedactions.reduce(
-      (text, secret) => text.replaceAll(secret, '[private input]'),
-      s,
-    );
+  let privateDraft = '';
+  let privateDraftLongest = '';
+  let privateInputOverflow = false;
+  let privateInputPattern: RegExp | undefined;
+  const redact = (value: string) =>
+    privateInputPattern
+      ? value.replace(privateInputPattern, '[private input]')
+      : value;
+  function siteOrigin() {
+    const url = new URL(page.url());
+    return url.protocol === 'https:' ? url.origin : null;
+  }
+  function address() {
+    const url = safeUrl(page.url());
+    if (!options.assertHuman) return redact(url);
+    if (
+      (!privateDraftLongest &&
+        !transientRedactions.length &&
+        !privateInputOverflow) ||
+      url === 'about:blank'
+    )
+      return url;
+    // A private submission may put encoded credentials in its path. Retain
+    // the site identity for login consent and omit the path after private input.
+    return new URL(url).origin;
+  }
+  function recordPrivateValues(values: string[]) {
+    for (const value of values) {
+      if (!value || transientRedactions.includes(value)) continue;
+      if (value.length > 4096 || transientRedactions.length >= 128) {
+        privateInputOverflow = true;
+        break;
+      }
+      transientRedactions.push(value);
+      privateInputPattern = undefined;
+    }
+    if (!privateInputPattern && transientRedactions.length) {
+      transientRedactions.sort((left, right) => right.length - left.length);
+      privateInputPattern = new RegExp(
+        transientRedactions
+          .map((value) => value.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&'))
+          .join('|'),
+        'g',
+      );
+    }
+  }
   const elements = new Map<string, ElementHandle<HTMLElement | SVGElement>>();
   let currentObservation: BrowserObservation | null = null;
   const networkSettlers = new WeakMap<
@@ -131,11 +209,13 @@ export async function createControlledBrowserRenderer(
   >();
   const completedRequests = new WeakSet<Request>();
   context.on('requestfinished', (request) => {
+    if (submissionRequest === request) submissionRequest = undefined;
     completedRequests.add(request);
     void networkSettlers.get(request)?.(true);
     networkSettlers.delete(request);
   });
   context.on('requestfailed', (request) => {
+    if (submissionRequest === request) submissionRequest = undefined;
     completedRequests.add(request);
     void networkSettlers.get(request)?.(false);
     networkSettlers.delete(request);
@@ -201,6 +281,25 @@ export async function createControlledBrowserRenderer(
           authorized.has(request)
         )
           throw Error();
+        if (
+          options.assertHuman &&
+          options.profile.allowHumanCredentials &&
+          loginSubmission &&
+          loginSubmission.url === request.url() &&
+          loginSubmission.expires > Date.now() &&
+          request.method() === 'POST' &&
+          (request.postDataBuffer()?.byteLength ?? 0) <= 65536 &&
+          request.frame() === page.mainFrame()
+        ) {
+          // Only the exact HTTPS destination selected by the user's form
+          // submission is eligible. No credential body enters this adapter.
+          loginSubmission = undefined;
+          submissionRequest = request;
+          await options.assertHuman();
+          if (closed || completedRequests.has(request)) throw Error();
+          await route.fallback();
+          return;
+        }
         const declared = request.headers()['content-length'];
         if (
           declared !== undefined &&
@@ -264,7 +363,7 @@ export async function createControlledBrowserRenderer(
     }
   });
   async function pageSummary() {
-    return page.evaluate(() => {
+    return page.evaluate((padding) => {
       const body = document.body;
       let text = '';
       if (body) {
@@ -274,7 +373,7 @@ export async function createControlledBrowserRenderer(
         while (
           (node = walker.nextNode()) &&
           visited++ < 10000 &&
-          text.length < 12000
+          text.length < 12000 + padding
         ) {
           if (
             node.parentElement?.closest(
@@ -282,98 +381,107 @@ export async function createControlledBrowserRenderer(
             )
           )
             continue;
-          text += (node.nodeValue ?? '').slice(0, 12000 - text.length);
+          text += (node.nodeValue ?? '').slice(
+            0,
+            12000 + padding - text.length,
+          );
         }
       }
-      return { title: document.title.slice(0, 200), text };
-    });
+      return { title: document.title.slice(0, 200 + padding), text };
+    }, transientRedactions[0]?.length ?? 0);
   }
   async function describe(
     handle: ElementHandle<HTMLElement | SVGElement>,
     id: string,
   ) {
-    const description = await handle.evaluate((el, id) => {
-      const tag = el.tagName.toLowerCase() as
-        'a' | 'button' | 'input' | 'textarea' | 'select';
-      const inputType = (el.getAttribute('type') ?? '')
-        .toLowerCase()
-        .slice(0, 40);
-      const hint = [
-        el.getAttribute('name'),
-        el.getAttribute('autocomplete'),
-        el.getAttribute('aria-label'),
-      ].join(' ');
-      const sensitive =
-        inputType === 'password' ||
-        /password|passwd|secret|token|otp|one.time|verification|credential/i.test(
-          hint,
-        );
-      // Use the document's accessible control names, including ordinary HTML
-      // labels. Do not make models rewrite correct forms with extra aria-labels.
-      // A label/reference can contain private descendants or input initial text.
-      // Apply the page summary's exclusions before exposing it as a control name.
-      const safeText = (element: Element | null) => {
-        if (!element) return '';
-        const walker = element.ownerDocument.createTreeWalker(
-          element,
-          NodeFilter.SHOW_TEXT,
-        );
-        let text = '',
-          visited = 0,
-          node: Node | null;
-        while (
-          (node = walker.nextNode()) &&
-          visited++ < 10000 &&
-          text.length < 200
-        ) {
-          if (
-            node.parentElement?.closest(
-              'script,style,textarea,input,[hidden],[aria-hidden="true"],[data-private]',
+    const description = await handle.evaluate(
+      (el, { id, padding }) => {
+        const tag = el.tagName.toLowerCase() as
+          'a' | 'button' | 'input' | 'textarea' | 'select';
+        const inputType = (el.getAttribute('type') ?? '')
+          .toLowerCase()
+          .slice(0, 40);
+        const hint = [
+          el.getAttribute('name'),
+          el.getAttribute('autocomplete'),
+          el.getAttribute('aria-label'),
+        ].join(' ');
+        const sensitive =
+          inputType === 'password' ||
+          /password|passwd|secret|token|otp|one.time|verification|credential/i.test(
+            hint,
+          );
+        // Use the document's accessible control names, including ordinary HTML
+        // labels. Do not make models rewrite correct forms with extra aria-labels.
+        // A label/reference can contain private descendants or input initial text.
+        // Apply the page summary's exclusions before exposing it as a control name.
+        const safeText = (element: Element | null) => {
+          if (!element) return '';
+          const walker = element.ownerDocument.createTreeWalker(
+            element,
+            NodeFilter.SHOW_TEXT,
+          );
+          let text = '',
+            visited = 0,
+            node: Node | null;
+          while (
+            (node = walker.nextNode()) &&
+            visited++ < 10000 &&
+            text.length < 200 + padding
+          ) {
+            if (
+              node.parentElement?.closest(
+                'script,style,textarea,input,[hidden],[aria-hidden="true"],[data-private]',
+              )
             )
-          )
-            continue;
-          let visible = true;
-          for (let p = node.parentElement; p; p = p.parentElement) {
-            const style = getComputedStyle(p);
-            if (style.display === 'none' || style.visibility === 'hidden') {
-              visible = false;
-              break;
+              continue;
+            let visible = true;
+            for (let p = node.parentElement; p; p = p.parentElement) {
+              const style = getComputedStyle(p);
+              if (style.display === 'none' || style.visibility === 'hidden') {
+                visible = false;
+                break;
+              }
             }
+            if (visible)
+              text += (node.nodeValue ?? '').slice(
+                0,
+                200 + padding - text.length,
+              );
           }
-          if (visible)
-            text += (node.nodeValue ?? '').slice(0, 200 - text.length);
-        }
-        return text.trim();
-      };
-      const labelledBy = (el.getAttribute('aria-labelledby') ?? '')
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((id) => safeText(el.ownerDocument.getElementById(id)))
-        .filter(Boolean)
-        .join(' ');
-      const labels =
-        'labels' in el
-          ? Array.from((el as HTMLInputElement).labels ?? [])
-              .map((label) => safeText(label))
-              .filter(Boolean)
-              .join(' ')
-          : '';
-      return {
-        id,
-        tag,
-        inputType,
-        sensitive,
-        label: (
-          labelledBy ||
-          el.getAttribute('aria-label') ||
-          labels ||
-          el.getAttribute('placeholder') ||
-          (tag === 'input' ? '' : safeText(el)) ||
-          tag
-        ).slice(0, 200),
-      };
-    }, id);
-    return { ...description, label: redact(description.label) };
+          return text.trim();
+        };
+        const labelledBy = (el.getAttribute('aria-labelledby') ?? '')
+          .split(/\s+/)
+          .filter(Boolean)
+          .map((id) => safeText(el.ownerDocument.getElementById(id)))
+          .filter(Boolean)
+          .join(' ');
+        const labels =
+          'labels' in el
+            ? Array.from((el as HTMLInputElement).labels ?? [])
+                .map((label) => safeText(label))
+                .filter(Boolean)
+                .join(' ')
+            : '';
+        return {
+          id,
+          tag,
+          inputType,
+          sensitive,
+          label: (
+            labelledBy ||
+            el.getAttribute('aria-label') ||
+            labels ||
+            el.getAttribute('placeholder') ||
+            (tag === 'input' ? '' : safeText(el)) ||
+            tag
+          ).slice(0, 200 + padding),
+        };
+      },
+      { id, padding: transientRedactions[0]?.length ?? 0 },
+    );
+    return { ...description, label: redact(description.label).slice(0, 200) };
   }
   async function domDigest() {
     // Values/URLs are hashed only in the owned process, never in page observations.
@@ -397,7 +505,7 @@ export async function createControlledBrowserRenderer(
     );
     return hash(JSON.stringify(state));
   }
-  async function observeOnce(fence: number) {
+  async function observeOnce<T>(fence: number, capture: () => Promise<T>) {
     await options.assertCurrent();
     const beforeUrl = page.url(),
       beforeDom = await domDigest();
@@ -424,10 +532,10 @@ export async function createControlledBrowserRenderer(
     }
     const rawSummary = await pageSummary(),
       summary = {
-        title: redact(rawSummary.title),
-        text: redact(rawSummary.text),
+        title: redact(rawSummary.title).slice(0, 200),
+        text: redact(rawSummary.text).slice(0, 12000),
       },
-      url = safeUrl(page.url());
+      url = address().slice(0, 2048);
     observedDomDigest = await domDigest();
     const capturedAt = new Date(),
       expiresAt = new Date(capturedAt.getTime() + browserObservationLifetimeMs);
@@ -447,6 +555,16 @@ export async function createControlledBrowserRenderer(
       elements: descriptions,
       screenshotObjectId: null,
     });
+    const snapshot = await capture();
+    if (page.url() !== beforeUrl || (await domDigest()) !== beforeDom)
+      throw Error('BROWSER_OBSERVATION_CHANGED');
+    for (const handle of elements.values())
+      if (!(await handle.evaluate((el) => el.isConnected)))
+        throw Error('BROWSER_OBSERVATION_CHANGED');
+    currentObservation = observation;
+    return { observation, snapshot };
+  }
+  async function captureScreenshot() {
     const screenshot = await page.screenshot({
       type: 'png',
       fullPage: false,
@@ -462,18 +580,15 @@ export async function createControlledBrowserRenderer(
     });
     if (screenshot.length > 5000000)
       throw Error('BROWSER_SCREENSHOT_TOO_LARGE');
-    if (page.url() !== beforeUrl || (await domDigest()) !== beforeDom)
-      throw Error('BROWSER_OBSERVATION_CHANGED');
-    for (const handle of elements.values())
-      if (!(await handle.evaluate((el) => el.isConnected)))
-        throw Error('BROWSER_OBSERVATION_CHANGED');
-    currentObservation = observation;
-    return { observation, screenshot };
+    return screenshot;
   }
-  async function observe(fence: number) {
+  async function captureObservation<T>(
+    fence: number,
+    capture: () => Promise<T>,
+  ) {
     for (let retry = 0; retry < 3; retry++) {
       try {
-        return await observeOnce(fence);
+        return await observeOnce(fence, capture);
       } catch (error) {
         const navigationChanged =
           error instanceof Error &&
@@ -513,8 +628,8 @@ export async function createControlledBrowserRenderer(
       throw Error('BROWSER_PAGE_CHANGED');
     const rawSummary = await pageSummary(),
       summary = {
-        title: redact(rawSummary.title),
-        text: redact(rawSummary.text),
+        title: redact(rawSummary.title).slice(0, 200),
+        text: redact(rawSummary.text).slice(0, 12000),
       };
     const descriptions = [];
     for (const [id, handle] of elements) {
@@ -525,7 +640,7 @@ export async function createControlledBrowserRenderer(
     if (
       hash(
         JSON.stringify({
-          url: safeUrl(page.url()),
+          url: address().slice(0, 2048),
           ...summary,
           elements: descriptions,
         }),
@@ -564,7 +679,7 @@ export async function createControlledBrowserRenderer(
         throw Error('BROWSER_SENSITIVE_INPUT_DENIED');
       if (transientRedactions.length >= 10) throw Error('BROWSER_INPUT_LIMIT');
       const value = input.toString('utf8');
-      transientRedactions.push(value);
+      recordPrivateValues([value]);
       try {
         await h.fill(value);
       } finally {
@@ -627,6 +742,17 @@ export async function createControlledBrowserRenderer(
       }
     }
     if (expected.inputType === 'file') throw Error('BROWSER_UPLOAD_REQUIRED');
+    if (options.onAgentPoint) {
+      const viewport = page.viewportSize();
+      const rect = await h.boundingBox();
+      if (viewport && rect) {
+        options.onAgentPoint({
+          x: (rect.x + rect.width / 2) / viewport.width,
+          y: (rect.y + rect.height / 2) / viewport.height,
+        });
+      }
+    }
+    await options.assertCurrent();
     // Retain the browser's causal navigation barrier. Returning after only the
     // mouse event can precede its intercepted form POST and incorrectly hand
     // control back to observation. Approval may outlive the normal 5s element
@@ -634,21 +760,320 @@ export async function createControlledBrowserRenderer(
     await h.click({ noWaitAfter: false, timeout: 120000 });
     return {};
   }
+  const secretFields =
+    'input[type="password"],input[autocomplete="one-time-code"]';
+  async function needsLogin() {
+    return page.evaluate(
+      (selector) =>
+        Array.from(
+          document.querySelectorAll(
+            `${selector},img[alt*="扫码"],img[alt*="QR code" i],[role="img"][aria-label*="扫码"]`,
+          ),
+        ).some(
+          (el) =>
+            el.getClientRects().length > 0 &&
+            getComputedStyle(el).visibility === 'visible',
+        ),
+      secretFields,
+    );
+  }
+  async function rememberPrivateInput() {
+    const value = await page.evaluate(() => {
+      const element = document.activeElement;
+      return element instanceof HTMLInputElement ||
+        element instanceof HTMLTextAreaElement
+        ? element.value.slice(0, 4097)
+        : element instanceof HTMLElement && element.isContentEditable
+          ? element.innerText.slice(0, 4097)
+          : '';
+    });
+    // Consecutive insertions and deletions share one draft, including edits
+    // inside existing text. Archive a replaced draft before starting another.
+    const [shorter, longer] =
+      value.length < privateDraft.length
+        ? [value, privateDraft]
+        : [privateDraft, value];
+    let prefix = 0;
+    while (prefix < shorter.length && shorter[prefix] === longer[prefix])
+      prefix++;
+    // After a deletion, typing can replace the longest value even when the
+    // field only grows from its shorter state. Preserve that earlier value.
+    const writingAfterDeletion =
+      privateDraft !== privateDraftLongest &&
+      value.length > privateDraft.length;
+    if (writingAfterDeletion || !longer.endsWith(shorter.slice(prefix)))
+      retainPrivateDraft();
+    if (value.length >= privateDraftLongest.length) privateDraftLongest = value;
+    privateDraft = value;
+  }
+  function retainPrivateDraft() {
+    recordPrivateValues([privateDraftLongest, privateDraft]);
+    privateDraftLongest = privateDraft = '';
+  }
+  async function armLoginSubmission(point?: { x: number; y: number }) {
+    if (!options.profile.allowHumanCredentials) return;
+    const target = await page.evaluate(
+      ({ point, selector }) => {
+        const active = point
+          ? document.elementFromPoint(point.x, point.y)
+          : document.activeElement;
+        const submit = active?.closest('button,input');
+        if (
+          point &&
+          (!(
+            submit instanceof HTMLButtonElement ||
+            submit instanceof HTMLInputElement
+          ) ||
+            submit.type !== 'submit')
+        )
+          return null;
+        const form = active?.closest('form');
+        if (
+          !form ||
+          !Array.from(form.querySelectorAll(selector)).some(
+            (el) => el.getClientRects().length > 0,
+          )
+        )
+          return null;
+        const override = submit?.getAttribute('formaction');
+        const url = new URL(override ?? form.action, location.href);
+        if (url.protocol !== 'https:' || url.origin !== location.origin)
+          return null;
+        const fields = Array.from(form.elements).filter(
+          (el): el is HTMLInputElement | HTMLTextAreaElement =>
+            (el instanceof HTMLInputElement && el.type !== 'hidden') ||
+            el instanceof HTMLTextAreaElement,
+        );
+        return {
+          url: url.href,
+          values: fields
+            .slice(0, 128)
+            .map((field) => field.value.slice(0, 4097)),
+          overflow: fields.length > 128,
+        };
+      },
+      { point, selector: secretFields },
+    );
+    if (target) {
+      privateInputOverflow ||= target.overflow;
+      recordPrivateValues(target.values);
+      loginSubmission = { url: target.url, expires: Date.now() + 2000 };
+    }
+  }
+  async function clearInput() {
+    loginSubmission = undefined;
+    retainPrivateDraft();
+    if (imeActive) {
+      imeActive = false;
+      await cdp?.send('Input.imeSetComposition', {
+        text: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+      });
+    }
+  }
+  async function prepareForReturn() {
+    await clearInput();
+    if (privateInputOverflow) throw Error('BROWSER_PRIVATE_INPUT_LIMIT');
+    if (submissionRequest || (await needsLogin()))
+      throw Error('BROWSER_LOGIN_REQUIRED');
+  }
+  async function input(event: SidebarBrowserInput) {
+    if (!options.assertHuman || staticDocument || closed)
+      throw Error('BROWSER_INPUT_DENIED');
+    await options.assertHuman();
+    const viewport = page.viewportSize();
+    currentObservation = null;
+    if (
+      event.type === 'move' ||
+      event.type === 'click' ||
+      event.type === 'wheel'
+    ) {
+      if (!viewport) throw Error('BROWSER_INPUT_DENIED');
+      const point = {
+        x: event.x * (viewport.width - 1),
+        y: event.y * (viewport.height - 1),
+      };
+      if (event.type === 'click') {
+        if (imeActive) await rememberPrivateInput();
+        retainPrivateDraft();
+        await armLoginSubmission(point);
+        await options.assertHuman();
+        await page.mouse.click(point.x, point.y);
+      } else {
+        await page.mouse.move(point.x, point.y);
+        if (event.type === 'wheel') {
+          await options.assertHuman();
+          await page.mouse.wheel(event.dx, event.dy);
+        }
+      }
+      return;
+    }
+    if (event.type === 'key') {
+      if (
+        event.key === 'Tab' ||
+        event.key === 'Shift+Tab' ||
+        event.key === 'Enter' ||
+        event.key === 'ControlOrMeta+a'
+      )
+        retainPrivateDraft();
+      if (event.key === 'Enter') await armLoginSubmission();
+      await options.assertHuman();
+      await page.keyboard.press(event.key);
+      if (event.key === 'Backspace' || event.key === 'Delete')
+        await rememberPrivateInput();
+      return;
+    }
+    if (event.type === 'blur') {
+      await clearInput();
+      return;
+    }
+    if (event.type === 'refresh') {
+      await clearInput();
+      await options.assertHuman();
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      return;
+    }
+    cdp ??= await context.newCDPSession(page);
+    if (event.type === 'zoom') {
+      await options.assertHuman();
+      await cdp.send('Emulation.setPageScaleFactor', {
+        pageScaleFactor: event.scale,
+      });
+      return;
+    }
+    if (!options.profile.allowHumanCredentials && (await needsLogin()))
+      throw Error('BROWSER_INPUT_DENIED');
+    await options.assertHuman();
+    if (event.type === 'composition') {
+      imeActive = Boolean(event.text);
+      await cdp.send('Input.imeSetComposition', {
+        text: event.text,
+        selectionStart: event.text.length,
+        selectionEnd: event.text.length,
+      });
+      return;
+    }
+    imeActive = false;
+    if (event.text) await cdp.send('Input.insertText', { text: event.text });
+    else
+      await cdp.send('Input.imeSetComposition', {
+        text: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+      });
+    await rememberPrivateInput();
+  }
+  function stopScreencast() {
+    if (!stream) return streamTransition;
+    // Revoke delivery immediately, including callbacks from a pending start.
+    stream = undefined;
+    streamTransition = streamTransition
+      .catch(() => undefined)
+      .then(() => page.screencast.stop())
+      .catch(() => {
+        if (!page.isClosed()) throw Error('BROWSER_SCREENCAST_STOP_FAILED');
+      });
+    return streamTransition;
+  }
+  async function closeOwnedResources() {
+    let confirmed = true;
+    // A Playwright browser shutdown also disposes its contexts and streams.
+    // Stop delivery synchronously and close the context before killing Chromium.
+    stream = undefined;
+    currentObservation = null;
+    transientRedactions.length = 0;
+    privateDraftLongest = privateDraft = '';
+    privateInputPattern = undefined;
+    for (const close of [
+      () => context.close(),
+      () => browser.close(),
+      closeProxy,
+    ]) {
+      try {
+        await close();
+      } catch {
+        confirmed = false;
+      }
+    }
+    await streamTransition.catch(() => undefined);
+    if (!confirmed) throw Error('BROWSER_STOP_UNCONFIRMED');
+  }
   return {
-    observe,
+    observe: async (fence) => {
+      if (options.assertModelObservation)
+        throw Error('BROWSER_LIVE_PNG_DISABLED');
+      if (privateInputOverflow) throw Error('BROWSER_PRIVATE_INPUT_LIMIT');
+      const { observation, snapshot } = await captureObservation(
+        fence,
+        captureScreenshot,
+      );
+      return { observation, screenshot: snapshot };
+    },
+    observeText: async (fence) => {
+      options.assertModelObservation?.(fence);
+      if (privateInputOverflow) throw Error('BROWSER_PRIVATE_INPUT_LIMIT');
+      const failOnLogin = async () => {
+        if (options.assertHuman && (submissionRequest || (await needsLogin())))
+          throw Error('BROWSER_LOGIN_REQUIRED');
+      };
+      await failOnLogin();
+      const { observation } = await captureObservation(fence, failOnLogin);
+      await failOnLogin();
+      await options.assertCurrent();
+      options.assertModelObservation?.(fence);
+      return observation;
+    },
+    startScreencast(onFrame) {
+      if (closed || staticDocument || stream)
+        return Promise.reject(Error('BROWSER_SCREENCAST_UNAVAILABLE'));
+      const token = Symbol();
+      stream = token;
+      streamTransition = streamTransition
+        .catch(() => undefined)
+        .then(async () => {
+          if (stream !== token || closed) return;
+          await page.screencast.start({
+            size: { width: 960, height: 540 },
+            quality: 76,
+            onFrame: (frame) => {
+              if (stream === token && !closed) onFrame(frame);
+            },
+          });
+        })
+        .catch(() => {
+          if (stream === token) stream = undefined;
+          throw Error('BROWSER_SCREENCAST_START_FAILED');
+        });
+      return streamTransition;
+    },
+    stopScreencast,
+    needsLogin,
+    input,
+    clearInput,
+    prepareForReturn,
+    address,
+    siteOrigin,
+    async loginCookies(origin) {
+      if (
+        !options.assertHuman ||
+        !options.profile.allowHumanCredentials ||
+        siteOrigin() !== origin
+      )
+        throw Error('BROWSER_LOGIN_STATE_UNAVAILABLE');
+      const host = new URL(origin).hostname;
+      return (await context.cookies()).filter(
+        (cookie) =>
+          cookie.secure &&
+          cookie.httpOnly &&
+          cookie.domain === host &&
+          !cookie.partitionKey,
+      );
+    },
     perform,
-    close: async () => {
-      if (closed) return;
+    close: () => {
       closed = true;
-      // Failure must not skip other owned cleanup, or acknowledge an unconfirmed stop.
-      const settled = await Promise.allSettled([
-        context.close(),
-        browser.close(),
-        closeProxy(),
-      ]);
-      transientRedactions.length = 0;
-      if (settled.some((r) => r.status === 'rejected'))
-        throw Error('BROWSER_STOP_UNCONFIRMED');
+      return (closing ??= closeOwnedResources());
     },
   };
 }

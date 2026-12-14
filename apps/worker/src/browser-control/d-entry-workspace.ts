@@ -1,10 +1,16 @@
 import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { BrowserObservation, StoragePort } from '@allrice/contracts';
+import {
+  sidebarBrowserEnabled,
+  type BrowserObservation,
+  type DEntryIdentity,
+  type StoragePort,
+} from '@allrice/contracts';
 import {
   cloudStableId,
   createRuntimePolicyAdmission,
   finishDEntryBrowserAction,
+  loadSidebarBrowserLogin,
   publishDEntryNativeData,
   recordDEntryBrowserObservation,
   requestDEntryBrowserClose,
@@ -14,7 +20,13 @@ import {
   type DEntryDataAction,
   type getDatabase,
 } from '@allrice/database';
-import { startBrowserControlDriver } from './driver.js';
+import {
+  startBrowserControlDriver,
+  type BrowserDriver,
+  type BrowserDriverFactory,
+} from './driver.js';
+import { SidebarBrowserOwner } from './sidebar-owner.js';
+import { createSidebarBrowserProof } from './sidebar-recovery.js';
 import {
   dEntryBrowserApprovalClosed,
   runDEntryBrowserPhysicalOperation,
@@ -34,12 +46,13 @@ type View = {
 type Controller = {
   opening: Opening;
   ready: Promise<View>;
-  driver: Awaited<ReturnType<typeof startBrowserControlDriver>> | undefined;
+  driver: BrowserDriver | undefined;
   checkAction: (() => Promise<void>) | undefined;
   busy: boolean;
   closed: boolean;
   abort: AbortController;
   done: Promise<boolean>;
+  live?: SidebarBrowserOwner;
 };
 const owned = new Map<string, Controller>();
 const unavailable = () => Error('BROWSER_CONTROLLER_UNAVAILABLE');
@@ -96,7 +109,7 @@ export function openDEntryBrowserWorkspace(
   storage: StoragePort,
   signal: AbortSignal,
   db: DB,
-  open = startBrowserControlDriver,
+  open: BrowserDriverFactory = startBrowserControlDriver,
 ) {
   const previous = owned.get(op.workspaceId);
   if (previous) {
@@ -115,7 +128,10 @@ export function openDEntryBrowserWorkspace(
       );
       signal.throwIfAborted();
       if (previous.abort.signal.aborted) throw unavailable();
-      return view;
+      if (!previous.live) return view;
+      if (previous.live.mode !== 'agent' || !previous.live.latest)
+        throw unavailable();
+      return workspaceView(op.workspaceId, previous.live.latest);
     });
   }
   if (op.intent.kind !== 'd-entry-a5-browser-workspace') throw unavailable();
@@ -135,6 +151,7 @@ export function openDEntryBrowserWorkspace(
     done: Promise.resolve(false),
   };
   owned.set(op.workspaceId, controller);
+  let proof: Awaited<ReturnType<typeof createSidebarBrowserProof>> | undefined;
   controller.done = runDEntryBrowserPhysicalOperation(op, abort.signal, db, {
     async run({
       signal: lifetime,
@@ -150,9 +167,10 @@ export function openDEntryBrowserWorkspace(
       let close: Promise<void> | undefined;
       const closeDriver = () => {
         if (controller.driver && !close)
-          close = controller.driver.close().then(() => {
+          close = controller.driver.close().then(async () => {
             controller.closed = true;
             onClosed();
+            await proof?.stop().catch(() => undefined);
           });
         return close;
       };
@@ -164,15 +182,45 @@ export function openDEntryBrowserWorkspace(
       if (lifetime.aborted) closeSignal();
       try {
         lifetime.throwIfAborted();
+        const live = sidebarBrowserEnabled()
+          ? new SidebarBrowserOwner(
+              op,
+              leaseToken,
+              db,
+              lifetime,
+              (reason) => abort.abort(reason),
+              assertCurrent,
+            )
+          : undefined;
+        controller.live = live;
+        if (live) proof = await createSidebarBrowserProof(op, leaseToken);
         const driver = await open({
           profileId,
           onStarting,
           onClosed,
+          onIdle: () => controller.abort.abort(Error('BROWSER_IDLE_TIMEOUT')),
+          live: live ? true : undefined,
+          loginCookies:
+            live && capacity.profile.allowHumanCredentials
+              ? await loadSidebarBrowserLogin(
+                  op.claim.session,
+                  capacity.args.url,
+                  db,
+                ).catch(() => [])
+              : undefined,
+          assertHuman: live ? () => live.assertHuman(live.fence) : undefined,
+          assertModelObservation: live
+            ? (currentFence) => live.assertModelObservation(currentFence)
+            : undefined,
+          onAgentPoint: live ? (point) => live.point(point) : undefined,
+          onChromiumProcess: proof?.bind,
           profile: {
             ...capacity.profile,
             allowDownloads: false,
             allowUploads: false,
-            allowHumanCredentials: false,
+            allowHumanCredentials: Boolean(
+              live && capacity.profile.allowHumanCredentials,
+            ),
           },
           assertCurrent: async () => {
             lifetime.throwIfAborted();
@@ -187,26 +235,53 @@ export function openDEntryBrowserWorkspace(
           },
         });
         controller.driver = driver;
+        if (live) {
+          if (!('observeText' in driver)) throw unavailable();
+          live.driver = driver;
+        }
         lifetime.throwIfAborted();
         await driver.perform(capacity.payload.action, null);
-        const frame = await driver.observe(fence);
-        const observation = await recordDEntryBrowserObservation(
-          op,
-          leaseToken,
-          frame.observation,
-          db,
-          screenshotPublisher(
-            {
-              runId: op.snapshot.binding.task.runId,
-              requestId: op.ctx.requestId,
-              claim: op.claim,
-              arguments: op.arguments,
-              signal: lifetime,
-            },
-            storage,
-            frame.screenshot,
-          ),
-        );
+        let observation: BrowserObservation;
+        if (live) {
+          try {
+            const sampled = await live.driver!.observeText(fence);
+            observation = await recordDEntryBrowserObservation(
+              op,
+              leaseToken,
+              sampled,
+              db,
+            );
+            live.latest = observation;
+            live.mode = 'agent';
+          } catch (error) {
+            if (
+              !(error instanceof Error) ||
+              error.message !== 'BROWSER_LOGIN_REQUIRED'
+            )
+              throw error;
+            await live.pauseForLogin();
+            observation = await live.waitForReturn();
+          }
+        } else {
+          const frame = await driver.observe(fence);
+          observation = await recordDEntryBrowserObservation(
+            op,
+            leaseToken,
+            frame.observation,
+            db,
+            screenshotPublisher(
+              {
+                runId: op.snapshot.binding.task.runId,
+                requestId: op.ctx.requestId,
+                claim: op.claim,
+                arguments: op.arguments,
+                signal: lifetime,
+              },
+              storage,
+              frame.screenshot,
+            ),
+          );
+        }
         lifetime.throwIfAborted();
         signal.removeEventListener('abort', forward);
         ready.resolve(workspaceView(op.workspaceId, observation));
@@ -218,7 +293,10 @@ export function openDEntryBrowserWorkspace(
     },
   })
     .then(
-      ({ physicallyStopped }) => physicallyStopped,
+      async ({ physicallyStopped }) => {
+        if (physicallyStopped) await proof?.release().catch(() => undefined);
+        return physicallyStopped;
+      },
       () => false,
     )
     .finally(() => {
@@ -253,6 +331,8 @@ export async function actDEntryBrowserWorkspace(
     throw unavailable();
   }
   const driver = controller.driver;
+  const live = controller.live;
+  let endAgent: (() => void) | undefined;
   const signal = AbortSignal.any([
     authority.signal,
     controller.abort.signal,
@@ -263,7 +343,10 @@ export async function actDEntryBrowserWorkspace(
   const admission = createRuntimePolicyAdmission(op.ledger.policyOptions);
   controller.busy = true;
   let stopRenewal: (() => Promise<void>) | undefined;
+  let loginWait = false;
+  let answer: BrowserObservation | null = null;
   try {
+    endAgent = live?.beginAgent(op.command.fence);
     if (op.snapshot.status === 'waiting_user')
       await requestRuntimeActionApproval(
         op.ledger.policyOptions,
@@ -314,7 +397,7 @@ export async function actDEntryBrowserWorkspace(
     let committing = false;
     const timer = setInterval(() => {
       pendingRenewal = renewLease().catch(() => {
-        if (!committing)
+        if (!committing && (!live || live.canView(op.command.fence)))
           controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
       });
     }, 2_000);
@@ -325,6 +408,7 @@ export async function actDEntryBrowserWorkspace(
     };
     controller.checkAction = async () => {
       signal.throwIfAborted();
+      if (live && !live.canView(op.command.fence)) throw unavailable();
       await db.begin(async (transaction) => {
         const [current] =
           await transaction`select id from allrice_runtime_operations
@@ -341,36 +425,53 @@ export async function actDEntryBrowserWorkspace(
         });
       });
       signal.throwIfAborted();
+      if (live && !live.canView(op.command.fence)) throw unavailable();
     };
-    let frame: Awaited<ReturnType<typeof driver.observe>> | undefined;
+    let observation: BrowserObservation | null = null;
+    let screenshot: Buffer | undefined;
     try {
       await controller.checkAction();
       await driver.perform(op.command.action, op.observation);
-      frame = await driver.observe(op.command.fence);
+      if (live) {
+        observation = await live.driver!.observeText(op.command.fence);
+      } else {
+        const frame = await driver.observe(op.command.fence);
+        observation = frame.observation;
+        screenshot = frame.screenshot;
+      }
       await controller.checkAction();
-    } catch {
-      frame = undefined;
-      controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
+    } catch (error) {
+      observation = null;
+      screenshot = undefined;
+      if (
+        live &&
+        live.canView(op.command.fence) &&
+        error instanceof Error &&
+        error.message === 'BROWSER_LOGIN_REQUIRED'
+      ) {
+        await live.pauseForLogin();
+        loginWait = true;
+      } else if (!live || live.canView(op.command.fence)) {
+        controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
+      }
     }
     committing = true;
     const latest = await finishDEntryBrowserAction(
       op,
       leaseToken,
-      frame?.observation ?? null,
+      observation,
       db,
-      frame
-        ? screenshotPublisher(
-            { ...authority, signal },
-            storage,
-            frame.screenshot,
-          )
+      screenshot
+        ? screenshotPublisher({ ...authority, signal }, storage, screenshot)
         : undefined,
     );
     await stopRenewal();
     stopRenewal = undefined;
-    if (!latest) throw unavailable();
     signal.throwIfAborted();
-    return workspaceView(op.command.workspaceId, latest);
+    if (!latest && !loginWait) throw unavailable();
+    if (live && latest && live.canView(op.command.fence)) live.latest = latest;
+    if (latest && live && !live.canView(op.command.fence)) throw unavailable();
+    answer = latest;
   } catch (error) {
     await op.ledger.cancelDEntryOperation(
       scope,
@@ -382,7 +483,51 @@ export async function actDEntryBrowserWorkspace(
     await stopRenewal?.();
     controller.checkAction = undefined;
     controller.busy = false;
+    endAgent?.();
   }
+  if (loginWait) answer = await live!.waitForReturn(signal);
+  if (!answer) throw unavailable();
+  return workspaceView(op.command.workspaceId, answer);
+}
+
+export function currentSidebarBrowserOwner(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  id: string,
+) {
+  const owner = owned.get(id)?.live;
+  const claim = owner?.opening.claim;
+  if (
+    !owner ||
+    owner.signal.aborted ||
+    !claim ||
+    claim.loginSessionId !== loginSessionId ||
+    identity.personId !== claim.session.personId ||
+    identity.organizationId !== claim.session.organizationId ||
+    identity.workspaceId !== claim.session.workspaceId ||
+    identity.threadId !== claim.session.threadId ||
+    identity.employeeInstanceId !== claim.session.employeeInstanceId ||
+    identity.employeeRevision !== claim.session.preset.employeeRevision ||
+    identity.employeeVersionId !== claim.session.preset.employeeVersionId ||
+    claim.session.parentNativeSessionId !== null
+  )
+    throw unavailable();
+  return owner;
+}
+
+export function assertSidebarBrowserHandoff(
+  view: { workspaceId: string; fence: number; observation: BrowserObservation },
+  workerId: string,
+) {
+  const owner = owned.get(view.workspaceId)?.live;
+  if (
+    !owner ||
+    owner.opening.workerId !== workerId ||
+    owner.mode !== 'agent' ||
+    !owner.canView(view.fence) ||
+    owner.latest?.id !== view.observation.id
+  )
+    throw unavailable();
 }
 
 export async function closeDEntryBrowserWorkspace(

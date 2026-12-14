@@ -1138,7 +1138,9 @@ suite('U1 employee archive lifecycle', () => {
           await f.page.evaluate(() => window.dispatchEvent(new Event('focus')));
         }
         const alert = dialog.getByRole('alert');
-        await alert.getByText('会话读取暂不可用。', { exact: true }).waitFor();
+        await expect.poll(() => alert.count()).toBe(1);
+        await alert.waitFor({ state: 'visible' });
+        expect(await alert.innerText()).toBe('会话读取暂不可用。');
         expect(await row.count()).toBe(retained ? 1 : 0);
         expect(
           await dialog.getByText('暂无已归档会话', { exact: true }).count(),

@@ -393,6 +393,12 @@ export async function subscribeDEntryScopedChanges(
   threadId?: DEntryIdentity['threadId'],
   includeOfficialSkillChanges = false,
   accountTeam = false,
+  browser?: {
+    browserId: string;
+    grantId: string;
+    targetId: string;
+    checkVm?: () => void;
+  },
 ) {
   signal.throwIfAborted();
   const [row] = await getDatabase()<
@@ -413,6 +419,20 @@ export async function subscribeDEntryScopedChanges(
           return;
         }
         if (change.schema !== row.schema) return;
+        if (
+          change.table === 'allrice_browser_workspaces' ||
+          change.table === 'allrice_browser_control_grants' ||
+          change.table === 'allrice_execution_targets'
+        ) {
+          const selected =
+            change.table === 'allrice_browser_workspaces'
+              ? browser?.browserId
+              : change.table === 'allrice_browser_control_grants'
+                ? browser?.grantId
+                : browser?.targetId;
+          if (selected && change.id === selected) changed();
+          return;
+        }
         if (change.table === 'allrice_d_entry_a2_revocation_freezes') {
           if (matchesDEntryA2AuthorityHint(change, identity, accountTeam))
             changed();
@@ -436,6 +456,10 @@ export async function subscribeDEntryScopedChanges(
         )
           return;
         if (change.personId && change.personId !== identity.personId) return;
+        if (change.table === 'person_virtual_machines' && browser?.checkVm) {
+          browser.checkVm();
+          return;
+        }
         if (change.table === dEntryTeamTaskPluginChange) {
           if (accountTeam) changed();
           return;

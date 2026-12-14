@@ -8,6 +8,7 @@ import type { startEmployeeAccountWebEntry } from './employee-account-entry';
 const input = z.strictObject({
   bootstrap: accountBootstrapSchema,
   loginSessionId: UuidSchema,
+  sidebarBrowserEnabled: z.boolean().optional(),
   assets: z.strictObject({
     root: z.string().regex(/^\/_next\/static\/dsh-profile\/[a-f0-9]{64}\/$/),
     bundles: publicProfileBundles,
@@ -21,14 +22,14 @@ export function startAccountDocument(
   const state = document.getElementById('allrice-account-bootstrap');
   if (!state) return;
   if (!mount) throw Error('Account document missing');
-  const { bootstrap, loginSessionId, assets } = input.parse(
-    JSON.parse(state.textContent ?? ''),
-  );
+  const { bootstrap, loginSessionId, assets, sidebarBrowserEnabled } =
+    input.parse(JSON.parse(state.textContent ?? ''));
   state.remove();
   const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
     bootstrap,
     loginSessionId,
     assets,
+    sidebarBrowserEnabled,
   );
   const entry = start(mount, workbench, profileTransport);
   let recovering = false;

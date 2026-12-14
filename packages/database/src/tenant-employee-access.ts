@@ -212,7 +212,11 @@ export async function synchronizeTenantEmployeeAccess(
 
 export type ManagedCloudEnvironmentReport = {
   workerId: string;
-  browser: { available: boolean; profile: unknown; reason: string | null };
+  browser: {
+    available: boolean;
+    profile: unknown;
+    reason: string | null;
+  } | null;
   compute: { available: boolean; profile: unknown; reason: string | null };
 };
 
@@ -223,7 +227,7 @@ export async function recordManagedCloudEnvironment(
   db = getDatabase(),
 ) {
   UuidSchema.parse(input.workerId);
-  if (input.browser.available)
+  if (input.browser?.available)
     BrowserProfileSchema.parse(input.browser.profile);
   if (input.compute.available)
     CloudExecutionProfileSchema.parse(input.compute.profile);
@@ -314,6 +318,7 @@ async function prepareManagedCloudTargets(tx: Tx, scope: Scope) {
   if (!report) return;
   for (const kind of ['compute', 'browser'] as const) {
     const evidence = report.value[kind];
+    if (!evidence) continue;
     const capability =
       kind === 'compute' ? 'process.execute' : 'browser.navigate';
     const [existing] =

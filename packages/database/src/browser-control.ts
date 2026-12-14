@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { TransactionSql } from 'postgres';
 import {
   BrowserCommandSchema,
   BrowserControlRequestSchema,
@@ -477,6 +478,50 @@ export async function requestBrowserControl(
       values(${ctx.organizationId},${ctx.workspaceId},${ctx.actor.id},'browser.control.requested','browser_workspace',${id},'recorded','intent_not_stop_confirmation',${tx.json({ control: request.control, fence, requestId: request.requestId })})`;
     return { fence, requested: true };
   });
+}
+
+/** The A5 owner has already locked the exact opening operation and verified
+ * the actor. Clear all element handles at the same commit as the fence. */
+export async function advanceDEntryBrowserFence(
+  tx: TransactionSql,
+  id: string,
+  expectedFence: number,
+  requestId: string,
+  effect: 'takeover' | 'return' | 'close' | 'login',
+) {
+  const [prior] = await tx<{ request: unknown; resulting_fence: number }[]>`
+    select request,resulting_fence from allrice_browser_control_requests
+    where workspace_id=${id} and request_id=${requestId}`;
+  const request = { effect, expectedFence };
+  if (prior) {
+    if (!runtimeContractEqual(prior.request, request))
+      throw new RuntimePolicyError('idempotency_conflict');
+    return prior.resulting_fence;
+  }
+  const transition = {
+    takeover: {
+      from: ['agent', 'paused'],
+      state: 'takeover_pending',
+      desired: 'human',
+    },
+    return: { from: ['human'], state: 'resume_pending', desired: 'agent' },
+    close: {
+      from: ['agent', 'paused', 'human'],
+      state: 'close_pending',
+      desired: 'closed',
+    },
+    login: { from: ['starting', 'agent'], state: 'paused', desired: 'paused' },
+  }[effect];
+  const [changed] = await tx<{ control_fence: number }[]>`
+    update allrice_browser_workspaces
+    set control_fence=control_fence+1, observation=null, state=${transition.state}, desired_control=${transition.desired}
+    where id=${id} and control_fence=${expectedFence} and state=any(${tx.array(transition.from)})
+      and a5_call_id is not null and stopped_at is null
+    returning control_fence`;
+  if (!changed) throw new RuntimePolicyError('browser_control_changed');
+  await tx`insert into allrice_browser_control_requests(workspace_id,request_id,request,resulting_fence)
+    values(${id},${requestId},${tx.json(request)},${changed.control_fence})`;
+  return changed.control_fence;
 }
 export async function acknowledgeBrowserControl(
   ctx: RuntimePolicyPrincipal,

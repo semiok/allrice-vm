@@ -9,10 +9,12 @@ import {
   reserveDEntryBrowserRun,
   runtimePolicyDigest,
   subscribeDEntryScopedChanges,
+  subscribeDEntryTaskWakeups,
   type createDEntryBrowserRun,
 } from '@allrice/database';
 import {
   browserOriginAllowed,
+  sidebarBrowserEnabled,
   type RuntimeOperationSignal,
 } from '@allrice/contracts';
 import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
@@ -144,6 +146,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
   );
   const cancel = () =>
     op.ledger.cancelDEntryOperation(scope, operationId, randomUUID());
+  let unsubscribe: (() => Promise<void>) | undefined;
   try {
     if (op.snapshot.status === 'waiting_user')
       await requestRuntimeActionApproval(
@@ -196,19 +199,48 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       lifetime.throwIfAborted();
       await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
     });
-    const monitor = setInterval(() => {
-      const current = keepLease().catch(stop);
-      pending.add(current);
-      void current.finally(() => pending.delete(current));
-    }, 250);
+    const sidebar = sidebarBrowserEnabled();
+    const monitor = setInterval(
+      () => {
+        const current = keepLease().catch(stop);
+        pending.add(current);
+        void current.finally(() => pending.delete(current));
+      },
+      sidebar ? 1_000 : 250,
+    );
     monitor.unref();
+    let changed = new AbortController();
+    const wake = () => changed.abort();
+    unsubscribe = sidebar
+      ? subscribeDEntryTaskWakeups(op.claim.session.personId, {
+          receive: wake,
+          rescan: wake,
+        })
+      : undefined;
     try {
       let capacity;
       do {
         lifetime.throwIfAborted();
-        await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
-        capacity = await reserveDEntryBrowserRun(op, lease.leaseToken, db);
-        if (!capacity) await delay(300, undefined, { signal: lifetime });
+        changed = new AbortController();
+        await keepLease();
+        try {
+          capacity = await reserveDEntryBrowserRun(op, lease.leaseToken, db);
+        } catch (error) {
+          if (
+            !error ||
+            typeof error !== 'object' ||
+            !('code' in error) ||
+            !['55P03', '40001'].includes(String(error.code))
+          )
+            throw error;
+        }
+        if (!capacity) {
+          await delay(sidebar ? 2_000 : 300, undefined, {
+            signal: AbortSignal.any([lifetime, changed.signal]),
+          }).catch((error: unknown) => {
+            if (!changed.signal.aborted) throw error;
+          });
+        }
       } while (!capacity);
       const deadline = Date.parse(capacity.deadlineAt) - Date.now();
       const execution = AbortSignal.any([
@@ -295,5 +327,6 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
   } finally {
     subscription.close();
     await Promise.all(pending);
+    await unsubscribe?.();
   }
 }

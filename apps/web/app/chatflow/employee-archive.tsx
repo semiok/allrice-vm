@@ -394,7 +394,7 @@ export function EmployeeArchiveDialog({
               </TabsContent>
               <TabsContent value="conversations">
                 {sessionArchive.error || sessionArchive.loadError ? (
-                  <div className={css.error} role="alert">
+                  <div className={css.error}>
                     <StatusNotice tone="danger">
                       {sessionArchive.error || sessionArchive.loadError}
                     </StatusNotice>
