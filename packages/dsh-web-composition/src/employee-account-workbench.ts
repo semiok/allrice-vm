@@ -799,7 +799,11 @@ export function bindEmployeeAccountWorkbench(
         }, [pending, snapshot]);
         return snapshot
           ? createElement(SessionDisplayTail, { snapshot })
-          : createElement(StatusNotice, null, '正在打开会话…');
+          : createElement(
+              StatusNotice,
+              null,
+              pending?.preview && !root ? '当前会话不可用。' : '正在打开会话…',
+            );
       }
       native.slots.inject('main', () =>
         native.slots.register(
@@ -1380,7 +1384,8 @@ export function bindEmployeeAccountWorkbench(
                 opening.removeEventListener('abort', release);
                 reference.release();
               };
-              opening.addEventListener('abort', release, { once: true });
+              if (opening.aborted) release();
+              else opening.addEventListener('abort', release, { once: true });
               let handoff = false;
               try {
                 const binding = await reference.ready;
@@ -1424,6 +1429,7 @@ export function bindEmployeeAccountWorkbench(
               'open'
           ) {
             if (prepare !== root) {
+              if (initial) native.layout.beginNavigation();
               prepare = root;
               void openBeforeMount(root, id);
             }

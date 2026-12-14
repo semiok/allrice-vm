@@ -236,7 +236,21 @@ export function apply(
               text,
             });
           }
-          await publish('keepalive.json', sessions);
+          const example = await ctx.workspaceRegistry.create(
+            join(fixture, '..', 'workspace'),
+            '原生子会话样例',
+          );
+          const parent = 'session-00000000-0000-4000-8000-000000000036';
+          await example.attachSession(parent);
+          await publish('keepalive.json', [
+            ...sessions,
+            {
+              sessionId: parent,
+              workspaceId: example.id,
+              title: '带有原生子智能体的会话',
+              text: '请核对三条销售记录，计算合计，并简要说明结果。',
+            },
+          ]);
         }
         const receipt = await ctx.sessionController.create({
           workspaceId: workspace.id,

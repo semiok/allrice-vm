@@ -636,8 +636,9 @@ async function assertTeamSidebar(
   await pane.getByText(settledReceiptText, { exact: true }).waitFor();
   await tab('数据分析').waitFor();
   await tab('实验助理').waitFor();
-  expect(await retained(colleague.nativeSessionId)).toBeGreaterThan(0);
+  await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
   await tab('数据分析').click();
+  await pane.getByText('A6-b-start', { exact: true }).waitFor();
   await page.evaluate(() =>
     window.__delegationNavigation.duplicateColleagueTab(),
   );

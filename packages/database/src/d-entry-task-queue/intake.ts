@@ -1044,6 +1044,9 @@ export function createIntakeMethods(
               from allrice_d_entry_task_queue q
               where q.thread_id=${thread} and q.source='prompt'
                 and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
+                and q.input->'request'->>'requestId'=q.request_id
+                and jsonb_typeof(q.input->'request'->'content')='array'
+                and q.input->'request'->'content'<>'[]'::jsonb
                 and exists (
                   select 1 from allrice_sessions login
                   join allrice_users person on person.id=login.user_id and person.status='active'

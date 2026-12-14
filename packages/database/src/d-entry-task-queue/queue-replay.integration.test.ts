@@ -335,7 +335,15 @@ suite('A4 replay of rows persisted before the queue split', () => {
     const queued = await live.enqueuePrompt(
       context,
       binding,
-      { requestId, input: {} },
+      {
+        requestId,
+        input: {
+          request: {
+            requestId,
+            content: [{ type: 'text', text: '待核对的首问' }],
+          },
+        },
+      },
       AbortSignal.timeout(5_000),
     );
     expect(
@@ -354,7 +362,7 @@ suite('A4 replay of rows persisted before the queue split', () => {
       requestId,
       state: 'queued',
       nativeAccepted: false,
-      text: '',
+      text: '待核对的首问',
     });
     const accepted = await live.arm(
       host,
@@ -396,7 +404,10 @@ suite('A4 replay of rows persisted before the queue split', () => {
       {
         requestId: failedRequestId,
         input: {
-          request: { content: [{ type: 'text', text: '留存的首轮提问' }] },
+          request: {
+            requestId: failedRequestId,
+            content: [{ type: 'text', text: '留存的首轮提问' }],
+          },
         },
       },
       AbortSignal.timeout(5_000),

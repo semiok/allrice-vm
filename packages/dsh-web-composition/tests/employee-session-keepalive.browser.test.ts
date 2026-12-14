@@ -27,6 +27,7 @@ declare global {
     __sessionKeepalive: {
       snapshots(): number[];
       live(): number[];
+      retained(nativeId: string): Record<string, number>;
       setCapacity(value: number): number[];
       measureNextClick(text: string): void;
       paint(): Promise<number>;
@@ -72,7 +73,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const rows = JSON.parse(
             await readFile(join(fixture, 'keepalive.json'), 'utf8'),
           ) as Seed[];
-          expect(rows).toHaveLength(15);
+          expect(rows).toHaveLength(16);
           return rows;
         },
         { timeout: 15000 },
@@ -240,6 +241,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const referenceErrors: string[] = [];
         const browserErrors: string[] = [];
         let delaySession: string | undefined;
+        const childId = 'session-00000000-0000-4000-8000-000000000037';
+        let childTimeouts = 0;
+        let failChildOnce = true;
         await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
           const upstream = socket.connectToServer();
           const streams = new Map<string, string>();
@@ -250,7 +254,24 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 ? JSON.parse(data)
                 : {};
             if (frame.type === 'open' && frame.endpoint === 'session/follow') {
-              const id = frame.payload.args.request.address.sessionId;
+              const address = frame.payload.args.request.address;
+              const id = address.sessionId ?? address.childSessionId;
+              if (id === childId && failChildOnce) {
+                failChildOnce = false;
+                childTimeouts++;
+                socket.send(
+                  JSON.stringify({
+                    type: 'error',
+                    streamId: frame.streamId,
+                    error: {
+                      code: 'gateway/unavailable',
+                      message: 'History temporarily timed out',
+                      details: {},
+                    },
+                  }),
+                );
+                return;
+              }
               streams.set(frame.streamId, id);
               followOpens.push(id);
               if (delaySession && id === delaySession)
@@ -316,7 +337,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const snapshots = () =>
           page.evaluate(() => window.__sessionKeepalive.snapshots());
         await history(0);
-        await page.getByRole('button', { name: '展开其余 10 个会话' }).click();
+        await page.getByRole('button', { name: '展开其余 11 个会话' }).click();
         for (let i = 1; i < 14; i++) {
           await show(i);
           await history(i);
@@ -451,6 +472,40 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .locator('[data-slot="conversation.session.header"] nav')
             .innerText(),
         ).not.toContain('abcdefab-1234-4123-a123-abcdefabcdef');
+        await show(15);
+        await history(15);
+        await page
+          .getByRole('button', { name: '1 个子智能体', exact: true })
+          .click();
+        await page
+          .getByRole('tree', { name: '子智能体会话' })
+          .getByRole('treeitem')
+          .first()
+          .click();
+        const child = page.locator('[data-sidebar-chat]:visible');
+        await child
+          .getByRole('button', { name: '重试', exact: true })
+          .waitFor();
+        await child
+          .getByText('请独立核对三条销售记录。', { exact: true })
+          .waitFor();
+        expect(childTimeouts).toBe(1);
+        expect(
+          await page.evaluate(
+            (id) => window.__sessionKeepalive.retained(id),
+            childId,
+          ),
+        ).toMatchObject({ allriceChildHistory: 1 });
+        await page.evaluate(() => window.__sessionKeepaliveFixture.revoke(15));
+        await child.waitFor({ state: 'hidden' });
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__sessionKeepalive.retained(id),
+              childId,
+            ),
+          )
+          .toEqual({});
         await show(8);
         await history(8);
         await show(9);

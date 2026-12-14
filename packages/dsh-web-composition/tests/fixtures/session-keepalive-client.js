@@ -22,6 +22,8 @@ window.__ModuleLoader__.load({
         let paint;
         window.__sessionKeepalive = {
           snapshots,
+          retained: (id) =>
+            ctx.sessions.retainInfo(id).getSnapshot().retainedBy,
           live: () =>
             ids.flatMap((id, index) =>
               ctx.sessions.retainInfo(id).getSnapshot().retainedBy.mainView

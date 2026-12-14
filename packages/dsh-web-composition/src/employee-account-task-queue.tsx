@@ -420,7 +420,7 @@ export function bindEmployeeAccountTaskQueue(
       () => active && firstPrompt?.read(active.root),
     );
     const durablePrompt = queue.view?.firstPrompt;
-    useEffect(() => {
+    useLayoutEffect(() => {
       if (active && firstPrompt && durablePrompt)
         firstPrompt.restore(active.root, durablePrompt);
     }, [active, firstPrompt, durablePrompt]);
@@ -469,21 +469,6 @@ export function bindEmployeeAccountTaskQueue(
         clearTimeout(timer);
       };
     }, [active, firstPrompt, localPrompt]);
-    useLayoutEffect(() => {
-      if (!active || (phase !== 'sending' && phase !== 'checking')) return;
-      const blocks = ctx.conversation.blocks;
-      const store = blocks.storeFor(sessionId);
-      const notice = { reason: '正在核对首条消息…' };
-      const block = () => {
-        if (!store.getSnapshot()) blocks.set(sessionId, notice);
-      };
-      const off = store.subscribe(block);
-      block();
-      return () => {
-        off();
-        if (store.getSnapshot() === notice) blocks.set(sessionId, undefined);
-      };
-    }, [active, phase, sessionId]);
     useLayoutEffect(() => {
       if (
         active &&
