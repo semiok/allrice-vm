@@ -1,5 +1,6 @@
 import {
   D_ENTRY_TASK_EDIT_MAX_BYTES,
+  DEntryPromptRequestIdSchema,
   DEntryTaskEditRequestSchema,
   DEntryTaskQueueCursorSchema,
   UuidSchema,
@@ -149,6 +150,23 @@ async function handle(
     if (!skip.success || (skip.data && (!thread.data || after.data)))
       return errorResponse(400, 'invalid_skip_task');
     const queue = createDEntryTaskQueue();
+    const prompt = DEntryPromptRequestIdSchema.nullable().safeParse(
+      params.get('requestId'),
+    );
+    if (
+      !prompt.success ||
+      (prompt.data && (!thread.data || after.data || skip.data))
+    )
+      return errorResponse(400, 'invalid_prompt_receipt');
+    const requestId = prompt.data;
+    const threadId = thread.data;
+    if (requestId && threadId) {
+      const receipt = await retryPgConcurrency(
+        () => queue.readPromptReceipt(context, threadId, requestId),
+        retryOptions,
+      );
+      return Response.json({ receipt }, { headers });
+    }
     const readArgs = [
       context,
       after.data ?? undefined,

@@ -167,25 +167,25 @@ async function commands(
   }
   stop();
 }
-type ReadCompletion = { ok: true } | { ok: false; error: unknown };
-type ReadWait = {
-  outcome?: ReadCompletion;
-  waiters: Set<(outcome: ReadCompletion) => void>;
+type ReadCompletion<T> = { ok: true; value: T } | { ok: false; error: unknown };
+type ReadWait<T> = {
+  outcome?: ReadCompletion<T>;
+  waiters: Set<(outcome: ReadCompletion<T>) => void>;
 };
-const sharedReads = new WeakMap<Promise<void>, ReadWait>();
-async function waitForRead(task: Promise<void>, signal: AbortSignal) {
+const sharedReads = new WeakMap<Promise<unknown>, ReadWait<unknown>>();
+async function waitForRead<T>(task: Promise<T>, signal: AbortSignal) {
   signal.throwIfAborted();
-  let state = sharedReads.get(task);
+  let state = sharedReads.get(task) as ReadWait<T> | undefined;
   if (!state) {
-    const next: ReadWait = { waiters: new Set() };
-    sharedReads.set(task, next);
-    const finish = (outcome: ReadCompletion) => {
+    const next: ReadWait<T> = { waiters: new Set() };
+    sharedReads.set(task, next as ReadWait<unknown>);
+    const finish = (outcome: ReadCompletion<T>) => {
       next.outcome = outcome;
       for (const listener of next.waiters) listener(outcome);
       next.waiters.clear();
     };
     void task.then(
-      () => finish({ ok: true }),
+      (value) => finish({ ok: true, value }),
       (error) => finish({ ok: false, error }),
     );
     state = next;
@@ -193,8 +193,8 @@ async function waitForRead(task: Promise<void>, signal: AbortSignal) {
   const holding = state;
   const outcome =
     holding.outcome ??
-    (await new Promise<ReadCompletion>((resolve, reject) => {
-      const receive = (result: ReadCompletion) => {
+    (await new Promise<ReadCompletion<T>>((resolve, reject) => {
+      const receive = (result: ReadCompletion<T>) => {
         signal.removeEventListener('abort', cancel);
         resolve(result);
       };
@@ -209,6 +209,7 @@ async function waitForRead(task: Promise<void>, signal: AbortSignal) {
     }));
   if (!outcome.ok) throw outcome.error;
   signal.throwIfAborted();
+  return outcome.value;
 }
 function assertContribution(
   value: unknown,
@@ -461,6 +462,19 @@ type FollowOffer = {
 };
 type PublishedFollow = { root: SessionId; offer?: FollowOffer };
 const accountFollowCatalogMaxAgeMs = 950;
+type FollowCatalogSample = {
+  items: readonly SessionSummary[];
+  observedAt: number;
+  generation: number;
+};
+type FollowCatalogRead = {
+  task: Promise<FollowCatalogSample>;
+  stop: AbortController;
+  generation: number;
+  readers: number;
+  observedAt: number;
+  settled: boolean;
+};
 
 function transientFollowCatalogError(error: unknown) {
   const reason =
@@ -524,6 +538,7 @@ class Scope implements Projection {
   private followTimer?: ReturnType<typeof setTimeout>;
   private followRead?: Promise<void>;
   private followObservedAt = -Infinity;
+  private followCatalogGeneration = -1;
   private readonly notices: (
     | Exclude<
         ScopeFrame,
@@ -654,7 +669,9 @@ class Scope implements Projection {
     generation: number,
     continuous: boolean,
   ) {
-    const account = !!this.ctx.get('allriceAccountWorkspaceScope');
+    const account =
+      this.issue.access === 'page' &&
+      !!this.ctx.get('allriceAccountWorkspaceScope');
     const waitForFresh = account && continuous;
     for (;;) {
       signal.throwIfAborted();
@@ -662,16 +679,34 @@ class Scope implements Projection {
         for (const follow of this.follows)
           if (this.archivedFollow(follow.chain))
             this.withdrawFollow(follow.stop, follow.followId);
-      const observedAt = performance.now();
       try {
-        const catalog = await this.ctx.sessionController.list({}, signal);
+        const catalog = account
+          ? await this.host.readFollowCatalog(
+              this.parent,
+              this.issue.identity,
+              signal,
+            )
+          : {
+              observedAt: performance.now(),
+              generation: this.host.followCatalogGeneration,
+              items: (await this.ctx.sessionController.list({}, signal)).items,
+            };
         signal.throwIfAborted();
         if (
-          !waitForFresh ||
-          performance.now() - observedAt < accountFollowCatalogMaxAgeMs
+          account &&
+          catalog.generation !== this.host.followCatalogGeneration
         ) {
-          if (account && generation === this.refreshGeneration)
-            this.followObservedAt = observedAt;
+          if (generation !== this.refreshGeneration) return;
+          continue;
+        }
+        if (
+          !waitForFresh ||
+          performance.now() - catalog.observedAt < accountFollowCatalogMaxAgeMs
+        ) {
+          if (account && generation === this.refreshGeneration) {
+            this.followObservedAt = catalog.observedAt;
+            this.followCatalogGeneration = catalog.generation;
+          }
           return catalog;
         }
       } catch (error) {
@@ -782,7 +817,7 @@ class Scope implements Projection {
       if (notice) return notice;
       try {
         await waitForRead(
-          new Promise((resolve) => {
+          new Promise<void>((resolve) => {
             this.wakeFollowWithdrawal = resolve;
           }),
           signal,
@@ -945,7 +980,9 @@ class Scope implements Projection {
       !this.followRead &&
       !this.catalogReading &&
       this.ctx.get('allriceAccountWorkspaceScope') &&
-      performance.now() - this.followObservedAt >= accountFollowCatalogMaxAgeMs
+      (this.followCatalogGeneration !== this.host.followCatalogGeneration ||
+        performance.now() - this.followObservedAt >=
+          accountFollowCatalogMaxAgeMs)
     )
       this.startFollowRead();
     return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
@@ -1026,7 +1063,7 @@ class Scope implements Projection {
           ...(publication && { publication }),
         };
         this.follows.add(follow);
-        this.scheduleFollowRead();
+        this.scheduleFollowRead(this.followObservedAt);
         return {
           offer(value: JsonValue) {
             if (!publication) return { value };
@@ -1158,6 +1195,11 @@ class PrincipalService extends TypertRemoteService {
   private readonly terminalStop = new AbortController();
   private readonly scopeControls = new Set<Promise<void>>();
   private stopped = false;
+  private catalogGeneration = 0;
+  private readonly followCatalogs = new WeakMap<
+    PeerScope,
+    Map<string, FollowCatalogRead>
+  >();
   private graphObserver?: {
     ready: boolean;
     current(): boolean;
@@ -1168,6 +1210,92 @@ class PrincipalService extends TypertRemoteService {
   private readonly publicationPins: ReturnType<
     typeof installFollowPublicationPins
   >;
+  get followCatalogGeneration() {
+    return this.catalogGeneration;
+  }
+  async readFollowCatalog(
+    parent: PeerScope,
+    identity: DEntryIdentity,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    parent.signal.throwIfAborted();
+    let catalogs = this.followCatalogs.get(parent);
+    if (!catalogs) {
+      catalogs = new Map();
+      this.followCatalogs.set(parent, catalogs);
+    }
+    const key = JSON.stringify([
+      identity.organizationId,
+      identity.personId,
+      identity.workspaceId,
+      identity.employeeInstanceId,
+      identity.employeeVersionId,
+      identity.employeeRevision,
+    ]);
+    const now = performance.now();
+    let read = catalogs.get(key);
+    if (
+      !read ||
+      read.generation !== this.catalogGeneration ||
+      (read.settled &&
+        (now < read.observedAt ||
+          now - read.observedAt >= accountFollowCatalogMaxAgeMs))
+    ) {
+      const stop = new AbortController();
+      const active = AbortSignal.any([stop.signal, parent.signal]);
+      const generation = this.catalogGeneration;
+      const task = Promise.resolve().then(async () => {
+        active.throwIfAborted();
+        const { items } = await this.hostContext.sessionController.list(
+          {},
+          active,
+        );
+        active.throwIfAborted();
+        return { items, observedAt: now, generation };
+      });
+      const entry: FollowCatalogRead = {
+        task,
+        stop,
+        generation,
+        readers: 0,
+        observedAt: now,
+        settled: false,
+      };
+      catalogs.set(key, entry);
+      const forget = () => {
+        if (catalogs.get(key) === entry) catalogs.delete(key);
+      };
+      void task.then(
+        () => {
+          entry.settled = true;
+          const remaining =
+            now + accountFollowCatalogMaxAgeMs - performance.now();
+          if (remaining > 0) setTimeout(forget, Math.ceil(remaining)).unref();
+          else forget();
+        },
+        () => {
+          entry.settled = true;
+          forget();
+        },
+      );
+      read = entry;
+    }
+    // The Host read shares catalog rows. Each scope still owns its
+    // projection, ancestry check, archive fence and publication claim.
+    read.readers++;
+    try {
+      const catalog = await waitForRead(read.task, signal);
+      parent.signal.throwIfAborted();
+      return catalog;
+    } finally {
+      if (--read.readers === 0 && !read.settled) {
+        if (catalogs.get(key) === read) catalogs.delete(key);
+        read.stop.abort(signal.reason);
+        await read.task.catch(() => {});
+      }
+    }
+  }
   holdFollowPublication(ids: SessionId | Iterable<SessionId>) {
     if (!this.publicationPins) throw followDenied();
     return this.publicationPins.hold(ids);
@@ -1201,6 +1329,11 @@ class PrincipalService extends TypertRemoteService {
       'allrice-d-entry',
       principalPolicy(this.scopes),
     );
+    const catalogChanged = () => {
+      this.catalogGeneration++;
+    };
+    hostContext.on('api-session/added', catalogChanged);
+    hostContext.on('api-session/removed', catalogChanged);
     hostContext.effect(() => async () => {
       this.stopped = true;
       this.terminalStop.abort(closed());
@@ -1209,6 +1342,7 @@ class PrincipalService extends TypertRemoteService {
     });
   }
   private closeScopes() {
+    this.catalogGeneration++;
     return Promise.allSettled([
       ...this.scopeControls,
       ...[...this.scopes.values()].map((scope) => scope.close()),

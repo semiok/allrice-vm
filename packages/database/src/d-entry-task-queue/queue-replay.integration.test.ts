@@ -338,6 +338,16 @@ suite('A4 replay of rows persisted before the queue split', () => {
       { requestId, input: {} },
       AbortSignal.timeout(5_000),
     );
+    expect(
+      await live.readPromptReceipt(context, binding.threadId, requestId),
+    ).toEqual({
+      requestId,
+      state: 'queued',
+      nativeAccepted: false,
+    });
+    expect(
+      await live.readPromptReceipt(context, binding.threadId, randomUUID()),
+    ).toBeNull();
     const accepted = await live.arm(
       host,
       (await live.reserve(host))!,
@@ -367,6 +377,58 @@ suite('A4 replay of rows persisted before the queue split', () => {
     expect(
       await live.terminal(host, resume, 'succeeded', 'resume-terminal', exact),
     ).toBe(true);
+    const failedRequestId = randomUUID();
+    const failedTicket = await live.enqueuePrompt(
+      context,
+      binding,
+      { requestId: failedRequestId, input: {} },
+      AbortSignal.timeout(5_000),
+    );
+    const failed = await live.arm(
+      host,
+      (await live.reserve(host))!,
+      'dispatch',
+    );
+    if (!failed?.attempt) throw Error('fixture_failed_prompt_dispatch');
+    expect(failed.id).toBe(failedTicket.id);
+    const failedAck = {
+      receiptId: 'failure-ack',
+      messageId: failed.attempt.attemptId,
+      cursor: 9,
+    };
+    expect(await live.accepted(host, failed, failedAck)).toBe(true);
+    expect(
+      await live.terminal(
+        host,
+        failed,
+        'failed',
+        'failure-terminal',
+        failedAck,
+      ),
+    ).toBe(true);
+    expect(
+      await live.readPromptReceipt(context, binding.threadId, failedRequestId),
+    ).toEqual({
+      requestId: failedRequestId,
+      state: 'failed',
+      nativeAccepted: true,
+    });
+    const otherLogin = randomUUID();
+    await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+      values (${otherLogin},${personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+    expect(
+      await live.readPromptReceipt(
+        { ...context, sessionId: otherLogin },
+        binding.threadId,
+        requestId,
+      ),
+    ).toBeNull();
+    await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${binding.threadId}`;
+    await expect(
+      live.readPromptReceipt(context, binding.threadId, requestId),
+    ).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
   });
 
   it('never claims an updated row after the independent queued-cancel writer commits', async () => {

@@ -2,7 +2,7 @@
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { addAbortListener, on, once } from 'node:events';
+import { addAbortListener, EventEmitter, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -53,6 +53,7 @@ const followFailureStages = new Set([
   'follow-pin-expired',
   'follow-host-busy',
 ]);
+const followControlPrefix = '{"type":"follow-publication-';
 
 const navigationRelays = new Map();
 
@@ -410,9 +411,6 @@ export function createDEntryNativeGateway({
               highWaterMark: 1,
               lowWaterMark: 1,
             });
-          // The account Host can publish current authority in the same TCP
-          // read as the Worker Upgrade, before the browser peer has opened.
-          const accountDownlink = account ? messages(worker) : undefined;
           let accountCloseCode = 1000;
           let firstCloseCause;
           const noteClose = (cause) => (firstCloseCause ??= cause);
@@ -430,7 +428,7 @@ export function createDEntryNativeGateway({
             requestedCloseCode = code;
             peer.close(code);
           };
-          const noteDownlinkFailure = (error, isolated, stage) => {
+          const noteDownlinkFailure = (error, isolated, stage, claimTiming) => {
             const { streamId, enqueued, sentBytes, started } =
               downlinkFrame ?? {};
             const sqlState = error?.code ?? error?.cause?.code;
@@ -451,6 +449,16 @@ export function createDEntryNativeGateway({
                 started === undefined
                   ? 0
                   : Math.round(globalThis.performance.now() - started),
+              ...(claimTiming && {
+                claimTiming: Object.fromEntries(
+                  ['offerSendMs', 'webWaitMs', 'guestWaitMs'].flatMap((key) =>
+                    Number.isSafeInteger(claimTiming[key]) &&
+                    claimTiming[key] >= 0
+                      ? [[key, claimTiming[key]]]
+                      : [],
+                  ),
+                ),
+              }),
               ...(['40P01', '55P03', '40001', '57014'].includes(sqlState) && {
                 sqlState,
               }),
@@ -475,15 +483,92 @@ export function createDEntryNativeGateway({
               enqueue,
               streamTerminal,
             );
-          if (account)
-            worker.on('message', (message, binary) => {
-              // Observe the trusted Worker notice even when an earlier
-              // browser send is still backpressured.
-              if (isAccountRevocation(message, binary)) {
-                noteClose('worker-revoked');
-                accountCloseCode = 4403;
+          // Subscribe before Worker Upgrade can deliver its first frame.
+          // Offers and releases have no content or authorization proof. Acknowledge
+          // them on receive, independent of browser writes and their SQL checks.
+          // Application data still observes the existing backpressure and order.
+          const followClaims = new Map();
+          const accountFrames = account
+            ? Object.assign(new EventEmitter(), {
+                pause: () => worker.pause(),
+                resume: () => worker.resume(),
+              })
+            : undefined;
+          const accountDownlink = accountFrames && messages(accountFrames);
+          const closeAccountFrames = () => accountFrames.emit('close');
+          const receiveAccountFrame = (message, binary) => {
+            if (isAccountRevocation(message, binary)) {
+              noteClose('worker-revoked');
+              accountCloseCode = 4403;
+            }
+            try {
+              if (
+                publicationPeer &&
+                !binary &&
+                Buffer.isBuffer(message) &&
+                message
+                  .toString('ascii', 0, followControlPrefix.length)
+                  .startsWith(followControlPrefix)
+              ) {
+                // Terminal frames follow the data path and its final gate.
+                const suffix = message.toString(
+                  'ascii',
+                  followControlPrefix.length,
+                  followControlPrefix.length + 8,
+                );
+                if (suffix.startsWith('offer"') || suffix === 'release"') {
+                  const {
+                    type,
+                    peer: claimedPeer,
+                    id,
+                  } = JSON.parse(message.toString());
+                  const claimId = UuidSchema.parse(id);
+                  if (claimedPeer !== publicationPeer)
+                    throw Error('D_ENTRY_PUBLICATION_CLAIM');
+                  if (type === 'follow-publication-release') {
+                    followClaims.delete(claimId);
+                    return;
+                  }
+                  if (followClaims.has(claimId))
+                    throw Error('D_ENTRY_PUBLICATION_CLAIM');
+                  const now = globalThis.performance.now();
+                  for (const [pending, started] of followClaims) {
+                    if (
+                      now - started <
+                      accountPublicationClaimMaxMs + accountPublicationPinMaxMs
+                    )
+                      break;
+                    followClaims.delete(pending);
+                  }
+                  if (followClaims.size >= 32) {
+                    console.info('[d-entry] account follow claim queue full', {
+                      connectionRef,
+                      pendingClaims: followClaims.size,
+                    });
+                    return;
+                  }
+                  if (
+                    abort.signal.aborted ||
+                    accountCloseCode !== 1000 ||
+                    worker.readyState !== WebSocket.OPEN
+                  )
+                    return;
+                  followClaims.set(claimId, now);
+                  worker.ping(accountPublicationClaimPrefix + claimId);
+                  return;
+                }
               }
-            });
+            } catch (error) {
+              if (!abort.signal.aborted && accountFrames.listenerCount('error'))
+                accountFrames.emit('error', error);
+              return;
+            }
+            accountFrames.emit('message', message, binary);
+          };
+          if (accountFrames) {
+            worker.on('message', receiveAccountFrame);
+            worker.once('close', closeAccountFrames);
+          }
           // An older Worker may accept the socket without implementing
           // reconnect. Only a positive response from the fixed Worker
           // permits the browser to send the newer commands.
@@ -670,9 +755,6 @@ export function createDEntryNativeGateway({
               );
               if (account) ping(peer);
             }
-            // Clock the cross-hop pin from this Web process's outgoing claim.
-            // The Guest can only start its hold after Worker gets that claim.
-            const followClaims = new Map();
             const deniedStreams = new Set();
             async function finishStream(frame, proof, send, cancelWorker) {
               const { streamId } = frame;
@@ -764,35 +846,6 @@ export function createDEntryNativeGateway({
                   continue;
                 }
                 const delivered = JSON.parse(message.toString());
-                if (delivered.type === 'follow-publication-release') {
-                  if (delivered.peer !== publicationPeer)
-                    throw Error('D_ENTRY_PUBLICATION_CLAIM');
-                  followClaims.delete(UuidSchema.parse(delivered.id));
-                  continue;
-                }
-                if (delivered.type === 'follow-publication-offer') {
-                  const id = UuidSchema.parse(delivered.id);
-                  if (
-                    delivered.peer !== publicationPeer ||
-                    followClaims.has(id)
-                  )
-                    throw Error('D_ENTRY_PUBLICATION_CLAIM');
-                  const now = globalThis.performance.now();
-                  // A cancelled Worker claim can leave an offer without any
-                  // frame. Once its window closes, it can never be published.
-                  for (const [pending, started] of followClaims) {
-                    if (
-                      now - started <
-                      accountPublicationClaimMaxMs + accountPublicationPinMaxMs
-                    )
-                      break;
-                    followClaims.delete(pending);
-                  }
-                  if (followClaims.size >= 32) continue;
-                  followClaims.set(id, now);
-                  worker.ping(accountPublicationClaimPrefix + id);
-                  continue;
-                }
                 const proof = DEntryAccountPublicationSchema.parse(
                   delivered.proof,
                 );
@@ -828,6 +881,9 @@ export function createDEntryNativeGateway({
                       followFailureStages.has(stage)
                         ? stage
                         : 'follow-terminal',
+                      stage === 'follow-claim-timeout'
+                        ? terminal.error.details?.claimTiming
+                        : undefined,
                     );
                   }
                   frameLog.phase = 'stream-terminal';
@@ -1070,6 +1126,8 @@ export function createDEntryNativeGateway({
               await browserClosed;
             }
           } finally {
+            worker.off('message', receiveAccountFrame);
+            worker.off('close', closeAccountFrames);
             await accountDownlink?.return();
             abort.signal.removeEventListener('abort', terminate);
           }

@@ -337,13 +337,14 @@ export function createEmployeeSessionAuthority(
           }
           throw error;
         });
-      // Verify the live Guest preset outside PG before acquiring authority locks.
-      // Root claims and presets are immutable; the locked transaction below
-      // rechecks current revision, principal, VM/Host, and thread before pinning.
-      using presetLink = createLinkedAbortSignal([signal], {
-        timeoutMs: nativePromptPreparationMs,
-      });
-      await gate.assertPreset(binding, presetLink.signal);
+      // The workbench just verified the new native ID, placement and live
+      // preset inside create(). Its next step is the current-authority pin.
+      if (mode !== 'workbench') {
+        using presetLink = createLinkedAbortSignal([signal], {
+          timeoutMs: nativePromptPreparationMs,
+        });
+        await gate.assertPreset(binding, presetLink.signal);
+      }
       return withAuthority(
         context,
         host,

@@ -2860,6 +2860,36 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         expect(serialized).not.toContain(forbidden);
       }
 
+      const observed = new AbortController();
+      const postBoot = createAccountWorkbenchTiming(observed.signal);
+      try {
+        for (const kind of ['switch', 'new'] as const) {
+          const attempt = postBoot.onSelectStart(kind);
+          attempt.mark('navigation');
+          attempt.mark('receipt');
+          attempt.mark('directory');
+          attempt.finish('committed');
+          attempt.finish('cancelled');
+        }
+        expect(
+          timingEvents.filter(({ phase }) => phase === 'selection'),
+        ).toEqual(
+          ['switch', 'new'].map((kind) =>
+            expect.objectContaining({
+              kind,
+              outcome: 'committed',
+              startup: false,
+              durationMs: expect.any(Number),
+              navigationReadyMs: expect.any(Number),
+              hostReceiptMs: expect.any(Number),
+              directoryPublishedMs: expect.any(Number),
+            }),
+          ),
+        );
+      } finally {
+        observed.abort();
+      }
+
       // Clean cancel() disconnects observer when composer never mounts.
       hasBootChild = true;
       hasComposer = false;

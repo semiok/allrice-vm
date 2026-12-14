@@ -3,6 +3,8 @@ import type { TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   DEntryDelegationOriginSchema,
+  DEntryPromptReceiptSchema,
+  DEntryPromptRequestIdSchema,
   DEntryTaskActiveLimitSchema,
   DEntryTaskEditTextSchema,
   DEntryTaskEnqueueSchema,
@@ -62,6 +64,21 @@ const reservedInputKeys = [
   steeredIntoKey,
   admittedSteersKey,
 ] as const;
+
+function nativePromptAccepted(tx: TransactionSql) {
+  // Resume can clear the current attempt receipt. The execution fence
+  // keeps the original message and cursor for that same ticket.
+  return tx`(
+    (q.native_attempt_id is not null and q.native_receipt_id is not null
+      and q.native_message_id is not null and q.native_cursor is not null)
+    or (q.native_operation='resume' and exists (
+      select 1 from allrice_d_entry_account_execution_fences f
+      where f.person_id=q.person_id and f.organization_id=q.organization_id
+        and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+        and f.execution_id=q.id and f.message_id is not null and f.cursor is not null
+    ))
+  ) is true`;
+}
 
 function editableContentSql(tx: TransactionSql) {
   return tx`case
@@ -789,8 +806,6 @@ export function createIntakeMethods(
             await import('../d-entry-account-cutover.ts');
           await assertDEntryCutoverAdmission(tx, 'account');
         }
-        // A resume clears the current attempt's receipt before invoking the
-        // Guest. A3 keeps the exact original message and cursor for that ticket.
         const [row] = await tx<
           {
             workspace_id: string;
@@ -798,16 +813,8 @@ export function createIntakeMethods(
             native_accepted: boolean;
           }[]
         >`
-          select q.workspace_id,q.state,(
-            (q.native_attempt_id is not null and q.native_receipt_id is not null
-              and q.native_message_id is not null and q.native_cursor is not null)
-            or (q.native_operation='resume' and exists (
-              select 1 from allrice_d_entry_account_execution_fences f
-              where f.person_id=q.person_id and f.organization_id=q.organization_id
-                and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
-                and f.execution_id=q.id and f.message_id is not null and f.cursor is not null
-            ))
-          ) is true as native_accepted from allrice_d_entry_task_queue q
+          select q.workspace_id,q.state,${nativePromptAccepted(tx)}
+            as native_accepted from allrice_d_entry_task_queue q
           where q.id=${taskId} and q.source='prompt' and q.vm_id=${address.vmId}
             and q.native_session_id=${address.nativeSessionId}
             and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
@@ -827,6 +834,56 @@ export function createIntakeMethods(
           state: row.state,
           nativeAccepted: row.native_accepted,
         };
+      });
+    },
+
+    /** Recover the original prompt receipt after losing the HTTP response.
+     * An absent row supplies no evidence that a concurrent enqueue failed. */
+    readPromptReceipt(
+      context: RequestContext,
+      threadId: string,
+      originalRequestId: string,
+    ) {
+      if (
+        !context.sessionId ||
+        !context.workspaceId ||
+        context.actor.type !== 'user'
+      )
+        return deny();
+      const thread = UuidSchema.parse(threadId);
+      const requestId = DEntryPromptRequestIdSchema.parse(originalRequestId);
+      return transaction(async (tx) => {
+        if (!(await readContentPrincipal(context, tx))) return deny();
+        const [receipt] = await tx<
+          {
+            thread_visible: boolean;
+            state: DEntryTaskQueueState | null;
+            native_accepted: boolean | null;
+          }[]
+        >`
+          select ${authorizedQueueThread(tx, context, thread)} as thread_visible,
+                 admitted.state, admitted.native_accepted
+          from (select 1) request
+          left join lateral (
+            select q.state, ${nativePromptAccepted(tx)} as native_accepted
+            from allrice_d_entry_task_queue q
+            where q.request_id=${requestId} and q.source='prompt'
+              and q.thread_id=${thread} and q.login_session_id=${context.sessionId}
+              and ${visible(tx, context)}
+          ) admitted on true
+          where exists (select 1 from allrice_sessions login
+            join allrice_users person on person.id=login.user_id and person.status='active'
+            join allrice_organizations org on org.id=${context.organizationId} and org.archived_at is null
+            where login.id=${context.sessionId} and login.user_id=${context.actor.id}
+              and login.revoked_at is null and login.expires_at>clock_timestamp())`;
+        if (!receipt?.thread_visible) return deny();
+        return receipt.state === null
+          ? null
+          : DEntryPromptReceiptSchema.parse({
+              requestId,
+              state: receipt.state,
+              nativeAccepted: receipt.native_accepted,
+            });
       });
     },
 

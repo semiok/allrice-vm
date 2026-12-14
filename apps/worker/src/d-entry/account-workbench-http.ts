@@ -3040,6 +3040,9 @@ export function createDEntryAccountWorkbenchHandlers(
       async function claimFrame(delivery: AbortSignal, claim: FrameClaim) {
         if (pendingClaims.size >= 32)
           throw new FollowPublicationUnavailable('follow-claim-capacity');
+        const started = performance.now();
+        let offerSentAt: number | undefined;
+        let guestStartedAt: number | undefined;
         const id = randomUUID();
         const ready = new Promise<void>((resolve) => {
           pendingClaims.set(id, resolve);
@@ -3059,11 +3062,14 @@ export function createDEntryAccountWorkbenchHandlers(
                   peer: publicationPeer,
                   id,
                 }),
-              ),
+              ).then(() => {
+                offerSentAt = performance.now();
+              }),
               ready,
             ]),
             checking,
           );
+          guestStartedAt = performance.now();
           const held = await waitForDEntryAccountRead(
             claim(checking),
             checking,
@@ -3079,7 +3085,17 @@ export function createDEntryAccountWorkbenchHandlers(
             !delivery.aborted &&
             error === checking.reason
           )
-            throw new FollowPublicationUnavailable('follow-claim-timeout');
+            throw new FollowPublicationUnavailable('follow-claim-timeout', {
+              ...(offerSentAt !== undefined && {
+                offerSendMs: Math.round(offerSentAt - started),
+              }),
+              webWaitMs: Math.round(
+                (guestStartedAt ?? performance.now()) - started,
+              ),
+              ...(guestStartedAt !== undefined && {
+                guestWaitMs: Math.round(performance.now() - guestStartedAt),
+              }),
+            });
           const remote = remoteErrorOf(error);
           if (
             remote?.code === 'gateway/service-unavailable' &&
@@ -3251,6 +3267,8 @@ export function createDEntryAccountWorkbenchHandlers(
                   ? error.stage
                   : stage,
               budgetConsumedMs: Math.round(performance.now() - started),
+              ...(error instanceof FollowPublicationUnavailable &&
+                error.claimTiming && { claimTiming: error.claimTiming }),
               enqueued: sent !== undefined,
               isolated: isolatedStreamLoss,
               status: muxFailureStatus(error),

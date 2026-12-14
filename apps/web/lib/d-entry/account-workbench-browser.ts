@@ -1265,12 +1265,17 @@ export function createAccountWorkbenchBrowser(
     const threadId = selection.threadId ?? operationId;
     const { active, withTicket } = beginSelection(selection, options.signal);
     const observed = observeSelection(selection, threadId);
+    const selectTiming = timing.onSelectStart(
+      options.create ? 'new' : 'switch',
+    );
+    let committed = false;
     async function readSelection(
       target: DEntrySelectionInput,
       createId?: string,
     ) {
-      const reply = await withTicket((navigation) =>
-        request(
+      const reply = await withTicket((navigation) => {
+        selectTiming.mark('navigation');
+        return request(
           'select',
           {
             selection: selectionInput(target),
@@ -1278,8 +1283,8 @@ export function createAccountWorkbenchBrowser(
             ...(createId && { operationId: createId }),
           },
           active,
-        ),
-      );
+        );
+      });
       if (reply.status >= 500)
         throw new TemporarySelectionFailure('Session unavailable');
       if (reply.status === 404 && !createId && target.threadId) {
@@ -1331,9 +1336,9 @@ export function createAccountWorkbenchBrowser(
       )
         throw Error('Session unavailable');
       if (!observed.accepts(confirmed)) throw Error('Session unavailable');
+      selectTiming.mark('receipt');
       return { receipt, confirmed };
     }
-    const endSelectTiming = timing.onSelectStart();
     try {
       let { receipt, confirmed } = await readSelection(selection, operationId);
       active.throwIfAborted();
@@ -1355,6 +1360,7 @@ export function createAccountWorkbenchBrowser(
       if (receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       publishDirectory(receipt.directory);
+      selectTiming.mark('directory');
       active.throwIfAborted();
       const current = observed.confirms(confirmed);
       if (!current || receipt.directory.revision < directoryRevision)
@@ -1362,9 +1368,12 @@ export function createAccountWorkbenchBrowser(
       hostRoot = current;
       invalidateStartupReadRpcs();
       publishSelectedAddress();
+      committed = true;
       return receipt.threadId;
     } finally {
-      endSelectTiming();
+      selectTiming.finish(
+        committed ? 'committed' : active.aborted ? 'cancelled' : 'failed',
+      );
       observed.stop();
     }
   };

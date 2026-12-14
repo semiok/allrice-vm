@@ -7,6 +7,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import { TYPERT_REMOTE } from '@allrice/d-entry-principal/remote';
+import type { DEntryScopeIssue } from '../src/types.js';
 import {
   hostFixture,
   deferred,
@@ -49,6 +50,137 @@ async function close(
   });
   expect(await iterator.next()).toMatchObject({ done: true });
 }
+
+it('shares account page and follow catalog reads by employee authority and generation', async () => {
+  const fixture = await setup(issue(), false);
+  const root = SessionId('root');
+  const otherRoot = SessionId('other-root');
+  fixture.catalog.items = [summary(root), summary(otherRoot)];
+  const otherEmployee = randomUUID();
+  const permits = vi.fn(
+    async ({
+      employeeInstanceId,
+    }: Pick<DEntryScopeIssue['identity'], 'employeeInstanceId'>) =>
+      employeeInstanceId === fixture.selected.identity.employeeInstanceId ||
+      employeeInstanceId === otherEmployee,
+  );
+  fixture.host.provide('allriceAccountWorkspaceScope', { permits });
+  await fixture.host.plugin(PrincipalHost, {
+    ...fixture.config,
+    profile: [fixture.config.profile],
+  });
+  const observer = fixture.host.allricePrincipal.observeProfileGraph({
+    graph: () => ({ rev: 'shared-account-catalog' }),
+    onGraphChanged: () => () => {},
+  });
+  fixture.host.effect(() => observer.close);
+  await observer.ready;
+  const release = deferred();
+  const read = vi.fn(async (signal: AbortSignal) => {
+    await release.promise;
+    signal.throwIfAborted();
+  });
+  fixture.catalog.beforeList = read;
+  const streams: { dispose(): void }[] = [];
+
+  function pageFor(employeeInstanceId: string, nativeSessionId: string) {
+    const selected = {
+      ...fixture.selected,
+      access: 'page' as const,
+      scopeId: randomUUID(),
+      identity: {
+        ...fixture.selected.identity,
+        employeeInstanceId,
+        threadId: randomUUID(),
+      },
+      root: { ...fixture.selected.root, nativeSessionId },
+    };
+    const handle = TYPERT_REMOTE.methods['allricePrincipal/openScope'].invoke(
+      fixture.node.remote,
+      { issue: selected },
+    );
+    streams.push(handle);
+    const frames = handle[Symbol.asyncIterator]();
+    const first = frames.next();
+    void first.catch(() => {});
+    return { selected, handle, frames, first };
+  }
+  function follow(page: ReturnType<typeof pageFor>, target: SessionId) {
+    const handle = TYPERT_REMOTE.methods[
+      'allricePrincipal/streamScoped'
+    ].invoke(fixture.node.remote, {
+      call: {
+        kind: 'page',
+        scopeId: page.selected.scopeId,
+        endpoint: 'session/follow',
+        followId: randomUUID(),
+        args: {
+          allriceFollowPublication: true,
+          request: { address: { kind: 'session', sessionId: target } },
+        },
+      },
+    });
+    streams.push(handle);
+    return { handle, frames: handle[Symbol.asyncIterator]() };
+  }
+
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  try {
+    const employee = fixture.selected.identity.employeeInstanceId;
+    const cancelled = pageFor(employee, root);
+    const pages = Array.from({ length: 13 }, () => pageFor(employee, root));
+    const neighbor = pageFor(otherEmployee, otherRoot);
+    const refused = pageFor(randomUUID(), otherRoot);
+    await expect(refused.first).rejects.toThrow('PRINCIPAL_ISSUE_INVALID');
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(permits).toHaveBeenCalledTimes(16);
+
+    // Cancellation retires this page without discarding the raw read that
+    // its sibling pages still require.
+    cancelled.handle.send('close');
+    cancelled.handle.end();
+    expect(await cancelled.first).toMatchObject({ value: { type: 'closed' } });
+    expect(await cancelled.frames.next()).toMatchObject({ done: true });
+    expect(read.mock.calls.every(([signal]) => !signal.aborted)).toBe(true);
+    release.resolve();
+    for (const page of [...pages, neighbor])
+      expect(await page.first).toMatchObject({ value: { type: 'opened' } });
+
+    const wrong = follow(pages[0]!, otherRoot);
+    expect(await wrong.frames.next()).toMatchObject({
+      value: { type: 'page-error', error: { code: 'remote-access/denied' } },
+    });
+    expect(await wrong.frames.next()).toMatchObject({
+      value: { type: 'closed', scopeId: pages[0]!.selected.scopeId },
+    });
+    expect(await wrong.frames.next()).toMatchObject({ done: true });
+    const watched = pages.map((page) => follow(page, root));
+    for (const stream of watched)
+      expect(await stream.frames.next()).toMatchObject({
+        value: {
+          type: 'page-item',
+          value: { allriceFollowFrame: expect.any(String) },
+        },
+      });
+    expect(read).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(950);
+    expect(read).toHaveBeenCalledTimes(3);
+    fixture.host.emit('api-session/added', summary('new-root'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read).toHaveBeenCalledTimes(5);
+    await Promise.all(
+      watched.map(({ handle, frames }) => close(handle, frames)),
+    );
+    await Promise.all(
+      [...pages, neighbor].map(({ handle, frames }) => close(handle, frames)),
+    );
+  } finally {
+    release.resolve();
+    for (const stream of streams) stream.dispose();
+    vi.useRealTimers();
+  }
+});
 
 it('holds an ordinary native follow frame across a queued archive writer', async () => {
   const fixture = await setup(issue(), false);

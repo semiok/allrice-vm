@@ -190,6 +190,8 @@ Allrice 将归档状态接到既有 `allrice_chat_sessions.archived_at`，普通
 
 改名复用原生 SessionController 和 SessionTitle，归档复用 WorkspaceController 和 WorkspaceRegistry。账号控制以 Host 代际、原生根和操作号核对原操作终态。PG 只在核权与投影阶段持锁。Guest 保存成功回执，业务投影确认后才放行同根下一次写入。账号 Principal 在发布 pin 让位后和公开存储入口接收写入前检查撤权与登录截止时间。MET-225 沿现有原生子级控制、账号发布及会话归档行登记。
 
+MET-308 PR-5 沿用 DSH 的 SessionController 目录、历史分页、follow 和原生消息回执。账号 Principal 在同一 Host 和 Worker Peer 内按组织、用户、Workspace、员工实例及版本合并原生目录读取。每条流仍按已准入的根验证祖先链和归档状态，逐帧走 Worker 与 Web 的发布复核。缓存年龄从原生读取开始计时，发布 pin 继续使用 750ms。Web 可在业务帧等待发布时应答 Worker 的领取通知。首问按当前登录、会话及原 requestId 读取 A4 队列与 A3 原生回执，沿用已入队任务的执行语义。MET-225 更新账号历史发布与发送回执的门卫和单向账本接线。
+
 ## 第二批验收后的接线修复（2026-10-01）
 
 Office 1.3.2 继续复用官方指南、原生 Python 库和检查器，仅补充局部修改与重新上传历史成果的参数说明；相同文件通过权限与校验值确认后可继续原版本链。导出失败依据实际工具回执标记未交付，不能把历史文件当作新版。

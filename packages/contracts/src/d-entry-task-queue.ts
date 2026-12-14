@@ -28,6 +28,13 @@ export const DEntryTaskQueueStateSchema = z.enum([
 ]);
 export type DEntryTaskQueueState = z.infer<typeof DEntryTaskQueueStateSchema>;
 
+export const DEntryPromptRequestIdSchema = z.string().min(1).max(256);
+export const DEntryPromptReceiptSchema = z.strictObject({
+  requestId: DEntryPromptRequestIdSchema,
+  state: DEntryTaskQueueStateSchema,
+  nativeAccepted: z.boolean(),
+});
+
 export const DEntryTaskSourceSchema = z.enum([
   'prompt',
   'schedule',
@@ -267,7 +274,7 @@ export const DEntryTaskCancellationSchema = z.strictObject({
 });
 
 export const DEntryTaskEnqueueSchema = z.strictObject({
-  requestId: z.string().min(1).max(256),
+  requestId: DEntryPromptRequestIdSchema,
   input: z.record(z.string(), z.json()),
 });
 export type DEntryTaskEnqueue = z.infer<typeof DEntryTaskEnqueueSchema>;
