@@ -4,7 +4,12 @@ import {
   createDeniedWorkbenchQueryScope,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
-import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
+import {
+  employeeChoice,
+  employeeChoiceId,
+  employeeChoices,
+} from '../../../apps/web/app/chatflow/employee-instances';
+import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
 import { createEmployeePanelsHttpClient } from '../../../apps/web/lib/chatflow/employee-panel-data-http';
 import type {
@@ -48,6 +53,8 @@ export function bindEmployeeAccountPanels(
   let fileUnread: number | null = null;
   let fileRead = false;
   let fileReading: AbortSignal | undefined;
+  let colorRoster: Workspace['employees'] | undefined;
+  let employeeColors: EmployeePanelsSnapshot['employeeColors'];
 
   const notify = () => listeners.forEach((listener) => listener());
   const subscribe = (listener: () => void) => {
@@ -217,14 +224,6 @@ export function bindEmployeeAccountPanels(
       : null;
   }
 
-  function employeeManifest(view: EmployeeAccountActiveRoot) {
-    const workspace = workbench.getDirectory()?.workspace;
-    const employee =
-      workspace &&
-      employeeChoice(workspace, view.root.target.employeeInstanceId);
-    return employee?.currentVersion.manifest;
-  }
-
   function update() {
     const view = selection.getSnapshot();
     const authority = workbench.queryReadAuthority?.() ?? signal;
@@ -238,19 +237,47 @@ export function bindEmployeeAccountPanels(
           .get?.('allriceWorkbenchQueries')
           ?.document.isDenied(view.root.target)),
     );
-    const name = view && employeeManifest(view)?.name;
+    const workspace = workbench.getDirectory()?.workspace;
+    const roster =
+      !denied && view && workspace?.workspaceId === view.root.target.workspaceId
+        ? workspace
+        : undefined;
+    if (roster?.employees !== colorRoster) {
+      colorRoster = roster?.employees;
+      employeeColors = roster
+        ? Object.fromEntries(
+            employeeChoices(roster).map((employee) => [
+              employeeChoiceId(employee),
+              employee.currentVersion.manifest.appearance?.accentColor,
+            ]),
+          )
+        : undefined;
+    }
+    const name =
+      view &&
+      workspace &&
+      employeeChoice(workspace, view.root.target.employeeInstanceId)
+        ?.currentVersion.manifest.name;
     if (
       view === selected &&
       authority === selectedReadAuthority &&
       denied === selectedDenied &&
       snapshot?.files.currentEmployee
     ) {
-      if (!name || name === snapshot.files.currentEmployee.name) return;
+      if (
+        (!name || name === snapshot.files.currentEmployee.name) &&
+        employeeColors === snapshot.employeeColors
+      )
+        return;
       snapshot = {
         ...snapshot,
+        employeeColors,
         files: {
           ...snapshot.files,
-          currentEmployee: { ...snapshot.files.currentEmployee, name },
+          currentEmployee: {
+            ...snapshot.files.currentEmployee,
+            name: name || snapshot.files.currentEmployee.name,
+          },
         },
       };
       notify();
@@ -376,6 +403,7 @@ export function bindEmployeeAccountPanels(
       publicationManagement: { organizationId, employeeInstanceId, threadId },
       filesUnread: null,
       filesUnreadSource: fileUnreadSource,
+      employeeColors,
       materials: {
         ...common,
         queryScope: materialsQueryScope,
@@ -417,6 +445,7 @@ export function bindEmployeeAccountPanels(
 
   ctx.effect(() => {
     const off = selection.subscribe(update);
+    const offDirectory = workbench.subscribeDirectory?.(update);
     const offReadAuthority = workbench.subscribeQueryReadAuthority?.(update);
     const offAccess = ctx
       .get?.('allriceWorkbenchQueries')
@@ -424,6 +453,7 @@ export function bindEmployeeAccountPanels(
     update();
     return () => {
       off();
+      offDirectory?.();
       offReadAuthority?.();
       offAccess?.();
       panelLifetime?.abort();

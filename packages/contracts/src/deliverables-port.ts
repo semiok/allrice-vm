@@ -75,7 +75,11 @@ export const DeliverableUploadResultProjectionSchema = z
 export const NativeDeliveryResolutionSchema =
   DeliverableUploadResultProjectionSchema.extend({
     previewFile: z
-      .strictObject({ fileName: z.string().min(1), mediaType: z.string() })
+      .strictObject({
+        fileName: z.string().min(1),
+        mediaType: z.string(),
+        sizeBytes: z.number().int().nonnegative().optional(),
+      })
       .optional(),
     scienceBundle: z
       .strictObject({
@@ -84,6 +88,18 @@ export const NativeDeliveryResolutionSchema =
       })
       .optional(),
   });
+export const NativeDeliveryBatchCoordinatesSchema = z
+  .array(
+    z.strictObject({
+      coordinate: z.hash('sha256'),
+      occurrence: z.hash('sha256'),
+    }),
+  )
+  .min(1)
+  .max(32);
+export const NativeDeliveryBatchResolutionSchema = z
+  .array(NativeDeliveryResolutionSchema.nullable())
+  .max(32);
 export const DeliverableObjectQueryProjectionSchema = z
   .object({ objectId: UuidSchema })
   .strict();

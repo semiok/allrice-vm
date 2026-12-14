@@ -75,6 +75,7 @@ import css from './enterprise-materials-panel.module.css';
 import nativeFiles from './dsh-upstream/files/FilesBody.module.css';
 import { FileRow } from './dsh-upstream/files/FileRow';
 import { formatFileListDate } from '../../lib/chatflow/file-list-date';
+import { formatWorkbenchFileSize } from '../../lib/chatflow/file-size';
 import {
   clearMaterialsScopeOnDenial,
   ENTERPRISE_MATERIALS_RESOURCE,
@@ -471,17 +472,29 @@ export function EnterpriseMaterialsPanel(props: {
   };
   const downloadUrl = (r: ReferenceRevision) =>
     `/api/v1/references/revisions/${r.revisionId}/download?workspaceId=${encodeURIComponent(props.workspaceId)}`;
-  const quoteDisabled = (r: ReferenceRevision) =>
-    !!props.readOnly ||
-    !!activeAction?.busy ||
-    !!getDeniedRevisions()?.has(r.revisionId) ||
-    r.status !== 'active' ||
-    r.processing !== 'ready';
+  function quoteUnavailable(r: ReferenceRevision) {
+    if (props.readOnly) return '当前会话为只读，暂不可引用到对话。';
+    if (getDeniedRevisions()?.has(r.revisionId) || r.status !== 'active')
+      return '当前资料已不可用，暂不可引用到对话。';
+    switch (r.processing) {
+      case 'unsupported':
+        return '当前格式暂不支持全文检索，暂不可引用到对话。';
+      case 'failed':
+        return '资料处理失败，重新处理成功后可引用。';
+      case 'uploading':
+        return '资料正在上传，处理完成后可引用。';
+      case 'saved':
+      case 'processing':
+        return '资料正在处理中，完成后可引用。';
+      case 'ready':
+        return activeAction?.busy ? '当前操作完成后可引用。' : undefined;
+    }
+  }
 
   async function quote(r: ReferenceRevision) {
     if (
       queryScope.signal.aborted ||
-      quoteDisabled(r) ||
+      quoteUnavailable(r) ||
       !props.active ||
       !props.viewerId
     )
@@ -673,15 +686,18 @@ export function EnterpriseMaterialsPanel(props: {
     disabled = false,
     className?: string,
     quoteControl = false,
+    disabledReason?: string,
   ) => {
     return (
-      <Tooltip label={label} side="bottom" portal>
+      <Tooltip label={disabledReason ?? label} side="bottom" portal>
         <span data-reference-quote={quoteControl || undefined}>
           {className ? (
             <IconButton
               aria-label={label}
+              aria-description={disabledReason}
               onClick={onClick}
               disabled={disabled}
+              focusableWhenDisabled={Boolean(disabledReason)}
               size="xs"
               variant="ghost"
               type="button"
@@ -692,14 +708,29 @@ export function EnterpriseMaterialsPanel(props: {
           ) : (
             <DocumentToolbarButton
               aria-label={label}
+              aria-description={disabledReason}
               onClick={onClick}
               disabled={disabled}
+              focusableWhenDisabled={Boolean(disabledReason)}
             >
               {icon}
             </DocumentToolbarButton>
           )}
         </span>
       </Tooltip>
+    );
+  };
+
+  const quoteIcon = (r: ReferenceRevision, inList = false) => {
+    const reason = quoteUnavailable(r);
+    return iconAction(
+      '引用到对话',
+      <IconPlusOutlineRegular size={inList ? 15 : 16} />,
+      () => void quote(r),
+      Boolean(reason),
+      inList ? nativeFiles.tool : undefined,
+      true,
+      reason,
     );
   };
 
@@ -745,6 +776,7 @@ export function EnterpriseMaterialsPanel(props: {
     );
 
   const actionError = activeAction?.error || download.error;
+  const detailQuoteUnavailable = reference && quoteUnavailable(reference);
   return (
     <section
       className={`${files.panel} ${css.panel} ${reference ? css.detail : ''}`}
@@ -794,14 +826,7 @@ export function EnterpriseMaterialsPanel(props: {
                         onCancel={cancelQuote}
                       />
                     )}
-                  {iconAction(
-                    '引用到对话',
-                    <IconPlusOutlineRegular size={16} />,
-                    () => void quote(reference),
-                    quoteDisabled(reference),
-                    undefined,
-                    true,
-                  )}
+                  {quoteIcon(reference)}
                 </>
               ),
               trailingActions: (
@@ -863,6 +888,8 @@ export function EnterpriseMaterialsPanel(props: {
               footer: (
                 <footer className={files.detailFooter}>
                   <dl className={files.metadata}>
+                    <dt>文件大小</dt>
+                    <dd>{formatWorkbenchFileSize(reference.sizeBytes)}</dd>
                     <dt>范围</dt>
                     <dd>{audienceLabel(reference)}</dd>
                     <dt>发布人</dt>
@@ -874,17 +901,29 @@ export function EnterpriseMaterialsPanel(props: {
                     </dd>
                   </dl>
                   <div className={files.detailActions}>
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className={files.detailActionButton}
-                      startIcon={<IconPlusOutlineRegular size={16} />}
-                      disabled={quoteDisabled(reference)}
-                      onClick={() => void quote(reference)}
+                    <Tooltip
+                      label={detailQuoteUnavailable ?? '引用到对话'}
+                      side="bottom"
+                      portal
                     >
-                      引用到对话
-                    </Button>
+                      <span>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          className={files.detailActionButton}
+                          startIcon={<IconPlusOutlineRegular size={16} />}
+                          aria-description={detailQuoteUnavailable}
+                          disabled={Boolean(detailQuoteUnavailable)}
+                          focusableWhenDisabled={Boolean(
+                            detailQuoteUnavailable,
+                          )}
+                          onClick={() => void quote(reference)}
+                        >
+                          引用到对话
+                        </Button>
+                      </span>
+                    </Tooltip>
                     {scopedDownload ? (
                       <Button
                         type="button"
@@ -1016,7 +1055,16 @@ export function EnterpriseMaterialsPanel(props: {
                       {catalog.references
                         .filter((r) => r.publication)
                         .map((r) => {
-                          const subtitle = `${r.purpose} · ${r.publication!.publisherId === props.viewerId ? '我' : r.publication!.publisherName} · ${formatFileListDate(r.createdAt)}`;
+                          const subtitle = [
+                            formatWorkbenchFileSize(r.sizeBytes),
+                            r.purpose?.trim(),
+                            r.publication!.publisherId === props.viewerId
+                              ? '我'
+                              : r.publication!.publisherName,
+                            formatFileListDate(r.createdAt),
+                          ]
+                            .filter(Boolean)
+                            .join(' · ');
                           const searchMatches = query.trim()
                             ? catalog.matches.filter(
                                 (match) => match.revisionId === r.revisionId,
@@ -1070,14 +1118,7 @@ export function EnterpriseMaterialsPanel(props: {
                                         onCancel={cancelQuote}
                                       />
                                     )}
-                                  {iconAction(
-                                    '引用到对话',
-                                    <IconPlusOutlineRegular size={15} />,
-                                    () => void quote(r),
-                                    quoteDisabled(r),
-                                    nativeFiles.tool,
-                                    true,
-                                  )}
+                                  {quoteIcon(r, true)}
                                   <MaterialMenu
                                     active={props.active}
                                     disabled={deniedRevisions?.has(

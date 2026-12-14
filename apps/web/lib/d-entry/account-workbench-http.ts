@@ -31,6 +31,9 @@ import {
   type DEntryAccountPublicationSource,
   DataAccessError,
   DEntryAccountPublicationSchema,
+  EmployeeInstanceError,
+  IdentityError,
+  requireDEntryNativeIdentity,
 } from '@allrice/database';
 import { cookies } from 'next/headers';
 import { z } from 'zod';
@@ -395,6 +398,88 @@ export async function controlAccountWorkbench(
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
     switch (operation) {
+      case 'renew': {
+        if (
+          request.headers.get('x-allrice-expected-session-id') !==
+          input.context.sessionId
+        )
+          throw new DataAccessError('authentication_required');
+        const { selection, vmId, manifestSha256 } = z
+          .strictObject({
+            selection: accountBootstrapSchema.shape.initial,
+            vmId: UuidSchema,
+            manifestSha256:
+              accountBootstrapSchema.shape.profile.shape.manifestSha256,
+          })
+          .parse(await request.json());
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== selection.workspaceId
+        )
+          return reply(new Response(null, { status: 410 }));
+        let upstream: Response;
+        try {
+          upstream = await requestAccountWorkbench(input, 'bootstrap', {
+            selection,
+          });
+        } catch (error) {
+          if (error instanceof DEntryWorkerProblem && error.status === 404) {
+            // Bootstrap conceals scoped 404s. Only confirmed loss of this
+            // selection retires the displayed document.
+            try {
+              await requireDEntryNativeIdentity(input.context, selection);
+            } catch (authority) {
+              if (
+                (authority instanceof DataAccessError &&
+                  (authority.code === 'authorization_denied' ||
+                    authority.code === 'not_found')) ||
+                (authority instanceof EmployeeInstanceError &&
+                  authority.code === 'instance_archived')
+              )
+                return reply(new Response(null, { status: 410 }));
+              throw authority;
+            }
+          }
+          throw error;
+        }
+        if (upstream.status === 202) {
+          const preparation = await readDEntryWorkerJson(
+            upstream,
+            accountPreparationResult.parse,
+          );
+          if (
+            !bindBrowserReply(request, upstream, input, {
+              workspaceId: selection.workspaceId,
+            })
+          )
+            return reply(new Response(null, { status: 503 }));
+          return reply(Response.json(preparation, { status: 202 }));
+        }
+        const renewed = await readDEntryWorkerJson(
+          upstream,
+          accountBootstrapSchema.parse,
+        );
+        assertInitialScope(input, selection, renewed);
+        if (
+          renewed.vmId !== vmId ||
+          renewed.profile.manifestSha256 !== manifestSha256
+        )
+          throw new DEntryDependencyUnavailable('native-route');
+        if (
+          !bindBrowserReply(
+            request,
+            upstream,
+            input,
+            {
+              workspaceId: selection.workspaceId,
+              accountId: renewed.accountId,
+            },
+            renewed.directory,
+          )
+        )
+          return reply(new Response(null, { status: 503 }));
+        return reply(Response.json(renewed));
+      }
       case 'first-entry': {
         const fields = accountFirstEntryRequest.parse(await request.json());
         if (
@@ -801,6 +886,17 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
+    if (
+      operation === 'renew' &&
+      error instanceof IdentityError &&
+      (error.code === 'authorization_denied' ||
+        (error.code === 'tenant_context_invalid' &&
+          UuidSchema.safeParse(request.headers.get('x-allrice-organization-id'))
+            .success &&
+          UuidSchema.safeParse(request.headers.get('x-allrice-workspace-id'))
+            .success))
+    )
+      return reply(new Response(null, { status: 410 }));
     if (
       operation === 'status' &&
       error instanceof DEntryWorkerProblem &&

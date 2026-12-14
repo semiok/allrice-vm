@@ -42,7 +42,8 @@ describe('explicit browser panel client, without BFF identity or business writes
     const names = Object.keys(
       unboundEmployeePanelDataClient,
     ) as EmployeePanelDataMethod[];
-    expect(names).toHaveLength(18);
+    expect(names).toHaveLength(19);
+    expect(names).toContain('resolveNativeDeliveryBatch');
     for (const name of names) {
       const call = unboundEmployeePanelDataClient[name] as (
         input: unknown,

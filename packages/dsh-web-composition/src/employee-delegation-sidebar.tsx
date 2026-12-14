@@ -12,7 +12,11 @@ import type {
   ComposerAttachmentsProps,
   ConversationViewsProps,
 } from '@deepseek-ai/dsh-client-ui-conversation/client';
-import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  IconStopFillRegular,
+  StateDot,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
 import type { SidebarRightTabInfo } from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {
   PropsRenderFactories,
@@ -30,7 +34,7 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
-import css from './employee-delegation-team.module.css';
+import css from './employee-delegation-sidebar.module.css';
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -112,9 +116,11 @@ function Conversation({
   SessionProvider,
   renderSlot,
   unavailable,
+  canStop,
 }: PropsRenderSlots<'allrice.team.conversation'> & {
   reference: SessionReference;
   unavailable(): void;
+  canStop(): boolean;
 }) {
   const session = reference.binding.session;
   const { openState, blank, removed, running } = useSyncExternalStore(
@@ -122,6 +128,14 @@ function Conversation({
     () => session.getSnapshot(),
   );
   const failed = removed || openState === 'error';
+  const [stopping, setStopping] = useState(false);
+  const [stopFailed, setStopFailed] = useState(false);
+  useEffect(() => {
+    if (!running) {
+      setStopping(false);
+      setStopFailed(false);
+    }
+  }, [running]);
   useEffect(() => {
     if (failed) unavailable();
   }, [failed, unavailable]);
@@ -132,6 +146,35 @@ function Conversation({
     return <ConversationStatus>这段会话还没有消息。</ConversationStatus>;
   return (
     <EmployeeDelegationReadOnly.Provider value={true}>
+      {running && canStop() && (
+        <header className={css.stopToolbar}>
+          {stopFailed && <span role="alert">停止失败，请重试。</span>}
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            tone="danger"
+            startIcon={<IconStopFillRegular size={14} />}
+            disabled={stopping}
+            onClick={async () => {
+              if (stopping || !canStop() || !session.getSnapshot().running)
+                return;
+              setStopping(true);
+              setStopFailed(false);
+              try {
+                const result = await session.cancel();
+                if (result.ok) return;
+              } catch {
+                // Keep reading the member's live status if the command fails.
+              }
+              setStopping(false);
+              setStopFailed(true);
+            }}
+          >
+            {stopping ? '正在停止…' : '停止生成'}
+          </Button>
+        </header>
+      )}
       <SessionProvider session={reference}>
         {renderSlot('allrice.team.conversation', {})}
       </SessionProvider>
@@ -593,6 +636,32 @@ export function bindEmployeeDelegationSidebar(
     return history.reference;
   }
 
+  function canStop(nativeSessionId: string) {
+    const source = selected();
+    if (!source) return false;
+    const team = teams.get(source);
+    if (
+      team?.roster?.[0]?.nativeSessionId !== source.root.target.nativeSessionId
+    )
+      return false;
+    for (const target of team.tabs.values()) {
+      if (
+        !target ||
+        target === 'read-failed' ||
+        target.stop.signal.aborted ||
+        target.member.nativeSessionId !== nativeSessionId
+      )
+        continue;
+      const history = histories.get(target);
+      return (
+        !!history &&
+        !history.stop.signal.aborted &&
+        history.reference.binding.session.getSnapshot().running
+      );
+    }
+    return false;
+  }
+
   ctx.effect(() =>
     ctx.sidebarRightTabs.register({
       id: tabKind,
@@ -707,6 +776,9 @@ export function bindEmployeeDelegationSidebar(
                 {...slots}
                 reference={held.reference}
                 unavailable={held.unavailable}
+                canStop={() =>
+                  !held.signal.aborted && canStop(held.reference.sessionId)
+                }
               />
             ) : (
               <ConversationStatus loading>{loadingText}</ConversationStatus>
@@ -744,6 +816,7 @@ export function bindEmployeeDelegationSidebar(
   );
 
   return {
+    canStop,
     readTeam,
     subscribe,
     grantGeneration,

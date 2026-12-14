@@ -25,6 +25,7 @@ import {
   IconWarningTriangleOutlineRegular,
   Input,
   SegmentedControl,
+  StateDot,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PropsRuntime,
@@ -49,6 +50,7 @@ import {
 import {
   ScienceAnnotationAnchorSchema,
   type ScienceAnnotationAnchor,
+  type ScienceCitationRecheckEntry,
   type ScienceManifestType,
 } from '@allrice/contracts';
 import '@allrice/ui/tokens.css';
@@ -77,6 +79,7 @@ import {
   sharedScienceReviewBoardCache,
   type RevisionDraftClientResponse,
   type ScienceAnnotationClient,
+  type ScienceCitationRecheckItem,
   type ScienceBundleListClientResponse,
   type ScienceBundleListItemClient,
   type ScienceBundleSeriesClientResponse,
@@ -348,7 +351,7 @@ function citationItemLabel(
     case 'verified':
       return '已核验';
     case 'warn_unverified':
-      return '待核验';
+      return '暂未核验';
     case 'blocked_retracted':
       return '已撤稿（阻断）';
     case 'blocked_fabricated':
@@ -819,41 +822,109 @@ function ScienceRasterImage({
   title: string;
   onSize?: (aspectRatio: number) => void;
 }) {
-  const [blobUrl, setBlobUrl] = useState<string | null>();
+  const {
+    organizationId,
+    workspaceId,
+    viewerId,
+    loginSessionId,
+    employeeInstanceId,
+  } = scope;
+  const authority = cache.getBoardAuthority();
+  const [attempt, setAttempt] = useState(0);
+  const key = JSON.stringify([scienceReviewBoardScopeKey(scope), url, attempt]);
+  const [result, setResult] = useState<{
+    key: string;
+    authority: AbortSignal;
+    objectUrl?: string;
+    ready?: boolean;
+  }>();
+  const visible =
+    result?.key === key && result.authority === authority && !authority.aborted
+      ? result
+      : undefined;
   useEffect(() => {
     const controller = new AbortController();
     let objectUrl: string | undefined;
-    const pending = cache.readRaster(scope, url, controller.signal);
-    const authority = cache.getScopeSignal();
+    const pending = cache.readRaster(
+      {
+        organizationId,
+        workspaceId,
+        viewerId,
+        loginSessionId,
+        employeeInstanceId,
+      },
+      url,
+      controller.signal,
+    );
+    const authority = cache.getBoardAuthority();
+    const signal = AbortSignal.any([controller.signal, authority]);
+    const clear = () => {
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = undefined;
+    };
+    authority.addEventListener('abort', clear, { once: true });
     void pending
       .then((blob) => {
-        if (controller.signal.aborted || authority.aborted) return;
+        if (signal.aborted) return;
         objectUrl = URL.createObjectURL(blob);
-        setBlobUrl(objectUrl);
+        setResult({ key, authority, objectUrl });
       })
       .catch(() => {
-        if (!controller.signal.aborted) setBlobUrl(null);
+        if (!signal.aborted) setResult({ key, authority });
       });
     return () => {
       controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      authority.removeEventListener('abort', clear);
+      clear();
     };
-  }, [cache, scope, url]);
-  if (!blobUrl)
-    return blobUrl === null ? (
-      <p role="status" className={css.emptyBody}>
-        此静态图当前无法预览。
-      </p>
-    ) : null;
+  }, [
+    cache,
+    key,
+    url,
+    organizationId,
+    workspaceId,
+    viewerId,
+    loginSessionId,
+    employeeInstanceId,
+  ]);
   return (
-    <img
-      src={blobUrl}
-      alt={`${title} 高分辨率静态渲染图`}
-      className={css.rasterImg}
-      onLoad={({ currentTarget: image }) =>
-        onSize?.(image.naturalHeight / image.naturalWidth)
-      }
-    />
+    <>
+      {!visible?.ready && (
+        <div className={css.rasterStatus} role="status">
+          {visible && !visible.objectUrl ? (
+            <>
+              此静态图当前无法预览。
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setAttempt((value) => value + 1)}
+              >
+                重试
+              </Button>
+            </>
+          ) : (
+            <>
+              <StateDot state="ongoing" />
+              正在加载高清图谱…
+            </>
+          )}
+        </div>
+      )}
+      {visible?.objectUrl && (
+        <img
+          src={visible.objectUrl}
+          alt={`${title} 高分辨率静态渲染图`}
+          className={css.rasterImg}
+          hidden={!visible.ready}
+          onLoad={({ currentTarget: image }) => {
+            if (authority.aborted) return;
+            onSize?.(image.naturalHeight / image.naturalWidth);
+            setResult({ ...visible, ready: true });
+          }}
+          onError={() => setResult({ key, authority })}
+        />
+      )}
+    </>
   );
 }
 
@@ -1522,23 +1593,124 @@ function ScienceCharacterizationPlot({
   );
 }
 
+const recheckProviders = {
+  crossref: 'Crossref',
+  openalex: 'OpenAlex',
+  semantic_scholar: 'Semantic Scholar',
+  retraction_watch: '撤稿数据库',
+} as const;
+const recheckReasons: Record<string, string> = {
+  rate_limited: '请求频率受限',
+  timeout: '暂时未响应',
+  unavailable: '服务暂时不可用',
+  network_error: '连接暂时不可用',
+  upstream_error: '服务暂时不可用',
+  not_found: '暂未找到记录',
+};
+const citationReasons: Record<string, string> = {
+  invalid_doi: 'DOI 格式无效',
+  invalid_doi_syntax: 'DOI 格式无效',
+  doi_not_found_crossref_and_openalex: 'Crossref 与 OpenAlex 均未找到该 DOI',
+  metadata_author_mismatch: '作者信息存在差异',
+  metadata_year_mismatch: '出版年份存在差异',
+  metadata_title_mismatch: '标题信息存在差异',
+  batch_budget_exhausted: '核验时间已达上限',
+  batch_budget_exceeded: '核验时间已达上限',
+  citation_batch_limit_exceeded: '本批引用数量超过核验上限',
+  retraction_watch_hit: '撤稿数据库已收录撤稿记录',
+  openalex_is_retracted: 'OpenAlex 标记该文献已撤稿',
+  crossref_type_retraction: 'Crossref 将该记录标记为撤稿',
+  citation_declaration_unavailable:
+    '原始引用声明不可用，本次仅复核 DOI，沿用原审计状态',
+};
+
+function citationDetailText(detail: string | undefined) {
+  return detail
+    ?.split(' · ')
+    .map((reason) => {
+      if (citationReasons[reason]) return citationReasons[reason];
+      for (const [code, name] of Object.entries(recheckProviders)) {
+        if (!reason.startsWith(code + '_')) continue;
+        const outcome = recheckReasons[reason.slice(code.length + 1)];
+        return name + ' ' + (outcome ?? '暂未返回核验结果');
+      }
+      return /[\u3400-\u9fff]/u.test(reason) ? reason : '暂无进一步核验说明';
+    })
+    .join(' · ');
+}
+
 function L1CitationPopover({
   receipt,
+  recheck,
 }: {
   receipt: ScienceBundleVersionClient['receipt'];
+  recheck?: (
+    entries: readonly ScienceCitationRecheckEntry[],
+    signal: AbortSignal,
+  ) => Promise<ScienceCitationRecheckItem[]>;
 }) {
+  const active = useRef<AbortController>(undefined);
+  const [checked, setChecked] = useState<
+    ReadonlyMap<number, ScienceCitationRecheckItem>
+  >(new Map());
+  const [pending, setPending] = useState<readonly number[]>([]);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => () => active.current?.abort(), []);
   if (!receipt || receipt.citationVerdict === 'not_applicable') return null;
   const { citationSummary: summary, citationVerdict: verdict } = receipt;
-  const attention = summary.items.filter(
-    ({ verdict }) => verdict !== 'verified',
+  const items = summary.items.map((item) => {
+    const latest =
+      item.entryIndex === undefined ? undefined : checked.get(item.entryIndex);
+    return latest
+      ? {
+          ...item,
+          source: '重新核验',
+          verdict: latest.verdict,
+          detail: latest.detail,
+        }
+      : item;
+  });
+  const attention = items.filter(({ verdict }) => verdict !== 'verified');
+  const verified = items.filter(({ verdict }) => verdict === 'verified');
+  const reviewable = attention.flatMap(({ doi, entryIndex }) =>
+    entryIndex !== undefined && isSafeDoiHref(doi) ? [{ entryIndex, doi }] : [],
   );
-  const verified = summary.items.filter(
-    ({ verdict }) => verdict === 'verified',
-  );
-  const rows = (items: typeof summary.items) => (
+  const verifiedCount =
+    summary.verified +
+    verified.length -
+    summary.items.filter(({ verdict }) => verdict === 'verified').length;
+
+  async function retry(entries: readonly ScienceCitationRecheckEntry[]) {
+    if (active.current || !recheck) return;
+    const controller = new AbortController();
+    active.current = controller;
+    setPending(entries.map(({ entryIndex }) => entryIndex));
+    setFailed(false);
+    try {
+      const results = await recheck(entries, controller.signal);
+      if (!controller.signal.aborted)
+        setChecked(
+          (before) =>
+            new Map([
+              ...before,
+              ...results.map((item) => [item.entryIndex, item] as const),
+            ]),
+        );
+    } catch {
+      if (!controller.signal.aborted) setFailed(true);
+    } finally {
+      if (active.current === controller) {
+        active.current = undefined;
+        if (!controller.signal.aborted) setPending([]);
+      }
+    }
+  }
+
+  const rows = (items: typeof summary.items, allowRetry = false) => (
     <div className={css.l1RowList}>
       {items.map((item, index) => {
         const href = isSafeDoiHref(item.doi);
+        const { entryIndex } = item;
         return (
           <div
             key={`${item.doi}:${index}`}
@@ -1568,8 +1740,19 @@ function L1CitationPopover({
             {item.title && <div className={css.l1DoiTitle}>{item.title}</div>}
             <div className={css.l1DoiMeta}>
               {item.source}
-              {item.detail ? ` · ${item.detail}` : ''}
+              {item.detail ? ` · ${citationDetailText(item.detail)}` : ''}
             </div>
+            {allowRetry && recheck && href && entryIndex !== undefined && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={pending.length > 0}
+                aria-label={'重新核验 ' + item.doi}
+                onClick={() => void retry([{ entryIndex, doi: item.doi }])}
+              >
+                {pending.includes(entryIndex) ? '核验中…' : '重新核验'}
+              </Button>
+            )}
           </div>
         );
       })}
@@ -1586,14 +1769,14 @@ function L1CitationPopover({
             size="sm"
             className={css.l1Trigger}
             data-verdict={verdict}
-            aria-label={`引用已核验 ${summary.verified}/${summary.total}，查看明细`}
+            aria-label={`引用已核验 ${verifiedCount}/${summary.total}，查看明细`}
           >
             {verdict === 'warn' ? (
               <IconWarningTriangleOutlineRegular size={13} />
             ) : (
               <IconCheckCircleFillRegular size={13} />
             )}
-            引用已核验 {summary.verified}/{summary.total}
+            引用已核验 {verifiedCount}/{summary.total}
           </Button>
         }
       />
@@ -1614,7 +1797,22 @@ function L1CitationPopover({
             }
           />
         </div>
-        {attention.length > 0 && rows(attention)}
+        {recheck && reviewable.length > 0 && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={pending.length > 0}
+            onClick={() => void retry(reviewable)}
+          >
+            批量重新核验
+          </Button>
+        )}
+        {failed && (
+          <p className={css.l1PopoverDesc} role="alert">
+            暂时无法重新核验，请重试。
+          </p>
+        )}
+        {attention.length > 0 && rows(attention, true)}
         {summary.archiveWarningCount ? (
           <p className={css.l1PopoverDesc}>
             {summary.archiveWarningCount} 个归档无法检查
@@ -1625,10 +1823,16 @@ function L1CitationPopover({
         )}
         {verified.length > 0 && (
           <details className={css.l1Verified}>
-            <summary>已通过（{summary.verified}）</summary>
+            <summary>已通过（{verifiedCount}）</summary>
             {rows(verified)}
           </details>
         )}
+        <details className={css.l1Verified}>
+          <summary>
+            原交付审计回执（{summary.verified}/{summary.total} 已核验）
+          </summary>
+          {rows(summary.items)}
+        </details>
       </PopoverContent>
     </Popover>
   );
@@ -3026,7 +3230,23 @@ function ScienceReviewBoardContent({
           ) : null}
         </div>
         <div className={css.rbHeadRight}>
-          <L1CitationPopover key={receipt?.id} receipt={receipt} />
+          <L1CitationPopover
+            key={receipt?.id}
+            receipt={receipt}
+            recheck={
+              activeVersion && seriesData && receipt
+                ? (entries, signal) =>
+                    cache.recheckCitations(
+                      scopeRef.current,
+                      seriesData.seriesId,
+                      activeVersion.versionId,
+                      receipt.id,
+                      entries,
+                      signal,
+                    )
+                : undefined
+            }
+          />
           <Button
             type="button"
             variant="ghost"

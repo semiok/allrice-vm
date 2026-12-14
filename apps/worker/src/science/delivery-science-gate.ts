@@ -711,12 +711,12 @@ export async function extractScienceDeliveryArtifacts(
     }
   }
 
-  for (const file of files) {
-    if (
-      !isScienceRaster(file.format, file.object.mediaType) ||
-      !boundedRaster(file.bytes, file.object.mediaType, 'science')
-    )
-      continue;
+  const rasterFiles = files.filter(
+    (file) =>
+      isScienceRaster(file.format, file.object.mediaType) &&
+      boundedRaster(file.bytes, file.object.mediaType, 'science'),
+  );
+  for (const file of rasterFiles) {
     const sources = manifests.filter(({ file: manifest, entries }) => {
       const relativePath = posix.relative(
         posix.dirname(manifest.path),
@@ -745,7 +745,15 @@ export async function extractScienceDeliveryArtifacts(
     const type =
       sources.length === 1
         ? sources[0]!.type
-        : sources.length === 0 && file === files[0] && hasTopLevelReferences
+        : manifests.length === 0 &&
+            ((file === files[0] && hasTopLevelReferences) ||
+              (rasterFiles.length === 1 &&
+                hasTopLevelReferences &&
+                files.some(
+                  (candidate) =>
+                    candidate.format === 'docx' &&
+                    posix.dirname(candidate.path) === posix.dirname(file.path),
+                )))
           ? 'research-report-delivery'
           : undefined;
     if (type)
@@ -832,7 +840,9 @@ export function createDeliveryScienceGateEvaluator(
     if (!packState.enabled)
       throw new ScienceCitationGateError('pack_not_enabled');
 
-    const verified = await verifier.verifyBatch(extracted.citations, signal);
+    const verified = await verifier.verifyBatch(extracted.citations, signal, {
+      recordDeclarations: true,
+    });
     const hasArchiveWarnings = extracted.archiveWarnings.length > 0;
     const finalVerdict =
       hasArchiveWarnings && verified.verdict !== 'blocked'

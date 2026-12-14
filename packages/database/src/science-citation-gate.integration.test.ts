@@ -5,6 +5,7 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
 } from '@allrice/contracts';
+import { getWorkbenchArtifact } from './artifact-review.ts';
 import * as database from './core/client.ts';
 import { transactionRetryCounts } from './core/transaction-retries.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
@@ -899,6 +900,14 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
       await expect(
         resolveDEntryNativeDelivery(env.context, selection, hash!, occurrence!),
       ).resolves.toMatchObject({ scienceBundle: { seriesId, versionId } });
+      const artifact = await getWorkbenchArtifact(
+        env.context,
+        selection.threadId,
+        versionId!,
+        db,
+      );
+      expect(artifact.version.id).toBe(versionId);
+      expect(artifact.provenance).not.toHaveProperty('scienceBundle');
       expect((await read()).versions).toMatchObject([
         {
           version: 3,

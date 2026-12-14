@@ -70,6 +70,15 @@ files[2]!.sources[0]!.employeeInstanceId = otherEmployee;
 files[2]!.sources[0]!.employeeName = 'Mika';
 files[2]!.favorite = true;
 let references = structuredClone(sample.references);
+if (new URLSearchParams(location.search).has('quoteProcessingReasons')) {
+  const statuses = ['unsupported', 'processing', 'failed'] as const;
+  references = references.map((reference, index) => {
+    const processing = statuses[index];
+    return processing
+      ? { ...reference, processing, canReference: false }
+      : reference;
+  });
+}
 let state: PanelDataState = 'list';
 let referenceExcerpt = '销售正文与统计口径';
 let referencePreparationGate: PromiseWithResolvers<void> | undefined;
@@ -178,7 +187,13 @@ const bound = createEmployeePanelDataClient({
     return {
       ...sample.catalog,
       references: visible,
-      fullTextCoverage: { ready: visible.length, unavailable: 0 },
+      fullTextCoverage: {
+        ready: visible.filter((reference) => reference.processing === 'ready')
+          .length,
+        unavailable: visible.filter(
+          (reference) => reference.processing !== 'ready',
+        ).length,
+      },
       matches: q.query
         ? visible.map((r) => ({
             revisionId: r.revisionId,

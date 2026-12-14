@@ -187,6 +187,15 @@ interface ArtifactRow {
   publication_call_id: string | null;
 }
 function mapArtifact(row: ArtifactRow): WorkbenchArtifact {
+  const internal = row.provenance;
+  let provenance = internal;
+  if (internal && typeof internal === 'object' && 'scienceBundle' in internal) {
+    // The board consumes this persisted metadata directly. Public artifacts
+    // retain their existing strict provenance contract.
+    const projected: Record<string, unknown> = { ...internal };
+    delete projected.scienceBundle;
+    provenance = projected;
+  }
   return WorkbenchArtifactSchema.parse({
     contractVersion: 1,
     id: row.id,
@@ -221,7 +230,7 @@ function mapArtifact(row: ArtifactRow): WorkbenchArtifact {
       deletedAt: null,
       immutable: row.immutable,
     },
-    provenance: row.provenance ?? {
+    provenance: provenance ?? {
       kind: 'legacy_deliverable',
       runId: null,
       operationId: null,

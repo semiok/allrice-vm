@@ -76,23 +76,29 @@ suite('mobile employee shell in the installed native profile', () => {
       await group.waitFor();
       const names = () =>
         group
-          .locator('button[aria-label]')
+          .locator('button[aria-label^="查看详情 "]')
           .evaluateAll((nodes) =>
             nodes.map((node) => node.getAttribute('aria-label')),
           );
       const files = [
-        '打开 report.docx',
-        '打开 figure.png',
-        '打开 data.csv',
-        '打开 structure.cif',
+        '查看详情 report.docx',
+        '查看详情 figure.png',
+        '查看详情 data.csv',
+        '查看详情 structure.cif',
       ];
       expect(await names()).toEqual(files);
+      expect(await group.locator('[data-presented-file]').count()).toBe(4);
+      expect(
+        await group.evaluate((node) => node.scrollWidth - node.clientWidth),
+      ).toBe(0);
+      const bounds = await group.boundingBox();
+      expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
       expect(
         await page.locator('[data-presented-files-row]:visible').count(),
       ).toBe(0);
       await group.getByRole('button', { name: '查看全部 5 项' }).click();
-      expect(await names()).toEqual([...files, '打开 archive.zip']);
-      await group.getByRole('button', { name: '打开 report.docx' }).click();
+      expect(await names()).toEqual([...files, '查看详情 archive.zip']);
+      await group.getByRole('button', { name: '查看详情 report.docx' }).click();
       await expect
         .poll(() =>
           page.evaluate(
@@ -256,6 +262,13 @@ suite('mobile employee shell in the installed native profile', () => {
         const card = page.locator('[data-presented-file]');
         await card.waitFor();
         await settle();
+        const mainFlow = page
+          .locator('[data-chat-flow]:not([data-sidebar-right-panel] *)')
+          .first();
+        const mainPadding = await mainFlow.evaluate(
+          (node) => getComputedStyle(node.parentElement!).paddingInlineStart,
+        );
+        expect(Number.parseFloat(mainPadding)).toBeGreaterThan(0);
         const board = page.getByRole('button', {
           name: '打开科研评审板',
           exact: true,
@@ -385,15 +398,21 @@ suite('mobile employee shell in the installed native profile', () => {
         expect(
           await flow.evaluate((n) => {
             const scrollport = n.closest('[data-conversation-scroll]')!;
+            const content = n.getBoundingClientRect();
+            const bounds = scrollport.getBoundingClientRect();
             return {
               padding: getComputedStyle(n.parentElement!).paddingInlineStart,
-              offset: Math.round(
-                n.getBoundingClientRect().left -
-                  scrollport.getBoundingClientRect().left,
-              ),
+              offset: Math.round(content.left - bounds.left),
+              overflows:
+                content.right > bounds.right ||
+                scrollport.scrollWidth > scrollport.clientWidth,
             };
           }),
-        ).toEqual({ padding: '16px', offset: 16 });
+        ).toEqual({
+          padding: mainPadding,
+          offset: Math.round(Number.parseFloat(mainPadding)),
+          overflows: false,
+        });
         await expect
           .poll(() => scroller.evaluate((n) => n.scrollHeight - n.clientHeight))
           .toBeGreaterThan(0);

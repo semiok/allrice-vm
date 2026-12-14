@@ -49,6 +49,7 @@ export async function changeDEntrySession(
 ): Promise<z.infer<typeof DEntrySessionChangeResultSchema>> {
   const { threadId, ...selection } = input.selection;
   const { change } = input;
+  if ('unavailable' in change) throw denied();
   const context = await deps.authenticate(token, {
     organizationId: input.organizationId,
     workspaceId: selection.workspaceId,

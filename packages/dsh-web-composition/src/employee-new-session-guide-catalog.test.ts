@@ -66,7 +66,8 @@ const packs = [
     releaseRevision: '1',
     title: '材料包',
     description: '',
-    open: vi.fn(),
+    entries: () => [],
+    confirmEntry: vi.fn(),
   },
 ];
 

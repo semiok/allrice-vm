@@ -33,6 +33,7 @@ import { closeOfficePreviewRuntime } from '@allrice/office-runtime/preview';
 import { createNativeRunDiagnosticsHttpHandler } from './native-run-diagnostics-http.js';
 import { createDEntryHttpHandler, dEntryHttpDefaults } from './d-entry/http.js';
 import { createDEntryAccountWorkbenchHandlers } from './d-entry/account-workbench-http.js';
+import { createScienceCitationRecheckHttp } from './science/board-citation-recheck.js';
 import { assertDEntryCutoverOpen } from '@allrice/database';
 import {
   createDEntryPageRequests,
@@ -552,6 +553,9 @@ const dEntryHttp = createDEntryHttpHandler(
   httpAborter.signal,
 );
 const dEntryAccount = createDEntryAccountWorkbenchHandlers(httpAborter.signal);
+const scienceCitationRecheck = createScienceCitationRecheckHttp(
+  httpAborter.signal,
+);
 const dEntryMux = createDEntryMuxHandler(
   dEntryDependencies,
   httpAborter.signal,
@@ -583,6 +587,7 @@ const server = createServer(async (request, response) => {
   if (await dEntryProfile.handle(request, response)) return;
   if (await dEntryPageRpc.handle(request, response)) return;
   if (await dEntryAccount.handle(request, response, stopping)) return;
+  if (await scienceCitationRecheck(request, response, stopping)) return;
   if (await dEntryHttp(request, response, stopping)) return;
   if (await nativeRunDiagnosticsHttp(request, response, stopping)) return;
   response.setHeader('content-type', 'application/json; charset=utf-8');

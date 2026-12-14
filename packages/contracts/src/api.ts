@@ -4,11 +4,13 @@ import { UuidSchema } from './common.ts';
 
 export const ApiVersionSchema = z.literal('v1');
 export const ContractVersion = 1 as const;
+export const dEntrySavedThreadUnavailable = 'SAVED_THREAD_DATA_UNAVAILABLE';
 
 export const ApiErrorCodeSchema = z.enum([
   'AUTHENTICATION_REQUIRED',
   'AUTHORIZATION_DENIED',
   'RESOURCE_NOT_FOUND',
+  dEntrySavedThreadUnavailable,
   'VALIDATION_FAILED',
   'CONFLICT',
   'CURSOR_INVALID',

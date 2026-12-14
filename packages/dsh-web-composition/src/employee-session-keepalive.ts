@@ -4,6 +4,7 @@ import {
   findAccountWorkbenchRoot,
   type AccountWorkbenchRoot,
 } from '../../../apps/web/lib/d-entry/account-workbench';
+import { sameAccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench-directory';
 import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench';
 
 export const DEFAULT_SESSION_KEEPALIVE_CAPACITY = 8;
@@ -109,17 +110,19 @@ export function bindEmployeeSessionKeepalive(
     ]);
     const current = () => {
       const list = sessions.list.getSnapshot();
+      const candidate = findAccountWorkbenchRoot(
+        port.principal,
+        port.getDirectory(),
+        target,
+      );
       if (
         version !== withdrawal ||
         authority.aborted ||
         sessions.binding(id) !== binding ||
         binding.session.getSnapshot().openState !== 'open' ||
         (list.phase !== 'pending' && !list.ids.includes(id)) ||
-        findAccountWorkbenchRoot(
-          port.principal,
-          port.getDirectory(),
-          target,
-        ) !== root
+        !candidate ||
+        !sameAccountWorkbenchRoot(candidate.target, target)
       )
         return false;
       const catalog = workspaces.list.getSnapshot();
@@ -183,7 +186,13 @@ export function bindEmployeeSessionKeepalive(
     warmSession(root: AccountWorkbenchRoot): SessionId | undefined {
       const id = root.target.nativeSessionId as SessionId;
       const entry = kept.get(id);
-      if (entry?.root === root && entry.current()) return id;
+      if (
+        entry &&
+        !root.signal.aborted &&
+        sameAccountWorkbenchRoot(entry.root.target, root.target) &&
+        entry.current()
+      )
+        return id;
     },
     setCapacity(nextCapacity: number) {
       capacity = normalizeCapacity(nextCapacity);

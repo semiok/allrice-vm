@@ -55,9 +55,12 @@
   padding-top: 12px;
 }
 
-.previewMarkdown.previewMarkdown,
-.previewSpreadsheet > div {
+.previewMarkdown.previewMarkdown {
   padding: 12px;
+}
+
+.previewSpreadsheet > div {
+  padding: var(--ar-space-2) var(--document-side-inset, var(--ar-space-5));
 }
 
 .previewImage > div {
@@ -141,8 +144,7 @@
     padding-top: 8px;
   }
 
-  .previewMarkdown.previewMarkdown,
-  .previewSpreadsheet > div {
+  .previewMarkdown.previewMarkdown {
     padding: 8px;
   }
 

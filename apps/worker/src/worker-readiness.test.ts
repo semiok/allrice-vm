@@ -75,6 +75,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     dEntryProfile: { handle: async () => false },
     dEntryPageRpc: { handle: async () => false },
     dEntryAccount: { handle: async () => false },
+    scienceCitationRecheck: async () => false,
     dEntryHttp: async () => false,
     nativeRunDiagnosticsHttp: async () => false,
     stopping: false,

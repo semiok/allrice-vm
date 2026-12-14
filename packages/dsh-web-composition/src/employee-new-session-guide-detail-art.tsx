@@ -295,86 +295,381 @@ function BrandDrawing() {
   );
 }
 
+function DatasetsDrawing() {
+  return (
+    <>
+      <path className={css.previewGround} d="M47 112h166m-152 7h96m12 0h26" />
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.datasetStack].join(' ')}
+      >
+        <path
+          className={css.previewPaper}
+          d="M65 44v43c0 8 17 14 37 14s37-6 37-14V44Z"
+        />
+        <path
+          className={css.previewDetail}
+          d="M65 58c0 8 17 14 37 14s37-6 37-14m-74 14c0 8 17 14 37 14s37-6 37-14"
+        />
+        <ellipse
+          className={css.previewShade}
+          cx="102"
+          cy="44"
+          rx="37"
+          ry="14"
+        />
+        <path
+          className={css.previewDetail}
+          d="M82 44c0-4 8-7 20-7s20 3 20 7-8 7-20 7"
+        />
+      </g>
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.datasetDocument].join(' ')}
+      >
+        <path
+          className={css.previewPaper}
+          d="M145 44h30l15 15v36a5 5 0 0 1-5 5h-40a5 5 0 0 1-5-5V49a5 5 0 0 1 5-5Z"
+        />
+        <path
+          className={css.previewDetail}
+          d="M175 44v15h15m-41 11h25m-25 8h18m-18 8h25"
+        />
+        <g className={css.previewAppear}>
+          <path d="M195 39h12m-6-6v12m-148 24h7m-3.5-3.5v7" />
+        </g>
+      </g>
+    </>
+  );
+}
+
+function ModelsDrawing() {
+  return (
+    <>
+      <path className={css.previewGround} d="M47 112h166m-152 7h96m12 0h26" />
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.modelStructure].join(' ')}
+      >
+        <path
+          className={css.previewPaper}
+          d="m68 50 32-18 34 17v39l-32 19-34-18Z"
+        />
+        <path
+          className={css.previewDetail}
+          d="m68 50 34 19 32-20m-32 20v38m-34-18 32-18 34 17m-34-56v39"
+          strokeDasharray="4 4"
+        />
+        <path d="m68 50 34 19 32-20m-32 20v38" />
+        <circle className={css.previewShade} cx="68" cy="50" r="4" />
+        <circle className={css.previewShade} cx="100" cy="32" r="4" />
+        <circle className={css.previewShade} cx="134" cy="49" r="4" />
+        <circle className={css.previewPaper} cx="102" cy="69" r="4.5" />
+        <circle className={css.previewPaper} cx="68" cy="89" r="3.3" />
+        <circle className={css.previewPaper} cx="102" cy="107" r="3.3" />
+        <circle className={css.previewPaper} cx="134" cy="88" r="3.3" />
+      </g>
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.modelChart].join(' ')}
+      >
+        <rect
+          className={css.previewPaper}
+          x="144"
+          y="49"
+          width="62"
+          height="48"
+          rx="6"
+        />
+        <path
+          className={css.previewDetail}
+          d="M153 64v23h43m-43-18h43m-43 9h43"
+          opacity=".65"
+        />
+        <path d="M155 81c7 0 9-12 15-12 8 0 9 14 15 13 4 0 7-5 12-12" />
+        <circle
+          className={[css.previewShade, css.previewAppear].join(' ')}
+          cx="170"
+          cy="69"
+          r="3.8"
+        />
+      </g>
+    </>
+  );
+}
+
+function ScienceSkillsDrawing() {
+  return (
+    <>
+      <path className={css.previewGround} d="M47 112h166m-152 7h96m12 0h26" />
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.scienceSkillPlot].join(' ')}
+      >
+        <rect
+          className={css.previewPaper}
+          x="65"
+          y="36"
+          width="112"
+          height="67"
+          rx="8"
+        />
+        <path
+          className={css.previewShade}
+          d="M65 51v-7a8 8 0 0 1 8-8h96a8 8 0 0 1 8 8v7Z"
+        />
+        <path d="M75 44h6m4 0h3m61 0h17" />
+        <path
+          className={css.previewDetail}
+          d="M78 62v28h85m-85-10h85m-85-10h85"
+          opacity=".63"
+        />
+        <path d="M78 88h11l7-10 5 10h12l8-26 6 26h8l6-15 6 15h14" />
+        <path
+          className={[css.previewDetail, css.previewAppear].join(' ')}
+          d="M121 59v31"
+          strokeDasharray="3 3"
+        />
+      </g>
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.scienceSkillCrystal].join(' ')}
+      >
+        <path
+          className={css.previewPaper}
+          d="m160 68 22-13 22 13v24l-22 13-22-13Z"
+        />
+        <path className={css.previewDetail} d="m160 68 22 13 22-13m-22 13v24" />
+        <circle className={css.previewShade} cx="182" cy="81" r="4.5" />
+      </g>
+    </>
+  );
+}
+
+function ExamplesDrawing() {
+  return (
+    <>
+      <path className={css.previewGround} d="M47 112h166m-152 7h96m12 0h26" />
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.exampleBackSheet].join(' ')}
+      >
+        <rect
+          className={css.previewShade}
+          x="76"
+          y="42"
+          width="69"
+          height="59"
+          rx="7"
+          transform="rotate(-9 110 71)"
+        />
+        <path className={css.previewDetail} d="M84 59h14m-12 8h11m-9 8h9" />
+      </g>
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.exampleChecklist].join(' ')}
+      >
+        <path
+          className={css.previewPaper}
+          d="M107 29h49l16 16v50a6 6 0 0 1-6 6h-59a6 6 0 0 1-6-6V35a6 6 0 0 1 6-6Z"
+        />
+        <path
+          className={css.previewDetail}
+          d="M156 29v16h16m-60 6h21m-21 7h13m-3 13h36m-36 8h28m-28 8h26"
+        />
+        <path d="m110 70 3 3 5-6m-8 13 3 3 5-6m-8 13 3 3 5-6" />
+      </g>
+      <g
+        data-guide-part=""
+        className={[css.previewPart, css.exampleArrow].join(' ')}
+      >
+        <rect
+          className={css.previewPaper}
+          x="155"
+          y="70"
+          width="46"
+          height="28"
+          rx="7"
+        />
+        <path d="M165 83h23m-6-6 6 6-6 6" />
+        <path
+          className={[css.previewDetail, css.previewAppear].join(' ')}
+          d="M193 48h12m-6-6v12"
+        />
+      </g>
+    </>
+  );
+}
+
 function TeamDrawing() {
   return (
     <>
-      <path className={css.previewGround} d="M43 111h181m-166 8h105m15 0h20" />
+      <path className={css.previewGround} d="M37 112h186m-164 7h101m13 0h35" />
       <path
         className={css.previewDetail}
-        d="M48 46h12m-6-6v12m144-15h13m-7-6v12"
+        d="M56 39h12m-6-6v12m130-12h12m-6-6v12"
       />
       <path
         className={css.previewDetail}
-        d="M129 48v16m-53 14V66a5 5 0 0 1 5-5h98a5 5 0 0 1 5 5v12m-55-17v18"
+        d="M130 46v31m0-16H62a6 6 0 0 0-6 6v10m74-16h68a6 6 0 0 1 6 6v10"
+      />
+      <path
+        data-guide-part=""
+        className={[css.pluginSignal, css.teamLeftSignal].join(' ')}
+        pathLength="1"
+        d="M130 42v16H62a6 6 0 0 0-6 6v10"
+      />
+      <path
+        data-guide-part=""
+        className={[css.pluginSignal, css.teamCenterSignal].join(' ')}
+        pathLength="1"
+        d="M130 42v32"
+      />
+      <path
+        data-guide-part=""
+        className={[css.pluginSignal, css.teamRightSignal].join(' ')}
+        pathLength="1"
+        d="M130 42v16h68a6 6 0 0 1 6 6v10"
       />
       <g
         data-guide-part=""
-        className={[css.previewPart, css.teamPlan].join(' ')}
+        className={[css.pluginShift, css.teamTaskPlan].join(' ')}
       >
         <rect
           className={css.previewPaper}
-          x="99"
-          y="24"
-          width="62"
-          height="27"
-          rx="5"
+          x="94"
+          y="17"
+          width="72"
+          height="30"
+          rx="7"
         />
-        <path className={css.previewShade} d="m105 31 18 1-1 12-17-1z" />
-        <path d="m109 36 3 3 5-5m11 0h23m-23 7h16" />
+        <rect
+          className={css.previewShade}
+          x="103"
+          y="25"
+          width="13"
+          height="13"
+          rx="2.5"
+        />
+        <path d="m106 31 3 3 5-6m11 0h29m-29 8h19" />
       </g>
+      <g transform="translate(29 76)">
+        <g
+          data-guide-part=""
+          className={[css.pluginShift, css.teamLeftCard].join(' ')}
+        >
+          <rect className={css.previewPaper} width="55" height="27" rx="6" />
+          <circle className={css.previewShade} cx="12" cy="10" r="3.4" />
+          <path d="M6 21v-1a6 6 0 0 1 12 0v1m7-12h19m-19 7h13" />
+        </g>
+      </g>
+      <g transform="translate(102.5 76)">
+        <g
+          data-guide-part=""
+          className={[css.pluginShift, css.teamCenterCard].join(' ')}
+        >
+          <rect className={css.previewPaper} width="55" height="27" rx="6" />
+          <circle className={css.previewShade} cx="12" cy="10" r="3.4" />
+          <path d="M6 21v-1a6 6 0 0 1 12 0v1m7-12h19m-19 7h13" />
+        </g>
+      </g>
+      <g transform="translate(176 76)">
+        <g
+          data-guide-part=""
+          className={[css.pluginShift, css.teamRightCard].join(' ')}
+        >
+          <rect className={css.previewPaper} width="55" height="27" rx="6" />
+          <circle className={css.previewShade} cx="12" cy="10" r="3.4" />
+          <path d="M6 21v-1a6 6 0 0 1 12 0v1m7-12h19m-19 7h13" />
+        </g>
+      </g>
+    </>
+  );
+}
+
+function SubagentDrawing() {
+  return (
+    <>
+      <path className={css.previewGround} d="M37 112h186m-164 7h101m13 0h35" />
+      <path
+        className={css.previewDetail}
+        d="M39 31h10m-5-5v10m177 15h12m-6-6v12"
+      />
+      <path
+        className={css.previewDetail}
+        d="M86 64h25m0 0V34a5 5 0 0 1 5-5h28m-33 35h33m-33 0v29a5 5 0 0 0 5 5h28"
+      />
+      <path
+        data-guide-part=""
+        className={css.pluginSignal}
+        pathLength="1"
+        d="M86 64h25V34a5 5 0 0 1 5-5h30"
+      />
+      <path
+        data-guide-part=""
+        className={css.pluginSignal}
+        pathLength="1"
+        d="M86 64h60"
+      />
+      <path
+        data-guide-part=""
+        className={css.pluginSignal}
+        pathLength="1"
+        d="M86 64h25v29a5 5 0 0 0 5 5h30"
+      />
       <g
         data-guide-part=""
-        className={[css.previewPart, css.teamMemberLeft].join(' ')}
+        className={[css.pluginShift, css.subagentInput].join(' ')}
       >
-        <rect
-          className={css.previewPaper}
-          x="56"
-          y="76"
-          width="42"
-          height="27"
-          rx="5"
-        />
-        <circle className={css.previewShade} cx="67" cy="86" r="3" />
         <path
-          className={css.previewFine}
-          d="M62 95q0-5 5-5t5 5m5-9h13m-13 6h9"
+          className={css.previewPaper}
+          d="M47 41h27l16 16v26a5 5 0 0 1-5 5H47a5 5 0 0 1-5-5V46a5 5 0 0 1 5-5Z"
         />
+        <path className={css.previewShade} d="M74 41v16h16" />
+        <path d="M52 53h14m-14 12h26m-26 8h20" />
       </g>
-      <g
-        data-guide-part=""
-        className={[css.previewPart, css.teamMemberCenter].join(' ')}
-      >
-        <rect
-          className={css.previewPaper}
-          x="109"
-          y="76"
-          width="42"
-          height="27"
-          rx="5"
-        />
-        <circle className={css.previewShade} cx="120" cy="86" r="3" />
-        <path
-          className={css.previewFine}
-          d="M115 95q0-5 5-5t5 5m5-9h13m-13 6h9"
-        />
+      <path className={css.previewPaper} d="m111 59 5 5-5 5-5-5Z" />
+      <g transform="translate(142 18)">
+        <g
+          data-guide-part=""
+          className={[css.pluginShift, css.subagentResult].join(' ')}
+        >
+          <rect className={css.previewPaper} width="70" height="22" rx="6" />
+          <path className={css.previewDetail} d="M10 8h31m-31 6h20" />
+          <path
+            className={css.pluginResult}
+            pathLength="1"
+            d="m53 11 3 3 6-7"
+          />
+        </g>
       </g>
-      <g
-        data-guide-part=""
-        className={[css.previewPart, css.teamMemberRight].join(' ')}
-      >
-        <rect
-          className={css.previewPaper}
-          x="162"
-          y="76"
-          width="42"
-          height="27"
-          rx="5"
-        />
-        <circle className={css.previewShade} cx="173" cy="86" r="3" />
-        <path
-          className={css.previewFine}
-          d="M168 95q0-5 5-5t5 5m5-9h13m-13 6h9"
-        />
+      <g transform="translate(142 53)">
+        <g
+          data-guide-part=""
+          className={[css.pluginShift, css.subagentResult].join(' ')}
+        >
+          <rect className={css.previewPaper} width="70" height="22" rx="6" />
+          <path className={css.previewDetail} d="M10 8h31m-31 6h20" />
+          <path
+            className={css.pluginResult}
+            pathLength="1"
+            d="m53 11 3 3 6-7"
+          />
+        </g>
+      </g>
+      <g transform="translate(142 87)">
+        <g
+          data-guide-part=""
+          className={[css.pluginShift, css.subagentResult].join(' ')}
+        >
+          <rect className={css.previewPaper} width="70" height="22" rx="6" />
+          <path className={css.previewDetail} d="M10 8h31m-31 6h20" />
+          <path
+            className={css.pluginResult}
+            pathLength="1"
+            d="m53 11 3 3 6-7"
+          />
+        </g>
       </g>
     </>
   );
@@ -387,7 +682,11 @@ const drawings = {
   schedules: ScheduleDrawing,
   brand: BrandDrawing,
   team: TeamDrawing,
-  subagent: SkillsDrawing,
+  subagent: SubagentDrawing,
+  datasets: DatasetsDrawing,
+  models: ModelsDrawing,
+  scienceSkills: ScienceSkillsDrawing,
+  examples: ExamplesDrawing,
 };
 
 export function NewSessionGuideDetailArt({

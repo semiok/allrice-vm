@@ -56,7 +56,8 @@ import type { WorkbenchFileReferenceProps } from './use-workbench-file-reference
 import { useWorkbenchFileReference } from './use-workbench-file-reference';
 import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import detail from './workbench-files-panel.module.css';
-import { employeeAccentStyle } from './employee-navigation';
+import { EmployeeAvatar } from './employee-persona-card';
+import { formatWorkbenchFileSize } from '../../lib/chatflow/file-size';
 import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
 import { WorkbenchIcon } from './workbench-modules';
 import { useReferencePublicationOptions } from './use-reference-publication-options';
@@ -111,6 +112,7 @@ export function WorkbenchDeliverablePreview(props: {
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   onBack: () => void;
   headerAction?: ReactNode;
+  renderFileHeaderAction?: (file: WorkbenchDeliverable) => ReactNode;
   onSource?: (sessionId: string) => void;
   onPublish?: (file: WorkbenchDeliverable) => void;
   onOpenPublication?: (publication: {
@@ -431,10 +433,15 @@ export function WorkbenchDeliverablePreview(props: {
       <WorkspaceFilePreview
         key={key}
         {...props}
+        headerAction={
+          props.headerAction ??
+          (snapshot && props.renderFileHeaderAction?.(snapshot.file))
+        }
         queryScope={queryScope}
         ownerKey={props.scope}
         title={fileName}
         mediaType={resolved?.mediaType ?? snapshot?.file.mediaType}
+        sizeBytes={resolved?.sizeBytes ?? snapshot?.file.sizeBytes}
         unified
         resolvedDelivery={!!resolved}
         deliverable={snapshot?.file}
@@ -454,6 +461,7 @@ export function WorkbenchDeliverablePreview(props: {
 }
 
 export function WorkspaceFilePreview(props: {
+  sizeBytes?: number;
   objectId: string;
   ownerKey?: string;
   viewerId?: string;
@@ -735,32 +743,34 @@ export function WorkspaceFilePreview(props: {
   if (scopeAborted || denied)
     return <StatusNotice className={detail.empty}>无权访问</StatusNotice>;
   const deliveryLayout = !!props.deliverable || props.resolvedDelivery;
+  const sizeBytes = props.sizeBytes ?? props.deliverable?.sizeBytes;
+  const size =
+    sizeBytes === undefined ? null : (
+      <>
+        <dt>文件大小</dt>
+        <dd>{formatWorkbenchFileSize(sizeBytes)}</dd>
+      </>
+    );
+  const author = props.deliverable?.sources[0];
   const footer = props.deliverable ? (
     <footer className={detail.detailFooter}>
       <dl className={detail.metadata}>
+        {size}
         <dt>
           {props.deliverable.origin === 'business-deliverable'
             ? '员工交付'
             : '我的上传'}
         </dt>
         <dd>
-          {props.deliverable.origin === 'business-deliverable' &&
-          props.deliverable.sources[0] ? (
-            <>
-              <span
+          {props.deliverable.origin === 'business-deliverable' && author ? (
+            <span className={detail.deliveryAuthor}>
+              <EmployeeAvatar
                 className={detail.employeeAvatar}
-                style={employeeAccentStyle(
-                  props.deliverable.sources[0]!.employeeName,
-                  props.employeeColors?.[
-                    props.deliverable.sources[0]!.employeeInstanceId
-                  ],
-                )}
-                aria-hidden="true"
-              >
-                {Array.from(props.deliverable.sources[0]!.employeeName)[0]}
-              </span>
-              {props.deliverable.sources[0]!.employeeName}
-            </>
+                name={author.employeeName}
+                accentColor={props.employeeColors?.[author.employeeInstanceId]}
+              />
+              {author.employeeName}
+            </span>
           ) : (
             '我'
           )}{' '}
@@ -862,6 +872,10 @@ export function WorkspaceFilePreview(props: {
           />
         </p>
       )}
+    </footer>
+  ) : deliveryLayout && size ? (
+    <footer className={detail.detailFooter}>
+      <dl className={detail.metadata}>{size}</dl>
     </footer>
   ) : undefined;
   const actionError = reference.error || download.error || favorite.error;
@@ -1055,6 +1069,7 @@ export function WorkspaceFilePreview(props: {
   return (
     <div
       className={`${reader.reader} ${deliveryLayout ? detail.deliveryDetail : ''}`}
+      data-delivery-layout={deliveryLayout || undefined}
     >
       {deliveryLayout && props.onBack && (
         <DocumentBackButton

@@ -1295,61 +1295,32 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const reconnectOverlay = page.locator(
             '[data-allrice-account-reconnect-status]',
           );
-          expect(await reconnectOverlay.isVisible()).toBe(true);
-          expect(
-            await reconnectOverlay.getAttribute(
-              'data-allrice-account-reconnect-status',
-            ),
-          ).toBe('notice');
+          expect(await reconnectOverlay.count()).toBe(0);
           expect(await composer.isVisible()).toBe(true);
           expect(await composer.textContent()).toBe(draft);
           expect(
             await composer.evaluate(
-              (element) => document.activeElement === element,
+              (element) =>
+                document.activeElement === element &&
+                !element.closest('[inert]'),
             ),
-          ).toBe(true);
-          expect(
-            await reconnectOverlay.getAttribute(
-              'data-allrice-account-wait-surface',
-            ),
-          ).toBe('');
-          expect(
-            await reconnectOverlay
-              .locator('svg.allrice-loading-spinner')
-              .isVisible(),
-          ).toBe(true);
-          expect(await reconnectOverlay.locator('h1').textContent()).toBe(
-            '正在重新连接…',
-          );
-          expect(await reconnectOverlay.locator('p').textContent()).toBe(
-            '准备好后会自动继续。',
-          );
-          expect(
-            await page
-              .getByRole('status')
-              .filter({ hasText: '正在重新连接' })
-              .isVisible(),
           ).toBe(true);
           if (
             process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ||
             process.env.ALLRICE_RUN_MOBILE_SCREENSHOTS
           ) {
             const dir = await createBrowserArtifacts();
-            console.info('Reconnect overlay Chromium evidence:', dir);
+            console.info('Unobstructed composer Chromium evidence:', dir);
             await page.screenshot({
-              path: join(dir, 'reconnect-overlay.png'),
+              path: join(dir, 'reconnect-unobstructed-composer.png'),
             });
           }
           await page.evaluate(
             (directory) => window.__f0Document.admitReplacement(directory),
             bootstrap.directory,
           );
-          await page.waitForFunction(
-            () =>
-              !document.querySelector(
-                '[data-allrice-account-reconnect-status]',
-              ),
-          );
+          expect(await reconnectOverlay.count()).toBe(0);
+          expect(await composer.textContent()).toBe(draft);
           beforeReconnect.resolve();
           await page.evaluate(() => window.__f0Document.startFocusCheck());
           await focus.promise;

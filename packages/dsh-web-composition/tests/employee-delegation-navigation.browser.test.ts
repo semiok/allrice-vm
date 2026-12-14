@@ -332,6 +332,28 @@ async function assertTeamSidebar(
     expect(await leadEditor.textContent()).toBe(draft);
     expect(await leadEditor.isVisible()).toBe(true);
     await pane.getByRole('status').filter({ hasText: '只读会话' }).waitFor();
+    const teamFlow = pane.locator('[data-chat-flow]').first();
+    const mainFlow = page
+      .locator('[data-chat-flow]:not([data-sidebar-right-panel] *)')
+      .first();
+    const layout = (flow: Locator) =>
+      flow.evaluate((node) => {
+        const scroll = node.parentElement!;
+        const content = node.getBoundingClientRect();
+        const bounds = scroll.getBoundingClientRect();
+        return {
+          padding: getComputedStyle(scroll).paddingInlineStart,
+          left: content.left - bounds.left,
+          overflows:
+            content.right > bounds.right ||
+            scroll.scrollWidth > scroll.clientWidth,
+        };
+      });
+    const mainLayout = await layout(mainFlow);
+    const teamLayout = await layout(teamFlow);
+    expect(teamLayout.padding).toBe(mainLayout.padding);
+    expect(teamLayout.left).toBeCloseTo(parseFloat(mainLayout.padding), 1);
+    expect(teamLayout.overflows).toBe(false);
     expect(
       await pane
         .locator('[data-composer-input]:visible, textarea:visible')

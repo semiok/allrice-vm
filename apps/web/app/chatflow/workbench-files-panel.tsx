@@ -53,6 +53,7 @@ import css from './workbench-files-panel.module.css';
 import nativeFiles from './dsh-upstream/files/FilesBody.module.css';
 import { FileRow } from './dsh-upstream/files/FileRow';
 import { formatFileListDate } from '../../lib/chatflow/file-list-date';
+import { formatWorkbenchFileSize } from '../../lib/chatflow/file-size';
 import { useReferencePublicationOptions } from './use-reference-publication-options';
 import {
   clearDeliverablesScopeOnDenial,
@@ -761,7 +762,9 @@ export function WorkbenchFilesPanel(props: {
                         }
                         subtitle={
                           <>
-                            {created}
+                            {[formatWorkbenchFileSize(file.sizeBytes), created]
+                              .filter(Boolean)
+                              .join(' · ')}
                             {file.publication && (
                               <>
                                 {' '}

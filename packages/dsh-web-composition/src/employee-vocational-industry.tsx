@@ -89,6 +89,101 @@ export type VocationalIndustryPackage = Readonly<{
   members: readonly IndustryMember[];
 }>;
 
+export const scienceGuideGroups = {
+  datasets: {
+    title: memberKinds.datasets,
+    description: '晶体结构、材料参考数据与赝势。',
+  },
+  models: {
+    title: memberKinds.models,
+    description: '查阅模型权重、版本和适用条件。',
+  },
+  scienceSkills: {
+    title: memberKinds.scienceSkills,
+    description: '晶体建模、谱图分析、相图与阻抗谱等。',
+  },
+  examples: {
+    title: memberKinds.examples,
+    description: '把行业包的示例任务带入草稿。',
+  },
+} as const;
+
+export type ScienceGuideGroup = keyof typeof scienceGuideGroups;
+export type ScienceGuideEntry = Pick<
+  IndustryMember,
+  'id' | 'title' | 'description' | 'meta'
+> & {
+  kind: ScienceGuideGroup;
+  prompt: string;
+};
+
+function referenceMember(member: IndustryMember) {
+  return (
+    member.kind === 'software' ||
+    member.kind === 'datasets' ||
+    member.kind === 'models'
+  );
+}
+
+function industryDraftUnavailable(
+  pack: VocationalIndustryPackage,
+  member: IndustryMember,
+  employeeId: string,
+) {
+  if (member.unavailable) return member.unavailable;
+  if (!pack.enabledEmployeeIds.includes(employeeId))
+    return '为当前员工启用后，可带入对话。';
+  if (!referenceMember(member) && pack.volumeHealth === 'degraded_missing_disk')
+    return '环境盘未就绪，暂时无法带入对话。';
+}
+
+function industryDraftPrompt(
+  pack: VocationalIndustryPackage,
+  member: IndustryMember,
+  text: string,
+) {
+  if (referenceChecksAtStartup(pack, member))
+    return `请先核对所需的只读资源是否已挂载且版本匹配。若资源不可用，请停在预检并说明缺少哪些资源。\n\n${text}`;
+  return text;
+}
+
+function referenceChecksAtStartup(
+  pack: VocationalIndustryPackage,
+  member: IndustryMember,
+) {
+  return (
+    referenceMember(member) &&
+    pack.volumeHealth === 'pending_host_probe' &&
+    member.requiresLocalVolume
+  );
+}
+
+export function scienceGuideEntries(
+  pack: MeIndustryPackView,
+  employeeId: string,
+): ScienceGuideEntry[] {
+  const catalog = mapPackToVocationalPackage(pack);
+  return catalog.members.flatMap((member) => {
+    const { id, kind, title, description, meta, draftPrompt } = member;
+    if (
+      !Object.hasOwn(scienceGuideGroups, kind) ||
+      !draftPrompt ||
+      industryDraftUnavailable(catalog, member, employeeId)
+    )
+      return [];
+    return [
+      {
+        id,
+        kind: kind as ScienceGuideGroup,
+        title,
+        description,
+        meta,
+        prompt: industryDraftPrompt(catalog, member, draftPrompt),
+      },
+    ];
+  });
+}
+
 const VOLUME_HEALTH_BADGE: Record<
   IndustryPackVolumeHealth,
   { label: string; tone: 'neutral' | 'danger' }
@@ -572,32 +667,24 @@ export function EmployeeVocationalIndustry({
   const detail = selectedPack?.members.find(
     ({ id, kind }) => id === opened?.id && kind === opened?.kind,
   );
-  const isReference =
-    detail?.kind === 'software' ||
-    detail?.kind === 'datasets' ||
-    detail?.kind === 'models';
+  const isReference = detail && referenceMember(detail);
   const checksAtStartup =
-    isReference &&
-    selectedPack?.volumeHealth === 'pending_host_probe' &&
-    detail?.requiresLocalVolume;
+    selectedPack && detail && referenceChecksAtStartup(selectedPack, detail);
   let draftUnavailable = detail?.unavailable;
   if (detail?.draftPrompt) {
     if (!stageDraft || !activeEmployeeId)
       draftUnavailable = '请先打开员工对话。';
-    else if (!selectedPack?.enabledEmployeeIds.includes(activeEmployeeId))
-      draftUnavailable = '为当前员工启用后，可带入对话。';
-    else if (
-      !isReference &&
-      selectedPack.volumeHealth === 'degraded_missing_disk'
-    )
-      draftUnavailable = '环境盘未就绪，暂时无法带入对话。';
+    else if (selectedPack)
+      draftUnavailable = industryDraftUnavailable(
+        selectedPack,
+        detail,
+        activeEmployeeId,
+      );
   }
 
   function applyDraft(text: string) {
-    if (draftUnavailable) return;
-    const prompt = checksAtStartup
-      ? `请先核对所需的只读资源是否已挂载且版本匹配。若资源不可用，请停在预检并说明缺少哪些资源。\n\n${text}`
-      : text;
+    if (draftUnavailable || !selectedPack || !detail) return;
+    const prompt = industryDraftPrompt(selectedPack, detail, text);
     if (stageDraft?.(prompt)) {
       setDraftNotice(undefined);
       setOpened(undefined);

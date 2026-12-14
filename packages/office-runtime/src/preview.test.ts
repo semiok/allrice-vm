@@ -117,6 +117,27 @@ it('keeps the Linux image Noto/DejaVu roots without discovering user or Office d
   });
 });
 
+it('rejects a relative or unverified service font directory', async () => {
+  const { officePreviewFontDirectories } =
+    await import('./font-directories.js');
+  vi.stubEnv('ALLRICE_OFFICE_PREVIEW_FONT_DIRECTORY', 'relative-fonts');
+  await expect(officePreviewFontDirectories('darwin')).rejects.toThrow(
+    'must be absolute',
+  );
+  const fixture = await mkdtemp(join(tmpdir(), 'office-fonts-unit-'));
+  try {
+    const { writeFile } = await import('node:fs/promises');
+    await writeFile(join(fixture, 'NotoSansCJKsc-Regular.otf'), 'invalid');
+    await writeFile(join(fixture, 'LICENSE'), 'invalid');
+    vi.stubEnv('ALLRICE_OFFICE_PREVIEW_FONT_DIRECTORY', fixture);
+    await expect(officePreviewFontDirectories('darwin')).rejects.toThrow(
+      'failed verification',
+    );
+  } finally {
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
+
 it.each([
   ['D:\\Windows Root', 'D:\\Windows Root\\Fonts'],
   [undefined, 'C:\\Windows\\Fonts'],

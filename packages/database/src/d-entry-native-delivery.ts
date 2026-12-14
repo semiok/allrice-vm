@@ -5,6 +5,7 @@ import { z } from 'zod';
 import {
   isNativeDeliverySourceText,
   makeObjectKey,
+  UuidSchema,
   type DeliveryFormat,
   type RequestContext,
   type StorageObject,
@@ -592,6 +593,24 @@ export async function publishCapturedDEntryDelivery(
       const versionsByObject = new Map(
         versions.map((row) => [row.object_id, row.id]),
       );
+      // A verified capture attests to the files in this one present call. Bind a
+      // unique report and admitted visual within that capture and directory.
+      const reportCount = new Map<string, number>();
+      const reviewTargets = new Map<string, string | null>();
+      for (const file of files) {
+        const directory = posix.dirname(file.path);
+        if (file.format === 'docx') {
+          reportCount.set(directory, (reportCount.get(directory) ?? 0) + 1);
+        }
+        if (visualFile(file)) {
+          reviewTargets.set(
+            directory,
+            reviewTargets.has(directory)
+              ? null
+              : (versionsByObject.get(file.object.id) ?? null),
+          );
+        }
+      }
       const companionManifest = ({ path }: CapturedDEntryDeliveryFile) =>
         posix.basename(path).toLowerCase() === 'manifest.json' &&
         files.some(
@@ -601,6 +620,11 @@ export async function publishCapturedDEntryDelivery(
         );
       const artifacts = publishing.map((file) => {
         const visual = visualFile(file);
+        const directory = posix.dirname(file.path);
+        const reviewVersionId =
+          file.format === 'docx' && reportCount.get(directory) === 1
+            ? reviewTargets.get(directory)
+            : undefined;
         return {
           version_id: versionsByObject.get(file.object.id)!,
           request_id: file.requestId,
@@ -623,6 +647,7 @@ export async function publishCapturedDEntryDelivery(
                   visual: Boolean(visual),
                 }),
                 ...(visual?.preview && { preview: visual.preview }),
+                ...(reviewVersionId && { reviewVersionId }),
                 ...(revision?.target === file && revision.provenance),
                 ...(companionManifest(file) && { companionManifest: true }),
               },
@@ -816,75 +841,169 @@ export async function publishCapturedDEntryDelivery(
   };
 }
 
-/** The panel caller first qualifies the current employee and owned thread. */
-export async function resolveDEntryNativeDelivery(
+type NativeDeliverySelection = {
+  workspaceId: string;
+  employeeInstanceId: string;
+  threadId?: string;
+};
+type NativeDeliveryCoordinate = { coordinate: string; occurrence?: string };
+type NativeDeliveryLookup = NativeDeliveryCoordinate | { versionId: string };
+
+/** Both preview and visible cards qualify the owned thread before this read. */
+async function readDEntryNativeDeliveryProjection(
   context: RequestContext,
-  selection: {
-    workspaceId: string;
-    employeeInstanceId: string;
-    threadId?: string;
-  },
-  coordinate: string,
-  occurrence?: string,
+  selection: NativeDeliverySelection,
+  coordinates: readonly NativeDeliveryLookup[],
 ) {
+  const { threadId } = selection;
   if (
-    !selection.threadId ||
+    !threadId ||
     context.actor.type !== 'user' ||
     context.workspaceId !== selection.workspaceId
   )
     throw new DataAccessError('not_found');
-  const prefix = `dsh-delivery:${z.hash('sha256').parse(coordinate)}:`;
+
+  const requested = coordinates.map((input, index) => {
+    if ('versionId' in input)
+      return { index, version_id: UuidSchema.parse(input.versionId) };
+    const { coordinate, occurrence } = input;
+    const prefix = `dsh-delivery:${z.hash('sha256').parse(coordinate)}:`;
+    return {
+      index,
+      prefix,
+      request_id:
+        occurrence === undefined
+          ? null
+          : prefix + z.hash('sha256').parse(occurrence),
+    };
+  });
   const sql = getDatabase();
-  const exact =
-    occurrence === undefined
-      ? sql`and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'`
-      : sql`and a.request_id=${prefix + z.hash('sha256').parse(occurrence)}`;
-  const [object] = await sql<
-    {
-      object_id: string;
-      series_id: string;
-      version_id: string;
-      science_visual: boolean | null;
-    }[]
-  >`
-    select d.object_id, d.series_id, d.id as version_id,
-      (${scienceVisualCondition(sql)}) as science_visual
-    from allrice_deliverable_versions d
-    join allrice_workbench_artifacts a on a.version_id=d.id
-    join allrice_chat_sessions s on s.id=d.session_id and s.organization_id=d.organization_id
-      and s.workspace_id=d.workspace_id and s.owner_id=d.owner_id
-    join allrice_storage_objects o on o.id=d.object_id
+  const currentReceipt = sql`
     left join lateral (
       select r0.manifest_type from allrice_science_delivery_receipts r0
       where r0.organization_id=d.organization_id and r0.workspace_id=d.workspace_id
         and r0.owner_id=d.owner_id and r0.thread_id=d.session_id and r0.deliverable_version_id=d.id
         and r0.run_id=a.run_id and r0.request_id=a.request_id and r0.candidate_digest=o.checksum
       order by r0.created_at desc, r0.id desc limit 1
-    ) r on true
-    where d.organization_id=${context.organizationId} and d.workspace_id=${selection.workspaceId}
-      and d.owner_id=${context.actor.id} and s.id=${selection.threadId}
-      and s.execution_generation='4.0' and s.archived_at is null
-      and (s.d_entry_native_root is not null or exists (
-        select 1 from allrice_d_entry_employee_sessions root
-        where root.thread_id=s.id and root.parent_native_session_id is null
-          and root.organization_id=s.organization_id and root.workspace_id=s.workspace_id
-          and root.person_id=s.owner_id and root.employee_instance_id=s.employee_instance_id
-      ))
-      and coalesce(s.employee_instance_id,s.employee_assignment_id)=${selection.employeeInstanceId}
-      and left(a.request_id, ${prefix.length})=${prefix}
-      ${exact}
-      and o.state='ready' and o.deleted_at is null and (o.retention_until is null or o.retention_until>clock_timestamp())
-    order by d.version desc limit 1
+    ) r on true`;
+  const ready = sql`o.state='ready' and o.deleted_at is null and
+    (o.retention_until is null or o.retention_until>clock_timestamp())`;
+  const scope = sql`d.organization_id=${context.organizationId} and d.workspace_id=${selection.workspaceId}
+    and d.owner_id=${context.actor.id} and d.session_id=${threadId}`;
+  const rows = await sql<
+    {
+      index: number;
+      object_id: string;
+      file_name: string;
+      media_type: string;
+      size_bytes: string | number;
+      series_id: string;
+      version_id: string;
+      science_visual: boolean | null;
+      review_series_id: string | null;
+      review_version_id: string | null;
+    }[]
+  >`
+    select wanted.index, file.*, visual.series_id as review_series_id,
+      visual.id as review_version_id
+    from jsonb_to_recordset(${sql.json(requested)}::jsonb)
+      as wanted(index int, prefix text, request_id text, version_id uuid)
+    join lateral (
+      select d.object_id, d.file_name, o.media_type, o.size_bytes,
+        d.series_id, d.id as version_id, (${scienceVisualCondition(sql)}) as science_visual,
+        case when d.format='docx'
+          and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'
+          then a.provenance #>> '{scienceBundle,reviewVersionId}' end as associated_version
+      from allrice_deliverable_versions d
+      join allrice_workbench_artifacts a on a.version_id=d.id
+      join allrice_chat_sessions s on s.id=d.session_id and s.organization_id=d.organization_id
+        and s.workspace_id=d.workspace_id and s.owner_id=d.owner_id
+      join allrice_storage_objects o on o.id=d.object_id
+      ${currentReceipt}
+      where ${scope} and ${ready}
+        and s.execution_generation='4.0' and s.archived_at is null
+        and (s.d_entry_native_root is not null or exists (
+          select 1 from allrice_d_entry_employee_sessions root
+          where root.thread_id=s.id and root.parent_native_session_id is null
+            and root.organization_id=s.organization_id and root.workspace_id=s.workspace_id
+            and root.person_id=s.owner_id and root.employee_instance_id=s.employee_instance_id
+        ))
+        and coalesce(s.employee_instance_id,s.employee_assignment_id)=${selection.employeeInstanceId}
+        and (
+          (d.id=wanted.version_id and a.request_id like 'dsh-delivery:%')
+          or a.request_id=wanted.request_id or (wanted.request_id is null
+            and left(a.request_id,length(wanted.prefix))=wanted.prefix
+            and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true')
+        )
+      order by d.version desc limit 1
+    ) file on true
+    left join lateral (
+      select d.id, d.series_id
+      from allrice_deliverable_versions d
+      join allrice_workbench_artifacts a on a.version_id=d.id
+      join allrice_storage_objects o on o.id=d.object_id
+      ${currentReceipt}
+      where ${scope} and ${ready} and (${scienceVisualCondition(sql)})
+        and d.id=case when pg_input_is_valid(file.associated_version,'uuid')
+          then file.associated_version::uuid end
+    ) visual on true
   `;
-  if (!object) throw new DataAccessError('not_found');
-  return {
-    objectId: object.object_id,
-    ...(object.science_visual && {
-      scienceBundle: {
-        seriesId: object.series_id,
-        versionId: object.version_id,
-      },
+  const resolved = new Map(
+    rows.map((row) => {
+      const scienceBundle = row.science_visual
+        ? { seriesId: row.series_id, versionId: row.version_id }
+        : row.review_series_id && row.review_version_id
+          ? { seriesId: row.review_series_id, versionId: row.review_version_id }
+          : undefined;
+      return [
+        row.index,
+        {
+          objectId: row.object_id,
+          previewFile: {
+            fileName: row.file_name,
+            mediaType: row.media_type,
+            sizeBytes: Number(row.size_bytes),
+          },
+          ...(scienceBundle && { scienceBundle }),
+        },
+      ] as const;
     }),
+  );
+  return coordinates.map((_, index) => resolved.get(index) ?? null);
+}
+
+export async function readDEntryNativeDeliveryBatch(
+  context: RequestContext,
+  selection: NativeDeliverySelection,
+  coordinates: readonly Required<NativeDeliveryCoordinate>[],
+) {
+  return readDEntryNativeDeliveryProjection(context, selection, coordinates);
+}
+
+export async function readDEntryNativeDeliveryVersion(
+  context: RequestContext,
+  selection: NativeDeliverySelection,
+  versionId: string,
+) {
+  const [file] = await readDEntryNativeDeliveryProjection(context, selection, [
+    { versionId },
+  ]);
+  return file;
+}
+
+export async function resolveDEntryNativeDelivery(
+  context: RequestContext,
+  selection: NativeDeliverySelection,
+  coordinate: string,
+  occurrence?: string,
+) {
+  const [file] = await readDEntryNativeDeliveryProjection(context, selection, [
+    { coordinate, occurrence },
+  ]);
+  if (!file) throw new DataAccessError('not_found');
+  return {
+    objectId: file.objectId,
+    ...(file.scienceBundle && { scienceBundle: file.scienceBundle }),
   };
 }
 

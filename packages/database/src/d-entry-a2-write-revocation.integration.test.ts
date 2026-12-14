@@ -16,6 +16,11 @@ import {
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
 import { createDEntryAccountHostStore } from './d-entry-account-host.ts';
+import { prepareDEntryAccountThread } from './d-entry-account-workbench.ts';
+import {
+  DEntrySavedThreadUnavailable,
+  requireDEntryNativeIdentity,
+} from './d-entry.ts';
 import { createDEntryCutoverGateStore } from './d-entry-account-cutover.ts';
 import {
   dEntryTaskWakeChannel,
@@ -35,6 +40,7 @@ import {
   pinDEntryEmployeeSession,
 } from './d-entry-employee-session.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
+import { archiveUnavailableDEntryAccountSession } from './d-entry-native-root.ts';
 import { createEmployeeInstance } from './employees/employee-instances.ts';
 import { authenticateSession, createSession } from './identity.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
@@ -1316,4 +1322,165 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       }
     }
   }, 45_000);
+
+  it('archives only the exact saved session after confirming its assigned native root is gone', async () => {
+    const { db, context, host, jobId, employeeSession } = await setup();
+    const { binding } = await employeeSession('Unavailable native root');
+    const cutover = createDEntryCutoverGateStore(db);
+    if (!(await cutover.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        fence: randomUUID(),
+        generation: '41',
+        plan: '1'.repeat(64),
+      };
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, '2'.repeat(64), async () => '2'.repeat(64));
+    }
+    const { threadId, workspaceId, employeeInstanceId } = binding;
+    const selection = { threadId, workspaceId, employeeInstanceId };
+    const signal = new AbortController().signal;
+    const archived = async () => {
+      const [row] = await db<{ archived_at: Date | null }[]>`
+        select archived_at from allrice_chat_sessions where id=${threadId}`;
+      return row!.archived_at;
+    };
+    const availableRoot = vi.fn(async () => false);
+    await expect(
+      archiveUnavailableDEntryAccountSession(
+        context,
+        selection,
+        host,
+        'stale-job',
+        signal,
+        availableRoot,
+      ),
+    ).rejects.toThrow();
+    expect(availableRoot).not.toHaveBeenCalled();
+    await expect(
+      archiveUnavailableDEntryAccountSession(
+        context,
+        selection,
+        host,
+        jobId,
+        signal,
+        availableRoot,
+      ),
+    ).rejects.toMatchObject(denied);
+    expect(availableRoot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rootNativeSessionId: binding.nativeSessionId,
+        nativeWorkspaceId: binding.nativeWorkspaceId,
+      }),
+    );
+    expect(await archived()).toBeNull();
+
+    await expect(
+      archiveUnavailableDEntryAccountSession(
+        context,
+        selection,
+        host,
+        jobId,
+        signal,
+        async () => {
+          await db`update allrice_chat_sessions set title='Changed during probe' where id=${threadId}`;
+          return true;
+        },
+      ),
+    ).rejects.toMatchObject(denied);
+    expect(await archived()).toBeNull();
+
+    const missingRoot = vi.fn(async () => true);
+    await archiveUnavailableDEntryAccountSession(
+      context,
+      selection,
+      host,
+      jobId,
+      signal,
+      missingRoot,
+    );
+    const firstArchive = await archived();
+    expect(firstArchive).toBeInstanceOf(Date);
+    await archiveUnavailableDEntryAccountSession(
+      context,
+      selection,
+      host,
+      jobId,
+      signal,
+      missingRoot,
+    );
+    expect(await archived()).toEqual(firstArchive);
+    expect(missingRoot).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires an exact prior root and purge receipt before archiving across disks', async () => {
+    const { db, context, host, jobId, employeeSession } = await setup();
+    const { binding } = await employeeSession('Prior disk');
+    const signal = new AbortController().signal;
+    const { workspaceId, employeeInstanceId, threadId } = binding;
+    const prior = { workspaceId, employeeInstanceId, threadId };
+    const fresh = await createChatSession(
+      context,
+      { workspaceId, employeeInstanceId, title: 'Fresh unbound session' },
+      { executionGeneration: '4.0' },
+    );
+    const store = createDEntryAccountHostStore(db);
+    expect(
+      await store.confirmStopped({
+        kind: 'job-joined',
+        host,
+        jobId,
+        receiptId: randomUUID(),
+      }),
+    ).toBe(true);
+    const vm = {
+      personId: host.personId,
+      organizationId: host.organizationId,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: host.leaseEpoch + 1,
+    };
+    await db`update person_virtual_machines set
+      vm_id=${vm.vmId}, instance_id=${vm.instanceId}, lease_epoch=${vm.leaseEpoch},
+      phase='running', disk_retained=true, native_created=true,
+      egress_receipt='{}', stopped_at=null
+      where person_id=${host.personId} and organization_id=${host.organizationId}`;
+    const { record } = await store.reserve(vm);
+    const activeJob = 'replacement-' + vm.vmId;
+    await store.registerJob(record.key, activeJob);
+    await store.publishReady(record.key);
+    const inspect = vi.fn(async () => true);
+    const archive = (target: typeof prior) =>
+      archiveUnavailableDEntryAccountSession(
+        context,
+        target,
+        record.key,
+        activeJob,
+        signal,
+        inspect,
+      );
+    await expect(archive(prior)).rejects.toMatchObject(denied);
+    await expect(
+      requireDEntryNativeIdentity(context, prior),
+    ).rejects.not.toBeInstanceOf(DEntrySavedThreadUnavailable);
+    await db`insert into person_vm_audit
+      (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+      values (${host.vmId},${host.personId},${host.organizationId},${randomUUID()},
+        'delete-disk','succeeded',${host.leaseEpoch})`;
+    await expect(
+      prepareDEntryAccountThread(context, prior, undefined, signal),
+    ).rejects.toBeInstanceOf(DEntrySavedThreadUnavailable);
+    await expect(
+      archive({ ...prior, threadId: fresh.id }),
+    ).rejects.toMatchObject(denied);
+    await archive(prior);
+    const rows = await db<{ id: string; archived_at: Date | null }[]>`
+      select id, archived_at from allrice_chat_sessions where id in (${threadId}, ${fresh.id})
+    `;
+    expect(rows.find(({ id }) => id === threadId)?.archived_at).toBeInstanceOf(
+      Date,
+    );
+    expect(rows.find(({ id }) => id === fresh.id)?.archived_at).toBeNull();
+    expect(inspect).not.toHaveBeenCalled();
+  });
 });

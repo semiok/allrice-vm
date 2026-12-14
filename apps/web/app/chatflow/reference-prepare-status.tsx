@@ -37,7 +37,7 @@ export function ReferencePrepareStatus({
           return;
         const target =
           actions.querySelector<HTMLButtonElement>(
-            '[data-reference-quote] button:not(:disabled)',
+            '[data-reference-quote] button:not(:disabled):not([aria-disabled="true"])',
           ) ??
           actions.querySelector<HTMLButtonElement>(
             'button[aria-haspopup="menu"]:not(:disabled)',

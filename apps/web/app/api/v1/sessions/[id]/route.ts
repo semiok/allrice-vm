@@ -95,6 +95,8 @@ export async function PATCH(
       );
       const rawAccount = request.headers.get('x-allrice-account-id');
       const account = rawAccount === null ? null : UuidSchema.parse(rawAccount);
+      if ('unavailable' in change && (account === null || !expectedSession))
+        throw new DataAccessError('authorization_denied');
       const publication = account
         ? browserAccountPublication(request, context, selection.workspaceId)
         : undefined;

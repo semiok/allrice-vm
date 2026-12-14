@@ -72,6 +72,9 @@ export const WorkbenchDeliverableSchema = WorkbenchFileSchema.extend({
   origin: z.enum(['business-deliverable', 'user-upload']),
   sources: z.array(WorkbenchDeliverableSourceSchema),
   favorite: z.boolean(),
+  scienceBundle: z
+    .strictObject({ seriesId: UuidSchema, versionId: UuidSchema })
+    .optional(),
   canPublishReference: z.boolean().optional(),
   publication: z
     .object({

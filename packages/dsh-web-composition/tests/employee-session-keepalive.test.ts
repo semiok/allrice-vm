@@ -135,7 +135,10 @@ function fixture(sessionKeepaliveCapacity?: number, count = 9) {
     workspaces,
     catalog,
     warmSession(index: number) {
-      return keepalive.warmSession(roots[index]!);
+      const root = directory
+        .getSnapshot()
+        .roots.find(({ target }) => target.nativeSessionId === ids[index]);
+      return root && keepalive.warmSession(root);
     },
     directory,
     lifetime,
@@ -254,6 +257,25 @@ it('keeps an incoming warm window when the native main view is still mounting at
   f.open(0, undefined, true);
   expect(f.warmSession(0)).toBe(f.ids[0]);
   expect([...f.held]).toEqual([f.ids[0]]);
+});
+
+it('keeps a warm session across same-authority directory deep copies and releases it on revocation', () => {
+  const f = fixture();
+  f.open(0);
+  f.open(1);
+  const directory = f.directory.getSnapshot();
+  f.directory.publish({
+    ...directory,
+    roots: directory.roots.map((root) => ({
+      ...root,
+      target: structuredClone(root.target),
+    })),
+  });
+  expect(f.warmSession(0)).toBe(f.ids[0]);
+  expect(f.retain).toHaveBeenCalledOnce();
+  f.grants[0]!.abort();
+  expect(f.warmSession(0)).toBeUndefined();
+  expect(f.released).toEqual([f.ids[0]]);
 });
 
 it('ends all held references on withdrawal, read revalidation and disposal', () => {

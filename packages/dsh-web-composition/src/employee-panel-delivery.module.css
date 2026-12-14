@@ -1,0 +1,42 @@
+.deliveryReviewAction {
+  flex: none;
+  white-space: nowrap;
+}
+
+.publicationNotice {
+  position: sticky;
+  bottom: var(--ar-space-3);
+  margin: var(--ar-space-2) var(--ar-space-5);
+  z-index: 2;
+  text-align: center;
+  box-shadow: var(--dsw-elevation-soft);
+}
+
+.deliveryGroups {
+  container-name: allrice-deliverables;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.deliveryActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--ar-space-1);
+}
+
+@container allrice-deliverables (width <= 410px) {
+  .deliveryGroups :global([data-presented-file]) {
+    height: auto;
+    min-height: 60px;
+  }
+
+  .deliveryGroups :global([data-presented-file]) > div:has(.deliveryActions) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--ar-space-1);
+  }
+
+  .deliveryActions {
+    justify-content: flex-end;
+  }
+}

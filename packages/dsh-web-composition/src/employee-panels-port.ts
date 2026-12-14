@@ -1,5 +1,8 @@
 import type { ComponentProps } from 'react';
-import type { WorkbenchDeliverable } from '@allrice/contracts';
+import type {
+  EmployeeAccentColor,
+  WorkbenchDeliverable,
+} from '@allrice/contracts';
 import type { SessionIdOf } from '@deepseek-ai/dsh-client-ui-slots';
 import type { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import type { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
@@ -30,11 +33,16 @@ export interface EmployeePanelsSnapshot {
     subscribe(listener: () => void): () => void;
   };
   readonly publicationManagement?: ReferencePublicationScope;
+  readonly employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   readonly materials: Omit<Materials, 'active' | 'onUse'>;
   readonly files: Omit<Files, 'active' | 'onUse'>;
   readonly filePreview?: {
     readonly objectId: string;
-    readonly resolvedPreviewFile?: { fileName: string; mediaType: string };
+    readonly resolvedPreviewFile?: {
+      fileName: string;
+      mediaType: string;
+      sizeBytes?: number;
+    };
     readonly resolvedPreviewRevision?: number;
     readonly initialDeliverable?: WorkbenchDeliverable;
     readonly initialDeliverableDenialRevision?: number;

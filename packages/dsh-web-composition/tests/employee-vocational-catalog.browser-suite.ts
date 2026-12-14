@@ -1178,12 +1178,24 @@ export function registerVocationalCatalogTests() {
           await updateGuide('allrice:industry-pack-changed');
           await expect.poll(cardOrder).toEqual(['industry', 'guide']);
           const industryCard = welcome.getByRole('button', {
-            name: /^行业技能包/,
+            name: /^科研专用能力/,
           });
           await industryCard.click();
-          await welcome
-            .getByRole('button', { name: new RegExp(release.displayName) })
+          const science = welcome.locator('[data-guide-detail="industry"]');
+          await science
+            .getByRole('heading', { name: '科研专用能力' })
             .waitFor();
+          const example = catalog.examples[0]!;
+          await science.getByRole('button', { name: example.title }).click();
+          const scienceExample = page.getByRole('dialog', {
+            name: example.title,
+            exact: true,
+          });
+          await scienceExample
+            .getByText(example.draftPrompt, { exact: true })
+            .waitFor();
+          await scienceExample.getByRole('button', { name: '关闭' }).click();
+          await scienceExample.waitFor({ state: 'hidden' });
           const backFromGuide = welcome.getByRole('button', {
             name: '返回新会话',
             exact: true,

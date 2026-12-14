@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import {
   NativeDeliveryResolutionSchema,
+  NativeDeliveryBatchCoordinatesSchema,
+  NativeDeliveryBatchResolutionSchema,
   ReferenceActionSchema,
   ReferenceInputSelectionResultSchema,
   ReferenceLibraryOptionsSchema,
@@ -99,6 +101,10 @@ const methods = {
       occurrence: z.hash('sha256').optional(),
     }),
     NativeDeliveryResolutionSchema.parse,
+  ),
+  resolveNativeDeliveryBatch: method(
+    workspace.extend({ coordinates: NativeDeliveryBatchCoordinatesSchema }),
+    NativeDeliveryBatchResolutionSchema.parse,
   ),
   captureReference: method(
     file.extend({ requestId: UuidSchema }),

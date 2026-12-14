@@ -1,10 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
-import { brandMediaRelease } from '@allrice/contracts';
+import {
+  brandMediaRelease,
+  materialsSciencePackRelease,
+} from '@allrice/contracts';
 import { join } from 'node:path';
-import type { Locator, Page } from 'playwright-core';
+import type { Locator, Page, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
+import { industryPackChangedEvent } from '../src/employee-science-pack-http';
 
 type GuidePaint = {
   sessionId: string;
@@ -248,7 +252,7 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   await editor.press(lineEndKey);
   await editor.press('ArrowLeft');
   await guide.getByRole('button', { name: /^定时任务/ }).click();
-  const example = guide.getByRole('region', { name: '定时任务' });
+  const example = page.getByRole('dialog', { name: '定时任务' });
   await example.getByRole('button', { name: '用这个示例' }).click();
   await example.waitFor({ state: 'hidden' });
   await expect
@@ -262,7 +266,7 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   await clearGuideDraft(editor);
 
   await guide.getByRole('button', { name: /^交付资料/ }).click();
-  const deliveryExample = guide.getByRole('region', { name: '交付资料' });
+  const deliveryExample = page.getByRole('dialog', { name: '交付资料' });
   await deliveryExample.getByRole('button', { name: '打开交付成果' }).click();
   await deliveryExample.waitFor({ state: 'hidden' });
   await guide.getByRole('button', { name: '返回新会话', exact: true }).click();
@@ -275,6 +279,135 @@ export async function exerciseGuideDraft(page: Page, editor: Locator) {
   });
   if (await collapse.isVisible()) await collapse.click();
   await card.waitFor();
+}
+
+export async function exerciseScienceGuide(
+  page: Page,
+  editor: Locator,
+  scope: {
+    organizationId: string;
+    workspaceId: string;
+    viewerId: string;
+    employeeInstanceId: string;
+  },
+) {
+  const release = materialsSciencePackRelease;
+  const entryPoint = '**/api/v1/me/industry-packs?*';
+  const guide = blankSessionGuide(page);
+  const start = guide.locator('[data-guide-page="industry"]');
+  let enabled = true;
+  const routeIndustry = (route: Route) =>
+    route.fulfill({
+      json: {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+        viewerId: scope.viewerId,
+        packs: enabled
+          ? [
+              {
+                packId: release.packId,
+                displayName: release.displayName,
+                shortName: release.shortName,
+                description: release.description,
+                contentVersion: release.contentVersion,
+                contractVersion: release.contractVersion,
+                releaseDigest: release.releaseDigest,
+                memoryTierMiB: release.defaultMemoryTierMiB,
+                revision: 1,
+                volumeHealth: 'mounted',
+                volumes: release.volumes,
+                catalog: release.catalog,
+                employees: [
+                  {
+                    instanceId: scope.employeeInstanceId,
+                    enabled: true,
+                    optedOut: false,
+                    bindingRevision: 1,
+                    revokedAt: null,
+                  },
+                ],
+                canManage: false,
+              },
+            ]
+          : [],
+      },
+    });
+  const updateCatalog = () =>
+    page.evaluate(
+      (event) => window.dispatchEvent(new Event(event)),
+      industryPackChangedEvent,
+    );
+  await page.route(entryPoint, routeIndustry);
+  await updateCatalog();
+  try {
+    await start.waitFor();
+    await editor.fill('保留原有科研草稿');
+    await editor.press(
+      process.platform === 'darwin' ? 'Meta+ArrowRight' : 'End',
+    );
+    await start.click();
+    await guide
+      .getByRole('heading', { name: '科研专用能力', exact: true })
+      .waitFor();
+    expect(
+      await page.getByRole('dialog').filter({ visible: true }).count(),
+    ).toBe(0);
+    for (const [title, count] of [
+      ['参考数据集与赝势库', release.catalog.datasets.length],
+      // MACE and CHGNet share a released weights disk, but their required
+      // chem-mlip-cpu environment is still absent from this release.
+      ['机器学习势模型', 1],
+      ['专用技能', release.catalog.skills.length],
+      ['示例任务', release.catalog.examples.length],
+    ] as const) {
+      await guide
+        .getByRole('button', { name: new RegExp(`^${title} ${count} 项`) })
+        .waitFor();
+      expect(
+        await guide
+          .getByRole('region', { name: title, exact: true })
+          .getByRole('button')
+          .count(),
+      ).toBe(count);
+    }
+    const models = guide.getByRole('region', {
+      name: '机器学习势模型',
+      exact: true,
+    });
+    await models.getByRole('button', { name: /^MatterSim/ }).waitFor();
+    expect(
+      await models.getByRole('button', { name: /MACE|CHGNet/ }).count(),
+    ).toBe(0);
+    const group = '参考数据集与赝势库';
+    const dataset = release.catalog.datasets[0]!;
+    await guide.getByRole('button', { name: new RegExp(`^${group} `) }).click();
+    await guide
+      .getByRole('region', { name: group, exact: true })
+      .getByRole('button')
+      .filter({ hasText: dataset.name })
+      .click();
+    const preview = page.getByRole('dialog', {
+      name: dataset.name,
+      exact: true,
+    });
+    await preview.waitFor();
+    expect(await editor.innerText()).toBe('保留原有科研草稿');
+    await preview
+      .getByRole('button', { name: '引用到对话', exact: true })
+      .click();
+    await preview.waitFor({ state: 'hidden' });
+    await expect
+      .poll(() => editor.innerText())
+      .toContain(`请参考 ${dataset.name}`);
+    expect(await editor.innerText()).toContain('保留原有科研草稿');
+    await start.waitFor();
+    await clearGuideDraft(editor);
+  } finally {
+    enabled = false;
+    await updateCatalog();
+    await start.waitFor({ state: 'hidden' });
+    await page.unroute(entryPoint, routeIndustry);
+  }
 }
 
 async function checkFullHeightGuide(
@@ -336,33 +469,39 @@ async function checkFullHeightGuide(
     expect(listTop).toBeGreaterThan(0);
   expect(await composer.boundingBox()).toEqual(originalComposer);
   await guideCard.click();
-  const detail = guide.getByRole('region', { name: detailName });
-  const back = guide.getByRole('button', { name: '返回使用指南', exact: true });
+  const detail = page.getByRole('dialog', { name: detailName });
+  const close = detail.getByRole('button', { name: '关闭示例', exact: true });
   await detail.waitFor();
   expect(await composer.boundingBox()).toEqual(originalComposer);
-  const originalBack = await back.boundingBox();
   // Use a long example in the browser fixture to exercise real overflow.
-  await detail.evaluate((region) => {
+  const scrolled = await detail.evaluate((region) => {
     const sample = region.querySelector('blockquote')!;
     for (let index = 1; index <= 24; index++) {
       const paragraph = document.createElement('p');
       paragraph.textContent = `待办 ${index}：记录讨论结论、整理相关资料并说明下一步由谁负责。`;
       sample.before(paragraph);
     }
-  });
-  const scrolled = await scroll.evaluate((area) => {
+    const area = sample.parentElement!.parentElement!;
+    const actions = () => ({
+      headerTop: region.querySelector('header')!.getBoundingClientRect().top,
+      footerTop: region.querySelector('footer')!.getBoundingClientRect().top,
+    });
+    const before = actions();
     area.scrollTop = area.scrollHeight;
     return {
       top: area.scrollTop,
       fitsWidth: area.scrollWidth === area.clientWidth,
+      before,
+      after: actions(),
     };
   });
   expect(scrolled.top).toBeGreaterThan(0);
   expect(scrolled.fitsWidth).toBe(true);
+  expect(scrolled.after).toEqual(scrolled.before);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     width,
   );
-  const viewport = (await scroll.boundingBox())!;
+  const viewport = (await detail.boundingBox())!;
   const insert = (await detail
     .getByRole('button', { name: '用这个示例' })
     .boundingBox())!;
@@ -370,13 +509,12 @@ async function checkFullHeightGuide(
   expect(insert.y + insert.height).toBeLessThanOrEqual(
     viewport.y + viewport.height,
   );
-  expect(insert.y + insert.height).toBeLessThanOrEqual(originalComposer.y);
-  expect(await back.boundingBox()).toEqual(originalBack);
   expect(await composer.boundingBox()).toEqual(originalComposer);
   if (detailScreenshot)
     await page.screenshot({ path: detailScreenshot, animations: 'disabled' });
   if (width === 390) await page.keyboard.press('Escape');
-  else await back.click();
+  else await close.click();
+  await detail.waitFor({ state: 'hidden' });
   await listBack.waitFor();
   expect(await scroll.evaluate((area) => area.scrollTop)).toBe(listTop);
   expect(
@@ -967,6 +1105,16 @@ export async function captureNewSessionGuide(
     const drawings = guide
       .getByRole('button')
       .filter({ has: page.locator('[data-guide-illustration]') });
+    const usesDuration = (parts: Locator, duration: string) =>
+      parts.evaluateAll(
+        (groups, duration) =>
+          groups.some((group) =>
+            getComputedStyle(group)
+              .transitionDuration.split(', ')
+              .includes(duration),
+          ),
+        duration,
+      );
     if (detail) {
       for (const drawing of await drawings.all()) {
         await page.mouse.move(0, 0);
@@ -984,6 +1132,14 @@ export async function captureNewSessionGuide(
         await drawing.hover();
         await expect.poll(transforms).not.toEqual(resting);
         await expect.poll(background).not.toBe(restingBackground);
+        const illustration = await drawing
+          .locator('svg[data-guide-illustration]')
+          .getAttribute('data-guide-illustration');
+        const pluginMotion =
+          illustration === 'team' || illustration === 'subagent';
+        expect(
+          await usesDuration(moving, pluginMotion ? '0.41s' : '0.62s'),
+        ).toBe(true);
       }
     }
     const card = detail
@@ -991,17 +1147,7 @@ export async function captureNewSessionGuide(
       : guide.locator('[data-guide-page="guide"]');
     const parts = card.locator(detail ? '[data-guide-part]' : 'svg[viewBox] g');
     await card.hover();
-    expect(
-      await parts.evaluateAll(
-        (groups, duration) =>
-          groups.some((group) =>
-            getComputedStyle(group)
-              .transitionDuration.split(', ')
-              .includes(duration),
-          ),
-        detail ? '0.62s' : '0.8s',
-      ),
-    ).toBe(true);
+    if (!detail) expect(await usesDuration(parts, '0.8s')).toBe(true);
     await page.emulateMedia({ reducedMotion: 'reduce' });
     if (detail)
       expect(

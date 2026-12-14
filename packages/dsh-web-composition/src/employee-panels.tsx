@@ -12,7 +12,6 @@ import {
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
-  FileTypeIcon,
   IconChecklistOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
@@ -28,9 +27,15 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
-import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
+import {
+  DeliveryFileAction,
+  DocumentPreviewLoading,
+} from '../../../apps/web/app/chatflow/document-preview-controls';
 import { preloadNativePdfPreview } from '../../../apps/web/app/chatflow/native-document-preview';
 import { savePanelDownload } from '../../../apps/web/lib/chatflow/employee-panel-data';
+import { formatWorkbenchFileSize } from '../../../apps/web/lib/chatflow/file-size';
+import { PresentedFileCard } from '../../../apps/web/app/chatflow/dsh-upstream/deliverables/PresentedFileCard';
+import nativeDeliveryStyles from '../../../apps/web/app/chatflow/dsh-upstream/deliverables/Deliverables.module.css';
 import { WorkbenchToastNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   WorkbenchFilesPanel,
@@ -81,7 +86,8 @@ import {
 import type { ReferencePublicationTarget } from '../../../apps/web/app/chatflow/reference-publication-dialog';
 import type { ReferencePublicationOptions } from '../../../apps/web/app/chatflow/use-reference-publication-options';
 import '@allrice/ui/tokens.css';
-import css from './employee-panels.module.css';
+import css from './employee-panel-delivery.module.css';
+import { EmployeePanelSurface } from './employee-panel-surface';
 import {
   createEmployeePanelsDataPort,
   type EmployeePanelsDataResolver,
@@ -342,6 +348,7 @@ function employeePanelView(
       const publish: typeof props.onPublish = publication
         ? (file) => edit({ kind: 'file', file })
         : props.onPublish;
+      const sciencePack = ctx.get?.('allriceScienceReviewPack');
       if (snapshot.filePreview)
         return (
           <WorkbenchDeliverablePreview
@@ -360,9 +367,30 @@ function employeePanelView(
             tenantHeaders={props.headers}
             dataClient={props.dataClient}
             queryScope={props.queryScope}
+            employeeColors={snapshot.employeeColors}
             onAuthStatus={snapshot.files.onAuthStatus}
             onAccessDenied={snapshot.filePreview.onAccessDenied}
             headerAction={previewHeaderAction}
+            renderFileHeaderAction={(file) =>
+              sciencePack &&
+              file.scienceBundle && (
+                <EmployeeScienceReviewEntry
+                  pack={sciencePack}
+                  sessionId={sessionId}
+                  visible={isActive}
+                  destination={file.scienceBundle}
+                  open={() => {
+                    current();
+                    ctx.sidebarRight.openResource(
+                      formatScienceBundleResourceAddress({
+                        sessionId,
+                        ...file.scienceBundle,
+                      }),
+                    );
+                  }}
+                />
+              )
+            }
             active={isActive}
             onBack={() => {
               current();
@@ -432,8 +460,8 @@ export function EmployeePanelBody({
   );
   if (!snapshot || !attached || signal.aborted) return null;
   return (
-    <div
-      className={`${css.surface} ${css.body}`}
+    <EmployeePanelSurface
+      part="body"
       key={snapshot.scopeKey}
       hidden={!tab.visible}
     >
@@ -446,7 +474,7 @@ export function EmployeePanelBody({
         kind={kind}
         active={tab.visible}
       />
-    </div>
+    </EmployeePanelSurface>
   );
 }
 
@@ -468,7 +496,7 @@ export function EmployeePanelsHeader({
         sidebar.closeIn(sessionId, tab.id);
   }, [ctx, sessionId]);
   return snapshot ? (
-    <div className={`${css.surface} ${css.header}`}>
+    <EmployeePanelSurface part="header">
       <EmployeePanelsEntries
         ctx={ctx}
         binding={binding}
@@ -476,7 +504,7 @@ export function EmployeePanelsHeader({
         snapshot={snapshot}
         filesUnread={filesUnread}
       />
-    </div>
+    </EmployeePanelSurface>
   ) : null;
 }
 
@@ -603,15 +631,12 @@ function EmployeeScienceReviewEntry({
 }) {
   if (!pack.useEnabled(sessionId, visible)) return null;
   return destination ? (
-    <Button
-      type="button"
-      variant="primary"
-      size="sm"
+    <DeliveryFileAction
+      label="去评审板查看"
+      tone="success"
       className={css.deliveryReviewAction}
-      onClick={open}
-    >
-      去评审板查看
-    </Button>
+      onOpen={open}
+    />
   ) : (
     <WorkbenchGuideAction
       icon={<IconChecklistOutlineRegular size={27} />}
@@ -636,7 +661,7 @@ export function EmployeePanelsGuide({
   const sciencePack = ctx.get?.('allriceScienceReviewPack');
   if (!snapshot || !tab.visible) return null;
   return (
-    <div className={`${css.surface} ${css.body}`}>
+    <EmployeePanelSurface part="body">
       <WorkbenchStart
         additionalEntry={
           sciencePack && (
@@ -666,7 +691,7 @@ export function EmployeePanelsGuide({
           tab.actions.openTab(employeePanelKinds[kind], { replaceTab: true });
         }}
       />
-    </div>
+    </EmployeePanelSurface>
   );
 }
 
@@ -730,36 +755,15 @@ export function NativeDeliveryVersionAction({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const coords = presentedCoordinates(actionUrl, sessionId);
-  const event =
-    coords &&
-    ctx.sessions
-      .binding(sessionId)
-      ?.eventSource.getSnapshot()
-      .entries.find(
-        ({ event }) =>
-          event.seq === coords.sequence &&
-          event.type === 'deliverables/presented',
-      )?.event;
-  const path = (event?.data as { files?: { path?: string }[] } | undefined)
-    ?.files?.[coords?.index ?? -1]?.path;
-  const extension = path?.split('.').at(-1)?.toLowerCase();
   const label = useSyncExternalStore(
     (listener) => ctx.locale.subscribe(listener),
-    () =>
-      ctx.locale.resolveText(
-        deliveryRank(extension) === 0
-          ? { zh: '打开', en: 'Open' }
-          : { zh: '查看详情', en: 'View details' },
-      ),
+    () => ctx.locale.resolveText({ zh: '查看详情', en: 'View details' }),
   );
   if (!coords || !snapshot?.files.dataClient) return null;
   return (
-    <Button
-      type="button"
-      size="sm"
-      variant="outline"
-      onClick={(event) => {
-        event.stopPropagation();
+    <DeliveryFileAction
+      label={label}
+      onOpen={() => {
         openDeliveryOccurrence(
           ctx,
           binding,
@@ -769,9 +773,7 @@ export function NativeDeliveryVersionAction({
           coords.index,
         );
       }}
-    >
-      {label}
-    </Button>
+    />
   );
 }
 
@@ -848,80 +850,274 @@ function EmployeeDeliveryGroups({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const [expanded, setExpanded] = useState(false);
-  const open = useSyncExternalStore(
-    (listener) => ctx.locale.subscribe(listener),
-    () => ctx.locale.resolveText({ zh: '打开', en: 'Open' }),
-  );
   const files = groupedDeliveryFiles(
     turn.data as unknown as DeliveryTurnData,
     seq,
   );
-  if (
-    !snapshot?.files.dataClient ||
-    !files.some(({ rank }) => rank !== 1) ||
-    files.some(
+  const valid =
+    files.length > 0 &&
+    files.every(
       ({ path, seq, index }) =>
-        !path.startsWith('/work/') ||
-        !Number.isSafeInteger(seq) ||
-        seq < 1 ||
-        !Number.isSafeInteger(index) ||
-        index < 0 ||
-        index >= 8,
+        path.startsWith('/work/') &&
+        Number.isSafeInteger(seq) &&
+        seq > 0 &&
+        Number.isSafeInteger(index) &&
+        index >= 0 &&
+        index < 8,
+    );
+  const visible = expanded ? files : files.slice(0, 4);
+  const coordinatesKey = JSON.stringify(
+    visible.map(({ seq, index }) => ({ sequence: seq, index })),
+  );
+  const group = useRef<HTMLDivElement>(null);
+  const scope = snapshot?.files.queryScope;
+  const revision = useSyncExternalStore(
+    scope?.subscribe ?? noUnreadSubscription,
+    () => scope?.denialRevision,
+    () => scope?.denialRevision,
+  );
+  const authority = snapshot?.dataAuthority;
+  const scopeKey = snapshot?.scopeKey;
+  const workspaceId = snapshot?.files.workspaceId;
+  const data = snapshot?.files.dataClient;
+  const [seen, setSeen] = useState(false);
+  const [metadata, setMetadata] = useState<{
+    key: string;
+    authority: AbortSignal | undefined;
+    revision: number | undefined;
+    files: Map<string, z.infer<typeof NativeDeliveryResolutionSchema>>;
+  }>();
+  const metadataKey = JSON.stringify([scopeKey, coordinatesKey]);
+  const deniedRead = useRef<
+    | {
+        key: string;
+        authority: AbortSignal | undefined;
+      }
+    | undefined
+  >(undefined);
+  const current =
+    metadata?.key === metadataKey &&
+    metadata.authority === authority &&
+    metadata.revision === revision &&
+    !authority?.aborted &&
+    !scope?.signal.aborted
+      ? metadata.files
+      : undefined;
+  const sciencePack = ctx.get?.('allriceScienceReviewPack');
+
+  useEffect(() => {
+    const element = group.current;
+    if (!element || seen || !valid || !data) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setSeen(true);
+      return;
+    }
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some(({ isIntersecting }) => isIntersecting)) {
+        setSeen(true);
+        observer.disconnect();
+      }
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [seen, valid, data]);
+
+  useEffect(() => {
+    if (
+      !valid ||
+      !seen ||
+      !data ||
+      !workspaceId ||
+      !scopeKey ||
+      (deniedRead.current?.key === metadataKey &&
+        deniedRead.current.authority === authority)
     )
-  )
-    return null;
-  return (
-    <div className={css.deliveryGroups} data-allrice-delivery-groups="">
-      {(expanded ? files : files.slice(0, 4)).map(
-        ({ path, seq, index, description, rank }) => {
-          const name = path.split('/').at(-1);
-          return (
-            <div
-              className={css.groupedDelivery}
-              key={`${seq}:${index}`}
-              data-primary={rank === 0 || undefined}
-            >
-              <FileTypeIcon path={path} size={20} />
-              <div className={css.groupedDeliveryText}>
-                <span title={path}>{name}</span>
-                {rank === 0 && description && (
-                  <small title={description}>{description}</small>
-                )}
-              </div>
-              <Button
-                type="button"
-                variant={rank === 0 ? 'outline' : 'ghost'}
-                size="sm"
-                aria-label={`${open} ${name}`}
-                onClick={() =>
-                  openDeliveryOccurrence(
-                    ctx,
-                    binding,
-                    snapshot.scopeKey,
-                    sessionId,
-                    seq,
-                    index,
-                  )
-                }
-              >
-                {open}
-              </Button>
-            </div>
+      return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([
+      controller.signal,
+      binding.signal,
+      ...(authority ? [authority] : []),
+      ...(scope ? [scope.signal] : []),
+    ]);
+    void (async () => {
+      signal.throwIfAborted();
+      const entries =
+        ctx.sessions.binding(sessionId)?.eventSource.getSnapshot().entries ??
+        [];
+      const coords = JSON.parse(coordinatesKey) as {
+        sequence: number;
+        index: number;
+      }[];
+      const pages = new Map<
+        number,
+        Awaited<ReturnType<typeof readDeliveryHistory>>
+      >();
+      const pairs: { key: string; coordinate: string; occurrence: string }[] =
+        [];
+      for (const exact of coords) {
+        signal.throwIfAborted();
+        let file = nativeDeliveryOccurrence(entries, exact);
+        if (!file) {
+          if (!pages.has(exact.sequence))
+            pages.set(
+              exact.sequence,
+              await readDeliveryHistory(ctx, sessionId, exact.sequence, signal),
+            );
+          file = nativeDeliveryOccurrence(
+            pages.get(exact.sequence) ?? [],
+            exact,
           );
-        },
-      )}
+        }
+        if (!file?.path.startsWith('/work/')) continue;
+        const [coordinate, occurrence] = await Promise.all([
+          deliveryDigest([sessionId, file.path]),
+          deliveryDigest(file.key),
+        ]);
+        pairs.push({
+          key: exact.sequence + ':' + exact.index,
+          coordinate,
+          occurrence,
+        });
+      }
+      signal.throwIfAborted();
+      const resolved = new Map<
+        string,
+        z.infer<typeof NativeDeliveryResolutionSchema>
+      >();
+      for (let start = 0; start < pairs.length; start += 32) {
+        const batch = pairs.slice(start, start + 32);
+        const values = await data.resolveNativeDeliveryBatch(
+          {
+            workspaceId,
+            coordinates: batch.map(({ coordinate, occurrence }) => ({
+              coordinate,
+              occurrence,
+            })),
+          },
+          signal,
+        );
+        if (values.length !== batch.length)
+          throw Error('Invalid delivery batch');
+        for (const [index, file] of values.entries()) {
+          if (file) resolved.set(batch[index]!.key, file);
+        }
+      }
+      signal.throwIfAborted();
+      if (revision === scope?.denialRevision)
+        setMetadata({ key: metadataKey, authority, revision, files: resolved });
+    })().catch((cause: unknown) => {
+      if (signal.aborted || !isWorkbenchReadDeniedStatus(cause)) return;
+      deniedRead.current = { key: metadataKey, authority };
+      const status = getWorkbenchErrorStatus(cause);
+      if (scope && (status === 401 || status === 403))
+        clearDeliverablesScopeOnDenial(scope, { status });
+    });
+    return () => controller.abort();
+  }, [
+    authority,
+    binding.signal,
+    coordinatesKey,
+    ctx,
+    data,
+    metadataKey,
+    revision,
+    scope,
+    scopeKey,
+    seen,
+    sessionId,
+    valid,
+    workspaceId,
+  ]);
+
+  if (!snapshot || !data || !valid) return null;
+  return (
+    <div
+      ref={group}
+      className={nativeDeliveryStyles.root + ' ' + css.deliveryGroups}
+      data-allrice-delivery-groups=""
+    >
+      <div
+        className={nativeDeliveryStyles.presented}
+        data-single={visible.length === 1 || undefined}
+      >
+        {visible.map(({ path, seq, index, description }) => {
+          const key = seq + ':' + index;
+          const name = path.split('/').at(-1) ?? path;
+          const file = current?.get(key);
+          const bytes = file?.previewFile?.sizeBytes;
+          const size =
+            bytes === undefined ? undefined : formatWorkbenchFileSize(bytes);
+          const destination = file?.scienceBundle;
+          const open = () =>
+            openDeliveryOccurrence(
+              ctx,
+              binding,
+              snapshot.scopeKey,
+              sessionId,
+              seq,
+              index,
+            );
+          return (
+            <PresentedFileCard
+              key={key}
+              file={{
+                path: name,
+                description: [size, description].filter(Boolean).join(' · '),
+              }}
+              onPreview={open}
+              actions={
+                <div className={css.deliveryActions}>
+                  <DeliveryFileAction
+                    label="查看详情"
+                    ariaLabel={'查看详情 ' + name}
+                    onOpen={open}
+                  />
+                  {sciencePack && destination && (
+                    <EmployeeScienceReviewEntry
+                      pack={sciencePack}
+                      sessionId={sessionId}
+                      visible={seen}
+                      destination={destination}
+                      open={() => {
+                        assertEmployeePanelSession(ctx, sessionId);
+                        assertEmployeePanelsCurrent(
+                          binding,
+                          sessionId,
+                          snapshot,
+                          binding.signal,
+                        );
+                        if (
+                          scope?.signal.aborted ||
+                          scope?.denialRevision !== revision
+                        )
+                          return;
+                        ctx.sidebarRight.openResource(
+                          formatScienceBundleResourceAddress({
+                            sessionId,
+                            ...destination,
+                          }),
+                        );
+                      }}
+                    />
+                  )}
+                </div>
+              }
+            />
+          );
+        })}
+      </div>
       {files.length > 4 && (
-        <div className={css.groupedDeliveryToggle}>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}
-          >
-            {expanded ? '收起' : `查看全部 ${files.length} 项`}
-          </Button>
-        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className={nativeDeliveryStyles.toggle}
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? '收起' : '查看全部 ' + files.length + ' 项'}
+        </Button>
       )}
     </div>
   );
@@ -1087,7 +1283,7 @@ function WorkspaceSvgDownload({
     }
   }
   return (
-    <div className={`${css.surface} ${css.body}`}>
+    <EmployeePanelSurface part="body">
       <Button
         type="button"
         size="sm"
@@ -1102,7 +1298,7 @@ function WorkspaceSvgDownload({
           无法下载此文件，请检查访问权限后重试。
         </WorkbenchToastNotice>
       )}
-    </div>
+    </EmployeePanelSurface>
   );
 }
 
@@ -1162,6 +1358,23 @@ function nativeDeliveryOccurrence(
     return { path, key: [value.turn, callSequence, value.callId, exact.index] };
 }
 
+async function readDeliveryHistory(
+  ctx: Context,
+  sessionId: PropsRuntime<'conversation.chat.turnTail'>['sessionId'],
+  sequence: number,
+  signal: AbortSignal,
+) {
+  const page = await ctx.remote.session.page(
+    {
+      address: { kind: 'session', sessionId },
+      throughSeq: sequence,
+      maxMessages: 8,
+    },
+    signal,
+  );
+  if (page.ok) return page.value.records;
+}
+
 export function EmployeeNativeDelivery({
   ctx,
   binding,
@@ -1174,6 +1387,7 @@ export function EmployeeNativeDelivery({
   const snapshot = useOwner(binding, sessionId);
   const { tab } = useTabInfo();
   const visit = tab.navigation.revision;
+  const [retry, setRetry] = useState(0);
   const sciencePack = ctx.get?.('allriceScienceReviewPack');
   const data = snapshot?.files.dataClient;
   const filesScope = snapshot?.files.queryScope;
@@ -1233,6 +1447,7 @@ export function EmployeeNativeDelivery({
     objectId: string | null;
     denied?: boolean;
     chooseOccurrence?: boolean;
+    failure?: 'missing' | 'history' | 'temporary';
     revision?: number;
     previewFile?: z.infer<typeof NativeDeliveryResolutionSchema>['previewFile'];
     scienceBundle?: z.infer<
@@ -1298,16 +1513,14 @@ export function EmployeeNativeDelivery({
         // A restored tab may predate the resident event window. The endpoint
         // already qualifies the exact Session. Its event only selects bytes
         // that the business delivery gate independently verifies.
-        const page = await ctx.remote.session.page(
-          {
-            address: { kind: 'session', sessionId },
-            throughSeq: exact.sequence,
-            maxMessages: 1,
-          },
+        const history = await readDeliveryHistory(
+          ctx,
+          sessionId,
+          exact.sequence,
           active,
         );
-        if (page.ok)
-          presented = nativeDeliveryOccurrence(page.value.records, exact);
+        if (!history) throw Error('DELIVERY_HISTORY_UNAVAILABLE');
+        presented = nativeDeliveryOccurrence(history, exact);
       }
       if (
         !presented?.path.startsWith('/work/') ||
@@ -1348,6 +1561,16 @@ export function EmployeeNativeDelivery({
           revision: denied ? filesScope?.denialRevision : identity.revision,
           objectId: null,
           denied,
+          failure:
+            status === 404
+              ? 'missing'
+              : cause instanceof Error &&
+                  [
+                    'DELIVERY_HISTORY_UNAVAILABLE',
+                    'DELIVERY_VERSION_UNAVAILABLE',
+                  ].includes(cause.message)
+                ? 'history'
+                : 'temporary',
         });
     });
     return () => pending.abort();
@@ -1361,6 +1584,7 @@ export function EmployeeNativeDelivery({
     scopeKey,
     authority,
     deliveryKey,
+    retry,
     sessionId,
     signal,
     tab.contentId,
@@ -1390,7 +1614,7 @@ export function EmployeeNativeDelivery({
       </WorkbenchToastNotice>
     );
   return (
-    <div className={`${css.surface} ${css.body}`}>
+    <EmployeePanelSurface part="body">
       {current?.objectId ? (
         <EmployeePanelContent
           ctx={ctx}
@@ -1446,12 +1670,29 @@ export function EmployeeNativeDelivery({
         <WorkbenchToastNotice>
           {current.chooseOccurrence
             ? '请在对应交付行点击「查看详情」选择版本。'
-            : '文件尚未归档到交付成果。'}
+            : current.failure === 'missing'
+              ? '未找到这次交付对应的已归档版本。'
+              : current.failure === 'history'
+                ? '暂时无法恢复这次交付的版本。'
+                : '暂时无法读取交付成果。'}
+          {!current.chooseOccurrence && current.failure !== 'missing' && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setResolution(undefined);
+                setRetry((value) => value + 1);
+              }}
+            >
+              重试
+            </Button>
+          )}
         </WorkbenchToastNotice>
       ) : (
         <DocumentPreviewLoading label="正在读取交付成果…" />
       )}
-    </div>
+    </EmployeePanelSurface>
   );
 }
 

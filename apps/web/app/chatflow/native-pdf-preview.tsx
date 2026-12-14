@@ -35,6 +35,13 @@ type PdfModule = { PdfBody: React.ComponentType<NativePdfProps> };
 const loadPdf = () => loadNativeDocumentModule<PdfModule>('pdf');
 export const preloadNativePdf = loadPdf;
 const retain = () => {};
+const narrowReader = '(max-width: 600px)';
+const subscribeReaderWidth = (listener: () => void) => {
+  const query = window.matchMedia(narrowReader);
+  query.addEventListener('change', listener);
+  return () => query.removeEventListener('change', listener);
+};
+const pdfInset = () => (window.matchMedia(narrowReader).matches ? 24 : 40);
 const PdfFooterContext = React.createContext<{
   heading?: React.ReactNode;
   footer: React.ReactNode;
@@ -44,13 +51,18 @@ const PdfFooterContext = React.createContext<{
 /** Use the native viewport injection seat; only document surfaces are zoomed. */
 function PdfFooterViewport(props: ZoomViewportProps) {
   const integration = React.useContext(PdfFooterContext);
+  const inset = React.useSyncExternalStore(
+    subscribeReaderWidth,
+    pdfInset,
+    () => 40,
+  );
   const setViewportMounted = integration?.setViewportMounted;
   React.useLayoutEffect(() => {
     setViewportMounted?.(true);
     return () => setViewportMounted?.(false);
   }, [setViewportMounted]);
   return (
-    <ZoomViewport {...props} horizontalInset={12}>
+    <ZoomViewport {...props} horizontalInset={inset}>
       <div className={reader.pdfHeading}>{integration?.heading}</div>
       <div className={reader.pdfPages}>{props.children}</div>
       <div className={reader.pdfFooter}>{integration?.footer}</div>

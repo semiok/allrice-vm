@@ -12,7 +12,7 @@
 }
 .detailFooter {
   flex: none;
-  padding: 14px 20px 18px;
+  padding: 14px var(--document-side-inset, var(--ar-space-5)) 18px;
   color: var(--dsw-alias-label-primary);
   font: var(--ar-font-caption);
 }
@@ -37,6 +37,7 @@
   flex: none;
   min-height: 0;
   overflow: visible;
+  padding-inline: var(--document-side-inset, var(--ar-space-5));
 }
 .deliveryReadingArea:has(> .deliveryPreview > [data-document-preview-loading]) {
   display: flex;
@@ -65,16 +66,19 @@
 .deliveryDetail .previewError > button {
   color: var(--dsw-alias-label-primary);
 }
-.employeeAvatar {
+.deliveryAuthor {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ar-space-1);
+  vertical-align: middle;
+}
+.deliveryAuthor .employeeAvatar {
   display: inline-grid;
   place-items: center;
-  vertical-align: middle;
+  flex: none;
   width: 18px;
   height: 18px;
-  margin-right: 4px;
-  border-radius: 5px;
-  background: var(--dsw-alias-bg-module-platform);
-  color: var(--dsw-alias-label-primary);
+  border-radius: var(--ar-radius-xs);
   font: var(--ar-font-caption);
 }
 .metadata {
@@ -247,10 +251,8 @@
 .error.error.error {
   color: var(--ar-danger-text);
 }
-@media (max-width: 600px) {
-  .deliveryDetail .error {
-    margin-inline: var(--ar-space-2, 8px);
-  }
+.deliveryDetail .error {
+  margin-inline: var(--document-side-inset, var(--ar-space-5));
 }
 
 .notice {

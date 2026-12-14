@@ -1,5 +1,7 @@
 import {
   ScienceManifestTypeSchema,
+  ScienceCitationRecheckInputSchema,
+  ScienceCitationRecheckResultSchema,
   UuidSchema,
   type RequestContext,
   type StoragePort,
@@ -13,6 +15,7 @@ import {
   MarkScienceAnnotationAddressedInputSchema,
   ScienceReviewBoardError,
   addScienceBundleAnnotation,
+  bindDEntryAccountHttpPublication,
   createScienceRevisionDraft,
   listScienceBundles,
   markScienceBundleAnnotationAddressed,
@@ -25,7 +28,8 @@ import {
 import { apiProblem, isRequestValidationError } from '../api-error-response';
 import { extractPgConcurrencyError } from '../execution/responses';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
-import { getRequestContext } from '../identity/session';
+import { cookies } from 'next/headers';
+import { getRequestContext, sessionCookieName } from '../identity/session';
 import { boundedRaster } from '../runtime/raster-preview';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileHeaders } from '../workbench-files';
@@ -34,6 +38,12 @@ import {
   withEmployeePanelAccessLoss,
 } from './employee-panels-context';
 import { readPanelResourceBytes } from './employee-panels-download';
+import {
+  DEntryWorkerProblem,
+  DEntryWorkerTransportUnavailable,
+  readDEntryWorkerJson,
+  requestScienceCitationRecheck,
+} from './native-worker';
 
 export interface ScienceReviewBoardHttpDependencies {
   memberContext(request: Request): Promise<RequestContext | null>;
@@ -683,6 +693,124 @@ export function createScienceReviewBoardHandlers(
         );
         return applyHeaders(Response.json({ ...result, canWrite }));
       } catch (error) {
+        return mapScienceReviewBoardError(error);
+      }
+    },
+
+    async recheckCitations(
+      request: Request,
+      route: {
+        params: Promise<{ panelEmployeeInstanceId: string; bundleId: string }>;
+      },
+    ): Promise<Response> {
+      try {
+        if (!sameOriginBrowserWrite(request))
+          throw new DataAccessError('authorization_denied');
+        const context = await getRequestContext(request);
+        const token = (await cookies()).get(sessionCookieName)?.value;
+        if (!token || !context?.sessionId || context.actor.type !== 'user')
+          throw new DataAccessError('authentication_required');
+        assertExpectedLoginAndOrgHeaders(request, context);
+        const { panelEmployeeInstanceId, bundleId } = await route.params;
+        const body = ScienceCitationRecheckInputSchema.omit({
+          employeeInstanceId: true,
+          seriesId: true,
+        }).parse(await readBoundedJson(request, 65_536));
+        const employeeInstanceId = UuidSchema.parse(
+          panelEmployeeInstanceId,
+        ).toLowerCase();
+        assertExpectedIdentityHeaders(request, context, body.workspaceId);
+        assertWorkspaceAuthorized(context, body.workspaceId);
+        const seriesId = UuidSchema.parse(bundleId).toLowerCase();
+        const value = await readDEntryWorkerJson(
+          await requestScienceCitationRecheck(
+            { token, context, signal: request.signal },
+            {
+              ...body,
+              employeeInstanceId,
+              seriesId,
+            },
+          ),
+          ScienceCitationRecheckResultSchema.parse,
+        );
+        const checked = new Map(
+          value.items.map(({ entryIndex, doi }) => [entryIndex, doi]),
+        );
+        if (
+          value.organizationId !== context.organizationId ||
+          value.viewerId !== context.actor.id ||
+          value.workspaceId !== body.workspaceId ||
+          value.employeeInstanceId !== employeeInstanceId ||
+          value.seriesId !== seriesId ||
+          value.versionId !== body.versionId ||
+          value.receiptId !== body.receiptId ||
+          checked.size !== value.items.length ||
+          checked.size !== body.entries.length ||
+          !body.entries.every(
+            ({ entryIndex, doi }) => checked.get(entryIndex) === doi,
+          )
+        )
+          throw new DataAccessError('authorization_denied');
+        await (dependencies.reauthorizeBoard ?? reauthorizeScienceBoard)(
+          context,
+          {
+            workspaceId: body.workspaceId,
+            employeeInstanceId,
+            versionIds: [body.versionId],
+            requireRelease: true,
+          },
+          request.signal,
+        );
+        request.signal.throwIfAborted();
+        bindDEntryAccountHttpPublication({
+          organizationId: context.organizationId,
+          personId: context.actor.id,
+          workspaceId: body.workspaceId,
+          loginSessionId: context.sessionId,
+          sources: [],
+          scienceCitation: {
+            employeeInstanceId,
+            versionId: body.versionId,
+            receiptId: body.receiptId,
+          },
+        });
+        return applyHeaders(Response.json(value), {
+          'cache-control': 'private, no-store, no-transform',
+        });
+      } catch (error) {
+        if (
+          (error instanceof DEntryWorkerProblem && error.status === 404) ||
+          (error instanceof ScienceReviewBoardError &&
+            error.code === 'bundle_not_found')
+        ) {
+          const response = mapScienceReviewBoardError(
+            new ScienceReviewBoardError('bundle_not_found'),
+          );
+          response.headers.set('x-allrice-panel-access-loss', 'item');
+          return response;
+        }
+        if (
+          error instanceof DEntryWorkerTransportUnavailable ||
+          (error instanceof DEntryWorkerProblem && error.status >= 500)
+        )
+          return applyHeaders(
+            apiProblem({
+              status: 503,
+              code: 'DEPENDENCY_UNAVAILABLE',
+              message: 'DOI 核验服务暂时不可用，请稍后重试。',
+              retryable: true,
+            }),
+          );
+        if (error instanceof DEntryWorkerProblem) {
+          if (error.status === 401)
+            return mapScienceReviewBoardError(
+              new DataAccessError('authentication_required'),
+            );
+          if (error.status === 403)
+            return mapScienceReviewBoardError(
+              new DataAccessError('authorization_denied'),
+            );
+        }
         return mapScienceReviewBoardError(error);
       }
     },

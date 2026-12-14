@@ -297,12 +297,28 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
                 }
               : null,
         )
-      : product.bindEmployeePanels(ctx, port, (_id, snapshot) =>
-          legacyEmployeePanelDataClient(
+      : product.bindEmployeePanels(ctx, port, (id, snapshot) => {
+          const legacy = legacyEmployeePanelDataClient(
             snapshot.files.headers,
             snapshot.files.viewerId,
-          ),
-        );
+          );
+          if (id !== panelSessionB) return legacy;
+          return {
+            ...legacy,
+            async resolveNativeDelivery(input, signal) {
+              signal.throwIfAborted();
+              if (!input.occurrence)
+                throw Error('Expected an exact delivery read');
+              throw Object.assign(Error('No archived version in the fixture'), {
+                status: 404,
+              });
+            },
+            async resolveNativeDeliveryBatch({ coordinates }, signal) {
+              signal.throwIfAborted();
+              return coordinates.map(() => null);
+            },
+          };
+        });
   let owner = bindFixtureOwner();
   let ownerBinding: EmployeePanelsBinding | undefined;
   ctx.inject(['allriceEmployeePanels'], (scope) => {

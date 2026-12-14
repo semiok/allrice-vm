@@ -278,10 +278,13 @@ export function EmployeeSidebar({
                       sessionId,
                     });
                 }}
-                showSelection={panel.activePanelId === null}
+                showSelection={
+                  panel.activePanelId === null ||
+                  !!snapshot.tree.pendingEmployeeAssignmentId
+                }
                 onDetails={management?.openDetails ?? snapshot.tree.onDetails}
                 onNewSession={(id) => {
-                  closePanel();
+                  if (!snapshot.tree.pendingEmployeeAssignmentId) closePanel();
                   archive?.setFilter('default');
                   snapshot.tree.onNewSession(id);
                   closeMobile();

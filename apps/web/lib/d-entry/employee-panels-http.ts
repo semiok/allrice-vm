@@ -7,6 +7,7 @@ import {
   ReferencePublishInputSchema,
   REFERENCE_UPLOAD_MAX_BYTES,
   UuidSchema,
+  NativeDeliveryBatchCoordinatesSchema,
   WorkbenchDeliverablesFilterSchema,
   WorkbenchFileFavoriteSchema,
   WorkbenchFileUploadSchema,
@@ -14,6 +15,8 @@ import {
 import {
   DataAccessError,
   resolveDEntryNativeDelivery,
+  readDEntryNativeDeliveryBatch,
+  readDEntryNativeDeliveryVersion,
   restoreScienceWarningDelivery,
   ScienceCitationGateError,
   ScienceReviewBoardError,
@@ -255,6 +258,24 @@ export function createEmployeePanelsHandlers(
   const nativeDelivery = (restore: boolean) =>
     route(restore, async (scope, _params, request) => {
       const query = new URL(request.url).searchParams;
+      if (!restore && query.has('batch')) {
+        if (
+          query.getAll('batch').length !== 1 ||
+          query.has('coordinate') ||
+          query.has('occurrence') ||
+          !scope.selection.threadId
+        )
+          throw new DataAccessError('not_found');
+        const coordinates = NativeDeliveryBatchCoordinatesSchema.parse(
+          JSON.parse(query.get('batch')!),
+        );
+        await scope.requireDeliverables(request.signal);
+        return readDEntryNativeDeliveryBatch(
+          scope.context,
+          scope.selection,
+          coordinates,
+        );
+      }
       if (
         query.getAll('coordinate').length !== 1 ||
         query.getAll('occurrence').length > 1
@@ -303,6 +324,9 @@ export function createEmployeePanelsHandlers(
         previewFile: {
           fileName: resource.fileName,
           mediaType: resource.mediaType,
+          ...(query.get('fileSize') === '1' && {
+            sizeBytes: resource.sizeBytes,
+          }),
         },
       };
     });
@@ -446,6 +470,25 @@ export function createEmployeePanelsHandlers(
       );
       if (catalog.viewerId !== scope.context.actor.id)
         throw new DataAccessError('authorization_denied');
+      const [file] = catalog.files;
+      if (
+        params.get('scienceReview') === '1' &&
+        file?.objectId === filter.objectId &&
+        file?.artifact &&
+        (file.mediaType === 'image/png' ||
+          file.mediaType ===
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document') &&
+        file.artifact.sessionId === scope.selection.threadId
+      ) {
+        const delivery = await readDEntryNativeDeliveryVersion(
+          scope.context,
+          scope.selection,
+          file.artifact.id,
+        );
+        await scope.requireDeliverables(request.signal);
+        if (delivery?.objectId === file.objectId && delivery.scienceBundle)
+          catalog.files = [{ ...file, scienceBundle: delivery.scienceBundle }];
+      }
       return {
         ...catalog,
         quotableFileIds: quotableWorkbenchFileIds(catalog.files, {

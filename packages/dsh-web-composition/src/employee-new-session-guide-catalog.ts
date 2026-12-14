@@ -1,4 +1,8 @@
 import { brandMediaRelease, type IndustryPackId } from '@allrice/contracts';
+import {
+  scienceGuideEntries,
+  type ScienceGuideEntry,
+} from './employee-vocational-industry';
 import type { EmployeeApplicationPluginView } from '@allrice/contracts/employee-application-plugin';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
@@ -51,8 +55,9 @@ export interface IndustryPackGuide {
   readonly releaseRevision: string;
   readonly title: string;
   readonly description: string;
-  /** The providing feature rechecks this grant when opening its page. */
-  open(signal: AbortSignal): Promise<boolean>;
+  entries(): readonly ScienceGuideEntry[];
+  /** Recheck the same catalog release and member before touching a draft. */
+  confirmEntry(id: string, signal: AbortSignal): Promise<string | undefined>;
 }
 
 type WatchCapability<T> = (
@@ -245,7 +250,6 @@ export function watchGuideIndustry(
   scope: VocationalSkillScope,
   signal: AbortSignal,
   publish: (packs: readonly IndustryPackGuide[]) => void,
-  open: (id: IndustryPackId) => boolean,
 ) {
   let reading: AbortController | undefined;
   function readEnabled(
@@ -273,7 +277,8 @@ export function watchGuideIndustry(
           releaseRevision: pack.releaseDigest,
           title: pack.displayName,
           description: pack.description,
-          async open(caller) {
+          entries: () => scienceGuideEntries(pack, scope.employeeInstanceId),
+          async confirmEntry(id, caller) {
             const active = AbortSignal.any([signal, caller]);
             try {
               const { packs: latest } = await readScopedIndustryPacks(
@@ -281,12 +286,17 @@ export function watchGuideIndustry(
                 active,
                 { bypassCache: true },
               );
-              const enabled = readEnabled(latest).some(
+              const enabled = readEnabled(latest).find(
                 (item) =>
                   item.packId === pack.packId &&
                   item.releaseDigest === pack.releaseDigest,
               );
-              if (!active.aborted && enabled) return open(pack.packId);
+              if (active.aborted) return;
+              if (enabled)
+                return scienceGuideEntries(
+                  enabled,
+                  scope.employeeInstanceId,
+                ).find((entry) => entry.id === id)?.prompt;
               if (!active.aborted) {
                 publish([]);
                 void refresh();
@@ -294,7 +304,7 @@ export function watchGuideIndustry(
             } catch {
               if (!active.aborted) publish([]);
             }
-            return false;
+            return undefined;
           },
         })),
       );

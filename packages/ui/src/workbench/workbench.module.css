@@ -100,10 +100,57 @@
   white-space: nowrap;
 }
 
+/* Matches the compact outline in native DSH delivery cards. */
+.button[data-size='compact'] {
+  --ar-workbench-height: 28px;
+  gap: var(--ar-space-1);
+  padding-inline: 10px;
+  border-radius: var(--dsw-radius-sm);
+  font: var(--dsw-font-xxs-12);
+  white-space: nowrap;
+}
+
+.button[data-size='compact'][data-variant='outline'] {
+  --ar-workbench-fill: transparent;
+  --ar-workbench-hover: var(--dsw-alias-interactive-bg-hover);
+}
+
+.button[data-size='compact'][data-variant='outline']::before {
+  border-width: 0.5px;
+}
+
 .button[data-size='inline'] {
   --ar-workbench-height: 1lh;
   padding-inline: 0;
   font: inherit;
+}
+
+.button[data-size='tile'] {
+  min-block-size: 0;
+  padding-inline: 0;
+  border: 1px solid var(--ar-workbench-edge);
+  background: var(--ar-workbench-fill);
+}
+
+.button[data-size='tile'][data-variant='outline'] {
+  --ar-workbench-edge: var(--ar-border);
+  --ar-workbench-fill: var(--ar-surface-raised);
+  --ar-workbench-hover: var(--ar-surface-subtle);
+}
+
+:global([data-ds-dark-theme])
+  .button[data-size='tile'][data-variant='outline'] {
+  --ar-workbench-hover: var(--ar-surface);
+}
+
+.button[data-size='tile']::before {
+  content: none;
+}
+
+.button[data-size='tile']:is(:hover, :active, :focus-visible):not(
+    [data-disabled]
+  ) {
+  background: var(--ar-workbench-hover);
 }
 
 .button.backButton {
@@ -147,6 +194,17 @@
 .button[data-variant='ghost'][data-tone='danger'] {
   --ar-workbench-fill: transparent;
   --ar-workbench-edge: transparent;
+}
+
+.button[data-variant='outline'][data-tone='success'] {
+  --ar-workbench-fill: var(--ar-success-soft);
+  --ar-workbench-hover: color-mix(
+    in srgb,
+    var(--ar-success-soft),
+    var(--ar-success) 10%
+  );
+  --ar-workbench-edge: var(--ar-success);
+  color: var(--ar-success-text);
 }
 
 :is(.button, .selectTrigger, .tab, .switchControl, .popupItem)[data-disabled] {

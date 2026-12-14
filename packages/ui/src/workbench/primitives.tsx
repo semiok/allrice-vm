@@ -8,8 +8,8 @@ import styles from './workbench.module.css';
 
 export interface ButtonProps extends ComponentPropsWithRef<typeof BaseButton> {
   variant?: 'outline' | 'ghost' | 'installed' | 'default';
-  size?: 'md' | 'sm' | 'xs' | 'field' | 'inline';
-  tone?: 'neutral' | 'danger';
+  size?: 'md' | 'sm' | 'xs' | 'field' | 'inline' | 'tile' | 'compact';
+  tone?: 'neutral' | 'danger' | 'success';
   loading?: boolean;
   startIcon?: ReactNode;
   endIcon?: ReactNode;

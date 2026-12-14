@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
@@ -9,12 +10,29 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
   makeObjectKey,
+  type ScienceCitationRecheckEntry,
 } from '@allrice/contracts';
 import type {
   Browser,
   Page,
 } from '../../../worker/node_modules/playwright-core/index.js';
+import { deferred } from '../../../worker/src/d-entry/native-entry.fixture.js';
+import { createScienceCitationRecheckHttp } from '../../../worker/src/science/board-citation-recheck.js';
+import {
+  CROSSREF_ORIGIN,
+  createCitationL1Verifier,
+  createInMemoryRetractionWatchReader,
+} from '../../../worker/src/science/citation-l1-verifier.js';
 import * as client from '../../../../packages/database/src/core/client.ts';
+import {
+  readDEntryNativeDeliveryBatch,
+  resolveDEntryNativeDelivery,
+} from '../../../../packages/database/src/d-entry-native-delivery.ts';
+import {
+  bindDEntryAccountHttpPublication,
+  DEntryAccountPublicationSourceDenied,
+  publishDEntryAccountOutput,
+} from '../../../../packages/database/src/d-entry-account-publication.ts';
 import { createEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
 import {
   authenticateSession,
@@ -33,6 +51,7 @@ import {
 import { createEmployeePanelsHandlers } from '../../lib/d-entry/employee-panels-http';
 import { employeePanelsDependencies } from '../../lib/d-entry/employee-panels-context';
 import { createScienceReviewBoardHandlers } from '../../lib/d-entry/science-review-board-http';
+import { handleDEntryBrowserHttp } from '../../server.mjs';
 
 const ports = vi.hoisted(() => ({ context: vi.fn(), storage: vi.fn() }));
 vi.mock('../../lib/storage/runtime', () => ({
@@ -100,6 +119,9 @@ integration(
     let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
     let browser: Browser;
     let server: Server;
+    const workerLifetime = new AbortController();
+    const declaredDoi = '10.1000/original-declaration';
+    const retainedDoi = '10.1000/retained-without-declaration';
     let origin: string;
     let dshCss = '';
     const failures: string[] = [];
@@ -111,12 +133,20 @@ integration(
     let threadId = '';
     const candidatePath = '/work/NaCl_XRD.png';
     const formalPath = '/work/science-preview.png';
+    const reportPath = '/work/NaCl_XRD_计算报告.docx';
     const ordinaryPath = '/work/ordinary-report.md';
+    const ordinaryBytes = Buffer.from('# 普通工作交付');
     let runId: string;
     const candidateId = randomUUID();
     let rasterObjectId: string;
     let rasterVersionId: string;
+    let rasterReceiptId: string;
     const rasterSeriesId = randomUUID();
+    const figSeries = randomUUID();
+    const reportStep = randomUUID();
+    const unlinkedReportPath = '/work/unlinked-report.docx';
+    const wordType =
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     let structuredRasterObjectId: string;
     const candidateBytes = grayscalePng(12, 8);
     const highResolutionBytes = grayscalePng(6400, 3440, true);
@@ -220,9 +250,11 @@ integration(
         | 'research-computation-bundle'
         | 'research-characterization-bundle';
       preview: Record<string, unknown>;
-      mediaType?: 'image/png' | 'text/markdown';
+      mediaType?: 'image/png' | 'text/markdown' | typeof wordType;
       bytes?: Buffer;
       requestId?: string;
+      stepId?: string;
+      reviewVersionId?: string;
       visual?: boolean;
       createdAt: string;
       receipt?: {
@@ -242,7 +274,9 @@ integration(
           ? 'png'
           : mediaType === 'text/markdown'
             ? 'markdown'
-            : 'json';
+            : mediaType === wordType
+              ? 'docx'
+              : 'json';
       const object = {
         id: objectId,
         organizationId: memberUser.organizationId,
@@ -287,7 +321,9 @@ integration(
            ${input.changeSummary ?? null}, ${input.createdAt})`;
 
       const provenance = {
+        stepId: input.stepId,
         scienceBundle: {
+          reviewVersionId: input.reviewVersionId,
           manifestType: input.manifestType,
           title: input.title,
           preview: input.preview,
@@ -303,8 +339,8 @@ integration(
            ${memberUser.user.id}, ${input.runId}, 'file', ${db.json(provenance as never)},
            ${input.requestId ?? `req-${versionId}`}, ${sha256Digest(`req-${versionId}`)}, ${input.createdAt})`;
 
-      if (input.receipt) {
-        const receiptId = randomUUID();
+      const receiptId = input.receipt ? randomUUID() : undefined;
+      if (input.receipt && receiptId) {
         await db`
           insert into allrice_science_delivery_receipts
             (id, organization_id, workspace_id, owner_id, thread_id, run_id, request_id,
@@ -321,7 +357,7 @@ integration(
              ${db.json(input.receipt.summary as never)}, ${db.json({ env: 'materials-phase1-native' } as never)},
              ${input.createdAt})`;
       }
-      return { versionId, objectId, checksum };
+      return { versionId, objectId, checksum, receiptId };
     }
 
     async function seedPngCandidate(input: {
@@ -493,7 +529,6 @@ integration(
          ${'/work/employees/' + empEnabled.id}, ${preset})`;
 
       // 1) Research Figure Bundle (v1 & v2 with identical axes so overlay compare is unlocked!)
-      const figSeries = randomUUID();
       const figV1 = await seedVersion({
         seriesId: figSeries,
         version: 1,
@@ -654,7 +689,7 @@ integration(
                 verdict: 'warn_unverified',
                 source: 'Crossref (404)',
                 warningId: 'warn-preprint-1',
-                detail: '预印本尚未入正式索引，需人工核验',
+                detail: 'crossref_rate_limited',
               },
             ],
           },
@@ -818,10 +853,69 @@ integration(
         mediaType: 'image/png',
         bytes: highResolutionBytes,
         requestId: requestFor(formalPath),
+        stepId: reportStep,
         createdAt: '2026-12-11T07:00:00.000Z',
+        receipt: {
+          verdict: 'warn',
+          summary: {
+            totalCitations: 3,
+            verifiedCount: 1,
+            warnCount: 2,
+            blockedCount: 0,
+            retractedCount: 0,
+            fabricatedCount: 0,
+            warningIds: [],
+            entries: [declaredDoi, retainedDoi, retainedDoi].map(
+              (doi, index) => ({
+                id: `saved-${index}`,
+                doi,
+                status: index === 2 ? 'verified' : 'warn_unverified',
+                reasons: index === 2 ? [] : ['crossref_rate_limited'],
+                sources: { crossref: index === 2 ? 'found' : 'rate_limited' },
+                ...(index === 0 && {
+                  declaration: {
+                    title: 'Lattice Dynamics in Sodium Chloride',
+                    firstAuthor: 'Curie',
+                    year: 2024,
+                  },
+                }),
+              }),
+            ),
+          },
+        },
+      });
+      await seedVersion({
+        seriesId: randomUUID(),
+        version: 1,
+        runId,
+        fileName: 'NaCl_XRD_计算报告.docx',
+        title: '计算报告',
+        manifestType: 'research-figure-bundle',
+        preview: {},
+        visual: false,
+        mediaType: wordType,
+        requestId: requestFor(reportPath),
+        stepId: reportStep,
+        reviewVersionId: raster.versionId,
+        createdAt: '2026-12-11T07:00:00.000Z',
+      });
+      await seedVersion({
+        seriesId: randomUUID(),
+        version: 1,
+        runId,
+        fileName: 'unlinked-report.docx',
+        title: '无确定图谱的历史报告',
+        manifestType: 'research-figure-bundle',
+        preview: {},
+        visual: false,
+        mediaType: wordType,
+        requestId: requestFor(unlinkedReportPath),
+        stepId: reportStep,
+        createdAt: '2026-12-11T06:59:00.000Z',
       });
       rasterObjectId = raster.objectId;
       rasterVersionId = raster.versionId;
+      rasterReceiptId = raster.receiptId!;
       await seedVersion({
         seriesId: rasterSeriesId,
         version: 2,
@@ -853,7 +947,7 @@ integration(
         manifestType: 'research-figure-bundle',
         preview: { panelId: 'main' },
         visual: false,
-        bytes: Buffer.from('# 普通工作交付'),
+        bytes: ordinaryBytes,
         mediaType: 'text/markdown',
         requestId: requestFor(ordinaryPath),
         createdAt: '2026-12-11T10:00:00.000Z',
@@ -965,11 +1059,39 @@ integration(
           require: async () => undefined,
         } as typeof employeePanelsDependencies.builtinModules,
       });
+      const recheckWorker = createScienceCitationRecheckHttp(
+        workerLifetime.signal,
+        () =>
+          createCitationL1Verifier({
+            retractionWatchReader: createInMemoryRetractionWatchReader([]),
+            fetcher: async (url) => ({
+              kind: 'ok',
+              status: 200,
+              byteLength: 100,
+              data:
+                url.origin === CROSSREF_ORIGIN
+                  ? {
+                      message: {
+                        title: ['Current Provider Record'],
+                        author: [{ family: 'Smith' }],
+                        issued: { 'date-parts': [[2011]] },
+                      },
+                    }
+                  : {
+                      title: 'Current Provider Record',
+                      authorships: [{ author: { display_name: 'Smith' } }],
+                      publication_year: 2011,
+                      is_retracted: false,
+                    },
+            }),
+          }),
+      );
 
       server = createServer(async (req, res) => {
         try {
           const url = new URL(req.url!, origin);
           const path = url.pathname;
+          if (await recheckWorker(req, res, false)) return;
           if (path.startsWith('/api/')) {
             const chunks: Buffer[] = [];
             for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -1204,6 +1326,7 @@ integration(
 
     afterAll(async () => {
       await browser?.close();
+      workerLifetime.abort();
       server?.closeAllConnections();
       if (server) await new Promise<void>((done) => server.close(() => done()));
       vi.restoreAllMocks();
@@ -1212,16 +1335,212 @@ integration(
       expect(failures).toEqual([]);
     }, 30_000);
 
+    it('links the Word and raster batch projections to the exact same review version', async () => {
+      const coords = [formalPath, reportPath, unlinkedReportPath].map(
+        (path) => {
+          const [, coordinate, occurrence] = requestFor(path).split(':');
+          return { coordinate: coordinate!, occurrence: occurrence! };
+        },
+      );
+      const selection = {
+        workspaceId: memberUser.workspaceId,
+        employeeInstanceId: empEnabled.id,
+        threadId,
+      };
+      const result = await readDEntryNativeDeliveryBatch(
+        memberUser.context,
+        selection,
+        coords,
+      );
+      const board = { seriesId: rasterSeriesId, versionId: rasterVersionId };
+      expect(result).toMatchObject([
+        {
+          objectId: rasterObjectId,
+          scienceBundle: board,
+          previewFile: { sizeBytes: highResolutionBytes.length },
+        },
+        {
+          scienceBundle: board,
+          previewFile: { fileName: 'NaCl_XRD_计算报告.docx', sizeBytes: 1024 },
+        },
+        { previewFile: { fileName: 'unlinked-report.docx' } },
+      ]);
+      expect(result[2]?.scienceBundle).toBeUndefined();
+      const { coordinate, occurrence } = coords[1]!;
+      expect(
+        await resolveDEntryNativeDelivery(
+          memberUser.context,
+          selection,
+          coordinate,
+          occurrence,
+        ),
+      ).toEqual({ objectId: result[1]!.objectId, scienceBundle: board });
+      expect(
+        await readDEntryNativeDeliveryBatch(
+          memberUser.context,
+          {
+            ...selection,
+            employeeInstanceId: empOptedOut.id,
+          },
+          coords,
+        ),
+      ).toEqual([null, null, null]);
+    });
+
+    it('rechecks each retained declaration independently, even when two rows have the same DOI', async () => {
+      const response = await fetch(
+        `${origin}/internal/d-entry/science-citations/recheck`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${memberUser.session.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            organizationId: memberUser.organizationId,
+            workspaceId: memberUser.workspaceId,
+            employeeInstanceId: empEnabled.id,
+            seriesId: rasterSeriesId,
+            versionId: rasterVersionId,
+            receiptId: rasterReceiptId,
+            entries: [declaredDoi, retainedDoi, retainedDoi].map(
+              (doi, entryIndex) => ({ entryIndex, doi }),
+            ),
+          }),
+        },
+      );
+      expect(response.status).toBe(200);
+      const result = await response.json();
+      expect(result.receiptId).toBe(rasterReceiptId);
+      expect(result.items).toMatchObject([
+        { entryIndex: 0, doi: declaredDoi, verdict: 'blocked_fabricated' },
+        {
+          entryIndex: 1,
+          doi: retainedDoi,
+          verdict: 'warn_unverified',
+          detail: 'citation_declaration_unavailable',
+        },
+        { entryIndex: 2, doi: retainedDoi, verdict: 'verified' },
+      ]);
+    });
+
+    it('sends zero DOI result bytes when the source session is archived before the HTTP handoff', async () => {
+      const bytes = JSON.stringify({ doi: declaredDoi, verdict: 'verified' });
+      const enteredPublication = deferred<void>();
+      const releasePublication = deferred<void>();
+      let pause = false;
+      let publicationFailure: unknown;
+      const publication = {
+        organizationId: memberUser.organizationId,
+        workspaceId: memberUser.workspaceId,
+        personId: memberUser.user.id,
+        loginSessionId: memberUser.context.sessionId!,
+        sources: [],
+        scienceCitation: {
+          employeeInstanceId: empEnabled.id,
+          versionId: rasterVersionId,
+          receiptId: rasterReceiptId,
+        },
+      };
+      const http = createServer((request, response) => {
+        void handleDEntryBrowserHttp(
+          request,
+          response,
+          () => {
+            bindDEntryAccountHttpPublication(publication);
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(bytes);
+          },
+          async (proof, token, signal, enqueue) => {
+            if (pause) {
+              enteredPublication.resolve();
+              await releasePublication.promise;
+            }
+            try {
+              await publishDEntryAccountOutput(
+                proof,
+                token,
+                signal,
+                enqueue,
+                fixture.db,
+              );
+            } catch (cause) {
+              publicationFailure = cause;
+              throw cause;
+            }
+          },
+        );
+      });
+      http.listen(0, '127.0.0.1');
+      await once(http, 'listening');
+      const address = http.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Missing test HTTP port');
+      const recheck = (signal: AbortSignal) =>
+        fetch(
+          `http://127.0.0.1:${address.port}/api/v1/d-entry/employees/${empEnabled.id}/science/bundles/${rasterSeriesId}/recheck`,
+          {
+            method: 'POST',
+            headers: { cookie: 'allrice_session=' + memberUser.session.token },
+            signal,
+          },
+        );
+      let archived = false;
+      const stop = new AbortController();
+      try {
+        const signal = AbortSignal.any([
+          stop.signal,
+          AbortSignal.timeout(7000),
+        ]);
+        const allowed = await recheck(signal);
+        expect(allowed.status, String(publicationFailure)).toBe(200);
+        expect(await allowed.text()).toBe(bytes);
+
+        pause = true;
+        const pending = recheck(signal);
+        expect(
+          await Promise.race([
+            enteredPublication.promise.then(() => true),
+            pending.then(() => false),
+          ]),
+        ).toBe(true);
+        await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+        archived = true;
+        releasePublication.resolve();
+        const refused = await pending;
+        expect(refused.status).toBe(403);
+        expect(refused.headers.get('x-allrice-panel-access-loss')).toBe('item');
+        expect(publicationFailure).toBeInstanceOf(
+          DEntryAccountPublicationSourceDenied,
+        );
+        expect((await refused.arrayBuffer()).byteLength).toBe(0);
+      } finally {
+        stop.abort();
+        releasePublication.resolve();
+        if (archived)
+          await fixture.db`update allrice_chat_sessions set archived_at=null where id=${threadId}`;
+        http.closeAllConnections();
+        await new Promise<void>((resolve) => http.close(() => resolve()));
+      }
+    });
+
     it('annotates a raster-only delivery and restores the last selection while revalidating', async () => {
       const page = await browser.newPage({
         viewport: { width: 1280, height: 900 },
       });
+      page.setDefaultTimeout(8_000);
       let release!: () => void;
       const heldList = new Promise<void>((resolve) => {
         release = resolve;
       });
       let holdList = false;
       let rasterRevoked = false;
+      let releaseRaster!: () => void;
+      const rasterLoad = new Promise<void>((resolve) => {
+        releaseRaster = resolve;
+      });
+      let failRaster = true;
+      let interruptedRequests = 0;
       let comparison: 'rasters' | 'mixed' | undefined;
       const listUrl = '**/science/bundles?*';
       try {
@@ -1232,15 +1551,22 @@ integration(
             url: origin,
           },
         ]);
-        for (const objectId of [rasterObjectId, structuredRasterObjectId]) {
-          await page.route(`**/science/rasters/${objectId}?*`, (route) => {
-            expect(
-              route.request().headers()['x-allrice-expected-viewer-id'],
-            ).toBe(memberUser.user.id);
-            if (rasterRevoked) return route.fulfill({ status: 403 });
-            return route.continue();
-          });
-        }
+        await page.route('**/science/rasters/*?*', async (route) => {
+          const request = route.request();
+          expect(request.headers()['x-allrice-expected-viewer-id']).toBe(
+            memberUser.user.id,
+          );
+          if (rasterRevoked) return route.fulfill({ status: 403 });
+          if (failRaster) {
+            expect(new URL(request.url()).pathname.split('/').at(-1)).toBe(
+              structuredRasterObjectId,
+            );
+            interruptedRequests += 1;
+            await rasterLoad;
+            return route.fulfill({ status: 503 });
+          }
+          return route.continue();
+        });
         await page.route(
           `**/science/bundles/${rasterSeriesId}?*`,
           async (route) => {
@@ -1275,6 +1601,21 @@ integration(
           .click();
         await page.getByRole('button', { name: 'v1', exact: true }).click();
         await page.getByRole('button', { name: '查看高分静态图' }).click();
+        const progress = page
+          .getByRole('status')
+          .filter({ hasText: '正在加载高清图谱' });
+        await progress.waitFor();
+        expect((await progress.boundingBox())!.height).toBeGreaterThanOrEqual(
+          238,
+        );
+        await expect.poll(() => interruptedRequests).toBeGreaterThan(0);
+        releaseRaster();
+        const failed = page
+          .getByRole('status')
+          .filter({ hasText: '此静态图当前无法预览' });
+        await failed.waitFor();
+        failRaster = false;
+        await failed.getByRole('button', { name: '重试' }).click();
         await page
           .getByRole('img', { name: /LiFePO4.*高分辨率静态渲染图/ })
           .waitFor();
@@ -1422,6 +1763,7 @@ integration(
         ).toBe(0);
       } finally {
         release();
+        releaseRaster();
         await page.close();
       }
     }, 30_000);
@@ -1650,12 +1992,42 @@ integration(
           await page.getByRole('button', { name: /独立第二版 · v2/ }).waitFor();
 
           await page.getByRole('button', { name: '切换交付卡片' }).click();
-          await page
-            .getByRole('button', { name: '查看详情', exact: true })
-            .click();
+          const details = page.getByRole('button', {
+            name: '查看详情',
+            exact: true,
+          });
+          const appearance = (button: Element) => {
+            const style = getComputedStyle(button);
+            const surface = getComputedStyle(button, '::before');
+            return {
+              geometry: {
+                height: button.getBoundingClientRect().height,
+                radius: style.borderRadius,
+                fontSize: style.fontSize,
+                fontWeight: style.fontWeight,
+                padding: style.padding,
+              },
+              text: style.color,
+              border: surface.borderColor,
+              fill: surface.backgroundColor,
+            };
+          };
+          const neutral = await details.evaluate(appearance);
+          expect(neutral.geometry).toMatchObject({
+            height: 28,
+            radius: '8px',
+            fontSize: '12px',
+            padding: '0px 10px',
+          });
+          await details.click();
           const back = page.getByRole('button', { name: '‹ 交付成果' });
           const entry = page.getByRole('button', { name: '去评审板查看' });
           await entry.waitFor();
+          const green = await entry.evaluate(appearance);
+          expect(green.geometry).toEqual(neutral.geometry);
+          expect(green.text).not.toBe(neutral.text);
+          expect(green.border).not.toBe(neutral.border);
+          expect(green.fill).not.toBe(neutral.fill);
           const assertSameRow = async () => {
             const left = (await back.boundingBox())!;
             const right = (await entry.boundingBox())!;
@@ -1758,6 +2130,7 @@ integration(
           previewFile: {
             fileName: 'ordinary-report.md',
             mediaType: 'text/markdown',
+            sizeBytes: ordinaryBytes.byteLength,
           },
         });
         await page.getByRole('button', { name: '‹ 交付成果' }).waitFor();
@@ -1791,10 +2164,20 @@ integration(
         const page = await context.newPage();
         const pageErrors: string[] = [];
         const unexpectedConsoleErrors: string[] = [];
+        const recheckPath = `/api/v1/d-entry/employees/${empEnabled.id}/science/bundles/${figSeries}/recheck`;
+        let recheckUnavailableCount = 0;
         let forbiddenApiCount = 0;
         const apiTrace: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
         page.on('console', (msg) => {
+          if (
+            msg.type() === 'error' &&
+            msg.location().url === origin + recheckPath &&
+            msg.text().includes('status of 503')
+          ) {
+            recheckUnavailableCount += 1;
+            return;
+          }
           if (msg.type() === 'error' && !msg.text().includes('status of 403')) {
             unexpectedConsoleErrors.push(`console: ${msg.text()}`);
           }
@@ -1954,6 +2337,42 @@ integration(
         await page.getByText('已解决').first().waitFor({ state: 'visible' });
 
         await page.getByRole('button', { name: 'v2', exact: true }).click();
+        await page.getByRole('button', { name: '坐标表单' }).click();
+        const annotationDraft = page.getByRole('textbox', {
+          name: '修订意见内容',
+        });
+        await annotationDraft.fill('DOI 复验期间保留的批注草稿');
+        const rechecks: string[][] = [];
+        await page.route(`**${recheckPath}`, async (route) => {
+          const { versionId, receiptId, entries } = route
+            .request()
+            .postDataJSON() as {
+            versionId: string;
+            receiptId: string;
+            entries: ScienceCitationRecheckEntry[];
+          };
+          rechecks.push(entries.map(({ doi }) => doi));
+          if (rechecks.length === 1)
+            return route.fulfill({
+              status: 503,
+              headers: { 'retry-after': '1' },
+            });
+          await route.fulfill({
+            json: {
+              organizationId: memberUser.organizationId,
+              viewerId: memberUser.user.id,
+              workspaceId: memberUser.workspaceId,
+              employeeInstanceId: empEnabled.id,
+              seriesId: figSeries,
+              versionId,
+              receiptId,
+              items: entries.map((entry) => ({
+                ...entry,
+                verdict: rechecks.length === 2 ? 'warn_unverified' : 'verified',
+              })),
+            },
+          });
+        });
         const badge = page.getByRole('button', {
           name: '引用已核验 1/2，查看明细',
         });
@@ -1971,13 +2390,58 @@ integration(
         expect(await verifiedLink.count()).toBe(0);
         await page.getByText('已通过（1）', { exact: true }).click();
         await verifiedLink.waitFor();
+        await page
+          .getByText('暂未核验', { exact: true })
+          .filter({ visible: true })
+          .waitFor();
+        await page
+          .getByText('Crossref 请求频率受限', { exact: false })
+          .filter({ visible: true })
+          .waitFor();
+        const recheckSingle = page.getByRole('button', {
+          name: '重新核验 10.48550/arXiv.2601.00123',
+          exact: true,
+        });
+        await recheckSingle.click();
+        await page
+          .getByRole('alert')
+          .filter({ hasText: '暂时无法重新核验，请重试。' })
+          .waitFor();
+        expect(await annotationDraft.inputValue()).toBe(
+          'DOI 复验期间保留的批注草稿',
+        );
+        await recheckSingle.click();
+        await expect
+          .poll(() => rechecks)
+          .toEqual([
+            ['10.48550/arXiv.2601.00123'],
+            ['10.48550/arXiv.2601.00123'],
+          ]);
+        await page.getByRole('button', { name: '批量重新核验' }).click();
+        await page
+          .getByRole('button', { name: '引用已核验 2/2，查看明细' })
+          .waitFor();
+        await page
+          .getByText('原交付审计回执（1/2 已核验）', { exact: true })
+          .click();
+        await page
+          .getByText('Crossref 请求频率受限', { exact: false })
+          .filter({ visible: true })
+          .waitFor();
+        expect(rechecks).toEqual([
+          ['10.48550/arXiv.2601.00123'],
+          ['10.48550/arXiv.2601.00123'],
+          ['10.48550/arXiv.2601.00123'],
+        ]);
         expect(
           await page.getByRole('textbox', { name: /人工核验/ }).count(),
         ).toBe(0);
         for (const title of ['正式版', '待核区', '阻断历史'])
           expect(await page.getByText(title, { exact: true }).count()).toBe(0);
         await page.keyboard.press('Escape');
-        await warningLink.waitFor({ state: 'hidden' });
+        await warningLink.first().waitFor({ state: 'hidden' });
+        await annotationDraft.press('Escape');
+        await annotationDraft.waitFor({ state: 'hidden' });
 
         // 4) Switch to Computation bundle (non-converged warning + pw.in collapsible script)
         await page
@@ -2052,6 +2516,7 @@ integration(
         expect(forbiddenApiCount).toBeLessThanOrEqual(2);
 
         expect(pageErrors).toEqual([]);
+        expect(recheckUnavailableCount).toBe(1);
         expect(unexpectedConsoleErrors).toEqual([]);
         await context.close();
       },

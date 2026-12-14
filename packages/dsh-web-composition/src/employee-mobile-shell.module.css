@@ -25,6 +25,7 @@
 }
 
 .workbenchShell :global([data-conversation-content]) {
+  --ar-conversation-side-clearance: var(--ar-space-4);
   position: relative;
   min-height: 0;
 }
@@ -369,7 +370,8 @@
 
   /* Tighten composer clearance and allow stat chips to wrap naturally with 0 horizontal overflow. */
   .workbenchShell :global([data-conversation-content]) {
-    --dsh-composer-side-clearance: var(--ar-space-3);
+    --ar-conversation-side-clearance: var(--ar-space-3);
+    --dsh-composer-side-clearance: var(--ar-conversation-side-clearance);
   }
 
   .workbenchShell
@@ -421,9 +423,14 @@
   display: contents;
 }
 
-.workbenchShell :global([data-sidebar-chat] [data-conversation-content]) {
-  --dsh-composer-side-clearance: 0px;
+.workbenchShell
+  :global(
+    :is([data-sidebar-chat], [data-team-conversation])
+      [data-conversation-content]
+  ) {
+  --dsh-composer-side-clearance: var(--ar-conversation-side-clearance);
   --dsh-chat-content-width: 100%;
+  min-inline-size: 0;
 }
 
 .workbenchShell

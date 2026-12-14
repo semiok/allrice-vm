@@ -1165,3 +1165,51 @@ export const UpdateIndustryPackEmployeesResponseSchema = z
 export type UpdateIndustryPackEmployeesResponse = z.infer<
   typeof UpdateIndustryPackEmployeesResponseSchema
 >;
+
+export const ScienceCitationRecheckEntrySchema = z.strictObject({
+  entryIndex: z.int().nonnegative(),
+  doi: z.string().min(1).max(256),
+});
+export type ScienceCitationRecheckEntry = z.infer<
+  typeof ScienceCitationRecheckEntrySchema
+>;
+
+export const ScienceCitationRecheckInputSchema = z.strictObject({
+  workspaceId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  seriesId: UuidSchema,
+  versionId: UuidSchema,
+  receiptId: UuidSchema,
+  entries: z
+    .array(ScienceCitationRecheckEntrySchema)
+    .min(1)
+    .max(200)
+    .refine(
+      (entries) =>
+        new Set(entries.map(({ entryIndex }) => entryIndex)).size ===
+        entries.length,
+    ),
+});
+
+export const ScienceCitationRecheckResultSchema = z.strictObject({
+  organizationId: UuidSchema,
+  workspaceId: UuidSchema,
+  viewerId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  seriesId: UuidSchema,
+  versionId: UuidSchema,
+  receiptId: UuidSchema,
+  items: z
+    .array(
+      ScienceCitationRecheckEntrySchema.extend({
+        verdict: z.enum([
+          'verified',
+          'warn_unverified',
+          'blocked_retracted',
+          'blocked_fabricated',
+        ]),
+        detail: z.string().max(400).optional(),
+      }),
+    )
+    .max(200),
+});

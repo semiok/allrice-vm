@@ -619,7 +619,7 @@ suite('installed native employee panels with synthetic business owner', () => {
     await writeEmployeePanelsBaseline(artifacts);
     reference = await writeEmployeePanelsReferenceCarrier(artifacts);
     const fixture = await writeEmployeePanelsFixture(artifacts, reference);
-    host = await startInstalledProfile(fixture);
+    host = await startInstalledProfile(fixture, { managedDeliveryPaths: true });
     // A separate isolated native profile excludes the current AllRice client:
     // its body-inline token layer would override the original reference globals.
     referenceHost = await startInstalledProfile(fixture, {
@@ -1339,13 +1339,16 @@ suite('installed native employee panels with synthetic business owner', () => {
             });
       });
       await command('openSession', sessions[1]!);
-      const card = page.locator('[data-presented-files-row]').first();
+      const card = page
+        .locator('[data-allrice-delivery-groups] [data-presented-file]')
+        .first();
       const action = card.getByRole('button', {
-        name: '查看详情',
-        exact: true,
+        name: /^查看详情 /,
       });
       await action.waitFor();
-      const group = card.locator('..');
+      const group = page
+        .locator('[data-slot="conversation.chat.turnTail"]')
+        .filter({ has: card });
       const error = group.getByText('无法读取主机桌面信息', { exact: true });
       await error.waitFor();
       await group.scrollIntoViewIfNeeded();
@@ -1613,6 +1616,30 @@ suite('installed native employee panels with synthetic business owner', () => {
                 animations: 'disabled',
               });
               let expectedPng = toolbarReferencePng;
+              if (value === 'list' || value === 'longname') {
+                // All files in these fixed fixtures have 48,200 bytes. Replay
+                // only the approved prefix onto the original reference rows.
+                const subtitle = '[data-file-row-subtitle]';
+                const expectedSubtitles = await referencePane
+                  .locator(subtitle)
+                  .evaluateAll((rows) =>
+                    rows.map((row) => {
+                      row.prepend(document.createTextNode('47.1 KB · '));
+                      // Shape the native subtitle as one text run, like the
+                      // visible delivery metadata, before comparing pixels.
+                      row.normalize();
+                      return row.textContent;
+                    }),
+                  );
+                expect(expectedSubtitles.length).toBeGreaterThan(0);
+                expect(
+                  await body(page, kind).locator(subtitle).allTextContents(),
+                ).toEqual(expectedSubtitles);
+                expectedPng = await referencePane.screenshot({
+                  path: join(artifacts, `${prefix}-rev2-hf3-size.png`),
+                  animations: 'disabled',
+                });
+              }
               const negativeCaptures: { reason: string; png: Buffer }[] = [];
               if (
                 value === 'list' &&
@@ -2223,13 +2250,14 @@ suite('installed native employee panels with synthetic business owner', () => {
           new URL(request.url).pathname === '/api/session/page',
       );
     await command('openSession', sessions[1]!);
-    const card = page.locator('[data-presented-files-row]').first();
+    const card = page
+      .locator('[data-allrice-delivery-groups] [data-presented-file]')
+      .first();
     expect(await page.locator('html').getAttribute('lang')).toBe(
       'zh-x-allrice',
     );
     const action = card.getByRole('button', {
-      name: '查看详情',
-      exact: true,
+      name: /^查看详情 /,
     });
     await action.waitFor();
     await page.screenshot({
@@ -2243,7 +2271,9 @@ suite('installed native employee panels with synthetic business owner', () => {
       .toBe(
         `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
       );
-    await page.getByText('文件尚未归档到交付成果。', { exact: true }).waitFor();
+    await page
+      .getByText('未找到这次交付对应的已归档版本。', { exact: true })
+      .waitFor();
     expect(sessionPages(detailsStart)).toEqual([]);
     const prefetchStart = network.requests.length;
     await command('coldFilesPrefetch');

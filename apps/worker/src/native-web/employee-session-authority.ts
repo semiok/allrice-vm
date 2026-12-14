@@ -17,6 +17,7 @@ import {
   claimDEntryDelegatedEmployeeSessionRoot,
   claimDEntryEmployeeSessionRoot,
   DataAccessError,
+  DEntrySavedThreadUnavailable,
   getDatabase,
   pinDEntryEmployeeSession,
   readCurrentWorkspaceWriteContext,
@@ -267,7 +268,7 @@ export function createEmployeeSessionAuthority(
           presetLink.signal,
         ).catch((error: unknown) => {
           if (mode === 'workbench' && error instanceof ApiSessionNotFound)
-            throw new DataAccessError('not_found');
+            throw new DEntrySavedThreadUnavailable();
           throw error;
         });
         return withAuthority(

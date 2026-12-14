@@ -17,6 +17,7 @@ import { WebSocket } from 'ws';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   accountFramePrefix,
+  dEntrySavedThreadUnavailable,
   DEntryNativePrewarmAcceptedSchema,
   DEntryNativePrewarmResultSchema,
   sameDEntryAccountHost,
@@ -3401,7 +3402,7 @@ suite(
         const purgedDoc = await f.bootstrap();
         expect(purgedDoc.status).toBe(404);
         expect(purgedDoc.json).toMatchObject({
-          error: { code: 'RESOURCE_NOT_FOUND' },
+          error: { code: dEntrySavedThreadUnavailable },
         });
         expect(purgedDoc.json.directory).toBeUndefined();
         const freshDoc = await f.bootstrap(replacement);
@@ -5358,7 +5359,7 @@ suite(
             });
             expect(lostSelect.status).toBe(404);
             expect(await lostSelect.json()).toMatchObject({
-              error: { code: 'RESOURCE_NOT_FOUND' },
+              error: { code: dEntrySavedThreadUnavailable },
             });
             const otherThreadId = randomUUID();
             const select2Res = await webPost('select', {

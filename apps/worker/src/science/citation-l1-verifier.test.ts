@@ -385,9 +385,21 @@ describe('citation-l1-verifier', () => {
         },
       ],
       new AbortController().signal,
+      { recordDeclarations: true },
     );
     expect(resMismatch.verdict).toBe('blocked');
     expect(resMismatch.summary.fabricatedCount).toBe(1);
+    const original = resMismatch.summary.entries[0]!;
+    expect(original.declaration).toEqual({
+      title: 'First-Principles Lattice Dynamics of Silicon Carbide',
+      firstAuthor: 'Curie',
+      year: 2024,
+    });
+    const rechecked = await mismatchVerifier.verifyBatch(
+      [{ doi: original.doi, ...original.declaration }],
+      new AbortController().signal,
+    );
+    expect(rechecked.summary.entries[0]?.status).toBe(original.status);
     expect(resMismatch.summary.entries[0]?.reasons).toEqual(
       expect.arrayContaining([
         'metadata_title_mismatch',

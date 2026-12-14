@@ -16,31 +16,6 @@ const waitOverlayCss = `#app > [data-dsh-boot], #allrice-workbench-loading {
   padding: var(--ar-space-6, 24px);
 }
 ${accountEntryWaitingCss}
-[data-allrice-account-reconnect-status="notice"] {
-  position: fixed;
-  inset-block-start: var(--ar-space-4, 16px);
-  inset-inline-end: var(--ar-space-4, 16px);
-  z-index: 2147483647;
-  padding: var(--ar-space-2, 8px) var(--ar-space-4, 16px);
-  border-radius: var(--ar-radius-md, 8px);
-  pointer-events: none;
-}
-[data-allrice-account-reconnect-status="notice"] [data-allrice-account-wait] {
-  display: grid;
-  grid-template-columns: auto auto;
-  column-gap: var(--ar-space-2, 8px);
-  align-items: center;
-  text-align: start;
-}
-[data-allrice-account-reconnect-status="notice"] [data-allrice-account-wait-indicator] {
-  grid-row: span 2;
-  height: auto;
-  margin: 0;
-}
-[data-allrice-account-reconnect-status="notice"] [data-allrice-account-wait] > h1 {
-  margin: 0;
-  font: 600 14px/22px var(--allrice-account-wait-font);
-}
 .allrice-loading-spinner {
   fill: none;
   stroke: currentColor;
@@ -100,7 +75,7 @@ export function createAccountWaitOverlay(
   options: {
     title: string;
     description: string;
-    reconnect?: 'notice' | 'shield';
+    reconnect?: 'shield';
     classes?: AccountWaitOverlayClasses;
   },
 ): HTMLDivElement {

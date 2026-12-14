@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
+import type { DraftInitializationResult } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import {
   Badge,
   Button,
@@ -367,20 +368,27 @@ export function bindEmployeeVocationalSkills(
         ? binding
         : undefined;
     };
-    function writeDraft(text: string) {
+    function initializeDraft(
+      text: string,
+    ): DraftInitializationResult | 'session-not-ready' {
       const binding = currentBinding();
-      if (!binding) return false;
-      const written = ctx.conversation.input.requestDraftInitialization(
-        binding,
-        {
-          prompt: text,
-          clearPreviousDraft: false,
-        },
-      );
-      if (written !== 'applied') return false;
-      back();
-      return true;
+      if (!binding) return 'session-not-ready';
+      try {
+        const written = ctx.conversation.input.requestDraftInitialization(
+          binding,
+          {
+            prompt: text,
+            clearPreviousDraft: false,
+          },
+        );
+        if (written === 'applied') back();
+        return written;
+      } catch (error) {
+        if (currentBinding() !== binding) return 'session-not-ready';
+        throw error;
+      }
     }
+    const writeDraft = (text: string) => initializeDraft(text) === 'applied';
     return (
       <VerifiedVocationalView
         key={JSON.stringify([
@@ -419,18 +427,16 @@ export function bindEmployeeVocationalSkills(
           sessionId
             ? async (name, signal, prompt) => {
                 const binding = currentBinding();
-                if (!binding) return false;
-                const catalog = await ctx.remote.skills.list(
-                  { sessionId },
-                  signal,
-                );
+                if (!binding) return 'session-not-ready';
+                const catalog = await ctx.remote.skills
+                  .list({ sessionId }, signal)
+                  .catch(() => undefined);
                 signal.throwIfAborted();
-                return (
-                  currentBinding() === binding &&
-                  catalog.ok &&
-                  catalog.value.skills.some((entry) => entry.name === name) &&
-                  writeDraft(prompt)
-                );
+                if (currentBinding() !== binding) return 'session-not-ready';
+                if (!catalog?.ok) return 'catalog-failed';
+                if (!catalog.value.skills.some((entry) => entry.name === name))
+                  return 'not-enabled';
+                return initializeDraft(prompt);
               }
             : undefined
         }
@@ -677,6 +683,20 @@ function tabLabel(label: string, count: number | undefined) {
   );
 }
 
+type BringSkillResult =
+  | DraftInitializationResult
+  | 'session-not-ready'
+  | 'catalog-failed'
+  | 'not-enabled';
+
+const bringSkillNotice: Record<Exclude<BringSkillResult, 'applied'>, string> = {
+  preserved: '当前对话输入框已有内容或附件，请先清空后再带入。',
+  blocked: '当前对话输入框正忙，请稍后再带入。',
+  'session-not-ready': '当前会话尚未就绪，请打开会话后重试。',
+  'catalog-failed': '暂时无法读取当前员工的技能目录，请重试。',
+  'not-enabled': '当前会话的员工尚未启用此技能，启用后可带入。',
+};
+
 function VocationalView({
   initialPackId,
   scope,
@@ -716,7 +736,7 @@ function VocationalView({
     name: string,
     signal: AbortSignal,
     prompt: string,
-  ) => Promise<boolean>;
+  ) => Promise<BringSkillResult>;
 }) {
   const abort = useRef<AbortController | null>(null);
   const [section, setSection] = useState<Section>(
@@ -1291,10 +1311,11 @@ function VocationalView({
     setPending(true);
     setNotice('');
     try {
-      if (!(await useNativeSkill(name, signal, prompt)) && !signal.aborted)
-        setNotice('此技能暂时无法带入当前对话，原输入已保留。');
+      const result = await useNativeSkill(name, signal, prompt);
+      if (result !== 'applied' && !signal.aborted)
+        setNotice(bringSkillNotice[result]);
     } catch {
-      if (!signal.aborted) setNotice('暂时无法确认此技能可用，请重试。');
+      if (!signal.aborted) setNotice('技能带入未完成，请重试。');
     } finally {
       actionInFlight.current = false;
       if (!signal.aborted) setPending(false);
@@ -2009,9 +2030,6 @@ function VocationalView({
           )
         }
       >
-        {!scope.threadId && section === 'skills' && (
-          <p className={css.muted}>打开员工对话后可管理技能。</p>
-        )}
         {host?.retryAddSkill && section === 'skills' && (
           <StatusNotice tone="danger">
             技能添加表单暂时不可用。{' '}
@@ -2416,7 +2434,7 @@ function VocationalView({
         skill &&
         !enabledEmployeesFor(skill).includes(scope.employeeInstanceId)
       )
-        setNotice('为当前员工启用后，可带入对话。');
+        setNotice(bringSkillNotice['not-enabled']);
       else void bringIntoConversation(slug, `@${slug} `);
     }
     return (

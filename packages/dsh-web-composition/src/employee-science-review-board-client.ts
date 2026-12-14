@@ -1,11 +1,13 @@
 import {
   MATERIALS_SCIENCE_PACK_ID,
+  ScienceCitationRecheckResultSchema,
   ScienceAnnotationAnchorSchema,
   ScienceCitationVerdictSchema,
   ScienceManifestTypeSchema,
   TimestampSchema,
   UuidSchema,
   type ScienceAnnotationAnchor,
+  type ScienceCitationRecheckEntry,
   type ScienceManifestType,
 } from '@allrice/contracts';
 import { z } from 'zod';
@@ -21,6 +23,9 @@ export type ScienceReviewBoardScope = Readonly<{
 
 export type ScienceReviewBoardScopeKey =
   `${string}:${string}:${string}:${string}:${string}`;
+export type ScienceCitationRecheckItem = z.infer<
+  typeof ScienceCitationRecheckResultSchema
+>['items'][number];
 
 const SCIENCE_BUNDLE_RESOURCE_PREFIX = 'dsh-resource://allrice-science-bundle/';
 
@@ -187,6 +192,7 @@ const ScienceBundlePreviewClientSchema = z
 const ScienceCitationItemClientSchema = z
   .object({
     doi: z.string().min(1).max(256),
+    entryIndex: z.int().nonnegative().optional(),
     title: z.string().min(1).max(400).optional(),
     verdict: z.enum([
       'verified',
@@ -906,6 +912,65 @@ export function createScienceReviewBoardCache() {
           );
           assertScopeMatches(scope, parsed);
           return parsed;
+        },
+      );
+    },
+
+    recheckCitations(
+      scope: ScienceReviewBoardScope,
+      seriesId: string,
+      versionId: string,
+      receiptId: string,
+      entries: readonly ScienceCitationRecheckEntry[],
+      signal: AbortSignal,
+    ) {
+      const sorted = [...entries].sort(
+        (left, right) => left.entryIndex - right.entryIndex,
+      );
+      return runScopedRead(
+        scope,
+        JSON.stringify([
+          'citation-recheck',
+          seriesId,
+          versionId,
+          receiptId,
+          sorted,
+        ]),
+        undefined,
+        signal,
+        undefined,
+        (active) =>
+          fetch(
+            `/api/v1/d-entry/employees/${encodeURIComponent(scope.employeeInstanceId)}/science/bundles/${encodeURIComponent(seriesId)}/recheck`,
+            {
+              method: 'POST',
+              cache: 'no-store',
+              credentials: 'same-origin',
+              headers: {
+                ...scienceReviewBoardHeaders(scope),
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                workspaceId: scope.workspaceId,
+                versionId,
+                receiptId,
+                entries: sorted,
+              }),
+              signal: active,
+            },
+          ),
+        async (response) => {
+          const value = ScienceCitationRecheckResultSchema.parse(
+            await response.json(),
+          );
+          assertScopeMatches(scope, value);
+          if (
+            value.seriesId !== seriesId ||
+            value.versionId !== versionId ||
+            value.receiptId !== receiptId
+          )
+            throw new Error('Citation recheck version changed');
+          return value.items;
         },
       );
     },

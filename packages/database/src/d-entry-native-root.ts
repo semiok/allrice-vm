@@ -22,6 +22,7 @@ import { DataAccessError } from './data.ts';
 import type { subscribeDEntryScopedChanges } from './d-entry-authority.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import {
+  accountThreadOnPurgedPriorDisk,
   requireDEntryNativeIdentity,
   resolveDEntryIdentity,
 } from './d-entry.ts';
@@ -361,7 +362,17 @@ async function readAccountSessionChangePin(
   sql: Sql | TransactionSql,
   identity: DEntryIdentity,
   host: DEntryAccountHostKey,
-): Promise<DEntryHistoryRootPin> {
+) {
+  const root = await findAccountSessionChangePin(sql, identity, host);
+  if (!root) return deny();
+  return root;
+}
+
+async function findAccountSessionChangePin(
+  sql: Sql | TransactionSql,
+  identity: DEntryIdentity,
+  host: DEntryAccountHostKey,
+): Promise<(DEntryHistoryRootPin & { nativeWorkspaceId: string }) | undefined> {
   if (
     identity.organizationId !== host.organizationId ||
     identity.personId !== host.personId
@@ -383,10 +394,11 @@ async function readAccountSessionChangePin(
       and o.organization_id=${identity.organizationId} and o.workspace_id=${identity.workspaceId}
       and o.person_id=${identity.personId} and o.employee_instance_id=${identity.employeeInstanceId}
       and o.parent_native_session_id is null and s.visibility='private' and s.execution_generation='4.0'`;
-  if (!origin || !identity.threadId) return deny();
+  if (!origin || !identity.threadId) return;
   return {
     identity,
     rootNativeSessionId: origin.native_session_id,
+    nativeWorkspaceId: origin.native_workspace_id,
     rootOriginDigest:
       'sha256:' +
       createHash('sha256').update(JSON.stringify(origin)).digest('hex'),
@@ -637,6 +649,96 @@ export async function writeDEntryAccountSessionMetadata(
       accountMetadataWrites.delete(key);
   });
   return operation;
+}
+
+/** Archive only the business record after the active Guest cannot supply its
+ * root. Recheck the physical Host, login and exact thread at commit time. */
+export async function archiveUnavailableDEntryAccountSession(
+  context: RequestContext,
+  selection: z.infer<typeof DEntrySelectionInputSchema> & { threadId: string },
+  host: DEntryAccountHostKey,
+  jobId: string,
+  signal: AbortSignal,
+  confirmMissing: (root: {
+    rootNativeSessionId: string;
+    nativeWorkspaceId: string;
+  }) => Promise<boolean>,
+) {
+  const scope = { ...context, workspaceId: selection.workspaceId };
+  if (!context.sessionId || context.workspaceId !== scope.workspaceId)
+    return deny();
+  const identity = await requireDEntryNativeIdentity(context, {
+    workspaceId: selection.workspaceId,
+    employeeInstanceId: selection.employeeInstanceId,
+  });
+  const read = async (tx: TransactionSql, locking: boolean) => {
+    await tx`set local lock_timeout = '500ms'`;
+    await tx`set local statement_timeout = '1500ms'`;
+    await assertDEntryAccountHostReader(tx, host, jobId, signal);
+    const principal = await readContentPrincipal(scope, tx, true);
+    if (!principal?.writable || principal.userId !== identity.personId)
+      return deny();
+    const employee = await getEmployeeInstance(
+      scope,
+      identity.employeeInstanceId,
+      tx,
+    );
+    const locked = await resolveEmployeeSessionInstance(
+      scope,
+      employee.assignmentId,
+      employee.id,
+      tx,
+    );
+    if (
+      locked.revision !== identity.employeeRevision ||
+      locked.source.employeeVersionId !== identity.employeeVersionId ||
+      !(await readDEntryOrganizationRelease(identity, tx, true)).released
+    )
+      return deny();
+    const [session] = await tx<
+      {
+        version: string;
+        archived_at: Date | null;
+        prior_disk_purged: boolean;
+      }[]
+    >`
+      select s.xmin::text as version, s.archived_at,
+        ${accountThreadOnPurgedPriorDisk(tx)} as prior_disk_purged
+      from allrice_chat_sessions s
+      join person_virtual_machines v on v.person_id=s.owner_id
+        and v.organization_id=s.organization_id and v.vm_id=${host.vmId}
+      where s.id=${selection.threadId} and s.organization_id=${identity.organizationId}
+        and s.workspace_id=${identity.workspaceId} and s.owner_id=${identity.personId}
+        and s.employee_instance_id=${identity.employeeInstanceId}
+        and s.execution_generation='4.0' and s.visibility='private'
+      ${locking ? tx`for no key update of s` : tx`for share of s`}`;
+    if (!session) return deny();
+    const root = await findAccountSessionChangePin(
+      tx,
+      { ...identity, threadId: selection.threadId },
+      host,
+    );
+    if (!root && !session.archived_at && !session.prior_disk_purged)
+      return deny();
+    signal.throwIfAborted();
+    return { session, root };
+  };
+  const sql = getDatabase();
+  const original = await sql.begin((tx) => read(tx, false));
+  if (original.session.archived_at) return;
+  if (original.root && !(await confirmMissing(original.root))) return deny();
+  await sql.begin(async (tx) => {
+    const current = await read(tx, true);
+    if (current.session.archived_at) return;
+    if (
+      current.session.version !== original.session.version ||
+      current.root?.rootOriginDigest !== original.root?.rootOriginDigest
+    )
+      return deny();
+    await tx`update allrice_chat_sessions set archived_at=clock_timestamp(), pinned_at=null
+      where id=${selection.threadId}`;
+    signal.throwIfAborted();
+  });
 }
 
 async function lockRunningVm(

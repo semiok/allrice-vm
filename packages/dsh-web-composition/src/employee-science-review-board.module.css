@@ -336,11 +336,34 @@
   background: var(--dsw-alias-bg-base);
 }
 
+.rasterImg[hidden] {
+  display: none;
+}
+
+.rasterStatus {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 250px;
+  gap: var(--ar-space-2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-body);
+}
+
 .rasterFrame {
   position: relative;
   inline-size: max-content;
   max-inline-size: 100%;
   margin-inline: auto;
+}
+
+.rasterFrame:has(> .rasterStatus) {
+  inline-size: 100%;
+}
+
+.rasterFrame:has(> .rasterStatus) > .rasterAnchors {
+  display: none;
 }
 
 .rasterFrame > .rasterImg {
@@ -831,6 +854,9 @@
 }
 
 @container (max-width: 460px) {
+  .rasterStatus {
+    min-block-size: 238px;
+  }
   .plotCompareGrid {
     grid-template-columns: minmax(0, 1fr);
   }
