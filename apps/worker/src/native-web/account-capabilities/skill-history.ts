@@ -92,14 +92,20 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
 
 const noSources: readonly string[] = [];
 export const scheduleContentFields = ['title', 'prompt'] as const;
-const catalogArgumentHelp = new Map([
-  ['list_agents', 'scope 只能是 children 或 descendants，也可以省略。'],
-  ['schedule_list', 'schedule_list 不需要参数，请传入空对象。'],
-  [
-    'schedule_update',
+type CatalogTool = 'list_agents' | 'schedule_list' | 'schedule_update';
+const catalogArgumentHelp: Record<CatalogTool, string> = {
+  list_agents: 'scope 只能是 children 或 descendants，也可以省略。',
+  schedule_list: 'schedule_list 不需要参数，请传入空对象。',
+  schedule_update:
     'id 必须是当前提醒的字符串 ID。title 和 prompt 若提供必须是字符串，最多指定一种定时方式。',
-  ],
-]);
+};
+function isCatalogTool(name: string): name is CatalogTool {
+  return (
+    name === 'list_agents' ||
+    name === 'schedule_list' ||
+    name === 'schedule_update'
+  );
+}
 type StoredContent = { digest: string; sources: readonly string[] };
 
 function jsonObject(value: unknown): Record<string, unknown> | undefined {
@@ -289,7 +295,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
   const catalogReceipts = new Map<string, string>();
   const catalogCorrections = new Map<
     string,
-    { callId: string; text: string }
+    { callId: string; tool: CatalogTool }
   >();
   const nativeCalls = new Map<string, { name: string; arguments: string }>();
   const schedules = new Map<
@@ -500,6 +506,10 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           load.digest === skillContentDigest(message.content) &&
           load.revision;
         const nativeCall = nativeCalls.get(message.toolCallId);
+        const catalogTool =
+          nativeCall && isCatalogTool(nativeCall.name)
+            ? nativeCall.name
+            : undefined;
         const catalogDigest = catalogReceipts.get(message.toolCallId);
         catalogReceipts.delete(message.toolCallId);
         const sequence =
@@ -520,11 +530,11 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           message.isError &&
           event.data.error?.name === 'ToolArgsError' &&
           event.data.error.code === 'INVALID_ARGS' &&
-          catalogArgumentHelp.get(nativeCall.name);
+          catalogTool;
         if (correction)
           catalogCorrections.set(message.id, {
             callId: message.toolCallId,
-            text: '参数无效（INVALID_ARGS）。' + correction,
+            tool: correction,
           });
         const fixedDenial =
           message.isError &&
@@ -533,8 +543,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           message.content[0].text ===
             'Error: ' + accountEmployeeToolUnavailable;
         const unprovenCatalog =
-          nativeCall &&
-          catalogArgumentHelp.has(nativeCall.name) &&
+          catalogTool &&
           !correction &&
           !fixedDenial &&
           catalogDigest !== skillContentDigest(message.content);
@@ -803,7 +812,14 @@ export function projectSkillHistory(
         messages.push({
           ...message,
           isError: true,
-          content: [{ type: 'text', text: correction.text }],
+          content: [
+            {
+              type: 'text',
+              text:
+                '参数无效（INVALID_ARGS）。' +
+                catalogArgumentHelp[correction.tool],
+            },
+          ],
         });
       } else messages.push(message);
     }
