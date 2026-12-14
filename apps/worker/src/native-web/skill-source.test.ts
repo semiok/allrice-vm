@@ -128,13 +128,8 @@ it('serves the bundled web-research skill only while it is in the current sessio
   const source = skills.find(({ name }) => name === 'web-research')!;
   expect(source.tier).toBe('builtin');
 
-  const catalog = nativeWebSkillSource(
-    makeContext(),
-    issue,
-    binding,
-    vm,
-    true,
-  )!;
+  const context = makeContext();
+  const catalog = nativeWebSkillSource(context, issue, binding, vm, true)!;
   const lookup = {
     kind: 'body',
     name: source.name,
@@ -147,8 +142,18 @@ it('serves the bundled web-research skill only while it is in the current sessio
   expect(mocks.requireDEntryNativeIdentity).toHaveBeenCalledTimes(1);
   expect(mocks.readActiveOfficialSkills).toHaveBeenCalledTimes(1);
   expect(mocks.observePersonalPackages).toHaveBeenCalledTimes(1);
-  expect(mocks.readSnapshot).toHaveBeenCalledTimes(1);
-  expect(mocks.readFence).toHaveBeenCalledTimes(1);
+  expect(mocks.readSnapshot).toHaveBeenCalledExactlyOnceWith(
+    identity,
+    signal,
+    expect.any(Function),
+  );
+  expect(mocks.readFence).toHaveBeenCalledExactlyOnceWith(
+    identity,
+    signal,
+    expect.any(Function),
+    undefined,
+    context.sessionId,
+  );
   expect(await catalog.read(lookup, signal)).toEqual({ kind: 'unavailable' });
   expect(mocks.readOfficialSkillBody).not.toHaveBeenCalled();
 
@@ -162,10 +167,24 @@ it('serves the bundled web-research skill only while it is in the current sessio
     kind: 'catalog',
     entries: [{ name: source.name, revision: 'granted', modelInvocable: true }],
   });
+  mocks.readSnapshot.mockClear();
+  mocks.readFence.mockClear();
   expect(await catalog.read(lookup, signal)).toEqual({
     kind: 'body',
     content: expect.stringContaining('子会话自身的工具和技能目录'),
   });
+  expect(mocks.readSnapshot).toHaveBeenCalledExactlyOnceWith(
+    identity,
+    signal,
+    expect.any(Function),
+  );
+  expect(mocks.readFence).toHaveBeenCalledExactlyOnceWith(
+    identity,
+    signal,
+    expect.any(Function),
+    undefined,
+    context.sessionId,
+  );
   expect(mocks.readActiveOfficialSkills.mock.lastCall?.[4]).toMatchObject({
     name: source.name,
   });
@@ -252,11 +271,20 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
       collisionCatalog.entries.find((e) => e.name === 'mat-ase-structures')
         ?.revision,
     ).toBe(ase.revision);
-    expect(mocks.readSnapshot).toHaveBeenCalledWith(
-      identity,
-      signal,
-      expect.any(Function),
-    );
+    expect(mocks.readSnapshot).toHaveBeenCalledTimes(5);
+    for (const call of mocks.readSnapshot.mock.calls) {
+      expect(call).toEqual([identity, signal, expect.any(Function)]);
+    }
+    expect(mocks.readFence).toHaveBeenCalledTimes(5);
+    for (const call of mocks.readFence.mock.calls) {
+      expect(call).toEqual([
+        identity,
+        signal,
+        expect.any(Function),
+        undefined,
+        context.sessionId,
+      ]);
+    }
 
     // When pack is disabled, the personal skill with the same name is NOT blocked.
     mocks.packEnabled = false;
