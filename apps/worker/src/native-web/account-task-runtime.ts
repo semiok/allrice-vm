@@ -145,10 +145,13 @@ function retryableAccountObservation(error: unknown): boolean {
   );
 }
 
-export function promptAcceptanceRpcResult(receipt: {
-  nativeAccepted: boolean;
-  state: string;
-}) {
+export function promptAcceptanceRpcResult(
+  receipt: {
+    nativeAccepted: boolean;
+    state: string;
+  },
+  locator?: { taskId: string; requestId: string },
+) {
   if (receipt.nativeAccepted)
     return { ok: true as const, value: { accepted: true as const } };
   if (receipt.state === 'cancelled')
@@ -158,6 +161,16 @@ export function promptAcceptanceRpcResult(receipt: {
         code: 'gateway/cancelled',
         message: 'ENTRY_TASK_CANCELLED',
         details: {},
+      },
+    };
+  if (receipt.state === 'uncertain')
+    return {
+      ok: false as const,
+      error: {
+        code: 'gateway/unavailable',
+        message:
+          '暂时无法确认本次任务是否已开始，请在原会话的任务队列核对运行状态。',
+        details: { state: 'uncertain', ...locator },
       },
     };
   if (receipt.state === 'failed')
@@ -880,7 +893,10 @@ export function createAccountTaskRuntime(input: {
             checking,
           );
           checking.throwIfAborted();
-          const result = promptAcceptanceRpcResult(receipt);
+          const result = promptAcceptanceRpcResult(receipt, {
+            taskId,
+            requestId,
+          });
           if (result)
             return Response.json({
               type: 'server-response',

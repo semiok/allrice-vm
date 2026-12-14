@@ -839,7 +839,7 @@ export function createIntakeMethods(
         join allrice_users u on u.id=q.person_id and u.status='active'
         join allrice_organizations o on o.id=q.organization_id and o.archived_at is null
         where q.id in ${tx(ids)} and q.source='prompt' and q.vm_id=${host.vmId}
-          and q.state not in ('failed','cancelled','succeeded')
+          and q.state not in ('uncertain','failed','cancelled','succeeded')
           and q.native_message_id is null and q.checkpoint is null
           and login.revoked_at is null and login.expires_at>clock_timestamp()
           and exists (select 1 from allrice_memberships m

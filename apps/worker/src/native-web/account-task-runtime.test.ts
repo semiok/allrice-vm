@@ -169,9 +169,23 @@ describe('promptAcceptanceRpcResult', () => {
     expect(
       promptAcceptanceRpcResult({ nativeAccepted: false, state: 'running' }),
     ).toBeUndefined();
+  });
+
+  it('keeps an unknown native offer tied to its original task and request', () => {
+    const locator = { taskId: randomUUID(), requestId: randomUUID() };
     expect(
-      promptAcceptanceRpcResult({ nativeAccepted: false, state: 'uncertain' }),
-    ).toBeUndefined();
+      promptAcceptanceRpcResult(
+        { nativeAccepted: false, state: 'uncertain' },
+        locator,
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: 'gateway/unavailable',
+        message: expect.stringContaining('核对运行状态'),
+        details: { ...locator, state: 'uncertain' },
+      },
+    });
   });
 });
 
