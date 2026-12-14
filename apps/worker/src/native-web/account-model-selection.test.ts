@@ -2,12 +2,17 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import { accountRootModelRoutingProof } from '@allrice/model-gateway';
 import { beforeEach, expect, it, vi } from 'vitest';
-import { readAccountModelForGuest } from './account-model-selection.js';
+import {
+  assertAccountPreparedModelRoute,
+  readAccountModelForGuest,
+} from './account-model-selection.js';
 import type { NativeWebModelAdapter } from './launch.js';
 
 vi.mock('@allrice/database', async (actual) => ({
   ...(await actual<typeof database>()),
+  getDatabase: vi.fn(),
   readDEntryAccountModelPool: vi.fn(),
+  lockDEntryAccountModelSelection: vi.fn(),
   readDEntryAccountModelSelection: vi.fn(),
   withDatabaseShortRead: vi.fn(),
 }));
@@ -112,7 +117,7 @@ it('does not select a second route when the SQL transaction completion is lost',
       new AbortController().signal,
       verify,
     ),
-  ).rejects.toBe(connectionLost);
+  ).rejects.toMatchObject({ kind: 'unconfirmed', cause: connectionLost });
   expect(shortRead).toHaveBeenCalledOnce();
   expect(readDEntryAccountModelPool).toHaveBeenCalledOnce();
   expect(readDEntryAccountModelSelection).toHaveBeenCalledOnce();
@@ -159,4 +164,45 @@ it('rechecks authority before retrying a connection lost before SQL began', asyn
   expect(verify).toHaveBeenCalledOnce();
   expect(readDEntryAccountModelPool).toHaveBeenCalledOnce();
   expect(readDEntryAccountModelSelection).toHaveBeenCalledOnce();
+});
+
+it('rechecks only the prepared model and rejects an updated picker before model dispatch', async () => {
+  const selected = {
+    provider: 'openai-codex',
+    model: 'gpt-6.2-sol',
+    reasoningEffort: 'high',
+  } as const;
+  const route = { selected, connectionId: 'test-codex', pickerRevision: 7 };
+  vi.mocked(readDEntryAccountModelSelection).mockResolvedValue({
+    ...route,
+    revision: 7,
+  });
+  vi.mocked(readDEntryAccountModelPool).mockResolvedValue([
+    {
+      ...selected,
+      connectionId: route.connectionId,
+      explicitPolicy: false,
+      efforts: ['high'],
+      defaultEffort: 'high',
+    },
+  ]);
+  await expect(
+    assertAccountPreparedModelRoute(binding, adapter, tx, route),
+  ).resolves.toBeUndefined();
+  expect(readDEntryAccountModelPool).toHaveBeenCalledExactlyOnceWith(
+    binding,
+    tx,
+    true,
+    undefined,
+    selected,
+  );
+
+  vi.mocked(readDEntryAccountModelSelection).mockResolvedValue({
+    ...route,
+    revision: 8,
+  });
+  await expect(
+    assertAccountPreparedModelRoute(binding, adapter, tx, route),
+  ).rejects.toMatchObject({ code: 'authorization_denied' });
+  expect(readDEntryAccountModelPool).toHaveBeenCalledOnce();
 });

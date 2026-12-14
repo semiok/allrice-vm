@@ -65,6 +65,7 @@ export async function readDEntryAccountModelPool(
   sql: Sql = getDatabase(),
   lock = false,
   openAiSolHigh = false,
+  route?: { provider: string; model: string },
 ) {
   const [employee] = await sql<{ id: string }[]>`
     select a.employee_id as id
@@ -95,15 +96,18 @@ export async function readDEntryAccountModelPool(
       and p.workspace_id=${target.workspaceId}
       and not p.implicit_default`;
   // A fallback target is authorized only after a qualifying failure.
-  const rows = await sql<
-    {
-      connection_id: string;
-      entry_id: string;
-      model: string;
-      default_effort: unknown;
-      efforts: unknown;
-    }[]
-  >`
+  const rows =
+    route?.provider === 'openai'
+      ? []
+      : await sql<
+          {
+            connection_id: string;
+            entry_id: string;
+            model: string;
+            default_effort: unknown;
+            efforts: unknown;
+          }[]
+        >`
     select c.id as connection_id,m.id as entry_id,m.model,m.reasoning_efforts as efforts,
       m.default_reasoning_effort as default_effort
     from allrice_platform_model_settings p
@@ -115,6 +119,7 @@ export async function readDEntryAccountModelPool(
       and v.enabled and v.provider_key in ('codex','openai-codex')
       and v.auth_mode='chatgpt_subscription' and m.enabled
       and m.model=any(${[...PLATFORM_WORK_MODELS]}::text[])
+      ${route ? sql`and m.model=${route.model}` : sql``}
       and exists (select 1 from allrice_codex_subscriptions where enabled
         ${lock ? sql`for share nowait` : sql``})
     order by m.model
@@ -144,7 +149,8 @@ export async function readDEntryAccountModelPool(
   });
   // An explicit employee policy remains authoritative. The opt-in only
   // augments the defaults for employees without an explicit policy.
-  if (!openAiSolHigh || grant) return choices;
+  if (!openAiSolHigh || grant || (route && route.provider !== 'openai'))
+    return choices;
   const api = ACCOUNT_OPENAI_SOL_HIGH;
   const [official] = await sql`
     select c.id from allrice_model_connections c
@@ -196,13 +202,12 @@ export async function readDEntryAccountModelSelection(
     model: row.model,
     reasoningEffort: row.effort,
   });
-  return selected.success
-    ? {
-        selected: selected.data,
-        connectionId: row.connection_id,
-        revision: row.revision,
-      }
-    : null;
+  if (!selected.success) throw deny();
+  return {
+    selected: selected.data,
+    connectionId: row.connection_id,
+    revision: row.revision,
+  };
 }
 
 /** A missing picker row also needs to be ordered against its first save. */
@@ -213,8 +218,11 @@ export async function lockDEntryAccountModelSelection(
 ) {
   const key = 'account-model-selection:' + target.employeeInstanceId;
   if (write) await tx`select pg_advisory_xact_lock(hashtextextended(${key},0))`;
-  else
-    await tx`select pg_advisory_xact_lock_shared(hashtextextended(${key},0))`;
+  else {
+    const [gate] = await tx<{ locked: boolean }[]>`
+      select pg_try_advisory_xact_lock_shared(hashtextextended(${key},0)) as locked`;
+    if (!gate?.locked) throw new DEntryAccountModelPolicyBusy();
+  }
 }
 
 export async function saveDEntryAccountModelSelection(
@@ -295,13 +303,23 @@ export async function saveDEntryAccountModelSelection(
  * commit between the final authorization query and the upstream request. */
 export async function withDEntryAccountModelPoolDispatch(
   target: ModelThread,
-  route: { connectionId: string; model: string; reasoningEffort?: string },
+  route: {
+    connectionId: string;
+    model: string;
+    reasoningEffort?: string;
+    pickerRevision?: number | null;
+  },
   signal: AbortSignal,
   send: (tx: Sql, active: AbortSignal) => Promise<void>,
   transaction?: Sql,
 ) {
   async function locked(tx: Sql, active: AbortSignal) {
     const api = route.connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId;
+    if (route.pickerRevision !== undefined) {
+      // The model issuance already matched the native choice. A picker
+      // save between issuance and the provider write must still win.
+      await lockDEntryAccountModelSelection(tx as TransactionSql, target);
+    }
     const allowed = (
       await readDEntryAccountModelPool(target, tx, true, api)
     ).some(
@@ -312,13 +330,16 @@ export async function withDEntryAccountModelPoolDispatch(
         (route.reasoningEffort === undefined ||
           entry.efforts.some((effort) => effort === route.reasoningEffort)),
     );
-    if (api) {
+    if (api || route.pickerRevision !== undefined) {
       const saved = await readDEntryAccountModelSelection(target, tx, true);
       if (
-        !saved ||
-        saved.connectionId !== route.connectionId ||
-        saved.selected.model !== route.model ||
-        saved.selected.reasoningEffort !== route.reasoningEffort
+        (api && !saved) ||
+        (route.pickerRevision !== undefined &&
+          (saved?.revision ?? null) !== route.pickerRevision) ||
+        (saved &&
+          (saved.connectionId !== route.connectionId ||
+            saved.selected.model !== route.model ||
+            saved.selected.reasoningEffort !== route.reasoningEffort))
       )
         throw deny();
     }

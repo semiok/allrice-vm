@@ -3532,9 +3532,8 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
         );
       expect(churnEvents).toEqual([]);
 
-      // Turn 3: Hard lease stream outage (503 > 1.5s) while liveGrant still succeeds ->
-      // coalesced fallback preserves same-epoch history & tools, and llm/stream
-      // does NOT incur a second 1500ms waitForToolLease stall (P2-3)!
+      // Hold the stream outage through the full lease wait. The live grant
+      // preserves same-epoch history and tools with one wait for the turn.
       streamMode = 'outage';
       currentController?.close();
       await vi.waitFor(() =>
@@ -3621,7 +3620,7 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
     await ctx.fiber.dispose();
     await rm(path, { recursive: true, force: true });
   }
-}, 20_000);
+}, 35_000);
 
 it('handles partial lease frames per capability, isolates concurrent coalesced waiter aborts, and rejects teamHistory exclusion drift at assertCurrent', async () => {
   const ctx = new Context();

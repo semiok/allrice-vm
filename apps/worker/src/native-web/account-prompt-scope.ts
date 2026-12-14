@@ -14,7 +14,16 @@ import {
   type NativePromptObservation,
 } from './prompt-observation.js';
 
-const offerWire = new AsyncLocalStorage<{ error?: Error }>();
+export type AuthorizeNativeSend = (send: () => void) => Promise<void>;
+
+type PromptOfferWire = { error?: Error; authorize?: AuthorizeNativeSend };
+const offerWire = new AsyncLocalStorage<PromptOfferWire>();
+
+export function scopedPromptSendAuthorization(path: string) {
+  return path === '/api/allricePrincipal/invokeScoped'
+    ? offerWire.getStore()?.authorize
+    : undefined;
+}
 const httpRequests = channel('http.client.request.created');
 let activeOffers = 0;
 
@@ -45,7 +54,7 @@ function observeOfferRequest(event: unknown) {
 /** The shared transport folds socket errors before Typert returns. Capture
  * the one scoped HTTP operation without changing its reply or lifetime. */
 export async function withAccountPromptOfferWire<T>(
-  wire: { error?: Error },
+  wire: PromptOfferWire,
   offer: () => Promise<T>,
 ): Promise<T> {
   if (activeOffers++ === 0) httpRequests.subscribe(observeOfferRequest);

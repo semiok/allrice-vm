@@ -44,6 +44,7 @@ import { ZodError } from 'zod';
 import { waitForPromptFact } from './prompt-observation.js';
 import { accountControlDiagnostic } from './startup-diagnostic.js';
 import { AccountTeamReturnRevoked } from './account-team-return-authority.js';
+import type { AuthorizeNativeSend } from './account-prompt-scope.js';
 
 export function accountTaskDatabaseUnavailable(error: unknown) {
   const code = databaseErrorCode(error);
@@ -150,6 +151,7 @@ const commitInline: CommitTaskWrite = (operation) => operation();
 export interface DEntryTaskNativeInbox {
   /** This inbox prepares its native scope before taking the final write fence. */
   prepareOutsideDispatchFence?: true;
+  authorizeResumeAtSend?: true;
   send(
     task: DEntryTaskClaim,
     signal: AbortSignal,
@@ -165,6 +167,7 @@ export interface DEntryTaskNativeInbox {
     signal: AbortSignal,
     markOffered: () => void,
     transaction?: EmployeeInboxTransaction,
+    authorizeSend?: AuthorizeNativeSend,
   ): Promise<DEntryTaskInboxReceipt>;
   discardTeamReturn?(
     task: DEntryTaskClaim,
@@ -329,6 +332,7 @@ export function createEmployeeTaskDispatcher(input: {
       active: AbortSignal,
       authority?: PromptAuthority,
       tx?: EmployeeInboxTransaction,
+      authorizeSend?: AuthorizeNativeSend,
     ) => Promise<DEntryTaskInboxReceipt>,
     checkpoint?: DEntryTaskCheckpoint,
   ) {
@@ -446,6 +450,18 @@ export function createEmployeeTaskDispatcher(input: {
     await gate.beforeDispatch(binding, preset, signal, () =>
       withCurrent(async (active) => active.throwIfAborted()),
     );
+    if (checkpoint && nativeInbox.authorizeResumeAtSend) {
+      await gate.assertPreset(binding, reading);
+      return send(signal, undefined, undefined, (write) =>
+        withCurrent(async (active, tx) => {
+          if (tx && input.assertRecoveryHostCurrent)
+            await input.assertRecoveryHostCurrent(active, tx);
+          active.throwIfAborted();
+          signal.throwIfAborted();
+          write();
+        }),
+      );
+    }
     return await withCurrent(async (active, tx) => {
       const assertCurrent = input.assertRecoveryHostCurrent;
       if (tx && assertCurrent)
@@ -593,16 +609,18 @@ export function createEmployeeTaskDispatcher(input: {
       const receipt = await guardedSend(
         armed,
         signal,
-        async (active, authority, tx) => {
+        async (active, authority, tx, authorizeSend) => {
           active.throwIfAborted();
-          if (!checkpoint || armed.source !== 'delegation') markOffered();
+          if (!checkpoint || (!authorizeSend && armed.source !== 'delegation'))
+            markOffered();
           const result = await (checkpoint
             ? nativeInbox.resume(
                 armed,
                 checkpoint.checkpointId,
                 active,
                 markOffered,
-                ...(tx ? ([tx] as const) : []),
+                tx,
+                authorizeSend,
               )
             : nativeInbox.send(armed, active, authority));
           assertWitness(armed, result);
@@ -705,7 +723,6 @@ export function createEmployeeTaskDispatcher(input: {
       if (
         !invoked &&
         checkpoint &&
-        armed.source === 'delegation' &&
         armed.attempt &&
         (!isDenied(error) || teamReturn) &&
         !unoffered.has(armed.id)
@@ -1074,7 +1091,7 @@ export function createEmployeeTaskDispatcher(input: {
       async function observe(task: DEntryTaskClaim, active: AbortSignal) {
         active.throwIfAborted();
         const retryResume =
-          task.source === 'delegation' &&
+          (task.source === 'prompt' || task.source === 'delegation') &&
           task.input.teamReturnToLead !== true &&
           task.attempt?.operation === 'resume' &&
           task.noAcceptance?.retryable &&

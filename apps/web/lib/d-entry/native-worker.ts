@@ -20,6 +20,7 @@ const prewarmHttpTimeoutMs = 15_000;
 const accountPreparationObserveTimeoutMs = 12_000;
 const accountBootstrapHttpTimeoutMs = 15_000;
 const accountCreateHttpTimeoutMs = 15_000;
+const accountPromptHttpTimeoutMs = 15_000;
 
 type WorkerRequest = {
   token: string;
@@ -280,7 +281,9 @@ export function requestAccountWorkbench(
         ? accountBootstrapHttpTimeoutMs
         : operation === 'first-entry'
           ? accountCreateHttpTimeoutMs
-          : undefined,
+          : operation === 'rpc' && fields.endpoint === 'session/prompt'
+            ? accountPromptHttpTimeoutMs
+            : undefined,
     allowExpired: operation === 'rpc',
     allowAuthorityRejection: options?.allowAuthorityRejection === true,
     allowSteerErrors: operation === 'steer-queued',

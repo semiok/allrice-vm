@@ -63,6 +63,10 @@ import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import { createAccountHostCapabilityHandler } from '../native-web/account-host/capabilities.js';
 import * as accountBrandMediaGrants from '../native-web/account-host/brand-media-grant.js';
 import { createAccountHostSupervisor } from '../native-web/account-host-supervisor.js';
+import {
+  accountModelReadFailureHeader,
+  accountModelResponseError,
+} from '../native-web/account-capabilities/model-wire.js';
 import { accountTurnProtocolHeader } from '../native-web/account-capabilities/turn-context-wire.js';
 import { createAccountHostDocument } from '../native-web/account-host/document.js';
 import { createAccountHostInbox } from '../native-web/account-host/inbox.js';
@@ -660,6 +664,15 @@ suite('production account idle ownership', () => {
                   [accountTurnProtocolHeader]: '1',
                 }),
               );
+            if (status === 503 && model) {
+              const responseHeaders = headers.mock.calls[0]?.[1] as HeadersInit;
+              expect(responseHeaders).toMatchObject({
+                [accountModelReadFailureHeader]: 'timeout',
+              });
+              throw accountModelResponseError(
+                new Response(null, { status, headers: responseHeaders }),
+              );
+            }
             return status === 200
               ? JSON.parse(String(body.mock.calls[0]?.[0]))
               : status;
@@ -1351,10 +1364,10 @@ suite('production account idle ownership', () => {
                       code: '55P03',
                     }),
                   );
-                const recheck = vi.fn(async (active: AbortSignal) => {
+                const recheck = vi.fn<typeof verify>(async (active, tx) => {
                   if (recheck.mock.calls.length === 1)
                     await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
-                  await verify(active);
+                  await verify(active, tx);
                 });
                 try {
                   return await choose(binding, adapter, caller, recheck);
@@ -1568,7 +1581,7 @@ suite('production account idle ownership', () => {
               'read-turn-dispatch',
               AbortSignal.timeout(3_800),
               undefined,
-              200,
+              503,
               true,
             );
             void reading.catch(() => {});
@@ -1577,9 +1590,7 @@ suite('production account idle ownership', () => {
               'turn model route waiting on its own SQL lock',
             );
             // The model deadline answers while the relation remains locked.
-            await expect(reading).rejects.toThrow(
-              'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
-            );
+            await expect(reading).rejects.toThrow('暂时无法确认当前模型');
           }, 'allrice_d_entry_account_model_selections');
           await underReadLock(async (blocked, release) => {
             const reading = guestRead(

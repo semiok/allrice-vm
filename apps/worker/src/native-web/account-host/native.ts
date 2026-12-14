@@ -13,6 +13,7 @@ import {
   PersonVmError,
   PostgresPersonVmStore,
   type PersonVmBinding,
+  type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import type { BusinessTransaction } from '../../person-vm/production-dentry-business.js';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
@@ -35,6 +36,27 @@ import {
 } from './state.js';
 import { inboxFacts } from './wire.js';
 import { readAccountToolLease } from './team-lease.js';
+
+/** An already-authorized operation can bracket its single Guest RPC with
+ * the same in-memory job. It cannot use this in place of a new write grant. */
+export async function assertAccountHostJobAttached(
+  entries: ReadonlyMap<string, Entry>,
+  entry: Entry,
+  owner: NativeWebOwner,
+  job: PersonVmManagedJob,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  entry.stop.signal.throwIfAborted();
+  owner.revoked.throwIfAborted();
+  owner.jobExited.throwIfAborted();
+  if (
+    entries.get(entry.host.personId) !== entry ||
+    entry.owner !== owner ||
+    entry.job !== job
+  )
+    throw unavailable();
+}
 
 export function createAccountHostNative(
   input: AccountHostInput,
@@ -257,6 +279,7 @@ export function createAccountHostNative(
     owner: NativeWebOwner,
     assertCurrent?: (active: AbortSignal) => Promise<void>,
     beforeSend?: () => void,
+    authorizeSend?: Parameters<NativeWebOwner['readAccountControl']>[5],
   ): Promise<unknown> {
     const recovering =
       command === 'recover-delegation-inbox' ||
@@ -282,6 +305,7 @@ export function createAccountHostNative(
         check,
         transfer.signal,
         beforeSend,
+        authorizeSend,
       );
     const raw = await (recovering
       ? PostgresPersonVmStore.withDedicatedReads(send)
@@ -412,6 +436,7 @@ export function createAccountHostNative(
   return {
     assertExact,
     assertOpening,
+    withDedicatedRead: input.store?.withDedicatedRead?.bind(input.store),
     readExact,
     assertCarrier,
     call,

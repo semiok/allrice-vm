@@ -7,7 +7,6 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
-  assertDEntryAccountHostWriter,
   createDEntryTaskQueue,
   databaseErrorCode,
   DataAccessError,
@@ -422,16 +421,10 @@ export function createAccountRecoveryAuthority(
             active,
             verifiedTeamReturnPreference,
           );
-          // Team return has no A3 write in this callback. Only the final
-          // exact Guest resume needs the shared Host fence.
-          if (teamReturn)
-            await assertDEntryAccountHostWriter(tx, host, true, true);
           active.throwIfAborted();
           return operation(active, tx);
         },
-        teamReturn
-          ? undefined
-          : (use) => store.withWriter(host, ({ tx }) => use(tx)),
+        (use) => store.withWriter(host, ({ tx }) => use(tx)),
       );
     },
   };

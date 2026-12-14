@@ -13,7 +13,10 @@ import {
 } from '../production-dentry-business.js';
 import { createProductionAccountModel } from '../production-account-model.js';
 import { createProductionAccountSearchAuthority } from './account-search-authority.js';
-import { resolveAccountModelRoute } from '../../native-web/account-model-selection.js';
+import {
+  readAccountModelAuthority,
+  resolveAccountModelRoute,
+} from '../../native-web/account-model-selection.js';
 import type { NativeWebModelAdapter } from '../../native-web/launch.js';
 import { createProductionFileMentionContext } from './file-mentions.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -2269,7 +2272,7 @@ export function createProductionNativeModelExecution(
                   accountAdmission.subagentGrantEpoch) &&
                 input.scoped?.allowsAccountSelection(binding, native);
               const preference = canChoose
-                ? await withDatabaseShortRead(
+                ? await readAccountModelAuthority(
                     active,
                     (tx) =>
                       resolveAccountModelRoute(
@@ -2288,10 +2291,16 @@ export function createProductionNativeModelExecution(
                         maintenance,
                         tx,
                       ),
-                    getDatabase(),
+                    (checking) => assertAdmission(checking),
                   )
                 : null;
               if (canChoose && !preference) return reject();
+              if (
+                accountAdmission.offerModelRoute &&
+                !maintenance &&
+                !isDeepStrictEqual(accountAdmission.offerModelRoute, preference)
+              )
+                return reject();
               const route = preference?.selected ?? fallback;
               if (!sameModelRoute(wanted, route)) return reject();
               if (
@@ -2349,6 +2358,9 @@ export function createProductionNativeModelExecution(
                     preference && {
                       accountModelSelection: {
                         connectionId: preference.connectionId,
+                        ...(!maintenance && {
+                          pickerRevision: preference.pickerRevision,
+                        }),
                         reasoningEffort: preference.selected.reasoningEffort,
                       },
                     }),

@@ -1,6 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { ISql, TransactionSql } from 'postgres';
-import { UuidSchema } from '@allrice/contracts';
+import {
+  D_ENTRY_DELEGATION_ACTIVE_TASK_LIMIT,
+  D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
+  UuidSchema,
+} from '@allrice/contracts';
 import {
   assertDEntryTaskNativeAcceptance,
   claim,
@@ -90,7 +94,8 @@ async function readHostActivityCounts(
       and state in ('queued','reserved','dispatching','running','recovering','uncertain')`;
   await tx`set local statement_timeout = '1500ms'`;
   const { readDEntryTeamReturns } = await import('../d-entry-team-returns.ts');
-  const pendingReturn = (await readDEntryTeamReturns(tx, host)).length > 0;
+  const pendingReturn =
+    (await readDEntryTeamReturns(tx, host, undefined, { limit: 1 })).length > 0;
   return { ...row!, queued: row!.queued + Number(pendingReturn) };
 }
 
@@ -241,12 +246,21 @@ export function createExecutionMethods(
         kind: 'settled',
       });
     const [count] = await tx<
-      { used: number }[]
-    >`select count(*)::integer as used
+      { main: number; delegation: number }[]
+    >`select count(*) filter (where source<>'delegation')::integer as main,
+        count(*) filter (where source='delegation')::integer as delegation
       from allrice_d_entry_task_queue where person_id=${host.personId} and state in ${tx(active)}
         and ${countsAgainstQuota(tx, host)}`;
+    const hasReserve = limit >= D_ENTRY_DELEGATION_RESERVE_THRESHOLD;
+    const mainAvailable =
+      count!.main + (hasReserve ? 0 : count!.delegation) < limit;
+    // Only a running human prompt can issue a delegation. Delegated turns
+    // and their return turns drain independently of the human prompt limit.
+    const delegationAvailable = hasReserve
+      ? count!.delegation < D_ENTRY_DELEGATION_ACTIVE_TASK_LIMIT
+      : mainAvailable;
     const newClaim = randomUUID();
-    if (count && count.used < limit) {
+    if (mainAvailable || delegationAvailable) {
       const [next] = await tx<Row[]>`update allrice_d_entry_task_queue set
         state=${queueTransitions.reserve.to}, claim_id=${newClaim}, claim_instance_id=${host.instanceId},
         claim_epoch=${host.leaseEpoch}, claim_generation=${host.generation},
@@ -255,6 +269,7 @@ export function createExecutionMethods(
           select q.id from allrice_d_entry_task_queue q
           where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
             and q.vm_id=${host.vmId} and q.source<>'goal'
+            and case when q.source='delegation' then ${delegationAvailable} else ${mainAvailable} end
             and q.state=${sqlState(tx, queueTransitions.reserve.from[0])} and q.eligible_at<=clock_timestamp()
             and not exists (select 1 from allrice_d_entry_task_queue incoming
               where incoming.vm_id=q.vm_id and incoming.native_session_id=q.native_session_id

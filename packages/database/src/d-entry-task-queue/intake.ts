@@ -2,6 +2,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+  D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
+  dEntryTaskModelSelectionKey,
   DEntryDelegationOriginSchema,
   DEntryPromptReceiptSchema,
   DEntryPromptRequestIdSchema,
@@ -60,6 +62,7 @@ import { stageDEntryTaskWake } from './wakeups.ts';
 const ownerSkipKey = 'ownerSkipRequest';
 const reservedInputKeys = [
   ownerSkipKey,
+  dEntryTaskModelSelectionKey,
   steerAttemptKey,
   steeredIntoKey,
   admittedSteersKey,
@@ -378,80 +381,73 @@ export async function assertDEntryTeamReturnDisclosures(
   signal: AbortSignal,
   allowRedaction = false,
 ) {
+  signal.throwIfAborted();
+  if (!disclosedMemberIds.length) return [];
   const [
     { dEntryTeamReturnContext },
-    { EmployeeInstanceError, getEmployeeInstance },
-    { readDEntryEmployeeSessionOrigin },
-    { assertDEntryA2WriteOpen, DEntryA2WriteFrozenError },
+    { readDEntryDelegationRoots, readDEntryActiveDelegationSessions },
+    { DEntryA2WriteFrozenError },
   ] = await Promise.all([
     import('../d-entry-team-returns.ts'),
-    import('../employees/employee-instances.ts'),
-    import('../d-entry-employee-session.ts'),
+    import('../d-entry-delegation.ts'),
     import('../d-entry-a2-write-revocation.ts'),
   ]);
   const context = dEntryTeamReturnContext(host, delivery);
-  const authorized: string[] = [];
-  const workspaces = new Set<string>();
-  for (const id of disclosedMemberIds) {
-    signal.throwIfAborted();
-    const member = delivery.members.find((candidate) => candidate.id === id);
+  if (!(await readContentPrincipal(context, tx, true))?.writable) return deny();
+  const byId = new Map(delivery.members.map((member) => [member.id, member]));
+  const members = disclosedMemberIds.map((id) => {
+    const member = byId.get(id);
     if (
       !member ||
       !isDeepStrictEqual(member.authorization, delivery.authorization)
     )
       return deny();
-    try {
-      const scope = { ...context, workspaceId: member.workspaceId };
-      if (!workspaces.has(member.workspaceId)) {
-        if (!(await readContentPrincipal(scope, tx, true))?.writable) deny();
-        workspaces.add(member.workspaceId);
-      }
-      signal.throwIfAborted();
-      await getEmployeeInstance(scope, member.employeeInstanceId, tx);
-      signal.throwIfAborted();
-      const origin = await readDEntryEmployeeSessionOrigin(
-        { ...host, nativeSessionId: member.nativeSessionId },
-        tx,
-      );
-      if (
-        !origin ||
-        origin.binding.threadId !== member.threadId ||
-        origin.binding.workspaceId !== member.workspaceId ||
-        origin.binding.employeeInstanceId !== member.employeeInstanceId ||
-        origin.binding.parentNativeSessionId !== null
-      )
-        deny();
-      await assertDEntryA2WriteOpen(tx, origin.binding);
-      signal.throwIfAborted();
-      const [thread] = await tx`select t.id from allrice_chat_sessions t
-      join allrice_employee_instances e on e.id=t.employee_instance_id and e.archived_at is null
-      join allrice_employee_assignments a on a.id=e.assignment_id and a.active
-      where t.id=${member.threadId} and t.organization_id=${host.organizationId}
-        and t.workspace_id=${member.workspaceId} and t.owner_id=${host.personId}
-        and t.employee_instance_id=${member.employeeInstanceId}
-        and t.archived_at is null and t.visibility='private' and t.execution_generation='4.0'
-      for share of t,e,a`;
-      if (!thread) deny();
-      authorized.push(id);
-    } catch (error) {
-      if (
-        !allowRedaction ||
-        error instanceof DEntryA2WriteFrozenError ||
-        !(
-          (error instanceof DataAccessError &&
-            ['authorization_denied', 'not_found'].includes(error.code)) ||
-          (error instanceof EmployeeInstanceError &&
-            error.code === 'instance_archived')
-        )
-      )
-        throw error;
-    }
-  }
+    return member;
+  });
+  const workspaces = [
+    ...new Set(members.map(({ workspaceId }) => workspaceId)),
+  ];
+  await tx`select id from allrice_memberships where organization_id=${host.organizationId}
+    and user_id=${host.personId} and active
+    and (workspace_id is null or workspace_id=any(${workspaces}::uuid[]))
+    order by id for share nowait`;
+  const nativeIds = members.map(({ nativeSessionId }) => nativeSessionId);
+  const roots = await readDEntryDelegationRoots(
+    tx,
+    host,
+    nativeIds,
+    'team',
+    true,
+  );
+  // A revoker that was ahead of the locks may have committed a freeze or
+  // changed a membership. Re-evaluate the exact roots after acquiring them.
+  const { allowedIds, frozenIds } = await readDEntryActiveDelegationSessions(
+    tx,
+    host,
+    nativeIds,
+    signal,
+  );
+  if (frozenIds.length) throw new DEntryA2WriteFrozenError();
+  const allowed = new Set(allowedIds);
+  const authorized = members.flatMap((member) => {
+    const root = roots.get(member.nativeSessionId);
+    return allowed.has(member.nativeSessionId) &&
+      root?.threadId === member.threadId &&
+      root.workspaceId === member.workspaceId &&
+      root.employeeInstanceId === member.employeeInstanceId
+      ? [member.id]
+      : [];
+  });
+  if (!allowRedaction && authorized.length !== members.length) return deny();
+  signal.throwIfAborted();
   return authorized;
 }
 
 export function createIntakeMethods(
-  transaction: QueueTransactions['transaction'],
+  {
+    transaction,
+    readSnapshot,
+  }: Pick<QueueTransactions, 'transaction' | 'readSnapshot'>,
   options: { requireCutover?: boolean },
 ) {
   async function enqueue(
@@ -508,6 +504,11 @@ export function createIntakeMethods(
             = ${accountBrandMediaRoot(tx)}
         for share of s,e`;
       if (!available) return deny();
+      if (teamReturnHost) {
+        const { assertDEntryAccountHostWriter } =
+          await import('../d-entry-account-host.ts');
+        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
+      }
       if (!quotaLocked) {
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${binding.personId}) on conflict (person_id) do nothing`;
@@ -562,13 +563,6 @@ export function createIntakeMethods(
         if (conflict) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       }
 
-      // Member, Session and quota contention precede the Host fence.
-      // Do not wait on a Host writer already holding the usual lock order.
-      if (teamReturnHost) {
-        const { assertDEntryAccountHostWriter } =
-          await import('../d-entry-account-host.ts');
-        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
-      }
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
@@ -595,10 +589,10 @@ export function createIntakeMethods(
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and ${
             source === 'delegation'
-              ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
+              ? tx`((input - 'nativeDispatchScopeId' - ${dEntryTaskModelSelectionKey} - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
                 ((${tx.json(input.input)}::jsonb - 'teamReturnAuthorization') #- '{delegation,callId}')`
               : source === 'prompt'
-                ? tx`input - 'teamReturnDismissed' - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey} = ${tx.json(input.input)}::jsonb`
+                ? tx`input - 'teamReturnDismissed' - ${dEntryTaskModelSelectionKey} - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey} = ${tx.json(input.input)}::jsonb`
                 : tx`input=${tx.json(input.input)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
@@ -623,10 +617,12 @@ export function createIntakeMethods(
         const previous = await lockQuota(tx, id);
         if (previous === limit) return;
         if (previous !== null && previous > limit) {
+          const hasReserve = limit >= D_ENTRY_DELEGATION_RESERVE_THRESHOLD;
           const [alreadyArmed] = await tx<
             { count: number }[]
           >`select count(*)::integer as count
             from allrice_d_entry_task_queue where person_id=${id}
+              and (not ${hasReserve} or source<>'delegation')
               and (state in ${tx(['dispatching', 'running', 'recovering', 'uncertain'])}
                 or (source='goal' and state=${sqlState(tx, queueTransitions.refreshReservation.from[0])}))`;
           const keep = Math.max(0, limit - (alreadyArmed?.count ?? 0));
@@ -634,7 +630,8 @@ export function createIntakeMethods(
             claim_id=null, claim_instance_id=null, claim_epoch=null, claim_generation=null,
             updated_at=clock_timestamp()
             where id in (select id from allrice_d_entry_task_queue where person_id=${id}
-              and source<>'goal' and state=${sqlState(tx, queueTransitions.releaseReservation.from[0])} order by position offset ${keep})`;
+              and source<>'goal' and (not ${hasReserve} or source<>'delegation')
+              and state=${sqlState(tx, queueTransitions.releaseReservation.from[0])} order by position offset ${keep})`;
         }
         await tx`update allrice_d_entry_task_quotas set active_limit=${limit} where person_id=${id}`;
         await stageDEntryTaskWake(tx, { personId: id, kind: 'ready' });
@@ -881,20 +878,24 @@ export function createIntakeMethods(
           await assertDEntryCutoverAdmission(tx, 'account');
         }
         signal.throwIfAborted();
-        const [dismissed] = await tx`update allrice_d_entry_task_queue
-          set input=jsonb_set(input,'{teamReturnDismissed}','true'::jsonb)
+        const { assertDEntryAccountHostWriter } =
+          await import('../d-entry-account-host.ts');
+        await assertDEntryAccountHostWriter(tx, host, false, true);
+        const [dismissed] = await tx`with candidate as (
+          select id from allrice_d_entry_task_queue
           where id=${runId} and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and source='prompt' and state in ('succeeded','failed')
-            and input->>'teamReturnDismissed' is distinct from 'true' returning id`;
+            and input->>'teamReturnDismissed' is distinct from 'true'
+          for update nowait
+        ) update allrice_d_entry_task_queue q
+          set input=jsonb_set(q.input,'{teamReturnDismissed}','true'::jsonb)
+          from candidate where q.id=candidate.id returning q.id`;
         if (dismissed)
           await stageDEntryTaskWake(tx, {
             personId: host.personId,
             kind: 'settled',
             taskId: runId,
           });
-        const { assertDEntryAccountHostWriter } =
-          await import('../d-entry-account-host.ts');
-        await assertDEntryAccountHostWriter(tx, host, false, true);
         signal.throwIfAborted();
       });
     },
@@ -904,18 +905,22 @@ export function createIntakeMethods(
     readPromptAcceptance(
       context: RequestContext,
       address: DEntryEmployeeSessionAddress,
-      id: string,
+      id: string | undefined,
       requestId?: string,
+      signal?: AbortSignal,
     ) {
       if (
+        (!id && !requestId) ||
         !context.sessionId ||
         context.actor.type !== 'user' ||
         address.organizationId !== context.organizationId ||
         address.personId !== context.actor.id
       )
         return deny();
-      const taskId = UuidSchema.parse(id);
-      return transaction(async (tx) => {
+      const taskId = id === undefined ? undefined : UuidSchema.parse(id);
+      const receipt = async (tx: TransactionSql) => {
+        await tx`set local lock_timeout = '500ms'`;
+        await tx`set local statement_timeout = '1500ms'`;
         if (options.requireCutover) {
           const { assertDEntryCutoverAdmission } =
             await import('../d-entry-account-cutover.ts');
@@ -923,37 +928,41 @@ export function createIntakeMethods(
         }
         const [row] = await tx<
           {
+            id: string;
             workspace_id: string;
             state: DEntryTaskQueueState;
             native_accepted: boolean;
             native_prompt_not_accepted: boolean;
           }[]
         >`
-          select q.workspace_id,q.state,${nativePromptAccepted(tx)}
+          select q.id,q.workspace_id,q.state,${nativePromptAccepted(tx)}
             as native_accepted,q.native_prompt_not_accepted from allrice_d_entry_task_queue q
-          where q.id=${taskId} and q.source='prompt' and q.vm_id=${address.vmId}
+          where q.source='prompt' and q.vm_id=${address.vmId}
+            ${taskId === undefined ? tx`` : tx`and q.id=${taskId}`}
             and q.native_session_id=${address.nativeSessionId}
             and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
             ${requestId === undefined ? tx`` : tx`and q.request_id=${requestId}`}`;
+        if (!row) return taskId === undefined ? null : deny();
         if (
-          !row ||
           !(
             await readContentPrincipal(
               { ...context, workspaceId: row.workspace_id },
               tx,
-              true,
+              !signal,
             )
           )?.writable
         )
           return deny();
         return {
+          ...(taskId === undefined && { taskId: row.id }),
           state: row.state,
           nativeAccepted: row.native_accepted,
           ...(row.native_prompt_not_accepted && {
             nativeNotAccepted: true as const,
           }),
         };
-      });
+      };
+      return signal ? readSnapshot(signal, receipt) : transaction(receipt);
     },
 
     /** Recover the original prompt receipt after losing the HTTP response.

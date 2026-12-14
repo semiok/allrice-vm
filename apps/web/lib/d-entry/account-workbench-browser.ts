@@ -4,6 +4,7 @@ import {
   DEntryDelegationTeamSchema,
   dEntryDelegationStatusBatchLimit,
   accountAntCollabViewStateSchema,
+  accountPromptPendingSchema,
   DEntryPageUnarySchema,
   dEntrySavedThreadUnavailable,
   accountAttachmentBinary,
@@ -2618,20 +2619,117 @@ export function createAccountWorkbenchBrowser(
               finishRpcTiming('local-error');
               return Promise.resolve(new Response(null, { status: 409 }));
             }
-            if (requestId && tracked?.requestId === requestId) {
-              const body = init.body;
-              return trackRpc(
-                runMutatingWrite(() =>
-                  firstPrompt.dispatch(root, requestId, envelope.rpcId, () =>
-                    request(
-                      'rpc',
-                      { endpoint: endpoint.data, envelope: body },
-                      init.signal,
-                    ),
-                  ),
-                ),
+            const submittedAccount = accountId;
+            const active = init.signal
+              ? AbortSignal.any([signal, init.signal])
+              : signal;
+            const submittedEnvelope = init.body;
+            const requestRpc = (
+              envelope: string,
+              caller: AbortSignal,
+              promptReceipt?: { taskId?: string },
+            ) =>
+              request(
+                'rpc',
+                {
+                  endpoint: 'session/prompt',
+                  envelope,
+                  ...(promptReceipt && { promptReceipt }),
+                },
+                caller,
               );
+            async function requestPromptReceipt() {
+              if (!prompt.requestId)
+                return runMutatingWrite(() =>
+                  requestRpc(submittedEnvelope, active),
+                );
+              const originalRequestId = prompt.requestId;
+              let taskId: string | undefined;
+              function readPending(reply: Response) {
+                return reply.json().then((value: unknown) => {
+                  const pending = accountPromptPendingSchema.parse(value);
+                  if (
+                    pending.requestId !== originalRequestId ||
+                    (taskId !== undefined && pending.taskId !== taskId)
+                  )
+                    throw Error('Prompt receipt mismatch');
+                  taskId ??= pending.taskId;
+                });
+              }
+              const transient = (reply: Response) =>
+                [502, 503, 504, 524].includes(reply.status);
+              try {
+                const reply = await runMutatingWrite(() =>
+                  requestRpc(submittedEnvelope, active),
+                );
+                if (reply.status === 202) await readPending(reply);
+                else if (!transient(reply)) return reply;
+                else void reply.body?.cancel().catch(() => {});
+              } catch {
+                active.throwIfAborted();
+                // The write may have committed even if its HTTP response was lost.
+              }
+              const receiptEnvelope = JSON.stringify({
+                ...envelope,
+                payload: { args: { request: prompt } },
+              });
+              const discovery = AbortSignal.timeout(18_000);
+              for (;;) {
+                const checking = taskId
+                  ? active
+                  : AbortSignal.any([active, discovery]);
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  await waitForAcknowledgement(
+                    new Promise<void>((resolve) => {
+                      timer = setTimeout(resolve, 1_000);
+                    }),
+                    checking,
+                  );
+                  if (submittedAccount !== accountId)
+                    throw new DOMException(
+                      'Superseded account carrier',
+                      'AbortError',
+                    );
+                  const reply = await requestRpc(receiptEnvelope, checking, {
+                    taskId,
+                  });
+                  if (reply.status === 202) await readPending(reply);
+                  else if (!transient(reply)) return reply;
+                  else void reply.body?.cancel().catch(() => {});
+                } catch (error) {
+                  active.throwIfAborted();
+                  if (!taskId && discovery.aborted) {
+                    return Response.json({
+                      type: 'server-response',
+                      rpcId: envelope.rpcId,
+                      result: {
+                        ok: false,
+                        error: {
+                          code: 'gateway/unavailable',
+                          message:
+                            '暂时无法确认本次提交，请稍后在原会话的任务队列核对运行状态。',
+                          details: { requestId: originalRequestId },
+                        },
+                      },
+                    });
+                  }
+                  if (!(error instanceof TypeError)) throw error;
+                } finally {
+                  clearTimeout(timer);
+                }
+              }
             }
+            return trackRpc(
+              requestId && tracked?.requestId === requestId
+                ? firstPrompt.dispatch(
+                    root,
+                    requestId,
+                    envelope.rpcId,
+                    requestPromptReceipt,
+                  )
+                : requestPromptReceipt(),
+            );
           } catch {
             finishRpcTiming('local-error');
             return Promise.resolve(new Response(null, { status: 403 }));

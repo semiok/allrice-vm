@@ -3,7 +3,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import {
   accountModelSelectionEnabled,
+  assertAccountPreparedModelRoute,
+  type AccountPreparedModelRoute,
   readAccountModelForRoot,
+  readAccountTaskModelSelection,
+  recordAccountTaskModelSelection,
 } from '../account-model-selection.js';
 import { reconcileAdoptedBrandMediaImage } from '../account-brand-media-image-meter.js';
 import {
@@ -17,6 +21,7 @@ import {
 import {
   createDEntryTaskQueue,
   DEntryA2WriteFrozenError,
+  DEntryAccountModelChoiceSchema,
   DEntryAccountHostFenceError,
   assertDEntryA2WriteOpen,
   assertBrandMediaAiTicket,
@@ -27,7 +32,6 @@ import {
   getDatabase,
   recordDEntryA2ModelSync,
   settleDEntryA2ModelSync,
-  readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryLoginDispatchDeadline,
   withRetryableTransaction,
@@ -56,7 +60,6 @@ import {
   accountModelSyncPreparation,
   type AccountModelSyncOperation,
 } from '../account-capabilities/model-wire.js';
-import { accountDiscardTurnPreparation } from '../account-capabilities/turn-context-wire.js';
 import {
   createAccountTaskObserver,
   readAccountDispatchReceipt,
@@ -66,6 +69,7 @@ import {
   joinFailedAccountPrompt,
   withAccountPromptOfferWire,
   withAccountPromptScope,
+  type AuthorizeNativeSend,
 } from '../account-prompt-scope.js';
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import {
@@ -86,8 +90,11 @@ import {
   type DEntryTaskNativeInbox,
 } from '../employee-task-queue.js';
 import type { NativeWebOwner } from '../owner.js';
-import type { AccountHostNative } from './native.js';
-import { delegationStatus, resolveAccountTeamReturn } from './delegation.js';
+import {
+  assertAccountHostJobAttached,
+  type AccountHostNative,
+} from './native.js';
+import { resolveAccountTeamReturn } from './delegation.js';
 import { currentOrigin } from './sessions.js';
 import {
   address,
@@ -162,20 +169,6 @@ export async function modelForRoot(
   tx: EmployeeInboxTransaction,
 ) {
   return readAccountModelForRoot(binding, entry.adapter, tx, true);
-}
-
-/** An open transaction fences revocation, but the login can expire while
- * the Guest prepares the delegation. Read the same login again at the offer. */
-export async function prepareDelegatedInboxPrompt(
-  context: RequestContext,
-  workspaceId: string,
-  tx: EmployeeInboxTransaction,
-  active: AbortSignal,
-  prepare: () => Promise<unknown>,
-) {
-  await prepare();
-  await readCurrentWorkspaceWriteContext(context, workspaceId, tx);
-  active.throwIfAborted();
 }
 
 /** Bound retry inside the inbox fence. The same task can reconcile the
@@ -377,18 +370,8 @@ export function createAccountHostTaskRuntime(
     if (entry.tasks) return entry.tasks;
     const job = entry.job;
     if (!job) throw unavailable();
-    const assertAttached = async (signal: AbortSignal) => {
-      signal.throwIfAborted();
-      entry.stop.signal.throwIfAborted();
-      owner.revoked.throwIfAborted();
-      owner.jobExited.throwIfAborted();
-      if (
-        entries.get(entry.host.personId) !== entry ||
-        entry.owner !== owner ||
-        entry.job !== job
-      )
-        throw unavailable();
-    };
+    const assertAttached = (signal: AbortSignal) =>
+      assertAccountHostJobAttached(entries, entry, owner, job, signal);
     const authority = createEmployeeSessionAuthority(
       guest.sessions,
       entry.host,
@@ -398,7 +381,7 @@ export function createAccountHostTaskRuntime(
     const assertRecoveryHostCurrent = (
       active: AbortSignal,
       tx: EmployeeInboxTransaction,
-    ) => assertExact(entry, active, true, undefined, { transaction: tx });
+    ) => assertExact(entry, active, true, job.jobId, { transaction: tx });
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
     const readCurrentInbox: Parameters<
       typeof readAccountDispatchReceipt
@@ -708,6 +691,7 @@ export function createAccountHostTaskRuntime(
         let offered = false;
         let rejected = false;
         let modelSyncSent = false;
+        let modelSyncConfirmed = false;
         let modelSyncJoined = true;
         let modelSyncRegistration:
           Parameters<typeof settleDEntryA2ModelSync>[3] | undefined;
@@ -791,11 +775,7 @@ export function createAccountHostTaskRuntime(
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
             .create()
-            .parse(
-              source === 'delegation' || task.input.brandMediaAi
-                ? { request: task.input.request }
-                : task.input,
-            );
+            .parse({ request: task.input.request });
           const receipts = [
             ...new Set(
               prompt.request.content
@@ -864,6 +844,10 @@ export function createAccountHostTaskRuntime(
             entry.adapter,
             binding.nativeSessionId,
           );
+          const previousModel = readAccountTaskModelSelection(task);
+          const reuseSyncedModel = Boolean(
+            previousModel?.synced && previousModel.jobId === job.jobId,
+          );
           let modelSync:
             | {
                 operation: AccountModelSyncOperation;
@@ -891,7 +875,7 @@ export function createAccountHostTaskRuntime(
               throw unavailable();
             return { ...prepared, receivedAt };
           }
-          if (entry.modelSyncFence && needsPicker) {
+          if (entry.modelSyncFence && needsPicker && !reuseSyncedModel) {
             // Both preparations identify the adopted Agent. Neither can
             // synchronize the model or send a prompt before the inbox fence.
             modelSyncPreparation = prepareModelSync();
@@ -939,26 +923,118 @@ export function createAccountHostTaskRuntime(
                 modelSync = await modelSyncPreparation;
                 stage = 'prompt-scope';
               }
-              if (modelSync) {
-                const { operation } = modelSync;
-                await withInboxAuthority(async (active, tx) => {
-                  await assertEmployeeInboxClaim(tx, entry.host, task, active);
-                  const sequence = await recordDEntryA2ModelSync(
-                    tx,
-                    entry.host,
-                    job.jobId,
+              let preparedRoute: AccountPreparedModelRoute | null =
+                previousModel?.route ?? null;
+              if (staged && 'authority' in staged) {
+                const { authority: proof, locator, preparation } = staged;
+                if (
+                  !isDeepStrictEqual(proof.carrier, managed) ||
+                  proof.taskId !== task.id ||
+                  proof.loginSessionId !== authority.context.sessionId ||
+                  proof.employeeRevision !== authority.employeeRevision ||
+                  proof.employeeVersionId !== authority.employeeVersionId ||
+                  locator.requestId !== task.requestId ||
+                  locator.scopeId !== scopeId ||
+                  locator.sessionId !== binding.nativeSessionId ||
+                  !isDeepStrictEqual(
+                    preparation.sessionBinding.binding,
                     binding,
-                    operation.id,
-                    active,
-                  );
-                  // Keep proof of the insert before its commit can lose ACK.
-                  modelSyncRegistration = {
-                    sessionId: binding.nativeSessionId,
-                    operationId: operation.id,
-                    sequence,
+                  ) ||
+                  Boolean(proof.route) !== Boolean(preparation.modelRoute)
+                )
+                  throw denied();
+                if (proof.route && preparation.modelRoute) {
+                  const stagedRoute = {
+                    ...proof.route,
+                    selected: DEntryAccountModelChoiceSchema.parse(
+                      preparation.modelRoute,
+                    ),
                   };
-                });
+                  if (
+                    preparedRoute &&
+                    !isDeepStrictEqual(preparedRoute, stagedRoute)
+                  )
+                    throw denied();
+                  preparedRoute = stagedRoute;
+                }
               }
+              const checkDispatch = async (
+                active: AbortSignal,
+                tx: EmployeeInboxTransaction,
+              ) => {
+                await assertEmployeeInboxClaim(tx, entry.host, task, active);
+                if (task.input.brandMediaAi)
+                  await assertBrandMediaAiTicket(
+                    tx,
+                    authority.context,
+                    task.input.brandMediaAi,
+                    active,
+                    binding,
+                    task.id,
+                  );
+                if (modelSync || (staged && 'authority' in staged))
+                  await assertDEntryA2WriteOpen(tx, binding, {
+                    pinRoot: true,
+                    publication: true,
+                    signal: active,
+                  });
+              };
+              const authorizeOffer =
+                (
+                  caller: AbortSignal,
+                  verify: (
+                    active: AbortSignal,
+                    tx: EmployeeInboxTransaction,
+                  ) => Promise<void>,
+                ): AuthorizeNativeSend =>
+                async (write) => {
+                  for (
+                    let pauseMs = 100;
+                    ;
+                    pauseMs = Math.min(400, pauseMs * 2)
+                  ) {
+                    caller.throwIfAborted();
+                    let handedOff = false;
+                    try {
+                      await withInboxAuthority(async (active, tx) => {
+                        await checkDispatch(active, tx);
+                        await verify(active, tx);
+                        const loginDeadline =
+                          await readDEntryLoginDispatchDeadline(
+                            tx,
+                            authority.context,
+                          );
+                        active.throwIfAborted();
+                        caller.throwIfAborted();
+                        if (performance.now() >= loginDeadline) throw denied();
+                        // No remote preparation or ACK runs in this transaction.
+                        // Holding current authority ends at the synchronous write.
+                        handedOff = true;
+                        write();
+                      }, 'exact-job');
+                      return;
+                    } catch (error) {
+                      if (handedOff || !retryAccountPromptPreparation(error))
+                        throw error;
+                      await delay(pauseMs, undefined, { signal: caller });
+                    }
+                  }
+                };
+              const checkRoute = async (tx: EmployeeInboxTransaction) => {
+                if (!needsPicker) return null;
+                if (preparedRoute) {
+                  await assertAccountPreparedModelRoute(
+                    binding,
+                    entry.adapter,
+                    tx,
+                    preparedRoute,
+                  );
+                  return preparedRoute;
+                }
+                const route = await modelForRoot(entry, binding, tx);
+                if (!route) throw denied();
+                return route;
+              };
               const readPinnedInbox: Parameters<
                 typeof readAccountDispatchReceipt
               >[0] = async (root, wanted, active) =>
@@ -1006,252 +1082,240 @@ export function createAccountHostTaskRuntime(
                     }
                   : prompt,
               } as const;
-              stage = 'inbox-authority';
-              let joinedScope = false;
-              let nativeAcknowledged = false;
-              const acknowledge = () => {
-                nativeAcknowledged = true;
-                markInboxAccepted();
-              };
-              const writerDeadline =
-                performance.now() + nativePromptPreparationMs;
-              const offer = withInboxAuthority(async (active, tx) => {
-                await assertEmployeeInboxClaim(tx, entry.host, task, active);
-                if (task.input.brandMediaAi)
-                  await assertBrandMediaAiTicket(
+              if (needsPicker && !modelSync && !reuseSyncedModel)
+                throw denied();
+              if (reuseSyncedModel) {
+                await withInboxAuthority(async (current, tx) => {
+                  await checkDispatch(current, tx);
+                  const route = await checkRoute(tx);
+                  if (!route) throw denied();
+                  await recordAccountTaskModelSelection(
                     tx,
-                    authority.context,
-                    task.input.brandMediaAi,
-                    active,
-                    binding,
-                    task.id,
+                    task,
+                    job.jobId,
+                    route,
+                    true,
                   );
-                if (report) {
-                  stage = 'team-return-authority';
-                  await report.assertBeforeOffer(tx, active);
-                }
-                if (modelSync || (staged && 'authority' in staged))
-                  await assertDEntryA2WriteOpen(tx, binding, {
-                    pinRoot: true,
-                    publication: true,
-                    signal: active,
-                  });
+                  preparedRoute = route;
+                }, 'exact-job');
+              }
+              if (modelSync) {
                 stage = 'model-route';
-                const route = await modelForRoot(entry, binding, tx);
-                const selected = route?.selected;
-                if (needsPicker && (!selected || !modelSync)) throw denied();
-                if (staged && 'authority' in staged) {
-                  const { authority: proof, locator, preparation } = staged;
-                  if (
-                    !isDeepStrictEqual(proof.carrier, managed) ||
-                    proof.taskId !== task.id ||
-                    proof.loginSessionId !== authority.context.sessionId ||
-                    proof.employeeRevision !== authority.employeeRevision ||
-                    proof.employeeVersionId !== authority.employeeVersionId ||
-                    locator.requestId !== task.requestId ||
-                    locator.scopeId !== scopeId ||
-                    locator.sessionId !== binding.nativeSessionId ||
-                    !isDeepStrictEqual(
-                      preparation.sessionBinding.binding,
+                const { route, loginDeadline } = await withInboxAuthority(
+                  async (active, tx) => {
+                    await checkDispatch(active, tx);
+                    const route = await checkRoute(tx);
+                    if (!route) throw denied();
+                    await recordAccountTaskModelSelection(
+                      tx,
+                      task,
+                      job.jobId,
+                      route,
+                      false,
+                    );
+                    const loginDeadline = await readDEntryLoginDispatchDeadline(
+                      tx,
+                      authority.context,
+                    );
+                    const sequence = await recordDEntryA2ModelSync(
+                      tx,
+                      entry.host,
+                      job.jobId,
                       binding,
-                    ) ||
-                    !isDeepStrictEqual(
-                      preparation.modelRoute,
-                      selected ?? null,
-                    ) ||
-                    !isDeepStrictEqual(
-                      proof.route,
-                      route && {
-                        connectionId: route.connectionId,
-                        pickerRevision: route.pickerRevision,
-                      },
-                    )
-                  ) {
-                    await call(
-                      entry,
-                      accountDiscardTurnPreparation,
-                      locator,
+                      modelSync!.operation.id,
                       active,
+                    );
+                    // Keep the identity even if the registration's commit ACK is lost.
+                    modelSyncRegistration = {
+                      sessionId: binding.nativeSessionId,
+                      operationId: modelSync!.operation.id,
+                      sequence,
+                    };
+                    return { route, loginDeadline };
+                  },
+                  'exact-job',
+                );
+                preparedRoute = route;
+                const selected = route.selected;
+                const hostDeadline = Math.min(
+                  loginDeadline,
+                  performance.now() + nativePromptPreparationMs,
+                );
+                stage = 'sync-model';
+                const { operation, guestMonoMs, receivedAt } = modelSync;
+                // The Guest sends its anchor before this Worker receives it.
+                // Subtracting from receipt time can only shorten the grant.
+                const deadline =
+                  guestMonoMs + Math.floor(hostDeadline - receivedAt);
+                const target = {
+                  id: binding.nativeSessionId,
+                  binding,
+                  operation,
+                  deadline,
+                };
+                modelSyncJoined = false;
+                const result = await joinAccountModelSync(
+                  operation,
+                  (beforeSend) =>
+                    call(
+                      entry,
+                      'sync-model-v5',
+                      {
+                        ...target,
+                        selected,
+                        skipMatching: !needsLiveModel,
+                        ...(receipts.length && { receipts }),
+                      },
+                      preparing,
                       owner,
                       assertAttached,
+                      () => {
+                        preparing.throwIfAborted();
+                        if (performance.now() >= hostDeadline)
+                          throw unavailable();
+                        modelSyncSent = true;
+                        beforeSend();
+                      },
+                      authorizeOffer(preparing, async (_active, tx) => {
+                        await assertAccountPreparedModelRoute(
+                          binding,
+                          entry.adapter,
+                          tx,
+                          route,
+                        );
+                      }),
+                    ),
+                  async () => {
+                    const exit = await job.cancelAndWait(
+                      AbortSignal.timeout(input.configuration.cleanupTimeoutMs),
                     );
-                    throw unavailable();
-                  }
-                }
-                active.throwIfAborted();
-                // The model policy and selection stay under this same writer
-                // fence. Text admission uses the authorized model again at
-                // A5. Attachments can inspect the live model during admission
-                // and continue to receive a synchronized selection.
-                if (receipts.length && !(await confirmAttachments(active)))
-                  throw denied();
-                if (selected && modelSync) {
-                  stage = 'sync-model';
-                  if (receipts.length)
-                    await readCurrentWorkspaceWriteContext(
-                      authority.context,
-                      binding.workspaceId,
-                      tx,
-                    );
-                  active.throwIfAborted();
-                  const loginDeadline = authority.context.sessionId
-                    ? await readDEntryLoginDispatchDeadline(
-                        tx,
-                        authority.context,
-                      )
-                    : writerDeadline;
-                  const hostDeadline = Math.min(loginDeadline, writerDeadline);
-                  if (performance.now() >= hostDeadline) throw unavailable();
-                  const { operation, guestMonoMs, receivedAt } = modelSync;
-                  // The Guest sends its anchor before this Worker receives it.
-                  // Subtracting from receipt time can only shorten the grant.
-                  const deadline =
-                    guestMonoMs + Math.floor(hostDeadline - receivedAt);
-                  const target = {
-                    id: binding.nativeSessionId,
-                    binding,
-                    operation,
+                    if (
+                      !Number.isInteger(exit?.exitCode) ||
+                      typeof exit?.timedOut !== 'boolean'
+                    )
+                      throw unavailable();
+                  },
+                  {
+                    sessionId: target.id,
                     deadline,
-                  };
-                  modelSyncJoined = false;
-                  const result = await joinAccountModelSync(
-                    operation,
-                    (beforeSend) =>
+                    readJoin: () =>
                       call(
                         entry,
-                        'sync-model-v5',
-                        {
-                          ...target,
-                          selected,
-                          skipMatching: !needsLiveModel,
-                          ...(receipts.length && { receipts }),
-                        },
-                        active,
-                        owner,
-                        assertAttached,
-                        () => {
-                          preparing.throwIfAborted();
-                          if (performance.now() >= hostDeadline)
-                            throw unavailable();
-                          modelSyncSent = true;
-                          beforeSend();
-                        },
-                      ),
-                    async () => {
-                      const exit = await job.cancelAndWait(
+                        'join-model-sync-v5',
+                        target,
                         AbortSignal.timeout(
                           input.configuration.cleanupTimeoutMs,
                         ),
-                      );
-                      if (
-                        !Number.isInteger(exit?.exitCode) ||
-                        typeof exit?.timedOut !== 'boolean'
-                      )
-                        throw unavailable();
-                    },
-                    {
-                      sessionId: target.id,
-                      deadline,
-                      readJoin: () =>
-                        call(
-                          entry,
-                          'join-model-sync-v5',
-                          target,
-                          AbortSignal.timeout(
-                            input.configuration.cleanupTimeoutMs,
-                          ),
-                          owner,
-                          assertAttached,
-                        ),
-                    },
-                  );
-                  modelSyncJoined = result.joined;
-                  // A positive no-write receipt releases this unoffered task
-                  // for a fresh A4 attempt if its admission cannot continue.
-                  if (
-                    result.outcome === 'deferred' ||
-                    result.outcome === 'not-started' ||
-                    result.outcome === 'unchanged'
-                  )
-                    modelSyncSent = false;
-                  if (!result.joined) {
-                    const failure = new PersonVmError('CLEANUP_INCOMPLETE', {
-                      cause: result.joinError,
-                    });
-                    entry.failure = failure;
-                    entry.stop.abort(failure);
-                    reportInboxFailure('sync-model-join', failure, active);
-                  }
-                  if (!result.ok) throw result.error;
-                }
-                // A native turn can start as soon as its inbox offer lands.
-                // Retire the joined sync before that turn can register a tool write.
-                if (modelSync && !(await settleModelSync(active)))
-                  throw unavailable();
-                stage = 'inbox-authority';
-                if (
-                  selected &&
-                  receipts.length &&
-                  !(await confirmAttachments(active))
-                )
-                  throw denied();
-                await readCurrentWorkspaceWriteContext(
-                  authority.context,
-                  binding.workspaceId,
-                  tx,
-                );
-                active.throwIfAborted();
-                if (
-                  source === 'delegation' &&
-                  binding.parentNativeSessionId === null
-                ) {
-                  // A4 delegation is a native user prompt too. Mark this exact
-                  // offer before the Guest can use a pre-delegation lease.
-                  stage = 'delegated-tool-prompt';
-                  await prepareDelegatedInboxPrompt(
-                    authority.context,
-                    binding.workspaceId,
-                    tx,
-                    active,
-                    () =>
-                      call(
-                        entry,
-                        'prepare-delegated-tool-prompt',
-                        {
-                          binding: {
-                            nativeSessionId: binding.nativeSessionId,
-                            parentNativeSessionId: null,
-                            cwd: binding.cwd,
-                            preset: binding.preset,
-                          },
-                          scopeId,
-                          requestId: task.requestId,
-                          ...(report && { teamReturn: report.history }),
-                        },
-                        active,
                         owner,
                         assertAttached,
                       ),
-                  );
+                  },
+                );
+                modelSyncJoined = result.joined;
+                // A positive no-write receipt releases this unoffered task
+                // for a fresh A4 attempt if its admission cannot continue.
+                if (
+                  result.outcome === 'deferred' ||
+                  result.outcome === 'not-started' ||
+                  result.outcome === 'unchanged'
+                )
+                  modelSyncSent = false;
+                if (!result.joined) {
+                  const failure = new PersonVmError('CLEANUP_INCOMPLETE', {
+                    cause: result.joinError,
+                  });
+                  entry.failure = failure;
+                  entry.stop.abort(failure);
+                  reportInboxFailure('sync-model-join', failure, preparing);
                 }
+                if (
+                  result.joined &&
+                  (result.outcome === 'written' ||
+                    result.outcome === 'unchanged')
+                ) {
+                  // This CAS records a completed local setup, tied to this job
+                  // and attempt. A later retry still has to authorize the pin.
+                  await recordAccountTaskModelSelection(
+                    getDatabase(),
+                    task,
+                    job.jobId,
+                    route,
+                    true,
+                  );
+                  modelSyncConfirmed = true;
+                }
+                if (!(await settleModelSync(preparing))) throw unavailable();
+                if (!result.ok && !modelSyncConfirmed) throw result.error;
+              }
+              stage = 'attachment-receipts';
+              if (!(await confirmAttachments(preparing))) throw denied();
+              if (source === 'delegation') {
+                // This tags the exact, still unoffered occurrence in the Guest.
+                // The fresh SQL gate below authorizes the actual inbox write.
+                stage = 'delegated-tool-prompt';
+                await call(
+                  entry,
+                  'prepare-delegated-tool-prompt',
+                  {
+                    binding: {
+                      nativeSessionId: binding.nativeSessionId,
+                      parentNativeSessionId: null,
+                      cwd: binding.cwd,
+                      preset: binding.preset,
+                    },
+                    scopeId,
+                    requestId: task.requestId,
+                    ...(report && { teamReturn: report.history }),
+                  },
+                  preparing,
+                  owner,
+                  assertAttached,
+                );
+              }
+              let joinedScope = false;
+              const offer = (async () => {
                 stage = 'inbox-offer';
+                const active = AbortSignal.any([
+                  signal,
+                  owner.revoked,
+                  owner.jobExited,
+                  AbortSignal.timeout(nativePromptPreparationMs),
+                ]);
                 await assertAttached(active);
-                if (managed) {
-                  preparing.throwIfAborted();
-                  const deadline = await readDEntryLoginDispatchDeadline(
-                    tx,
-                    authority.context,
-                  );
-                  if (performance.now() >= deadline) throw denied();
-                }
                 const offering = beginInboxOffer(active);
-                offered = true;
-                const wire: { error?: Error } = {};
+                let rejectedBeforeSend: { error: unknown } | undefined;
+                const authorize = authorizeOffer(
+                  offering,
+                  async (current, tx) => {
+                    await report?.assertBeforeOffer(tx, current);
+                    if (preparedRoute)
+                      await assertAccountPreparedModelRoute(
+                        binding,
+                        entry.adapter,
+                        tx,
+                        preparedRoute,
+                      );
+                  },
+                );
+                const wire = {
+                  error: undefined as Error | undefined,
+                  authorize: (send: () => void) =>
+                    authorize(() => {
+                      offered = true;
+                      send();
+                    }).catch((error: unknown) => {
+                      if (!offered) rejectedBeforeSend = { error };
+                      throw error;
+                    }),
+                };
                 try {
                   await withAccountPromptOfferWire(wire, () =>
                     scope.invoke(invocation, offering),
                   );
+                  if (!offered) throw unavailable();
                 } catch (error) {
+                  if (!offered)
+                    throw rejectedBeforeSend?.error ?? wire.error ?? error;
                   rejected =
                     !!error &&
                     typeof error === 'object' &&
@@ -1273,11 +1337,11 @@ export function createAccountHostTaskRuntime(
                       recoverySignal(),
                     );
                     if (receipt) {
-                      acknowledge();
+                      markInboxAccepted();
                       return receipt;
                     }
                   }
-                  // Keep the write fence until scope join or exact job exit.
+                  // Keep the A4 attempt occupied until scope join or exact job exit.
                   joinedScope = await joinFailedAccountPrompt({
                     closeScope: () => scope.close(),
                     async joinJob(signal) {
@@ -1300,21 +1364,11 @@ export function createAccountHostTaskRuntime(
                   });
                   throw error;
                 }
-                acknowledge();
-              }, 'exact-job');
+                markInboxAccepted();
+              })();
               const reconciled = await offer.catch(async (error: unknown) => {
-                if (
-                  (!joinedScope && !nativeAcknowledged) ||
-                  source !== 'prompt' ||
-                  signal.aborted
-                )
+                if (!joinedScope || source !== 'prompt' || signal.aborted)
                   throw error;
-                if (nativeAcknowledged)
-                  reportInboxFailure(
-                    'inbox-authority-settlement',
-                    error,
-                    signal,
-                  );
                 const checking = recoverySignal();
                 const receipt = await reconcileReceipt(
                   readCurrentInbox,
@@ -1400,7 +1454,7 @@ export function createAccountHostTaskRuntime(
           // ticket eligible for the next Host. A lost ACK took the branch above.
           const retryable =
             !offered &&
-            !modelSyncSent &&
+            (!modelSyncSent || modelSyncConfirmed) &&
             (timedOut ||
               retryAccountPromptPreparation(error, signal) ||
               (task.input.teamReturnToLead === true &&
@@ -1471,7 +1525,8 @@ export function createAccountHostTaskRuntime(
           acceptance: { receiptId: messageId, ...proof },
         };
       },
-      async resume(task, checkpointId, signal, markOffered, tx) {
+      authorizeResumeAtSend: true,
+      async resume(task, checkpointId, signal, markOffered, tx, authorizeSend) {
         const source = task.checkpoint?.source;
         if (
           !task.attempt ||
@@ -1509,6 +1564,7 @@ export function createAccountHostTaskRuntime(
                 ? (active) => assertRecoveryHostCurrent(active, tx)
                 : undefined,
               markOffered,
+              authorizeSend,
             ),
           );
         if (
@@ -1896,14 +1952,23 @@ export function createAccountHostTaskRuntime(
           entry.host,
           delivery,
           signal,
-          (context, id) =>
-            delegationStatus(native, entry, owner, context, id, signal, true),
+          (request, active) =>
+            call(
+              entry,
+              'read-delegation-results',
+              request,
+              active,
+              owner,
+              assertAttached,
+            ),
           (active) =>
             readStoredTeamPreference(entry, owner)(
               delivery.nativeSessionId,
               delivery.authorization.grantEpoch,
               active,
             ),
+          (active, transaction) =>
+            assertExact(entry, active, true, job.jobId, { transaction }),
         ),
       async observeGoalWork(signal) {
         try {

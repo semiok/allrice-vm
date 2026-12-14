@@ -174,7 +174,11 @@ export type AccountHostCapabilityHandler = (
 
 export function createAccountHostReverseService(
   entries: ReadonlyMap<string, Entry>,
-  { assertExact }: Pick<AccountHostNative, 'assertExact'>,
+  {
+    assertExact,
+    withDedicatedRead,
+  }: Pick<AccountHostNative, 'assertExact'> &
+    Partial<Pick<AccountHostNative, 'withDedicatedRead'>>,
   dispatchCapability: AccountHostCapabilityHandler,
 ): ProductionAccountControlService {
   return {
@@ -357,20 +361,14 @@ export function createAccountHostReverseService(
             ? PostgresPersonVmStore.withDedicatedReads(authorize)
             : authorize());
         };
-        let batchSessions:
-          { allowedIds: string[]; frozenIds: string[] } | undefined;
+        const assertAttached = async (active: AbortSignal) => {
+          active.throwIfAborted();
+          signal.throwIfAborted();
+          entry.stop.signal.throwIfAborted();
+          if (entries.get(entry.host.personId) !== entry || entry.job !== job)
+            throw denied();
+        };
         const verify = async (active: AbortSignal, delivering?: true) => {
-          if (batchSessionRead && batchSessions !== undefined) {
-            // The single REPEATABLE READ short-read transaction in resolve()
-            // already verified the exact Host + job and projected batchSessions
-            // in the same snapshot; recheck in-memory liveness only.
-            active.throwIfAborted();
-            signal.throwIfAborted();
-            entry.stop.signal.throwIfAborted();
-            if (entries.get(entry.host.personId) !== entry || entry.job !== job)
-              throw denied();
-            return;
-          }
           if (waitsForReadAuthority) {
             using readingLink = grantBudget
               ? createLinkedAbortSignal([active, grantBudget.signal])
@@ -414,7 +412,7 @@ export function createAccountHostReverseService(
             throw denied();
         };
         try {
-          if (!sessionRead && !watchesToolGrants) await verify(signal);
+          if (!waitsForReadAuthority && !shortProjection) await verify(signal);
         } catch (error) {
           if (brandRead) logBrandMediaReadFailure('resolve-authority', error);
           if (brandAi) logBrandMediaAiFailure('resolve-authority', error);
@@ -429,15 +427,9 @@ export function createAccountHostReverseService(
                 ? ''
                 : body.args.id;
         const { personId, organizationId } = entry.host;
-        const lookupOrigin = (checking: AbortSignal) =>
-          currentOrigin(
-            entry,
-            id,
-            checking,
-            grantBudget && { businessPool: true },
-          );
         let lookupStage: 'exact-host' | 'root-origin' | 'projection' =
           'root-origin';
+        let batchSessions: AccountHostReverseCall['batchSessions'];
         const lookup = async () => {
           if (waitsForReadAuthority) {
             const reading = grantBudget?.signal ?? signal;
@@ -453,37 +445,38 @@ export function createAccountHostReverseService(
                     }),
                 );
               }
-              if (sessionRead || watchesToolGrants) {
-                const read = () =>
-                  withDatabaseShortRead(
-                    checking,
-                    async (transaction, active) => {
-                      lookupStage = 'exact-host';
-                      await assertExact(entry, active, true, job.jobId, {
-                        transaction,
-                      });
-                      if (batchSessionRead) {
-                        lookupStage = 'projection';
-                        batchSessions =
-                          await readCurrentAccountGuestDelegationSessions(
-                            entry.host,
-                            body.args.ids,
-                            active,
-                            transaction,
-                          );
-                        return null;
-                      }
-                      lookupStage = 'root-origin';
-                      return currentOrigin(entry, id, active, { transaction });
-                    },
-                    getDatabase(),
-                    { repeatableRead: true },
-                  );
-                return watchesToolGrants
-                  ? readAccountToolLease(entry, id, checking, read)
-                  : read();
-              }
-              return lookupOrigin(checking);
+              const project: Parameters<
+                typeof withDatabaseShortRead<
+                  Awaited<ReturnType<typeof currentOrigin>>
+                >
+              >[1] = async (transaction, active) => {
+                lookupStage = 'exact-host';
+                await assertExact(entry, active, true, job.jobId, {
+                  transaction,
+                });
+                if (batchSessionRead) {
+                  lookupStage = 'projection';
+                  batchSessions =
+                    await readCurrentAccountGuestDelegationSessions(
+                      entry.host,
+                      body.args.ids,
+                      active,
+                      transaction,
+                    );
+                  return null;
+                }
+                lookupStage = 'root-origin';
+                return currentOrigin(entry, id, active, { transaction });
+              };
+              const read = () =>
+                PostgresPersonVmStore.usesDedicatedReads() && withDedicatedRead
+                  ? withDedicatedRead(checking, (tx) => project(tx, checking))
+                  : withDatabaseShortRead(checking, project, getDatabase(), {
+                      repeatableRead: true,
+                    });
+              return watchesToolGrants
+                ? readAccountToolLease(entry, id, checking, read)
+                : read();
             });
             return grantBudget
               ? waitForDEntryAccountRead(found, reading)
@@ -496,7 +489,12 @@ export function createAccountHostReverseService(
             ]);
             const checking = checkingLink.signal;
             return await awaitAccountVmShortRead(checking, () =>
-              lookupOrigin(checking),
+              withDatabaseShortRead(checking, async (transaction, active) => {
+                await assertExact(entry, active, true, job.jobId, {
+                  transaction,
+                });
+                return currentOrigin(entry, id, active, { transaction });
+              }),
             );
           }
           return currentOrigin(entry, id);
@@ -524,20 +522,9 @@ export function createAccountHostReverseService(
           memberships: [],
           authenticatedAt: new Date().toISOString(),
         };
-        let admissionProof: Promise<void> | undefined;
-        const assertAdmission = async (active: AbortSignal) => {
-          active.throwIfAborted();
-          signal.throwIfAborted();
-          // The VM and egress gates use this same HTTP request's Host proof.
-          // The capability still checks the live Host before starting SQL and
-          // independently again before delivering the read.
-          await (admissionProof ??= verify(active));
-          active.throwIfAborted();
-          signal.throwIfAborted();
-          entry.stop.signal.throwIfAborted();
-          if (entries.get(personId) !== entry || entry.job !== job)
-            throw denied();
-        };
+        // For reads, lookup has checked this request's exact VM, Host, job
+        // and (where requested) root in one snapshot. Egress consumes that
+        // proof; the capability's publication acquires current authority.
         transferred = true;
         return {
           context,
@@ -547,7 +534,8 @@ export function createAccountHostReverseService(
               grantBudget.dispose();
             },
           }),
-          assertCurrent: turnRead ? assertAdmission : verify,
+          assertCurrent:
+            waitsForReadAuthority || shortProjection ? assertAttached : verify,
           ...((brandRead || brandAi || waitsForReadAuthority) && {
             onAuthorizationFailure(
               error: unknown,
@@ -572,7 +560,7 @@ export function createAccountHostReverseService(
                 job,
                 body,
                 origin,
-                ...(batchSessions && { batchSessions }),
+                batchSessions,
                 context,
                 id,
                 personId,

@@ -295,9 +295,9 @@ registerHooks({
     if (url !== expected && url !== guestLaunch) return result;
     const source = Buffer.from(result.source).toString('utf8');
     if (url === expected) {
-      // The direct ACK is at the end of the successful native offer.
-      // Receipt reconciliation can also call acknowledge().
-      const anchor = "acknowledge();\n                        }, 'exact-job');";
+      // Measure the direct native ACK after the guarded offer finishes.
+      // Reconciled receipts take separate branches before this boundary.
+      const anchor = 'markInboxAccepted();\n                        })();';
       const witness =
         "globalThis[Symbol.for('allrice.bench-42.inbox-ack')](task.requestId);\n";
       return {

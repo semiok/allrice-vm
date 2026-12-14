@@ -768,6 +768,30 @@ export async function setupNativeWebFixture(
                        })) }),
                    } });
                  }
+                 if (body.command === 'read-delegation-results') {
+                   const items = body.args.items;
+                   const lookup = await fetch(new URL('/v1/account-control', config.reverseOrigin), {
+                     method: 'POST', signal,
+                     headers: {
+                       authorization: 'Bearer ' + config.egressCapability,
+                       'x-allrice-account-control': config.secret,
+                       'content-type': 'application/json',
+                     },
+                     body: JSON.stringify({
+                       generation: config.host.generation, command: 'read-sessions',
+                       args: { ids: [...new Set(items.map(({ id }) => id))] },
+                     }),
+                   });
+                   if (!lookup.ok) throw Error('Fixture batch authority refused');
+                   const { allowedIds, frozenIds } = await lookup.json();
+                   const results = await Promise.all(items.map(async (item) => {
+                     if (frozenIds.includes(item.id)) return { ok: false, error: 'unavailable' };
+                     if (!allowedIds.includes(item.id)) return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
+                     const journal = await ctx.sessionController.inspect(item.id, signal);
+                     return { ok: true, result: nativeDelegationResult(journal, item.messageId, item.requestId, item.forTeamReturn === true) };
+                   }));
+                   return Response.json({ value: { results } });
+                 }
                  if (body.command === 'read-delegation-result')
                    return Response.json({
                      value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),

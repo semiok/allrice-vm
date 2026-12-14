@@ -426,13 +426,15 @@ export async function readDEntryDelegationRoots(
   host: DEntryAccountHostKey,
   nativeIds: string[],
   mode: 'status' | 'team',
+  lock = false,
 ) {
   const rows = await tx<(ParticipantRow & { nativeWorkspaceId: string })[]>`
     select ${participantColumns(tx)},n.native_workspace_id as "nativeWorkspaceId"
     from allrice_d_entry_employee_sessions n ${participantJoins(tx)}
     where ${currentParticipant(tx, host)}
       and n.native_session_id=any(${nativeIds}::text[])
-      ${mode === 'status' ? tx`and ${delegationA2Open(tx)}` : tx``}`;
+      ${mode === 'status' ? tx`and ${delegationA2Open(tx)}` : tx``}
+    ${lock ? tx`order by n.thread_id for share of n,s,i,a,e,w` : tx``}`;
   return new Map(
     rows.map((row) => [row.nativeSessionId, participantView(row)]),
   );

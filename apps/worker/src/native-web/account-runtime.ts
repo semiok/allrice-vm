@@ -364,6 +364,7 @@ export function createStageAAccountRuntime(input: {
   ) => Promise<(DEntryAccountHostStop & { kind: 'vm-stopped' }) | null>;
   /** A4/A5 supply the joined native and business admission facts. */
   recover?: DEntryAccountHostProcessPort['recover'];
+  recoverPromptAcceptance?: DEntryAccountHostProcessPort['recoverPromptAcceptance'];
   restoreEgress?(binding: PersonVmBinding, signal: AbortSignal): Promise<void>;
   stopUnlaunchedFirstHost?(binding: PersonVmBinding): Promise<void>;
   withIdleFence?: DEntryAccountHostProcessPort['withIdleFence'];
@@ -1031,6 +1032,7 @@ export function createStageAAccountRuntime(input: {
     },
 
     recover: input.recover ?? (async () => null),
+    recoverPromptAcceptance: input.recoverPromptAcceptance,
     withIdleFence:
       input.withIdleFence ?? ((_host, _signal, operation) => operation(null)),
   };

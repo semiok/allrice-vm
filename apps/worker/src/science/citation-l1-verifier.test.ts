@@ -12,7 +12,10 @@ import {
   normalizeDoi,
   type ScienceCitationMetricEvent,
 } from './citation-l1-verifier.js';
-import type { OwnedHttpsJsonFetcher } from './owned-https-json.js';
+import {
+  fetchOwnedScienceJson,
+  type OwnedHttpsJsonFetcher,
+} from './owned-https-json.js';
 
 const tempDirs: string[] = [];
 
@@ -558,6 +561,78 @@ describe('citation-l1-verifier', () => {
     expect(serialized).not.toContain(s2Secret);
     expect(serialized).not.toContain(oaSecret);
   });
+
+  it('serializes concurrent verifiers and another Graph endpoint below one request per second', async () => {
+    vi.stubEnv('ALLRICE_S2_MIN_INTERVAL_MS', '');
+    const starts: number[] = [];
+    const signal = new AbortController().signal;
+    const fetcher: OwnedHttpsJsonFetcher = async (url) => {
+      if (url.origin === SEMANTIC_SCHOLAR_ORIGIN) {
+        const now = performance.now();
+        const last = starts.at(-1);
+        starts.push(now);
+        if (last !== undefined && now - last <= 1_000)
+          return { kind: 'rate_limited', status: 429 };
+      }
+      return {
+        kind: 'ok',
+        status: 200,
+        byteLength: 80,
+        data: {
+          title: 'Elastic Constants',
+          message: { title: ['Elastic Constants'] },
+        },
+      };
+    };
+    const newVerifier = () =>
+      createCitationL1Verifier({
+        semanticScholarApiKey: 's2-test',
+        retractionWatchReader: createInMemoryRetractionWatchReader([]),
+        fetcher,
+      });
+    const [first, second, search] = await Promise.all([
+      newVerifier().verifyBatch([{ doi: '10.1000/first' }], signal),
+      newVerifier().verifyBatch([{ doi: '10.1000/second' }], signal),
+      fetchOwnedScienceJson(
+        new URL(
+          '/graph/v1/paper/search?query=elastic',
+          SEMANTIC_SCHOLAR_ORIGIN,
+        ),
+        {
+          allowedOrigins: [SEMANTIC_SCHOLAR_ORIGIN],
+          signal,
+          fetcher,
+        },
+      ),
+    ]);
+    expect(starts).toHaveLength(3);
+    for (let i = 1; i < starts.length; i++)
+      expect(starts[i]! - starts[i - 1]!).toBeGreaterThanOrEqual(1_150);
+    for (const result of [first, second]) {
+      expect(result.upstream429Count).toBe(0);
+      expect(result.summary.entries[0]?.sources.semanticScholar).toBe('found');
+    }
+    expect(search.kind).toBe('ok');
+  }, 10_000);
+
+  it.each(['1000', '1149', '10001', 'NaN', '1300.5'])(
+    'rejects unsafe Semantic Scholar intervals (%s) before transport',
+    async (value) => {
+      vi.stubEnv('ALLRICE_S2_MIN_INTERVAL_MS', value);
+      const fetcher = vi.fn();
+      await expect(
+        fetchOwnedScienceJson(
+          new URL('/graph/v1/paper/search', SEMANTIC_SCHOLAR_ORIGIN),
+          {
+            allowedOrigins: [SEMANTIC_SCHOLAR_ORIGIN],
+            signal: new AbortController().signal,
+            fetcher,
+          },
+        ),
+      ).rejects.toThrow('ALLRICE_S2_MIN_INTERVAL_MS');
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
 
   it('handles SICI parentheses, %2F URL encoding, JATS/LaTeX titles, CJK surname order, preprint year deltas, >200 batch limit, and SQLite Correction-before-Retraction', async () => {
     // 1. DOI normalization edge cases

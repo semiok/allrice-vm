@@ -13,6 +13,7 @@ import {
   nativeWebTransport,
 } from './transport.js';
 import { nativeSetupError } from './startup-diagnostic.js';
+import { withAccountPromptOfferWire } from './account-prompt-scope.js';
 
 const cleanup: (() => Promise<void>)[] = [];
 function latch<T = void>() {
@@ -66,6 +67,58 @@ afterEach(async () => {
   vi.restoreAllMocks();
   const failed = results.find((result) => result.status === 'rejected');
   if (failed?.status === 'rejected') throw failed.reason;
+});
+
+it('can refuse a scoped prompt at the local send boundary before the Guest sees it', async () => {
+  const arrived = vi.fn();
+  const server = createServer((_request, response) => {
+    arrived();
+    response.end('ack');
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const transport = nativeWebTransport(
+    origin,
+    new AbortController().signal,
+    () => {},
+  );
+  cleanup.push(async () => {
+    await transport.close();
+    server.closeAllConnections();
+    await new Promise<void>((done) => server.close(() => done()));
+  });
+  const entered = latch();
+  const release = latch();
+  const rejection = Error('fixture login revoked');
+  const endpoint = origin + '/api/allricePrincipal/invokeScoped';
+  const send = () => transport.fetch(endpoint, { method: 'POST', body: '{}' });
+  const refused = withAccountPromptOfferWire(
+    {
+      async authorize() {
+        entered.resolve();
+        await release.promise;
+        throw rejection;
+      },
+    },
+    send,
+  );
+  const verified = expect(refused).rejects.toBe(rejection);
+  await entered.promise;
+  expect(arrived).not.toHaveBeenCalled();
+  release.resolve();
+  await verified;
+  expect(arrived).not.toHaveBeenCalled();
+  const reply = await withAccountPromptOfferWire(
+    {
+      async authorize(write) {
+        write();
+      },
+    },
+    send,
+  );
+  expect(await reply.text()).toBe('ack');
+  expect(arrived).toHaveBeenCalledOnce();
 });
 
 it('keeps the native index exchange private and separate from API and resource requests', async () => {

@@ -26,6 +26,10 @@ import {
   type AccountAttachmentBody,
 } from './attachment-diagnostics.js';
 import { z } from 'zod';
+import {
+  scopedPromptSendAuthorization,
+  type AuthorizeNativeSend,
+} from './account-prompt-scope.js';
 
 export const nativeIndexByteLimit = 1024 * 1024;
 // Interactive reads keep the public catalog budget, including session previews.
@@ -264,7 +268,19 @@ export function nativeWebTransport(
           rejectResponse();
         });
         call.on('error', rejectResponse);
-        send();
+        const authorize = rpc
+          ? scopedPromptSendAuthorization(call.path)
+          : undefined;
+        if (authorize) {
+          void authorize(() => {
+            link.signal.throwIfAborted();
+            if (call.destroyed) throw new PersonVmError('PROVIDER_FAILED');
+            send();
+          }).catch((error: unknown) => {
+            reject(error);
+            call.destroy();
+          });
+        } else send();
       } catch (error) {
         link.dispose();
         rejectResponse(error);
@@ -284,6 +300,8 @@ export function nativeWebTransport(
       accepts(response: IncomingMessage): boolean;
       body?: string;
       streamBody?: AsyncIterable<Uint8Array>;
+      beforeSend?: () => void;
+      authorizeSend?: AuthorizeNativeSend;
       headers?: Readonly<Record<string, string>>;
       onChunk?(chunk: Buffer): void;
       transferFailure?(error: unknown, status?: number): Error;
@@ -388,8 +406,10 @@ export function nativeWebTransport(
         bounds.streamBody,
       );
       call.on('error', fail);
+      let authorizedSend: Promise<void> | undefined;
       call.once('close', () => {
         void (async () => {
+          await authorizedSend;
           await upload;
           await physicalClose;
           if (active.aborted || !complete) fail();
@@ -405,9 +425,28 @@ export function nativeWebTransport(
             });
         })();
       });
-      const upload = send()?.catch((error: unknown) => {
-        fail(error);
-      });
+      let upload: Promise<void> | undefined;
+      const write = () => {
+        active.throwIfAborted();
+        if (call.destroyed) throw new PersonVmError('PROVIDER_FAILED');
+        bounds.beforeSend?.();
+        upload = send()?.catch((error: unknown) => {
+          fail(error);
+        });
+      };
+      const rejectedWrite = (reason: unknown) => {
+        failure ??= { reason };
+        call.destroy();
+      };
+      if (bounds.authorizeSend)
+        authorizedSend = bounds.authorizeSend(write).catch(rejectedWrite);
+      else {
+        try {
+          write();
+        } catch (error) {
+          rejectedWrite(error);
+        }
+      }
     });
   }
   async function readExact(
@@ -527,6 +566,8 @@ export function nativeWebTransport(
       secret: string,
       body: string,
       caller: AbortSignal,
+      beforeSend?: () => void,
+      authorizeSend?: AuthorizeNativeSend,
     ) {
       if (!cookie) throw new PersonVmError('PROVIDER_FAILED');
       const acceptsStatus = (status: number | undefined) =>
@@ -540,6 +581,8 @@ export function nativeWebTransport(
           body,
           headers: { 'x-allrice-account-control': secret },
           accepts: ({ statusCode }) => acceptsStatus(statusCode),
+          beforeSend,
+          authorizeSend,
           transferFailure(error, status) {
             const cause =
               status === undefined || acceptsStatus(status)

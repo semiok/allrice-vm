@@ -1694,6 +1694,7 @@ export async function openNativeWebOwner(input: {
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
         beforeSend?: () => void,
+        authorizeSend?: Parameters<typeof transport.readAccountControl>[4],
       ) {
         if (!input.account) throw new PersonVmError('AUTHORIZATION_DENIED');
         using activeLink = createLinkedAbortSignal([caller], {
@@ -1702,8 +1703,13 @@ export async function openNativeWebOwner(input: {
         const active = activeLink.signal;
         return await readCurrent(active, assertCurrent, (current) => {
           current.throwIfAborted();
-          beforeSend?.();
-          return transport.readAccountControl(secret, body, current);
+          return transport.readAccountControl(
+            secret,
+            body,
+            current,
+            beforeSend,
+            authorizeSend,
+          );
         });
       },
       observeAccountPrompt(

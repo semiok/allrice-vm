@@ -88,7 +88,6 @@ import { withAccountPromptScope } from './account-prompt-scope.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import {
   AccountGuestReadSessionRequestSchema,
-  readAccountDelegationStatus,
   readAccountGuestSession,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
@@ -97,6 +96,7 @@ import {
   runAccountTeamDelegation,
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
+import { readCurrentAccountGuestDelegationSessions } from './account-host/sessions.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { readAccountDispatchReceipt } from './account-task-observer.js';
@@ -700,6 +700,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               if (!origin) return json(null, 403);
               return json(await readAccountGuestSubagentGrant(origin.binding));
+            }
+            if (body.command === 'read-sessions') {
+              return json(
+                await db.begin('read only', (tx) =>
+                  readCurrentAccountGuestDelegationSessions(
+                    host,
+                    z.array(z.string()).parse(body.args.ids),
+                    signal,
+                    tx,
+                  ),
+                ),
+              );
             }
             const input = AccountGuestReadSessionRequestSchema.parse(body);
             const { id } = input.args;
@@ -2107,9 +2119,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       expect(returnedToOldRoom.result).toMatchObject({ isError: false });
       for (const interruption of [
-        { command: 'read-ant-collab-grant', delayMs: 1_250 },
-        { command: 'read-subagent-grant', delayMs: 2_250 },
-        { command: 'read-ant-collab-grant', delayMs: 45, disconnect: true },
+        {
+          command: 'read-ant-collab-grant',
+          delayMs: 1_250,
+          abortExpected: false,
+        },
+        { command: 'read-subagent-grant', delayMs: 2_250, abortExpected: true },
+        {
+          command: 'read-ant-collab-grant',
+          delayMs: 45,
+          disconnect: true,
+          abortExpected: true,
+        },
       ] as const) {
         const fault = { ...interruption, reads: 0, aborted: false };
         delayedGrant = fault;
@@ -2122,7 +2143,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         } finally {
           delayedGrant = undefined;
         }
-        expect(fault).toMatchObject({ aborted: true });
+        expect(fault).toMatchObject({ aborted: interruption.abortExpected });
         expect(fault.reads).toBeGreaterThanOrEqual(3);
       }
       const instruction = '请独立报一个整数。';
@@ -2256,32 +2277,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           assertBuiltinModule: unexpected,
           assertScheduleAdmission: unexpected,
         },
-        resolveTeamReturn: (delivery, active) =>
-          resolveAccountTeamReturn(
-            host,
-            delivery,
-            active,
-            (login, id) =>
-              readAccountDelegationStatus(host, login, id, active, {
-                forTeamReturn: true,
-                async assertCurrent(checking) {
-                  checking.throwIfAborted();
-                  expect(login.sessionId).toBe(loginSessionId);
-                },
-                readResult: (request, checking) =>
-                  fixtureControl('read-delegation-result', request, checking),
-              }),
-            (checking) =>
-              nativeTeamControl(
-                'read-ant-collab-preference',
-                {
-                  id: delivery.nativeSessionId,
-                  grantEpoch: delivery.authorization.grantEpoch,
-                  storedOnly: true,
-                },
-                checking,
-              ),
-          ),
+        async resolveTeamReturn(delivery, active) {
+          try {
+            return await resolveAccountTeamReturn(
+              host,
+              delivery,
+              active,
+              (request, checking) =>
+                fixtureControl('read-delegation-results', request, checking),
+              (checking) =>
+                nativeTeamControl(
+                  'read-ant-collab-preference',
+                  {
+                    id: delivery.nativeSessionId,
+                    grantEpoch: delivery.authorization.grantEpoch,
+                    storedOnly: true,
+                  },
+                  checking,
+                ),
+            );
+          } catch (error) {
+            firstError.reject(error);
+            throw error;
+          }
+        },
         ports: {
           sessionNative: nativePort,
           sessionAuthority: createEmployeeSessionAuthority(nativePort),

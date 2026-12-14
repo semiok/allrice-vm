@@ -88,6 +88,8 @@ import {
   type ManagedCarrierOffer,
 } from './account-capabilities/managed-carrier-wire.js';
 import {
+  AccountModelSelectionError,
+  accountModelResponseError,
   accountModelReadTimeoutMs,
   accountModelSyncCapability,
   accountModelSyncOperation,
@@ -228,11 +230,14 @@ function matches(expected: string, supplied: string | null) {
   );
 }
 
-class AccountModelWriteExpired extends Error {}
+class AccountModelWriteExpired extends AccountModelSelectionError {
+  constructor() {
+    super('timeout');
+  }
+}
 
 export function assertAccountModelWriteDeadline(deadline: number) {
-  if (performance.now() >= deadline)
-    throw new AccountModelWriteExpired('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+  if (performance.now() >= deadline) throw new AccountModelWriteExpired();
 }
 
 /** Session resolves Cordis dispatch validation before appending. Ordinary
@@ -263,7 +268,7 @@ export function installAccountModelWriteFence(ctx: Context) {
           write.accepted ||
           !isDeepStrictEqual(event.data, write.selected)
         )
-          throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+          throw new AccountModelSelectionError('denied');
         stop.signal.throwIfAborted();
         try {
           write.assertCurrent();
@@ -312,7 +317,7 @@ export function installAccountModelWriteFence(ctx: Context) {
             if (!write.refusedAtAppend || write.accepted) throw error;
           }
           if (!write.accepted && !write.refusedAtAppend)
-            throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+            throw new AccountModelSelectionError('denied');
           return write.accepted;
         });
       });
@@ -352,7 +357,7 @@ export function createAccountModelSyncReceipts() {
       !isDeepStrictEqual(current.binding, binding) ||
       !isDeepStrictEqual(current.operation, operation)
     )
-      throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      throw new AccountModelSelectionError('denied');
     return current;
   }
   return {
@@ -363,7 +368,7 @@ export function createAccountModelSyncReceipts() {
     ) {
       const prior = slots.get(agent);
       if (prior?.pending || prior?.operation.scopeId === operation.scopeId)
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        throw new AccountModelSelectionError('denied');
       slots.set(agent, { binding, operation });
     },
     run(
@@ -374,7 +379,7 @@ export function createAccountModelSyncReceipts() {
       write: () => Promise<AccountModelSyncOutcome>,
     ) {
       const current = slot(agent, binding, operation);
-      if (current.run) throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+      if (current.run) throw new AccountModelSelectionError('denied');
       current.pending = true;
       const outcome = Promise.resolve()
         .then(write)
@@ -395,7 +400,7 @@ export function createAccountModelSyncReceipts() {
       // The original command cannot start if it arrives after this receipt.
       current.run ??= { deadline, outcome: Promise.resolve('not-started') };
       if (current.run.deadline !== deadline)
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        throw new AccountModelSelectionError('denied');
       return current.run.outcome;
     },
   };
@@ -587,18 +592,29 @@ export async function apply(ctx: Context, config: Configuration) {
 
   async function readModel(id: string, signal?: AbortSignal) {
     const deadline = AbortSignal.timeout(accountModelReadTimeoutMs);
-    const active = signal ? AbortSignal.any([signal, deadline]) : deadline;
-    const response = await reverse('read-model', { id }, active);
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    const active = AbortSignal.any([
+      deadline,
+      closing.signal,
+      ...(signal ? [signal] : []),
+    ]);
+    try {
+      const response = await reverse('read-model', { id }, active);
+      if (!response.ok) {
+        await response.body?.cancel();
+        throw accountModelResponseError(response);
+      }
+      const selected = accountSelectedModelReceipt(z)
+        .nullable()
+        .parse(await response.json());
+      active.throwIfAborted();
+      return selected;
+    } catch (error) {
+      signal?.throwIfAborted();
+      closing.signal.throwIfAborted();
+      if (deadline.aborted)
+        throw new AccountModelSelectionError('timeout', { cause: error });
+      throw error;
     }
-    const selected = accountSelectedModelReceipt(z)
-      .nullable()
-      .parse(await response.json());
-    active.throwIfAborted();
-    closing.signal.throwIfAborted();
-    return selected;
   }
 
   const toolLeaseObserver: {
@@ -2080,7 +2096,7 @@ export async function apply(ctx: Context, config: Configuration) {
       const id = args.id as SessionId;
       const agent = ctx.agents.get(id);
       if (!modelWrite || !agent || ctx.sessions.get(id) !== agent.session)
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        throw new AccountModelSelectionError('denied');
       signal.throwIfAborted();
       assertNativeEmployeeAgent(ctx, agent, args.binding);
       const outcome = await modelSyncReceipts.join(
@@ -2124,7 +2140,7 @@ export async function apply(ctx: Context, config: Configuration) {
         typeof selected.reasoningEffort !== 'string' ||
         !selected.reasoningEffort
       )
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        throw new AccountModelSelectionError('denied');
       signal.throwIfAborted();
       const id = args.id as SessionId;
       // The authenticated Worker supplies the authorized selection. A reverse
@@ -2133,7 +2149,7 @@ export async function apply(ctx: Context, config: Configuration) {
       // the Host holds the writer fence.
       const agent = ctx.agents.get(id);
       if (!agent || ctx.sessions.get(id) !== agent.session)
-        throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+        throw new AccountModelSelectionError('denied');
       assertNativeEmployeeAgent(ctx, agent, args.binding);
       const outcome = await modelSyncReceipts.run(
         agent,
@@ -2179,7 +2195,7 @@ export async function apply(ctx: Context, config: Configuration) {
               assertAccountModelWriteDeadline(deadline);
               signal.throwIfAborted();
               if (live !== ctx.sessions.get(id) || agent !== ctx.agents.get(id))
-                throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+                throw new AccountModelSelectionError('denied');
               assertNativeEmployeeAgent(ctx, agent, args.binding);
               if (
                 receipts?.some(
@@ -2213,7 +2229,7 @@ export async function apply(ctx: Context, config: Configuration) {
                   live !== ctx.sessions.get(id) ||
                   agent !== ctx.agents.get(id)
                 )
-                  throw Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+                  throw new AccountModelSelectionError('denied');
               },
             );
             // Keep a positive durability result even when the requester

@@ -20,7 +20,6 @@ import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { dEntryHttpProblem } from '../d-entry/http.js';
-import { prepareDelegatedInboxPrompt } from './account-host/tasks.js';
 import {
   createEmployeeSessionAuthority,
   NativePromptReprepare,
@@ -545,26 +544,29 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         a.nativeSessionId,
         signal,
       );
-      const guestPreparation = vi.fn();
-      await expect(
-        withExpiringLogin.withInboxAuthority(async (active, tx) => {
-          await prepareDelegatedInboxPrompt(
-            shortContext,
-            a.workspaceId,
-            tx,
-            active,
-            async () => {
-              guestPreparation();
-              // Expire only after the initial authority checks. The read
-              // after preparation must use this transaction to see the cut.
-              await tx`update allrice_sessions set expires_at=clock_timestamp()
-                where id=${shortContext.sessionId}`;
-            },
-          );
-          return nativeOffer();
-        }),
-      ).rejects.toMatchObject({ code: 'authorization_denied' });
-      expect(guestPreparation).toHaveBeenCalledOnce();
+      const guestPreparation = gate();
+      const guestStarted = gate();
+      vi.spyOn(n.port, 'inspect').mockImplementationOnce(async (id) => {
+        guestStarted.resolve();
+        await guestPreparation.promise;
+        return n.sessions.get(id)!;
+      });
+      const preparing = withExpiringLogin.withInboxAuthority(nativeOffer);
+      const rejected = expect(preparing).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      try {
+        await guestStarted.promise;
+        await db.begin(async (tx) => {
+          // The same row Gateway completion takes must remain available while
+          // the Guest is paused. NOWAIT makes the interleaving deterministic.
+          await tx`select vm_id from person_virtual_machines where vm_id=${host.vmId} for update nowait`;
+          await tx`update allrice_sessions set expires_at=clock_timestamp() where id=${shortContext.sessionId}`;
+        });
+      } finally {
+        guestPreparation.resolve();
+      }
+      await rejected;
       expect(nativeOffer).not.toHaveBeenCalled();
       const prepared = await n.authority.prepareDispatch(
         context,

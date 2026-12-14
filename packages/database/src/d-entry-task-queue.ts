@@ -62,7 +62,7 @@ export function createDEntryTaskQueue(
   return {
     ...createGoalMethods(transactions, authority, options),
     ...createModelAdmissionMethods(db, authority, options),
-    ...createIntakeMethods(transactions.transaction, options),
+    ...createIntakeMethods(transactions, options),
     ...createSteerMethods(transactions, authority),
     ...createExecutionMethods(transactions, authority),
   };

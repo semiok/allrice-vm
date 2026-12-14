@@ -40,6 +40,7 @@ import type {
 } from '@allrice/contracts';
 import {
   BrandMediaAiTicketSchema,
+  D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   brandMediaAiTool,
   brandMediaRelease,
   DEntryGoalMutationSchema,
@@ -283,6 +284,10 @@ import {
 import { streamAccountToolGrants } from './account-host/team-lease.js';
 import type { AccountHostInput, Entry } from './account-host/state.js';
 import { createAccountHostTaskRuntime } from './account-host/tasks.js';
+import {
+  createAccountHostSupervisor,
+  type DEntryAccountHostProcessPort,
+} from './account-host-supervisor.js';
 import { inboxFacts } from './account-host/wire.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { createAccountUpgradeReaders } from '../person-vm/host-lifecycle/account-upgrade-read.js';
@@ -2425,7 +2430,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   it('shares N across employees and schedules, admits the oldest eligible task and serializes a Session', async () => {
     const f = await setup();
-    expect((await f.queue.read(f.context)).activeLimit).toBe(4);
+    expect((await f.queue.read(f.context)).activeLimit).toBe(
+      D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+    );
     expect(await f.queue.readHostActivity(f.initial)).toEqual({
       queued: 0,
       active: 0,
@@ -2479,14 +2486,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
 
-  it('claims other roots during slow preset preparation and leaves the Host writer free during the native ACK', async (test) => {
+  it('overlaps 13 primary Runs and leaves the Host, login and physical VM rows free during a slow native ACK', async (test) => {
     const { db } = isolated;
     const f = await setup({ productionFence: true });
     await openModelGate(test);
-    await f.queue.configureAccount(f.initial.personId, 2);
+    await f.queue.configureAccount(f.initial.personId, 13);
     const first = await f.prompt(f.a, randomUUID(), '每天早上九点提醒我');
     const next = await f.prompt(f.a);
-    const peer = await f.prompt(f.b);
+    const roots = [f.b];
+    for (let index = 0; index < 11; index++) roots.push(await f.employeeA());
+    const peers = await Promise.all(roots.map((root) => f.prompt(root)));
+    const peerIds = peers.map(({ id }) => id);
     const preparing = deferred();
     const releasePreparation = deferred();
     const awaitingAck = deferred();
@@ -2515,15 +2525,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     f.send.mockImplementation(async (task, _active, prepared) => {
       if (!prepared?.withInboxAuthority) throw Error('fixture_missing_fence');
-      return prepared.withInboxAuthority(async (active, tx) => {
+      await prepared.withInboxAuthority(async (active, tx) => {
         await assertEmployeeInboxClaim(tx, f.initial, task, active);
-        if (task.id === first.id) {
-          awaitingAck.resolve();
-          await releaseAck.promise;
-        }
-        active.throwIfAborted();
-        return acceptance(task);
       }, 'exact-job');
+      if (task.id === first.id) {
+        awaitingAck.resolve();
+        await releaseAck.promise;
+      }
+      return acceptance(task);
     });
     const runtime = createAccountTaskRuntime({
       host: f.initial,
@@ -2551,6 +2560,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       vi.waitFor(async () => expect(await f.state(id)).toBe(expected), {
         timeout: 5_000,
       });
+    const activeCount = (ids: readonly string[]) =>
+      vi.waitFor(
+        async () => {
+          const [row] = await db<{ count: number }[]>`
+          select count(*)::integer as count from allrice_d_entry_task_queue
+          where id=any(${ids}::uuid[]) and state='running'`;
+          expect(row?.count).toBe(ids.length);
+        },
+        { timeout: 8_000 },
+      );
     async function finish(id: string) {
       const task = f.send.mock.calls.find(([offered]) => offered.id === id)![0];
       await expect(
@@ -2562,12 +2581,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).resolves.toBe(true);
     }
     try {
-      const active = AbortSignal.timeout(8_000);
+      const active = AbortSignal.timeout(15_000);
       await waitForPromptFact(preparing.promise, active);
-      await state(peer.id, 'running');
+      await activeCount(peerIds);
       expect(await f.state(first.id)).toBe('dispatching');
       expect(await f.state(next.id)).toBe('queued');
-      await finish(peer.id);
       releasePreparation.resolve();
       await waitForPromptFact(awaitingAck.promise, active);
       // Queue scans can briefly lock the Host row. This probe must acquire it
@@ -2578,27 +2596,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           where person_id=${f.initial.personId} for update`;
         expect(rows).toHaveLength(1);
       });
-      // The original login and exact physical VM still order revocation.
-      await expect(
-        db.begin(async (tx) => {
-          await tx`select 1 from allrice_sessions
-          where id=${f.context.sessionId} for update nowait`;
-        }),
-      ).rejects.toMatchObject({ code: '55P03' });
-      await expect(
-        db.begin(async (tx) => {
-          await tx`select 1 from person_virtual_machines
-          where person_id=${f.initial.personId} for update nowait`;
-        }),
-      ).rejects.toMatchObject({ code: '55P03' });
+      // The exact dispatch owns the queue slot, leaving revocation and Gateway
+      // completion free to acquire their rows while the inbox ACK is pending.
+      await db.begin(async (tx) => {
+        expect(
+          await tx`select 1 from person_virtual_machines where person_id=${f.initial.personId} for update nowait`,
+        ).toHaveLength(1);
+        expect(
+          await tx`select 1 from allrice_sessions where id=${f.context.sessionId} for update nowait`,
+        ).toHaveLength(1);
+      });
       releaseAck.resolve();
-      await state(first.id, 'running');
+      await activeCount([first.id, ...peerIds]);
       expect(await f.state(next.id)).toBe('queued');
-      await finish(first.id);
+      for (const id of [first.id, ...peerIds]) await finish(id);
       await state(next.id, 'running');
       await finish(next.id);
       expect(f.send.mock.calls.map(([task]) => task.id).sort()).toEqual(
-        [first.id, next.id, peer.id].sort(),
+        [first.id, next.id, ...peerIds].sort(),
       );
     } finally {
       releasePreparation.resolve();
@@ -2916,14 +2931,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
   }, 30_000);
 
-  it('keeps an untouched prompt queued when PostgreSQL refuses the isolated dispatch connection', async () => {
+  it('keeps an untouched prompt queued when PostgreSQL refuses the short inbox admission transaction', async () => {
+    const { db } = isolated;
     const f = await setup({ productionFence: true });
     const ticket = await f.prompt(f.a);
     const worker = f.worker(f.initial, undefined, undefined, true);
     const offer = vi.fn(async (task: DEntryTaskClaim) => acceptance(task));
+    let refuseOnce = true;
     f.send.mockImplementation(async (task, _active, authority) => {
       if (!authority?.withInboxAuthority)
         throw Error('Expected an exact native inbox fence');
+      const begin = !refuseOnce
+        ? undefined
+        : vi.spyOn(db, 'begin').mockRejectedValueOnce(
+            Object.assign(Error('fixture connection refused'), {
+              code: '53300',
+            }),
+          );
+      refuseOnce = false;
       try {
         return await authority.withInboxAuthority(() => offer(task));
       } catch (error) {
@@ -2935,23 +2960,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           receiptId: randomUUID(),
           retryable: true,
         };
+      } finally {
+        begin?.mockRestore();
       }
     });
-    const dedicated = vi
-      .spyOn(database, 'createDedicatedDatabase')
-      .mockImplementationOnce(() => {
-        throw Object.assign(new Error('fixture connection refused'), {
-          name: 'PostgresError',
-          code: '53300',
-        });
-      });
-    try {
-      await expect(worker.dispatchOne(signal)).resolves.toBe(true);
-      expect(await f.state(ticket.id)).toBe('queued');
-      expect(offer).not.toHaveBeenCalled();
-    } finally {
-      dedicated.mockRestore();
-    }
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(ticket.id)).toBe('queued');
+    expect(offer).not.toHaveBeenCalled();
     await vi.waitFor(
       async () => expect(await worker.dispatchOne(signal)).toBe(true),
       { timeout: 5_000 },
@@ -3194,14 +3209,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           Object.assign(Error('fixture response lost'), { code: 'ECONNRESET' });
         const lost = () =>
           new PersonVmError('PROVIDER_FAILED', { cause: reset() });
-        const socketFault = new AsyncLocalStorage<'before' | 'after'>();
+        const socketFault = new AsyncLocalStorage<
+          'before' | 'after' | 'unknown'
+        >();
         const httpRequests = channel('http.client.request.created');
         const injectSocketFault = (event: unknown) => {
           const fault = socketFault.getStore();
           const request = (event as { request: ClientRequest }).request;
           if (request.path !== '/api/allricePrincipal/invokeScoped') return;
-          if (fault === 'before')
-            request.once('socket', (socket) => socket.destroy());
+          if (fault === 'before' || fault === 'unknown') {
+            const end = request.end;
+            // Fail at the real transport boundary, after the local handoff
+            // has become possible but before sending fixture bytes.
+            request.end = function (this: ClientRequest, ...args: unknown[]) {
+              request.destroy(reset());
+              return Reflect.apply(end, this, args);
+            } as typeof request.end;
+          }
           if (fault === 'after')
             request.prependOnceListener(
               'response',
@@ -3232,7 +3256,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     const plan = plansById.get(call.args.request.requestId);
                     if (!plan) throw Error('Unexpected fixture prompt');
                     plan.attempts.push(call.scopeId);
-                    if (plan.fault === 'unknown') throw lost();
+                    if (plan.fault === 'unknown')
+                      return socketFault.run('unknown', () =>
+                        scope.invoke(call, checking),
+                      );
                     if (
                       plan.fault === 'after' ||
                       (plan.fault === 'before' && plan.attempts.length === 1)
@@ -4084,6 +4111,98 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       stage: 'finished',
       message_id: receipt.messageId,
     });
+  });
+
+  it('records only a positive exact lost Inbox ACK before recovering a joined Host', async () => {
+    const f = await setup({ productionFence: true });
+    const requestId = randomUUID();
+    const enqueued = await f.prompt(f.a, requestId);
+    const reserved = (await f.queue.reserve(f.initial))!;
+    const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+    const ack = acceptance(armed);
+    const replacement = await f.takeover(true);
+    const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
+    expect(prior).toMatchObject({
+      executionId: enqueued.id,
+      stage: 'dispatching',
+      messageId: null,
+    });
+    const current = await f.hostStore.read(replacement.personId);
+    const nextJobId = current!.jobId!;
+    await expect(
+      f.hostStore.recoverPromptAcceptance(
+        replacement,
+        nextJobId,
+        prior!,
+        {
+          ...ack,
+          attemptId: randomUUID(),
+        },
+        signal,
+      ),
+    ).resolves.toBeNull();
+    expect(await f.state(enqueued.id)).toBe('dispatching');
+    const recover = vi.fn<DEntryAccountHostProcessPort['recover']>(
+      async (_host, received) => ({
+        executionId: received.executionId,
+        predecessor: received.generation,
+        sessionId: received.nativeSessionId,
+        messageId: received.messageId!,
+        cursor: received.cursor!,
+        disposition: 'native-resumable',
+      }),
+    );
+    const supervisor = createAccountHostSupervisor({
+      store: f.hostStore,
+      lifetime: signal,
+      process: {
+        async launch() {
+          throw Error('unexpected_launch');
+        },
+        async observe() {
+          return { kind: 'ready', host: replacement, jobId: nextJobId };
+        },
+        recoverPromptAcceptance(key, candidate, active) {
+          return f.hostStore.recoverPromptAcceptance(
+            key,
+            nextJobId,
+            candidate,
+            ack,
+            active,
+          );
+        },
+        recover,
+        withIdleFence: (_host, _active, operation) => operation(null),
+      },
+    });
+    await expect(supervisor.acquire(replacement, signal)).resolves.toEqual({
+      kind: 'ready',
+      host: replacement,
+    });
+    expect(recover).toHaveBeenCalledExactlyOnceWith(
+      replacement,
+      expect.objectContaining({
+        stage: 'accepted',
+        messageId: ack.messageId,
+        cursor: ack.cursor,
+      }),
+      expect.any(AbortSignal),
+    );
+    await expect(
+      f.queue.readPromptAcceptance(f.context, f.a, undefined, requestId),
+    ).resolves.toEqual({
+      taskId: enqueued.id,
+      state: 'running',
+      nativeAccepted: true,
+    });
+    await expect(f.queue.recoverNext(replacement)).resolves.toMatchObject({
+      kind: 'reconcile',
+      task: {
+        id: enqueued.id,
+        attempt: { attemptId: ack.attemptId, messageId: ack.messageId },
+      },
+    });
+    expect(await f.queue.reserve(replacement)).toBeNull();
   });
 
   it('rolls back adoption without an A3 recovery decision and adopts the same native message once proved', async () => {
@@ -6601,11 +6720,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           tx`select id from allrice_chat_sessions where id=${c.root.threadId} for update`,
         () => returnToLead(grant),
       );
-      await expectHostUnlocked(
-        async (tx) =>
-          tx`select id from allrice_d_entry_task_queue where id=${lead.id} for update`,
-        () => queue.dismissTeamReturn(host, lead.id, signal),
-      );
+      await db.begin(async (tx) => {
+        await tx`select id from allrice_d_entry_task_queue where id=${lead.id} for update`;
+        await expect(
+          waitForPromptFact(
+            queue.dismissTeamReturn(host, lead.id, signal),
+            AbortSignal.timeout(450),
+          ),
+        ).rejects.toMatchObject({ code: '55P03' });
+        await db.begin(async (pty) => {
+          const [unlocked] =
+            await pty`select generation from allrice_d_entry_account_hosts
+            where person_id=${host.personId} for update nowait`;
+          expect(unlocked?.generation).toBe(host.generation);
+        });
+      });
     }
     await expect(returnToLead(randomUUID())).rejects.toMatchObject({
       code: 'authorization_denied',

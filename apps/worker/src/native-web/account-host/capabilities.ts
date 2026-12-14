@@ -43,7 +43,6 @@ import {
   readLockedDEntryGoalModelAdmission,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
-  waitForDEntryAccountRead,
   withDatabaseShortRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
@@ -59,6 +58,10 @@ import {
   accountTurnBindingPending,
   accountTurnProtocolHeader,
 } from '../account-capabilities/turn-context-wire.js';
+import {
+  AccountModelSelectionError,
+  accountModelReadFailureHeader,
+} from '../account-capabilities/model-wire.js';
 import { readAccountModelForGuest } from '../account-model-selection.js';
 import { readGuestBrandMediaGrant } from './brand-media-grant.js';
 
@@ -79,7 +82,6 @@ import {
   readAccountGuestSession,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
-  readCurrentAccountGuestDelegationSessions,
 } from './sessions.js';
 import {
   denied,
@@ -135,6 +137,22 @@ function sendAccountGuestWriteFrozen(response: ServerResponse) {
       'cache-control': 'no-store',
     })
     .end();
+}
+
+function sendAccountModelReadFailure(
+  response: ServerResponse,
+  error: unknown,
+  active: AbortSignal,
+) {
+  if (!(error instanceof AccountModelSelectionError)) return false;
+  active.throwIfAborted();
+  response
+    .writeHead(error.kind === 'denied' ? 403 : 503, {
+      [accountModelReadFailureHeader]: error.kind,
+      'cache-control': 'no-store',
+    })
+    .end();
+  return true;
 }
 
 const accountReadPublicationMs = 700;
@@ -495,12 +513,6 @@ export function createAccountHostCapabilityHandler(
       using proofLink = createLinkedAbortSignal([active, grantBudget.signal]);
       const checking = proofLink.signal;
       const deliver = async () => {
-        await waitForDEntryAccountRead(
-          readWithCurrentHost(checking, (proof) =>
-            assertExact(entry, proof, true, job.jobId, { shortRead: true }),
-          ),
-          checking,
-        );
         stage = 'projection';
         const transactionStarted = performance.now();
         await withDEntryAccountReadPublication(
@@ -662,6 +674,11 @@ export function createAccountHostCapabilityHandler(
           : readWithCurrentHost(active, deliver)
       ).catch((error: unknown) => {
         if (response.headersSent) return;
+        if (
+          body.args.model &&
+          sendAccountModelReadFailure(response, error, active)
+        )
+          return;
         logGuestReadFailure(stage, error, active);
         throw guestReadFailure(error);
       });
@@ -745,46 +762,25 @@ export function createAccountHostCapabilityHandler(
       return;
     }
     if (body.command === 'read-sessions') {
-      let stage: 'exact-host' | 'projection' = 'exact-host';
-      const result =
-        batchSessions ??
-        (await readWithCurrentHost(active, (checking) =>
-          withDatabaseShortRead(
-            checking,
-            async (transaction, current) => {
-              stage = 'exact-host';
-              await assertExact(entry, current, true, job.jobId, {
-                shortRead: true,
-                transaction,
-              });
-              stage = 'projection';
-              return readCurrentAccountGuestDelegationSessions(
-                entry.host,
-                body.args.ids,
-                current,
-                transaction,
-              );
-            },
-            getDatabase(),
-            { repeatableRead: true },
-          ),
-        ).catch((error: unknown) => {
-          logGuestReadFailure(stage, error, active);
-          throw guestReadFailure(error);
-        }));
-      entry.stop.signal.throwIfAborted();
+      // These IDs describe the exact Host's projection in the request's
+      // short snapshot. The report writer rechecks all member disclosures.
       active.throwIfAborted();
-      if (entries.get(entry.host.personId) !== entry || entry.job !== job)
+      entry.stop.signal.throwIfAborted();
+      if (
+        !batchSessions ||
+        entries.get(personId) !== entry ||
+        entry.job !== job
+      )
         throw denied();
       response
         .writeHead(200, {
           'content-type': 'application/json',
           'cache-control': 'no-store',
         })
-        .end(JSON.stringify(result));
+        .end(JSON.stringify(batchSessions));
       return;
     }
-    await verify(active);
+    if (body.command !== 'read-model') await verify(active);
     if (body.command === 'read-brand-media-grant') {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
@@ -1284,20 +1280,30 @@ export function createAccountHostCapabilityHandler(
           throw denied();
       };
       assertBinding(origin);
-      const assertCurrentModelHost = (signal: AbortSignal) =>
-        readWithCurrentHost(signal, (active) =>
-          assertExact(entry, active, true, job.jobId, { shortRead: true }),
-        );
-      await assertCurrentModelHost(checking);
-      const selected = await readAccountModelForGuest(
-        value,
-        entry.adapter,
-        checking,
-        async (active) => {
-          await assertCurrentModelHost(active);
-          assertBinding(await currentOrigin(entry, id, active));
-        },
+      // The legacy reverse read can wait in egress admission after the
+      // origin lookup. Verify the live job at the start of model selection.
+      await readWithCurrentHost(checking, (active) =>
+        assertExact(entry, active, true, job.jobId, { shortRead: true }),
       );
+      let selected: Awaited<ReturnType<typeof readAccountModelForGuest>>;
+      try {
+        selected = await readAccountModelForGuest(
+          value,
+          entry.adapter,
+          checking,
+          async (signal, tx) => {
+            await assertExact(entry, signal, true, job.jobId, {
+              transaction: tx,
+            });
+            assertBinding(
+              await currentOrigin(entry, id, signal, { transaction: tx }),
+            );
+          },
+        );
+      } catch (error) {
+        if (sendAccountModelReadFailure(response, error, active)) return;
+        throw guestReadFailure(error);
+      }
       const payload = JSON.stringify(selected);
       // Retry a transient lock on delivery under the caller's model deadline.
       // The resolved route belongs to this one legacy read.

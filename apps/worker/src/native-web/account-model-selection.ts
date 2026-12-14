@@ -1,11 +1,16 @@
 import { z } from 'zod';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
+  dEntryTaskModelSelectionKey,
   ACCOUNT_SOL_HIGH,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import {
   lockDEntryAccountModelSelection,
+  DataAccessError,
+  DEntryAccountModelChoiceSchema,
+  type DEntryTaskClaim,
+  getDatabase,
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
   withDatabaseShortRead,
@@ -17,7 +22,10 @@ import {
   accountVmShortReadPoolBusy,
   awaitAccountAuthorityRead,
 } from '../person-vm/model-authorization/authority-read.js';
-import { accountModelReadTimeoutMs } from './account-capabilities/model-wire.js';
+import {
+  AccountModelSelectionError,
+  accountModelAuthorityReadMs,
+} from './account-capabilities/model-wire.js';
 import type { NativeWebModelAdapter } from './launch.js';
 
 const unpinned = { provider: '', model: '' };
@@ -96,9 +104,95 @@ export async function readAccountModelForRoot(
   );
 }
 
-export class AccountModelReadTimeout extends Error {
+export type AccountPreparedModelRoute = NonNullable<
+  Awaited<ReturnType<typeof readAccountModelForRoot>>
+>;
+
+const taskModelSelection = z.strictObject({
+  attemptId: z.uuid(),
+  jobId: z.string().min(1).max(256),
+  route: z.strictObject({
+    connectionId: z.string().min(1).max(256),
+    pickerRevision: z.int().nonnegative().nullable(),
+    selected: DEntryAccountModelChoiceSchema,
+  }),
+  synced: z.boolean(),
+});
+
+export function readAccountTaskModelSelection(task: DEntryTaskClaim) {
+  const saved = task.input[dEntryTaskModelSelectionKey];
+  return saved === undefined ? null : taskModelSelection.parse(saved);
+}
+
+export async function recordAccountTaskModelSelection(
+  sql: NonNullable<ModelQuery>,
+  task: DEntryTaskClaim,
+  jobId: string,
+  route: AccountPreparedModelRoute,
+  synced: boolean,
+) {
+  const fact = taskModelSelection.parse({
+    attemptId: task.attempt?.attemptId,
+    jobId,
+    route,
+    synced,
+  });
+  const [row] = await sql`update allrice_d_entry_task_queue
+    set input=jsonb_set(input, array[${dEntryTaskModelSelectionKey}]::text[], ${sql.json(fact)}::jsonb)
+    where id=${task.id} and person_id=${task.personId} and organization_id=${task.organizationId}
+      and vm_id=${task.vmId} and native_session_id=${task.nativeSessionId}
+      and state='dispatching' and native_operation='dispatch' and native_message_id is null
+      and claim_id=${task.claimId} and native_attempt_id=${fact.attemptId}
+      and native_generation=${task.attempt!.generation} and no_acceptance_retryable is null
+    returning id`;
+  if (!row) throw new DataAccessError('authorization_denied');
+}
+
+/** Recheck only the pinned choice. A preparation cannot authorize resolving
+ * a different route after the picker, provider, or employee policy changes. */
+export async function assertAccountPreparedModelRoute(
+  binding: DEntryEmployeeSessionBinding,
+  adapter: NativeWebModelAdapter | undefined,
+  tx: Parameters<typeof lockDEntryAccountModelSelection>[0],
+  route: AccountPreparedModelRoute,
+) {
+  const option = adapter?.accountModelSelection;
+  if (
+    !option ||
+    !accountModelSelectionEnabled(adapter, binding.nativeSessionId)
+  )
+    throw new DataAccessError('authorization_denied');
+  await lockDEntryAccountModelSelection(tx, binding);
+  const saved = await readDEntryAccountModelSelection(binding, tx, true);
+  if (
+    (saved?.revision ?? null) !== route.pickerRevision ||
+    (saved &&
+      (saved.connectionId !== route.connectionId ||
+        !sameModelRoute(saved.selected, route.selected) ||
+        saved.selected.reasoningEffort !== route.selected.reasoningEffort))
+  )
+    throw new DataAccessError('authorization_denied');
+  const pool = await readAuthorizedAccountModels(
+    binding,
+    option,
+    tx,
+    true,
+    route.selected,
+  );
+  if (
+    !pool.some(
+      (row) =>
+        row.connectionId === route.connectionId &&
+        sameModelRoute(row, route.selected) &&
+        row.efforts.includes(route.selected.reasoningEffort),
+    )
+  )
+    throw new DataAccessError('authorization_denied');
+}
+
+export class AccountModelReadTimeout extends AccountModelSelectionError {
   constructor() {
-    super('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    super('timeout');
   }
 }
 
@@ -116,37 +210,70 @@ export function readAccountModelChoiceForGuest(
   binding: DEntryEmployeeSessionBinding,
   adapter: NativeWebModelAdapter | undefined,
   signal: AbortSignal,
-  verifyRetry: (signal: AbortSignal) => Promise<void>,
+  verifyRetry: (
+    signal: AbortSignal,
+    tx: Parameters<typeof lockDEntryAccountModelSelection>[0],
+  ) => Promise<void>,
 ) {
   if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
     return null;
+  return readAccountModelAuthority(signal, async (tx, checking, retrying) => {
+    if (retrying) await verifyRetry(checking, tx);
+    return readAccountModelForRoot(binding, adapter, tx);
+  });
+}
+
+/** The Guest control and the model execution admission share the same
+ * transient-read budget. A lost completion after a decision cannot be retried. */
+export function readAccountModelAuthority<T>(
+  signal: AbortSignal,
+  project: (
+    tx: Parameters<typeof lockDEntryAccountModelSelection>[0],
+    checking: AbortSignal,
+    retrying: boolean,
+  ) => Promise<T>,
+  beforeRetry?: (signal: AbortSignal) => Promise<void>,
+) {
   let attempted = false;
   let selected = false;
+  let retries = 1;
   return withLinkedAbortSignal(
     [signal],
     (active) =>
       awaitAccountAuthorityRead(
         active,
         async () => {
-          if (attempted) await verifyRetry(active);
+          const retrying = attempted;
           attempted = true;
           let rejected: { error: unknown } | undefined;
           try {
-            return await withDatabaseShortRead(active, async (tx) => {
-              try {
-                const route = await readAccountModelForRoot(
-                  binding,
-                  adapter,
-                  tx,
+            return await withLinkedAbortSignal(
+              [active],
+              async (checking) => {
+                if (retrying) await beforeRetry?.(checking);
+                return withDatabaseShortRead(
+                  checking,
+                  async (tx) => {
+                    try {
+                      const route = await project(tx, checking, retrying);
+                      selected = true;
+                      return route;
+                    } catch (error) {
+                      rejected = { error };
+                      throw error;
+                    }
+                  },
+                  getDatabase(),
                 );
-                selected = true;
-                return route;
-              } catch (error) {
-                rejected = { error };
-                throw error;
-              }
-            });
+              },
+              { timeoutMs: 2_000 },
+            );
           } catch (error) {
+            signal.throwIfAborted();
+            if (selected)
+              throw new AccountModelSelectionError('unconfirmed', {
+                cause: error,
+              });
             active.throwIfAborted();
             // Preserve a decision already made inside SQL if rollback loses
             // the connection before the driver reports the original error.
@@ -154,13 +281,19 @@ export function readAccountModelChoiceForGuest(
           }
         },
         (error) =>
-          // Losing the transaction completion after selection is terminal.
           !selected &&
           !accountVmShortReadPoolBusy(error) &&
-          accountAuthorityTemporarilyUnavailable(error),
-      ),
+          accountAuthorityTemporarilyUnavailable(error) &&
+          retries-- > 0,
+      ).catch((error: unknown) => {
+        signal.throwIfAborted();
+        if (error instanceof AccountModelSelectionError) throw error;
+        if (accountAuthorityTemporarilyUnavailable(error))
+          throw new AccountModelSelectionError('timeout', { cause: error });
+        throw error;
+      }),
     {
-      timeoutMs: accountModelReadTimeoutMs,
+      timeoutMs: accountModelAuthorityReadMs,
       timeoutReason: new AccountModelReadTimeout(),
     },
   );
@@ -254,12 +387,14 @@ async function readAuthorizedAccountModels(
   option: SelectionOption,
   sql?: ModelQuery,
   lock = false,
+  route?: { provider: string; model: string },
 ) {
   const pool = await readDEntryAccountModelPool(
     target,
     sql,
     lock,
     option.openAiSolHigh?.(),
+    route,
   );
   const official = option.openAiSolHigh?.();
   return pool.filter(
@@ -309,6 +444,7 @@ export async function resolveAccountModelRoute(
       connectionId: saved.connectionId,
       pickerRevision: saved.revision,
     };
+  if (saved && !maintenance) throw new DataAccessError('authorization_denied');
   const chosen = preferredCodexModel(pool, preferred, maintenance);
   if (!chosen?.defaultEffort) return null;
   const reasoningEffort =

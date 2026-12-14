@@ -1,5 +1,147 @@
-import { describe, expect, it } from 'vitest';
-import { promptAcceptanceRpcResult } from './account-task-runtime.js';
+import { randomUUID } from 'node:crypto';
+import * as database from '@allrice/database';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  createAccountTaskRuntime,
+  nextTeamReturnRetry,
+  promptAcceptanceRpcResult,
+} from './account-task-runtime.js';
+
+it('returns a committed pending ticket in five seconds and polls it without another intake', async () => {
+  vi.useFakeTimers();
+  const host = {
+    personId: randomUUID(),
+    organizationId: randomUUID(),
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    generation: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const nativeSessionId = randomUUID();
+  const requestId = randomUUID();
+  const taskId = randomUUID();
+  const enqueuePrompt = vi.fn(async () => ({ id: taskId }));
+  const readPromptAcceptance = vi.fn(async () => ({
+    state: 'queued',
+    nativeAccepted: false,
+    taskId,
+  }));
+  vi.spyOn(database, 'getDatabase').mockReturnValue(
+    {} as ReturnType<typeof database.getDatabase>,
+  );
+  vi.spyOn(database, 'createDEntryTaskQueue').mockReturnValue({
+    enqueuePrompt,
+    readPromptAcceptance,
+    readDispatchHint: async () => ({
+      recover: false,
+      dispatch: false,
+      retryAfterMs: null,
+    }),
+    hasActiveAttemptHint: async () => false,
+    readWaitingPromptIds: async () => new Set([taskId]),
+  } as unknown as ReturnType<typeof database.createDEntryTaskQueue>);
+  vi.spyOn(database, 'subscribeDEntryTaskWakeups').mockReturnValue(
+    async () => {},
+  );
+  const stop = new AbortController();
+  const binding = { ...host, nativeSessionId, parentNativeSessionId: null };
+  const runtime = createAccountTaskRuntime({
+    host,
+    lifetime: stop.signal,
+    store: {},
+    ports: { sessionNative: {} },
+    businessProof: {},
+    authorizePrompt: async () => binding,
+  } as unknown as Parameters<typeof createAccountTaskRuntime>[0]);
+  const context = {
+    actor: { type: 'user' as const, id: host.personId },
+    organizationId: host.organizationId,
+    workspaceId: randomUUID(),
+    sessionId: randomUUID(),
+    requestId,
+    authenticatedAt: new Date().toISOString(),
+    memberships: [],
+  };
+  const envelope = (request: object) =>
+    JSON.stringify({
+      type: 'client-request',
+      method: 'session/prompt',
+      rpcId: 'rpc',
+      payload: { args: { request } },
+    });
+  try {
+    const submitted = runtime.prompt(
+      context,
+      envelope({
+        sessionId: nativeSessionId,
+        requestId,
+        mode: 'queue',
+        content: [{ type: 'text', text: 'queued input' }],
+      }),
+      stop.signal,
+    );
+    const settled = vi.fn();
+    void submitted.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(settled).not.toHaveBeenCalled();
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith(
+      context,
+      expect.objectContaining({ nativeSessionId }),
+      expect.objectContaining({ requestId }),
+      expect.any(AbortSignal),
+      undefined,
+      { guardFirstPrompt: true },
+    );
+    await vi.advanceTimersByTimeAsync(1);
+    const pending = await submitted;
+    expect(pending.status).toBe(202);
+    expect(await pending.json()).toEqual({ taskId, requestId });
+    readPromptAcceptance.mockResolvedValue({
+      state: 'running',
+      nativeAccepted: true,
+      taskId,
+    });
+    const discovered = await runtime.prompt(
+      context,
+      envelope({ sessionId: nativeSessionId, requestId }),
+      stop.signal,
+      { lookup: {} },
+    );
+    expect(await discovered.json()).toMatchObject({
+      result: { value: { accepted: true } },
+    });
+    expect(readPromptAcceptance).toHaveBeenLastCalledWith(
+      context,
+      expect.objectContaining({ nativeSessionId }),
+      undefined,
+      requestId,
+      expect.any(AbortSignal),
+    );
+    const receipt = await runtime.prompt(
+      context,
+      envelope({ sessionId: nativeSessionId, requestId }),
+      stop.signal,
+      { lookup: { taskId } },
+    );
+    expect(await receipt.json()).toEqual({
+      type: 'server-response',
+      rpcId: 'rpc',
+      result: { ok: true, value: { accepted: true } },
+    });
+    expect(readPromptAcceptance).toHaveBeenLastCalledWith(
+      context,
+      expect.objectContaining({ nativeSessionId }),
+      taskId,
+      requestId,
+      expect.any(AbortSignal),
+    );
+    expect(enqueuePrompt).toHaveBeenCalledOnce();
+  } finally {
+    await runtime.close();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
 
 describe('promptAcceptanceRpcResult', () => {
   it('returns accepted success once native acceptance is recorded', () => {
@@ -30,7 +172,7 @@ describe('promptAcceptanceRpcResult', () => {
     });
   });
 
-  it.each(['uncertain', 'failed'] as const)(
+  it.each(['failed'] as const)(
     'preserves gateway/unavailable failure semantics for %s tasks',
     (state) => {
       expect(
@@ -54,4 +196,142 @@ describe('promptAcceptanceRpcResult', () => {
       promptAcceptanceRpcResult({ nativeAccepted: false, state: 'running' }),
     ).toBeUndefined();
   });
+
+  it('reports a definite pre-inbox refusal for first-prompt draft recovery', () => {
+    expect(
+      promptAcceptanceRpcResult({
+        nativeAccepted: false,
+        nativeNotAccepted: true,
+        state: 'failed',
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { message: 'ENTRY_PROMPT_NOT_ACCEPTED' },
+    });
+  });
+
+  it('keeps an unknown native offer tied to its original task and request', () => {
+    const locator = { taskId: randomUUID(), requestId: randomUUID() };
+    expect(
+      promptAcceptanceRpcResult(
+        { nativeAccepted: false, state: 'uncertain' },
+        locator,
+      ),
+    ).toMatchObject({
+      ok: false,
+      error: {
+        code: 'gateway/unavailable',
+        message: expect.stringContaining('核对运行状态'),
+        details: { ...locator, state: 'uncertain' },
+      },
+    });
+  });
+});
+
+it('backs off repeated Team return failures with a two-minute ceiling', () => {
+  let previous = 0;
+  expect(
+    Array.from({ length: 8 }, () => (previous = nextTeamReturnRetry(previous))),
+  ).toEqual([4_000, 8_000, 16_000, 32_000, 64_000, 120_000, 120_000, 120_000]);
+});
+
+it('skips backed-off Team reports on unrelated wakes and retries on a matching task or authority change', async () => {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'],
+  });
+  const host = {
+    personId: randomUUID(),
+    organizationId: randomUUID(),
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    generation: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const memberId = randomUUID();
+  const delivery = {
+    runId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    workspaceId: randomUUID(),
+    loginSessionId: randomUUID(),
+    members: [{ id: memberId }],
+  } as database.DEntryTeamReturn;
+  const resolveTeamReturn = vi.fn(async () => {
+    throw Error('fixture result unavailable');
+  });
+  const read = vi
+    .spyOn(database, 'readDEntryTeamReturns')
+    .mockImplementation(
+      (_sql, _host, _run, scan) =>
+        Promise.resolve(
+          scan?.deferredRunIds?.includes(delivery.runId) ? [] : [delivery],
+        ) as unknown as ReturnType<typeof database.readDEntryTeamReturns>,
+    );
+  vi.spyOn(database, 'getDatabase').mockReturnValue(
+    {} as ReturnType<typeof database.getDatabase>,
+  );
+  vi.spyOn(database, 'createDEntryTaskQueue').mockReturnValue({
+    readDispatchHint: async () => ({
+      recover: false,
+      dispatch: false,
+      retryAfterMs: null,
+    }),
+    hasActiveAttemptHint: async () => false,
+  } as unknown as ReturnType<typeof database.createDEntryTaskQueue>);
+  const feed = vi
+    .spyOn(database, 'subscribeDEntryTaskWakeups')
+    .mockReturnValue(async () => {});
+  const authority = vi
+    .spyOn(database, 'subscribeDEntryScopedChanges')
+    .mockResolvedValue({ close: vi.fn(), throughCommit: vi.fn() });
+  vi.spyOn(database, 'withDatabaseShortReadProjection').mockImplementation(
+    async (_signal, query) =>
+      query({} as Parameters<typeof database.readDEntryTeamReturns>[0]),
+  );
+  const runtime = createAccountTaskRuntime({
+    host,
+    lifetime: new AbortController().signal,
+    store: {},
+    ports: { sessionNative: {} },
+    businessProof: {},
+    resolveTeamReturn,
+  } as unknown as Parameters<typeof createAccountTaskRuntime>[0]);
+  try {
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(resolveTeamReturn).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(2);
+    const { receive } = feed.mock.calls[0]![1];
+    receive({ kind: 'settled', personId: host.personId, taskId: randomUUID() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(2);
+    expect(read.mock.lastCall?.[3]?.deferredRunIds).toContain(delivery.runId);
+    receive({ kind: 'settled', personId: host.personId, taskId: memberId });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(3);
+    const onChange = authority.mock.calls[0]![3];
+    onChange({
+      schema: '*',
+      table: 'person_virtual_machines',
+      id: host.vmId,
+      personId: host.personId,
+      organizationId: host.organizationId,
+      workspaceId: null,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(3);
+    onChange({
+      schema: 'public',
+      table: 'allrice_memberships',
+      id: null,
+      personId: host.personId,
+      organizationId: host.organizationId,
+      workspaceId: delivery.workspaceId,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(4);
+  } finally {
+    await runtime.close();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
 });

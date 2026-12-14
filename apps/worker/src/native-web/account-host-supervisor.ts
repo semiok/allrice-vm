@@ -103,6 +103,11 @@ export interface DEntryAccountHostProcessPort {
     prior: DEntryAccountExecutionFence,
     signal: AbortSignal,
   ): Promise<DEntryAccountNativeRecoveryProof | null>;
+  recoverPromptAcceptance?(
+    host: DEntryAccountHostKey,
+    prior: DEntryAccountExecutionFence,
+    signal: AbortSignal,
+  ): Promise<DEntryAccountExecutionFence | null>;
   /** Hold native and scheduled admission while sampling and through the stop.
    * Unknown activity, gaps in continuous coverage and missing catalogs return
    * null. Do not begin physical stop without a final wake/lease check. */
@@ -204,7 +209,10 @@ export function createAccountHostSupervisor(input: {
       !alreadyPublished ||
       (await store.readyHostHasRecovery(key, live.jobId, signal))
     ) {
-      for (const prior of await store.readRecoveryCandidates(key)) {
+      for (const recorded of await store.readRecoveryCandidates(key)) {
+        const prior =
+          (await port.recoverPromptAcceptance?.(key, recorded, signal)) ??
+          recorded;
         const decision = await recoveryDecision(port, key, prior, signal);
         signal.throwIfAborted();
         await store.recordRecovery(key, prior, decision);

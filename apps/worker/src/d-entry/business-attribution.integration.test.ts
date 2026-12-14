@@ -1329,6 +1329,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       });
       const reverseCompleted = vi.fn();
       const readWarnings = vi.spyOn(console, 'warn');
+      let afterReverseIngress: (() => Promise<void>) | undefined;
       const server = createServer((req, res) => {
         if (req.url !== '/v1/account-control') {
           void handlers.handle(req, res);
@@ -1341,6 +1342,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           .resolve(req, f.host, active, () => {})
           .then(async (resolved) => {
             await resolved.assertCurrent(active);
+            await afterReverseIngress?.();
             await resolved.dispatch(res, active);
             reverseCompleted();
           })
@@ -1406,35 +1408,31 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             set lease_owner=null, lease_expires_at=null where person_id=${host.personId}
               and lease_owner=${leaseOwner}`;
           let checks = 0;
+          let sawLeaseDuringPublication = false;
           const observe = vi
             .spyOn(vmStore, 'read')
             .mockImplementation(async (personId, signal, tx) => {
               ++checks;
-              if (scenario === 'session') {
-                const sampled = await readVm(personId, signal, tx);
-                if (checks === 3)
-                  await db`update person_virtual_machines set lease_owner=${leaseOwner},
-                    lease_expires_at=clock_timestamp() + interval '10 seconds'
-                    where person_id=${personId}`;
-                if (checks === 4) await releaseLease();
-                return sampled;
+              const sampled = await readVm(personId, signal, tx);
+              if (sampled?.leaseOwner === leaseOwner) {
+                sawLeaseDuringPublication = true;
+                await releaseLease();
               }
-              if (checks === 4 && scenario === 'grant') await releaseLease();
-              if (checks !== 3) return readVm(personId);
-              if (scenario === 'revoked') {
-                const current = await readVm(personId);
-                await db`delete from allrice_settings where scope_type='user'
-                    and scope_id=${personId} and key=${setting}`;
-                return current;
-              }
-              const current = await readVm(personId);
-              await db`update person_virtual_machines set lease_owner=${leaseOwner},
-              lease_expires_at=clock_timestamp() + interval '10 seconds'
-              where person_id=${personId}`;
-              // Acquire the lease after the outer Host check samples this
-              // row. The protected grant read must see the later lease.
-              return current;
+              return sampled;
             });
+          afterReverseIngress = async () => {
+            expect(checks).toBe(1);
+            // The request has its ingress proof. Delivery must see this
+            // revocation or wait for the newly committed physical lease.
+            if (scenario === 'revoked') {
+              await db`delete from allrice_settings where scope_type='user'
+                and scope_id=${host.personId} and key=${setting}`;
+            } else {
+              await db`update person_virtual_machines set lease_owner=${leaseOwner},
+                lease_expires_at=clock_timestamp() + interval '10 seconds'
+                where person_id=${host.personId}`;
+            }
+          };
           const active = AbortSignal.any([
             stop.signal,
             AbortSignal.timeout(3_000),
@@ -1468,7 +1466,8 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
               await expect(response.json()).resolves.toMatchObject({
                 binding: { nativeSessionId: f.a.address.nativeSessionId },
               });
-              expect(checks).toBeGreaterThanOrEqual(6);
+              expect(sawLeaseDuringPublication).toBe(true);
+              expect(checks).toBeGreaterThanOrEqual(4);
               expect(readWarnings).not.toHaveBeenCalledWith(
                 '[person-vm] account Guest session read failed',
                 expect.anything(),
@@ -1477,15 +1476,14 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
               await expect(response.json()).resolves.toEqual({
                 epoch: scenario === 'revoked' ? null : epoch,
               });
-              expect(checks).toBeGreaterThanOrEqual(
-                scenario === 'revoked' ? 3 : 4,
-              );
+              expect(sawLeaseDuringPublication).toBe(scenario === 'grant');
             }
             const completed = ++requests;
             await vi.waitFor(() =>
               expect(reverseCompleted).toHaveBeenCalledTimes(completed),
             );
           } finally {
+            afterReverseIngress = undefined;
             observe.mockRestore();
             await releaseLease();
           }
@@ -1516,27 +1514,35 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           where person_id=${host.personId} and stop_id=${idleStopId}`;
         const readHost = store.read.bind(store);
         let hostReads = 0;
+        let sawIdleStopDuringPublication = false;
         const idle = vi
           .spyOn(store, 'read')
-          .mockImplementation(async (personId) => {
-            if (++hostReads === 4) await restoreHost();
-            const current = await readHost(personId);
-            if (hostReads === 3) {
-              // The outer reader has sampled a running Host. The shared reader
-              // sees the exact same job during an abandoned idle stop.
-              await db`update allrice_d_entry_account_hosts
-              set phase='stopping', stop_reason='idle',
-                stop_id=${idleStopId}, stop_freeze_owner=${idleStopId}
-              where person_id=${personId}`;
+          .mockImplementation(async (personId, tx) => {
+            hostReads++;
+            const current = await readHost(personId, tx);
+            if (
+              current?.phase === 'stopping' &&
+              current.stopReason === 'idle'
+            ) {
+              sawIdleStopDuringPublication = true;
+              await restoreHost();
             }
             return current;
           });
+        afterReverseIngress = async () => {
+          expect(hostReads).toBe(1);
+          await db`update allrice_d_entry_account_hosts
+            set phase='stopping', stop_reason='idle',
+              stop_id=${idleStopId}, stop_freeze_owner=${idleStopId}
+            where person_id=${host.personId}`;
+        };
         try {
           const resumed = await readGrant(f.a.address.nativeSessionId);
           expect(resumed.status).toBe(200);
           await expect(resumed.json()).resolves.toEqual({ epoch: null });
-          expect(hostReads).toBeGreaterThanOrEqual(4);
+          expect(sawIdleStopDuringPublication).toBe(true);
         } finally {
+          afterReverseIngress = undefined;
           idle.mockRestore();
           await restoreHost();
         }
@@ -1568,13 +1574,12 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         );
         let archiveChecks = 0;
         const archived = vi
-          .spyOn(store, 'read')
-          .mockImplementation(async (personId) => {
-            const current = await readHost(personId);
+          .spyOn(vmStore, 'read')
+          .mockImplementation(async (personId, signal, tx) => {
             if (++archiveChecks === 3)
               await db`update allrice_chat_sessions set archived_at=clock_timestamp()
               where id=${f.a.address.threadId}`;
-            return current;
+            return readVm(personId, signal, tx);
           });
         try {
           const deniedBinding = await readGrant(

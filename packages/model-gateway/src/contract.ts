@@ -65,6 +65,7 @@ export type ModelCallBinding = ModelRouteKey &
     /** Assigned by the account Host from a committed employee selection. */
     accountModelSelection?: Readonly<{
       connectionId: string;
+      pickerRevision?: number | null;
       reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh';
     }>;
   }>;

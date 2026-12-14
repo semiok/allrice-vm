@@ -1228,6 +1228,7 @@ export function createProductionPersonVmHost(input: {
           control: accountControl.control,
           waitForStartupMemory: input.account.waitForStartupMemory,
           recover: accountControl.recover,
+          recoverPromptAcceptance: accountControl.recoverPromptAcceptance,
           restoreEgress: restoreAccountEgress,
           upgradeInProgress: () =>
             upgradeDraining || upgradeDrained !== undefined,

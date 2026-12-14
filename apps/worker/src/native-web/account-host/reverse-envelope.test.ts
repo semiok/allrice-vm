@@ -13,6 +13,108 @@ import type { AccountHostReverseCommand } from './wire.js';
 
 afterEach(() => vi.restoreAllMocks());
 
+it('reuses the exact reverse-request proof at ingress and rechecks it for publication', async () => {
+  const host = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+    generation: randomUUID(),
+  };
+  const jobId = randomUUID();
+  const id = randomUUID();
+  const entry = {
+    host,
+    secret: 'a'.repeat(64),
+    stop: new AbortController(),
+    launch: {} as Entry['launch'],
+    web: {} as Entry['web'],
+    profiles: new Map(),
+    job: { binding: host, jobId, wait: vi.fn(), cancelAndWait: vi.fn() },
+  } satisfies Entry;
+  const tx = {} as Parameters<
+    Parameters<typeof database.withDatabaseShortRead>[1]
+  >[0];
+  vi.spyOn(database, 'getDatabase').mockReturnValue(
+    {} as ReturnType<typeof database.getDatabase>,
+  );
+  vi.spyOn(database, 'withDatabaseShortRead').mockImplementation(
+    (signal, read) => read(tx, signal),
+  );
+  const preset = {
+    agentPreset: 'fixture-preset',
+    employeeRevision: 1,
+    employeeVersionId: randomUUID(),
+  };
+  const origin = vi.spyOn(sessions, 'currentOrigin').mockResolvedValue({
+    binding: {
+      ...host,
+      nativeSessionId: id,
+      parentNativeSessionId: null,
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      nativeWorkspaceId: randomUUID(),
+      threadId: randomUUID(),
+      cwd: '/work/fixture',
+      preset,
+    },
+    preset: { ...preset, instructions: '' },
+  });
+  const assertExact = vi.fn(async () => {});
+  const revoked = new database.DataAccessError('authorization_denied');
+  const dispatch = vi.fn<Parameters<typeof createAccountHostReverseService>[2]>(
+    async ({ verify }, _, signal) => {
+      await verify(signal, true);
+    },
+  );
+  const service = createAccountHostReverseService(
+    new Map([[host.personId, entry]]),
+    { assertExact } as unknown as AccountHostNative,
+    dispatch,
+  );
+  const raw = new IncomingMessage(new Socket());
+  raw.headers = { 'x-allrice-account-control': entry.secret };
+  raw.push(
+    JSON.stringify({
+      command: 'read-ant-collab-grant',
+      generation: host.generation,
+      args: { id, forExecution: true },
+    }),
+  );
+  raw.push(null);
+  const signal = new AbortController().signal;
+  try {
+    const resolved = await service.resolve(raw, host, signal);
+    try {
+      await resolved.assertCurrent(signal);
+      await resolved.assertCurrent(signal);
+      expect(assertExact).toHaveBeenCalledExactlyOnceWith(
+        entry,
+        expect.any(AbortSignal),
+        true,
+        jobId,
+        { transaction: tx },
+      );
+      expect(origin).toHaveBeenCalledExactlyOnceWith(
+        entry,
+        id,
+        expect.any(AbortSignal),
+        { transaction: tx },
+      );
+      assertExact.mockRejectedValueOnce(revoked);
+      await expect(
+        resolved.dispatch(new ServerResponse(raw), signal),
+      ).rejects.toMatchObject({ code: 'DENIED' });
+      expect(assertExact).toHaveBeenCalledTimes(2);
+    } finally {
+      await resolved.close?.();
+    }
+  } finally {
+    raw.socket.destroy();
+  }
+});
+
 it('reconciles the original unstarted attempt after the registration commit or before dispatch', async () => {
   const host = {
     organizationId: randomUUID(),

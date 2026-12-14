@@ -645,6 +645,76 @@ describe('account workbench browser focus', () => {
     unsubscribe.forEach((off) => off());
   });
 
+  it.each([
+    'accepted-pending',
+    'response-lost',
+    'proxy-timeout',
+    'tracked-first-prompt',
+  ] as const)(
+    'recovers a %s prompt receipt by requestId without posting the input again',
+    async (result) => {
+      const { first, transport, workbench } = fixture();
+      const taskId = crypto.randomUUID();
+      const requestId = crypto.randomUUID();
+      const root = workbench.getDirectory()!.roots[0]!;
+      const tracked = result === 'tracked-first-prompt';
+      if (tracked)
+        expect(workbench.firstPrompt!.begin(root, requestId, '原始请求')).toBe(
+          true,
+        );
+      const request = {
+        sessionId: first.nativeSessionId,
+        requestId,
+        content: [{ type: 'text', text: '原始请求' }],
+      };
+      const send = vi.fn(async (_path: string, init: RequestInit) => {
+        const body = JSON.parse(String(init.body));
+        if (!body.promptReceipt) {
+          if (result === 'response-lost')
+            throw new TypeError('fixture response lost');
+          if (result === 'proxy-timeout')
+            return new Response(null, { status: 524 });
+          return Response.json({ taskId, requestId }, { status: 202 });
+        }
+        expect(body.promptReceipt.taskId).toBe(
+          result === 'accepted-pending' || tracked ? taskId : undefined,
+        );
+        expect(JSON.parse(body.envelope).payload.args).toEqual({
+          request: { requestId, sessionId: request.sessionId },
+        });
+        return Response.json({
+          type: 'server-response',
+          rpcId: 'prompt-rpc',
+          result: { ok: true, value: { accepted: true } },
+        });
+      });
+      vi.stubGlobal('fetch', send);
+      const response = await transport.fetch('api/session/prompt', {
+        method: 'POST',
+        body: JSON.stringify({
+          type: 'client-request',
+          method: 'session/prompt',
+          rpcId: 'prompt-rpc',
+          payload: { args: { request } },
+        }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        result: { value: { accepted: true } },
+      });
+      if (tracked)
+        expect(workbench.firstPrompt!.read(root)).toMatchObject({
+          requestId,
+          phase: 'accepted',
+        });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(
+        JSON.parse(JSON.parse(String(send.mock.calls[0]![1].body)).envelope)
+          .payload.args.request,
+      ).toEqual(request);
+    },
+  );
+
   it('rejects prompts during opening and detached prompts after commit', async () => {
     const { first, next, transport, requests, start, pending, commit } =
       fixture();
