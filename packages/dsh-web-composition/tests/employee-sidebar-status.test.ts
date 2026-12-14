@@ -189,10 +189,16 @@ it('projects live native status by account root and retains it through the nativ
       id: 'b1',
       running: false,
       pinned: false,
-      completed: true,
+      completed: false,
       runningSubagentCount: 1,
     },
   ]);
+  expect(
+    f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1'),
+  ).toMatchObject({
+    completionOutcome: 'unknown',
+    completed: false,
+  });
   f.activity.publish(
     new Map([
       [
@@ -224,7 +230,7 @@ it('projects live native status by account root and retains it through the nativ
   );
   f.list.publish({ ...f.list.getSnapshot(), ids: [], byId: {} });
   expect(derived()).toMatchObject([
-    { id: 'a1', completed: true, running: false, pinned: true },
+    { id: 'a1', completed: false, running: false, pinned: true },
     { id: 'a2', completed: false },
     { id: 'b1', completed: false, runningSubagentCount: 0 },
   ]);
@@ -439,5 +445,42 @@ it.each([true, false])(
     rejectStaleRead(Error('The prior native catalog read was interrupted'));
     await vi.waitFor(() => expect(refresh).toHaveBeenCalledTimes(2));
     expect(count()).toBe(0);
+  },
+);
+
+it.each([
+  ['completed', 'succeeded', true],
+  ['error', 'failed', false],
+  ['aborted', 'cancelled', false],
+])(
+  'requires a durable %s terminal event for a confirmed sidebar outcome',
+  (kind, completionOutcome, completed) => {
+    const f = fixture();
+    const root = f.getDirectory().roots[0]!;
+    const controller = new AbortController();
+    f.activity.publish(
+      new Map([[nativeId('a1'), { running: false, completionUnread: true }]]),
+    );
+    f.sidebar.observeOutcome(
+      root,
+      {
+        sessionId: nativeId('a1'),
+        eventSource: source({
+          entries: [
+            {
+              type: 'event',
+              event: { type: 'turn/end', data: { reason: { kind } } },
+            },
+          ],
+        }),
+      } as unknown as Parameters<typeof f.sidebar.observeOutcome>[1],
+      controller.signal,
+      () => {},
+    );
+    expect(f.sidebar.getSnapshot().sessions[0]).toMatchObject({
+      completionOutcome,
+      completed,
+    });
+    controller.abort();
   },
 );

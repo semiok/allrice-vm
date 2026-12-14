@@ -207,40 +207,18 @@ describe('ChatFlow 4.2 default entry routing', () => {
       '/chatflow/4.0/account?' + new URLSearchParams({ ...selected, threadId }),
     );
   });
-  it('restores only the current person’s authorized last conversation', async () => {
-    const selected = {
-      workspaceId: '11111111-1111-4111-8111-111111111111',
-      employeeInstanceId: '22222222-2222-4222-8222-222222222222',
-      threadId: '33333333-3333-4333-8333-333333333333',
-    };
+  it('uses directory discovery for a new tab regardless of the legacy shared selection', async () => {
     const owner = {
       actor: { type: 'user', id: 'owner' },
       organizationId: 'organization',
       sessionId: 'login',
     };
     entry.context.mockResolvedValue(owner);
-    entry.savedSelection.mockReturnValue({
-      value: encodeURIComponent(JSON.stringify(selected)),
-    });
-    entry.assertSelection
-      .mockResolvedValueOnce(selected)
-      .mockRejectedValueOnce(new IdentityError('authorization_denied'));
-    const input = { searchParams: Promise.resolve({}) };
-    const restored = await EmployeeNativeEntryPage(input);
-    expect(restored.props.href).toBe(
-      '/chatflow/4.0/account?' + new URLSearchParams(selected),
-    );
-    expect(entry.prime).toHaveBeenCalledExactlyOnceWith(
-      { ...owner, workspaceId: selected.workspaceId },
-      { selection: selected },
-    );
-    expect(entry.savedSelection).toHaveBeenCalledWith(
-      'allrice4-selection-organization-owner',
-    );
-    expect(entry.assertSelection).toHaveBeenCalledWith(owner, selected);
-    expect(entry.find).not.toHaveBeenCalled();
-    await EmployeeNativeEntryPage(input);
+    entry.savedSelection.mockReturnValue({ value: 'legacy-selection' });
+    await EmployeeNativeEntryPage({ searchParams: Promise.resolve({}) });
     expect(entry.find).toHaveBeenCalledWith(owner);
+    expect(entry.savedSelection).not.toHaveBeenCalled();
+    expect(entry.assertSelection).not.toHaveBeenCalled();
   });
   it('opens an existing assignment materialized during the zero employee check', async () => {
     const selected = {

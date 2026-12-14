@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -22,12 +25,11 @@ declare global {
       logout(): void;
     };
     __sessionKeepalive: {
-      revokeDuringHandoff(from: number, to: number): void;
-      previousViewRetired(): boolean;
-      kept(): number[];
+      snapshots(): number[];
+      refreshCatalog(): Promise<void>;
+      live(): number[];
+      retained(nativeId: string): Record<string, number>;
       setCapacity(value: number): number[];
-      startWarmTrace(): void;
-      takeWarmTrace(): { arrivals: string[]; loading: number };
       measureNextClick(text: string): void;
       paint(): Promise<number>;
     };
@@ -35,7 +37,7 @@ declare global {
 }
 
 it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
-  'reuses eight actual rc.2 history windows and synchronously releases evicted and withdrawn references',
+  'rotates thirteen recent histories, cancels superseded native loading, and clears withdrawn snapshots',
   { timeout: 150_000 },
   async () => {
     const host = await startInstalledProfile(
@@ -51,7 +53,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           patch: [
             {
               id: 'composition-test-fixture',
-              config: { keepaliveHistoryCount: 9 },
+              config: { keepaliveHistoryCount: 15 },
             },
             {
               id: 'agent-default-model',
@@ -72,7 +74,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const rows = JSON.parse(
             await readFile(join(fixture, 'keepalive.json'), 'utf8'),
           ) as Seed[];
-          expect(rows).toHaveLength(9);
+          expect(rows).toHaveLength(16);
           return rows;
         },
         { timeout: 15000 },
@@ -82,19 +84,31 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
       });
       try {
-        const page = await browser.newPage({
+        const context = await browser.newContext({
           viewport: { width: 1440, height: 900 },
         });
-        page.setDefaultTimeout(7000);
+        const page = await context.newPage();
+        page.setDefaultTimeout(8000);
         await page.goto(host.authUrl);
         const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
         if (await proceed.isVisible()) await proceed.click();
-        await page.addInitScript((seeds) => {
-          const organizationId = crypto.randomUUID();
-          const personId = crypto.randomUUID();
-          const vmId = crypto.randomUUID();
-          const workspaceId = crypto.randomUUID();
-          const employeeInstanceId = crypto.randomUUID();
+        function installFixture({
+          seeds,
+          ids,
+          threadIds,
+        }: {
+          seeds: Seed[];
+          ids: readonly [string, string, string, string, string];
+          threadIds: string[];
+        }) {
+          const [
+            organizationId,
+            personId,
+            vmId,
+            workspaceId,
+            employeeInstanceId,
+          ] = ids;
+
           const principal = { organizationId, personId, vmId };
           const version = crypto.randomUUID();
           const owner = new AbortController();
@@ -106,7 +120,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               ...principal,
               workspaceId,
               employeeInstanceId,
-              threadId: crypto.randomUUID(),
+              threadId: threadIds[i]!,
               nativeSessionId: seed.sessionId,
               nativeWorkspaceId: seed.workspaceId,
             },
@@ -150,6 +164,11 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             principal,
             signal: owner.signal,
             queryReadAuthority: () => authority.signal,
+            sessionDisplayAuthority: () => ({
+              login: 'fixture-login',
+              hostGeneration: 'fixture-host',
+              signal: owner.signal,
+            }),
             initial: {
               workspaceId,
               employeeInstanceId,
@@ -194,209 +213,374 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
             logout: () => owner.abort('sign-in'),
           };
-        }, seeds);
+        }
+        // The installed profile fixture skips the production account-entry
+        // bootstrap. Apply its real storage adapter before either tab loads DSH.
+        const storageAdapter = fileURLToPath(
+          new URL('../src/employee-draft-storage.ts', import.meta.url),
+        );
+        const storage = await build({
+          stdin: {
+            contents: `import { installAccountWorkbenchDraftStorage } from ${JSON.stringify(storageAdapter)};
+              installAccountWorkbenchDraftStorage({ ...window.__ALLRICE_ACCOUNT_WORKBENCH__, loginSessionId: 'fixture-login' });`,
+            resolveDir: process.cwd(),
+          },
+          bundle: true,
+          format: 'iife',
+          write: false,
+        });
+        await context.addInitScript({
+          content: `(${installFixture.toString()})(${JSON.stringify({
+            seeds,
+            ids: Array.from({ length: 5 }, () => randomUUID()),
+            threadIds: seeds.map(() => randomUUID()),
+          })});\n${storage.outputFiles[0]!.text}`,
+        });
 
+        let hiddenFromCatalog: string | undefined;
+        await page.route('**/api/session/list', async (route) => {
+          if (!hiddenFromCatalog) return route.fallback();
+          const response = await route.fetch();
+          const json = await response.json();
+          json.result.value.items = json.result.value.items.filter(
+            ({ sessionId }: { sessionId: string }) =>
+              sessionId !== hiddenFromCatalog,
+          );
+          await route.fulfill({ response, json });
+        });
         const followOpens: string[] = [];
         const followCancels: string[] = [];
-        let historyHttp = 0;
         const referenceErrors: string[] = [];
-        page.on('websocket', (socket) => {
+        const browserErrors: string[] = [];
+        let delaySession: string | undefined;
+        const childId = 'session-00000000-0000-4000-8000-000000000037';
+        let childTimeouts = 0;
+        let failChildOnce = true;
+        let denyMainOnce: string | undefined;
+        await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
+          const upstream = socket.connectToServer();
           const streams = new Map<string, string>();
-          socket.on('framesent', ({ payload }) => {
-            if (typeof payload !== 'string' || !payload.startsWith('{')) return;
-            const frame = JSON.parse(payload);
+          const delayed = new Set<string>();
+          socket.onMessage((data) => {
+            const frame =
+              typeof data === 'string' && data.startsWith('{')
+                ? JSON.parse(data)
+                : {};
             if (frame.type === 'open' && frame.endpoint === 'session/follow') {
-              const id = frame.payload.args.request.address.sessionId;
-              if (seeds.some(({ sessionId }) => sessionId === id)) {
-                streams.set(frame.streamId, id);
-                followOpens.push(id);
+              const address = frame.payload.args.request.address;
+              const id = address.sessionId ?? address.childSessionId;
+              if (id === denyMainOnce) {
+                denyMainOnce = undefined;
+                socket.send(
+                  JSON.stringify({
+                    type: 'error',
+                    streamId: frame.streamId,
+                    error: {
+                      code: 'gateway/forbidden',
+                      message: 'History withdrawn',
+                      details: {},
+                    },
+                  }),
+                );
+                return;
               }
-            }
-            if (frame.type === 'cancel') {
+              if (id === childId && failChildOnce) {
+                failChildOnce = false;
+                childTimeouts++;
+                socket.send(
+                  JSON.stringify({
+                    type: 'error',
+                    streamId: frame.streamId,
+                    error: {
+                      code: 'gateway/unavailable',
+                      message: 'History temporarily timed out',
+                      details: {},
+                    },
+                  }),
+                );
+                return;
+              }
+              streams.set(frame.streamId, id);
+              followOpens.push(id);
+              if (delaySession && id === delaySession)
+                delayed.add(frame.streamId);
+            } else if (frame.type === 'cancel') {
               const id = streams.get(frame.streamId);
               if (id) followCancels.push(id);
               streams.delete(frame.streamId);
             }
+            upstream.send(data);
+          });
+          upstream.onMessage((data) => {
+            const { streamId } =
+              typeof data === 'string' && data.startsWith('{')
+                ? JSON.parse(data)
+                : {};
+            if (!delayed.has(streamId)) socket.send(data);
           });
         });
-        page.on('request', (request) => {
-          if (
-            /\/api\/session[./](?:page|follow)$/.test(
-              new URL(request.url()).pathname,
-            )
-          )
-            historyHttp++;
-        });
         page.on('console', (message) => {
+          if (['error', 'warning'].includes(message.type()))
+            browserErrors.push(
+              message.text().split('\n', 2).join('\n').slice(0, 450),
+            );
           if (/session reference.*is released/i.test(message.text()))
             referenceErrors.push(message.text());
         });
         page.on('pageerror', (error) => {
+          browserErrors.push(error.message);
           if (/session reference.*is released/i.test(error.message))
             referenceErrors.push(error.message);
         });
 
         await page.goto(host.origin);
+        expect(
+          await page.evaluate(() => ({
+            fixture: Boolean(window.__sessionKeepaliveFixture),
+            workbench: Boolean(window.__ALLRICE_ACCOUNT_WORKBENCH__),
+          })),
+        ).toEqual({ fixture: true, workbench: true });
         const show = (index: number) =>
           page.getByText(seeds[index]!.title, { exact: true }).first().click();
         async function history(index: number) {
           await page
             .locator('[data-chat-flow]')
             .getByText(seeds[index]!.text, { exact: true })
-            .waitFor();
+            .waitFor()
+            .catch(async (error: unknown) => {
+              throw Error(
+                JSON.stringify({
+                  index,
+                  browserErrors,
+                  followOpens,
+                  visible: (await page.locator('body').innerText()).slice(
+                    0,
+                    1200,
+                  ),
+                }),
+                { cause: error },
+              );
+            });
         }
-        const kept = () =>
-          page.evaluate(() => window.__sessionKeepalive.kept());
+        const snapshots = () =>
+          page.evaluate(() => window.__sessionKeepalive.snapshots());
         await history(0);
-        await page.getByRole('button', { name: '展开其余 4 个会话' }).click();
-        for (let i = 1; i < 8; i++) {
+        await page.getByRole('button', { name: '展开其余 11 个会话' }).click();
+        for (let i = 1; i < 14; i++) {
           await show(i);
           await history(i);
         }
-        expect(await kept()).toEqual([0, 1, 2, 3, 4, 5, 6]);
-        expect(followOpens).toEqual(
-          seeds.slice(0, 8).map(({ sessionId }) => sessionId),
-        );
+        expect(await snapshots()).toEqual([...Array(13).keys()]);
+        expect(
+          await page.evaluate(() => window.__sessionKeepalive.live()),
+        ).toEqual([13]);
+        await expect.poll(() => followCancels).toContain(seeds[0]!.sessionId);
 
-        const coldHttp = historyHttp;
-        await page.evaluate(() => window.__sessionKeepalive.startWarmTrace());
         const samples: number[] = [];
-        for (const i of [
-          ...seeds.slice(0, 8).keys(),
-          ...seeds.slice(0, 8).keys(),
-        ]) {
+        for (const i of [...Array(13).keys(), ...Array(13).keys()]) {
           await page.evaluate(
             (text) => window.__sessionKeepalive.measureNextClick(text),
             seeds[i]!.text,
           );
           await show(i);
-          await history(i);
           samples.push(
             await page.evaluate(() => window.__sessionKeepalive.paint()),
           );
+          await history(i);
         }
-        const trace = await page.evaluate(() =>
-          window.__sessionKeepalive.takeWarmTrace(),
-        );
-        expect(trace).toEqual({
-          arrivals: samples.map(() => 'open'),
-          loading: 0,
-        });
-        expect(followOpens).toHaveLength(8);
-        expect(followCancels).toEqual([]);
-        expect(historyHttp).toBe(coldHttp);
         const sorted = [...samples].sort((a, b) => a - b);
         console.log(
-          'session-keepalive-browser',
+          'session-snapshot-browser',
           JSON.stringify({
             chromium: browser.version(),
             samples,
             p50: sorted[Math.ceil(samples.length * 0.5) - 1],
             p95: sorted[Math.ceil(samples.length * 0.95) - 1],
-            warmLoading: trace.loading,
-            warmFollowOpens: followOpens.length - 8,
-            warmHistoryHttp: historyHttp - coldHttp,
           }),
         );
 
+        delaySession = seeds[3]!.sessionId;
+        await show(3);
+        await page
+          .locator('[data-allrice-session-snapshot]')
+          .getByText(seeds[3]!.text, { exact: true })
+          .waitFor();
+        const loadingCount = followOpens.filter(
+          (id) => id === delaySession,
+        ).length;
+        const cancelsBefore = followCancels.filter(
+          (id) => id === delaySession,
+        ).length;
+        await show(4);
+        await history(4);
+        await expect
+          .poll(() => followCancels.filter((id) => id === delaySession).length)
+          .toBe(cancelsBefore + 1);
+        delaySession = undefined;
+        await show(3);
+        await history(3);
+        expect(
+          followOpens.filter((id) => id === seeds[3]!.sessionId),
+        ).toHaveLength(loadingCount + 1);
+
+        expect(await snapshots()).toContain(4);
+        denyMainOnce = seeds[4]!.sessionId;
+        await show(4);
+        await expect
+          .poll(async () => (await snapshots()).includes(4))
+          .toBe(false);
+        delaySession = seeds[4]!.sessionId;
+        const attemptsBefore = followOpens.filter(
+          (id) => id === delaySession,
+        ).length;
+        await show(4);
+        await expect
+          .poll(() => followOpens.filter((id) => id === delaySession).length)
+          .toBe(attemptsBefore + 1);
+        expect(
+          await page
+            .locator('[data-allrice-session-snapshot]')
+            .getByText(seeds[4]!.text)
+            .count(),
+        ).toBe(0);
+        delaySession = undefined;
         await show(8);
         await history(8);
-        expect(await kept()).toEqual([1, 2, 3, 4, 5, 6, 7]);
-        await expect.poll(() => followCancels).toEqual([seeds[0]!.sessionId]);
-        expect(
-          await page.evaluate(() => window.__sessionKeepalive.setCapacity(3)),
-        ).toEqual([6, 7]);
-        expect(
-          await page.evaluate(() => window.__sessionKeepalive.setCapacity(0)),
-        ).toEqual([]);
-        await expect
-          .poll(() => [...followCancels].sort())
-          .toEqual(
-            seeds
-              .slice(0, 8)
-              .map(({ sessionId }) => sessionId)
-              .sort(),
-          );
-        expect(followOpens).toHaveLength(9);
-        await page.evaluate(() => window.__sessionKeepalive.setCapacity(8));
+        await show(3);
+        await history(3);
 
-        await page.evaluate(() => window.__sessionKeepalive.startWarmTrace());
-        await show(1);
-        await history(1);
-        expect(
-          (await page.evaluate(() => window.__sessionKeepalive.takeWarmTrace()))
-            .arrivals,
-        ).toEqual(['loading']);
-        await show(2);
-        await history(2);
-        expect(await kept()).toEqual([1, 8]);
+        hiddenFromCatalog = seeds[10]!.sessionId;
+        await page.evaluate(() => window.__sessionKeepalive.refreshCatalog());
+        await show(10);
+        const retryOpen = page
+          .getByRole('button', { name: '重试', exact: true })
+          .filter({ visible: true });
+        await retryOpen.waitFor({ timeout: 9000 });
+        hiddenFromCatalog = undefined;
+        await retryOpen.click();
+        await history(10);
+        await show(3);
+        await history(3);
+
+        const second = await context.newPage();
+        second.setDefaultTimeout(8000);
+        try {
+          await second.goto(host.origin);
+          await second
+            .locator('[data-chat-flow]')
+            .getByText(seeds[0]!.text, { exact: true })
+            .waitFor();
+          await second
+            .getByText(seeds[2]!.title, { exact: true })
+            .first()
+            .click();
+          await second
+            .locator('[data-chat-flow]')
+            .getByText(seeds[2]!.text, { exact: true })
+            .waitFor();
+          await history(3);
+          expect(
+            await page.evaluate(() => window.__sessionKeepalive.live()),
+          ).toEqual([3]);
+          expect(
+            await second.evaluate(() => window.__sessionKeepalive.live()),
+          ).toEqual([2]);
+          const saved = (tab: typeof page) =>
+            tab.evaluate(
+              () =>
+                JSON.parse(localStorage.getItem('dsh.sessions.current') ?? '{}')
+                  .sessionId,
+            );
+          expect(await saved(page)).toBe(seeds[3]!.sessionId);
+          expect(await saved(second)).toBe(seeds[2]!.sessionId);
+        } finally {
+          await second.close();
+        }
+
         expect(
           await page.evaluate(() => {
             window.__sessionKeepaliveFixture.remove(1);
-            return window.__sessionKeepalive.kept();
+            return window.__sessionKeepalive.snapshots();
           }),
-        ).toEqual([8]);
-        await page
-          .getByText(seeds[1]!.title, { exact: true })
-          .waitFor({ state: 'hidden' });
+        ).not.toContain(1);
         expect(
           await page.evaluate(() => {
             window.__sessionKeepaliveFixture.resetReadAuthority();
-            return window.__sessionKeepalive.kept();
+            return window.__sessionKeepalive.snapshots();
           }),
         ).toEqual([]);
-
-        await show(3);
-        await history(3);
-        expect(await kept()).toEqual([2]);
-        expect(
-          await page.evaluate(() => {
-            window.__sessionKeepaliveFixture.revoke(3);
-            return window.__sessionKeepalive.kept();
-          }),
-        ).toEqual([]);
-        await page
-          .getByRole('status')
-          .filter({ hasText: '当前会话不可用。' })
-          .waitFor();
-        await page
-          .locator('[data-chat-flow]')
-          .getByText(seeds[3]!.text, { exact: true })
-          .waitFor({ state: 'hidden' });
-
-        await show(4);
-        await history(4);
-        await show(5);
-        await history(5);
-        expect(await kept()).toEqual([4]);
-        const beforeWithdrawal = followOpens.length;
-        await page.evaluate(() =>
-          window.__sessionKeepalive.revokeDuringHandoff(5, 6),
-        );
-        await show(6);
-        await page
-          .getByRole('status')
-          .filter({ hasText: '当前会话不可用。' })
-          .waitFor();
-        expect(
-          await page.evaluate(() =>
-            window.__sessionKeepalive.previousViewRetired(),
-          ),
-        ).toBe(true);
-        expect(await kept()).toEqual([]);
-        expect(followOpens.slice(beforeWithdrawal)).not.toContain(
-          seeds[6]!.sessionId,
-        );
-
         await show(7);
         await history(7);
+        expect(await snapshots()).toContain(3);
+        delaySession = seeds[3]!.sessionId;
+        await show(3);
+        await page
+          .locator('[data-allrice-session-snapshot]')
+          .getByText(seeds[3]!.text)
+          .waitFor();
+        await page.evaluate(() => window.__sessionKeepaliveFixture.revoke(3));
+        await page
+          .getByRole('status')
+          .filter({ hasText: '当前会话不可用。' })
+          .waitFor();
+        expect(await snapshots()).not.toContain(3);
+        expect(
+          await page.locator('[data-allrice-session-snapshot]').count(),
+        ).toBe(0);
+        await show(14);
+        await history(14);
+        expect(
+          await page
+            .locator('[data-slot="conversation.session.header"] nav')
+            .innerText(),
+        ).toContain(seeds[14]!.title);
+        expect(
+          await page
+            .locator('[data-slot="conversation.session.header"] nav')
+            .innerText(),
+        ).not.toContain('abcdefab-1234-4123-a123-abcdefabcdef');
+        await show(15);
+        await history(15);
+        await page
+          .getByRole('button', { name: '1 个子智能体', exact: true })
+          .click();
+        await page
+          .getByRole('tree', { name: '子智能体会话' })
+          .getByRole('treeitem')
+          .first()
+          .click();
+        const child = page.locator('[data-sidebar-chat]:visible');
+        await child
+          .getByRole('button', { name: '重试', exact: true })
+          .waitFor();
+        await child
+          .getByText('请独立核对三条销售记录。', { exact: true })
+          .waitFor();
+        expect(childTimeouts).toBe(1);
+        expect(
+          await page.evaluate(
+            (id) => window.__sessionKeepalive.retained(id),
+            childId,
+          ),
+        ).toMatchObject({ allriceChildHistory: 1 });
+        await page.evaluate(() => window.__sessionKeepaliveFixture.revoke(15));
+        await child.waitFor({ state: 'hidden' });
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__sessionKeepalive.retained(id),
+              childId,
+            ),
+          )
+          .toEqual({});
         await show(8);
         await history(8);
-        expect(await kept()).toEqual([7]);
+        await show(9);
+        await history(9);
         expect(
           await page.evaluate(() => {
             window.__sessionKeepaliveFixture.logout();
-            return window.__sessionKeepalive.kept();
+            return window.__sessionKeepalive.snapshots();
           }),
         ).toEqual([]);
         expect(referenceErrors).toEqual([]);

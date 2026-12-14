@@ -101,6 +101,7 @@ it('exports the settings binder from the built module-table artifact and shares 
   );
   runInNewContext(artifact, {
     AbortController,
+    AbortSignal,
     document: {
       // Browser markdown's detached entity-decoder probe, never used to render
       // or decode in this module-export proof. Unknown DOM access still fails.
@@ -221,6 +222,7 @@ it('keeps the installed sidebar frame free of panel action spacing and danger st
     await readFile(new URL('../dist/client.js', import.meta.url), 'utf8'),
     {
       AbortController,
+      AbortSignal,
       document: {
         createElement: (tag: string) => {
           if (tag === 'style')

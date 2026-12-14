@@ -91,7 +91,10 @@ export function pageRemoteFailure(error: unknown) {
     return {
       code: 'gateway/unavailable',
       message: error.message,
-      details: { stage: error.stage },
+      details: {
+        stage: error.stage,
+        ...(error.claimTiming && { claimTiming: error.claimTiming }),
+      },
     };
   if (error instanceof DEntryNativeRootRejected)
     return {

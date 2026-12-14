@@ -9,7 +9,8 @@ const use = "globalThis[Symbol.for('allrice.bench-42.web-publication')]";
 
 export function webPublicationSource(source) {
   const publish = 'await publish(proof, token, pinned, enqueue).catch(';
-  const claim = 'followClaims.set(id, now);';
+  const claim =
+    'followClaims.set(id, { started: now, streamId: offer.streamId });';
   const enqueue = 'sent = Promise.all(values.map(send));';
   const join = /frameLog\.phase = 'browser-send';\s+await sent;/u.exec(
     source,

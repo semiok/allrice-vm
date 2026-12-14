@@ -1,24 +1,18 @@
 import { DEntrySelectionInputSchema, UuidSchema } from '@allrice/contracts';
-import { cookies, headers } from 'next/headers';
+import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import {
   DataAccessError,
-  EmployeeInstanceError,
   IdentityError,
   findExistingDEntryAccountThread,
   isDEntryFirstEmployee,
   prepareDEntryEntryAssignments,
-  requireDEntryNativeIdentity,
 } from '@allrice/database';
 import {
   findDEntryCreationWorkspace,
   findDEntryEmployee,
 } from '../../../lib/d-entry/entry-threads';
 import { readStartupProfileAssetUrls } from '../../../lib/d-entry/released-profile-assets';
-import {
-  accountSelectionCookie,
-  readAccountSelection,
-} from '../../../lib/d-entry/account-selection';
 import { primeAccountEntry } from '../../../lib/d-entry/account-workbench-http';
 import {
   extractPgConcurrencyError,
@@ -34,35 +28,6 @@ import {
 } from './employee-entry-transition';
 
 export const dynamic = 'force-dynamic';
-
-async function restoreSelection(
-  context: NonNullable<Awaited<ReturnType<typeof getRequestContext>>>,
-) {
-  if (context.actor.type !== 'user') return null;
-  const key = accountSelectionCookie(context.organizationId, context.actor.id);
-  const saved = readAccountSelection((await cookies()).get(key)?.value);
-  if (
-    !saved ||
-    (context.workspaceId && context.workspaceId !== saved.workspaceId)
-  )
-    return null;
-  try {
-    await requireDEntryNativeIdentity(context, saved);
-    return saved;
-  } catch (error) {
-    if (
-      (error instanceof DataAccessError || error instanceof IdentityError) &&
-      ['authorization_denied', 'not_found'].some((code) => code === error.code)
-    )
-      return null;
-    if (
-      error instanceof EmployeeInstanceError &&
-      error.code === 'instance_archived'
-    )
-      return null;
-    throw error;
-  }
-}
 
 export default async function EmployeeNativeEntryPage({
   searchParams,
@@ -129,9 +94,7 @@ export default async function EmployeeNativeEntryPage({
     )
       return <EmployeeAccountUnavailable status="denied" />;
     try {
-      let selection =
-        (await restoreSelection(context)) ??
-        (await findDEntryEmployee(context));
+      let selection = await findDEntryEmployee(context);
       if (!selection && context.actor.type === 'user') {
         const workspaceId = await findDEntryCreationWorkspace(context);
         if (workspaceId) {

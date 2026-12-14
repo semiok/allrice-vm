@@ -5037,7 +5037,6 @@ suite(
         { controlAccountWorkbench, renderAccountWorkbenchDocument },
         { POST: createConversation },
         { default: employeeEntryPage },
-        { accountSelectionCookie },
       ] = await Promise.all([
         vi.importActual<{
           AllRiceHttpServer: new (
@@ -5079,12 +5078,6 @@ suite(
             searchParams: Promise<Record<string, string>>;
           }): Promise<{ props: { href?: string; selection?: unknown } }>;
         }>('../../../web/app/chatflow/4.0/page.tsx'),
-        vi.importActual<{
-          accountSelectionCookie(
-            organizationId: string,
-            personId: string,
-          ): string;
-        }>('../../../web/lib/d-entry/account-selection.ts'),
       ]);
 
       const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
@@ -5235,16 +5228,11 @@ suite(
           workspaceId: f.owner.workspaceId,
           employeeInstanceId: f.employee!.id,
         };
-        const savedSelection =
-          accountSelectionCookie(f.owner.organizationId, f.personId) +
-          '=' +
-          encodeURIComponent(JSON.stringify(sel1));
-        const defaultEntry = () =>
-          fetch(`${webOrigin}/chatflow/4.0`, {
-            headers: {
-              ...webHeaders,
-              cookie: webHeaders.cookie + '; ' + savedSelection,
-            },
+        const entryFor = (
+          selection: typeof employeeSelection & { threadId?: string },
+        ) =>
+          fetch(`${webOrigin}/chatflow/4.0?` + new URLSearchParams(selection), {
+            headers: webHeaders,
           });
 
         // Open BOTH threads on V1 through real Web + Worker path.
@@ -5274,7 +5262,7 @@ suite(
           expect(v1Root2).toBeTruthy();
           mux1.close();
 
-          const priorEntry = await defaultEntry();
+          const priorEntry = await entryFor(sel1);
           expect(priorEntry.status).toBe(200);
           expect(await priorEntry.json()).toMatchObject({ selection: sel1 });
 
@@ -5302,7 +5290,7 @@ suite(
           await expect(
             findExistingDEntryAccountThread(f.owner, employeeSelection),
           ).resolves.toBeNull();
-          const recoveredEntry = await defaultEntry();
+          const recoveredEntry = await entryFor(employeeSelection);
           expect(recoveredEntry.status).toBe(200);
           expect(await recoveredEntry.json()).toEqual({
             selection: employeeSelection,

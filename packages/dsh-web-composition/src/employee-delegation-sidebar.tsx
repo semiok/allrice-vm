@@ -2,6 +2,7 @@ import {
   type ComponentType,
   createContext,
   useContext,
+  useMemo,
   useEffect,
   useState,
   useSyncExternalStore,
@@ -24,6 +25,7 @@ import type {
   PropsRuntime,
 } from '@deepseek-ai/dsh-client-ui-slots';
 import type { DEntryDelegationTeam } from '@allrice/contracts';
+import type {} from '@deepseek-ai/dsh-client-ui-subagent/client';
 import {
   findAccountWorkbenchRoot,
   type AccountWorkbenchRoot,
@@ -34,16 +36,24 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
+import {
+  sessionHistoryDenied,
+  sidebarRetryDelay,
+  useSidebarHistory,
+} from './employee-sidebar-history';
+import { childTaskTitle } from './child-pane.cjs';
 import css from './employee-delegation-sidebar.module.css';
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
     allriceTeamConversation: unknown;
+    allriceChildHistory: unknown;
   }
 }
 
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   interface SlotMap {
+    'allrice.child.conversation': { kind: 'single'; scope: 'session' };
     'allrice.team.conversation': {
       kind: 'single';
       scope: 'session';
@@ -89,25 +99,28 @@ type TeamHistory = {
   stop: AbortController;
   readers: number;
 };
-type HeldConversation = {
-  target: ConversationTab;
-  signal: AbortSignal;
-  reference: SessionReference;
-  unavailable(): void;
-};
+const withdrawnText = '这段会话已失去访问权限。';
+const noHistory = AbortSignal.abort();
 
 function ConversationStatus({
   children,
   loading = false,
+  retry,
 }: {
   children: string;
   loading?: boolean;
+  retry?(): void;
 }) {
   return (
-    <p className={css.conversationStatus} role="status">
+    <div className={css.conversationStatus} role="status">
       {loading && <StateDot state="ongoing" />}
       <span>{children}</span>
-    </p>
+      {retry && (
+        <Button variant="outline" size="sm" onClick={retry}>
+          重试
+        </Button>
+      )}
+    </div>
   );
 }
 
@@ -115,11 +128,9 @@ function Conversation({
   reference,
   SessionProvider,
   renderSlot,
-  unavailable,
   canStop,
 }: PropsRenderSlots<'allrice.team.conversation'> & {
   reference: SessionReference;
-  unavailable(): void;
   canStop(): boolean;
 }) {
   const session = reference.binding.session;
@@ -127,7 +138,6 @@ function Conversation({
     (listener) => session.subscribe(listener),
     () => session.getSnapshot(),
   );
-  const failed = removed || openState === 'error';
   const [stopping, setStopping] = useState(false);
   const [stopFailed, setStopFailed] = useState(false);
   useEffect(() => {
@@ -136,10 +146,8 @@ function Conversation({
       setStopFailed(false);
     }
   }, [running]);
-  useEffect(() => {
-    if (failed) unavailable();
-  }, [failed, unavailable]);
-  if (failed) return <ConversationStatus>{unavailableText}</ConversationStatus>;
+  if (removed || openState === 'error')
+    return <ConversationStatus loading>{loadingText}</ConversationStatus>;
   if (openState !== 'open')
     return <ConversationStatus loading>{loadingText}</ConversationStatus>;
   if (blank && !running)
@@ -313,8 +321,13 @@ export function bindEmployeeDelegationSidebar(
       return state.root !== current || state.busy ? undefined : null;
     }
     const target = teams.get(current)?.tabs.get(threadId);
-    if (target === 'read-failed') return null;
-    if (target?.root && target.root !== findRoot(target.member)) return null;
+    if (
+      target &&
+      target !== 'read-failed' &&
+      target.root &&
+      target.root !== findRoot(target.member)
+    )
+      return null;
     return target;
   }
 
@@ -345,15 +358,52 @@ export function bindEmployeeDelegationSidebar(
       let label = member.employeeName;
       for (let index = 2; labels.has(label); index++)
         label = member.employeeName + ' · ' + index;
-      tabs.set(member.threadId, {
+      const target = {
         member,
         root,
         source,
         label,
         stop: new AbortController(),
-      });
+      };
+      tabs.set(member.threadId, target);
+      watchMember(target);
     }
     publish();
+  }
+
+  function watchMember(target: ConversationTab) {
+    const id = target.member.nativeSessionId as SessionReference['sessionId'];
+    const signal = AbortSignal.any([
+      target.stop.signal,
+      target.source.signal,
+      ...(target.root ? [target.root.signal] : []),
+    ]);
+    let seen = false;
+    const update = () => {
+      const { ids, phase } = ctx.sessions.list.getSnapshot();
+      const present = ids.includes(id);
+      if (
+        (target.root && target.root !== findRoot(target.member)) ||
+        ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id) ||
+        (seen && phase === 'ready' && !present)
+      ) {
+        forget(target);
+        return;
+      }
+      seen ||= present;
+    };
+    const off = [
+      ctx.sessions.list.subscribe(update),
+      ctx.workspaces.list.subscribe(update),
+      port.subscribeDirectory(update),
+    ];
+    const clear = () => {
+      for (const stop of off) stop();
+      if (target.root?.signal.aborted) forget(target);
+    };
+    if (signal.aborted) clear();
+    else signal.addEventListener('abort', clear, { once: true });
+    update();
   }
 
   function sameMember(row: Member, member: Omit<Member, 'employeeName'>) {
@@ -398,14 +448,30 @@ export function bindEmployeeDelegationSidebar(
         signal.throwIfAborted();
         if (selected() !== source) throw Error('Team unavailable');
         state.roster = [team.lead, ...team.tasks];
+        for (const tab of ctx.sidebarRight.openTabs.getSnapshot()) {
+          if (
+            tab.kind !== tabKind ||
+            tab.sessionId !== source.root.target.nativeSessionId
+          )
+            continue;
+          const id = memberThread(tab.contentId, source);
+          if (!id || state.tabs.has(id)) continue;
+          const member = memberInTeam(source, state.roster, id);
+          if (member) remember(source, member);
+          else {
+            state.tabs.set(id, null);
+            publish();
+          }
+        }
         for (const [id, target] of state.tabs) {
           const member = memberInTeam(source, state.roster, id);
-          if (target === 'read-failed' && member) remember(source, member);
-          else if (
-            target &&
-            target !== 'read-failed' &&
-            (!member || !sameMember(member, target.member))
-          )
+          if (target === 'read-failed') {
+            if (member) remember(source, member);
+            else {
+              state.tabs.set(id, null);
+              publish();
+            }
+          } else if (target && (!member || !sameMember(member, target.member)))
             forget(target);
         }
         return team;
@@ -418,8 +484,11 @@ export function bindEmployeeDelegationSidebar(
           error.name === 'DelegationStatusUnavailable'
         ) {
           state.roster = undefined;
-          for (const target of state.tabs.values())
+          for (const [id, target] of state.tabs) {
             if (target && target !== 'read-failed') forget(target);
+            else state.tabs.set(id, null);
+          }
+          publish();
         }
         throw error;
       })
@@ -458,24 +527,31 @@ export function bindEmployeeDelegationSidebar(
   ) {
     const state = teamFor(source);
     const { tabs } = state;
-    if (tabs.has(threadId) || tabSignal.aborted) return;
-    // rc.2 keeps the address in the source session's layout. The address is
-    // a lookup hint. Read the team again to establish the new Host selection's
-    // history scope before retaining any member or displaying their name.
-    const team = await readTeam(source, tabSignal).catch(() => undefined);
-    if (
-      state.stop.signal.aborted ||
-      tabSignal.aborted ||
-      selected() !== source ||
-      tabs.has(threadId)
-    )
-      return;
-    const member = team && memberInTeam(source, state.roster ?? [], threadId);
-    if (member) remember(source, member);
-    else {
-      tabs.set(threadId, team ? null : 'read-failed');
+    const unchanged = () =>
+      !state.stop.signal.aborted &&
+      !tabSignal.aborted &&
+      selected() === source &&
+      (!tabs.has(threadId) || tabs.get(threadId) === 'read-failed');
+    const attempt = AbortSignal.any([tabSignal, AbortSignal.timeout(4500)]);
+    if (!unchanged()) return false;
+    try {
+      const team = await readTeam(source, attempt);
+      attempt.throwIfAborted();
+      if (!unchanged()) return false;
+      const member = memberInTeam(source, [team.lead, ...team.tasks], threadId);
+      if (member) remember(source, member);
+      else {
+        tabs.set(threadId, null);
+        publish();
+      }
+    } catch (error) {
+      if (!unchanged()) return false;
+      const denied = sessionHistoryDenied(error);
+      tabs.set(threadId, denied ? null : 'read-failed');
       publish();
+      return !denied;
     }
+    return false;
   }
 
   const subscribe = (listener: () => void) => {
@@ -492,29 +568,64 @@ export function bindEmployeeDelegationSidebar(
   };
 
   function useTarget(tab: SidebarRightTabInfo['tab'], sessionId: string) {
+    return useSyncExternalStore(subscribe, () =>
+      resolve(tab.contentId, sessionId),
+    );
+  }
+
+  function useRestore(
+    tab: SidebarRightTabInfo['tab'],
+    sessionId: string,
+    enabled: boolean,
+  ) {
     const { contentId, signal, visible, actions } = tab;
-    const source = useSyncExternalStore(subscribe, () => {
-      const current = currentRoot(sessionId);
-      // A tab from a different source is invalid even without a team grant.
-      return current && (!memberThread(contentId, current) || hasTeam(current))
-        ? current
-        : null;
-    });
-    const target = useSyncExternalStore(subscribe, () =>
-      resolve(contentId, sessionId),
+    const source = useSyncExternalStore(subscribe, () =>
+      currentRoot(sessionId),
+    );
+    const available = useSyncExternalStore(
+      subscribe,
+      () => source !== null && hasTeam(source),
     );
     const generation = useSyncExternalStore(
       subscribe,
       () => source && grantGeneration(source),
     );
+    const [revision, setRevision] = useState(0);
     useEffect(() => {
-      if (!source || signal.aborted) return;
+      if (!source || signal.aborted || !visible) return;
       const threadId = memberThread(contentId, source);
-      if (!threadId) actions.close();
-      else if (visible && target === undefined)
-        void restore(source, threadId, signal);
-    }, [source, contentId, signal, visible, actions, target, generation]);
-    return target;
+      if (!threadId) {
+        actions.close();
+        return;
+      }
+      if (!enabled || !available) return;
+      const stop = new AbortController();
+      const active = AbortSignal.any([signal, stop.signal, source.signal]);
+      let count = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      async function read() {
+        const again = await restore(source!, threadId!, active);
+        const delay = sidebarRetryDelay[count++];
+        if (!active.aborted && again && delay !== undefined)
+          timer = setTimeout(() => void read(), delay);
+      }
+      void read();
+      return () => {
+        stop.abort();
+        clearTimeout(timer);
+      };
+    }, [
+      source,
+      contentId,
+      signal,
+      visible,
+      actions,
+      enabled,
+      available,
+      generation,
+      revision,
+    ]);
+    return () => setRevision((value) => value + 1);
   }
 
   function grantFor(source: EmployeeAccountActiveRoot) {
@@ -636,6 +747,64 @@ export function bindEmployeeDelegationSidebar(
     return history.reference;
   }
 
+  async function waitForMember(
+    id: SessionReference['sessionId'],
+    signal: AbortSignal,
+  ) {
+    const known = () => ctx.sessions.list.getSnapshot().ids.includes(id);
+    if (known()) return;
+    await new Promise<void>((resolve, reject) => {
+      const ready = () => {
+        if (known()) finish();
+      };
+      const abort = () => finish(signal.reason);
+      const off = ctx.sessions.list.subscribe(ready);
+      function finish(reason?: unknown) {
+        off();
+        signal.removeEventListener('abort', abort);
+        if (reason) reject(reason);
+        else resolve();
+      }
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+      else if (known()) finish();
+      else void ctx.sessions.refresh().catch(finish);
+    });
+  }
+
+  async function reopenMember(
+    target: ConversationTab,
+    signal: AbortSignal,
+    recovering: boolean,
+  ) {
+    const id = target.member.nativeSessionId as SessionReference['sessionId'];
+    if (recovering) {
+      const team = await readTeam(
+        target.source,
+        AbortSignal.any([signal, AbortSignal.timeout(4500)]),
+      );
+      const current = memberInTeam(
+        target.source,
+        [team.lead, ...team.tasks],
+        target.member.threadId,
+      );
+      if (!current || !sameMember(current, target.member))
+        throw new DOMException('Team history withdrawn', 'NotAllowedError');
+    }
+    signal.throwIfAborted();
+    if (
+      selected() !== target.source ||
+      target.stop.signal.aborted ||
+      (target.root && target.root !== findRoot(target.member))
+    )
+      throw new DOMException('Team history withdrawn', 'NotAllowedError');
+    if (ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id))
+      throw new DOMException('Team history archived', 'NotAllowedError');
+    await waitForMember(id, signal);
+    signal.throwIfAborted();
+    return holdHistory(target, id, signal);
+  }
+
   function canStop(nativeSessionId: string) {
     const source = selected();
     if (!source) return false;
@@ -666,8 +835,10 @@ export function bindEmployeeDelegationSidebar(
     ctx.sidebarRightTabs.register({
       id: tabKind,
       kind: tabKind,
-      keepMounted: true,
-      canOpen: (address) => !!resolve(address),
+      canOpen: (address) => {
+        const target = resolve(address);
+        return !!target && target !== 'read-failed';
+      },
       // The DSH layout persists this fallback. Keep business data in the
       // live title seat, with the same lifetime as the tab's contents.
       title: () => fallbackTitle,
@@ -683,7 +854,9 @@ export function bindEmployeeDelegationSidebar(
         const { tab } = useTabInfo();
         const target = useTarget(tab, sessionId);
         if (target === undefined) return loadingText;
-        return target?.label ?? fallbackTitle;
+        return target && target !== 'read-failed'
+          ? target.label
+          : fallbackTitle;
       },
     ),
   );
@@ -704,80 +877,50 @@ export function bindEmployeeDelegationSidebar(
         PropsRenderSlots<'allrice.team.conversation'>) {
         const { tab } = useTabInfo();
         const target = useTarget(tab, sessionId);
-        const id = target?.member.nativeSessionId as
-          SessionReference['sessionId'] | undefined;
-        const known = useSyncExternalStore(
-          (listener) => ctx.sessions.list.subscribe(listener),
-          () =>
-            id !== undefined &&
-            ctx.sessions.list.getSnapshot().ids.includes(id),
+        const retryRoster = useRestore(
+          tab,
+          sessionId,
+          target === undefined || target === 'read-failed',
         );
-        const [held, setHeld] = useState<HeldConversation | null>(null);
-        useEffect(() => {
-          if (!target || !id) return;
-          const stop = new AbortController();
-          const signal = AbortSignal.any([
-            stop.signal,
-            tab.signal,
-            target.stop.signal,
-            target.source.signal,
-            ...(target.root ? [target.root.signal] : []),
-            lifetime,
-          ]);
-          if (signal.aborted) return;
-          if (known) {
-            try {
-              const reference = holdHistory(target, id, signal);
-              setHeld({
-                target,
-                signal,
-                reference,
-                unavailable() {
-                  forget(target);
-                  stop.abort();
-                },
-              });
-            } catch {
-              if (!signal.aborted) forget(target);
-              stop.abort();
-            }
-          } else {
-            void ctx.sessions
-              .refresh()
-              .then(() => {
-                // The first refresh can join an older request that started
-                // before the delegated session was published.
-                if (
-                  !signal.aborted &&
-                  !ctx.sessions.list.getSnapshot().ids.includes(id)
-                )
-                  return ctx.sessions.refresh();
-              })
-              .then(() => {
-                if (
-                  !signal.aborted &&
-                  !ctx.sessions.list.getSnapshot().ids.includes(id)
-                )
-                  forget(target);
-              })
-              .catch(() => {
-                if (!signal.aborted) forget(target);
-              });
-          }
-          return () => stop.abort();
-        }, [target, id, known, tab.signal, tab.navigation.revision]);
-
+        const member = target && target !== 'read-failed' ? target : undefined;
+        const authority = useMemo(
+          () =>
+            tab.visible && member
+              ? AbortSignal.any([
+                  tab.signal,
+                  member.source.signal,
+                  member.stop.signal,
+                  lifetime,
+                  ...(member.root ? [member.root.signal] : []),
+                ])
+              : noHistory,
+          [member, tab.signal, tab.visible, tab.navigation.revision],
+        );
+        const { history, retry } = useSidebarHistory(
+          member,
+          authority,
+          reopenMember,
+          forget,
+        );
         return (
           <div className={css.transcript} data-team-conversation="">
-            {target === null ? (
-              <ConversationStatus>{unavailableText}</ConversationStatus>
-            ) : held && held.target === target && !held.signal.aborted ? (
+            {target === null || history?.phase === 'denied' ? (
+              <ConversationStatus>{withdrawnText}</ConversationStatus>
+            ) : target === 'read-failed' ? (
+              <ConversationStatus retry={retryRoster}>
+                {unavailableText}
+              </ConversationStatus>
+            ) : history?.phase === 'recovering' ? (
+              <ConversationStatus retry={retry}>
+                {unavailableText}
+              </ConversationStatus>
+            ) : history?.phase === 'open' ? (
               <Conversation
                 {...slots}
-                reference={held.reference}
-                unavailable={held.unavailable}
+                reference={history.reference}
                 canStop={() =>
-                  !held.signal.aborted && canStop(held.reference.sessionId)
+                  !history.signal.aborted &&
+                  canStop(history.reference.sessionId)
                 }
               />
             ) : (
@@ -880,4 +1023,218 @@ export function bindEmployeeDelegationSidebar(
       );
     },
   };
+}
+
+const childTab = 'allrice-subagent-history';
+type ChildHistory = {
+  source: EmployeeAccountActiveRoot;
+  child: SessionReference['sessionId'];
+  parent: string;
+};
+
+function childTarget(
+  contentId: string,
+  source: EmployeeAccountActiveRoot,
+): ChildHistory | undefined {
+  const url = URL.canParse(contentId) ? new URL(contentId) : undefined;
+  if (url?.protocol !== 'dsh-resource:' || url.hostname !== childTab) return;
+  const parent = url.searchParams.get('parent');
+  const encoded = url.pathname.split('/')[2];
+  if (!encoded || !parent || url.pathname !== '/session/' + encoded) return;
+  try {
+    const child = decodeURIComponent(encoded);
+    if (child.length > 256 || parent.length > 256) return;
+    return { source, child: child as SessionReference['sessionId'], parent };
+  } catch {
+    return;
+  }
+}
+
+/** Keep the native child conversation slot and address contract. The visible
+ * occurrence owns the replaceable reference, including recovery after EOF. */
+export function bindEmployeeChildHistory(
+  ctx: Context,
+  selection: EmployeeAccountSelection,
+) {
+  ctx.effect(() =>
+    ctx.sidebarRightTabs.register({
+      id: childTab,
+      kind: childTab,
+      title: () => '子智能体',
+      canOpen(address) {
+        const source = selection.getSnapshot();
+        return !!source && Boolean(childTarget(address, source));
+      },
+    }),
+  );
+  ctx.slots.inject('allrice.child.conversation', () =>
+    ctx.slots.register(
+      { name: 'allrice.child.conversation' },
+      EmbeddedConversation,
+    ),
+  );
+  const deniedChildren = new WeakMap<EmployeeAccountActiveRoot, Set<string>>();
+  const childObservers = new Set<() => void>();
+  const keyFor = ({ parent, child }: ChildHistory) => parent + '/' + child;
+  const isDenied = (target: ChildHistory) =>
+    deniedChildren.get(target.source)?.has(keyFor(target)) === true;
+  function denyChild(target: ChildHistory) {
+    if (isDenied(target)) return;
+    let keys = deniedChildren.get(target.source);
+    if (!keys) deniedChildren.set(target.source, (keys = new Set()));
+    keys.add(keyFor(target));
+    for (const listener of childObservers) listener();
+  }
+  const subscribeChild = (listener: () => void) => {
+    childObservers.add(listener);
+    const off = [
+      selection.subscribe(listener),
+      ctx.sessions.list.subscribe(listener),
+      ctx.workspaces.list.subscribe(listener),
+    ];
+    return () => {
+      childObservers.delete(listener);
+      for (const stop of off) stop();
+    };
+  };
+  function childAddress(target: ChildHistory) {
+    const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds;
+    if (isDenied(target) || archived.includes(target.child)) return 'denied';
+    const address = ctx.sessions.subagentAddress(target.child);
+    if (!address) return;
+    if (address.parentSessionId !== target.parent) return 'denied';
+    const root = target.source.root.target.nativeSessionId;
+    const seen = new Set([target.child]);
+    let next = address.parentSessionId;
+    while (next !== root) {
+      if (seen.has(next) || archived.includes(next)) return 'denied';
+      seen.add(next);
+      const ancestor = ctx.sessions.subagentAddress(next);
+      if (!ancestor) return;
+      next = ancestor.parentSessionId;
+    }
+    return archived.some((id) => id === root) ? 'denied' : address;
+  }
+  function watchChild(
+    target: ChildHistory,
+    signal: AbortSignal,
+    withdraw: () => void,
+  ) {
+    const inspect = () => {
+      const address = childAddress(target);
+      if (
+        address === 'denied' ||
+        (!address && ctx.sessions.list.getSnapshot().phase === 'ready')
+      )
+        withdraw();
+    };
+    const off = subscribeChild(inspect);
+    signal.addEventListener('abort', off, { once: true });
+    inspect();
+  }
+  ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+    ctx.slots.register(
+      { name: 'sidebar.right.pane.tab.title', key: childTab, priority: -200 },
+      ({ useTabInfo }: PropsRuntime<'sidebar.right.pane.tab.title'>) => {
+        const { tab } = useTabInfo();
+        const title = useSyncExternalStore(subscribeChild, () => {
+          const source = selection.getSnapshot();
+          const target =
+            source &&
+            !source.signal.aborted &&
+            childTarget(tab.contentId, source);
+          const address = target && childAddress(target);
+          return address && address !== 'denied'
+            ? childTaskTitle(tab.contentId, ctx.sessions.list.getSnapshot())
+            : '子智能体';
+        });
+        return <span title={title}>{title}</span>;
+      },
+    ),
+  );
+  async function reopenChild(
+    target: ChildHistory,
+    signal: AbortSignal,
+    recovering: boolean,
+  ) {
+    if (recovering || !ctx.sessions.subagentAddress(target.child))
+      await ctx.sessions.refresh();
+    signal.throwIfAborted();
+    if (selection.getSnapshot() !== target.source)
+      throw new DOMException('Selection changed', 'AbortError');
+    const address = childAddress(target);
+    if (address === 'denied')
+      throw new DOMException('Child history withdrawn', 'NotAllowedError');
+    if (!address) throw Error('Child catalog unavailable');
+    const reference = ctx.sessions.retain(address, {
+      source: 'allriceChildHistory',
+      signal,
+    });
+    const release = () => reference.release();
+    if (signal.aborted) release();
+    else signal.addEventListener('abort', release, { once: true });
+    return reference;
+  }
+  ctx.slots.inject('sidebar.right.pane.tab', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.pane.tab',
+        key: childTab,
+        priority: -100,
+        children: {
+          'allrice.child.conversation': { kind: 'single', scope: 'session' },
+        },
+      },
+      function ChildHistoryTab({
+        useTabInfo,
+        SessionProvider,
+        renderSlot,
+      }: PropsRuntime<'sidebar.right.pane.tab'> &
+        PropsRenderSlots<'allrice.child.conversation'>) {
+        const { tab } = useTabInfo();
+        const source = useSyncExternalStore(
+          selection.subscribe,
+          selection.getSnapshot,
+        );
+        const target = useMemo(
+          () => (source && childTarget(tab.contentId, source)) || undefined,
+          [source, tab.contentId],
+        );
+        const authority = useMemo(
+          () =>
+            target && tab.visible
+              ? AbortSignal.any([target.source.signal, tab.signal])
+              : noHistory,
+          [target, tab.signal, tab.visible, tab.navigation.revision],
+        );
+        const denied = useSyncExternalStore(subscribeChild, () =>
+          target ? childAddress(target) === 'denied' : false,
+        );
+        const { history, retry } = useSidebarHistory(
+          denied ? undefined : target,
+          authority,
+          reopenChild,
+          denyChild,
+          watchChild,
+        );
+        return (
+          <div className={css.transcript} data-sidebar-chat="">
+            {denied || history?.phase === 'denied' ? (
+              <ConversationStatus>{withdrawnText}</ConversationStatus>
+            ) : history?.phase === 'recovering' ? (
+              <ConversationStatus retry={retry}>
+                {unavailableText}
+              </ConversationStatus>
+            ) : history?.phase === 'open' ? (
+              <SessionProvider session={history.reference}>
+                {renderSlot('allrice.child.conversation', {})}
+              </SessionProvider>
+            ) : (
+              <ConversationStatus loading>{loadingText}</ConversationStatus>
+            )}
+          </div>
+        );
+      },
+    ),
+  );
 }

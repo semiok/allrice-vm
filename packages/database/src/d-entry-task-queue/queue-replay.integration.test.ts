@@ -335,8 +335,63 @@ suite('A4 replay of rows persisted before the queue split', () => {
     const queued = await live.enqueuePrompt(
       context,
       binding,
-      { requestId, input: {} },
+      {
+        requestId,
+        input: {
+          request: {
+            requestId,
+            content: [{ type: 'text', text: '待核对的首问' }],
+          },
+        },
+      },
       AbortSignal.timeout(5_000),
+    );
+    expect(
+      await live.readPromptReceipt(context, binding.threadId, requestId),
+    ).toEqual({
+      requestId,
+      state: 'queued',
+      nativeAccepted: false,
+    });
+    expect(
+      await live.readPromptReceipt(context, binding.threadId, randomUUID()),
+    ).toBeNull();
+    expect(
+      (await live.read(context, undefined, binding.threadId)).firstPrompt,
+    ).toEqual({
+      requestId,
+      state: 'queued',
+      nativeAccepted: false,
+      text: '待核对的首问',
+    });
+    const duplicates = await Promise.all(
+      Array.from({ length: 2 }, () => {
+        const duplicateId = randomUUID();
+        return live.enqueuePrompt(
+          context,
+          binding,
+          {
+            requestId: duplicateId,
+            input: {
+              request: {
+                requestId: duplicateId,
+                content: [{ type: 'text', text: '另一条请求' }],
+              },
+            },
+          },
+          AbortSignal.timeout(5_000),
+          undefined,
+          { guardFirstPrompt: true },
+        );
+      }),
+    );
+    expect(duplicates).toEqual(
+      Array.from({ length: 2 }, () => ({
+        id: queued.id,
+        state: 'queued',
+        unresolvedFirstPrompt: true,
+        originalRequestId: requestId,
+      })),
     );
     const accepted = await live.arm(
       host,
@@ -367,6 +422,172 @@ suite('A4 replay of rows persisted before the queue split', () => {
     expect(
       await live.terminal(host, resume, 'succeeded', 'resume-terminal', exact),
     ).toBe(true);
+    const otherLogin = randomUUID();
+    await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+      values (${otherLogin},${personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+    const freshContext = { ...context, sessionId: otherLogin };
+    const cancelledRequestId = randomUUID();
+    const cancelled = await live.enqueuePrompt(
+      freshContext,
+      binding,
+      {
+        requestId: cancelledRequestId,
+        input: {
+          request: {
+            requestId: cancelledRequestId,
+            content: [{ type: 'text', text: '由用户取消的提问' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+    );
+    expect(await live.cancel(freshContext, cancelled.id)).toBe('cancelled');
+    expect(
+      await live.readPromptReceipt(
+        freshContext,
+        binding.threadId,
+        cancelledRequestId,
+      ),
+    ).toEqual({
+      requestId: cancelledRequestId,
+      state: 'cancelled',
+      nativeAccepted: false,
+    });
+    const rejectedId = randomUUID();
+    await live.enqueuePrompt(
+      freshContext,
+      binding,
+      {
+        requestId: rejectedId,
+        input: {
+          request: {
+            requestId: rejectedId,
+            content: [{ type: 'text', text: '请保持可编辑' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+      undefined,
+      { guardFirstPrompt: true },
+    );
+    const rejected = await live.arm(
+      host,
+      (await live.reserve(host))!,
+      'dispatch',
+    );
+    if (!rejected?.attempt) throw Error('fixture_rejected_prompt');
+    const notAccepted = 'fixture-confirmed-not-accepted';
+    expect(
+      await live.noteNoAcceptance(host, rejected, {
+        retryable: false,
+        receiptId: notAccepted,
+      }),
+    ).toBe(true);
+    expect(await live.terminal(host, rejected, 'failed', notAccepted)).toBe(
+      true,
+    );
+    expect(
+      await live.readPromptReceipt(freshContext, binding.threadId, rejectedId),
+    ).toMatchObject({
+      state: 'failed',
+      nativeAccepted: false,
+      nativeNotAccepted: true,
+    });
+    expect(
+      (await live.read(freshContext, undefined, binding.threadId)).firstPrompt,
+    ).toMatchObject({
+      requestId: rejectedId,
+      nativeNotAccepted: true,
+      text: '请保持可编辑',
+    });
+    const failedRequestId = randomUUID();
+    const failedTicket = await live.enqueuePrompt(
+      freshContext,
+      binding,
+      {
+        requestId: failedRequestId,
+        input: {
+          request: {
+            requestId: failedRequestId,
+            content: [{ type: 'text', text: '留存的首轮提问' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+    );
+    const failed = await live.arm(
+      host,
+      (await live.reserve(host))!,
+      'dispatch',
+    );
+    if (!failed?.attempt) throw Error('fixture_failed_prompt_dispatch');
+    expect(failed.id).toBe(failedTicket.id);
+    const failedAck = {
+      receiptId: 'failure-ack',
+      messageId: failed.attempt.attemptId,
+      cursor: 9,
+    };
+    expect(await live.accepted(host, failed, failedAck)).toBe(true);
+    expect(
+      await live.terminal(
+        host,
+        failed,
+        'failed',
+        'failure-terminal',
+        failedAck,
+      ),
+    ).toBe(true);
+    expect(
+      await live.readPromptReceipt(
+        freshContext,
+        binding.threadId,
+        failedRequestId,
+      ),
+    ).toEqual({
+      requestId: failedRequestId,
+      state: 'failed',
+      nativeAccepted: true,
+    });
+    expect(
+      (await live.read(freshContext, undefined, binding.threadId)).firstPrompt,
+    ).toEqual({
+      requestId: failedRequestId,
+      state: 'failed',
+      nativeAccepted: true,
+      text: '留存的首轮提问',
+    });
+    expect(
+      (await live.read(context, undefined, binding.threadId)).firstPrompt,
+    ).toBeUndefined();
+    expect(
+      await live.readPromptReceipt(
+        { ...context, sessionId: otherLogin },
+        binding.threadId,
+        requestId,
+      ),
+    ).toBeNull();
+    await db`update person_virtual_machines set phase='deleted', disk_retained=false where vm_id=${vmId}`;
+    try {
+      expect(
+        await live.readPromptReceipt(
+          freshContext,
+          binding.threadId,
+          failedRequestId,
+        ),
+      ).toBeNull();
+      expect(
+        (await live.read(freshContext, undefined, binding.threadId))
+          .firstPrompt,
+      ).toBeUndefined();
+    } finally {
+      await db`update person_virtual_machines set phase='running', disk_retained=true where vm_id=${vmId}`;
+    }
+    await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${binding.threadId}`;
+    await expect(
+      live.readPromptReceipt(context, binding.threadId, requestId),
+    ).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
   });
 
   it('never claims an updated row after the independent queued-cancel writer commits', async () => {

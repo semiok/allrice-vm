@@ -1059,7 +1059,10 @@ describe('account workbench browser focus', () => {
     pending[0]!.acknowledge();
     await Promise.all([committed, focused]);
     expect(history.pushState).toHaveBeenCalledOnce();
-    expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+    expect(
+      vi.mocked(history.pushState).mock.calls[0]?.[2]?.toString(),
+    ).toContain('threadId=' + next.threadId);
+    expect(document.cookie).toBe('');
   });
 
   it.each(['accepted', 'denied'] as const)(
@@ -1107,7 +1110,10 @@ describe('account workbench browser focus', () => {
       pending[1]!.acknowledge();
       await expect(models).resolves.toMatchObject({ status: 200 });
       expect(history.pushState).toHaveBeenCalledOnce();
-      expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+      expect(
+        vi.mocked(history.pushState).mock.calls[0]?.[2]?.toString(),
+      ).toContain('threadId=' + next.threadId);
+      expect(document.cookie).toBe('');
       expect(denied).not.toHaveBeenCalled();
       off?.();
     },
@@ -2858,6 +2864,36 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         'Sensitive User Title',
       ]) {
         expect(serialized).not.toContain(forbidden);
+      }
+
+      const observed = new AbortController();
+      const postBoot = createAccountWorkbenchTiming(observed.signal);
+      try {
+        for (const kind of ['switch', 'new'] as const) {
+          const attempt = postBoot.onSelectStart(kind);
+          attempt.mark('navigation');
+          attempt.mark('receipt');
+          attempt.mark('directory');
+          attempt.finish('committed');
+          attempt.finish('cancelled');
+        }
+        expect(
+          timingEvents.filter(({ phase }) => phase === 'selection'),
+        ).toEqual(
+          ['switch', 'new'].map((kind) =>
+            expect.objectContaining({
+              kind,
+              outcome: 'committed',
+              startup: false,
+              durationMs: expect.any(Number),
+              navigationReadyMs: expect.any(Number),
+              hostReceiptMs: expect.any(Number),
+              directoryPublishedMs: expect.any(Number),
+            }),
+          ),
+        );
+      } finally {
+        observed.abort();
       }
 
       // Clean cancel() disconnects observer when composer never mounts.

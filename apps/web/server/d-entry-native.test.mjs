@@ -295,6 +295,7 @@ it('uses the Guest-measured work once and retires only the expired or denied fol
           type: 'follow-publication-offer',
           peer: publicationPeer,
           id,
+          streamId,
         }),
       );
     });
@@ -316,6 +317,60 @@ it('uses the Guest-measured work once and retires only the expired or denied fol
     );
   }
   try {
+    const historyEntered = deferred();
+    const releaseHistory = deferred();
+    f.publishAccount.mockImplementationOnce(
+      async (_proof, _token, active, write) => {
+        historyEntered.resolve();
+        await releaseHistory.promise;
+        active.throwIfAborted();
+        write();
+      },
+    );
+    function historyPage(streamId) {
+      peer.send(
+        JSON.stringify({
+          peer: publicationPeer,
+          proof,
+          frame: JSON.stringify({
+            type: 'item',
+            streamId,
+            value: 'history page',
+          }),
+        }),
+      );
+    }
+    historyPage('history');
+    await historyEntered.promise;
+    historyPage('queued-history-a');
+    historyPage('queued-history-b');
+    historyPage('queued-history-c');
+    let acknowledged = false;
+    const live = pinned('live-while-history-waits', 0).then(() => {
+      acknowledged = true;
+    });
+    try {
+      await vi.waitFor(() => expect(acknowledged).toBe(true));
+      await vi.waitFor(() =>
+        expect(messages.map(({ streamId }) => streamId)).toEqual([
+          'live-while-history-waits',
+        ]),
+      );
+    } finally {
+      releaseHistory.resolve();
+      await live;
+    }
+    await vi.waitFor(() =>
+      expect(messages.map(({ streamId }) => streamId)).toEqual([
+        'live-while-history-waits',
+        'history',
+        'queued-history-a',
+        'queued-history-b',
+        'queued-history-c',
+      ]),
+    );
+    messages.length = 0;
+
     await pinned('slow-guest', 900, { observedMs: 800 });
     await vi.waitFor(() =>
       expect(messages).toEqual([

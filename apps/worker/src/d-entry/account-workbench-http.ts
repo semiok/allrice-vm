@@ -2739,6 +2739,7 @@ export function createDEntryAccountWorkbenchHandlers(
       const scope = accountSocketQuerySchema
         .extend({
           brandMedia: z.literal('1').optional(),
+          displaySnapshots: z.literal('1').optional(),
         })
         .parse(Object.fromEntries(query));
       const publicationPeer = UuidSchema.optional().parse(
@@ -3037,9 +3038,16 @@ export function createDEntryAccountWorkbenchHandlers(
             }),
           ).catch(() => {});
       }
-      async function claimFrame(delivery: AbortSignal, claim: FrameClaim) {
+      async function claimFrame(
+        delivery: AbortSignal,
+        claim: FrameClaim,
+        streamId?: string,
+      ) {
         if (pendingClaims.size >= 32)
           throw new FollowPublicationUnavailable('follow-claim-capacity');
+        const started = performance.now();
+        let offerSentAt: number | undefined;
+        let guestStartedAt: number | undefined;
         const id = randomUUID();
         const ready = new Promise<void>((resolve) => {
           pendingClaims.set(id, resolve);
@@ -3058,12 +3066,16 @@ export function createDEntryAccountWorkbenchHandlers(
                   type: 'follow-publication-offer',
                   peer: publicationPeer,
                   id,
+                  ...(streamId && { streamId }),
                 }),
-              ),
+              ).then(() => {
+                offerSentAt = performance.now();
+              }),
               ready,
             ]),
             checking,
           );
+          guestStartedAt = performance.now();
           const held = await waitForDEntryAccountRead(
             claim(checking),
             checking,
@@ -3079,7 +3091,17 @@ export function createDEntryAccountWorkbenchHandlers(
             !delivery.aborted &&
             error === checking.reason
           )
-            throw new FollowPublicationUnavailable('follow-claim-timeout');
+            throw new FollowPublicationUnavailable('follow-claim-timeout', {
+              ...(offerSentAt !== undefined && {
+                offerSendMs: Math.round(offerSentAt - started),
+              }),
+              webWaitMs: Math.round(
+                (guestStartedAt ?? performance.now()) - started,
+              ),
+              ...(guestStartedAt !== undefined && {
+                guestWaitMs: Math.round(performance.now() - guestStartedAt),
+              }),
+            });
           const remote = remoteErrorOf(error);
           if (
             remote?.code === 'gateway/service-unavailable' &&
@@ -3129,7 +3151,7 @@ export function createDEntryAccountWorkbenchHandlers(
         try {
           if (typeof frame === 'function') {
             stage = 'follow-claim';
-            pin = await claimFrame(delivery, frame);
+            pin = await claimFrame(delivery, frame, streamId);
             if (!pin) return;
           }
           stage = pin ? 'follow-publication' : 'publication';
@@ -3251,6 +3273,8 @@ export function createDEntryAccountWorkbenchHandlers(
                   ? error.stage
                   : stage,
               budgetConsumedMs: Math.round(performance.now() - started),
+              ...(error instanceof FollowPublicationUnavailable &&
+                error.claimTiming && { claimTiming: error.claimTiming }),
               enqueued: sent !== undefined,
               isolated: isolatedStreamLoss,
               status: muxFailureStatus(error),
@@ -3376,6 +3400,10 @@ export function createDEntryAccountWorkbenchHandlers(
             type: 'directory',
             directory,
             ...(brandMediaConnectionId && { brandMediaConnectionId }),
+            ...(scope.displaySnapshots &&
+              captured.owner && {
+                hostGeneration: captured.owner.host.generation,
+              }),
           });
         if (publicationPeer)
           await publishFrame(

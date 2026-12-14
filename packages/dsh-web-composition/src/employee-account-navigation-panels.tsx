@@ -1,6 +1,6 @@
 import { StatusNotice } from '@allrice/ui/workbench';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useState } from 'react';
+import { Button, InlineEditor } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useLayoutEffect, useRef, useState } from 'react';
 import css from './employee-new-session-guide.module.css';
 
 export function NewSessionGreeting({
@@ -18,11 +18,40 @@ export function NewSessionGreeting({
   );
 }
 
-export function PendingNewSession({ name }: { name?: string }) {
+export function PendingNewSession({
+  name,
+  draft,
+  onDraft,
+  onEditable,
+}: {
+  name?: string;
+  draft: string;
+  onDraft(value: string): void;
+  onEditable?(): void;
+}) {
+  const [text, setText] = useState(draft);
+  const focused = useRef(false);
+  useLayoutEffect(() => {
+    if (focused.current) return;
+    focused.current = true;
+    onEditable?.();
+  }, [onEditable]);
   return (
-    <section className={css.shell} aria-busy="true" aria-label="新会话">
+    <section className={css.shell} aria-label="新会话">
       <div className={`${css.column} ${css.home}`}>
-        <NewSessionGreeting name={name}>正在打开新会话…</NewSessionGreeting>
+        <NewSessionGreeting name={name}>可以先输入问题。</NewSessionGreeting>
+        <div className={css.preparingDraftFrame}>
+          <InlineEditor
+            label="输入问题"
+            value={text}
+            onChange={(value) => {
+              setText(value);
+              onDraft(value);
+            }}
+            onSave={() => {}}
+            onCancel={() => {}}
+          />
+        </div>
       </div>
     </section>
   );

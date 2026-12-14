@@ -1334,7 +1334,9 @@ function followClaimSource(source) {
 }
 
 function workerPublicationSource(source) {
-  const start = source.indexOf('async function claimFrame(delivery, claim) {');
+  const start = source.indexOf(
+    'async function claimFrame(delivery, claim, streamId) {',
+  );
   const end = source.indexOf(
     'async function sendPinned(sources, caller, claim, streamId, mode) {',
     start,

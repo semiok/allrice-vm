@@ -1,0 +1,278 @@
+import {
+  type DEntryFirstPromptSchema,
+  DEntryPromptReceiptSchema,
+  DEntryPromptRequestIdSchema,
+} from '@allrice/contracts';
+import { z } from 'zod';
+import type { AccountWorkbenchRoot } from './account-workbench';
+
+export type FirstPrompt = Readonly<{
+  requestId: string;
+  text: string;
+  phase: 'sending' | 'checking' | 'accepted' | 'failed' | 'rejected';
+}>;
+type Pending = {
+  value: FirstPrompt;
+  dispatched: boolean;
+  finished?: true;
+  witnessed?: true;
+  signal: AbortSignal;
+  checking?: Promise<void>;
+  forget(): void;
+};
+
+const receiptEnvelope = z.object({
+  receipt: DEntryPromptReceiptSchema.nullable(),
+});
+
+/** Track only the first native prompt of an admitted view, using the original
+ * RPC identity. The POST is never replayed by this reconciliation. */
+export function createAccountFirstPromptTracker(
+  loginSessionId: string,
+  lifetime: AbortSignal,
+) {
+  const records = new Map<AbortSignal, Pending>();
+  const authority = new WeakMap<AbortSignal, AbortController>();
+  function owner(root: AccountWorkbenchRoot) {
+    let current = authority.get(root.signal);
+    if (!current) authority.set(root.signal, (current = new AbortController()));
+    return current;
+  }
+  const listeners = new Set<() => void>();
+  const publish = () => listeners.forEach((listener) => listener());
+  function update(record: Pending, phase: FirstPrompt['phase']) {
+    const previous = record.value.phase;
+    if (
+      record.signal.aborted ||
+      previous === phase ||
+      previous === 'failed' ||
+      (previous === 'accepted' && phase !== 'failed')
+    )
+      return;
+    record.value = { ...record.value, phase };
+    publish();
+  }
+  function get(root: AccountWorkbenchRoot) {
+    const record = records.get(root.signal);
+    if (record && !record.signal.aborted) return record;
+  }
+  const tracker = {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    read(root: AccountWorkbenchRoot) {
+      return get(root)?.value;
+    },
+    readAuthority(root: AccountWorkbenchRoot) {
+      return owner(root).signal;
+    },
+    withdraw(root: AccountWorkbenchRoot) {
+      const current = owner(root);
+      if (current.signal.aborted) return;
+      current.abort();
+      publish();
+    },
+    begin(root: AccountWorkbenchRoot, originalRequestId: string, text: string) {
+      const requestId =
+        DEntryPromptRequestIdSchema.safeParse(originalRequestId);
+      const current = get(root);
+      if (
+        !requestId.success ||
+        root.signal.aborted ||
+        lifetime.aborted ||
+        owner(root).signal.aborted ||
+        (current && current.value.phase !== 'rejected')
+      )
+        return false;
+      current?.forget();
+      // Never evict an unresolved request to free a send slot.
+      if (records.size >= 16) {
+        for (const record of records.values()) {
+          if (
+            ['rejected', 'failed', 'accepted'].includes(record.value.phase) &&
+            record.finished
+          ) {
+            record.forget();
+            break;
+          }
+        }
+        if (records.size >= 16) return false;
+      }
+      const signal = AbortSignal.any([
+        lifetime,
+        root.signal,
+        owner(root).signal,
+      ]);
+      const record: Pending = {
+        value: {
+          requestId: requestId.data,
+          text: text.slice(0, 256 * 1024),
+          phase: 'sending',
+        },
+        dispatched: false,
+        signal,
+        forget() {
+          signal.removeEventListener('abort', record.forget);
+          if (records.get(root.signal) !== record) return;
+          records.delete(root.signal);
+          publish();
+        },
+      };
+      records.set(root.signal, record);
+      signal.addEventListener('abort', record.forget, { once: true });
+      publish();
+      return true;
+    },
+    finish(root: AccountWorkbenchRoot, requestId: string) {
+      const record = get(root);
+      if (record?.value.requestId !== requestId) return false;
+      if (!record.dispatched) update(record, 'rejected');
+      record.finished = true;
+      if (record.witnessed) record.forget();
+      return record.value.phase !== 'rejected';
+    },
+    observed(root: AccountWorkbenchRoot, requestId: string) {
+      const record = get(root);
+      if (record?.value.requestId !== requestId) return;
+      record.witnessed = true;
+      update(record, 'accepted');
+      if (record.finished) record.forget();
+    },
+    restore(
+      root: AccountWorkbenchRoot,
+      receipt: z.infer<typeof DEntryFirstPromptSchema>,
+    ) {
+      let record = get(root);
+      if (
+        (!record ||
+          (record.finished &&
+            record.value.phase === 'rejected' &&
+            record.value.requestId !== receipt.requestId)) &&
+        tracker.begin(root, receipt.requestId, receipt.text)
+      ) {
+        record = get(root);
+        if (record) {
+          record.dispatched = true;
+          record.finished = true;
+        }
+      }
+      if (record?.value.requestId !== receipt.requestId) return;
+      if (receipt.nativeNotAccepted) update(record, 'rejected');
+      else if (receipt.state === 'failed') update(record, 'failed');
+      else if (record.finished) update(record, 'checking');
+    },
+    async dispatch(
+      root: AccountWorkbenchRoot,
+      requestId: string,
+      rpcId: string,
+      send: () => Promise<Response>,
+    ) {
+      const record = get(root);
+      if (!record || record.value.requestId !== requestId) return send();
+      if (record.dispatched) return new Response(null, { status: 409 });
+      record.dispatched = true;
+      const opening = setTimeout(() => update(record, 'checking'), 1500);
+      try {
+        const response = await send();
+        if (record.signal.aborted) return response;
+        if ([400, 413, 422].includes(response.status))
+          update(record, 'rejected');
+        else if (response.ok) {
+          const body = await response
+            .clone()
+            .json()
+            .catch(() => undefined);
+          if (
+            body?.type === 'server-response' &&
+            body.rpcId === rpcId &&
+            body.result?.ok === true &&
+            body.result.value?.accepted === true
+          )
+            update(record, 'accepted');
+          else if (
+            body?.type === 'server-response' &&
+            body.rpcId === rpcId &&
+            body.result?.error?.message === 'ENTRY_TASK_CANCELLED'
+          )
+            record.forget();
+          else if (
+            body?.type === 'server-response' &&
+            body.rpcId === rpcId &&
+            body.result?.ok === false &&
+            [
+              'ENTRY_PROMPT_NOT_ACCEPTED',
+              'ENTRY_INITIAL_PROMPT_UNRESOLVED',
+            ].includes(body.result.error?.message)
+          )
+            update(record, 'rejected');
+          else update(record, 'checking');
+        } else update(record, 'checking');
+        return response;
+      } catch (error) {
+        update(record, 'checking');
+        throw error;
+      } finally {
+        clearTimeout(opening);
+      }
+    },
+    reconcile(root: AccountWorkbenchRoot, caller: AbortSignal) {
+      const record = get(root);
+      if (!record || record.value.phase !== 'checking')
+        return Promise.resolve();
+      if (record.checking) return record.checking;
+      const signal = AbortSignal.any([
+        record.signal,
+        caller,
+        AbortSignal.timeout(4000),
+      ]);
+      const { threadId, workspaceId, organizationId, personId } = root.target;
+      const url =
+        '/api/v1/me/native-task-queue?' +
+        new URLSearchParams({
+          threadId,
+          requestId: record.value.requestId,
+        });
+      record.checking = fetch(url, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal,
+        headers: {
+          'x-allrice-organization-id': organizationId,
+          'x-allrice-workspace-id': workspaceId,
+          'x-allrice-expected-viewer-id': personId,
+          'x-allrice-expected-session-id': loginSessionId,
+          'x-allrice-expected-organization-id': organizationId,
+          'x-allrice-expected-workspace-id': workspaceId,
+        },
+      })
+        .then(async (response) => {
+          signal.throwIfAborted();
+          if ([401, 403, 404, 409, 410].includes(response.status)) {
+            tracker.withdraw(root);
+            return;
+          }
+          if (!response.ok) return;
+          const { receipt } = receiptEnvelope.parse(await response.json());
+          signal.throwIfAborted();
+          if (receipt?.requestId !== record.value.requestId) return;
+          if (receipt.nativeNotAccepted) update(record, 'rejected');
+          else if (receipt.state === 'failed') update(record, 'failed');
+          else if (receipt.state === 'cancelled' && !receipt.nativeAccepted)
+            record.forget();
+          else if (receipt.nativeAccepted && receipt.state !== 'uncertain')
+            update(record, 'accepted');
+        })
+        .catch(() => {})
+        .finally(() => {
+          record.checking = undefined;
+        });
+      return record.checking;
+    },
+  };
+  return tracker;
+}
+
+export type AccountFirstPromptTracker = ReturnType<
+  typeof createAccountFirstPromptTracker
+>;

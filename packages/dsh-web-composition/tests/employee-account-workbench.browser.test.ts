@@ -683,7 +683,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             exact: true,
           });
           await pendingWelcome
-            .getByText('正在打开新会话…', { exact: true })
+            .getByRole('textbox', { name: '输入问题' })
             .waitFor();
           await page
             .getByRole('treeitem', { name: /^新会话/, selected: true })
@@ -4581,6 +4581,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ).toBe(true);
           expect(otherGuidePaints.at(-1)).toEqual(doubleGuide);
           await page.evaluate(recordGuidePaints);
+          const brandTopic = employeePluginGrantChanged({
+            organizationId,
+            workspaceId,
+            personId: viewerId,
+            employeeInstanceId,
+            threadId,
+          });
+          const refreshBrandGuide = () =>
+            page.evaluate(
+              (topic) => window.dispatchEvent(new Event(topic)),
+              brandTopic,
+            );
           const reopened = holdGuideDirectory(employeeInstanceId);
           const brandRow = guide.getByRole('button', { name: /^品牌自媒体/ });
           const backToGuideHome = guide.getByRole('button', {
@@ -4590,13 +4602,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           try {
             await page.evaluate(() => history.back());
             await editor(roots[0]!).waitFor();
-            await reopened.requested;
-            await delay(8_100);
             await guide.locator('[data-guide-pages="2"]').waitFor();
             expect(await guideCard.boundingBox()).toEqual(originalGuideCard);
             expect(
               (await collectGuidePaints(page, roots[0]!.nativeSessionId)).home,
             ).toEqual([doubleGuide]);
+            await refreshBrandGuide();
+            await reopened.requested;
             await appsCard.click();
             await guide.locator('[data-guide-detail="apps"]').waitFor();
             expect(await brandRow.count()).toBe(0);
@@ -4616,18 +4628,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           } finally {
             reopened.release();
           }
-          const brandTopic = employeePluginGrantChanged({
-            organizationId,
-            workspaceId,
-            personId: viewerId,
-            employeeInstanceId,
-            threadId,
-          });
-          const refreshBrandGuide = () =>
-            page.evaluate(
-              (topic) => window.dispatchEvent(new Event(topic)),
-              brandTopic,
-            );
           await appsCard.click();
           const appsPage = guide.locator('[data-guide-detail="apps"]');
           await appsPage.waitFor();
@@ -6547,7 +6547,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async function reopenFirstEmployee() {
             await waitForThreadAddress(threadId);
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-            await editor(roots[1]!).waitFor();
+            await editor(roots[1]!)
+              .waitFor()
+              .catch(async (cause: unknown) => {
+                throw Error(
+                  JSON.stringify({
+                    workbench: await page.evaluate(() =>
+                      window.__a6Observed?.inspect(),
+                    ),
+                    url: page.url(),
+                    errors: errors.slice(-5),
+                    panel: (await page.locator('body').innerText()).slice(
+                      0,
+                      1500,
+                    ),
+                  }),
+                  { cause },
+                );
+              });
             // The composer can mount before the Host confirms the history entry.
             await waitForThreadAddress(pendingB.threadId);
             await page.evaluate(() => history.back());
@@ -10366,28 +10383,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           try {
             if (!(await sessionRow(threadId).isVisible()))
               await employeeHeader(/产品策划.*个工作/).click();
-            const transition = await composerTeam.evaluate(
-              async (element, id) => {
-                const button = element as HTMLButtonElement;
-                const other = document.querySelector<HTMLElement>(
-                  `[data-row-key="session:${id}"]`,
-                )!;
-                const start = performance.now();
-                button.click();
-                await new Promise((resolve) => setTimeout(resolve, 12));
-                const checked = button.getAttribute('aria-checked');
-                const elapsedMs = performance.now() - start;
-                other.click();
-                return { checked, elapsedMs };
-              },
-              threadId,
-            );
+            const transition = await composerTeam.evaluate(async (element) => {
+              const button = element as HTMLButtonElement;
+              const start = performance.now();
+              button.click();
+              await new Promise((resolve) => setTimeout(resolve, 12));
+              const checked = button.getAttribute('aria-checked');
+              const elapsedMs = performance.now() - start;
+              return { checked, elapsedMs };
+            });
             expect(transition.checked).toBe('true');
             console.info(
-              'Team toggle to employee switch (ms):',
+              'Team toggle optimistic frame before switching (ms):',
               transition.elapsedMs,
             );
-            await whileFixtureOpen(issued.promise);
+            await waitForAccountFixture(
+              'the dispatched second employee write',
+              whileFixtureOpen(issued.promise),
+            );
+            await sessionRow(threadId).click();
             await editor(roots[0]!).waitFor();
             await composerTeamState(true).waitFor();
             await clickComposerAndWaitForSave(false);
@@ -10824,10 +10838,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           phase = 'explicit-new';
           await page.evaluate(recordGuidePaints);
-          const newDirectory = holdGuideDirectory(
+          const heldGuideRefresh = holdGuideDirectory(
             employeeInstanceId,
             'brand-installation',
           );
+          const guideReads: string[] = [];
+          const recordNewGuideRead = (request: { url(): string }) => {
+            const url = new URL(request.url());
+            if (
+              url.pathname ===
+                `/api/v1/employee-instances/${employeeInstanceId}/modules` &&
+              url.searchParams.get('view') === 'vocational' &&
+              url.searchParams.has('employeeId')
+            )
+              guideReads.push(url.pathname);
+          };
+          page.on('request', recordNewGuideRead);
           const previousBottom = await composerBottom(page);
           const previousUrl = page.url();
           const newSessionFrames = await recordComposerFrames(page);
@@ -10898,9 +10924,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: '新会话',
               exact: true,
             });
+            await welcome.getByRole('textbox', { name: '输入问题' }).waitFor();
+            const openingDraft = '等待期间写下这条草稿';
             await welcome
-              .getByText('正在打开新会话…', { exact: true })
-              .waitFor();
+              .getByRole('textbox', { name: '输入问题' })
+              .fill(openingDraft);
             expect(await composer(pendingB).isVisible()).toBe(false);
             expect(await editor(created).count()).toBe(0);
             const presented = await page.evaluate(() =>
@@ -10913,6 +10941,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
             await editor(created).waitFor();
+            await expect
+              .poll(() => editor(created).textContent())
+              .toBe(openingDraft);
+            await clearGuideDraft(editor(created));
             // With the actual selected-root RPC held, the new composer must
             // still render the employee's ON state in its first editable view.
             await composerTeam
@@ -10932,8 +10964,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
-            await newDirectory.requested;
             await guide.locator('[data-guide-pages="2"]').waitFor();
+            // A grant invalidation can refresh the shelf while the new view
+            // mounts. The warm guide must render before that read resolves.
+            expect(guideReads.length).toBeLessThanOrEqual(1);
             expect(
               (await collectGuidePaints(page, created.nativeSessionId)).home,
             ).toEqual([doubleGuide]);
@@ -10967,7 +11001,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             releaseRecheck.resolve();
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
-            newDirectory.release();
+            heldGuideRefresh.release();
+            page.off('request', recordNewGuideRead);
             await page.unroute(selectUrl, holdCreation);
           }
           await expect(
@@ -11140,6 +11175,55 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
+          // A request rejected before enqueue returns the original question to
+          // the editor. New reuses that authorized blank instead of adding a row.
+          const rejectedQuestion = '请保留这条明确未接收的首问。';
+          let rejectedRequestId: string | undefined;
+          const rejectFirstPrompt = async (route: Route) => {
+            const data = route.request().postDataJSON();
+            if (data?.endpoint !== 'session/prompt') return route.fallback();
+            const { rpcId, payload } = JSON.parse(data.envelope);
+            const request = payload.args.request;
+            rejectedRequestId = request.requestId;
+            expect(request.sessionId).toBe(created.nativeSessionId);
+            await route.fulfill({
+              json: {
+                type: 'server-response',
+                rpcId,
+                result: {
+                  ok: false,
+                  error: {
+                    code: 'gateway/unavailable',
+                    message: 'ENTRY_PROMPT_NOT_ACCEPTED',
+                    details: {},
+                  },
+                },
+              },
+            });
+          };
+          await page.route(teamRpcUrl, rejectFirstPrompt);
+          try {
+            await createdEditor.fill(rejectedQuestion);
+            await page
+              .getByRole('button', { name: '发送消息', exact: true })
+              .click();
+            await sessionRow(created.threadId)
+              .locator('[data-session-outcome="failed"]')
+              .waitFor();
+            expect(rejectedRequestId).toEqual(expect.any(String));
+            await expect
+              .poll(() => createdEditor.textContent())
+              .toBe(rejectedQuestion);
+            await page
+              .getByRole('button', { name: /和 产品策划 开新会话/ })
+              .click();
+            await waitForThreadAddress(created.threadId);
+            await createdEditor.waitFor();
+            expect(explicitCreates).toHaveLength(1);
+            await clearGuideDraft(createdEditor);
+          } finally {
+            await page.unroute(teamRpcUrl, rejectFirstPrompt);
+          }
           phase = 'committed-history-switch';
           const socketCount = sockets.length;
           await page.evaluate(() => history.back());

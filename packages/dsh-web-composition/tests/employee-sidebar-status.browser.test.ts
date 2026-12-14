@@ -220,7 +220,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       expect(await aClock.count()).toBe(0);
 
       await writeFile(join(fixture, 'release-b'), '');
-      await bRow.locator(dot('done')).waitFor();
+      await bRow.locator('[data-session-outcome="unknown"]').waitFor();
+      expect(await bRow.locator(dot('done')).count()).toBe(0);
       for (const [kind, label] of [
         ['approval', '待审批'],
         ['plan-review', '计划待审'],
@@ -240,7 +241,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       expect(await aClock.count()).toBe(0);
       await pending(a.nativeSessionId);
       await aRow.locator(dot('ongoing')).waitFor();
-      await bRow.locator(dot('done')).waitFor();
+      await bRow.locator('[data-session-outcome="unknown"]').waitFor();
+      expect(await bRow.locator(dot('done')).count()).toBe(0);
       await referenceClock.waitFor();
 
       const evidence =
@@ -267,13 +269,16 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await capture('live');
       await bRow.click();
       await page.getByText('A6-b-start A6-b-complete').waitFor();
-      await bRow.locator(dot('done')).waitFor({ state: 'hidden' });
+      await bRow
+        .locator('[data-session-outcome="unknown"]')
+        .waitFor({ state: 'hidden' });
       await bRow.locator(clock).waitFor({ state: 'hidden' });
       await aRow.locator(dot('ongoing')).waitFor();
       await capture('read');
 
       await writeFile(join(fixture, 'release-a'), '');
-      await aRow.locator(dot('done')).waitFor();
+      await aRow.locator('[data-session-outcome="unknown"]').waitFor();
+      expect(await aRow.locator(dot('done')).count()).toBe(0);
       expect(await aClock.count()).toBe(0);
       await aRow.click();
       await aClock.waitFor();

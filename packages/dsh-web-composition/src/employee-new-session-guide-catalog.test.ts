@@ -8,6 +8,7 @@ import { observeBrandMediaGrant } from './employee-brand-media';
 import { readBrandMediaBindingShelf } from './employee-brand-media-shelf';
 import {
   canShowNewSessionGuide,
+  createGuideCatalogCache,
   newSessionGuidePages,
   watchGuideBrandMedia,
 } from './employee-new-session-guide-catalog';
@@ -206,4 +207,37 @@ it('uses installation for the card and the live scoped BrandMedia grant for acti
   controller.abort();
   window.dispatchEvent(new Event(employeePluginGrantChanged(scope)));
   expect(readBrandMediaBindingShelf).toHaveBeenCalledTimes(5);
+});
+
+it('keeps a warm guide catalog across views and rejects an old employee grant', () => {
+  const authority = new AbortController();
+  const otherAuthority = new AbortController();
+  const scope = {
+    organizationId: 'org',
+    personId: 'viewer',
+    workspaceId: 'workspace',
+    employeeInstanceId: 'employee',
+    threadId: 'thread',
+  };
+  const watch = vi.fn<Parameters<typeof createGuideCatalogCache>[0]>();
+  const cache = createGuideCatalogCache(watch);
+  cache.watch('login/employee/v1', authority.signal, scope);
+  const update = watch.mock.calls[0]![2];
+  update({ brandInstalled: true, brandMedia: true });
+  cache.watch('login/employee/v1', authority.signal, scope);
+  expect(watch).toHaveBeenCalledOnce();
+  expect(cache.get('login/employee/v1', authority.signal)).toMatchObject({
+    brandMedia: true,
+  });
+  expect(cache.get('login/employee/v1', otherAuthority.signal)).toMatchObject({
+    brandMedia: false,
+  });
+  authority.abort();
+  cache.watch('login/employee/v2', otherAuthority.signal, scope);
+  update({ brandMedia: true });
+  expect(cache.get('login/employee/v2', otherAuthority.signal)).toMatchObject({
+    brandMedia: false,
+  });
+  expect(watch).toHaveBeenCalledTimes(2);
+  cache.dispose();
 });

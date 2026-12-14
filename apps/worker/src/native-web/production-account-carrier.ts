@@ -88,7 +88,10 @@ import {
   controlTitleTargets,
   snapshotTitleTarget,
 } from '../d-entry/native-title.js';
-import { authorizeDEntryNativeInvocation } from '../d-entry/native-invocation.js';
+import {
+  authorizeDEntryNativeInvocation,
+  parseDEntryNativeInvocation,
+} from '../d-entry/native-invocation.js';
 import {
   encodeResult,
   encodeScopedResult,
@@ -4355,10 +4358,24 @@ export function createProductionAccountCarrier(
                   }
                   if (!streamEndpoints.has(endpoint)) throw denied();
                   const follow = endpoint === 'session/follow';
-                  const view =
+                  const address =
                     follow && !teamThreadId
-                      ? await muxDirectory(socket, child)
+                      ? parseDEntryNativeInvocation(
+                          endpoint,
+                          payload,
+                          'mux',
+                          child,
+                        )
                       : undefined;
+                  // Root opens and direct children need one directory row. A
+                  // deeper child falls back to its independently proven root
+                  // inside authorize(), never to the whole account directory.
+                  const view = address
+                    ? await muxDirectory(socket, child, undefined, [
+                        address.parentNativeSessionId ??
+                          address.nativeSessionId,
+                      ])
+                    : undefined;
                   const context =
                     view?.context ?? (await socket.current(child));
                   const checked = follow

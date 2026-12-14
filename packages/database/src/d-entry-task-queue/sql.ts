@@ -185,6 +185,7 @@ export type TransitionOptions = {
   clearCheckpoint?: true;
   matchAttemptOnly?: true;
   confirmExternalEffects?: true;
+  promptNotAccepted?: true;
   postpone?: true;
 };
 
@@ -255,6 +256,19 @@ export async function writeTransitionRow(
       ${
         options.arm || options.acceptance || release
           ? tx`no_acceptance_retryable=null,no_acceptance_receipt=null,`
+          : tx``
+      }
+      ${
+        to === 'failed' &&
+        previous.source === 'prompt' &&
+        previous.native_operation !== 'resume' &&
+        previous.native_message_id === null &&
+        (options.promptNotAccepted ||
+          (previous.native_operation === 'dispatch' &&
+            previous.no_acceptance_retryable === false &&
+            previous.no_acceptance_receipt &&
+            previous.no_acceptance_receipt === options.receiptId))
+          ? tx`native_prompt_not_accepted=true,`
           : tx``
       }
       ${release ? tx`claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,` : tx``}

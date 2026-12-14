@@ -1076,3 +1076,10 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.preparingDraftFrame {
+  border: 1px solid var(--ar-border);
+  border-radius: var(--dsw-radius-lg);
+  padding: var(--ar-space-3, 12px);
+  background: var(--ar-surface-raised);
+}
