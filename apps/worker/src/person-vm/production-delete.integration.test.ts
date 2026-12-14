@@ -2983,8 +2983,12 @@ suite(
         };
       }
 
-      async function prepareOnce(retry = false, overrideToken?: string) {
-        if (!selection) throw Error('Expected employee selection');
+      async function prepareOnce(
+        retry = false,
+        overrideToken?: string,
+        targetSelection = selection,
+      ) {
+        if (!targetSelection) throw Error('Expected employee selection');
         const response = await fetch(
           `${accountOrigin}/internal/d-entry/account/prepare`,
           {
@@ -2995,7 +2999,7 @@ suite(
             },
             body: JSON.stringify({
               organizationId: owner.organizationId,
-              selection,
+              selection: targetSelection,
               ...(retry && { retry: true }),
             }),
           },
@@ -3009,11 +3013,16 @@ suite(
         expected: 'ready' | 'failed',
         retry = false,
         overrideToken?: string,
+        targetSelection = selection,
       ) {
         let first = true;
         const deadline = Date.now() + 10_000;
         for (;;) {
-          const result = await prepareOnce(first && retry, overrideToken);
+          const result = await prepareOnce(
+            first && retry,
+            overrideToken,
+            targetSelection,
+          );
           first = false;
           expect(result.status).toBe(200);
           if (result.json.state === expected) return result.json;
@@ -3373,7 +3382,13 @@ suite(
           phase: 'stopped',
         });
 
-        await f.waitForPrepare('ready');
+        expect(await f.prepareOnce()).toMatchObject({
+          status: 404,
+          json: { error: { code: 'RESOURCE_NOT_FOUND' } },
+        });
+        const replacement = await f.createThread();
+        expect(replacement.threadId).not.toBe(f.selection!.threadId);
+        await f.waitForPrepare('ready', false, undefined, replacement);
         const recreated = await f.accountVmStore.read(f.personId);
         expect(recreated).toMatchObject({
           phase: 'running',
@@ -3389,8 +3404,6 @@ suite(
           error: { code: 'RESOURCE_NOT_FOUND' },
         });
         expect(purgedDoc.json.directory).toBeUndefined();
-        const replacement = await f.createThread();
-        expect(replacement.threadId).not.toBe(f.selection!.threadId);
         const freshDoc = await f.bootstrap(replacement);
         expect(freshDoc.status, JSON.stringify(freshDoc.json)).toBe(200);
         expect(freshDoc.json.vmId).toBe(recreated!.vmId);
@@ -3754,9 +3767,10 @@ suite(
           control: {} as StageAAccountGuestControl,
         });
 
-        // Reopen must settle old Host, retire old local controller (so command() succeeds!),
-        // replace VM identity, and bootstrap the thread on V2.
-        await f.waitForPrepare('ready');
+        // A new conversation must settle the old Host, retire its local
+        // controller, and bootstrap on the replacement VM.
+        const replacement = await f.createThread();
+        await f.waitForPrepare('ready', false, undefined, replacement);
         expect(staleRevoked.signal.aborted).toBe(true);
         const recreated = await f.accountVmStore.read(f.personId);
         expect(recreated).toMatchObject({
@@ -3774,7 +3788,7 @@ suite(
           }),
         });
         expect((await f.bootstrap()).status).toBe(404);
-        const doc2 = await f.bootstrap(await f.createThread());
+        const doc2 = await f.bootstrap(replacement);
         expect(doc2.status).toBe(200);
         expect(doc2.json.vmId).toBe(recreated!.vmId);
 
@@ -3850,7 +3864,12 @@ suite(
           false,
         );
 
-        await f.waitForPrepare('ready');
+        await f.waitForPrepare(
+          'ready',
+          false,
+          undefined,
+          await f.createThread(),
+        );
         const third = await f.accountVmStore.read(f.personId);
         expect(third).toMatchObject({
           phase: 'running',
@@ -4959,22 +4978,26 @@ suite(
         expect(await hasUnfinishedDEntryA2Writes(oldHost.key, fixture.db)).toBe(
           true,
         );
+        const replacement = await f.createThread();
         // Mark VM deleted without purge-disk/delete-disk physical stop audit (no proof!).
         await fixture.db`update person_virtual_machines
           set phase='deleted', disk_retained=false, native_created=false,
             instance_id=null, egress_receipt=null, stopped_at=clock_timestamp()
           where person_id=${f.personId}`;
-        // Attempt to recreate MUST fail closed (CLEANUP_INCOMPLETE) and preserve the old Host generation!
-        await f.waitForPrepare('failed', true);
-        const preserved = (await f.accountStore.read(f.personId))!;
-        expect(preserved.key).toEqual(oldHost.key);
-        expect(preserved.phase).toBe('stopped');
-        expect(await hasUnfinishedDEntryA2Writes(oldHost.key, fixture.db)).toBe(
-          true,
-        );
-        // Restore disk_retained=true so fixture teardown detaches & purges the synthetic APFS volume cleanly.
-        await fixture.db`update person_virtual_machines
-          set disk_retained=true where person_id=${f.personId}`;
+        try {
+          // Even an explicit new thread cannot recreate before physical cleanup.
+          await f.waitForPrepare('failed', true, undefined, replacement);
+          const preserved = (await f.accountStore.read(f.personId))!;
+          expect(preserved.key).toEqual(oldHost.key);
+          expect(preserved.phase).toBe('stopped');
+          expect(
+            await hasUnfinishedDEntryA2Writes(oldHost.key, fixture.db),
+          ).toBe(true);
+        } finally {
+          // Restore the retained flag for the synthetic APFS teardown.
+          await fixture.db`update person_virtual_machines
+            set disk_retained=true where person_id=${f.personId}`;
+        }
       } finally {
         await f.close();
       }

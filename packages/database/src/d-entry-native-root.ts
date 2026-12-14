@@ -19,6 +19,7 @@ import {
 } from '@allrice/contracts';
 import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import type { subscribeDEntryScopedChanges } from './d-entry-authority.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import {
   requireDEntryNativeIdentity,
@@ -563,17 +564,11 @@ export async function writeDEntryAccountSessionMetadata(
             Math.max(0, Math.min(loginExpiresAt - Date.now(), 2_147_483_647)),
           ).unref();
     let feed:
-      | Awaited<
-          ReturnType<
-            typeof import('./d-entry-authority.ts').subscribeDEntryScopedChanges
-          >
-        >
-      | undefined;
+      Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
     async function beforeNativeWrite() {
       if (jobId && context.sessionId && !feed) {
-        const { subscribeDEntryScopedChanges } =
-          await import('./d-entry-authority.ts');
-        feed = await subscribeDEntryScopedChanges(
+        const authority = await import('./d-entry-authority.ts');
+        feed = await authority.subscribeDEntryScopedChanges(
           original.root.identity,
           context.sessionId,
           active,
