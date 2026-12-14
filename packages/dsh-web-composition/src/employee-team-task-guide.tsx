@@ -1,4 +1,5 @@
 import {
+  StatusNotice,
   Button as WorkbenchButton,
   DialogFooter,
   Switch,
@@ -32,7 +33,7 @@ export function EmployeeTeamTaskGuide({
       <div className={styles.teamContent}>
         <p>让当前员工请同事帮忙，并在对话里汇总结果。</p>
         {state.busy && !state.granted && (
-          <p role="status">正在核对团队任务权限…</p>
+          <StatusNotice>正在核对团队任务权限…</StatusNotice>
         )}
         <div className={styles.teamSwitch}>
           <span>团队任务</span>
@@ -45,7 +46,7 @@ export function EmployeeTeamTaskGuide({
         </div>
         <p>对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。</p>
         <blockquote>{example}</blockquote>
-        {error && <p role="alert">{error}</p>}
+        {error && <StatusNotice tone="danger">{error}</StatusNotice>}
       </div>
       <DialogFooter style={{ paddingInline: 0, paddingBlockEnd: 0 }}>
         {state.enabled === undefined && !state.busy ? (

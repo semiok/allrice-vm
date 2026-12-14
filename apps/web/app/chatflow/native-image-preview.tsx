@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import {
   useCallback,
   useEffect,
@@ -118,9 +119,9 @@ export function NativeImagePages({
         <div className={paper ? styles.documentCanvas : undefined}>
           {images.map(({ src, alt }) =>
             failed[alt] ? (
-              <p key={alt} role="alert">
+              <StatusNotice tone="danger" key={alt}>
                 {alt}加载失败，请下载查看。
-              </p>
+              </StatusNotice>
             ) : (
               <div
                 key={alt}

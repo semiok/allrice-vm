@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState } from 'react';
 import {
   ProjectServiceViewSchema,
@@ -116,23 +117,23 @@ export function ProjectServiceCard({
   };
   return (
     <section aria-label="项目实时预览">
-      <p role="status">
+      <StatusNotice>
         {project ? labels[project.state] : '正在准备预览'}
         {project &&
           ` · ${project.backend === 'local' ? '本地' : '云端'} · ${new Date(project.expiresAt).toLocaleTimeString()} 到期`}
-      </p>
+      </StatusNotice>
       {project && !project.stopped && !project.stopRequested && (
         <p>本轮回复结束后，预览在到期前继续运行。</p>
       )}
       {project?.stopReason && project.stopped && (
-        <p>
+        <StatusNotice>
           {stopLabels[project.stopReason]}
           {project.stopped &&
             ' 已保存的源码和成果仍可下载；需要预览时，可让 AI 从这个项目重新启动。'}
-        </p>
+        </StatusNotice>
       )}
       {project?.stopRequested && !project.stopped && (
-        <p>已请求停止预览，正在等待运行环境确认。</p>
+        <StatusNotice>已请求停止预览，正在等待运行环境确认。</StatusNotice>
       )}
       <button
         type="button"
@@ -155,13 +156,13 @@ export function ProjectServiceCard({
       >
         停止预览
       </button>
-      {project?.updatePending && <p>正在同步最新源码…</p>}
+      {project?.updatePending && <StatusNotice>正在同步最新源码…</StatusNotice>}
       {liveSrc && available && (
         <div style={{ height: 480 }}>
           <NativeHtmlPreview liveSrc={liveSrc} />
         </div>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
     </section>
   );
 }

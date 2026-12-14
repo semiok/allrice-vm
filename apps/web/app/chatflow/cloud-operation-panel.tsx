@@ -43,6 +43,7 @@ import {
   unconfirmedNote,
 } from '../../lib/chatflow/cloud-operation-presenter';
 import { shortDateTime } from '../../lib/chatflow/browser-workspace-presenter';
+import { WorkbenchToastNotice } from './workbench-panel-alert';
 
 function operationFailure(op: CloudOperationView) {
   return op.proposal.kind === 'mcp' &&
@@ -869,7 +870,7 @@ export function CloudOperationCard({
                 />
               </>
             ) : (
-              <p>没有输入文件。</p>
+              <WorkbenchToastNotice>没有输入文件。</WorkbenchToastNotice>
             ),
           },
       {

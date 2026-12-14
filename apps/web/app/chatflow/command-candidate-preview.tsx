@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useState } from 'react';
 import { SelectField } from '../../components/select-field';
 import {
@@ -19,7 +20,11 @@ export function CommandCandidatePreview({
   try {
     document = ChangesetDocumentSchema.parse(JSON.parse(candidate.content));
   } catch {
-    return <p role="alert">候选修改无法读取，请勿批准；刷新后重试。</p>;
+    return (
+      <StatusNotice tone="danger">
+        候选修改无法读取，请勿批准；刷新后重试。
+      </StatusNotice>
+    );
   }
   const file = document.files[selected] ?? document.files[0]!;
   return (
@@ -32,11 +37,11 @@ export function CommandCandidatePreview({
         <code>{candidate.checksum}</code>
       </p>
       {state !== 'current' && (
-        <p role="status">
+        <StatusNotice>
           {state === 'stale'
             ? '已有更新版本；本次命令和回执只对应此旧版本，不能证明新版本已通过。'
             : '当前版本状态未确认，请刷新；未确认时不可批准。'}
-        </p>
+        </StatusNotice>
       )}
       <label>
         查看候选文件{' '}

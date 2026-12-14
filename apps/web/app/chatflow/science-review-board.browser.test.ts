@@ -1755,6 +1755,10 @@ integration(
         await page.getByRole('button', { name: '查看详情' }).click();
         expect(await (await resolution).json()).toEqual({
           objectId: expect.any(String),
+          previewFile: {
+            fileName: 'ordinary-report.md',
+            mediaType: 'text/markdown',
+          },
         });
         await page.getByRole('button', { name: '‹ 交付成果' }).waitFor();
         await page.getByText('ordinary-report.md', { exact: true }).waitFor();

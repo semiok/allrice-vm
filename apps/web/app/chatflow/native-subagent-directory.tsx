@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import {
   useCallback,
   useEffect,
@@ -527,11 +528,11 @@ export function NativeSubagentDetail({
                 )}
               </>
             ) : (
-              <p role="status">
+              <StatusNotice>
                 {read === 'error' || follow.view === 'error'
                   ? '暂时无法读取摘要，请刷新。'
                   : '当前活动状态未知，请重新读取摘要。'}
-              </p>
+              </StatusNotice>
             )}
             {controlRoot !== undefined && (
               <NativeSubagentControls

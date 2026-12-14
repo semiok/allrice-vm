@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import {
+  StatusNotice,
   Button,
   Dialog,
   DialogBody,
@@ -379,7 +380,7 @@ export function EmployeeArchiveDialog({
                     ) : (
                       <div className={css.empty}>
                         <IconArchiveOutlineRegular size={28} />
-                        <p>当前没有可恢复的已归档员工</p>
+                        <StatusNotice>当前没有可恢复的已归档员工</StatusNotice>
                       </div>
                     )}
                     {archived.length > 0 && (
@@ -394,7 +395,9 @@ export function EmployeeArchiveDialog({
               <TabsContent value="conversations">
                 {sessionArchive.error || sessionArchive.loadError ? (
                   <div className={css.error} role="alert">
-                    <p>{sessionArchive.error || sessionArchive.loadError}</p>
+                    <StatusNotice tone="danger">
+                      {sessionArchive.error || sessionArchive.loadError}
+                    </StatusNotice>
                     <Button
                       variant="outline"
                       onClick={sessionArchive.reload}
@@ -433,7 +436,7 @@ export function EmployeeArchiveDialog({
                 ) : sessionArchive.error || sessionArchive.loadError ? null : (
                   <div className={css.empty}>
                     <IconArchiveOutlineRegular size={28} />
-                    <p>暂无已归档会话</p>
+                    <StatusNotice>暂无已归档会话</StatusNotice>
                   </div>
                 )}
               </TabsContent>

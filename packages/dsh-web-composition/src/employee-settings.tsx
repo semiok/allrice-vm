@@ -1,3 +1,4 @@
+import { WorkbenchToastNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   Fragment,
   useEffect,
@@ -33,7 +34,11 @@ function useSettings(model: EmployeeSettingsModel) {
 }
 
 function Unavailable() {
-  return <p role="alert">当前设置不可用，请重新打开设置。</p>;
+  return (
+    <WorkbenchToastNotice tone="danger">
+      当前设置不可用，请重新打开设置。
+    </WorkbenchToastNotice>
+  );
 }
 
 function AccountSection({
@@ -81,9 +86,11 @@ function StreamingPreference({ model }: { model: EmployeeSettingsModel }) {
           />
         )}
       </div>
-      {!view.values && !view.error && <p role="status">正在读取个人偏好…</p>}
+      {!view.values && !view.error && (
+        <WorkbenchToastNotice>正在读取个人偏好…</WorkbenchToastNotice>
+      )}
       {view.error && (
-        <p role="alert">
+        <WorkbenchToastNotice tone="danger">
           {view.error}{' '}
           <Button
             variant="ghost"
@@ -93,7 +100,7 @@ function StreamingPreference({ model }: { model: EmployeeSettingsModel }) {
           >
             重新读取
           </Button>
-        </p>
+        </WorkbenchToastNotice>
       )}
     </div>
   );
@@ -145,10 +152,12 @@ function NotificationPreferences({ model }: { model: EmployeeSettingsModel }) {
           </div>
         </>
       ) : (
-        !view?.error && <p role="status">正在读取通知偏好…</p>
+        !view?.error && (
+          <WorkbenchToastNotice>正在读取通知偏好…</WorkbenchToastNotice>
+        )
       )}
       {view?.error && (
-        <p role="alert">
+        <WorkbenchToastNotice tone="danger">
           {view.error}{' '}
           <Button
             variant="ghost"
@@ -158,7 +167,7 @@ function NotificationPreferences({ model }: { model: EmployeeSettingsModel }) {
           >
             重新读取
           </Button>
-        </p>
+        </WorkbenchToastNotice>
       )}
     </section>
   );

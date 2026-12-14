@@ -76,8 +76,9 @@ function fixture(sessionKeepaliveCapacity?: number, count = 9) {
       canAdminister: false,
     },
   });
-  const catalog = source({ ids });
+  const catalog = source({ ids, phase: 'ready' as 'ready' | 'pending' });
   const workspaces = source({
+    state: 'idle' as 'idle' | 'loading' | 'error',
     archivedSessionIds: [] as typeof ids,
     items: [{ workspaceId: nativeWorkspaceId, sessionIds: ids }],
   });
@@ -133,6 +134,9 @@ function fixture(sessionKeepaliveCapacity?: number, count = 9) {
     grants,
     workspaces,
     catalog,
+    warmSession(index: number) {
+      return keepalive.warmSession(roots[index]!);
+    },
     directory,
     lifetime,
     setCapacity: keepalive.setCapacity,
@@ -141,13 +145,13 @@ function fixture(sessionKeepaliveCapacity?: number, count = 9) {
       read.abort();
       read = new AbortController();
     },
-    open(index: number, beforeOpen?: () => void) {
+    open(index: number, beforeOpen?: () => void, deferMainView = false) {
       keepalive.open(
         active === undefined ? undefined : roots[active],
         ids[index]!,
         () => {
           beforeOpen?.();
-          active = index;
+          if (!deferMainView) active = index;
         },
       );
     },
@@ -198,7 +202,10 @@ it('evicts revoked, archived and missing sessions before another navigation', ()
     ...f.workspaces.getSnapshot(),
     archivedSessionIds: [f.ids[1]!],
   });
-  f.catalog.publish({ ids: f.ids.filter((id) => id !== f.ids[2]) });
+  f.catalog.publish({
+    ...f.catalog.getSnapshot(),
+    ids: f.ids.filter((id) => id !== f.ids[2]),
+  });
   const projection = f.directory.getSnapshot();
   f.directory.publish({
     ...projection,
@@ -212,6 +219,41 @@ it('evicts revoked, archived and missing sessions before another navigation', ()
   f.states[4]!.publish({ openState: 'error' });
   expect(f.released).toEqual(f.ids.slice(0, 5));
   expect([...f.held]).toEqual([f.ids[5]]);
+});
+
+it('hands an authorized completed session back during catalog loading and drops it on an authoritative removal', () => {
+  const f = fixture();
+  f.open(0);
+  f.open(1);
+  f.workspaces.publish({
+    ...f.workspaces.getSnapshot(),
+    state: 'loading',
+    items: [],
+  });
+  f.catalog.publish({ phase: 'pending', ids: [] });
+  expect(f.warmSession(0)).toBe(f.ids[0]);
+  f.open(0, () => expect(f.held.has(f.ids[0]!)).toBe(true));
+  expect(f.held.size).toBe(0);
+
+  f.workspaces.publish({
+    ...f.workspaces.getSnapshot(),
+    state: 'idle',
+    items: [{ workspaceId: 'native-workspace', sessionIds: f.ids }],
+  });
+  f.catalog.publish({ phase: 'ready', ids: f.ids });
+  f.open(1);
+  f.catalog.publish({ phase: 'ready', ids: f.ids.slice(1) });
+  expect(f.warmSession(0)).toBeUndefined();
+  expect(f.held.size).toBe(0);
+});
+
+it('keeps an incoming warm window when the native main view is still mounting at capacity', () => {
+  const f = fixture(2);
+  f.open(0);
+  f.open(1);
+  f.open(0, undefined, true);
+  expect(f.warmSession(0)).toBe(f.ids[0]);
+  expect([...f.held]).toEqual([f.ids[0]]);
 });
 
 it('ends all held references on withdrawal, read revalidation and disposal', () => {

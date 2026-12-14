@@ -14,6 +14,7 @@ import {
 import { createPortal } from 'react-dom';
 import type { ReferenceSelection } from '@allrice/contracts';
 import {
+  StatusNotice,
   Button,
   Dialog,
   DialogBody,
@@ -246,7 +247,7 @@ export function EmployeeDetailsRetry({
 }) {
   return (
     <div className={css.retryDetails}>
-      {description && <p role="alert">{description}</p>}
+      {description && <StatusNotice tone="danger">{description}</StatusNotice>}
       <Button variant="outline" onClick={onRetry}>
         {editor ? '重新读取详情' : '重新读取'}
       </Button>
@@ -325,9 +326,9 @@ export function EmployeeReferencePreview({
       </Button>
       {current?.failed ? (
         <>
-          <p role="alert">
+          <StatusNotice tone="danger">
             无法读取该版本的参考资料。资料可能已停用或当前无权访问。
-          </p>
+          </StatusNotice>
           <Button
             variant="outline"
             type="button"
@@ -338,7 +339,7 @@ export function EmployeeReferencePreview({
           </Button>
         </>
       ) : !current?.preview ? (
-        <p role="status">正在读取参考资料…</p>
+        <StatusNotice>正在读取参考资料…</StatusNotice>
       ) : (
         <>
           <DocumentToolbar

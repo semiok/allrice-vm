@@ -2214,21 +2214,14 @@ suite('installed native employee panels with synthetic business owner', () => {
     expect((await evidence()).sessionId).toBe(sessions[0]);
     // beforeEach assigns the native page ID from the map's insertion index.
     const pageId = `native-${[...observations.keys()].indexOf(page)}`;
-    const expectFirstSessionPage = async (start: number) => {
-      const firstSessionPage = () =>
-        network.requests.find(
-          (request, index) =>
-            index >= start &&
-            request.page === pageId &&
-            request.method === 'POST' &&
-            new URL(request.url).pathname === '/api/session/page',
-        );
-      await expect
-        .poll(firstSessionPage)
-        .toMatchObject({ status: 200, finished: true });
-      expect(firstSessionPage()?.failure).toBeUndefined();
-      expect(firstSessionPage()?.canceled).not.toBe(true);
-    };
+    const sessionPages = (start: number) =>
+      network.requests.filter(
+        (request, index) =>
+          index >= start &&
+          request.page === pageId &&
+          request.method === 'POST' &&
+          new URL(request.url).pathname === '/api/session/page',
+      );
     await command('openSession', sessions[1]!);
     const card = page.locator('[data-presented-files-row]').first();
     expect(await page.locator('html').getAttribute('lang')).toBe(
@@ -2250,16 +2243,64 @@ suite('installed native employee panels with synthetic business owner', () => {
       .toBe(
         `dsh-resource://allrice-delivery-version/${encodeURIComponent(sessions[1]!)}/14/0`,
       );
-    await expectFirstSessionPage(detailsStart);
+    await page.getByText('文件尚未归档到交付成果。', { exact: true }).waitFor();
+    expect(sessionPages(detailsStart)).toEqual([]);
     const prefetchStart = network.requests.length;
     await command('coldFilesPrefetch');
     await settle(page);
-    await expectFirstSessionPage(prefetchStart);
+    expect(sessionPages(prefetchStart)).toEqual([]);
     await command('denyWorkspace');
     await page
       .getByRole('status')
       .and(page.getByText('无权访问', { exact: true }))
       .waitFor({ state: 'visible' });
+  });
+
+  it('cleans private search citations on native assistant text after split DOM updates, preserving code and links', async () => {
+    const result = await page.evaluate(async () => {
+      const row = document.createElement('div');
+      row.dataset.chatFlowKind = 'assistant-step';
+      const paragraph = document.createElement('p');
+      const first = document.createTextNode('来源\uE200ci');
+      paragraph.append(first);
+      row.append(paragraph);
+      const code = document.createElement('code');
+      const marker = '\uE200cite\uE202turn0search0\uE201';
+      code.textContent = marker;
+      row.append(code);
+      const link = document.createElement('a');
+      link.href = 'https://example.com/source';
+      link.textContent = '来源链接';
+      row.append(link);
+      document.body.append(row);
+      try {
+        await new Promise(requestAnimationFrame);
+        const partial = paragraph.textContent;
+        paragraph.append(
+          document.createTextNode('te\uE202turn0search0\uE201 已核对'),
+        );
+        await new Promise(requestAnimationFrame);
+        const display = paragraph.textContent;
+        paragraph.replaceChildren(document.createTextNode('重载' + marker));
+        await new Promise(requestAnimationFrame);
+        return {
+          partial,
+          display,
+          reload: paragraph.textContent,
+          code: code.textContent,
+          href: link.href,
+        };
+      } finally {
+        row.remove();
+      }
+    });
+    expect(result).toEqual({
+      partial: '来源',
+      display: '来源 已核对',
+      reload: '重载',
+      code: '\uE200cite\uE202turn0search0\uE201',
+      href: 'https://example.com/source',
+    });
   });
 
   it('keeps visited right-drawer panels mounted while hidden without extra fetches, updates live header badges, and disposes on session switch (CARBON-REVIEW Mandatory Tests #4 & #5)', async () => {

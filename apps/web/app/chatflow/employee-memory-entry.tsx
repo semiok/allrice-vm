@@ -11,7 +11,7 @@ import {
   PersonalMemoryPairSchema,
   type EmployeeMemoryRecord,
 } from '@allrice/contracts';
-import { Button } from '@allrice/ui/workbench';
+import { StatusNotice, Button } from '@allrice/ui/workbench';
 import {
   Input,
   IconPlusOutlineRegular,
@@ -28,6 +28,7 @@ import {
   type MemoryList,
   type MemoryRow,
   type MemoryTarget,
+  type MemoryWriteStore,
   type MemorySourceRead,
 } from '../../lib/memory/employee-memory-client';
 import { EmployeeDetailsSubview } from './employee-details-modal';
@@ -52,6 +53,10 @@ function sameVersion(row: MemoryRow, detail: EmployeeMemoryRecord) {
   return (
     row.revision === detail.revision && row.pairDigest === detail.pairDigest
   );
+}
+
+function memoryDate(timestamp: string) {
+  return new Date(timestamp).toLocaleDateString('zh-CN');
 }
 
 function memoryStatus(row: MemoryRow) {
@@ -80,6 +85,7 @@ export function EmployeeMemoryEntry(props: Props) {
 }
 function Entry(props: Props) {
   const [opener, setOpener] = useState<HTMLButtonElement | null>(null);
+  const [writes] = useState<MemoryWriteStore>(() => new Map());
   const [denied, setDenied] = useState(false);
   const close = useCallback(() => setOpener(null), []);
   const revoke = useCallback(() => {
@@ -105,6 +111,7 @@ function Entry(props: Props) {
         <EmployeeMemoryManager
           {...props}
           opener={opener}
+          writes={writes}
           close={close}
           revoke={revoke}
         />
@@ -114,7 +121,12 @@ function Entry(props: Props) {
 }
 
 function EmployeeMemoryManager(
-  props: Props & { opener: HTMLElement; close: () => void; revoke: () => void },
+  props: Props & {
+    opener: HTMLElement;
+    close: () => void;
+    revoke: () => void;
+    writes: MemoryWriteStore;
+  },
 ) {
   const [page, setPage] = useState<MemoryList | null>(null);
   const [search, setSearch] = useState('');
@@ -125,13 +137,14 @@ function EmployeeMemoryManager(
   const [error, setError] = useState('');
   const [discard, setDiscard] = useState(false);
   const [saving, setSaving] = useState(false);
+  const writing = useRef(false);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
   const [more, setMore] = useState<MemoryList>();
   const mounted = useRef(false);
   const [lifetime] = useState(() => new AbortController());
   const [client] = useState(() =>
-    employeeMemoryClient(props, new Map(), {
+    employeeMemoryClient(props, props.writes, {
       lifetimeSignal: props.signal
         ? AbortSignal.any([lifetime.signal, props.signal])
         : lifetime.signal,
@@ -158,7 +171,7 @@ function EmployeeMemoryManager(
   }, [saving]);
   const refresh = useCallback(() => {
     detailRead.current?.abort();
-    setDeleting(undefined);
+    if (!writing.current) setDeleting(undefined);
     setMore(undefined);
     setRevision((n) => n + 1);
   }, []);
@@ -185,7 +198,7 @@ function EmployeeMemoryManager(
   );
   useLayoutEffect(() => {
     back.current = () => {
-      if (saving) return;
+      if (writing.current) return;
       if (discard) {
         setDiscard(false);
         return;
@@ -331,7 +344,8 @@ function EmployeeMemoryManager(
   // r1-exempt(own-text): 只比对本页固定的读取失败提示，决定是否展示重新读取按钮。
   const canRetryRead = error === memoryReadFailed;
   async function write() {
-    if (saving) return;
+    if (writing.current) return;
+    writing.current = true;
     setSaving(true);
     setError('');
     try {
@@ -345,7 +359,7 @@ function EmployeeMemoryManager(
       else if (deleting) await client.remove(deleting);
       else if (draft && pair.success) await client.save(pair.data, draft.row);
       else return;
-      if (lifetime.signal.aborted) return;
+      if (lifetime.signal.aborted || props.signal?.aborted) return;
       setDraft(undefined);
       setDeleting(undefined);
       setClear(undefined);
@@ -353,7 +367,7 @@ function EmployeeMemoryManager(
       setPage(null);
       refresh();
     } catch (cause) {
-      if (lifetime.signal.aborted) return;
+      if (lifetime.signal.aborted || props.signal?.aborted) return;
       if (cause instanceof MemoryAccessLost) {
         loseAccess(cause);
         return;
@@ -371,7 +385,8 @@ function EmployeeMemoryManager(
         setError(memoryUnknown);
       }
     } finally {
-      if (!lifetime.signal.aborted) setSaving(false);
+      writing.current = false;
+      if (!lifetime.signal.aborted && !props.signal?.aborted) setSaving(false);
     }
   }
   const count = page ? page.counts.active + page.counts.pending : 0;
@@ -409,7 +424,7 @@ function EmployeeMemoryManager(
     >
       <section className={css.page} aria-label={props.name + '的员工记忆'}>
         {error && (
-          <p role="alert">
+          <StatusNotice tone="danger">
             {error}{' '}
             {canRetryRead && (
               <Button
@@ -423,7 +438,7 @@ function EmployeeMemoryManager(
                 重新读取
               </Button>
             )}
-          </p>
+          </StatusNotice>
         )}
         {draft ? (
           <>
@@ -521,12 +536,7 @@ function EmployeeMemoryManager(
                   : expanded.resident === false
                     ? '更新于 '
                     : '生效于 '}
-                {new Date(expanded.updatedAt)
-                  .toLocaleDateString('zh-CN', {
-                    month: '2-digit',
-                    day: '2-digit',
-                  })
-                  .replace('/', '-')}
+                {memoryDate(expanded.updatedAt)}
               </small>
             </div>
             <EmployeeMemorySource memoryId={expanded.id} onRead={readSource} />
@@ -580,6 +590,7 @@ function EmployeeMemoryManager(
             </p>
             <div className={css.actions}>
               <Input
+                className={css.searchInput}
                 aria-label="搜索记忆"
                 placeholder="搜索记忆"
                 value={search}
@@ -633,8 +644,7 @@ function EmployeeMemoryManager(
                           {row.state === 'active' && row.resident === false
                             ? ' · 已归档'
                             : ''}{' '}
-                          ·{' '}
-                          {new Date(row.updatedAt).toLocaleDateString('zh-CN')}
+                          · {memoryDate(row.updatedAt)}
                         </small>
                       </span>
                       <IconChevronRightOutlineRegular size={16} />
@@ -644,7 +654,7 @@ function EmployeeMemoryManager(
               </div>
             )}
             {loading ? (
-              <p role="status">正在读取记忆…</p>
+              <StatusNotice>正在读取记忆…</StatusNotice>
             ) : (
               page &&
               page.active.length + page.pending.length === 0 && (

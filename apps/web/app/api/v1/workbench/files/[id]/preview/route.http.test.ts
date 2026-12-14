@@ -194,6 +194,23 @@ it.each([
   },
 );
 
+it('observes the exact employee delivery preview and redacts both route identifiers', async () => {
+  const f = await fixture(
+    `/api/v1/d-entry/panels/${workspace}/deliverables/${id}/preview`,
+  );
+  const response = await fetch(f.url);
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({ kind: 'pdf', converted: true });
+  await f.terminal;
+  expect(records().filter(({ stage }) => stage === 'http')).toMatchObject([
+    { event: 'start' },
+    { event: 'finish', status: 200, aborted: false },
+    { event: 'close', status: 200, aborted: false },
+  ]);
+  expect(JSON.stringify(records())).not.toContain(workspace);
+  expect(JSON.stringify(records())).not.toContain(id);
+});
+
 it('previews the selected DOCX through the real GET and static reader, correlating a complete HTTP response without leaking input', async () => {
   const f = await fixture(),
     forged = '10000000-0000-4000-8000-000000000001';

@@ -517,13 +517,24 @@ export async function controlAccountWorkbench(
           operation,
           fields,
         );
-        const view = await readDEntryWorkerJson(upstream, (value) =>
-          'id' in fields
-            ? DEntryDelegationStatusSchema.parse(value)
-            : fields.statusIds
-              ? DEntryDelegationStatusesSchema.parse(value)
-              : DEntryDelegationTeamSchema.parse(value),
-        );
+        const view = await readDEntryWorkerJson(upstream, (value) => {
+          if ('id' in fields) return DEntryDelegationStatusSchema.parse(value);
+          if (fields.statusIds)
+            return DEntryDelegationStatusesSchema.parse(value);
+          const team = DEntryDelegationTeamSchema.parse(value);
+          if (new URL(request.url).searchParams.get('metrics') === '1')
+            return team;
+          // Keep the original shape for installed clients with strict decoders.
+          const omittedMetrics = {
+            tokenUsage: undefined,
+            durationMs: undefined,
+          };
+          return {
+            ...team,
+            lead: { ...team.lead, ...omittedMetrics },
+            tasks: team.tasks.map((task) => ({ ...task, ...omittedMetrics })),
+          };
+        });
         bindBrowserReply(request, upstream, input, fields);
         return reply(Response.json(view));
       }

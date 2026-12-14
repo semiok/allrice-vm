@@ -184,6 +184,22 @@
   font: var(--dsw-font-xxs-12);
 }
 
+.memberMetrics {
+  display: grid;
+  flex: none;
+  grid-template-rows: repeat(2, 1lh);
+  margin-inline-start: auto;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--ar-font-caption);
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+  white-space: nowrap;
+}
+
+.memberDuration {
+  grid-row: 2;
+}
+
 .inactiveIcon,
 .emptyNotice,
 .readOnly {

@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import {
   useCallback,
   useEffect,
@@ -165,14 +166,14 @@ export function WorkAutomationSettings({
         选择员工执行任务时，哪些操作可以直接完成。
       </p>
       {error ? (
-        <p role="alert">
+        <StatusNotice tone="danger">
           {error}{' '}
           <Button variant="outline" onClick={retry}>
             重新读取
           </Button>
-        </p>
+        </StatusNotice>
       ) : null}
-      {!view && !error ? <p role="status">正在读取工作方式…</p> : null}
+      {!view && !error ? <StatusNotice>正在读取工作方式…</StatusNotice> : null}
       {view ? (
         <>
           {!view.editable ? (

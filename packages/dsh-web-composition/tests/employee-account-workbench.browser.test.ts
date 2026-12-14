@@ -4622,7 +4622,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 page,
                 roots[0]!.nativeSessionId,
               );
-              expect(paints.showedBrandAction).toBe(false);
+              expect(paints.showedBrandAction, `grant HTTP ${status}`).toBe(
+                false,
+              );
               expect(await appsPage.isVisible()).toBe(true);
               expect(await brandRow.count()).toBe(0);
             } finally {

@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -269,12 +270,14 @@ function ReadPanel(props: Props) {
             <p className={css.hint}>
               目录表示当前可读取。这里查看文件不计为模型实际读取。
             </p>
-            {catalogError && <p role="alert">{catalogError}</p>}
+            {catalogError && (
+              <StatusNotice tone="danger">{catalogError}</StatusNotice>
+            )}
             {!catalog && !catalogError && (
-              <p role="status">正在读取当前目录…</p>
+              <StatusNotice>正在读取当前目录…</StatusNotice>
             )}
             {catalog?.skills.length === 0 && (
-              <p>当前没有可读取的本人 Workflow。</p>
+              <StatusNotice>当前没有可读取的本人 Workflow。</StatusNotice>
             )}
             {catalog?.skills.map((entry) => (
               <article className={css.resource} key={entry.sceneId}>
@@ -290,8 +293,10 @@ function ReadPanel(props: Props) {
               </article>
             ))}
           </section>
-          {loading && <p role="status">正在核验当前权限并读取…</p>}
-          {contentError && <p role="alert">{contentError}</p>}
+          {loading && <StatusNotice>正在核验当前权限并读取…</StatusNotice>}
+          {contentError && (
+            <StatusNotice tone="danger">{contentError}</StatusNotice>
+          )}
           {skill && (
             <section aria-label="本人包与精确资源" className={css.history}>
               <h4>
@@ -384,12 +389,14 @@ function ReadPanel(props: Props) {
               正文、资源读取与原生注入分别记录。这些事实不证明模型已照做；暂无注入记录也不代表没有读取。
             </p>
             {historyError && historyError !== catalogError && (
-              <p role="alert">{historyError}</p>
+              <StatusNotice tone="danger">{historyError}</StatusNotice>
             )}
             {!history && !historyError && (
-              <p role="status">正在读取工作记录…</p>
+              <StatusNotice>正在读取工作记录…</StatusNotice>
             )}
-            {history?.runs.length === 0 && <p>还没有这位员工的工作记录。</p>}
+            {history?.runs.length === 0 && (
+              <StatusNotice>还没有这位员工的工作记录。</StatusNotice>
+            )}
             {history?.runs.map((run) => (
               <article key={run.runId} className={css.resource}>
                 <div className={css.toolbar}>
@@ -405,10 +412,10 @@ function ReadPanel(props: Props) {
                   </a>
                 </div>
                 {run.error && (
-                  <p role="status">
+                  <StatusNotice>
                     {run.error.message}
                     {run.error.code && <code>{run.error.code}</code>}
-                  </p>
+                  </StatusNotice>
                 )}
                 {!run.reads.length && (
                   <p className={css.hint}>

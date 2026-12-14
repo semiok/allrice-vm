@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { Button } from '@allrice/ui/workbench';
+import { StatusNotice, Button } from '@allrice/ui/workbench';
 import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-settings/client';
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { AccountPasswordSettings } from '../../../apps/web/app/chatflow/account-password-settings';
@@ -89,7 +89,9 @@ function AccountActions({
         >
           {pending ? '正在退出…' : '退出登录'}
         </Button>
-        {failed && <p role="alert">退出登录失败，请重试。</p>}
+        {failed && (
+          <StatusNotice tone="danger">退出登录失败，请重试。</StatusNotice>
+        )}
       </div>
     </section>
   );

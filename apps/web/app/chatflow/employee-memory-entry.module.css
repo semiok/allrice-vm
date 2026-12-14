@@ -38,7 +38,7 @@
   min-width: 0;
 }
 .item {
-  padding: var(--ar-space-3) 0;
+  padding: var(--ar-space-3) var(--ar-space-2);
   border-bottom: 1px solid var(--ar-border-subtle);
 }
 .item:last-child {
@@ -46,7 +46,7 @@
 }
 .page .summary {
   width: 100%;
-  padding-inline-start: 0;
+  padding-inline: 0;
   white-space: normal;
   justify-content: space-between;
   border: 0;
@@ -98,8 +98,13 @@
   margin-block-start: var(--ar-space-4);
 }
 
-.page .summary:hover {
+.item:has(.summary:is(:hover, :focus-visible):not(:disabled)) {
   background: var(--ar-surface-hover);
+}
+
+.page .searchInput input::placeholder {
+  color: var(--ar-text-secondary);
+  opacity: 1;
 }
 
 .page .fields {

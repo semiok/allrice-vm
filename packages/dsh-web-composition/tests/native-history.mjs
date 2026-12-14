@@ -37,6 +37,20 @@ export async function prepareNativeHistory(hostRequire, root, mobile = false) {
       const [physical, ...events] = JSON.parse(
         raw.replaceAll('__WORKSPACE__', JSON.stringify(workspace).slice(1, -1)),
       );
+      if (mobile && name === 'question-document') {
+        const delivery = events.find(
+          (event) => event.type === 'deliverables/presented',
+        );
+        // Make the report the fifth recorded item to exercise reordering
+        // before the native four-card disclosure boundary.
+        delivery.data.files = [
+          'archive.zip',
+          'figure.png',
+          'data.csv',
+          'structure.cif',
+          'report.docx',
+        ].map((file) => ({ path: '/work/' + file, description: file }));
+      }
       if (mobile && name !== 'question-document') {
         // The standard installed profile still covers one-shot sessions.
         for (const event of events) {
@@ -45,6 +59,42 @@ export async function prepareNativeHistory(hostRequire, root, mobile = false) {
         const reply = events.findLast((e) => e.type === 'assistant/message');
         const text = reply.data.message.content[0];
         if (name === 'subagent') {
+          // A continuable child receives its own descriptor before the task.
+          const identity = events.findLast(
+            (event) => event.type === 'subagent/descriptor',
+          );
+          const promptIndex = events.findIndex(
+            (event) =>
+              event.type === 'user/message' &&
+              event.data.source.kind === 'user',
+          );
+          const prompt = events[promptIndex];
+          const seq = prompt.seq;
+          events.splice(events.indexOf(identity), 1);
+          const superseded = events.findIndex(
+            (event) => event.type === 'subagent/descriptor',
+          );
+          events.splice(superseded, 1);
+          const shift = (source) => (source >= seq ? source + 1 : source);
+          for (const event of events) {
+            event.seq = shift(event.seq);
+            if (event.sourceEventSeqs)
+              event.sourceEventSeqs = event.sourceEventSeqs.map(shift);
+            if (event.type === 'session/title')
+              event.data.messageSeqs = event.data.messageSeqs.map(shift);
+          }
+          events.splice(promptIndex, 0, {
+            ...identity,
+            seq,
+            time: prompt.time,
+          });
+          prompt.data.content[0].text +=
+            '\n\n保留任务原文 Your parent agent id';
+          const parent = JSON.stringify(physical.parentSession);
+          prompt.data.content.push({
+            type: 'text',
+            text: `Your parent agent id is ${parent}. Before you finish, send your result to that agent with send_message({ agent_id: ${parent}, message: "<self-contained result>" }). The parent shares your workspace but does not automatically receive your transcript, tool output, or reasoning. Send earlier messages as well when a finding changes what the parent should do next; sending a message does not end your turn.`,
+          });
           text.text =
             '## 销售记录复核\n\n' +
             Array.from(

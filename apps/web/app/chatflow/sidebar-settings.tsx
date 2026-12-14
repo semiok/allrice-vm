@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import {
   useEffect,
   useId,
@@ -584,7 +585,9 @@ export function SidebarSettings({
                           {loggingOut ? '正在退出…' : '退出登录'}
                         </Button>
                       </div>
-                      {logoutError && <p role="alert">{logoutError}</p>}
+                      {logoutError && (
+                        <StatusNotice tone="danger">{logoutError}</StatusNotice>
+                      )}
                       <MonthlyQuota
                         data={monthlyQuota.data}
                         failed={monthlyQuota.failed}

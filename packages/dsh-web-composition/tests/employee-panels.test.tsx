@@ -20,6 +20,7 @@ import {
   EmployeePanelContent,
   EmployeePanelsHeader,
   EmployeePanelsEntries,
+  groupedDeliveryFiles,
 } from '../src/employee-panels';
 import {
   assertEmployeePanelsCurrent,
@@ -31,6 +32,7 @@ import {
   insertEmployeePanelReference,
 } from '../src/employee-panels-model';
 import type { EmployeePanelsReference } from '../src/employee-panels-port';
+
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { WorkbenchFilesPanel } from '../../../apps/web/app/chatflow/workbench-files-panel';
 import { WorkbenchDeliverablePreview } from '../../../apps/web/app/chatflow/workspace-file-preview';
@@ -55,6 +57,27 @@ import {
   syntheticNavigation,
   syntheticPanelsOwner,
 } from './fixtures/employee-panels/owner';
+
+it('orders reports, supporting files and archives before collapse while retaining the latest exact occurrence', () => {
+  const presented = [
+    { path: '/work/archive.zip', seq: 5, index: 0 },
+    { path: '/work/figure.png', seq: 5, index: 1 },
+    { path: '/work/report.docx', seq: 5, index: 2 },
+    { path: '/work/data.csv', seq: 5, index: 3 },
+    { path: '/work/report.docx', seq: 8, index: 0 },
+    { path: '/work/slides.pptx', seq: 8, index: 1 },
+    { path: '/work/not-in-closing-turn.pdf', seq: 12, index: 0 },
+  ];
+  const result = groupedDeliveryFiles({ get: () => ({ presented }) }, 12);
+  expect(result.map(({ seq, index }) => [seq, index])).toEqual([
+    [8, 0],
+    [8, 1],
+    [5, 1],
+    [5, 3],
+    [5, 0],
+  ]);
+  expect(presented[0]).toEqual({ path: '/work/archive.zip', seq: 5, index: 0 });
+});
 
 const contexts: Context[] = [];
 const referenceSelection = () =>

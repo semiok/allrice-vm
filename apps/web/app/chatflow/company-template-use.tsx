@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import { useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -108,7 +109,7 @@ export function CompanyTemplateUseForm({
           )}
         </label>
       ))}
-      {error && <p role="alert">{error}</p>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
       <div className={styles.actions}>
         <Button type="submit" disabled={busy}>
           {busy ? '正在核对范本…' : '加入消息草稿'}

@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import { useLayoutEffect, useState } from 'react';
 import type { NativeSubagentSummary } from '@allrice/contracts';
 import {
@@ -215,7 +216,7 @@ function SubagentBody({
       </header>
       <div className={css.childBody}>
         <div className={css.taskMessage} aria-label="交给子智能体的任务">
-          <p>{task ?? '暂无自有任务记录'}</p>
+          <StatusNotice>{task ?? '暂无自有任务记录'}</StatusNotice>
           {snapshot?.task?.truncated && <small>文字已截断。</small>}
         </div>
         <div className={css.assistantLabel}>

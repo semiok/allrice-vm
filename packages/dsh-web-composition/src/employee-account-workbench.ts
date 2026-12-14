@@ -7,6 +7,7 @@ import { bindEmployeeAntCollab } from './employee-ant-collab.js';
 import { createElement, type ReactNode } from 'react';
 import {
   createWorkbenchQueryDocument,
+  StatusNotice,
   WorkbenchQueryProvider,
   type WorkbenchQueryDocument,
   type WorkbenchQueryScope,
@@ -713,7 +714,7 @@ export function bindEmployeeAccountWorkbench(
       const unavailable = 'allrice-account-thread-unavailable' as MainPanelId;
       native.slots.inject('main', () =>
         native.slots.register({ name: 'main', key: unavailable }, () =>
-          createElement('p', { role: 'status' }, '当前会话不可用。'),
+          createElement(StatusNotice, null, '当前会话不可用。'),
         ),
       );
       function withdrawCurrent(preservePanel = false) {
@@ -790,7 +791,16 @@ export function bindEmployeeAccountWorkbench(
           return 'unavailable';
         const { nativeSessionId, nativeWorkspaceId } = root.target;
         const workspaces = native.workspaces.list.getSnapshot();
+        if (workspaces.archivedSessionIds.some((id) => id === nativeSessionId))
+          return 'unavailable';
+        const warm =
+          (source === 'user' || source === 'history') &&
+          selected?.root.target.employeeInstanceId ===
+            root.target.employeeInstanceId
+            ? keepalive.warmSession(root)
+            : undefined;
         if (
+          !warm &&
           !workspaces.items.some(
             (row) =>
               row.workspaceId === nativeWorkspaceId &&
@@ -798,9 +808,11 @@ export function bindEmployeeAccountWorkbench(
           )
         )
           return workspaces.state === 'error' ? 'unavailable' : 'pending';
-        const id = native.sessions.list
-          .getSnapshot()
-          .ids.find((id) => id === nativeSessionId);
+        const id =
+          warm ??
+          native.sessions.list
+            .getSnapshot()
+            .ids.find((id) => id === nativeSessionId);
         if (!id) return 'pending';
         if (authorized && !authorized()) return 'recheck';
         const confirmSelection = (
@@ -900,6 +912,8 @@ export function bindEmployeeAccountWorkbench(
               reveal(() => {
                 continuation?.navigation.throwIfAborted();
                 if (!current() || activeRoot() !== root)
+                  throw new DOMException('Session unavailable', 'AbortError');
+                if (warm && keepalive.warmSession(root) !== warm)
                   throw new DOMException('Session unavailable', 'AbortError');
                 native.uiWorkspace.openSession(id);
               });

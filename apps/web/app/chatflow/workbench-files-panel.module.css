@@ -79,6 +79,7 @@
 }
 .metadata {
   display: grid;
+  align-items: baseline;
   grid-template-columns: 60px minmax(0, 1fr);
   gap: 8px 10px;
   margin: 0 0 16px;

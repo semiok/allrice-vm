@@ -259,6 +259,7 @@ function bindPackPane(
       mounted: { getSnapshot: () => sessionId },
       openResource: (id: string) => openResource(id),
     },
+    sessions: { binding: () => undefined },
     remote: {
       session: {
         page: async () => ({

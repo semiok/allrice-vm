@@ -114,17 +114,23 @@ export function activePreviewDiagnostics() {
   return context.getStore();
 }
 
-/** Only this exact endpoint gets HTTP observation and an asynchronous scope.
+/** Only the file preview endpoints get HTTP observation and an asynchronous scope.
  * Other entrypoints create fresh route diagnostics, never trusting headers. */
 export function observePreviewHttp(request, response, handle) {
   const path = request.url?.split('?')[0];
-  const match = /^\/api\/v1\/workbench\/files\/([^/]+)\/preview$/.exec(
-    path ?? '',
-  );
-  if (request.method !== 'GET' || !match || !uuid.test(match[1]))
+  const match =
+    /^\/api\/v1\/(?:workbench\/files|d-entry\/panels\/([^/]+)\/deliverables)\/([^/]+)\/preview$/.exec(
+      path ?? '',
+    );
+  if (
+    request.method !== 'GET' ||
+    !match ||
+    (match[1] && !uuid.test(match[1])) ||
+    !uuid.test(match[2])
+  )
     return handle();
   const diagnostic = createPreviewDiagnostics();
-  diagnostic.object(match[1]);
+  diagnostic.object(match[2]);
   diagnostic.emit('start', 'http');
   response.once('finish', () =>
     diagnostic.emit('finish', 'http', {

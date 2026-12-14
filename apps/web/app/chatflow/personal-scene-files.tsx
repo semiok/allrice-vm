@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -496,11 +497,11 @@ function FilePanel(props: Props) {
       {open && (
         <div className={css.body}>
           {busy && (
-            <p role="status">
+            <StatusNotice>
               {pending.current
                 ? '正在保存并核对回执…'
                 : '正在核对文件与当前目标…'}
-            </p>
+            </StatusNotice>
           )}
           {error && (
             <p role="alert" className={css.error}>
@@ -576,9 +577,11 @@ function FilePanel(props: Props) {
                 重新读取修改记录
               </Button>
             </div>
-            {historyError && <p role="alert">{historyError}</p>}
+            {historyError && (
+              <StatusNotice tone="danger">{historyError}</StatusNotice>
+            )}
             {!history && !historyError && (
-              <p role="status">正在读取修改记录…</p>
+              <StatusNotice>正在读取修改记录…</StatusNotice>
             )}
             {history?.entries.length === 0 && (
               <p className={css.hint}>还没有保存过 Workflow 文件。</p>

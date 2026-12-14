@@ -594,7 +594,7 @@ export function WorkbenchFilesPanel(props: {
         aria-label="交付成果"
         hidden={!props.active || undefined}
       >
-        <p>无权访问</p>
+        <StatusNotice>无权访问</StatusNotice>
       </section>
     );
 

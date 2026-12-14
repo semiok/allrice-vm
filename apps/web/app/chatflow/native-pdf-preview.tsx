@@ -33,6 +33,7 @@ type NativePdfProps = {
 };
 type PdfModule = { PdfBody: React.ComponentType<NativePdfProps> };
 const loadPdf = () => loadNativeDocumentModule<PdfModule>('pdf');
+export const preloadNativePdf = loadPdf;
 const retain = () => {};
 const PdfFooterContext = React.createContext<{
   heading?: React.ReactNode;
@@ -74,6 +75,7 @@ export function NativePdfPreview({
   const [module, setModule] = React.useState<PdfModule>();
   const [error, setError] = React.useState('');
   const [viewportMounted, setViewportMounted] = React.useState(false);
+  const integrated = !!(heading || footer);
   const integration = React.useMemo(
     () => ({ heading, footer, setViewportMounted }),
     [heading, footer],
@@ -126,7 +128,7 @@ export function NativePdfPreview({
       useStore={(select) => select(state)}
       actions={store.actions}
       retainTab={retain}
-      ZoomViewport={footer ? PdfFooterViewport : ZoomViewport}
+      ZoomViewport={integrated ? PdfFooterViewport : ZoomViewport}
       zoomSurfaceClass={zoomSurfaceClass}
       scrollportRef={scrollport}
       t={(key, params) =>
@@ -139,8 +141,8 @@ export function NativePdfPreview({
   ) : (
     <DocumentPreviewLoading label="正在加载 PDF 预览…" />
   );
-  if (!footer && (!Body || error)) return body;
-  return footer ? (
+  if (!integrated && (!Body || error)) return body;
+  return integrated ? (
     <PdfFooterContext.Provider value={integration}>
       <div className={`${styles.zoomPreview} ${reader.pdfWithFooter}`}>
         {!viewportMounted && heading}

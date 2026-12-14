@@ -12,6 +12,7 @@ import {
 } from './capability-catalog';
 import type { BridgeChips } from './bridge-view';
 import { CloudProjectDevelopmentSetting } from './cloud-project-development-setting';
+import { WorkbenchToastNotice } from './workbench-panel-alert';
 import styles from './capability-panel.module.css';
 const groups: Record<
   'work' | 'computer',
@@ -146,11 +147,11 @@ export function CapabilityContent({
                 </summary>
                 <div className={styles.cardBody}>
                   <p>{label.description}</p>
-                  <p>
+                  <WorkbenchToastNotice>
                     {capability
                       ? capabilityReason(capability.reason, computerChips)
                       : '尚未取得当前状态，请刷新确认。'}
-                  </p>
+                  </WorkbenchToastNotice>
                   {capability?.action === 'compose' &&
                   state === 'ready' &&
                   label.prompt ? (

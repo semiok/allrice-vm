@@ -1,5 +1,6 @@
 'use client';
 
+import { StatusNotice } from './workbench-panel-alert';
 import {
   useCallback,
   useEffect,
@@ -248,8 +249,8 @@ export function ComputerSettings({
         </span>
         <IconChevronRightOutlineRegular size={16} />
       </button>
-      {error && <p role="alert">{error}</p>}
-      {!computers && !error && <p role="status">正在读取电脑状态…</p>}
+      {error && <StatusNotice tone="danger">{error}</StatusNotice>}
+      {!computers && !error && <StatusNotice>正在读取电脑状态…</StatusNotice>}
       {computers?.length === 0 && (
         <p className={styles.preferenceRow}>
           还没有连接电脑。安装 AllRice
@@ -268,11 +269,11 @@ export function ComputerSettings({
               : '员工使用权限'}
           </h3>
           {computer.pending && (
-            <p role="status">
+            <StatusNotice>
               {computer.device.status === 'online'
                 ? '正在同步到电脑…'
                 : '设置已保存，电脑上线后自动同步。'}
-            </p>
+            </StatusNotice>
           )}
           {!computer.supported && (
             <p>

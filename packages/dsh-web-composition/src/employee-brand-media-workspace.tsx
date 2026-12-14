@@ -1,4 +1,4 @@
-import { BackButton, Badge } from '@allrice/ui/workbench';
+import { StatusNotice, BackButton, Badge } from '@allrice/ui/workbench';
 import {
   useCallback,
   useEffect,
@@ -787,7 +787,9 @@ function ArticleDetail({
             <TextShimmer active>正在读取正文…</TextShimmer>
           </p>
         ) : (
-          <p>{article.body ? '可在下方打开稿件正文。' : '还没有正文。'}</p>
+          <StatusNotice>
+            {article.body ? '可在下方打开稿件正文。' : '还没有正文。'}
+          </StatusNotice>
         )}
       </div>
       <div className={`${css['section-bar']} ${css['file-header']}`}>
@@ -2659,7 +2661,9 @@ function BrandMediaWorkspaceContent({
               <div className={`${css.empty} ${css['topic-empty']}`}>
                 <strong>还没有选题</strong>
                 {loginSessionId && (
-                  <p>让 AI 起草一组选题，或保存你自己的想法。</p>
+                  <StatusNotice>
+                    让 AI 起草一组选题，或保存你自己的想法。
+                  </StatusNotice>
                 )}
               </div>
             ))}

@@ -1,4 +1,5 @@
 'use client';
+import { StatusNotice } from './workbench-panel-alert';
 import { useEffect, useRef, useState } from 'react';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -137,7 +138,7 @@ export function AutomationManualRun(props: {
   };
   return (
     <div>
-      {notice && <p role="status">{notice}</p>}
+      {notice && <StatusNotice>{notice}</StatusNotice>}
       {pending ? (
         <Button
           size="sm"

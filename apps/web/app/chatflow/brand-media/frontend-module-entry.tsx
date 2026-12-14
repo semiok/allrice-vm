@@ -1,4 +1,5 @@
 'use client';
+import { WorkbenchToastNotice } from '../workbench-panel-alert';
 import { useCallback, useEffect, useRef, useState, type Ref } from 'react';
 import {
   Button,
@@ -285,9 +286,9 @@ export function BrandMediaPluginPicker({
       </header>
       <p>选择插件，添加给 {employeeName}。</p>
       {controller.directoryStatus === 'loading' ? (
-        <p role="status" aria-busy="true">
+        <WorkbenchToastNotice aria-busy="true">
           <TextShimmer active>正在读取…</TextShimmer>
-        </p>
+        </WorkbenchToastNotice>
       ) : controller.available ? (
         <div className={css.selectionCard}>
           <Checkbox
@@ -304,7 +305,11 @@ export function BrandMediaPluginPicker({
           <p>有可用插件时，会显示在这里。</p>
         </>
       ) : null}
-      {controller.error && <p role="alert">{controller.error}</p>}
+      {controller.error && (
+        <WorkbenchToastNotice tone="danger">
+          {controller.error}
+        </WorkbenchToastNotice>
+      )}
       <footer className={css.pickerFooter}>
         <Button
           disabled={controller.busy}
