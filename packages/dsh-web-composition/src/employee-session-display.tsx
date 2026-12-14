@@ -79,11 +79,13 @@ export function bindEmployeeSessionDisplay(
         );
         useLayoutEffect(() => {
           if (!root || !snapshot || !scroll) return;
+          scroll.classList.add(css.snapshotScroll);
           scroll.scrollTop = Math.max(
             0,
             scroll.scrollHeight - scroll.clientHeight - snapshot.scrollFromEnd,
           );
           getViewState().measure?.('preview');
+          return () => scroll.classList.remove(css.snapshotScroll);
         }, [root, snapshot, scroll]);
         useLayoutEffect(() => {
           if (!root || !scroll || state !== 'open') return;

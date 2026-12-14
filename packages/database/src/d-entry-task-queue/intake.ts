@@ -101,6 +101,55 @@ function promptPosition(tx: TransactionSql) {
     and (q.state<>'cancelled' or ${nativePromptAccepted(tx)})`;
 }
 
+type FirstPromptProjection = {
+  requestId: string;
+  state: DEntryTaskQueueState;
+  nativeAccepted: boolean;
+  nativeNotAccepted: true | null;
+  text: string;
+};
+
+function firstPromptSql(
+  tx: TransactionSql,
+  context: RequestContext,
+  thread: string,
+) {
+  // Negative native receipts and cancellations do not consume the first
+  // question. If all attempts were rejected, restore the latest draft.
+  return tx`(
+    select row_to_json(prompt) from (
+        select first.request_id as "requestId", first.state,
+          first.native_accepted as "nativeAccepted",
+          nullif(first.native_prompt_not_accepted, false) as "nativeNotAccepted",
+          left(coalesce((select string_agg(part->>'text', E'\\n' order by ord)
+            from jsonb_array_elements(case
+              when jsonb_typeof(first.content)='array' then first.content
+              else '[]'::jsonb end) with ordinality parts(part, ord)
+            where part->>'type'='text' and jsonb_typeof(part->'text')='string'), ''), 131072) as text
+        from (
+          select q.request_id, q.state, ${nativePromptAccepted(tx)} as native_accepted,
+            q.input->'request'->'content' as content, q.native_prompt_not_accepted
+          from allrice_d_entry_task_queue q
+          where q.thread_id=${thread} and ${promptPosition(tx)}
+            and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
+            and ${currentPromptRoot(tx)}
+            and exists (
+              select 1 from allrice_sessions login
+              join allrice_users person on person.id=login.user_id and person.status='active'
+              join allrice_organizations org on org.id=q.organization_id and org.archived_at is null
+              where login.id=${context.sessionId} and login.user_id=q.person_id
+                and login.revoked_at is null and login.expires_at>clock_timestamp()
+            )
+          order by q.native_prompt_not_accepted,
+            case when q.native_prompt_not_accepted then -q.position else q.position end
+          limit 1
+        ) first
+        where first.state in ('failed', 'uncertain')
+          or (first.state not in ('succeeded', 'cancelled') and not first.native_accepted)
+    ) prompt
+  )`;
+}
+
 function editableContentSql(tx: TransactionSql) {
   return tx`case
     when q.state=${sqlState(tx, queueTransitions.edit.from[0])}
@@ -1064,79 +1113,57 @@ export function createIntakeMethods(
         // Check the whole page at a fresh read snapshot. Account views can
         // span other workspaces, so a valid login scope alone does not suffice.
         if (!(await readContentPrincipal(access, tx))) return deny();
-        // The lookahead row authorizes the presence of the next cursor.
-        if (tasks.length) {
-          const current = await tx`
-            select q.id from allrice_d_entry_task_queue q
-            where q.id in ${tx(tasks.map(({ id }) => id))} and ${visible(tx, context)}
-              and exists (
-                select 1 from allrice_sessions login
-                join allrice_users person on person.id=login.user_id and person.status='active'
-                join allrice_organizations organization on organization.id=q.organization_id
-                  and organization.archived_at is null
-                where login.id=${context.sessionId} and login.user_id=q.person_id
-                  and login.revoked_at is null and login.expires_at>clock_timestamp()
-              )`;
-          if (current.length !== tasks.length) return deny();
-        }
-        // The visible list omits internal Goal and Brand Media tasks. Check
-        // their settlement under the same thread authority on the first page.
-        let continuationIdle: boolean | undefined;
-        if (thread && cursor === undefined) {
-          continuationIdle = false;
-          if (tasks.length === 0) {
-            const [settlement] = await tx<{ idle: boolean }[]>`
-              select ${authorizedQueueThread(tx, context, thread)} and not exists (
-                select 1 from allrice_d_entry_task_queue q
-                where q.thread_id=${thread} and q.person_id=${context.actor.id}
-                  and q.organization_id=${context.organizationId}
-                  and q.state in ${tx(['queued', ...active])}
-              ) as idle`;
-            continuationIdle = settlement?.idle === true;
-          }
-        }
-        // A cancellation before native acceptance leaves the thread blank.
-        const [firstPrompt] =
-          thread && context.workspaceId && cursor === undefined && !skip
+        // The lookahead row authorizes the cursor. Read its fresh authority,
+        // idle state and first prompt in the same bounded final statement.
+        const firstPage = thread !== null && cursor === undefined;
+        const [verified] =
+          tasks.length || firstPage
             ? await tx<
                 {
-                  requestId: string;
-                  state: DEntryTaskQueueState;
-                  nativeAccepted: boolean;
-                  nativeNotAccepted: true | null;
-                  text: string;
+                  visible_count: number;
+                  idle: boolean;
+                  first_prompt: FirstPromptProjection | null;
                 }[]
               >`
-            select first.request_id as "requestId", first.state,
-              first.native_accepted as "nativeAccepted",
-              nullif(first.native_prompt_not_accepted, false) as "nativeNotAccepted",
-              left(coalesce((select string_agg(part->>'text', E'\\n' order by ord)
-                from jsonb_array_elements(case
-                  when jsonb_typeof(first.content)='array' then first.content
-                  else '[]'::jsonb end) with ordinality parts(part, ord)
-                where part->>'type'='text' and jsonb_typeof(part->'text')='string'), ''), 131072) as text
-            from (
-              select q.request_id, q.state, ${nativePromptAccepted(tx)} as native_accepted,
-                q.input->'request'->'content' as content, q.native_prompt_not_accepted
-              from allrice_d_entry_task_queue q
-              where q.thread_id=${thread} and ${promptPosition(tx)}
-                and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
-                and ${currentPromptRoot(tx)}
-                and exists (
-                  select 1 from allrice_sessions login
-                  join allrice_users person on person.id=login.user_id and person.status='active'
-                  join allrice_organizations org on org.id=q.organization_id and org.archived_at is null
-                  where login.id=${context.sessionId} and login.user_id=q.person_id
-                    and login.revoked_at is null and login.expires_at>clock_timestamp()
-                )
-              order by q.native_prompt_not_accepted,
-                case when q.native_prompt_not_accepted then -q.position else q.position end
-              limit 1
-            ) first
-            where first.state in ('failed', 'uncertain')
-              or (first.state not in ('succeeded', 'cancelled') and not first.native_accepted)
-          `
+            select
+              ${
+                tasks.length
+                  ? tx`(select count(*)::integer from allrice_d_entry_task_queue q
+                where q.id in ${tx(tasks.map(({ id }) => id))}
+                  and ${visible(tx, context)}
+                  and exists (
+                    select 1 from allrice_sessions login
+                    join allrice_users person on person.id=login.user_id and person.status='active'
+                    join allrice_organizations organization on organization.id=q.organization_id
+                      and organization.archived_at is null
+                    where login.id=${context.sessionId} and login.user_id=q.person_id
+                      and login.revoked_at is null and login.expires_at>clock_timestamp()
+                  ))`
+                  : tx`0`
+              } as visible_count,
+              ${
+                firstPage && !tasks.length
+                  ? tx`(
+                ${authorizedQueueThread(tx, context, thread)} and not exists (
+                  select 1 from allrice_d_entry_task_queue q
+                  where q.thread_id=${thread} and q.person_id=${context.actor.id}
+                    and q.organization_id=${context.organizationId}
+                    and q.state in ${tx(['queued', ...active])}
+                ))`
+                  : tx`false`
+              } as idle,
+              ${
+                firstPage && context.workspaceId && !skip
+                  ? firstPromptSql(tx, context, thread)
+                  : tx`null`
+              } as first_prompt`
             : [];
+        if (tasks.length && verified?.visible_count !== tasks.length)
+          return deny();
+        const continuationIdle = firstPage
+          ? verified?.idle === true
+          : undefined;
+        const firstPrompt = verified?.first_prompt;
         const page = tasks.slice(0, 100);
         const view = DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,

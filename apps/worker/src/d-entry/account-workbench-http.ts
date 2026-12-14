@@ -2739,6 +2739,7 @@ export function createDEntryAccountWorkbenchHandlers(
       const scope = accountSocketQuerySchema
         .extend({
           brandMedia: z.literal('1').optional(),
+          displaySnapshots: z.literal('1').optional(),
         })
         .parse(Object.fromEntries(query));
       const publicationPeer = UuidSchema.optional().parse(
@@ -3399,9 +3400,10 @@ export function createDEntryAccountWorkbenchHandlers(
             type: 'directory',
             directory,
             ...(brandMediaConnectionId && { brandMediaConnectionId }),
-            ...(captured.owner && {
-              hostGeneration: captured.owner.host.generation,
-            }),
+            ...(scope.displaySnapshots &&
+              captured.owner && {
+                hostGeneration: captured.owner.host.generation,
+              }),
           });
         if (publicationPeer)
           await publishFrame(

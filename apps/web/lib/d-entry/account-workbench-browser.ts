@@ -2723,6 +2723,7 @@ export function createAccountWorkbenchBrowser(
           organizationId,
           workspaceId,
           brandMedia: '1',
+          displaySnapshots: '1',
         }).toString();
         class AccountSocket extends WebSocket {
           override send(data: Parameters<WebSocket['send']>[0]) {

@@ -422,27 +422,26 @@ export function createGuideCatalogCache(
     },
     watch(key: string, authority: AbortSignal, scope: EmployeePluginScope) {
       if (authority.aborted) return;
-      let entry = entries.get(key);
-      if (entry?.authority === authority) {
+      const existing = entries.get(key);
+      if (existing?.authority === authority) {
         entries.delete(key);
-        entries.set(key, entry);
-        enter(entry);
+        entries.set(key, existing);
+        enter(existing);
         return () => {
-          entry.views--;
+          existing.views--;
         };
       }
-      entry?.stop.abort();
+      existing?.stop.abort();
       if (entries.size >= 8) entries.values().next().value?.stop.abort();
       const stop = new AbortController();
       const signal = AbortSignal.any([authority, stop.signal]);
-      entry = {
+      const current: Entry = {
         authority,
         stop,
         catalog: emptyGuideCatalog,
         views: 1,
         visibilityListeners: new Set(),
       };
-      const current = entry;
       entries.set(key, current);
       signal.addEventListener(
         'abort',

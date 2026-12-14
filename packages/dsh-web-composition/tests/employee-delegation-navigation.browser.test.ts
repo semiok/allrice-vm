@@ -1463,6 +1463,7 @@ suite(
                       organizationId: workspace.organizationId,
                       workspaceId: workspace.workspaceId,
                       brandMedia: '1',
+                      displaySnapshots: '1',
                     });
                     const peer = { connectionId: randomUUID(), sequence: 0 };
                     accountPeer = peer;

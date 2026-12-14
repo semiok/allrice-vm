@@ -1934,7 +1934,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           error: {
             code: 'gateway/unavailable',
             message: 'ENTRY_ACTION_UNAVAILABLE',
-            details: { stage: 'follow-claim-timeout' },
+            details: {
+              stage: 'follow-claim-timeout',
+              claimTiming: {
+                offerSendMs: expect.any(Number),
+                webWaitMs: expect.any(Number),
+                guestWaitMs: expect.any(Number),
+              },
+            },
           },
         });
       expect(browser.readyState).toBe(WebSocket.OPEN);

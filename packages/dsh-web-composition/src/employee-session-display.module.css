@@ -1,8 +1,5 @@
 /* Leave the native transcript mounted so its store and cursor keep advancing. */
-:global([data-conversation-scroll]):has(
-    > :global([data-allrice-session-snapshot])
-  )
-  > :global([data-slot='conversation.session']) {
+.snapshotScroll > :global([data-slot='conversation.session']) {
   display: none;
 }
 
@@ -24,6 +21,6 @@
   max-width: 85%;
   margin-inline-start: auto;
   background: var(--ar-surface-raised);
-  border-radius: var(--ar-radius-lg, 12px);
+  border-radius: var(--dsw-radius-lg);
   padding: var(--ar-space-3, 12px);
 }

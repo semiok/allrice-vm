@@ -259,10 +259,13 @@ export function createDEntryNativeGateway({
               }
             : undefined;
           const brandMedia = account && selectors.brandMedia === '1';
+          const displaySnapshots =
+            account && selectors.displaySnapshots === '1';
           const publicationPeer = account && publish ? randomUUID() : undefined;
           if (
             account &&
-            (Object.keys(selectors).length !== (brandMedia ? 4 : 3) ||
+            (Object.keys(selectors).length !==
+              3 + Number(brandMedia) + Number(displaySnapshots) ||
               protocols)
           )
             throw Error('D_ENTRY_ACCOUNT_SELECTORS');
@@ -377,6 +380,8 @@ export function createDEntryNativeGateway({
             },
           ).toString();
           if (brandMedia) target.searchParams.set('brandMedia', '1');
+          if (displaySnapshots)
+            target.searchParams.set('displaySnapshots', '1');
           const portalDeadline =
             account && response.headers.get(accountPortalDeadlineHeader);
           const accountKind = account
