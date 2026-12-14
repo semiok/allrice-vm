@@ -3710,6 +3710,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
 
   it('declines a locked cutover settings read before taking the physical lease', async () => {
     const f = await setup();
+    const claim = vi.spyOn(f.store, 'withLease');
     const held = deferred();
     const release = deferred();
     const lock = f.db.begin(async (tx) => {
@@ -3721,9 +3722,11 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     try {
       await held.promise;
       await expect(f.drain()).rejects.toMatchObject({ code: '55P03' });
+      expect(claim).not.toHaveBeenCalled();
       expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
       expect(f.h.log).not.toContain('native:stop');
     } finally {
+      claim.mockRestore();
       release.resolve();
       await lock;
     }

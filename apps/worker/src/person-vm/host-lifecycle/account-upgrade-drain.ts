@@ -200,6 +200,28 @@ export function createAccountUpgradeActivity(input: {
   };
 }
 
+function withAccountUpgradeCutover(
+  database: typeof getDatabase,
+  signal: AbortSignal,
+  work?: (tx: BusinessTransaction, active: AbortSignal) => Promise<void>,
+  transaction?: BusinessTransaction,
+) {
+  const verify = async (tx: BusinessTransaction, active: AbortSignal) => {
+    if (!transaction) await tx`set local statement_timeout = '2000ms'`;
+    await assertDEntryCutoverAdmission(tx, 'account', active);
+    await work?.(tx, active);
+    active.throwIfAborted();
+  };
+  return transaction
+    ? verify(transaction, signal)
+    : withOwnedPersonVmAuthorityTransaction(
+        database(),
+        'isolation level read committed',
+        signal,
+        verify,
+      );
+}
+
 export function withAccountUpgradeAuthority(
   database: ReturnType<typeof getDatabase>,
   context: RequestContext,
@@ -207,23 +229,18 @@ export function withAccountUpgradeAuthority(
   dispatch: (active: AbortSignal) => Promise<void>,
   transaction?: BusinessTransaction,
 ) {
-  const check = async (tx: BusinessTransaction, active: AbortSignal) => {
-    if (!transaction) await tx`set local statement_timeout = '2000ms'`;
-    await assertDEntryCutoverAdmission(tx, 'account', active);
-    await requireCurrentPlatformAdmin(context, tx);
-    // The first read may have waited on an otherwise unchanged login row.
-    await requireCurrentPlatformAdmin(context, tx, false);
-    active.throwIfAborted();
-    await dispatch(active);
-  };
-  return transaction
-    ? check(transaction, signal)
-    : withOwnedPersonVmAuthorityTransaction(
-        database,
-        'isolation level read committed',
-        signal,
-        check,
-      );
+  return withAccountUpgradeCutover(
+    () => database,
+    signal,
+    async (tx, active) => {
+      await requireCurrentPlatformAdmin(context, tx);
+      // The first read may have waited on an otherwise unchanged login row.
+      await requireCurrentPlatformAdmin(context, tx, false);
+      active.throwIfAborted();
+      await dispatch(active);
+    },
+    transaction,
+  );
 }
 
 export function stopAccountForUpgrade(input: {
@@ -243,28 +260,19 @@ export function stopAccountForUpgrade(input: {
   assertNoCommittedWake(signal: AbortSignal): Promise<void>;
 }) {
   const requestId = randomUUID();
-  const authorize = (
-    active: AbortSignal,
-    transaction?: BusinessTransaction,
-  ) => {
-    const check = async (tx: BusinessTransaction, checking: AbortSignal) => {
-      if (!transaction) await tx`set local statement_timeout = '2000ms'`;
-      await assertDEntryCutoverAdmission(tx, 'account', checking);
-      await input.authorize(checking, tx);
-      checking.throwIfAborted();
-    };
-    return transaction
-      ? check(transaction, active)
-      : withOwnedPersonVmAuthorityTransaction(
-          getDatabase(),
-          'isolation level read committed',
-          active,
-          check,
-        );
-  };
+  const authorize = (active: AbortSignal, transaction?: BusinessTransaction) =>
+    withAccountUpgradeCutover(
+      getDatabase,
+      active,
+      (tx, checking) => input.authorize(checking, tx),
+      transaction,
+    );
   return input.withBrowserFence(input.binding, (closeBrowsers) =>
-    trackAccountUpgradeStop(input.binding, requestId, () =>
-      input.vm.stopRunningForUpgrade(
+    trackAccountUpgradeStop(input.binding, requestId, async () => {
+      // Reject a closed/locked cutover before claiming the VM. This check
+      // releases the transaction before the physical lease is acquired.
+      await withAccountUpgradeCutover(getDatabase, input.signal);
+      return input.vm.stopRunningForUpgrade(
         input.binding,
         requestId,
         input.signal,
@@ -317,7 +325,7 @@ export function stopAccountForUpgrade(input: {
             },
           };
         },
-      ),
-    ),
+      );
+    }),
   );
 }
