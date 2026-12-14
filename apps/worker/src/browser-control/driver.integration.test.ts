@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser } from 'playwright-core';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BrowserProfileSchema } from '@allrice/contracts';
 import {
   attachControlledContext,
@@ -38,8 +38,9 @@ suite(
     async function setup(
       overrides: Partial<BrowserDriverOptions> = {},
       document = html,
+      owner = browser,
     ) {
-      const context = await browser.newContext({
+      const context = await owner.newContext({
           acceptDownloads: true,
           serviceWorkers: 'block',
         }),
@@ -101,6 +102,47 @@ suite(
       );
       return { driver, context, requests };
     }
+    it('streams from the action Page while observations remain text-only', async () => {
+      const pinned = await chromium.launch({ chromiumSandbox: true });
+      try {
+        const { driver, context } = await setup(
+          {},
+          `
+        <title>Synthetic stream</title><button id="change">Change</button>
+        <article id="result">Before</article>
+        <script>change.onclick=()=>{result.textContent='After';document.body.style.background='lightgray'}</script>
+      `,
+          pinned,
+        );
+        const screenshot = vi.spyOn(context.pages()[0]!, 'screenshot');
+        const frames: Buffer[] = [];
+        await driver.startScreencast(({ data }) => {
+          if (frames.length < 200) frames.push(data);
+        });
+        await driver.perform({ type: 'navigate', url: origin }, null);
+        const before = await driver.observeText(1);
+        expect(before.text).toContain('Before');
+        expect(before.screenshotObjectId).toBeNull();
+        await expect.poll(() => frames.length).toBeGreaterThan(0);
+        const frameCount = frames.length;
+        expect([...frames[0]!.subarray(0, 2)]).toEqual([0xff, 0xd8]);
+        await driver.perform({ type: 'click', elementId: 'e1' }, before);
+        const after = await driver.observeText(1);
+        expect(after.text).toContain('After');
+        expect(screenshot).not.toHaveBeenCalled();
+        await expect.poll(() => frames.length).toBeGreaterThan(frameCount);
+        await driver.stopScreencast();
+        const stoppedCount = frames.length;
+        await context.pages()[0]!.evaluate(() => {
+          document.body.style.background = 'white';
+        });
+        expect((await driver.observe(1)).screenshot.length).toBeGreaterThan(0);
+        expect(screenshot).toHaveBeenCalledOnce();
+        expect(frames).toHaveLength(stoppedCount);
+      } finally {
+        await pinned.close();
+      }
+    });
     it.each(['reject', 'close-before-late-approval'] as const)(
       'actual Chromium form navigation retains ownership and sends zero writes on %s',
       async (outcome) => {
