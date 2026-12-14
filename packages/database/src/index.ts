@@ -608,3 +608,9 @@ export {
 } from './employees/native-skill-catalog.ts';
 
 export { reorderEmployeeSidebar } from './employees/employee-sidebar-order.ts';
+export {
+  EmployeeMarketReceiptPendingError,
+  readEmployeeMarket,
+  readEmployeeMarketReceipt,
+  hireFromEmployeeMarket,
+} from './employees/employee-market.ts';

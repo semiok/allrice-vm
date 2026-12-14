@@ -30,6 +30,7 @@ import {
   type EmployeeSidebarManagement,
 } from '../../../apps/web/app/chatflow/4.0/employee-sidebar-management';
 import { EmployeeCreateDialog } from '../../../apps/web/app/chatflow/employee-create-dialog';
+import { EmployeeMarket } from '../../../apps/web/app/chatflow/employee-market';
 import { ChatSidebarFrame } from '../../../apps/web/app/chatflow/chat-sidebar-frame';
 import { EmployeeSidebarView } from '../../../apps/web/app/chatflow/employee-sidebar-view';
 import {
@@ -39,6 +40,9 @@ import {
 import '@allrice/ui/tokens.css';
 import '../../../apps/web/app/styles/sidebar-palette.css';
 import mobileCss from './employee-mobile-shell.module.css';
+import { subscribeIndustryPackChanges } from './employee-science-pack-http';
+
+const employeeMarketPanel = 'allrice.employee-market' as MainPanelId;
 
 const compactQuery = '(max-width: 767.98px)';
 export const employeeHistoryLoadingPanel =
@@ -107,6 +111,7 @@ export interface EmployeeSidebarPort {
     openManagement: () => void;
   }>;
   management?: EmployeeSidebarManagement;
+  employeeMarket?: boolean;
   /** MET-279 supplies the employee settings surface; never an admin route. */
   openEmployeeSettings: () => void;
 }
@@ -299,6 +304,16 @@ export function EmployeeSidebar({
             : undefined)
         }
         automationsActive={panel.activePanelId === 'schedules'}
+        onOpenEmployeeMarket={
+          port.employeeMarket && port.management
+            ? () => {
+                ctx.layout.selectPanel(employeeMarketPanel);
+                closeMobile();
+              }
+            : undefined
+        }
+        employeeMarketActive={panel.activePanelId === employeeMarketPanel}
+        employeeCount={workspace?.employees.length}
         onOpenVocationalSkills={openManagement}
         onPrefetchVocationalSkills={port.prefetchVocationalSkills}
         vocationalSkillsActive={
@@ -477,6 +492,38 @@ export function apply(ctx: Context) {
 /** Called by the authenticated owner plugin in its own Cordis lifetime. */
 export function bindEmployeeSidebar(ctx: Context, port: EmployeeSidebarPort) {
   ctx.provide('allriceEmployeeSidebar', port);
+  const management = port.management;
+  if (management && port.employeeMarket)
+    ctx.slots.inject('main', () =>
+      ctx.slots.register(
+        { name: 'main', key: employeeMarketPanel },
+        function EmployeeMarketPanel() {
+          const snapshot = useSyncExternalStore(
+            port.subscribe,
+            port.getSnapshot,
+          );
+          const workspace = snapshot?.tree.workspace;
+          if (!workspace?.viewerId || management.lifetime?.aborted) return null;
+          const roster = workspace.employees
+            .map(({ instanceId }) => instanceId)
+            .sort()
+            .join(',');
+          return (
+            <EmployeeMarket
+              key={management.scopeId + '/' + workspace.workspaceId}
+              workspaceId={workspace.workspaceId}
+              organizationId={workspace.organizationId}
+              viewerId={workspace.viewerId}
+              rosterFingerprint={roster}
+              materialsScienceEnabled={workspace.materialsScienceEnabled}
+              management={management}
+              subscribeIndustryPackChanges={subscribeIndustryPackChanges}
+              onBack={() => ctx.layout.selectPanel(null)}
+            />
+          );
+        },
+      ),
+    );
 }
 
 /** Native SettingsRoot supplies the row and the authoritative open/state. */

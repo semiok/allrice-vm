@@ -78,3 +78,17 @@ export async function activeOfficialSkillNames(
     .filter((source) => active(source, current(source, states), instanceId))
     .map(({ name }) => name);
 }
+
+export async function writeSelections(
+  tx: ContentSql,
+  context: ContentIdentity,
+  states: Awaited<ReturnType<typeof readSelections>>,
+) {
+  const personId = owner(context);
+  await tx`
+    insert into allrice_settings(scope_type,scope_id,key,value,updated_by)
+    values ('user',${personId},${userKey(context)},${tx.json(states)},${personId})
+    on conflict(scope_type,scope_id,key) do update
+      set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()
+  `;
+}

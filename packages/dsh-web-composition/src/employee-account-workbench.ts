@@ -3847,6 +3847,7 @@ export function bindEmployeeAccountWorkbench(
         cancelAutomationsNavigation: automations?.cancel,
         ...(port.loginSessionId && {
           vocationalSkillsPanel,
+          employeeMarket: true,
           prefetchVocationalSkills: () => prefetchVocationalSkillsRef?.(),
           EmployeePlugins: bindEmployeeDetailPlugins(
             native,

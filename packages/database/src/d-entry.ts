@@ -51,6 +51,7 @@ import {
   accountDelegationPublished,
 } from './d-entry-delegation.ts';
 import { personalInstanceNameSql } from './employees/employee-instance-policy.ts';
+import { isOrganizationMaterialsSciencePackEnabled } from './science-citation-gate.ts';
 
 type EntryReader = ReturnType<typeof getDatabase> | TransactionSql;
 
@@ -1049,6 +1050,12 @@ export async function readDEntryEmployeeDirectoryProjection(
     )
       throw new DataAccessError('not_found');
     const workCounts = account?.workCounts;
+    const materialsScienceEnabled = options.accountVmId
+      ? await isOrganizationMaterialsSciencePackEnabled(
+          identity.organizationId,
+          sql,
+        )
+      : undefined;
     return {
       employees: employees.map((employee) => ({
         ...employee,
@@ -1057,6 +1064,7 @@ export async function readDEntryEmployeeDirectoryProjection(
         }),
       })),
       orderRevision,
+      materialsScienceEnabled,
       sessions,
       roots: account?.roots ?? [],
       nextCursor: account?.nextCursor ?? null,
@@ -1098,6 +1106,7 @@ export async function readDEntryEmployeeDirectoryProjection(
       sessions: result.sessions,
       ...(options.accountVmId && {
         writable: currentPrincipal?.writable === true,
+        materialsScienceEnabled: result.materialsScienceEnabled === true,
       }),
     },
     roots: result.roots,
