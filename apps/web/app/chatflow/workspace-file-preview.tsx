@@ -303,18 +303,30 @@ export function WorkbenchDeliverablePreview(props: {
     const signal = AbortSignal.any([pending.signal, queryScope.signal]);
     const current = () =>
       !signal.aborted && queryScope.denialRevision === visit.revision;
+    async function readProof() {
+      const proof: {
+        detail?: DeliverableDetailCacheEntry;
+        signal?: AbortSignal;
+      } = {};
+      const detail = await queryScope.fetch({
+        ...detailRead,
+        staleTime: 0,
+        async read(readSignal) {
+          const fresh = await detailRead.read(readSignal);
+          proof.detail = fresh;
+          proof.signal = readSignal;
+          return fresh;
+        },
+      });
+      return proof.detail === detail && proof.signal?.aborted === false;
+    }
     async function authorize() {
-      // Only the exact response from this visit can authorize its preview.
-      // Closing another pane may cancel a shared query and restore old data.
+      // Keep the query scope's write ordering. Its result can be restored
+      // from cache on cancellation, so admission needs this read's proof.
       if (!current()) return;
-      const detail = await detailRead.read(signal);
-      if (!current()) return;
-      await queryScope.setData(
-        detailRead.resource,
-        detail,
-        ...detailRead.params,
-      );
-      if (current()) setAdmission({ visit, accepted: true });
+      let accepted = await readProof();
+      if (!accepted && current()) accepted = await readProof();
+      if (current()) setAdmission({ visit, accepted });
     }
     // React can dispose and restart mount effects in the same commit.
     queueMicrotask(() => {

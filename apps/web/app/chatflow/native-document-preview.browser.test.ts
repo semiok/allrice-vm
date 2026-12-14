@@ -607,6 +607,8 @@ suite('DSH native document previews', () => {
     const [, mediaType] = deliveryFormats[1];
     const file = deliveryFile('预览授权撤回.docx', mediaType);
     const denyPreview = deferred();
+    const previewStarted = deferred();
+    let previews = 0;
     const { page, errors } = await mount(
       [{ name: file.fileName, deliverable: file, retainedDeliveryTab: true }],
       1440,
@@ -632,6 +634,8 @@ suite('DSH native document previews', () => {
         await page.route(
           `**/deliverables/${file.objectId}/preview?**`,
           async (route) => {
+            previews++;
+            previewStarted.resolve();
             await denyPreview.promise;
             await route.fulfill({
               status: 403,
@@ -645,9 +649,15 @@ suite('DSH native document previews', () => {
     const reader = page.locator(`[data-document-id="${file.objectId}"]`);
     try {
       await reader.waitFor();
+      await previewStarted.promise;
+      await page.getByRole('button', { name: '收起预览' }).click();
+      await reader.waitFor({ state: 'detached' });
+      await page.getByRole('button', { name: '重新打开预览' }).click();
+      await reader.waitFor();
       denyPreview.resolve();
       await page.getByText('无权访问', { exact: true }).waitFor();
       expect(await reader.count()).toBe(0);
+      expect(previews).toBe(1);
       expect(errors).toEqual([]);
     } finally {
       denyPreview.resolve();
@@ -731,96 +741,125 @@ suite('DSH native document previews', () => {
     }
   });
 
-  it('keeps cached Word hidden when a sibling cancels the shared detail query', async () => {
-    const [, mediaType] = deliveryFormats[1];
-    const file = deliveryFile('双栏交付报告.docx', mediaType);
-    const deny = deferred();
-    const pending = deferred();
-    let holdDetails = false;
-    let previews = 0;
-    const { page, errors } = await mount(
-      [{ name: file.fileName, deliverable: file, ordinaryDeliveryPanes: 2 }],
-      1440,
-      async (page) => {
-        await page.route('**/deliverables?**', async (route) => {
-          if (
-            holdDetails &&
-            new URL(route.request().url()).searchParams.has('objectId')
-          ) {
-            pending.resolve();
-            await deny.promise;
-            await route
-              .fulfill({
-                status: 403,
-                headers: { 'x-allrice-panel-access-loss': 'item' },
-                json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
-              })
-              .catch(() => {});
-            return;
-          }
-          await route.fulfill({
-            json: {
-              files: [file],
-              employees: [],
-              nextCursor: null,
-              quotableFileIds: [],
-            },
+  it.each(['cancels', 'revalidates'] as const)(
+    'keeps cached Word hidden when a sibling %s the shared detail query',
+    async (action) => {
+      const [, mediaType] = deliveryFormats[1];
+      const file = deliveryFile('双栏交付报告.docx', mediaType);
+      const deny = deferred();
+      const pending = deferred();
+      const newer = deferred();
+      const stale = deferred();
+      const staleFinished = deferred();
+      let holdDetails = false;
+      let heldReads = 0;
+      let previews = 0;
+      const catalog = {
+        files: [file],
+        employees: [],
+        nextCursor: null,
+        quotableFileIds: [],
+      };
+      const { page, errors } = await mount(
+        [{ name: file.fileName, deliverable: file, ordinaryDeliveryPanes: 2 }],
+        1440,
+        async (page) => {
+          await page.route('**/deliverables?**', async (route) => {
+            if (
+              holdDetails &&
+              new URL(route.request().url()).searchParams.has('objectId')
+            ) {
+              if (++heldReads === 1) {
+                pending.resolve();
+                if (action === 'revalidates') {
+                  await stale.promise;
+                  await route.fulfill({ json: catalog }).catch(() => {});
+                  staleFinished.resolve();
+                  return;
+                }
+              } else newer.resolve();
+              await deny.promise;
+              await route
+                .fulfill({
+                  status: 403,
+                  headers: { 'x-allrice-panel-access-loss': 'item' },
+                  json: { error: { code: 'FORBIDDEN', message: '无权访问' } },
+                })
+                .catch(() => {});
+              return;
+            }
+            await route.fulfill({ json: catalog });
           });
+          await page.route(
+            `**/deliverables/${file.objectId}/preview?**`,
+            (route) => {
+              previews++;
+              return route.fulfill({ json: { ...pdf(), converted: true } });
+            },
+          );
+        },
+      );
+      const first = page.getByRole('region', { name: '交付面板 1' });
+      const second = page.getByRole('region', { name: '交付面板 2' });
+      const pageText = 'Native PDF selectable text';
+      try {
+        for (const pane of [first, second]) {
+          await pane
+            .getByRole('button', { name: file.fileName, exact: true })
+            .click();
+          await pane.getByText(pageText, { exact: true }).waitFor();
+        }
+        expect(previews).toBe(1);
+        await first.getByRole('button', { name: '收起交付面板' }).click();
+        holdDetails = true;
+        await first.getByRole('button', { name: '重新打开交付面板' }).click();
+        await pending.promise;
+        const watchReader = await first.evaluateHandle((pane) => {
+          let exposed = !!pane.querySelector('[data-document-id]');
+          const observer = new MutationObserver(() => {
+            exposed ||= !!pane.querySelector('[data-document-id]');
+          });
+          observer.observe(pane, { childList: true, subtree: true });
+          return () => {
+            observer.disconnect();
+            return exposed;
+          };
         });
-        await page.route(
-          `**/deliverables/${file.objectId}/preview?**`,
-          (route) => {
-            previews++;
-            return route.fulfill({ json: { ...pdf(), converted: true } });
-          },
+        if (action === 'cancels') {
+          await second.getByRole('button', { name: '收起交付面板' }).click();
+        } else {
+          await page.evaluate(() =>
+            window.dispatchEvent(new Event('allrice:workbench-files-changed')),
+          );
+          await newer.promise;
+          stale.resolve();
+          await staleFinished.promise;
+        }
+        await page.evaluate(async () => {
+          await new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          );
+        });
+        expect(await first.locator('[data-document-id]').count()).toBe(0);
+        expect(await first.getByText(pageText, { exact: true }).count()).toBe(
+          0,
         );
-      },
-    );
-    const first = page.getByRole('region', { name: '交付面板 1' });
-    const second = page.getByRole('region', { name: '交付面板 2' });
-    const pageText = 'Native PDF selectable text';
-    try {
-      for (const pane of [first, second]) {
-        await pane
-          .getByRole('button', { name: file.fileName, exact: true })
-          .click();
-        await pane.getByText(pageText, { exact: true }).waitFor();
+        deny.resolve();
+        if (action === 'revalidates')
+          await second.getByText('无权访问', { exact: true }).waitFor();
+        await first.getByText('无权访问', { exact: true }).waitFor();
+        const exposed = await watchReader.evaluate((stop) => stop());
+        await watchReader.dispose();
+        expect(exposed).toBe(false);
+        expect(previews).toBe(1);
+        expect(errors).toEqual([]);
+      } finally {
+        stale.resolve();
+        deny.resolve();
+        await page.close();
       }
-      expect(previews).toBe(1);
-      await first.getByRole('button', { name: '收起交付面板' }).click();
-      holdDetails = true;
-      await first.getByRole('button', { name: '重新打开交付面板' }).click();
-      await pending.promise;
-      const watchReader = await first.evaluateHandle((pane) => {
-        let exposed = !!pane.querySelector('[data-document-id]');
-        const observer = new MutationObserver(() => {
-          exposed ||= !!pane.querySelector('[data-document-id]');
-        });
-        observer.observe(pane, { childList: true, subtree: true });
-        return () => {
-          observer.disconnect();
-          return exposed;
-        };
-      });
-      await second.getByRole('button', { name: '收起交付面板' }).click();
-      const exposed = await watchReader.evaluate(async (stop) => {
-        await new Promise<void>((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-        );
-        return stop();
-      });
-      await watchReader.dispose();
-      expect(exposed).toBe(false);
-      expect(await first.getByText(pageText, { exact: true }).count()).toBe(0);
-      deny.resolve();
-      await first.getByText('无权访问', { exact: true }).waitFor();
-      expect(previews).toBe(1);
-      expect(errors).toEqual([]);
-    } finally {
-      deny.resolve();
-      await page.close();
-    }
-  });
+    },
+  );
 
   async function readingPreview(
     kind: (typeof deliveryFormats)[number][0],

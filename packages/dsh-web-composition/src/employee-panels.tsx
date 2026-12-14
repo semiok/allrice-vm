@@ -1246,7 +1246,7 @@ export function EmployeeNativeDelivery({
       if (!signal.aborted && !pending.signal.aborted)
         setResolution({
           ...identity,
-          revision: filesScope?.denialRevision,
+          revision: denied ? filesScope?.denialRevision : identity.revision,
           objectId: null,
           denied,
         });
@@ -1333,8 +1333,9 @@ export function EmployeeNativeDelivery({
               resolvedPreviewRevision: current.revision,
               onAccessDenied() {
                 setResolution((resolution) =>
-                  resolution === current
-                    ? { ...current, denied: true }
+                  resolution?.key === current.key &&
+                  resolution.objectId === current.objectId
+                    ? { ...resolution, denied: true }
                     : resolution,
                 );
               },
