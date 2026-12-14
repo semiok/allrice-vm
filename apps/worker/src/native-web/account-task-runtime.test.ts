@@ -181,3 +181,104 @@ it('backs off repeated Team return failures with a two-minute ceiling', () => {
     Array.from({ length: 8 }, () => (previous = nextTeamReturnRetry(previous))),
   ).toEqual([4_000, 8_000, 16_000, 32_000, 64_000, 120_000, 120_000, 120_000]);
 });
+
+it('skips backed-off Team reports on unrelated wakes and retries on a matching task or authority change', async () => {
+  vi.useFakeTimers({
+    toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'],
+  });
+  const host = {
+    personId: randomUUID(),
+    organizationId: randomUUID(),
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    generation: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const memberId = randomUUID();
+  const delivery = {
+    runId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    workspaceId: randomUUID(),
+    loginSessionId: randomUUID(),
+    members: [{ id: memberId }],
+  } as database.DEntryTeamReturn;
+  const resolveTeamReturn = vi.fn(async () => {
+    throw Error('fixture result unavailable');
+  });
+  const read = vi
+    .spyOn(database, 'readDEntryTeamReturns')
+    .mockImplementation(
+      (_sql, _host, _run, scan) =>
+        Promise.resolve(
+          scan?.deferredRunIds?.includes(delivery.runId) ? [] : [delivery],
+        ) as unknown as ReturnType<typeof database.readDEntryTeamReturns>,
+    );
+  vi.spyOn(database, 'getDatabase').mockReturnValue(
+    {} as ReturnType<typeof database.getDatabase>,
+  );
+  vi.spyOn(database, 'createDEntryTaskQueue').mockReturnValue({
+    readDispatchHint: async () => ({
+      recover: false,
+      dispatch: false,
+      retryAfterMs: null,
+    }),
+    hasActiveAttemptHint: async () => false,
+  } as unknown as ReturnType<typeof database.createDEntryTaskQueue>);
+  const feed = vi
+    .spyOn(database, 'subscribeDEntryTaskWakeups')
+    .mockReturnValue(async () => {});
+  const authority = vi
+    .spyOn(database, 'subscribeDEntryScopedChanges')
+    .mockResolvedValue({ close: vi.fn(), throughCommit: vi.fn() });
+  vi.spyOn(database, 'withDatabaseShortReadProjection').mockImplementation(
+    async (_signal, query) =>
+      query({} as Parameters<typeof database.readDEntryTeamReturns>[0]),
+  );
+  const runtime = createAccountTaskRuntime({
+    host,
+    lifetime: new AbortController().signal,
+    store: {},
+    ports: { sessionNative: {} },
+    businessProof: {},
+    resolveTeamReturn,
+  } as unknown as Parameters<typeof createAccountTaskRuntime>[0]);
+  try {
+    await vi.advanceTimersByTimeAsync(3_999);
+    expect(resolveTeamReturn).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(2);
+    const { receive } = feed.mock.calls[0]![1];
+    receive({ kind: 'settled', personId: host.personId, taskId: randomUUID() });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(2);
+    expect(read.mock.lastCall?.[3]?.deferredRunIds).toContain(delivery.runId);
+    receive({ kind: 'settled', personId: host.personId, taskId: memberId });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(3);
+    const onChange = authority.mock.calls[0]![3];
+    onChange({
+      schema: '*',
+      table: 'person_virtual_machines',
+      id: host.vmId,
+      personId: host.personId,
+      organizationId: host.organizationId,
+      workspaceId: null,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(3);
+    onChange({
+      schema: 'public',
+      table: 'allrice_memberships',
+      id: null,
+      personId: host.personId,
+      organizationId: host.organizationId,
+      workspaceId: delivery.workspaceId,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveTeamReturn).toHaveBeenCalledTimes(4);
+  } finally {
+    await runtime.close();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  }
+});
