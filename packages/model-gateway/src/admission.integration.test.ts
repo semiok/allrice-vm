@@ -39,6 +39,10 @@ import {
 } from '@allrice/model-gateway';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import { DataAccessError } from '../../database/src/data.ts';
+import {
+  closeDatabase,
+  observePersonVmAdmissionLock,
+} from '../../database/src/core/client.ts';
 import { assertRuntimeFixtureDatabase } from '../../database/src/runtime-fixture-database.ts';
 // Existing test-only native/disk/readiness ports, never a substitute PG host.
 import { context, harness } from '../../person-vm/src/test-support.ts';
@@ -217,6 +221,7 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
     host: Host,
     native?: NativeLifecycleProof,
     releaseProof?: NativeReleaseProbe,
+    beforeFinish?: (permit: PersonVmAdmissionPermit) => Promise<void>,
   ): BoundaryTrace {
     const permits: PersonVmAdmissionPermit[] = [];
     const finished = new Set<PersonVmAdmissionPermit>();
@@ -272,6 +277,7 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
         finishCalls.push(permit);
         native?.mark(permit, 'finish-enter');
         try {
+          await beforeFinish?.(permit);
           await host.finish(permit);
           releaseProof?.permitFinished();
           native?.mark(permit, 'finish-return');
@@ -294,7 +300,10 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
     boundaries.push(trace);
     return trace;
   }
-  async function setup(releaseProof?: NativeReleaseProbe) {
+  async function setup(
+    releaseProof?: NativeReleaseProbe,
+    observeLock?: typeof observePersonVmAdmissionLock,
+  ) {
     const openA = vmFactory('A');
     const openB = vmFactory('B');
     const storeA = new PostgresPersonVmStore(openA);
@@ -329,7 +338,7 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
     const rc = context();
     await vmA.prewarm(rc, { trigger: 'page' }, caller.signal);
     const binding = await vmA.resolve(rc, caller.signal);
-    const hostA = vmA.createAdmissionHost({ openSql: openA });
+    const hostA = vmA.createAdmissionHost({ openSql: openA, observeLock });
     const hostB = vmB.createAdmissionHost({ openSql: openB });
     const peer = hostB.participant('gateway');
     const entry = hostB.participant('entry');
@@ -402,6 +411,7 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
         route?: Pick<ModelCallBinding, 'provider' | 'model'>;
         nativeProof?: NativeLifecycleProof;
         confirmedNativeStop?: () => boolean;
+        beforeFinish?: (permit: PersonVmAdmissionPermit) => Promise<void>;
       } = {},
     ) {
       const issued = new Map<string, ModelCallBinding>();
@@ -414,6 +424,7 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
         options.second ? hostB : hostA,
         options.nativeProof,
         releaseProof,
+        options.beforeFinish,
       );
       const observedProvider =
         options.nativeProof?.provider(provider) ?? provider;
@@ -715,6 +726,99 @@ suite('MET268 formal PG host with gateway HTTP/native composition', () => {
       });
     },
   );
+
+  it('retries 55P03 at the exact VM first lock after the model and usage have joined once', async () => {
+    vi.stubEnv('DATABASE_URL', url);
+    const f = await setup(undefined, observePersonVmAdmissionLock);
+    const blocker = sql('release-blocker');
+    const entered = latch(),
+      unlocked = latch(),
+      timedOut = latch();
+    let blockingPid: number | undefined;
+    let releaseId: string | undefined;
+    let held: Promise<unknown> | undefined;
+    const warn = vi
+      .spyOn(console, 'warn')
+      .mockImplementation((message, event) => {
+        if (
+          message === '[person-vm.admission-release] VM row lock' &&
+          event?.stage === 'first-lock-timeout' &&
+          event.permitId === releaseId
+        )
+          timedOut.resolve();
+      });
+    const up = await upstreamFixture({ hold: true });
+    closers.push(() => up.close());
+    const native = await nativeProviderFixture(up.url);
+    closers.push(() => native.close());
+    try {
+      const mounted = await f.mount(native.provider, {
+        route: native.route,
+        async beforeFinish(permit) {
+          releaseId = permit.permitId;
+          held = own(
+            blocker.begin(async (tx) => {
+              const row = await tx`select 1 from person_virtual_machines
+              where person_id=${f.binding.personId} for share`;
+              blockingPid = row.state.pid;
+              entered.resolve();
+              await unlocked.promise;
+            }),
+          );
+          await Promise.race([entered.promise, held]);
+        },
+      });
+      const result = mounted.collect();
+      await up.whenCount(1);
+      up.complete(0);
+      await Promise.race([
+        timedOut.promise,
+        result.then(() => {
+          throw Error('permit completed before the first-lock timeout');
+        }),
+      ]);
+      expect(f.receipts).toHaveLength(1);
+      expect(warn).toHaveBeenCalledWith(
+        '[person-vm.admission-release] VM row lock',
+        expect.objectContaining({
+          stage: 'first-lock-timeout',
+          permitPhase: 'release',
+          permitId: releaseId,
+          participant: 'gateway',
+          vmId: f.binding.vmId,
+          leaseEpoch: f.binding.leaseEpoch,
+          waitingPid: expect.any(Number),
+          blockingPids: [blockingPid],
+          lockWaitMs: expect.any(Number),
+          transactionAgeMs: expect.any(Number),
+        }),
+      );
+      unlocked.resolve();
+      await held;
+      expect(terminal(await result).reason.kind).toBe('stop');
+      await mounted.join();
+      expect(mounted.starts).toBe(1);
+      expect(up.requests).toHaveLength(1);
+      expect(mounted.trace.finishCalls).toHaveLength(1);
+      expect(mounted.trace.finishErrors).toEqual([]);
+      expect(f.claims).toHaveLength(1);
+      expect(f.receipts).toHaveLength(1);
+      expect(await f.modelA.attempts(f.claims[0]!)).toMatchObject([
+        { outcome: 'closed', usage: { totalTokens: 15 } },
+      ]);
+      expect(await f.slots()).toBe(0);
+      expect(await f.peer.observe(f.binding, caller.signal)).toMatchObject({
+        active: 0,
+        queued: 0,
+      });
+    } finally {
+      unlocked.resolve();
+      await held;
+      warn.mockRestore();
+      await closeDatabase();
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('retains the reference permit when the active PG listener cannot confirm its join', async () => {
     const f = await setup();

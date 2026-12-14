@@ -10,6 +10,9 @@ export function assertRuntimeFixtureDatabase(url: URL) {
       (url.port === '5432' &&
         url.username === 'a123' &&
         url.pathname === '/allrice_b2') ||
+      (Number(url.port) >= 10000 &&
+        url.username === 'allrice' &&
+        /^\/allrice_test_[a-z0-9_]+$/.test(url.pathname)) ||
       (url.port === '54329' &&
         url.username === 'allrice' &&
         (url.pathname === '/allrice' ||

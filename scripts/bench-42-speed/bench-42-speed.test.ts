@@ -869,6 +869,9 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       }
       if (path === 'packages/person-vm/dist/postgres-short-read.js') {
         expect(loaded.source).toContain('.pgShortAcquire(');
+        expect(loaded.source).toContain(
+          '.withinShortRead(() => run(active, operation, config, phase))',
+        );
         expect(loaded.source.includes('.shortReadBegin(')).toBe(
           probe === 'heavy',
         );

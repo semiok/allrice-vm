@@ -36,6 +36,14 @@ export type AdmissionBindingProjection = <Rows extends postgres.Row[]>(
   signal: AbortSignal,
   select: (sql: postgres.ISql) => postgres.PendingQuery<Rows>,
 ) => Promise<Rows> | undefined;
+export type ObserveAdmissionLock = (
+  waitingPid: number,
+) => Promise<{ blockingPids: number[]; transactionAgeMs: number } | undefined>;
+type PermitRelease = {
+  permitId: string;
+  participant: PersonVmAdmissionParticipant;
+  binding: PersonVmBinding;
+};
 export type AdmissionTransaction = {
   sql: AdmissionSql;
   row: Record<string, unknown>;
@@ -106,6 +114,7 @@ export class PostgresPersonVmAdmissionStore {
   constructor(
     private readonly openSql: PersonVmSqlFactory,
     private readonly projectBinding?: AdmissionBindingProjection,
+    private readonly observeLock?: ObserveAdmissionLock,
   ) {}
   async assertNotRevoked(personId: string, signal: AbortSignal) {
     signal.throwIfAborted();
@@ -155,11 +164,36 @@ export class PostgresPersonVmAdmissionStore {
     allowDeleted = false,
     bounded = false,
     retryInitialRowLock?: () => Promise<void>,
+    permitRelease?: PermitRelease,
   ): Promise<T> {
     signal.throwIfAborted();
-    const session = new VmSqlSession(this.openSql());
+    const session = new VmSqlSession(this.openSql(), !!retryInitialRowLock);
     let rollbackNeeded = false;
     let acquiringVmRow = false;
+    let startedAt = 0;
+    let waitingAt = 0;
+    let waitingPid: number | undefined;
+    let observed: Awaited<ReturnType<ObserveAdmissionLock>>;
+    let lockSample: ReturnType<typeof setTimeout> | undefined;
+    const report = (stage: 'first-lock-timeout' | 'first-lock-observed') => {
+      if (!permitRelease) return;
+      const { permitId, participant, binding } = permitRelease;
+      console.warn('[person-vm.admission-release] VM row lock', {
+        stage,
+        permitPhase: 'release',
+        permitId,
+        participant,
+        vmId: binding.vmId,
+        leaseEpoch: binding.leaseEpoch,
+        waitingPid,
+        blockingPids: observed?.blockingPids ?? null,
+        lockWaitMs: Math.round(performance.now() - waitingAt),
+        transactionAgeMs:
+          stage === 'first-lock-observed' && observed
+            ? observed.transactionAgeMs
+            : Math.round(performance.now() - startedAt),
+      });
+    };
     // One NEW max1 client owns this transaction. Every step goes through the
     // same fail-stop guard; postgres.begin's hidden post-close rollback is not used.
     const sql: AdmissionSql = Object.assign(
@@ -192,13 +226,33 @@ export class PostgresPersonVmAdmissionStore {
       if (limits.length !== 4)
         throw new Error('VM_ADMISSION_TIMEOUTS_UNAVAILABLE');
       signal.throwIfAborted();
-      await session.query(() => session.client.unsafe('begin'));
+      startedAt = performance.now();
+      const begin = await session.query(() => session.client.unsafe('begin'));
       rollbackNeeded = true;
       signal.throwIfAborted();
       acquiringVmRow = true;
+      waitingAt = performance.now();
+      waitingPid = begin.state.pid;
+      const observe = this.observeLock;
+      if (permitRelease && observe && waitingPid) {
+        const pid = waitingPid;
+        // No diagnostic dependency in the transaction. The observer owns a
+        // separate, bounded diagnostic pool and never locks application rows.
+        lockSample = setTimeout(() => {
+          void Promise.resolve()
+            .then(() => observe(pid))
+            .then((sample) => {
+              observed = sample;
+              if (sample?.blockingPids.length && acquiringVmRow)
+                report('first-lock-observed');
+            })
+            .catch(() => {});
+        }, 50).unref();
+      }
       const [row] =
         await sql`select * from person_virtual_machines where person_id=${personId} for update`;
       acquiringVmRow = false;
+      clearTimeout(lockSample);
       if (!row || (row.phase === 'deleted' && !allowDeleted))
         throw new PersonVmError('NOT_FOUND');
       const binding = rowBinding(row);
@@ -263,6 +317,8 @@ export class PostgresPersonVmAdmissionStore {
       return value;
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
+      clearTimeout(lockSample);
+      if (acquiringVmRow && code === '55P03') report('first-lock-timeout');
       if (
         rollbackNeeded &&
         !session.connectionFailure &&
@@ -270,7 +326,11 @@ export class PostgresPersonVmAdmissionStore {
         code !== '25P04' // transaction timeout termination
       ) {
         try {
-          await session.query(() => session.client.unsafe('rollback'));
+          const rolledBack = await session.query(() =>
+            session.client.unsafe('rollback'),
+          );
+          if (rolledBack.command !== 'ROLLBACK')
+            throw Error('VM_ADMISSION_ROLLBACK_NOT_CONFIRMED');
         } catch (rollback) {
           throw new AggregateError(
             [error, rollback],
@@ -281,6 +341,7 @@ export class PostgresPersonVmAdmissionStore {
       }
       if (
         !retryInitialRowLock ||
+        !rollbackNeeded ||
         !acquiringVmRow ||
         session.connectionFailure ||
         code !== '55P03'
@@ -296,7 +357,15 @@ export class PostgresPersonVmAdmissionStore {
     // Recheck authority after rollback and join, then acquire it once more.
     signal.throwIfAborted();
     await retryInitialRowLock();
-    return this.transaction(personId, signal, work, allowDeleted, bounded);
+    return this.transaction(
+      personId,
+      signal,
+      work,
+      allowDeleted,
+      bounded,
+      undefined,
+      permitRelease,
+    );
   }
 
   async counts(

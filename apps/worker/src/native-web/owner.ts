@@ -89,7 +89,11 @@ import {
   type NativeWebSocketTiming,
 } from './transport.js';
 import type { NativeScheduleAction } from '../d-entry/schedules.js';
-import { nativeSetupError, nativeSetupTarget } from './startup-diagnostic.js';
+import {
+  accountControlDiagnostic,
+  nativeSetupError,
+  nativeSetupTarget,
+} from './startup-diagnostic.js';
 import {
   deferredPromptFact,
   NativePromptOccurrenceSchema,
@@ -367,6 +371,8 @@ export async function openNativeWebOwner(input: {
         vmId: UuidSchema.safeParse(input.scope.binding.vmId).data,
         leaseEpoch: input.scope.binding.leaseEpoch,
         ...diagnostic,
+        ...(failedStep === 'startup-authority' &&
+          accountControlDiagnostic(reason)),
       });
     } catch {
       // Logging cannot change the failure or its cleanup.

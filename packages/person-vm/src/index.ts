@@ -77,6 +77,7 @@ export {
 export {
   createDedicatedPostgresClient,
   createPostgresShortReadPool,
+  postgresShortReadErrorCode,
   postgresShortReadEndpointKeys,
   type PostgresReaderStartup,
   type PostgresShortReadOptions,

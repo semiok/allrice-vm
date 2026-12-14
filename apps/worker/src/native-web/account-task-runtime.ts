@@ -22,7 +22,11 @@ import {
   type DEntryTeamReturn,
 } from '@allrice/database';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
-import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PersonVmError,
+  postgresShortReadErrorCode,
+} from '@allrice/person-vm';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import { z } from 'zod';
 import { parseDEntryNativeInvocation } from '../d-entry/native-invocation.js';
@@ -85,6 +89,7 @@ type NativeTaskPorts = Omit<
 >;
 
 export function retryableAccountQueueConnection(error: unknown): boolean {
+  if (postgresShortReadErrorCode(error)) return true;
   if (
     error instanceof AggregateError &&
     error.message === 'D_ENTRY_TASK_SETTLEMENT_FAILED'

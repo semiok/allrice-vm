@@ -240,7 +240,10 @@ PYTHON
   if [ "$process" = gone ]; then
     if [ "$mode" = release ]; then
       count=$(vm_upgrade_candidates) || return 1
-      [ "$count" = 0 ] || return 1
+      [ "$count" = 0 ] || {
+        say "Worker is absent with $count Person VM drain candidates. Restore the original Worker and obtain its exact drain receipt. Release blocked."
+        return 1
+      }
     fi
     port_closed "$port" || {
       say "Worker absent and Person VM stop is unconfirmed. Release blocked."
@@ -307,7 +310,7 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
     if [ "$(job_state "$WORKER_LABEL" "$plist" "$rel")" != "$process" ]; then
       RELEASE_STOP_UNCONFIRMED=1
     fi
-    say "Person VM drain missing or refused. Verify the current Worker socket and active tasks before retrying."
+    say "Person VM drain missing or refused. Use the Worker drain code and phase above to verify the exact owner, live activity and committed deliveries. Release blocked."
     return 1
   fi
   # Preserve the old release, PID and plists if the Worker has already

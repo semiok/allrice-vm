@@ -1,6 +1,7 @@
 import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { RequestContextSchema, type RequestContext } from '@allrice/contracts';
 import {
   PersonVmError,
@@ -173,7 +174,14 @@ export class PersonVmAdmissionHost
   // if we never dispatched the transfer or have already joined it.
   private readonly joinedPermitReleases = new Map<
     string,
-    Map<string, { participant: PersonVmAdmissionParticipant; owner: string }>
+    Map<
+      string,
+      {
+        binding: PersonVmBinding;
+        participant: PersonVmAdmissionParticipant;
+        owner: string;
+      }
+    >
   >();
   // Only failed admit calls that never returned a handle/callback. Not TTL takeover.
   private readonly unacknowledged = new Set<string>();
@@ -758,12 +766,7 @@ export class PersonVmAdmissionHost
       signal,
       authorize,
       (permitId, owner) =>
-        this.retainJoinedPermitRelease(
-          binding.personId,
-          permitId,
-          'entry',
-          owner,
-        ),
+        this.retainJoinedPermitRelease(binding, permitId, 'entry', owner),
     );
   }
 
@@ -896,7 +899,7 @@ export class PersonVmAdmissionHost
       signal,
       (_binding, active) => authorize(active),
       (permitId, owner) =>
-        this.retainJoinedPermitRelease(personId, permitId, 'entry', owner),
+        this.retainJoinedPermitRelease(binding, permitId, 'entry', owner),
       idleBefore,
     );
     let outcome: { error: unknown } | undefined;
@@ -933,7 +936,7 @@ export class PersonVmAdmissionHost
         });
       const owned = this.owned(permit);
       this.retainJoinedPermitRelease(
-        personId,
+        binding,
         permit.permitId,
         'entry',
         owned.owner,
@@ -958,7 +961,7 @@ export class PersonVmAdmissionHost
       signal,
       async (_bound, active) => active.throwIfAborted(),
       (permitId, owner) =>
-        this.retainJoinedPermitRelease(personId, permitId, 'gateway', owner),
+        this.retainJoinedPermitRelease(binding, permitId, 'gateway', owner),
     );
     let failed: { error: unknown } | undefined;
     try {
@@ -974,7 +977,7 @@ export class PersonVmAdmissionHost
       const owned = this.owned(permit);
       if (owned.joined && !owned.unsafe)
         this.retainJoinedPermitRelease(
-          personId,
+          binding,
           permit.permitId,
           'gateway',
           owned.owner,
@@ -993,14 +996,19 @@ export class PersonVmAdmissionHost
   }
 
   private retainJoinedPermitRelease(
-    personId: string,
+    binding: PersonVmBinding,
     permitId: string,
     participant: PersonVmAdmissionParticipant,
     owner: string,
   ) {
-    const releases = this.joinedPermitReleases.get(personId) ?? new Map();
-    releases.set(permitId, { participant, owner });
-    this.joinedPermitReleases.set(personId, releases);
+    const releases =
+      this.joinedPermitReleases.get(binding.personId) ?? new Map();
+    releases.set(permitId, {
+      binding: Object.freeze({ ...binding }),
+      participant,
+      owner,
+    });
+    this.joinedPermitReleases.set(binding.personId, releases);
   }
 
   async recoverJoinedPermits(
@@ -1010,9 +1018,9 @@ export class PersonVmAdmissionHost
   ) {
     const releases = this.joinedPermitReleases.get(personId);
     if (!releases) return;
-    for (const [permitId, { participant, owner }] of [...releases]) {
+    for (const [permitId, { binding, participant, owner }] of [...releases]) {
       await this.releasePermitRecord(
-        personId,
+        binding,
         participant,
         permitId,
         owner,
@@ -1366,7 +1374,7 @@ export class PersonVmAdmissionHost
         // retry this exact deletion even if its commit ACK was lost.
         if (entry || (owned.gateway && !owned.activated))
           this.retainJoinedPermitRelease(
-            permit.binding.personId,
+            permit.binding,
             permit.permitId,
             permit.participant,
             owned.owner,
@@ -1383,7 +1391,7 @@ export class PersonVmAdmissionHost
     signal: AbortSignal,
   ) {
     return this.releasePermitRecord(
-      permit.binding.personId,
+      permit.binding,
       permit.participant,
       permit.permitId,
       owned.owner,
@@ -1393,7 +1401,7 @@ export class PersonVmAdmissionHost
   }
 
   private async releasePermitRecord(
-    personId: string,
+    binding: PersonVmBinding,
     participant: PersonVmAdmissionParticipant,
     permitId: string,
     owner: string,
@@ -1401,18 +1409,22 @@ export class PersonVmAdmissionHost
     bounded = false,
   ) {
     await this.options.shared.transaction(
-      personId,
+      binding.personId,
       signal,
       async (tx) => {
         const records =
           await tx.sql`delete from person_vm_admission_permits where permit_id=${permitId}
-          and owner_ref=${owner} and person_id=${personId} and participant=${participant}
+          and owner_ref=${owner} and person_id=${binding.personId} and participant=${participant}
+          and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
+          and instance_id=${binding.instanceId} and lease_epoch=${binding.leaseEpoch}
           returning disposition`;
         if (records.length)
           tx.touch(participant, records[0]!.disposition !== 'deferred');
       },
       true, // Actual join may finish after an authorized VM tombstone; never admit there.
       bounded,
+      () => delay(50, undefined, { signal }),
+      { binding, permitId, participant },
     );
     if (participant === 'entry') this.localEntryOwners.delete(owner);
   }

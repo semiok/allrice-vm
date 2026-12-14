@@ -17,7 +17,11 @@ import {
   watchPersonVmEntryAdmission,
 } from '../../database/src/d-entry-authority.ts';
 import { createPostgresPersonVmScheduledWakeStore } from '../../database/src/capabilities/person-vm-scheduled-wake.ts';
-import { PersonVmError, type PersonVmBinding } from './contract.ts';
+import {
+  PersonVmError,
+  PersonVmUpgradeBlocked,
+  type PersonVmBinding,
+} from './contract.ts';
 import { PersonVmService } from './person-vm.ts';
 import { createPostgresShortReadPool } from './postgres-short-read.ts';
 import { PostgresPersonVmStore, type PersonVmSqlFactory } from './store.ts';
@@ -1228,6 +1232,7 @@ suite(
             expect(h.mounts.has(vmId)).toBe(false);
             return;
           } else if (
+            mode === 'absent' ||
             mode === 'roster' ||
             mode === 'worker exited after detach'
           ) {
@@ -1245,12 +1250,7 @@ suite(
             }
           } else {
             await expect(drain()).rejects.toMatchObject({
-              code:
-                mode === 'unfenced'
-                  ? 'LEASE_CONFLICT'
-                  : mode === 'running'
-                    ? 'ACTIVITY_UNKNOWN'
-                    : 'VM_ACTIVE',
+              code: mode === 'unfenced' ? 'LEASE_CONFLICT' : 'VM_ACTIVE',
             });
             expect(await counts(personId)).toEqual(originals);
             expect(h.mounts.has(vmId)).toBe(true);
@@ -1268,6 +1268,163 @@ suite(
           expect(h.disks.has(vmId)).toBe(true);
         } finally {
           restore();
+        }
+      },
+    );
+
+    it.each([
+      ['prior idle', undefined, undefined, 2],
+      [
+        'prior control lost',
+        'ACTIVITY_UNKNOWN',
+        'PREDECESSOR_CONTROL_UNCONFIRMED',
+        0,
+      ],
+      [
+        'prior census changed',
+        'ACTIVITY_UNKNOWN',
+        'PREDECESSOR_ACTIVITY_UNCONFIRMED',
+        2,
+      ],
+      ['prior pending delivery', 'ACTIVITY_UNKNOWN', 'PENDING_DELIVERY', 1],
+      ['current active', 'VM_ACTIVE', 'CURRENT_ACTIVE', 1],
+    ] as const)(
+      'drains an exact VM only with current activity and dispatch proof: %s',
+      async (mode, code, phase, expectedSamples) => {
+        const h = await setup();
+        const store = new PostgresPersonVmStore(h.physical.open);
+        const current = mode === 'current active';
+        let fenced = false;
+        let samples = 0;
+        const stopped = vi.fn(h.native.stopIdle);
+        const dispatch = vi.fn(async (active, stop) => {
+          expect(fenced).toBe(!current);
+          expect(samples).toBe(2);
+          await stop(active);
+        });
+        const vm = new PersonVmService({
+          ...h.options,
+          store,
+          ownsEgressReceipt: () => current,
+          disk: {
+            ...h.options.disk,
+            async verifyAttachedMount({ vmId }) {
+              return h.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+            },
+          },
+          native: {
+            ...h.native,
+            stopIdle: stopped,
+            async readAttachedStatus(binding, _mount, active, options) {
+              expect(fenced).toBe(true);
+              expect(options?.requireUnambiguousName).toBe(true);
+              return mode === 'prior control lost'
+                ? 'unknown'
+                : h.native.status(binding, active);
+            },
+          },
+          async withPreviousGatewayFenced(binding, _ports, active, work) {
+            active.throwIfAborted();
+            expect(binding).toEqual(h.binding);
+            fenced = true;
+            try {
+              return await work();
+            } finally {
+              fenced = false;
+            }
+          },
+          upgradeActivity: {
+            async observeJoinedPredecessor(scope, mount, owner) {
+              expect(fenced).toBe(true);
+              expect(scope.binding).toEqual(h.binding);
+              expect(mount).toBe('/synthetic/' + h.binding.vmId);
+              expect(typeof owner).toBe('string');
+              await scope.assertCurrent();
+              samples++;
+              if (mode === 'prior pending delivery')
+                throw new PersonVmUpgradeBlocked(
+                  'ACTIVITY_UNKNOWN',
+                  'PENDING_DELIVERY',
+                );
+              return {
+                sourceId: 'previous-generation',
+                revision:
+                  mode === 'prior census changed' ? String(samples) : '1',
+              };
+            },
+            async observe(binding) {
+              expect(fenced).toBe(!current);
+              samples++;
+              const at = h.now().toISOString();
+              return {
+                activity: {
+                  binding,
+                  observedAt: at,
+                  state: 'known',
+                  activeTurns: current ? 1 : 0,
+                  activeJobs: 0,
+                  activeSubtasks: 0,
+                  pendingApprovals: 0,
+                },
+                activeScheduleDeliveries:
+                  mode === 'prior pending delivery' ? 1 : 0,
+                scheduleFingerprints: [],
+                coverage: {
+                  state: 'sampled',
+                  cursor: {
+                    sourceId: 'previous-generation',
+                    revision:
+                      mode === 'prior census changed' ? String(samples) : '1',
+                  },
+                  from: at,
+                  through: at,
+                  idleSince: at,
+                },
+              };
+            },
+            assertSampleCurrent(binding, cursor) {
+              expect(binding).toEqual(h.binding);
+              expect(cursor).toEqual({
+                sourceId: 'previous-generation',
+                revision: '1',
+              });
+            },
+          },
+        });
+        vm.createAdmissionHost({ openSql: h.physical.open });
+        const reopen = vm.fenceWorkerStartup();
+        try {
+          const drain = vm.stopRunningForUpgrade(
+            h.binding,
+            randomUUID(),
+            signal(),
+            async (active) => active.throwIfAborted(),
+            async () => ({
+              nextWakeAt: null,
+              scheduleFingerprints: [],
+              dispatch,
+            }),
+          );
+          if (code) {
+            await expect(drain).rejects.toMatchObject({ code, phase });
+            expect(dispatch).not.toHaveBeenCalled();
+            expect(
+              (await store.read(h.binding.personId))?.egressReceipt,
+            ).toBeTruthy();
+            expect(h.states.get(h.binding.vmId)).toBe('running');
+            expect(h.mounts.has(h.binding.vmId)).toBe(true);
+          } else {
+            await drain;
+            expect(dispatch).toHaveBeenCalledOnce();
+            expect(h.states.get(h.binding.vmId)).toBe('stopped');
+            expect((await store.read(h.binding.personId))?.phase).toBe(
+              'stopped',
+            );
+            expect(h.mounts.has(h.binding.vmId)).toBe(false);
+          }
+          expect(samples).toBe(expectedSamples);
+        } finally {
+          reopen();
         }
       },
     );

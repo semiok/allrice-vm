@@ -223,6 +223,22 @@ export class PersonVmError extends Error {
   }
 }
 
+export class PersonVmUpgradeBlocked extends PersonVmError {
+  constructor(
+    code: 'ACTIVITY_UNKNOWN' | 'VM_ACTIVE',
+    readonly phase:
+      | 'PREDECESSOR_CONTROL_UNCONFIRMED'
+      | 'PREDECESSOR_ACTIVITY_UNCONFIRMED'
+      | 'CURRENT_ACTIVITY_UNCONFIRMED'
+      | 'PENDING_DELIVERY'
+      | 'PREDECESSOR_ACTIVE'
+      | 'CURRENT_ACTIVE',
+    options?: ErrorOptions,
+  ) {
+    super(code, options);
+  }
+}
+
 /** The exact Guest failed its sealed-profile or artifact verification. */
 export class PersonVmAccountAttestationFailed extends PersonVmError {
   constructor(cause?: unknown) {

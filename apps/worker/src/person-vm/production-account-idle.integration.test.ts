@@ -31,6 +31,7 @@ import {
 } from '@allrice/database';
 import {
   PERSON_VM_IDLE_MS,
+  type MicrosandboxPersonVm,
   PersonVmError,
   PersonVmHostCapacityUnavailable,
   PersonVmService,
@@ -2994,6 +2995,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
 
   async function setup(options?: {
     confirmHost?: false;
+    predecessor?: true;
     verifyDetached?: Parameters<typeof createAccountUpgradeLeaseFence>[1];
   }) {
     const { db } = fixture;
@@ -3053,11 +3055,62 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       sampleIntervalMs: 60_000,
       leaseTtlMs: 30_000,
     });
+    let oldJobExited = true;
+    let predecessorFenced = false;
+    const inspectAccountGuestJob = vi.fn<
+      MicrosandboxPersonVm['inspectAccountGuestJob']
+    >(async (scope, id, mount) => {
+      expect(predecessorFenced).toBe(true);
+      expect(scope.binding).toEqual(binding);
+      expect(id).toBe(jobId);
+      expect(mount).toBe('/synthetic/' + binding.vmId);
+      await scope.assertCurrent();
+      return {
+        job: {
+          pid: 4242,
+          runtimeBootId: 'old-runtime',
+          state: oldJobExited ? 'exited' : 'running',
+          exitCode: oldJobExited ? 0 : null,
+          timedOut: false,
+        },
+        joined: oldJobExited ? { exitCode: 0, timedOut: false } : null,
+      };
+    });
+    const disk = options?.predecessor
+      ? {
+          ...h.disk,
+          async verifyAttachedMount({ vmId }: { vmId: string }) {
+            expect(predecessorFenced).toBe(true);
+            return h.mounts.has(vmId) ? '/synthetic/' + vmId : null;
+          },
+        }
+      : h.disk;
+    // Preserve late fixture hooks on the actual physical detach.
+    if (disk !== h.disk) disk.detach = (...args) => h.disk.detach(...args);
     const vm = new PersonVmService({
       ...h.options,
-      disk: withAccountUpgradeDetachReceipt(h.disk, () => db),
+      disk: withAccountUpgradeDetachReceipt(disk, () => db),
+      ...(options?.predecessor && {
+        ownsEgressReceipt: () => false,
+        async withPreviousGatewayFenced(exact, _ports, signal, work) {
+          expect(exact).toEqual(binding);
+          signal.throwIfAborted();
+          expect(predecessorFenced).toBe(false);
+          predecessorFenced = true;
+          try {
+            return await work();
+          } finally {
+            predecessorFenced = false;
+          }
+        },
+      }),
       native: {
         ...h.native,
+        async readAttachedStatus(binding, _mount, signal, options) {
+          expect(predecessorFenced).toBe(true);
+          expect(options?.requireUnambiguousName).toBe(true);
+          return h.native.status(binding, signal);
+        },
         async stopIdle(binding, signal, assertCurrent, dispatch) {
           if (!joinUnconfirmed)
             return h.native.stopIdle!(binding, signal, assertCurrent, dispatch);
@@ -3072,6 +3125,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         vmStore: readers.vm,
         accountStore: readers.account,
         native,
+        ...(options?.predecessor && {
+          predecessor: { inspectAccountGuestJob },
+        }),
       }),
       ...(options?.confirmHost !== false && { observeOwnedStop: confirmStop }),
     });
@@ -3122,6 +3178,10 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       vm,
       drain,
       native,
+      inspectAccountGuestJob,
+      holdOldGuest: () => {
+        oldJobExited = false;
+      },
       schedule: () => {
         scheduleEnabled = true;
       },
@@ -3450,6 +3510,134 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     expect(f.h.mounts.has(f.host.vmId)).toBe(true);
   });
 
+  it.each(['joined', 'detach ack lost', 'still running'] as const)(
+    'uses production predecessor observation without a local Account Host owner: %s',
+    async (lane) => {
+      const f = await setup({ predecessor: true });
+      if (lane === 'still running') {
+        f.holdOldGuest();
+        await expect(f.drain()).rejects.toMatchObject({
+          code: 'ACTIVITY_UNKNOWN',
+          phase: 'PREDECESSOR_ACTIVITY_UNCONFIRMED',
+        });
+        expect(f.h.states.get(f.host.vmId)).toBe('running');
+        expect(f.h.mounts.has(f.host.vmId)).toBe(true);
+        expect(f.h.log).not.toContain('native:stop');
+      } else {
+        if (lane === 'detach ack lost') {
+          const detach = f.h.disk.detach.bind(f.h.disk);
+          const lost = vi
+            .spyOn(f.h.disk, 'detach')
+            .mockImplementationOnce(async (...args) => {
+              await detach(...args);
+              throw Error('fixture lost physical detach acknowledgement');
+            });
+          try {
+            await expect(f.drain()).rejects.toMatchObject({
+              code: 'CLEANUP_INCOMPLETE',
+            });
+            expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+            expect(
+              (await f.store.read(f.host.personId))?.egressReceipt,
+            ).toBeTruthy();
+          } finally {
+            lost.mockRestore();
+          }
+        }
+        await f.drain();
+        expect(f.h.states.get(f.host.vmId)).toBe('stopped');
+        expect(f.h.mounts.has(f.host.vmId)).toBe(false);
+        expect((await f.account.read(f.host.personId))?.phase).toBe('stopped');
+        expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(
+          1,
+        );
+        const [dispatch, detach, completed] =
+          await f.db`select action, request_id from person_vm_audit
+          where vm_id=${f.host.vmId} and result='succeeded'
+            and action in ('stop.idle-dispatch', 'stop.account-upgrade-detach', 'stop') order by id`;
+        expect(dispatch?.action).toBe('stop.idle-dispatch');
+        expect(detach?.action).toBe('stop.account-upgrade-detach');
+        expect(completed).toMatchObject({
+          action: 'stop',
+          request_id: dispatch!.request_id,
+        });
+      }
+      expect(f.inspectAccountGuestJob).toHaveBeenCalledTimes(
+        lane === 'still running' ? 1 : 2,
+      );
+      expect(f.native.readIdleSample).not.toHaveBeenCalled();
+      expect(f.h.log.filter((step) => step === 'egress:prepare')).toHaveLength(
+        1,
+      );
+    },
+  );
+
+  it('releases cutover and login locks after dispatch while the exact native stop is still joining', async () => {
+    const f = await setup();
+    const [user] = await f.db<
+      { email: string }[]
+    >`select email from allrice_users where id=${f.tenant.user}`;
+    const login = await createSession(f.tenant.user);
+    const context = { ...f.context, sessionId: login.id };
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', user!.email);
+    const entered = deferred();
+    const finish = deferred();
+    const physicalStop = f.h.native.stop.bind(f.h.native);
+    const stop = vi
+      .spyOn(f.h.native, 'stop')
+      .mockImplementation(async (...args) => {
+        entered.resolve();
+        await finish.promise;
+        return physicalStop(...args);
+      });
+    const stopping = f.drain({
+      withDispatchAuthority: (active, work, tx) =>
+        withAccountUpgradeAuthority(f.db, context, active, work, tx),
+    });
+    void stopping.catch(() => {});
+    try {
+      await Promise.race([entered.promise, stopping]);
+      const owner = (await f.store.read(f.host.personId))?.leaseOwner;
+      expect(owner).toBeTruthy();
+      // The same physical session must be idle while it retains the VM
+      // advisory lease. The cutover and admin locks are both acquirable.
+      await expect
+        .poll(
+          () =>
+            f.db.begin(async (tx) => {
+              await tx`set local lock_timeout='300ms'`;
+              const [cutover] =
+                await tx`select pg_try_advisory_xact_lock(${0x41524943}::int, ${0x04010001}::int) as locked`;
+              if (!cutover?.locked) return false;
+              await tx`update allrice_sessions set revoked_at=clock_timestamp() where id=${login.id}`;
+              return true;
+            }),
+          { timeout: 2_000 },
+        )
+        .toBe(true);
+      const sessions = await f.db`with vm as (
+        select hashtextextended(${'person-vm:' + f.host.personId.toLowerCase()},0) as key
+      ) select activity.state, activity.xact_start as transaction
+        from pg_stat_activity activity join pg_locks locks using (pid) cross join vm
+        where locks.locktype='advisory' and locks.granted and locks.objsubid=1
+          and locks.classid::bigint=((vm.key >> 32) & 4294967295)
+          and locks.objid::bigint=(vm.key & 4294967295)`;
+      expect(sessions).toEqual([{ state: 'idle', transaction: null }]);
+      expect((await f.store.read(f.host.personId))?.leaseOwner).toBe(owner);
+      expect(f.h.states.get(f.host.vmId)).toBe('running');
+      expect(stop).toHaveBeenCalledOnce();
+      finish.resolve();
+      await stopping;
+      expect(stop).toHaveBeenCalledOnce();
+      expect(f.h.states.get(f.host.vmId)).toBe('stopped');
+    } finally {
+      finish.resolve();
+      await Promise.allSettled([stopping]);
+      stop.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('declines native dispatch when the real admin login expires during the physical authority check', async () => {
     const f = await setup();
     const [user] = await f.db<
@@ -3469,8 +3657,8 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           async authorize() {
             if (dispatching) await delay(650);
           },
-          withDispatchAuthority: (active, work) =>
-            withAccountUpgradeAuthority(f.db, context, active, work),
+          withDispatchAuthority: (active, work, tx) =>
+            withAccountUpgradeAuthority(f.db, context, active, work, tx),
         }),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
       expect(dispatching).toBe(true);
@@ -3522,6 +3710,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
 
   it('declines a locked cutover settings read before taking the physical lease', async () => {
     const f = await setup();
+    const claim = vi.spyOn(f.store, 'withLease');
     const held = deferred();
     const release = deferred();
     const lock = f.db.begin(async (tx) => {
@@ -3533,9 +3722,11 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     try {
       await held.promise;
       await expect(f.drain()).rejects.toMatchObject({ code: '55P03' });
+      expect(claim).not.toHaveBeenCalled();
       expect((await f.store.read(f.host.personId))?.leaseOwner).toBeNull();
       expect(f.h.log).not.toContain('native:stop');
     } finally {
+      claim.mockRestore();
       release.resolve();
       await lock;
     }

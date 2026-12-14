@@ -137,6 +137,7 @@ export function createProductionAccountWorkbench(input: {
         vmStore: input.upgradeVmReader,
         accountStore: input.store,
         native: input.control,
+        predecessor: native,
       }),
     },
     {

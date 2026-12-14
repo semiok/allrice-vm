@@ -1,4 +1,9 @@
-import { PersonVmError, type NativeWebSetupFailure } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  postgresShortReadErrorCode,
+  type NativeWebSetupFailure,
+} from '@allrice/person-vm';
+import { databaseShortReadCapacity } from '@allrice/database';
 import { DEntryNativeUnavailable } from '../d-entry/native-owner.js';
 
 const vmCodes = new Set([
@@ -70,6 +75,28 @@ export function nativeSetupError(error: unknown, status?: number): Failure {
     }
     if (error instanceof Error) {
       const code = Object.getOwnPropertyDescriptor(error, 'code')?.value;
+      if (
+        code === 'ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED' ||
+        code === 'ACCOUNT_PG_READER_PREDECESSOR_ACTIVE'
+      )
+        return {
+          errorType: 'PostgresReaderCustodyError',
+          errorCode: code,
+          ...http,
+        };
+      const readerCode = postgresShortReadErrorCode(error);
+      if (readerCode)
+        return {
+          errorType: 'PostgresShortReadError',
+          errorCode: readerCode,
+          ...http,
+        };
+      if (code === 'CONNECTION_CLOSED' || code === 'CONNECT_TIMEOUT')
+        return {
+          errorType: 'PostgresConnectionError',
+          errorCode: code,
+          ...http,
+        };
       if (typeof code === 'string' && ioCodes.has(code))
         return { errorType: 'SystemError', errorCode: code, ...http };
       if (code === 'ABORT_ERR')
@@ -118,8 +145,6 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
       const code = Object.getOwnPropertyDescriptor(reason, 'code')?.value;
       if (code === 'authorization_denied')
         return { errorType: 'Error', errorCode: 'AUTHORIZATION_DENIED' };
-      if (code === 'CONNECTION_CLOSED' || code === 'CONNECT_TIMEOUT')
-        return { errorType: 'PostgresConnectionError', errorCode: code };
       if (
         reason.name === 'PostgresError' &&
         typeof code === 'string' &&
@@ -129,8 +154,13 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
     }
     return nativeSetupError(reason);
   };
+  const detail = project(error);
   return {
-    ...project(error),
+    ...detail,
+    ...((detail.errorType === 'PostgresShortReadError' ||
+      detail.errorType === 'PostgresReaderCustodyError') && {
+      readerCapacity: databaseShortReadCapacity(),
+    }),
     ...(cause !== undefined && { cause: project(cause) }),
     ...(signal?.aborted && { cancellation: project(signal.reason) }),
   };

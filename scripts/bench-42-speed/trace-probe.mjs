@@ -2108,17 +2108,27 @@ function postgresSource(source, connection) {
 }
 
 export function shortReadSource(source, probe = 'heavy') {
-  const read =
-    /withShortReadDeadline\(\[signal, stopped.signal\], \(active\) => run\(active, (?:read, config, request|operation, config)\)\)/u.exec(
-      source,
-    )?.[0];
+  const ownedRead = 'run(active, operation, config, phase)';
+  const ownedAssignment = `const owned = ${ownedRead};`;
+  // Scope the work the pool owns, including startup that outlives a borrower.
+  const read = source.includes(ownedAssignment)
+    ? ownedAssignment
+    : /withShortReadDeadline\(\[signal, stopped.signal\], \(active\) => run\(active, (?:read, config, request|operation, config)\)\)/u.exec(
+        source,
+      )?.[0];
   if (!read) throw Error('BENCH_TRACE_ANCHOR_CHANGED short-read-read-scope');
   const transaction =
     /connection\.sql\.begin\(mode, (async )?\(tx\) => \{/u.exec(source);
   if (probe === 'heavy' && !transaction)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED short-read-transaction-scope');
   for (const [anchor, replacement, label] of [
-    [read, use + '.withinShortRead(() => ' + read + ')', 'read-scope'],
+    [
+      read,
+      read === ownedAssignment
+        ? `const owned = ${use}.withinShortRead(() => ${ownedRead});`
+        : `${use}.withinShortRead(() => ${read})`,
+      'read-scope',
+    ],
     ...(probe === 'heavy'
       ? [
           [

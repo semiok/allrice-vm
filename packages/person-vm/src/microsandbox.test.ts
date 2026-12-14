@@ -100,7 +100,7 @@ const mode=${JSON.stringify(mode)};
 fs.appendFileSync(p.join(home,'calls.jsonl'),JSON.stringify(a)+'\\n');
 function save(){fs.writeFileSync(f,JSON.stringify(v));}
 if(a[0]==='--version')console.log('microsandbox 0.7.16');
-else if(a[0]==='list')console.log(JSON.stringify([...(v.name?[{name:v.name,status:v.status}]:[]), ...(v.legacy?[v.legacy]:[])]));
+else if(a[0]==='list')console.log(JSON.stringify(v.inventory??[...(v.name?[{name:v.name,status:v.status}]:[]), ...(v.legacy?[v.legacy]:[])]));
 else if(a[0]==='pull'){
  if(mode==='pull-fails-once'&&!v.pullFailed){v.pullFailed=true;save();process.exit(45);}
 }
@@ -407,6 +407,73 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         requireUnambiguousName: true,
       }),
     ).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
+  });
+
+  it('fails closed on an ambiguous native inventory and accepts a valid empty inventory', async () => {
+    const f = await bootstrapFixture();
+    await f.service.create(f.rc, signal());
+    await f.service.start(f.rc, signal());
+    const binding = await f.service.resolve(f.rc, signal());
+    const stateFile = join(f.mount, 'host-home/state.json');
+    const state = JSON.parse(await readFile(stateFile, 'utf8'));
+    const fresh = f.reloadNative();
+    const read = () =>
+      fresh.readAttachedStatus(binding, f.mount, signal(), {
+        requireUnambiguousName: true,
+      });
+    for (const inventory of [
+      [{ status: 'Running' }],
+      [{ name: state.name }],
+      [
+        { name: state.name, status: 'Running' },
+        { name: state.name, status: 'Stopped' },
+      ],
+    ]) {
+      await writeFile(stateFile, JSON.stringify({ ...state, inventory }));
+      await expect(read()).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
+    }
+    await writeFile(stateFile, JSON.stringify({ ...state, inventory: [] }));
+    await expect(read()).resolves.toBe('absent');
+  });
+
+  it('inspects and joins an exact old Guest job from the attached configuration before stopping', async () => {
+    const f = await bootstrapFixture();
+    await f.service.create(f.rc, signal());
+    await f.service.start(f.rc, signal());
+    const binding = await f.service.resolve(f.rc, signal());
+    const stateFile = join(f.mount, 'host-home/state.json');
+    const state = JSON.parse(await readFile(stateFile, 'utf8'));
+    const fresh = f.reloadNative();
+    const jobId = randomUUID();
+    state.jobs ??= {};
+    state.jobs[jobId] = { cmd: ['fixture-guest'], state: 'exited', code: 0 };
+    await writeFile(stateFile, JSON.stringify(state));
+    const config = join(f.mount, 'msb-config.json');
+    const saved = await readFile(config);
+    const scope = { binding, signal: signal(), assertCurrent: async () => {} };
+    const start = (await f.calls()).length;
+    await expect(
+      fresh.inspectAccountGuestJob(scope, jobId, f.mount),
+    ).resolves.toMatchObject({
+      job: { state: 'exited', runtimeBootId: 'fixture-native-boot' },
+      joined: { exitCode: 0, timedOut: false },
+    });
+    await fresh.stopIdle(
+      binding,
+      scope.signal,
+      scope.assertCurrent,
+      undefined,
+      { verifyPredecessorNames: true, attachedMount: f.mount },
+    );
+    expect((await f.calls()).slice(start).map(([command]) => command)).toEqual([
+      'list',
+      'inspect',
+      'wait',
+      'list',
+      'stop',
+      'list',
+    ]);
+    expect(await readFile(config)).toEqual(saved);
   });
 
   it('releases only the exact owned mount alias and preserves recoverable native state', async () => {

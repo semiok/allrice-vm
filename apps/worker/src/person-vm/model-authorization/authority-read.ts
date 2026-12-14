@@ -9,6 +9,7 @@ import {
   createLinkedAbortSignal,
   type LinkedAbortSignal,
   PersonVmError,
+  postgresShortReadErrorCode,
 } from '@allrice/person-vm';
 
 export class AccountAuthorityLeaseBusy extends PersonVmError {
@@ -18,7 +19,8 @@ export class AccountAuthorityLeaseBusy extends PersonVmError {
 }
 
 function authorityConnectionBusy(error: unknown) {
-  if (isModelConnectionClosed(error)) return true;
+  if (isModelConnectionClosed(error) || postgresShortReadErrorCode(error))
+    return true;
   if (!(error instanceof Error)) return false;
   if (!('code' in error)) {
     // pg emits these code-less connection and query errors.

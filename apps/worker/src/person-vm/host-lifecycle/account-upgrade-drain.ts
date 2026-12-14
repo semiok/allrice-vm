@@ -16,12 +16,14 @@ import {
 } from '@allrice/database';
 import {
   PersonVmError,
+  PersonVmUpgradeBlocked,
+  type MicrosandboxPersonVm,
   type PersonVmBinding,
-  type PersonVmNativeActivityPort,
   type PersonVmService,
   type PersonVmStore,
 } from '@allrice/person-vm';
 import type { StageAAccountControlPort } from '../../native-web/account-runtime.js';
+import type { BusinessTransaction } from '../production-dentry-business.js';
 import {
   joinAccountUpgradeReads,
   withAccountUpgradeDatabase,
@@ -57,8 +59,9 @@ async function readActivity(
         hasUnfinishedDEntryHostToolOperations(host, sql),
       ] as const);
       if (!tasks || tasks.uncertain) throw unknown();
-      if (tasks.active || tasks.queued || unfinished || tools)
-        throw new PersonVmError('VM_ACTIVE');
+      if (unfinished || tools)
+        throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'PENDING_DELIVERY');
+      if (tasks.active || tasks.queued) throw new PersonVmError('VM_ACTIVE');
     },
     3,
   );
@@ -73,12 +76,52 @@ export function createAccountUpgradeActivity(input: {
     StageAAccountControlPort,
     'readIdleSample' | 'idleSampleCurrent'
   >;
-}): Pick<PersonVmNativeActivityPort, 'observe' | 'assertSampleCurrent'> {
+  predecessor?: Pick<MicrosandboxPersonVm, 'inspectAccountGuestJob'>;
+}): NonNullable<
+  ConstructorParameters<typeof PersonVmService>[0]['upgradeActivity']
+> {
   function assertCurrent(host: DEntryAccountHostKey, revision: number) {
     if (!input.native.idleSampleCurrent?.(host, revision)) throw unknown();
   }
 
+  const predecessor = input.predecessor;
   return {
+    ...(predecessor && {
+      async observeJoinedPredecessor(scope, mount, owner) {
+        const { binding, signal } = scope;
+        return sampleAccountUpgrade(signal, async () => {
+          await scope.assertCurrent();
+          const record = await input.accountStore.read(binding.personId);
+          if (
+            !record?.jobId ||
+            (record.phase !== 'running' && record.phase !== 'stopped') ||
+            !sameDEntryAccountVm(binding, record.key)
+          )
+            throw unknown();
+          const { key: host, jobId } = record;
+          // An exact native wait receipt proves the predecessor's managed
+          // Guest job joined. This probe never adopts the VM or opens egress.
+          const { job, joined } = await predecessor.inspectAccountGuestJob(
+            scope,
+            jobId,
+            mount,
+          );
+          if (job.state !== 'exited' || !joined) throw unknown();
+          await readActivity(host, owner, signal);
+          await scope.assertCurrent();
+          rememberAccountUpgradeLease(binding, owner);
+          return {
+            sourceId: host.generation,
+            revision: JSON.stringify([
+              jobId,
+              job.runtimeBootId,
+              job.pid,
+              joined,
+            ]),
+          };
+        });
+      },
+    }),
     observe(binding, signal) {
       return sampleAccountUpgrade(signal, async () => {
         const [physical, record] = await joinAccountUpgradeReads([
@@ -157,25 +200,46 @@ export function createAccountUpgradeActivity(input: {
   };
 }
 
+function withAccountUpgradeCutover(
+  database: typeof getDatabase,
+  signal: AbortSignal,
+  work?: (tx: BusinessTransaction, active: AbortSignal) => Promise<void>,
+  transaction?: BusinessTransaction,
+) {
+  const verify = async (tx: BusinessTransaction, active: AbortSignal) => {
+    if (!transaction) await tx`set local statement_timeout = '2000ms'`;
+    await assertDEntryCutoverAdmission(tx, 'account', active);
+    await work?.(tx, active);
+    active.throwIfAborted();
+  };
+  return transaction
+    ? verify(transaction, signal)
+    : withOwnedPersonVmAuthorityTransaction(
+        database(),
+        'isolation level read committed',
+        signal,
+        verify,
+      );
+}
+
 export function withAccountUpgradeAuthority(
   database: ReturnType<typeof getDatabase>,
   context: RequestContext,
   signal: AbortSignal,
   dispatch: (active: AbortSignal) => Promise<void>,
+  transaction?: BusinessTransaction,
 ) {
-  return withOwnedPersonVmAuthorityTransaction(
-    database,
-    'isolation level read committed',
+  return withAccountUpgradeCutover(
+    () => database,
     signal,
     async (tx, active) => {
-      await tx`set local statement_timeout = '2000ms'`;
-      await assertDEntryCutoverAdmission(tx, 'account');
       await requireCurrentPlatformAdmin(context, tx);
       // The first read may have waited on an otherwise unchanged login row.
       await requireCurrentPlatformAdmin(context, tx, false);
       active.throwIfAborted();
       await dispatch(active);
     },
+    transaction,
   );
 }
 
@@ -187,60 +251,81 @@ export function stopAccountForUpgrade(input: {
     binding: PersonVmBinding,
     work: (closeBrowsers: () => void) => Promise<void>,
   ): Promise<void>;
-  authorize(signal: AbortSignal): Promise<void>;
+  authorize(signal: AbortSignal, tx?: BusinessTransaction): Promise<void>;
   withDispatchAuthority(
     signal: AbortSignal,
     work: (active: AbortSignal) => Promise<void>,
+    tx?: BusinessTransaction,
   ): Promise<void>;
   assertNoCommittedWake(signal: AbortSignal): Promise<void>;
 }) {
   const requestId = randomUUID();
+  const authorize = (active: AbortSignal, transaction?: BusinessTransaction) =>
+    withAccountUpgradeCutover(
+      getDatabase,
+      active,
+      (tx, checking) => input.authorize(checking, tx),
+      transaction,
+    );
   return input.withBrowserFence(input.binding, (closeBrowsers) =>
-    trackAccountUpgradeStop(input.binding, requestId, () =>
-      withOwnedPersonVmAuthorityTransaction(
-        getDatabase(),
-        'isolation level read committed',
+    trackAccountUpgradeStop(input.binding, requestId, async () => {
+      // Reject a closed/locked cutover before claiming the VM. This check
+      // releases the transaction before the physical lease is acquired.
+      await withAccountUpgradeCutover(getDatabase, input.signal);
+      return input.vm.stopRunningForUpgrade(
+        input.binding,
+        requestId,
         input.signal,
-        async (tx, active) => {
-          await tx`set local statement_timeout = '2000ms'`;
-          await assertDEntryCutoverAdmission(tx, 'account');
-          return input.vm.stopRunningForUpgrade(
-            input.binding,
-            requestId,
-            active,
-            async (checking) => {
-              await input.authorize(checking);
-              checking.throwIfAborted();
-              await tx`select 1`;
-              checking.throwIfAborted();
-            },
-            async (request, signal) => {
-              await request.assertStopCurrent(signal);
-              return {
-                // The final Account Host sample must prove there are no enabled
-                // schedules. A committed legacy wake still belongs to its owner.
-                nextWakeAt: null,
-                scheduleFingerprints: [],
-                beforeStop: closeBrowsers,
-                async dispatch(physical, stop) {
-                  const checking = AbortSignal.any([physical, signal]);
-                  await input.assertNoCommittedWake(checking);
-                  await request.assertStopCurrent(checking);
-                  await input.withDispatchAuthority(
-                    checking,
-                    async (locked) => {
-                      locked.throwIfAborted();
-                      // The caller can cancel until dispatch. After that, the
-                      // physical stop owns join, egress retirement and detach.
-                      await stop(physical);
-                    },
+        authorize,
+        async (request, signal) => {
+          await request.assertStopCurrent(signal);
+          return {
+            // The final Account Host sample must prove there are no enabled
+            // schedules. A committed legacy wake still belongs to its owner.
+            nextWakeAt: null,
+            scheduleFingerprints: [],
+            beforeStop: closeBrowsers,
+            async dispatch(physical, stop) {
+              const checking = AbortSignal.any([physical, signal]);
+              try {
+                await input.assertNoCommittedWake(checking);
+              } catch (error) {
+                if (
+                  error instanceof PersonVmError &&
+                  error.code === 'ACTIVITY_UNKNOWN'
+                )
+                  throw new PersonVmUpgradeBlocked(
+                    'ACTIVITY_UNKNOWN',
+                    'PENDING_DELIVERY',
+                    { cause: error },
                   );
-                },
-              };
+                throw error;
+              }
+              await request.assertStopCurrent(checking);
+              let joined: Promise<void> | undefined;
+              const dispatch = (tx?: BusinessTransaction) =>
+                input.withDispatchAuthority(
+                  checking,
+                  async (locked) => {
+                    locked.throwIfAborted();
+                    // Native dispatch starts synchronously under PG authority.
+                    // The physical lease owns the command through join and detach.
+                    joined = stop(physical);
+                    void joined.catch(() => {});
+                  },
+                  tx,
+                );
+              try {
+                if (request.withLeaseTransaction)
+                  await request.withLeaseTransaction(dispatch);
+                else await dispatch();
+              } finally {
+                await joined;
+              }
             },
-          );
+          };
         },
-      ),
-    ),
+      );
+    }),
   );
 }
