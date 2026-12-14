@@ -15,6 +15,24 @@
   padding-block-end: var(--ar-space-6);
 }
 
+.dialogBody.fixedListBody,
+.fixedListOutlet {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-block-size: 0;
+}
+
+@media (max-height: 520px) {
+  .dialogHeader.fixedListHeader {
+    padding-block: var(--ar-space-2);
+  }
+
+  .dialogBody.fixedListBody {
+    padding-block-end: var(--ar-space-3);
+  }
+}
+
 .archiveAction {
   color: var(--ar-danger);
 }

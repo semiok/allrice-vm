@@ -7,6 +7,41 @@
   font: var(--ar-font-body);
   overflow-wrap: anywhere;
 }
+.page.fixedList {
+  flex: 1;
+  min-block-size: 0;
+}
+.fixedList > * {
+  flex: none;
+}
+.fixedList > .list {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--ar-space-4);
+  min-block-size: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+.list > * {
+  flex: none;
+}
+@media (max-height: 520px) {
+  .page.fixedList,
+  .fixedList > .list {
+    gap: var(--ar-space-2);
+  }
+
+  /* Leave room for a row when the fixed controls fill the dialog body. */
+  .fixedList > .list {
+    min-block-size: calc(2 * var(--ar-space-10));
+    overscroll-behavior-y: auto;
+  }
+
+  .fixedList .footer {
+    padding-block-start: var(--ar-space-2);
+  }
+}
 .page p,
 .page h3 {
   margin: 0;

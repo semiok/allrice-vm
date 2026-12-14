@@ -41,6 +41,7 @@ import {
 import css from './employee-profile-details.module.css';
 
 interface DetailsSubview {
+  layout?: 'fixed-list';
   backIconLabel?: string;
   title: string;
   onBack: () => void;
@@ -76,6 +77,7 @@ export function saveEmployeeDetailsOpener(opener?: HTMLElement) {
 }
 
 export function EmployeeDetailsSubview({
+  layout,
   backIconLabel,
   title,
   onBack,
@@ -87,9 +89,9 @@ export function EmployeeDetailsSubview({
   const setSubview = host?.setSubview;
   useLayoutEffect(() => {
     if (!setSubview) return;
-    setSubview({ backIconLabel, title, onBack, opener, onDismiss });
+    setSubview({ layout, backIconLabel, title, onBack, opener, onDismiss });
     return () => setSubview();
-  }, [setSubview, backIconLabel, title, onBack, opener, onDismiss]);
+  }, [setSubview, layout, backIconLabel, title, onBack, opener, onDismiss]);
   return host?.outlet ? createPortal(children, host.outlet) : null;
 }
 
@@ -124,6 +126,7 @@ export function EmployeeDetailsModal({
   const subviewHost = useMemo(() => ({ outlet, setSubview }), [outlet]);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
   const editing = !!onBack;
+  const fixedList = subview?.layout === 'fixed-list';
   const dismissLayer = subview?.onDismiss ?? subview?.onBack ?? onClose;
   const setLayer = useEmployeeDialogLayer(() => {
     if (!closeDisabled) dismissLayer();
@@ -171,6 +174,7 @@ export function EmployeeDetailsModal({
           ref={setPopup}
           container={portal}
           size={size}
+          layout={subview?.layout}
           initialFocus={() =>
             (focusEditor
               ? popup.current?.querySelector<HTMLElement>(
@@ -179,7 +183,13 @@ export function EmployeeDetailsModal({
               : dismiss.current) ?? true
           }
         >
-          <DialogHeader className={css.dialogHeader}>
+          <DialogHeader
+            className={
+              fixedList
+                ? `${css.dialogHeader} ${css.fixedListHeader}`
+                : css.dialogHeader
+            }
+          >
             {subview && !subview.backIconLabel ? (
               <Button
                 ref={subviewBack}
@@ -218,7 +228,13 @@ export function EmployeeDetailsModal({
           {form ? (
             children
           ) : (
-            <DialogBody className={css.dialogBody}>
+            <DialogBody
+              className={
+                fixedList
+                  ? `${css.dialogBody} ${css.fixedListBody}`
+                  : css.dialogBody
+              }
+            >
               <SubviewContext.Provider value={subviewHost}>
                 <div
                   hidden={!!subview}
@@ -226,7 +242,11 @@ export function EmployeeDetailsModal({
                 >
                   {children}
                 </div>
-                <div ref={setOutlet} hidden={!subview} />
+                <div
+                  ref={setOutlet}
+                  hidden={!subview}
+                  className={fixedList ? css.fixedListOutlet : undefined}
+                />
               </SubviewContext.Provider>
             </DialogBody>
           )}

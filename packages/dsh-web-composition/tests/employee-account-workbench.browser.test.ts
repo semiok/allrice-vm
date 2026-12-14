@@ -1813,12 +1813,38 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         expect(await skillsToggle.getAttribute('aria-expanded')).toBe('false');
         await skillsToggle.click();
         expect(await skillsToggle.getAttribute('aria-expanded')).toBe('true');
+        await typeTabs.getByRole('tab', { name: '应用插件 3' }).click();
+        const pluginFilters = shelf.getByRole('tablist', {
+          name: '应用插件筛选',
+        });
+        expect(await pluginFilters.getByRole('tab').allTextContents()).toEqual([
+          '已安装 1',
+          '全部插件 3',
+          '工作台面板 1',
+          '对话能力 2',
+        ]);
+        expect(
+          await pluginFilters
+            .getByRole('tab', { name: '全部插件 3', exact: true })
+            .getAttribute('aria-selected'),
+        ).toBe('true');
+        expect(
+          await pluginFilters.locator('[data-starts-group]').allTextContents(),
+        ).toEqual(['全部插件 3']);
+        expect(
+          await pluginFilters
+            .locator('[data-starts-group]')
+            .evaluate(
+              (node) => getComputedStyle(node, '::after').borderBlockStartWidth,
+            ),
+        ).toBe('1px');
+        await capture('plugin-filters', shelf);
         await typeTabs.getByRole('tab', { name: '通用技能 10' }).click();
         const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
         expect(await filters.getByRole('tab').allTextContents()).toEqual([
-          '全部 10',
           '已安装 7',
           '我的添加 3',
+          '全部 10',
           '文档办公 3',
           '研究与证据 1',
           '技能与工作法 1',
@@ -1827,6 +1853,22 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           '市场营销 1',
           '其他技能 1',
         ]);
+        expect(
+          await filters
+            .getByRole('tab', { name: '全部 10', exact: true })
+            .getAttribute('aria-selected'),
+        ).toBe('true');
+        expect(
+          await filters.locator('[data-starts-group]').allTextContents(),
+        ).toEqual(['全部 10']);
+        expect(
+          await filters
+            .locator('[data-starts-group]')
+            .evaluate(
+              (node) => getComputedStyle(node, '::after').borderBlockStartWidth,
+            ),
+        ).toBe('1px');
+        await capture('skill-filters', shelf);
         await filters
           .getByRole('tab', { name: '文档办公 3', exact: true })
           .click();

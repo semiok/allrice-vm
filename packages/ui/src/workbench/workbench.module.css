@@ -483,6 +483,10 @@
   --ar-workbench-dialog-size: 640px;
 }
 
+.dialog[data-layout='fixed-list'] {
+  block-size: min(680px, 85dvh);
+}
+
 .dialog:is([data-starting-style], [data-ending-style]) {
   opacity: 0;
 }

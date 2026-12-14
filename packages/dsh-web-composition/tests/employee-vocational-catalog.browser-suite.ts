@@ -1554,15 +1554,23 @@ export function registerVocationalCatalogTests() {
               .getAttribute('aria-selected'),
           ).toBe('true');
           await select(/^通用技能 /);
-          await filters.getByRole('tab', { name: /^全部 / }).press('ArrowDown');
+          const allFilter = filters.getByRole('tab', { name: /^全部 / });
           const installedFilter = filters.getByRole('tab', {
             name: /^已安装 /,
           });
+          const mineFilter = filters.getByRole('tab', { name: /^我的添加 / });
+          expect(await allFilter.getAttribute('aria-selected')).toBe('true');
+          await allFilter.press('ArrowUp');
+          expect(await mineFilter.getAttribute('aria-selected')).toBe('true');
+          await mineFilter.press('Home');
           expect(await installedFilter.getAttribute('aria-selected')).toBe(
             'true',
           );
           expect(await card('前端设计').count()).toBe(0);
-          await installedFilter.press('Home');
+          await installedFilter.press('ArrowDown');
+          expect(await mineFilter.getAttribute('aria-selected')).toBe('true');
+          await mineFilter.press('ArrowDown');
+          expect(await allFilter.getAttribute('aria-selected')).toBe('true');
           await card('前端设计').waitFor();
           const catalogGridRects = await shelf
             .getByRole('region', { name: '研究与证据', exact: true })

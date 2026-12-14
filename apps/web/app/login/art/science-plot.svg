@@ -1,0 +1,8 @@
+<svg viewBox="0 0 340 135" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, sans-serif">
+ <g font-size="10" fill="#37455d"><text x="18" y="21">阻抗谱拟合</text><text x="190" y="21">温度依赖关系</text></g>
+ <path d="M19 36V114H155M190 36V114H325" stroke="#a3adbc" fill="none"/>
+ <path d="M27 106C28 28 125 28 126 106L148 42M200 42L315 105" stroke="#6087af" stroke-width="1.8" fill="none"/>
+ <g fill="#fff" stroke="#305779" stroke-width="1.5">
+ <circle cx="29" cy="91" r="3"/><circle cx="47" cy="58" r="3"/><circle cx="77" cy="47" r="3"/><circle cx="106" cy="57" r="3"/><circle cx="123" cy="88" r="3"/><circle cx="139" cy="67" r="3"/>
+ <circle cx="201" cy="43" r="3"/><circle cx="222" cy="54" r="3"/><circle cx="246" cy="66" r="3"/><circle cx="268" cy="79" r="3"/><circle cx="293" cy="93" r="3" stroke="#30836f"/><circle cx="314" cy="106" r="3" stroke="#30836f"/>
+ </g></svg>

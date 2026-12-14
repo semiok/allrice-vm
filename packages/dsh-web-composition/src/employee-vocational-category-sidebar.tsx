@@ -30,12 +30,14 @@ export function VocationalCategorySidebar({
   label,
   categories,
   active,
+  fallback,
   onSelect,
   children,
 }: {
   label: string;
   categories: readonly VocationalCategory[];
   active: string;
+  fallback?: string;
   onSelect(id: string): void;
   children(active: string): ReactNode;
 }) {
@@ -45,9 +47,10 @@ export function VocationalCategorySidebar({
     () => narrowLayout().matches,
     () => false,
   );
-  const value = categories.some(({ id }) => id === active)
-    ? active
-    : categories[0]?.id;
+  const value =
+    categories.find(({ id }) => id === active)?.id ??
+    categories.find(({ id }) => id === fallback)?.id ??
+    categories[0]?.id;
   if (!value) return null;
   function selectCategory(next: string) {
     onSelect(next);
@@ -126,6 +129,25 @@ export function groupVocationalEntries<T>(
     else groups.set(title, [item]);
   }
   return Array.from(groups, ([title, entries]) => ({ title, entries }));
+}
+
+export function vocationalDirectoryFacets<T>(
+  entries: readonly T[],
+  allLabel: string,
+  isInstalled: (item: T) => boolean,
+  category: (item: T) => string,
+  mine?: readonly T[],
+) {
+  return [
+    { id: 'installed', label: '已安装', entries: entries.filter(isInstalled) },
+    ...(mine ? [{ id: 'mine', label: '我的添加', entries: mine }] : []),
+    { id: 'all', label: allLabel, entries, startsGroup: true },
+    ...groupVocationalEntries(entries, category).map(({ title, entries }) => ({
+      id: `category:${title}`,
+      label: title,
+      entries,
+    })),
+  ];
 }
 
 export function VocationalCatalogGroups<T>({
