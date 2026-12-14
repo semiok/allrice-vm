@@ -336,8 +336,10 @@ export class DEntryAccountBrowserRevoked extends DataAccessError {
 }
 
 export class DEntryAccountPublicationSourceDenied extends DataAccessError {
-  constructor() {
-    super('authorization_denied');
+  constructor(
+    code: 'authorization_denied' | 'not_found' = 'authorization_denied',
+  ) {
+    super(code);
   }
 }
 
@@ -1190,7 +1192,8 @@ export async function publishDEntryAccountOutput(
           where id=${citation.receiptId} and deliverable_version_id=${citation.versionId}
             and organization_id=${organizationId} and workspace_id=${workspaceId}
             and owner_id=${personId} for share`;
-        if (!receipt) throw new DEntryAccountPublicationSourceDenied();
+        if (!receipt)
+          throw new DEntryAccountPublicationSourceDenied('not_found');
         const [source] = await tx`
           select v.id from allrice_deliverable_versions v
           join allrice_chat_sessions c on c.id=v.session_id and c.organization_id=v.organization_id
@@ -1205,7 +1208,8 @@ export async function publishDEntryAccountOutput(
             and o.checksum=${receipt.candidate_digest} and o.state='ready' and o.deleted_at is null
             and (o.retention_until is null or o.retention_until>clock_timestamp())
           for share of c,o,v`;
-        if (!source) throw new DEntryAccountPublicationSourceDenied();
+        if (!source)
+          throw new DEntryAccountPublicationSourceDenied('not_found');
       }
       const checkFreeze =
         delegation === 'status' ||

@@ -1509,6 +1509,7 @@ integration(
         releasePublication.resolve();
         const refused = await pending;
         expect(refused.status).toBe(403);
+        expect(refused.headers.get('x-allrice-panel-access-loss')).toBe('item');
         expect(publicationFailure).toBeInstanceOf(
           DEntryAccountPublicationSourceDenied,
         );
@@ -2133,10 +2134,20 @@ integration(
         const page = await context.newPage();
         const pageErrors: string[] = [];
         const unexpectedConsoleErrors: string[] = [];
+        const recheckPath = `/api/v1/d-entry/employees/${empEnabled.id}/science/bundles/${figSeries}/recheck`;
+        let recheckUnavailableCount = 0;
         let forbiddenApiCount = 0;
         const apiTrace: string[] = [];
         page.on('pageerror', (err) => pageErrors.push(err.message));
         page.on('console', (msg) => {
+          if (
+            msg.type() === 'error' &&
+            msg.location().url === origin + recheckPath &&
+            msg.text().includes('status of 503')
+          ) {
+            recheckUnavailableCount += 1;
+            return;
+          }
           if (msg.type() === 'error' && !msg.text().includes('status of 403')) {
             unexpectedConsoleErrors.push(`console: ${msg.text()}`);
           }
@@ -2296,36 +2307,42 @@ integration(
         await page.getByText('已解决').first().waitFor({ state: 'visible' });
 
         await page.getByRole('button', { name: 'v2', exact: true }).click();
+        await page.getByRole('button', { name: '坐标表单' }).click();
+        const annotationDraft = page.getByRole('textbox', {
+          name: '修订意见内容',
+        });
+        await annotationDraft.fill('DOI 复验期间保留的批注草稿');
         const rechecks: string[][] = [];
-        await page.route(
-          `**/science/bundles/${figSeries}/recheck`,
-          async (route) => {
-            const { versionId, receiptId, entries } = route
-              .request()
-              .postDataJSON() as {
-              versionId: string;
-              receiptId: string;
-              entries: ScienceCitationRecheckEntry[];
-            };
-            rechecks.push(entries.map(({ doi }) => doi));
-            await route.fulfill({
-              json: {
-                organizationId: memberUser.organizationId,
-                viewerId: memberUser.user.id,
-                workspaceId: memberUser.workspaceId,
-                employeeInstanceId: empEnabled.id,
-                seriesId: figSeries,
-                versionId,
-                receiptId,
-                items: entries.map((entry) => ({
-                  ...entry,
-                  verdict:
-                    rechecks.length === 1 ? 'warn_unverified' : 'verified',
-                })),
-              },
+        await page.route(`**${recheckPath}`, async (route) => {
+          const { versionId, receiptId, entries } = route
+            .request()
+            .postDataJSON() as {
+            versionId: string;
+            receiptId: string;
+            entries: ScienceCitationRecheckEntry[];
+          };
+          rechecks.push(entries.map(({ doi }) => doi));
+          if (rechecks.length === 1)
+            return route.fulfill({
+              status: 503,
+              headers: { 'retry-after': '1' },
             });
-          },
-        );
+          await route.fulfill({
+            json: {
+              organizationId: memberUser.organizationId,
+              viewerId: memberUser.user.id,
+              workspaceId: memberUser.workspaceId,
+              employeeInstanceId: empEnabled.id,
+              seriesId: figSeries,
+              versionId,
+              receiptId,
+              items: entries.map((entry) => ({
+                ...entry,
+                verdict: rechecks.length === 2 ? 'warn_unverified' : 'verified',
+              })),
+            },
+          });
+        });
         const badge = page.getByRole('button', {
           name: '引用已核验 1/2，查看明细',
         });
@@ -2351,15 +2368,25 @@ integration(
           .getByText('Crossref 请求频率受限', { exact: false })
           .filter({ visible: true })
           .waitFor();
+        const recheckSingle = page.getByRole('button', {
+          name: '重新核验 10.48550/arXiv.2601.00123',
+          exact: true,
+        });
+        await recheckSingle.click();
         await page
-          .getByRole('button', {
-            name: '重新核验 10.48550/arXiv.2601.00123',
-            exact: true,
-          })
-          .click();
+          .getByRole('alert')
+          .filter({ hasText: '暂时无法重新核验，请重试。' })
+          .waitFor();
+        expect(await annotationDraft.inputValue()).toBe(
+          'DOI 复验期间保留的批注草稿',
+        );
+        await recheckSingle.click();
         await expect
           .poll(() => rechecks)
-          .toEqual([['10.48550/arXiv.2601.00123']]);
+          .toEqual([
+            ['10.48550/arXiv.2601.00123'],
+            ['10.48550/arXiv.2601.00123'],
+          ]);
         await page.getByRole('button', { name: '批量重新核验' }).click();
         await page
           .getByRole('button', { name: '引用已核验 2/2，查看明细' })
@@ -2374,6 +2401,7 @@ integration(
         expect(rechecks).toEqual([
           ['10.48550/arXiv.2601.00123'],
           ['10.48550/arXiv.2601.00123'],
+          ['10.48550/arXiv.2601.00123'],
         ]);
         expect(
           await page.getByRole('textbox', { name: /人工核验/ }).count(),
@@ -2382,6 +2410,8 @@ integration(
           expect(await page.getByText(title, { exact: true }).count()).toBe(0);
         await page.keyboard.press('Escape');
         await warningLink.first().waitFor({ state: 'hidden' });
+        await annotationDraft.press('Escape');
+        await annotationDraft.waitFor({ state: 'hidden' });
 
         // 4) Switch to Computation bundle (non-converged warning + pw.in collapsible script)
         await page
@@ -2456,6 +2486,7 @@ integration(
         expect(forbiddenApiCount).toBeLessThanOrEqual(2);
 
         expect(pageErrors).toEqual([]);
+        expect(recheckUnavailableCount).toBe(1);
         expect(unexpectedConsoleErrors).toEqual([]);
         await context.close();
       },

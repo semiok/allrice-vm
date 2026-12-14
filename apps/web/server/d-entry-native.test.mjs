@@ -143,6 +143,79 @@ it.each([
   },
 );
 
+it.each([
+  [
+    'lock contention',
+    Object.assign(new Error('busy'), { code: '55P03' }),
+    503,
+    null,
+  ],
+  ['database unavailable', new Error('database unavailable'), 503, null],
+  [
+    'login expiry',
+    new DataAccessError('authentication_required'),
+    401,
+    'login',
+  ],
+  ['workspace withdrawal', new DEntryAccountBrowserRevoked(), 403, 'workspace'],
+  [
+    'employee withdrawal',
+    new DEntryAccountPublicationSourceDenied(),
+    403,
+    'employee',
+  ],
+  [
+    'source loss',
+    new DEntryAccountPublicationSourceDenied('not_found'),
+    403,
+    'item',
+  ],
+])(
+  'classifies %s at the DOI HTTP handoff',
+  async (_reason, failure, status, accessLoss) => {
+    const f = await fixture();
+    const { organizationId, workspaceId, personId, employeeInstanceId } =
+      f.worker.identity;
+    f.server.on('request', (request, response) => {
+      void handleDEntryBrowserHttp(
+        request,
+        response,
+        () => {
+          bindDEntryAccountHttpPublication({
+            organizationId,
+            workspaceId,
+            personId,
+            loginSessionId: randomUUID(),
+            sources: [],
+            scienceCitation: {
+              employeeInstanceId,
+              versionId: randomUUID(),
+              receiptId: randomUUID(),
+            },
+          });
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{"verdict":"verified"}');
+        },
+        async () => {
+          throw failure;
+        },
+      );
+    });
+    const reply = await globalThis.fetch(
+      f.origin +
+        `/api/v1/d-entry/employees/${employeeInstanceId}/science/bundles/${randomUUID()}/recheck`,
+      {
+        method: 'POST',
+        headers: { cookie: 'allrice_session=original_browser_session_token' },
+      },
+    );
+    expect(reply.status).toBe(status);
+    expect(reply.headers.get('x-allrice-panel-access-loss')).toBe(accessLoss);
+    expect(reply.headers.get('retry-after')).toBe(status === 503 ? '1' : null);
+    expect(await reply.text()).toBe('');
+  },
+);
+
 it('uses the Guest-measured work once and retires only the expired or denied follow stream', async () => {
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });

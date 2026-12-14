@@ -889,7 +889,12 @@ export async function controlAccountWorkbench(
     if (
       operation === 'renew' &&
       error instanceof IdentityError &&
-      error.code === 'authorization_denied'
+      (error.code === 'authorization_denied' ||
+        (error.code === 'tenant_context_invalid' &&
+          UuidSchema.safeParse(request.headers.get('x-allrice-organization-id'))
+            .success &&
+          UuidSchema.safeParse(request.headers.get('x-allrice-workspace-id'))
+            .success))
     )
       return reply(new Response(null, { status: 410 }));
     if (

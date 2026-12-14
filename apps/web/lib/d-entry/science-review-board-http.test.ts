@@ -436,6 +436,9 @@ describe('science-review-board-http handlers', () => {
         expect(await response.json()).toMatchObject({ receiptId });
       } else {
         expect(proof).toBeUndefined();
+        expect(response.headers.get('x-allrice-panel-access-loss')).toBe(
+          'item',
+        );
         expect(await response.text()).not.toContain(doi);
       }
     } finally {

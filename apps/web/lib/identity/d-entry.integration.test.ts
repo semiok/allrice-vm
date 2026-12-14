@@ -68,6 +68,7 @@ import { enqueueNativeSubagentControl } from '../../../../packages/database/src/
 import { updateQueuedMessage } from '../../../../packages/database/src/conversation/queued-messages.ts';
 import { GET } from '../../app/api/v1/d-entry/identity/route';
 import { POST } from '../../app/api/v1/d-entry/admission/route';
+import { POST as controlAccount } from '../../app/api/v1/d-entry/account/[operation]/route';
 import { POST as createNativeRoot } from '../../app/api/v1/d-entry/native-root/route';
 import { PATCH } from '../../app/api/v1/sessions/[id]/route';
 import { POST as createBusinessThread } from '../../app/api/v1/sessions/route';
@@ -4114,6 +4115,43 @@ suite(
         }
         await clearPublished();
         vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', '');
+      }
+    });
+
+    it('reports loss of the selected workspace during renewal while the login is still valid', async () => {
+      const f = await setup('4.0');
+      const renew = (workspaceId: string) =>
+        controlAccount(
+          new Request('https://allrice.test/api/v1/d-entry/account/renew', {
+            method: 'POST',
+            headers: {
+              origin: 'https://allrice.test',
+              'content-type': 'application/json',
+              'x-allrice-organization-id': f.org,
+              'x-allrice-workspace-id': workspaceId,
+              'x-allrice-expected-session-id': f.login.id,
+              'x-allrice-expected-viewer-id': f.user,
+            },
+            body: JSON.stringify({
+              selection: f.selection,
+              vmId: randomUUID(),
+              manifestSha256: 'a'.repeat(64),
+            }),
+          }),
+          { params: Promise.resolve({ operation: 'renew' }) },
+        );
+      expect((await renew('invalid-workspace')).status).toBe(403);
+
+      await fixture.db`update allrice_memberships set active=false where id=${f.membership}`;
+      try {
+        const [login] = await fixture.db`select id from allrice_sessions
+          where id=${f.login.id} and revoked_at is null and expires_at>clock_timestamp()`;
+        expect(login?.id).toBe(f.login.id);
+        const revoked = await renew(f.workspace);
+        expect(revoked.status).toBe(410);
+        expect(await revoked.text()).toBe('');
+      } finally {
+        await fixture.db`update allrice_memberships set active=true where id=${f.membership}`;
       }
     });
 

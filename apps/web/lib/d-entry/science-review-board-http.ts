@@ -779,6 +779,17 @@ export function createScienceReviewBoardHandlers(
         });
       } catch (error) {
         if (
+          (error instanceof DEntryWorkerProblem && error.status === 404) ||
+          (error instanceof ScienceReviewBoardError &&
+            error.code === 'bundle_not_found')
+        ) {
+          const response = mapScienceReviewBoardError(
+            new ScienceReviewBoardError('bundle_not_found'),
+          );
+          response.headers.set('x-allrice-panel-access-loss', 'item');
+          return response;
+        }
+        if (
           error instanceof DEntryWorkerTransportUnavailable ||
           (error instanceof DEntryWorkerProblem && error.status >= 500)
         )
@@ -798,10 +809,6 @@ export function createScienceReviewBoardHandlers(
           if (error.status === 403)
             return mapScienceReviewBoardError(
               new DataAccessError('authorization_denied'),
-            );
-          if (error.status === 404)
-            return mapScienceReviewBoardError(
-              new ScienceReviewBoardError('bundle_not_found'),
             );
         }
         return mapScienceReviewBoardError(error);

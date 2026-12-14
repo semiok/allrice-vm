@@ -163,22 +163,35 @@ export function handleDEntryBrowserHttp(
           accountAttachmentRequestIdHeader,
           attachmentRequestId,
         );
-      let status = accountRenewal ? 503 : 403;
+      let status = accountRenewal || citationRecheck ? 503 : 403;
+      let panelAccessLoss;
       if (scope && token) {
-        if (error instanceof DEntryAccountBrowserRevoked)
-          status =
-            accountRenewal ||
-            (!statusRead &&
-              !openingAccount &&
-              (scope.owner || scope.navigation || scope.renewedAccountId))
-              ? 410
-              : 403;
-        else if (
+        if (error instanceof DEntryAccountBrowserRevoked) {
+          if (citationRecheck) {
+            status = 403;
+            panelAccessLoss = 'workspace';
+          } else {
+            status =
+              accountRenewal ||
+              (!statusRead &&
+                !openingAccount &&
+                (scope.owner || scope.navigation || scope.renewedAccountId))
+                ? 410
+                : 403;
+          }
+        } else if (
           error instanceof DataAccessError &&
           error.code === 'authentication_required'
-        )
+        ) {
           status = 401;
-        else if (statusRead) {
+          if (citationRecheck) panelAccessLoss = 'login';
+        } else if (
+          citationRecheck &&
+          error instanceof DEntryAccountPublicationSourceDenied
+        ) {
+          status = 403;
+          panelAccessLoss = error.code === 'not_found' ? 'item' : 'employee';
+        } else if (statusRead) {
           const denied =
             error instanceof DataAccessError &&
             !(error instanceof DEntryA2WriteFrozenError) &&
@@ -190,7 +203,13 @@ export function handleDEntryBrowserHttp(
       }
       writeNative(() => {
         response.statusMessage = undefined;
-        nativeHead(status, { 'cache-control': 'private, no-store' });
+        nativeHead(status, {
+          'cache-control': 'private, no-store',
+          ...(panelAccessLoss && {
+            'x-allrice-panel-access-loss': panelAccessLoss,
+          }),
+          ...(citationRecheck && status === 503 && { 'retry-after': '1' }),
+        });
         nativeEnd();
       });
     }

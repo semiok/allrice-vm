@@ -1,5 +1,6 @@
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { brandMediaRelease } from '@allrice/contracts';
+import { IdentityError } from '@allrice/database';
 import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
 import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
 import {
@@ -1492,20 +1493,45 @@ it.each([
   },
 );
 
-it('withdraws the retained document when renewal confirms denied authority', async () => {
-  const f = fixture();
-  const original = fetch;
-  const reads = f.workbench.queryReadAuthority!();
-  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
-    path.endsWith('/renew')
-      ? Promise.resolve(new Response(null, { status: 410 }))
-      : original(path, init),
-  );
-  f.socket().close(1012);
-  await vi.waitFor(() => expect(f.workbench.signal.reason).toBe('denied'));
-  expect(reads.aborted).toBe(true);
-  expect(f.workbench.getDirectory()).toBeNull();
-});
+it.each(['authorization_denied', 'tenant_context_invalid'] as const)(
+  'withdraws the retained document when the renewal endpoint sees %s',
+  async (code) => {
+    const [identity, { controlAccountWorkbench }] = await Promise.all([
+      import('../identity/session'),
+      import('./account-workbench-http'),
+    ]);
+    const principal = vi
+      .spyOn(identity, 'requireRequestContext')
+      .mockRejectedValue(new IdentityError(code));
+    try {
+      const f = fixture();
+      const original = fetch;
+      const reads = f.workbench.queryReadAuthority!();
+      const renew = vi.fn(async (path: string, init: RequestInit) => {
+        const headers = new Headers(init.headers);
+        headers.set('origin', 'https://example.test');
+        return controlAccountWorkbench(
+          new Request('https://example.test' + path, {
+            ...init,
+            headers,
+          }),
+          'renew',
+        );
+      });
+      vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+        path.endsWith('/renew') ? renew(path, init) : original(path, init),
+      );
+      f.socket().close(1012);
+      await vi.waitFor(() => expect(f.workbench.signal.reason).toBe('denied'));
+      expect((await renew.mock.results[0]?.value)?.status).toBe(410);
+      expect(principal).toHaveBeenCalledOnce();
+      expect(reads.aborted).toBe(true);
+      expect(f.workbench.getDirectory()).toBeNull();
+    } finally {
+      principal.mockRestore();
+    }
+  },
+);
 
 it.each([403, 503])(
   'keeps reading after an unconfirmed renewal failure %i',
