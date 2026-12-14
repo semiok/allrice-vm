@@ -34,10 +34,12 @@ window.__ModuleLoader__.load({
           workspaceId: 'fixture-workspace',
           viewerId: 'fixture-person',
           employees,
+          sessions: [],
           employeeProfiles: [],
           sessionModels: [],
         };
         let snapshot = null;
+        let activeNativeSession;
         product.bindEmployeeSidebar(ctx, {
           getSnapshot: () => snapshot,
           createEmployee() {},
@@ -74,6 +76,10 @@ window.__ModuleLoader__.load({
           selectFixtureEmployee(id, accentColor) {
             snapshot = {
               settingsOpen: false,
+              activeNativeEmployee: {
+                sessionId: activeNativeSession,
+                employeeInstanceId: id,
+              },
               tree: {
                 activeId: `fixture-${id}`,
                 sessions: threads.map((thread) => ({
@@ -108,7 +114,10 @@ window.__ModuleLoader__.load({
             };
             listeners.forEach((listener) => listener());
           },
-          openSession: (id) => ctx.uiWorkspace.openSession(id),
+          openSession(id) {
+            activeNativeSession = id;
+            ctx.uiWorkspace.openSession(id);
+          },
           setTheme: (mode) => ctx.theme.setTheme(mode),
           setHeaderOrderProbe(visible) {
             removeHeaderOrderProbe?.();

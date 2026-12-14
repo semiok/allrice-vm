@@ -79,6 +79,7 @@ export interface EmployeeSidebarSnapshot {
       ): void | Promise<boolean>;
     };
   nativeSessionIds?: ReadonlyMap<string, SidebarNativeSessionId>;
+  activeNativeEmployee?: { sessionId: string; employeeInstanceId: string };
   archive?: NonNullable<Frame['archive']>;
   employeeArchiveOpen?: boolean;
   settingsOpen: boolean;

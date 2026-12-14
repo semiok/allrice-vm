@@ -10,7 +10,6 @@ import {
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
-  IconUserOutlineRegular,
   IconUsersOutlineRegular,
   StateDot,
   Tag,
@@ -32,6 +31,7 @@ import { DelegationTaskActions } from './employee-delegation-card';
 import { DelegationTeamPopover } from './employee-delegation-popover';
 import { sessionHistoryDenied } from './employee-sidebar-history';
 import { durationText } from '../../../apps/web/lib/chatflow/cloud-operation-presenter';
+import { EmployeeAvatar } from '../../../apps/web/app/chatflow/employee-avatar';
 import css from './employee-delegation-team.module.css';
 
 const header = 'conversation.session.header.actions';
@@ -129,11 +129,12 @@ function MemberCard({
         onClick={onOpen}
       >
         <span className={css.memberDot}>
-          {dot ? (
-            <StateDot state={dot} />
-          ) : (
-            <IconUserOutlineRegular size={14} className={css.inactiveIcon} />
-          )}
+          <EmployeeAvatar
+            name={member.employeeName}
+            accentColor={accent ?? member.accentColor}
+            working={dot === 'ongoing'}
+            size={18}
+          />
         </span>
         <span className={css.memberText}>
           <span className={css.memberName}>
@@ -192,6 +193,12 @@ export function DelegationTeamTaskCard({
   return (
     <article className={css.task}>
       <div className={css.taskTitle}>
+        <EmployeeAvatar
+          name={task.employeeName}
+          accentColor={task.accentColor}
+          working={dot === 'ongoing'}
+          size={24}
+        />
         <strong>{task.employeeName}</strong>
         <span className={css.taskState}>
           <StateDot state={dot} /> {task.state === 'running' ? '进行中' : label}

@@ -2,7 +2,7 @@
 
 import type { EmployeeDetailsProfile } from '@allrice/contracts';
 import type { ReactNode } from 'react';
-import type { EmployeeAccentColor } from '@allrice/contracts';
+import { EmployeeAvatar } from './employee-avatar';
 import { employeeAccent, employeeAccentStyle } from './employee-navigation';
 import css from './employee-persona-card.module.css';
 
@@ -11,30 +11,6 @@ const expressionStyleLabels = {
   structured: '结构清晰，分步说明',
   exploratory: '比较方案与取舍',
 } as const;
-
-/** Render the authorized profile projection without deriving edit permission
- * from its saved values. The caller supplies an action only when allowed. */
-export function EmployeeAvatar({
-  name,
-  accentColor,
-  className,
-  mark,
-}: {
-  name: string;
-  accentColor?: EmployeeAccentColor;
-  className?: string;
-  mark?: string;
-}) {
-  return (
-    <span
-      className={className ? `${css.avatar} ${className}` : css.avatar}
-      style={employeeAccentStyle(name, accentColor)}
-      aria-hidden="true"
-    >
-      {mark ?? (Array.from(name)[0] || '员')}
-    </span>
-  );
-}
 
 export function EmployeePersonaCard({
   profile,

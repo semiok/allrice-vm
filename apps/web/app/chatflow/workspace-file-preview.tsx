@@ -56,8 +56,8 @@ import type { WorkbenchFileReferenceProps } from './use-workbench-file-reference
 import { useWorkbenchFileReference } from './use-workbench-file-reference';
 import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import detail from './workbench-files-panel.module.css';
-import { EmployeeAvatar } from './employee-persona-card';
 import { formatWorkbenchFileSize } from '../../lib/chatflow/file-size';
+import { EmployeeAvatar } from './employee-avatar';
 import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
 import { WorkbenchIcon } from './workbench-modules';
 import { useReferencePublicationOptions } from './use-reference-publication-options';
@@ -765,9 +765,9 @@ export function WorkspaceFilePreview(props: {
           {props.deliverable.origin === 'business-deliverable' && author ? (
             <span className={detail.deliveryAuthor}>
               <EmployeeAvatar
-                className={detail.employeeAvatar}
                 name={author.employeeName}
                 accentColor={props.employeeColors?.[author.employeeInstanceId]}
+                size={18}
               />
               {author.employeeName}
             </span>

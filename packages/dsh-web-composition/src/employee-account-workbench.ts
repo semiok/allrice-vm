@@ -652,9 +652,8 @@ export function bindEmployeeAccountWorkbench(
           ? undefined
           : request?.creating;
         const current = getSelected()?.root;
-        const activeId = creating
-          ? ''
-          : expired?.threadId || current?.target.threadId || '';
+        const target = current?.target;
+        const activeId = creating ? '' : expired?.threadId || target?.threadId || '';
         sidebarSnapshot =
           active.aborted ||
           !workspace ||
@@ -665,6 +664,13 @@ export function bindEmployeeAccountWorkbench(
                 settingsOpen: false,
                 error,
                 nativeSessionIds,
+                activeNativeEmployee:
+                  target && target.threadId === activeId
+                    ? {
+                        sessionId: target.nativeSessionId,
+                        employeeInstanceId: target.employeeInstanceId,
+                      }
+                    : undefined,
                 tree: {
                   workspace,
                   sessions,

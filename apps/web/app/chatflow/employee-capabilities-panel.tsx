@@ -13,6 +13,7 @@ import {
   useEmployeeSkillsHostView,
   type EmployeeSkillsHostProps,
 } from './employee-skills-host';
+import { EmployeeAvatar } from './employee-avatar';
 import css from './employee-capabilities-panel.module.css';
 import { useCapabilityEscape } from './use-capability-escape';
 
@@ -108,9 +109,7 @@ function EmployeeCapabilitiesBody({
       data-employee-capabilities
     >
       <header className={css.identity}>
-        <div className={css.avatar} aria-hidden="true">
-          {employeeName.slice(0, 1)}
-        </div>
+        <EmployeeAvatar name={employeeName} size={28} />
         <div>
           <h2>{employeeName} · 能力</h2>
           <p>{workflow ? '工作场景和技能' : '插件、工作场景和技能'}</p>
