@@ -745,17 +745,21 @@ it('keeps a reverse grant proof off the short-read queue during its Team prefere
   const normalProof = vi
     .spyOn(database, 'withDatabaseShortRead')
     .mockImplementation((active, read) => read(transaction, active));
-  const reservedProof = vi.fn(
-    <T>(_signal: AbortSignal, read: (tx: BusinessTransaction) => Promise<T>) =>
-      read(transaction),
-  );
+  const reservedProof = vi.fn();
+  function withDedicatedRead<T>(
+    active: AbortSignal,
+    read: (tx: BusinessTransaction) => Promise<T>,
+  ) {
+    reservedProof(active, read);
+    return read(transaction);
+  }
   const assertExact = vi.fn(async () => {
     dedicated.push(PostgresPersonVmStore.usesDedicatedReads() === true);
     throw rejected;
   });
   const service = createAccountHostReverseService(
     new Map([[current.host.personId, current]]),
-    { assertExact, withDedicatedRead: reservedProof },
+    { assertExact, withDedicatedRead },
     vi.fn(),
   );
   const signal = new AbortController().signal;
