@@ -4445,10 +4445,7 @@ suite('short reads on real PostgreSQL', () => {
       ).resolves.toEqual({ ready: 1, mode: 'on' });
       expect(dials).toEqual(['localhost', url.hostname]);
       expect(opened).toHaveBeenCalledTimes(2);
-      expect(complete.mock.calls).toEqual([
-        [undefined, undefined],
-        ['confirmed', undefined],
-      ]);
+      expect(complete.mock.calls).toEqual([[undefined], ['confirmed']]);
       expect(pool.capacity().unconfirmed).toBe(0);
       expect(read).toHaveBeenCalledOnce();
     } finally {

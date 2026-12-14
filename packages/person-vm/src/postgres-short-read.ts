@@ -540,7 +540,8 @@ function openShortReadConnection(
     await socket?.closed;
   }
   function completeStartup(witness?: string, retired?: true) {
-    startupReceipt?.(witness, retired);
+    if (retired) startupReceipt?.(witness, retired);
+    else startupReceipt?.(witness);
     startupReceipt = undefined;
   }
 
