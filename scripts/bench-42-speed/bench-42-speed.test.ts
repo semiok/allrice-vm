@@ -984,12 +984,18 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
           runId,
         ),
       );
-      checkModule(
-        guestFollowFrameSource(
-          emitted('packages/d-entry-principal/lib/host.js'),
-          runId,
-        ),
-      );
+      const guestHost = emitted('packages/d-entry-principal/lib/host.js');
+      checkModule(guestFollowFrameSource(guestHost, runId));
+      for (const wait of [
+        'await Promise.all(previous);',
+        'await Promise.race(readers);',
+      ]) {
+        for (const replacement of ['', wait + wait]) {
+          expect(() =>
+            guestFollowFrameSource(guestHost.replace(wait, replacement), runId),
+          ).toThrow('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo-wait');
+        }
+      }
       checkModule(
         webPublicationSource(emitted('apps/web/server/d-entry-native.mjs')),
       );

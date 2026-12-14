@@ -5,7 +5,6 @@ import {
   type PersonalSkillCatalogVerification,
   getDatabase,
   readActiveOfficialToolSkills,
-  readEmployeeMaterialsSciencePackState,
   readOfficialSkillBody,
   requireDEntryNativeIdentity,
   skillBytesChecksum,
@@ -23,6 +22,7 @@ import { readMaterialsSciencePackSkills } from '../science/industry-pack-skills.
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import {
   readSkillDispatchFence,
+  readSkillDispatchSnapshot,
   SkillAuthorityError,
 } from './skill-dispatch-fence.js';
 
@@ -204,15 +204,11 @@ export function nativeWebSkillSource(
         });
         if (!sameDEntryIdentity(current, identity))
           throw new SkillAuthorityError('scope_lost');
-        const fence = await readSkillDispatchFence(identity, signal, tx);
-        const pack =
-          account &&
-          (await readEmployeeMaterialsSciencePackState(
-            { ...identity, ownerId: identity.personId },
-            tx,
-            false,
-            signal,
-          ));
+        const { fence, packEnabled } = await readSkillDispatchSnapshot(
+          identity,
+          signal,
+          tx,
+        );
         const official = account
           ? await readActiveOfficialToolSkills(
               context,
@@ -231,14 +227,14 @@ export function nativeWebSkillSource(
           verifiedPersonal,
         );
         signal.throwIfAborted();
-        return { fence, pack, official, platform, personal };
+        return { fence, packEnabled, official, platform, personal };
       }),
     ).finally(async () => {
       for (const record of audits) await record();
     });
 
     const industry =
-      snapshot.pack && snapshot.pack.enabled
+      account && snapshot.packEnabled
         ? await readMaterialsSciencePackSkills(signal)
         : [];
     const industryNames = new Set(industry.map(({ name }) => name));
@@ -315,6 +311,9 @@ export function nativeWebSkillSource(
       typeof exact?.content === 'function'
         ? await exact.content()
         : exact?.content;
+    // Asset reads can outlive a VM lease. Refresh that lease before comparing
+    // the final SQL revision so a change during the refresh cannot disclose.
+    await vm.assertCurrentBinding(context, binding, signal);
     const current = await readSkillDispatchFence(
       identity,
       signal,

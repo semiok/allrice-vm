@@ -1211,6 +1211,11 @@ function guestSkillFifoSource(source) {
   if (!run || start < 0 || end < 0)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo');
   let body = source.slice(start, end);
+  if (
+    body.split('await Promise.all(previous);').length !== 2 ||
+    body.split('await Promise.race(readers);').length !== 2
+  )
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo-wait');
   for (const [anchor, edit] of [
     [
       'const previous = viewer',
