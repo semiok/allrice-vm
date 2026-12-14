@@ -9731,7 +9731,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       return selected.withSkillDelivery;
     };
     const firstOptOut = await prepareDelivery();
-    const burstSize = 65;
+    const responseText = '0123456789abcdef'.repeat(65);
     const upstream = createServer((req, reply) => {
       req.resume();
       req.once('end', () => {
@@ -9746,17 +9746,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const previousDebug = db.options.debug;
     const samples = [];
     try {
-      for (const coalesced of [false, true]) {
+      const samplesToRun = [
+        [false, 65],
+        [true, 1],
+        [true, 8],
+        [true, 65],
+        [true, 130],
+        [true, 1_040],
+      ] as const;
+      for (const [coalesced, frameCount] of samplesToRun) {
+        const width = responseText.length / frameCount;
+        const deltas = Array.from({ length: frameCount }, (_, index) =>
+          responseText.slice(index * width, (index + 1) * width),
+        );
         const times: number[] = [];
         const backends = new Set<number>();
+        const writeBackends = new Set<number>();
         let recording = false;
         let sql = 0;
         let lockStatements = 0;
         const locksPerWrite: number[] = [];
+        const connectionsPerWrite: number[] = [];
         db.options.debug = (id, statement) => {
           if (recording) {
             sql++;
             backends.add(id);
+            writeBackends.add(id);
             if (/for share|pg_try_advisory_xact_lock_shared/i.test(statement))
               lockStatements++;
           }
@@ -9780,6 +9795,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 const started = performance.now();
                 recording = true;
                 lockStatements = 0;
+                writeBackends.clear();
                 try {
                   await firstOptOut(active, (current) =>
                     write(() => current.throwIfAborted(), current),
@@ -9787,6 +9803,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 } finally {
                   recording = false;
                   locksPerWrite.push(lockStatements);
+                  connectionsPerWrite.push(writeBackends.size);
                   times.push(performance.now() - started);
                 }
               },
@@ -9807,8 +9824,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 signal: active,
               });
               await response.text();
-              for (let index = 0; index < burstSize; index++)
-                yield { type: 'text-delta', index: 0, text: `chunk-${index}` };
+              for (const text of deltas)
+                yield { type: 'text-delta', index: 0, text };
               yield { type: 'finish', reason: { kind: 'stop' } };
             },
           },
@@ -9824,15 +9841,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             if (!frames.length) firstResult = performance.now() - started;
             frames.push(frame.text);
           }
-          expect(frames).toEqual(
-            Array.from({ length: burstSize }, (_, index) => `chunk-${index}`),
+          expect(frames).toEqual(deltas);
+          expect(times).toHaveLength(
+            coalesced ? Math.min(2, frameCount) : frameCount,
           );
+          expect(connectionsPerWrite).toEqual(times.map(() => 1));
           times.sort((a, b) => a - b);
           samples.push({
             coalesced,
+            frameCount,
+            responseBytes: Buffer.byteLength(responseText),
             writes: times.length,
             sql,
             physicalConnections: backends.size,
+            maxConnectionsPerWrite: Math.max(...connectionsPerWrite),
             maxLockStatementsPerWrite: Math.max(...locksPerWrite),
             firstResultMs: firstResult,
             authorizationAndWriteP50Ms:
@@ -9844,9 +9866,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await fixture.close();
         }
       }
-      expect(samples[0]?.writes).toBe(burstSize);
-      expect(samples[1]?.writes).toBe(3);
-      expect(samples[1]!.sql).toBeLessThan(samples[0]!.sql / 8);
+      const [baseline, single, ...bursts] = samples;
+      for (const sample of bursts) {
+        expect(sample.sql).toBe(single!.sql * 2);
+        expect(sample.sql).toBeLessThan(baseline!.sql / 8);
+      }
       console.info(
         'Protected skill response SQL and latency samples',
         JSON.stringify(samples),

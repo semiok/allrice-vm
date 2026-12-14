@@ -42,7 +42,6 @@ import {
   sendModelFrames,
 } from './wire.ts';
 
-const maxCoalescedModelFrames = 32;
 const maxCoalescedModelBytes = 64 * 1024;
 
 type SealPhase = 'pre' | 'reader' | 'post';
@@ -756,15 +755,11 @@ export function createModelTurnHandler(
                 let frames = encodeModelFrame(result.value);
                 if (coalesce) {
                   // Only read ahead through this event-loop turn. A pending
-                  // provider read stays owned by the original iterator.
+                  // provider read stays owned by the original iterator. Bound
+                  // the buffer in bytes independently of provider framing.
                   const boundary = setImmediate();
                   let bytes = Buffer.byteLength(frames);
-                  for (
-                    let count = 1;
-                    count < maxCoalescedModelFrames &&
-                    bytes < maxCoalescedModelBytes;
-                    count++
-                  ) {
+                  while (bytes < maxCoalescedModelBytes) {
                     signal.throwIfAborted();
                     const ready = await Promise.race([
                       next().catch(() => undefined),
