@@ -83,13 +83,28 @@ export type BrowserDriver = {
   close: () => Promise<void>;
 };
 
+export type BrowserScreencastFrame = {
+  data: Buffer;
+  timestamp: number;
+  viewportWidth: number;
+  viewportHeight: number;
+};
+
+export type LiveBrowserDriver = BrowserDriver & {
+  observeText: (fence: number) => Promise<BrowserObservation>;
+  startScreencast: (
+    onFrame: (frame: BrowserScreencastFrame) => void,
+  ) => Promise<void>;
+  stopScreencast: () => Promise<void>;
+};
+
 /** Pure renderer: no DB, no browser attachment, no network-policy defaults. */
 export async function createControlledBrowserRenderer(
   context: BrowserContext,
   browser: Browser,
   options: BrowserDriverOptions,
   closeProxy: () => Promise<void>,
-): Promise<BrowserDriver> {
+): Promise<LiveBrowserDriver> {
   const staticDocument = options.staticDocument
     ? StaticBrowserDocumentSchema.parse(options.staticDocument)
     : null;
@@ -117,6 +132,9 @@ export async function createControlledBrowserRenderer(
     revision = 0,
     requestCount = 0,
     observedDomDigest = '';
+  let closing: Promise<void> | undefined;
+  let stream: symbol | undefined;
+  let streamTransition = Promise.resolve();
   const transientRedactions: string[] = [];
   const redact = (s: string) =>
     transientRedactions.reduce(
@@ -397,7 +415,7 @@ export async function createControlledBrowserRenderer(
     );
     return hash(JSON.stringify(state));
   }
-  async function observeOnce(fence: number) {
+  async function observeOnce<T>(fence: number, capture: () => Promise<T>) {
     await options.assertCurrent();
     const beforeUrl = page.url(),
       beforeDom = await domDigest();
@@ -447,6 +465,16 @@ export async function createControlledBrowserRenderer(
       elements: descriptions,
       screenshotObjectId: null,
     });
+    const snapshot = await capture();
+    if (page.url() !== beforeUrl || (await domDigest()) !== beforeDom)
+      throw Error('BROWSER_OBSERVATION_CHANGED');
+    for (const handle of elements.values())
+      if (!(await handle.evaluate((el) => el.isConnected)))
+        throw Error('BROWSER_OBSERVATION_CHANGED');
+    currentObservation = observation;
+    return { observation, snapshot };
+  }
+  async function captureScreenshot() {
     const screenshot = await page.screenshot({
       type: 'png',
       fullPage: false,
@@ -462,18 +490,15 @@ export async function createControlledBrowserRenderer(
     });
     if (screenshot.length > 5000000)
       throw Error('BROWSER_SCREENSHOT_TOO_LARGE');
-    if (page.url() !== beforeUrl || (await domDigest()) !== beforeDom)
-      throw Error('BROWSER_OBSERVATION_CHANGED');
-    for (const handle of elements.values())
-      if (!(await handle.evaluate((el) => el.isConnected)))
-        throw Error('BROWSER_OBSERVATION_CHANGED');
-    currentObservation = observation;
-    return { observation, screenshot };
+    return screenshot;
   }
-  async function observe(fence: number) {
+  async function captureObservation<T>(
+    fence: number,
+    capture: () => Promise<T>,
+  ) {
     for (let retry = 0; retry < 3; retry++) {
       try {
-        return await observeOnce(fence);
+        return await observeOnce(fence, capture);
       } catch (error) {
         const navigationChanged =
           error instanceof Error &&
@@ -634,21 +659,77 @@ export async function createControlledBrowserRenderer(
     await h.click({ noWaitAfter: false, timeout: 120000 });
     return {};
   }
+  function stopScreencast() {
+    if (!stream) return streamTransition;
+    // Revoke delivery immediately, including callbacks from a pending start.
+    stream = undefined;
+    streamTransition = streamTransition
+      .catch(() => undefined)
+      .then(() => page.screencast.stop())
+      .catch(() => {
+        if (!page.isClosed()) throw Error('BROWSER_SCREENCAST_STOP_FAILED');
+      });
+    return streamTransition;
+  }
+  async function closeOwnedResources() {
+    let confirmed = true;
+    // A Playwright browser shutdown also disposes its contexts and streams.
+    // Stop delivery synchronously and close the context before killing Chromium.
+    stream = undefined;
+    currentObservation = null;
+    transientRedactions.length = 0;
+    for (const close of [
+      () => context.close(),
+      () => browser.close(),
+      closeProxy,
+    ]) {
+      try {
+        await close();
+      } catch {
+        confirmed = false;
+      }
+    }
+    await streamTransition.catch(() => undefined);
+    if (!confirmed) throw Error('BROWSER_STOP_UNCONFIRMED');
+  }
   return {
-    observe,
+    observe: async (fence) => {
+      const { observation, snapshot } = await captureObservation(
+        fence,
+        captureScreenshot,
+      );
+      return { observation, screenshot: snapshot };
+    },
+    observeText: async (fence) =>
+      (await captureObservation(fence, async () => undefined)).observation,
+    startScreencast(onFrame) {
+      if (closed || staticDocument || stream)
+        return Promise.reject(Error('BROWSER_SCREENCAST_UNAVAILABLE'));
+      const token = Symbol();
+      stream = token;
+      streamTransition = streamTransition
+        .catch(() => undefined)
+        .then(async () => {
+          if (stream !== token || closed) return;
+          await page.screencast.start({
+            size: { width: 960, height: 540 },
+            quality: 76,
+            onFrame: (frame) => {
+              if (stream === token && !closed) onFrame(frame);
+            },
+          });
+        })
+        .catch(() => {
+          if (stream === token) stream = undefined;
+          throw Error('BROWSER_SCREENCAST_START_FAILED');
+        });
+      return streamTransition;
+    },
+    stopScreencast,
     perform,
-    close: async () => {
-      if (closed) return;
+    close: () => {
       closed = true;
-      // Failure must not skip other owned cleanup, or acknowledge an unconfirmed stop.
-      const settled = await Promise.allSettled([
-        context.close(),
-        browser.close(),
-        closeProxy(),
-      ]);
-      transientRedactions.length = 0;
-      if (settled.some((r) => r.status === 'rejected'))
-        throw Error('BROWSER_STOP_UNCONFIRMED');
+      return (closing ??= closeOwnedResources());
     },
   };
 }

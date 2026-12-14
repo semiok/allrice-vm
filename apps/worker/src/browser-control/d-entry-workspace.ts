@@ -168,6 +168,7 @@ export function openDEntryBrowserWorkspace(
           profileId,
           onStarting,
           onClosed,
+          onIdle: () => controller.abort.abort(Error('BROWSER_IDLE_TIMEOUT')),
           profile: {
             ...capacity.profile,
             allowDownloads: false,
