@@ -1101,6 +1101,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       // exact keyset continuity, zero duplicates, bounded page sizes, and discovery of prior purged-VM
       // thread targetV1Second without disclosing V1 native IDs. Also verify sidebar pagination.
       const seenPageIds: string[] = [];
+      let countedWork = 0;
+      let projectedWorkCount: number | undefined;
       let pageCursor: string | undefined;
       let pageCount = 0;
       do {
@@ -1117,6 +1119,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
         expect(page.workspace.sessions.length).toBeLessThanOrEqual(40);
         expect(page.roots.every((r) => r.vmId === hostV2.vmId)).toBe(true);
+        const workCount = page.workspace.employees.find(
+          ({ instanceId }) => instanceId === targetV1.employeeInstanceId,
+        )?.workCount;
+        if (pageCount === 0) projectedWorkCount = workCount;
+        expect(workCount).toBe(projectedWorkCount);
+        countedWork += page.workspace.sessions.filter(
+          (session) =>
+            session.employeeInstanceId === targetV1.employeeInstanceId &&
+            !('teamSession' in session && session.teamSession),
+        ).length;
         seenPageIds.push(...page.workspace.sessions.map((s) => s.id));
         pageCursor = page.nextCursor ?? undefined;
         pageCount += 1;
@@ -1125,6 +1137,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(new Set(seenPageIds).size).toBe(seenPageIds.length);
       expect(seenPageIds).toContain(targetV1Second.threadId);
       expect(seenPageIds).toContain(targetV2.threadId);
+      expect(projectedWorkCount).toBeGreaterThan(120);
+      expect(projectedWorkCount).toBe(countedWork);
 
       // Sidebar pagination with accountVmId also discovers prior purged-VM threads.
       const sidebarIds: string[] = [];
@@ -1293,6 +1307,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         query: string;
         params: Parameters<typeof db.unsafe>[1];
       }[] = [];
+      const countQueries: typeof captured = [];
       const priorDebug = db.options.debug;
       db.options.debug = (_, query, params) => {
         if (
@@ -1300,6 +1315,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           query.includes('from allrice_chat_sessions s')
         )
           captured.push({ query, params });
+        if (query.includes('group by s.employee_instance_id'))
+          countQueries.push({ query, params });
       };
       try {
         const page = (cursor?: string) =>
@@ -1350,6 +1367,25 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       const page1Json = directoryPlan['QUERY PLAN'] as [DirectoryPlanNode];
       const page2Json = directoryPlanPage2['QUERY PLAN'] as [DirectoryPlanNode];
+      expect(countQueries).toHaveLength(2);
+      const countQuery = countQueries[0]!;
+      const [workCountPlan] = await db.unsafe<
+        [{ 'QUERY PLAN': DirectoryPlanNode[] }]
+      >(
+        `explain (analyze,buffers,format json) ${countQuery.query}`,
+        countQuery.params,
+      );
+      const summary = workCountPlan['QUERY PLAN'][0]!.Plan;
+      expect(summary['Actual Total Time']).toBeLessThan(150);
+      console.info(
+        'DIRECTORY_EXPLAIN_WORK_COUNT',
+        JSON.stringify({
+          nodeType: summary['Node Type'],
+          actualRows: summary['Actual Rows'],
+          actualTotalTimeMs: summary['Actual Total Time'],
+          sharedHitBlocks: summary['Shared Hit Blocks'],
+        }),
+      );
       for (const [label, planJson] of [
         ['DIRECTORY_EXPLAIN_PAGE1', page1Json],
         ['DIRECTORY_EXPLAIN_PAGE2', page2Json],

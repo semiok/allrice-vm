@@ -667,11 +667,15 @@ suite('U1 employee archive lifecycle', () => {
     );
     const openDetails = async (name = flowName) => {
       const sidebar = page.locator('#chat-sidebar');
+      await sidebar.getByRole('treeitem', { name, exact: true }).hover();
       const button = sidebar.getByRole('button', {
-        name: `查看${name}详情`,
+        name: `${name}的员工操作`,
         exact: true,
       });
       await button.click();
+      await page
+        .getByRole('menuitem', { name: '员工详情', exact: true })
+        .click();
       const dialog = page.getByRole('dialog', {
         name: `${name}员工详情`,
         exact: true,
@@ -809,7 +813,13 @@ suite('U1 employee archive lifecycle', () => {
         await page.getByText('恢复对话', { exact: true }).click();
         await archivedRow.waitFor({ state: 'detached' });
         await page.getByRole('button', { name: '关闭归档' }).click();
-        await sidebar.getByRole('button', { name: '查看流程哥详情' }).click();
+        await sidebar
+          .getByRole('treeitem', { name: '流程哥', exact: true })
+          .hover();
+        await sidebar.getByRole('button', { name: '流程哥的员工操作' }).click();
+        await page
+          .getByRole('menuitem', { name: '员工详情', exact: true })
+          .click();
         const details = page.getByRole('dialog', { name: '流程哥员工详情' });
         const archive = details.getByRole('button', { name: '归档这个员工' });
         await archive.waitFor();
@@ -874,7 +884,7 @@ suite('U1 employee archive lifecycle', () => {
         expect(
           await sidebar
             .locator(
-              'section[aria-label="Rice"] button[aria-label="查看Rice详情"]',
+              'section[aria-label="Rice"] button[aria-label="Rice的员工操作"]',
             )
             .count(),
         ).toBe(1);
@@ -1149,7 +1159,7 @@ suite('U1 employee archive lifecycle', () => {
           .getByRole('button', { name: '重新加载会话列表', exact: true })
           .click();
         await row.waitFor();
-        await alert.waitFor({ state: 'detached' });
+        await expect.poll(() => alert.count()).toBe(0);
         expect(f.state.archivedSessionReads).toBeGreaterThan(before);
         expect(f.state.writes).toEqual([]);
         expect(f.state.sessionWrites).toEqual([]);

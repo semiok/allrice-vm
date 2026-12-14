@@ -972,6 +972,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             if (session.archivedAt && session.id === activeThreadId)
               navigate(selection.employeeInstanceId, undefined, true);
           },
+          onDirectoryChanged: directoryChanged,
           onEmployeeChanged(instance) {
             const current = sidebar.getSnapshot();
             if (

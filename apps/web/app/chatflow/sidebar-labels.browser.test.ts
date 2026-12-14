@@ -263,10 +263,13 @@ suite('sidebar, create-employee dialog and workbench badge labels', () => {
           await page.emulateMedia({ reducedMotion: 'no-preference' });
           await page.goto(`${origin}/?theme=${theme}&long-title=1`);
           const title = tree(page).getByText(/^整理本周销售周报与重点客户/);
-          const avatar = tree(page).getByText('R', { exact: true });
+          const avatar = tree(page)
+            .getByRole('treeitem', { name: 'Rice', exact: true })
+            .locator('svg[data-employee-avatar]');
           const titleBox = await title.boundingBox();
           const avatarBox = await avatar.boundingBox();
-          expect(Math.abs(titleBox!.x - avatarBox!.x - 20)).toBeLessThanOrEqual(
+          expect(avatarBox).toMatchObject({ width: 28, height: 28 });
+          expect(Math.abs(titleBox!.x - avatarBox!.x - 25)).toBeLessThanOrEqual(
             0.5,
           );
           expect(

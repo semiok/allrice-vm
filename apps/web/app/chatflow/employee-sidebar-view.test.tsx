@@ -50,3 +50,45 @@ it.each([true, false])(
     expect(html.includes('data-active="true"')).toBe(showSelection);
   },
 );
+
+it('keeps a collapsed employee working while a child turn is active', () => {
+  const employees = ['前台员工', '后台员工'].map((name) => ({
+    id: name,
+    employeeId: name,
+    isDefault: name === '前台员工',
+    currentVersion: { id: 'version', manifest: { name } },
+    versions: [],
+  }));
+  const sessions: Session[] = employees.map(({ id }, index) => ({
+    id: `thread-${index}`,
+    employeeAssignmentId: id,
+    employeeVersionId: 'version',
+    title: `会话 ${index}`,
+    visibility: 'private',
+    archivedAt: null,
+    updatedAt: '2026-12-14T00:00:00.000Z',
+    runningSubagentCount: index,
+  }));
+  const html = renderToStaticMarkup(
+    <EmployeeSidebarView
+      workspace={{
+        organizationId: 'org',
+        workspaceId: 'workspace',
+        viewerId: 'viewer',
+        canAdminister: false,
+        employeeProfiles: [],
+        sessionModels: [],
+        employees,
+        sessions,
+      }}
+      sessions={sessions}
+      activeId="thread-0"
+      collapsed={false}
+      onSelectSession={() => {}}
+    />,
+  );
+  expect(html).toContain('aria-label="后台员工"');
+  expect(html).not.toContain('data-row-key="session:thread-1"');
+  expect(html).toContain('data-working="true"');
+  expect(html).toContain('>工作中 · </span>1 个工作</span>');
+});

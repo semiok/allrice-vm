@@ -568,3 +568,5 @@ export * from './employees/employee-authored-skill-drafts.ts';
 export * from './science-pack.ts';
 export * from './science-citation-gate.ts';
 export * from './science-review-board.ts';
+
+export { reorderEmployeeSidebar } from './employees/employee-sidebar-order.ts';

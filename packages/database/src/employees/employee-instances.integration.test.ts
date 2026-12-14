@@ -1,3 +1,4 @@
+import * as sidebarOrder from './employee-sidebar-order.ts';
 import { assembleEmployeeKernel } from '../../../../apps/worker/src/employee-kernel.js';
 import { resolveEmployeeExecution } from './employeehub.ts';
 
@@ -2162,6 +2163,117 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     ).toContainEqual(expect.objectContaining({ id: i.id }));
   });
 
+  it('keeps employee order authoritative across drag, creation, archive and restore', async () => {
+    const f = await setup();
+    const { workspaceId, organizationId, context, user } = f.a;
+    const db = fixture.db;
+    await db`insert into allrice_settings(scope_type,key,value)
+      values('system',${dEntryReleasePolicyKey},${db.json({
+        revision: 'employee-sidebar-order-test',
+        defaultGeneration: '3.x',
+        selections: [{ organizationId, personId: user.id }],
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    const create = (name: string) =>
+      createEmployeeInstance(context, {
+        workspaceId,
+        expectedOwnerId: user.id,
+        requestId: randomUUID(),
+        profile: { name },
+      });
+    const reorder = (expectedRevision: number, employeeInstanceIds: string[]) =>
+      sidebarOrder.reorderEmployeeSidebar(context, {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision,
+        employeeInstanceIds,
+      });
+    const first = await create('First');
+    const second = await create('Second');
+    const third = await create('Third');
+    const initial = (await reorder(0, [])).order;
+    expect(initial.employeeInstanceIds.slice(0, 3)).toEqual([
+      third.id,
+      second.id,
+      first.id,
+    ]);
+    const tail = initial.employeeInstanceIds.slice(3);
+    const writes = await Promise.all([
+      reorder(initial.revision, [first.id, second.id, third.id, ...tail]),
+      reorder(initial.revision, [second.id, first.id, third.id, ...tail]),
+    ]);
+    expect(writes.filter(({ conflict }) => !conflict)).toHaveLength(1);
+    expect(writes[0]!.order).toEqual(writes[1]!.order);
+    const afterDrag = writes[0]!.order;
+    expect((await getEmployeeInstance(context, first.id)).revision).toBe(
+      first.revision,
+    );
+
+    const held = gate();
+    const release = gate();
+    const original = sidebarOrder.updateEmployeeSidebarMembership;
+    let creatorPid = 0;
+    const spy = vi
+      .spyOn(sidebarOrder, 'updateEmployeeSidebarMembership')
+      .mockImplementationOnce(async (...args) => {
+        creatorPid = (await args[0]`select pg_backend_pid()::int pid`)[0]!.pid;
+        held.resolve();
+        await release.promise;
+        return original(...args);
+      });
+    const creating = create('Concurrent');
+    void creating.catch(held.reject);
+    try {
+      await held.promise;
+      const dragging = reorder(
+        afterDrag.revision,
+        [...afterDrag.employeeInstanceIds].reverse(),
+      );
+      void dragging.catch(() => undefined);
+      try {
+        await vi.waitFor(
+          async () => {
+            const blocked =
+              await db`select 1 from pg_stat_activity where ${creatorPid} = any(pg_blocking_pids(pid))`;
+            expect(blocked).not.toHaveLength(0);
+          },
+          { interval: 10, timeout: 450 },
+        );
+      } finally {
+        release.resolve();
+      }
+      const created = await creating;
+      expect(await dragging).toMatchObject({
+        conflict: true,
+        order: {
+          employeeInstanceIds: [created.id, ...afterDrag.employeeInstanceIds],
+        },
+      });
+    } finally {
+      release.resolve();
+      spy.mockRestore();
+    }
+    const archived = await changeEmployeeInstanceLifecycle(context, first.id, {
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: first.revision,
+      operation: 'archive',
+    });
+    expect((await reorder(0, [])).order.employeeInstanceIds).not.toContain(
+      first.id,
+    );
+    await changeEmployeeInstanceLifecycle(context, first.id, {
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: archived.revision,
+      operation: 'restore',
+      sourceRevision: first.revision,
+    });
+    const restored = (await reorder(0, [])).order.employeeInstanceIds;
+    expect(restored[0]).toBe(first.id);
+    expect(restored).toHaveLength(initial.employeeInstanceIds.length + 1);
+    expect(new Set(restored).size).toBe(restored.length);
+  });
+
   it('finds a restorable 4.1 employee past a full page of withdrawn history', async () => {
     const f = await setup();
     const { workspaceId, organizationId, context, user } = f.a;
@@ -4073,12 +4185,14 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       spy.mockRestore();
     }
   });
-  const gate = () => {
-    let resolve!: () => void;
-    const promise = new Promise<void>((r) => {
-      resolve = r;
+  const gate = <T = void>() => {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((done, failed) => {
+      resolve = done;
+      reject = failed;
     });
-    return { promise, resolve };
+    return { promise, resolve, reject };
   };
   async function waitingOnLock(pid: number) {
     await expect

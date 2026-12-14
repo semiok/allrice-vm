@@ -60,12 +60,16 @@ export const accountDirectorySchema = z.strictObject({
     workspaceId: UuidSchema,
     viewerId: UuidSchema,
     writable: z.boolean().optional(),
+    employeeOrderRevision: z.int().nonnegative().optional(),
     employees: z.array(
       z.object({
         id: UuidSchema,
         instanceId: UuidSchema,
         employeeId: UuidSchema,
         isDefault: z.boolean(),
+        canRename: z.boolean().optional(),
+        canArchive: z.boolean().optional(),
+        workCount: z.int().nonnegative().optional(),
         currentVersion: employeeVersion,
         versions: z.array(employeeVersion),
       }),

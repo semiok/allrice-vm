@@ -217,7 +217,33 @@ export function employeeGroups(
   const activeGroup = activeSession
     ? sessionEmployeeKey(activeSession)
     : undefined;
-  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const nativeChildCounts = new Map(
+    sessions.map((session) => {
+      const summary = nativeSummaries[session.id];
+      return [
+        session.id,
+        session.runningSubagentCount ??
+          (summary && summary !== 'error'
+            ? summary.descendants.filter(
+                (child) =>
+                  child.kind === 'child' &&
+                  child.parentId === summary.rootId &&
+                  child.running === true,
+              ).length
+            : 0),
+      ];
+    }),
+  );
+  const working = new Set(
+    sessions
+      .filter(
+        (session) =>
+          !session.archivedAt &&
+          !session.teamSession &&
+          (session.running || (nativeChildCounts.get(session.id) ?? 0) > 0),
+      )
+      .map(sessionEmployeeKey),
+  );
   return deriveGroups(
     list,
     nativeGroups,
@@ -236,26 +262,17 @@ export function employeeGroups(
     },
   ).map((group) => ({
     ...group,
-    sessions: group.sessions.map((session) => {
-      // Native child ids belong to this parent's storage namespace.
-      const summary = nativeSummaries[session.id];
-      return {
-        ...session,
-        runningSubagentCount:
-          byId.get(session.id)?.runningSubagentCount ??
-          (summary && summary !== 'error'
-            ? summary.descendants.filter(
-                (child) =>
-                  child.kind === 'child' &&
-                  child.parentId === summary.rootId &&
-                  child.running === true,
-              ).length
-            : 0),
-      };
-    }),
+    working: working.has(group.key),
+    sessions: group.sessions.map((session) => ({
+      ...session,
+      runningSubagentCount: nativeChildCounts.get(session.id) ?? 0,
+    })),
     sessionCount: Math.max(
       group.sessionCount,
       counts.get(group.key)?.count ?? 0,
+      archivedFilter === 'default'
+        ? (assignments.get(group.key)?.workCount ?? 0)
+        : 0,
     ),
     createdAt: undefined,
   }));

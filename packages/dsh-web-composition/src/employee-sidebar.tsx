@@ -263,6 +263,11 @@ export function EmployeeSidebar({
               {snapshot.error && (
                 <StatusNotice tone="danger">{snapshot.error}</StatusNotice>
               )}
+              {(management?.actionError || management?.order?.notice) && (
+                <StatusNotice tone="danger">
+                  {management.actionError || management.order?.notice}
+                </StatusNotice>
+              )}
               {management?.archive.error && (
                 <StatusNotice tone="danger">
                   {management.archive.error}
@@ -271,6 +276,7 @@ export function EmployeeSidebar({
               <EmployeeSidebarView
                 {...snapshot.tree}
                 archive={archive}
+                directoryPages={management?.directoryPages}
                 collapsed={collapsed}
                 renderSessionLeading={(id) => {
                   const sessionId = snapshot.nativeSessionIds?.get(id);
@@ -284,6 +290,9 @@ export function EmployeeSidebar({
                   !!snapshot.tree.pendingEmployeeAssignmentId
                 }
                 onDetails={management?.openDetails ?? snapshot.tree.onDetails}
+                onRename={management?.openRename}
+                onArchiveEmployee={management?.openArchiveConfirmation}
+                order={management?.order}
                 onNewSession={(id) => {
                   if (!snapshot.tree.pendingEmployeeAssignmentId) closePanel();
                   archive?.setFilter('default');

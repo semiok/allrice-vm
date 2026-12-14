@@ -8,132 +8,175 @@
 }
 .root[data-collapsed] {
   /* The native rail already supplies its horizontal inset. */
-  padding: 0;
   scrollbar-gutter: auto;
 }
 .group {
-  margin-bottom: 8px;
+  margin-block-end: var(--ar-space-1);
 }
+
+.employeeCard {
+  position: relative;
+  display: grid;
+  min-block-size: 48px;
+  color: var(--dsw-alias-label-primary);
+  border-radius: var(--ar-radius-sm);
+}
+
+.employeeCard:is(:hover, [data-expanded], :focus-within) {
+  background: var(--ar-surface-hover);
+}
+
+.employeeCard[data-active] {
+  background: var(--ar-surface-active);
+}
+
+.employeeCard[data-dragging] {
+  opacity: 0.42;
+}
+
+.employeeCard[data-insert]::after {
+  content: '';
+  position: absolute;
+  inset-inline: 0;
+  height: 2px;
+  border-radius: var(--ar-radius-pill);
+  background: var(--dsw-alias-label-primary);
+  pointer-events: none;
+}
+
+.employeeCard[data-insert='before']::after {
+  top: -3px;
+}
+
+.employeeCard[data-insert='after']::after {
+  bottom: -3px;
+}
+
+.employeeCard .employeeToggle {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: var(--ar-space-2);
+  width: 100%;
+  padding-inline: var(--ar-space-2);
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  font: inherit;
+  cursor: pointer;
+}
+
+.employeeCard[draggable='true'] .employeeToggle {
+  cursor: grab;
+}
+
+.touchDrag {
+  flex: none;
+  touch-action: none;
+}
+
+.employeeCopy {
+  display: grid;
+  min-width: 0;
+}
+
+.employeeName {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--ar-font-label);
+  font-weight: 600;
+}
+
+.meta {
+  overflow: hidden;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-caption);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.working {
+  color: var(--ar-success-text);
+  font-weight: 500;
+}
+
+.working::before {
+  content: '';
+  display: inline-block;
+  width: 5px;
+  height: 5px;
+  margin-inline-end: var(--ar-space-1);
+  border-radius: 50%;
+  border: 2.5px solid currentColor;
+  box-sizing: border-box;
+  vertical-align: 2px;
+}
+
+.actions {
+  position: absolute;
+  inset-inline-end: var(--ar-space-1);
+  inset-block-start: 50%;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+
+.employeeCard:has(.actions > *):is(
+    :hover,
+    :focus-within,
+    :has([aria-expanded='true'][aria-haspopup])
+  )
+  .employeeToggle {
+  padding-inline-end: 60px;
+}
+
+.employeeCard:is(:hover, :focus-within) .actions,
+.actions:has([aria-expanded='true']) {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.actions .action {
+  width: 24px;
+  color: var(--dsw-alias-label-secondary);
+}
+
+@media (hover: none) {
+  .actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .actions .action {
+    width: 40px;
+  }
+
+  .employeeCard:has(.actions > *) .employeeToggle {
+    padding-inline-end: 90px;
+  }
+}
+
 .label {
   flex: none;
   margin: 0;
   padding: 0 12px;
   color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  line-height: 18px;
-}
-.avatar {
-  --employee-start: #3b82f6;
-  --employee-end: #3b82f6;
-  --employee-foreground: #090d16;
-  background-color: var(--employee-start);
-}
-.employeeCard {
-  --dsw-alias-interactive-bg-hover: transparent;
-  --employee-card-background: var(--dsw-static-neutral-bluish-100);
-  margin-bottom: 0;
-  border-radius: 13px;
-  padding: 5px;
-  background: var(--employee-card-background);
-  color: var(--dsw-alias-label-primary);
-  transition: background-color 140ms ease;
-}
-:global(body[data-ds-dark-theme]) .employeeCard {
-  --employee-card-background: rgba(255, 255, 255, 0.055);
-}
-@media (hover: hover) {
-  .employeeCard:hover {
-    background: var(--allrice-sidebar-hover);
-  }
-  .info:hover {
-    background: var(--allrice-session-selected);
-    color: var(--dsw-alias-label-primary);
-  }
-}
-.header {
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-.header > :first-child {
-  flex: 1;
-  min-width: 0;
-  min-height: 62px;
-  height: auto;
-  padding-block: 8px;
-  padding-inline: 8px;
-  gap: 10px;
-}
-.header > :first-child:hover {
-  background: transparent;
-}
-/* Employee identity stays visible instead of DSH's folder-to-chevron swap. */
-.header [role='treeitem'] > span:has(> .initial) {
-  display: inline-flex;
-  width: 36px;
-  height: 36px;
-}
-.header [role='treeitem'] > span:has(> .initial) + span {
-  display: none;
-}
-.employeeTitle {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 14px;
-  font-weight: 600;
-  line-height: 21px;
-}
-.employeeName {
-  min-width: 0;
-  /* Let identity grow while the existing flex row centers both actions. */
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-.expandIcon {
-  flex: none;
-  color: var(--dsw-alias-label-tertiary);
-}
-.header [aria-expanded='false'] .expandIcon {
-  transform: rotate(-90deg);
-}
-.info {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 1px;
-  flex: none;
-  border: 0;
-  border-radius: 8px;
-  padding: 8px 4px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  cursor: pointer;
+  font: var(--ar-font-caption);
   font-family: inherit;
-  font-size: 12px;
-  line-height: normal;
-  min-height: 36px;
-  transition:
-    background-color 140ms ease,
-    color 140ms ease;
 }
-.meta {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  font-weight: 400;
-  line-height: 18px;
-}
+
 .more {
   border: 0;
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   display: inline-block;
-  height: auto;
-  line-height: normal;
+  font: var(--ar-font-caption);
 }
 .sessions {
   /* Keep native status/title spacing inside the same visible bounds as the
@@ -146,12 +189,8 @@
 .sessions > .more {
   margin-inline-start: 25px;
 }
-.sessions [role='treeitem'] {
-  /* DSH's tertiary session time reads 3.52:1 on the sidebar and 2.95:1 on
-     the selected fill (light); DSH's secondary still drops to 4.32:1 where
-     focus keeps the time on a hovered selected row. Text-secondary holds
-     4.5:1 on every row state, so rows map tertiary, icons included, to it. */
-  --dsw-alias-label-tertiary: var(--ar-text-secondary);
+.sessions [role='treeitem'] > span:nth-child(3) {
+  color: var(--ar-text-secondary);
 }
 /* DSH's pinned marker is caption grey (1.70:1 light, 2.79:1 dark on the
    selected fill); text-tertiary is the icon colour held to 3:1. */
@@ -173,25 +212,9 @@
 .empty {
   display: block;
   color: var(--dsw-alias-label-secondary);
-  font-size: 12px;
-  padding: 8px 8px 8px 12px;
-  line-height: 20px;
-}
-.more {
-  padding: 6px 12px;
-  font-size: 12px;
-}
-.initial {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: var(--employee-start);
-  color: var(--employee-foreground);
-  font-size: 18px;
-  font-weight: 600;
-  line-height: 1;
+  padding: var(--ar-space-2) var(--ar-space-2) var(--ar-space-2)
+    var(--ar-space-3);
+  font: var(--ar-font-caption);
 }
 .railItem {
   position: relative;
@@ -202,16 +225,13 @@
   place-items: center;
   box-sizing: border-box;
   width: 32px;
-  height: 32px;
   margin-inline: auto;
-  padding: 0;
-  border: 1px solid #ffffff14;
-  border-radius: 10px;
-  color: var(--employee-foreground);
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
   cursor: pointer;
   font: inherit;
   font-weight: 600;
-  line-height: 1;
 }
 .flyout {
   position: fixed;
@@ -225,15 +245,14 @@
   gap: 8px;
   border: 1px solid var(--dsw-alias-border-l2, #ddd);
   border-radius: 12px;
-  background: var(--dsw-alias-bg-base, white);
+  background: var(--ar-surface-raised);
   box-shadow: 0 8px 32px #0002;
 }
 .flyout button {
   text-align: left;
   border: 0;
   border-radius: 6px;
-  padding: 8px;
-  background: var(--dsw-alias-fill-tertiary);
+  background: var(--ar-surface-subtle);
   color: inherit;
   cursor: pointer;
 }
@@ -241,58 +260,21 @@
   outline: 2px solid var(--dsw-alias-label-primary);
   outline-offset: -2px;
 }
-/* Shared sessions have no action buttons. Keep their time/pin readable
-   when the existing native keyboard/touch adaptation exposes actions. */
-.header [role='treeitem']:focus-within > span:last-child,
+/* Shared sessions have no action buttons. Preserve the native time and pin. */
 .sessions [role='treeitem']:not(:has(button)):focus-within > span:last-child {
   opacity: 1;
   display: flex;
   pointer-events: auto;
 }
+
 @media (hover: none) {
-  .info {
-    min-width: 44px;
-    min-height: 44px;
-  }
-  .header [role='treeitem'] > span:last-child,
   .sessions [role='treeitem']:not(:has(button)) > span:last-child {
     display: flex;
     opacity: 1;
     pointer-events: auto;
   }
 }
-/* An employee row has no native trailing actions; focus must not restore
-   an empty flex item and its gap beside the separate employee buttons. */
-.header [role='treeitem'] > span:last-child:empty {
-  display: none;
-}
 
-.newChat {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  cursor: pointer;
-  font: inherit;
-}
-.newChat:hover {
-  background: var(--ar-surface-hover);
-  color: var(--dsw-alias-label-primary);
-}
-.newChat:focus-visible,
-.info:focus-visible {
-  outline: 2px solid var(--ar-focus-ring);
-  outline-offset: 2px;
-}
-.employeeCard[data-active] {
-  background: var(--allrice-session-selected);
-}
 .draftSession {
   display: flex;
   align-items: center;
@@ -302,36 +284,15 @@
   padding: 7px 8px;
   border-radius: 8px;
   color: var(--dsw-alias-label-primary);
-  font-size: 12px;
-  line-height: 18px;
+  font: var(--ar-font-caption);
   font-weight: 500;
 }
 .draftTime {
   flex: none;
   color: var(--ar-text-secondary);
-  font-size: 11px;
-  font-weight: 400;
+  font: var(--ar-font-caption);
 }
-@media (pointer: coarse) {
-  .newChat {
-    width: 44px;
-    height: 44px;
-  }
-
-  .info {
-    min-width: 44px;
-    min-height: 44px;
-  }
-}
-
 .avatar:focus-visible {
-  outline: 2px solid #4678e9;
+  outline: 2px solid var(--ar-focus-ring);
   outline-offset: -2px;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .employeeCard,
-  .info {
-    transition: none;
-  }
 }
