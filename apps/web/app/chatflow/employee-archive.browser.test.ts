@@ -1149,7 +1149,7 @@ suite('U1 employee archive lifecycle', () => {
           .getByRole('button', { name: '重新加载会话列表', exact: true })
           .click();
         await row.waitFor();
-        await alert.waitFor({ state: 'detached' });
+        await expect.poll(() => alert.count(), { timeout: 10_000 }).toBe(0);
         expect(f.state.archivedSessionReads).toBeGreaterThan(before);
         expect(f.state.writes).toEqual([]);
         expect(f.state.sessionWrites).toEqual([]);
