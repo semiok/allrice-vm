@@ -23,7 +23,10 @@ import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { traceMemory } from '../../../../packages/database/src/memory-performance.fixture.ts';
-import { readLockedDEntryNativeRootPin } from '../../../../packages/database/src/d-entry-native-root.ts';
+import {
+  readLockedDEntryNativeRootPin,
+  syncDEntryNativeRootArchive,
+} from '../../../../packages/database/src/d-entry-native-root.ts';
 import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
 import { createNativeEmployeeMemoryHost } from '../../../../packages/database/src/employee-memory-runtime.ts';
 import {
@@ -463,6 +466,8 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         results: NativeMemoryToolResult[];
         documents: string[];
         inputs: string[];
+        dropNextRememberReply?: boolean;
+        lostReference?: string;
       };
       let script: Script | undefined;
 
@@ -935,6 +940,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
               expect(modelInput).toContain(confirmed.details);
             else {
               expect(modelInput).toContain(retryCallId);
+              expect(modelInput).toContain('本项未执行');
               results.resolve();
             }
           }
@@ -1127,6 +1133,15 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
                   );
                   if (script) {
                     script.results.push(result);
+                    if (
+                      script.dropNextRememberReply &&
+                      toolId === 'memory_remember'
+                    ) {
+                      expect(result.outcome).toBe('result');
+                      script.dropNextRememberReply = false;
+                      script.lostReference = nativeRequestRef;
+                      return null;
+                    }
                     return result;
                   }
                   delivered.set(ref, {
@@ -1299,9 +1314,9 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
       }
       // The second dispatch is a committed no_change. Even when the model
       // retries with a new call ID the Guest must not dispatch a third write.
-      expect(modelReferences).toEqual([[otherRef], [otherRef, otherRef]]);
+      expect(modelReferences).toEqual([[otherRef], [otherRef]]);
       if (delivery === 'host unknown') {
-        const reference = z.string().uuid().parse(modelReferences[1]![1]);
+        const reference = z.string().uuid().parse(modelReferences[1]![0]);
         expect(reference).not.toBe(ref);
         await expect(
           checkMemoryReceipt(
@@ -1972,6 +1987,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
           text: string,
           batches: ScriptedCall[][],
           destination = recallTarget,
+          dropNextRememberReply = false,
         ) => {
           const current = {
             batches,
@@ -1979,6 +1995,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
             results: [],
             documents: [],
             inputs: [],
+            dropNextRememberReply,
           } satisfies Script;
           script = current;
           try {
@@ -1989,10 +2006,25 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
             script = undefined;
           }
         };
-        const captured = await scripted(facts.join('。'), [
-          [{ name: 'skill', args: { name: skillName } }],
-          [...facts.map((fact) => remember(fact)), remember(toolText)],
-        ]);
+        const originalDetails = '本次项目的代号白鹭，仅适用本周。';
+        const captured = await scripted(
+          [originalDetails, ...facts.slice(1)].join('。'),
+          [
+            [{ name: 'skill', args: { name: skillName } }],
+            [
+              {
+                ...remember(facts[0]!),
+                args: {
+                  action: 'remember',
+                  summary: facts[0],
+                  details: originalDetails,
+                },
+              },
+              ...facts.slice(1).map((fact) => remember(fact)),
+              remember(toolText),
+            ],
+          ],
+        );
         const nativeResult = JSON.parse(captured.inputs[1]!).messages.find(
           (message: { role: string; content?: { text?: string }[] }) =>
             message.role === 'tool' &&
@@ -2013,6 +2045,19 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         expect(newRows.map(({ summary }) => summary).sort()).toEqual(
           [...facts].sort(),
         );
+        const lost = await scripted(
+          '本月对账用欧元。周会只给项目负责人。',
+          [[remember('本月对账用欧元')], [remember('周会只给项目负责人')]],
+          recallTarget,
+          true,
+        );
+        expect(lost.results).toHaveLength(1);
+        expect(lost.lostReference).toBeDefined();
+        expect(lost.inputs.at(-1)).toContain('本项未执行');
+        expect(await webReceipt(lost.lostReference!)).toEqual({
+          status: 200,
+          body: { status: 'applied', current: true },
+        });
 
         const original = newRows.find(({ summary }) => summary === facts[0])!;
         await deleteManagedEmployeeMemory(context, f.workspace, original.id, {
@@ -2021,7 +2066,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
           expectedRevision: original.revision,
           pairDigest: memoryPairDigest({
             summary: original.summary,
-            details: null,
+            details: originalDetails,
           }),
         });
         const unrelated = await scripted('现在讨论 BETA-222。', [
@@ -2090,12 +2135,33 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
           await dispatch;
         }
         expect(start).not.toHaveBeenCalled();
+        // The pre-upgrade retirement path wrote the same archive timestamp
+        // as an ordinary archive. Without positive evidence, only this source
+        // is withheld and the rest of the employee can still chat.
+        const afterAmbiguousArchive = await scripted('继续处理周报。', []);
+        expect(afterAmbiguousArchive.documents[0]).not.toContain(
+          candidate.summary,
+        );
+        expect(afterAmbiguousArchive.documents[0]).toContain(facts[1]);
+        await syncDEntryNativeRootArchive(
+          context,
+          nativePin,
+          owner.binding,
+          async () => true,
+          signal,
+        );
         const afterOneArchive = await scripted('归档后继续工作。', []);
         expect(afterOneArchive.documents[0]).toContain(candidate.summary);
         expect(afterOneArchive.documents[0]).not.toContain(humanText);
 
         // New chat AFTER both source dialogs were archived.
-        await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${recallThread.id}`;
+        await syncDEntryNativeRootArchive(
+          context,
+          recallPin,
+          owner.binding,
+          async () => true,
+          signal,
+        );
         const thread = await createChatSession(
           context,
           {
@@ -2162,9 +2228,12 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
             select organization_id,workspace_id,owner_id,'session.retire_native_root','chat_session',id,
               'recorded','native_root_unavailable',archived_at
             from allrice_chat_sessions where id=${primary.id}`;
-          await tx`update allrice_memories
-            set metadata=jsonb_set(metadata,'{allriceEmployeeMemoryV4,nativeCall,callRef}',to_jsonb(${randomUUID()}::text))
-            where id=${newRows.find(({ summary }) => summary === facts[5])!.id}`;
+          await tx`update allrice_memories bad
+            set metadata=good.metadata from allrice_memories good
+            where bad.id=${newRows.find(({ summary }) => summary === facts[5])!.id}
+              and good.id=${newRows.find(({ summary }) => summary === facts[1])!.id}`;
+          await tx`update allrice_memories set summary='未对应任何修订的内容'
+            where id=${newRows.find(({ summary }) => summary === facts[4])!.id}`;
         });
         await expect(
           host.dispatchRoot(
@@ -2183,8 +2252,70 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         );
         expect(afterRetirement.documents[0]).not.toContain(candidate.summary);
         expect(afterRetirement.documents[0]).not.toContain(facts[5]);
-        for (const fact of facts.slice(0, 5))
+        expect(afterRetirement.documents[0]).not.toContain(
+          '未对应任何修订的内容',
+        );
+        for (const fact of facts.slice(0, 4))
           expect(afterRetirement.documents[0]).toContain(fact);
+
+        const row = managed.active.find(({ summary }) => summary === facts[3])!;
+        const corrected = await correctManagedEmployeeMemory(
+          context,
+          f.workspace,
+          row.id,
+          {
+            instanceId: employee.id,
+            expectedRevision: row.revision,
+            pairDigest: row.pairDigest,
+            idempotencyKey: randomUUID(),
+            summary: '版本由本人更正为 v3',
+            details: null,
+            reason: '核对发布说明',
+          },
+        );
+        expect(corrected.revision).toBe(row.revision + 1);
+        const afterCorrection = await scripted('继续。', [], destination);
+        expect(afterCorrection.documents[0]).toContain('版本由本人更正为 v3');
+        const ordinal = afterCorrection.documents[0]!.split('\n')
+          .find((line) => line.includes(facts[2]!))
+          ?.match(/\[(\d+)\]/u)?.[1];
+        expect(ordinal).toBeDefined();
+        const replacement = '陈二接手审核';
+        const changed = await scripted(
+          replacement,
+          [
+            [
+              {
+                name: 'mcp__allrice__memory_remember',
+                args: {
+                  action: 'update',
+                  number: Number(ordinal),
+                  memoryClass: 'work_note',
+                  summary: replacement,
+                  details: null,
+                },
+              },
+            ],
+          ],
+          destination,
+        );
+        expect(changed.results).toEqual([
+          expect.objectContaining({ outcome: 'result' }),
+        ]);
+        const [result] = await db<{ ref: string }[]>`
+          select metadata#>>'{allriceEmployeeMemoryV4,nativeCall,callRef}' ref from allrice_memories
+          where instance_id=${employee.id} and summary=${replacement} and archived_at is null`;
+        await expect(
+          checkMemoryReceipt(
+            context,
+            {
+              workspaceId: f.workspace,
+              instanceId: employee.id,
+              reference: result!.ref,
+            },
+            signal,
+          ),
+        ).resolves.toEqual({ status: 'applied', current: true });
 
         // A clear invalidates frozen pins and blocks exact re-extraction from
         // a different native occurrence. An ordinary new chat still completes.

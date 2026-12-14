@@ -120,6 +120,8 @@ import {
   loadPersonalRuntimeSceneSkill,
   listPersonalRuntimeSceneSkills,
 } from './employee-runtime-content.ts';
+const employeeDetailsEndpoint =
+  '../../../../apps/web/app/api/v1/employee-instances/[id]/content/route.ts';
 const browser = vi.hoisted(() => ({ context: null as RequestContext | null }));
 function contentGate<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -5190,9 +5192,7 @@ suite(
         }
       }
       const counts: number[] = [];
-      const endpoint =
-        '../../../../apps/web/app/api/v1/employee-instances/[id]/content/route.ts';
-      const { GET } = (await import(endpoint)) as {
+      const { GET } = (await import(employeeDetailsEndpoint)) as {
         GET(
           request: Request,
           args: { params: Promise<{ id: string }> },
@@ -5223,13 +5223,17 @@ suite(
         const scalar = await getEffectiveEmployeeContent(s.a, s.instance.id);
         const trace = await traceMemory(f.db);
         try {
-          const response = await trace.measure('employee-detail', total, () =>
-            GET(
-              new Request(
-                `http://localhost/api/v1/employee-instances/${s.instance.id}/content`,
+          const response = await trace.measure(
+            'employee-detail',
+            total,
+            () =>
+              GET(
+                new Request(
+                  `http://localhost/api/v1/employee-instances/${s.instance.id}/content`,
+                ),
+                { params: Promise.resolve({ id: s.instance.id }) },
               ),
-              { params: Promise.resolve({ id: s.instance.id }) },
-            ),
+            2,
           );
           expect(response.status).toBe(200);
           expect(response.headers.get('cache-control')).toBe(
@@ -5237,7 +5241,14 @@ suite(
           );
           expect(response.headers.has('x-allrice-request-id')).toBe(true);
           const details = EmployeeDetailsSchema.parse(await response.json());
-          counts.push(trace.queries().length);
+          const queries = trace.queries();
+          counts.push(queries.length);
+          const starts = queries.flatMap((query, index) =>
+            query.trim().startsWith('begin') ? [index] : [],
+          );
+          expect(starts).toHaveLength(2);
+          expect(starts[1]! - starts[0]!).toBeLessThanOrEqual(21);
+          expect(queries.length - starts[1]!).toBeLessThanOrEqual(21);
           expect(details.content).toEqual(scalar);
           expect(details.content.layers).toHaveLength(3);
           expect(details.content.sources).toHaveLength(total);
@@ -5251,9 +5262,100 @@ suite(
       expect(counts[0]).toBeLessThanOrEqual(counts[1]!);
       expect(counts[1]).toBe(counts[2]);
       // The 50-reference sample also includes department-owned assets.
-      expect(counts[3]! - counts[1]!).toBeLessThanOrEqual(1);
-      expect(Math.max(...counts)).toBeLessThanOrEqual(20);
+      expect(counts[3]! - counts[1]!).toBeLessThanOrEqual(2);
+      expect(Math.max(...counts)).toBeLessThanOrEqual(40);
     });
+
+    it.each(['login expires', 'membership is withdrawn'] as const)(
+      'rejects employee details when %s after the original snapshot',
+      async (change) => {
+        const s = await setup();
+        const { GET } = await import(employeeDetailsEndpoint);
+        let reads = 0;
+        const database = new Proxy(f.db, {
+          get(db, key) {
+            if (key !== 'begin') return Reflect.get(db, key);
+            return async (...args: Parameters<typeof db.begin>) => {
+              const value = await Reflect.apply(db.begin, db, args);
+              if (++reads === 1) {
+                if (change === 'login expires')
+                  await db`update allrice_sessions set expires_at=clock_timestamp() where id=${s.a.sessionId!}`;
+                else
+                  await db`update allrice_memberships set active=false
+                  where organization_id=${s.a.organizationId} and user_id=${s.a.actor.id}`;
+              }
+              return value;
+            };
+          },
+        });
+        browser.context = s.a;
+        vi.mocked(client.getDatabase).mockReturnValue(database);
+        try {
+          const response = await GET(
+            new Request(
+              `http://localhost/api/v1/employee-instances/${s.instance.id}/content`,
+            ),
+            { params: Promise.resolve({ id: s.instance.id }) },
+          );
+          expect([401, 403]).toContain(response.status);
+          expect(await response.json()).not.toHaveProperty('profile');
+        } finally {
+          vi.mocked(client.getDatabase).mockReturnValue(f.db);
+        }
+      },
+    );
+
+    it.each([
+      [undefined, 500],
+      ['55P03', 503],
+      ['40001', 503],
+      ['40P01', 503],
+    ] as const)(
+      'diagnoses a quick details failure with SQLSTATE %s as %s',
+      async (code, status) => {
+        const s = await setup();
+        const { GET } = await import(employeeDetailsEndpoint);
+        const error = Object.assign(new Error('private marker'), {
+          code,
+          table_name: 'private table',
+        });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        browser.context = s.a;
+        vi.mocked(client.getDatabase).mockReturnValue(
+          new Proxy(f.db, {
+            get(db, key) {
+              if (key === 'begin') return () => Promise.reject(error);
+              return Reflect.get(db, key);
+            },
+          }),
+        );
+        try {
+          const response = await GET(
+            new Request(
+              `http://localhost/api/v1/employee-instances/${s.instance.id}/content`,
+            ),
+            { params: Promise.resolve({ id: s.instance.id }) },
+          );
+          expect(response.status).toBe(status);
+          expect(response.headers.get('x-allrice-request-id')).toBeTruthy();
+          expect(JSON.stringify(await response.json())).not.toContain(
+            'private marker',
+          );
+          expect(warn.mock.calls).toEqual([
+            [
+              '[employee-content] request',
+              expect.objectContaining({ sqlState: code, status }),
+            ],
+          ]);
+          expect(JSON.stringify(warn.mock.calls)).not.toContain(
+            'private table',
+          );
+        } finally {
+          warn.mockRestore();
+          vi.mocked(client.getDatabase).mockReturnValue(f.db);
+        }
+      },
+    );
 
     it('MET182 current details bind persona, general preferences and effective content to one authorized instance', async () => {
       const s = await setup();

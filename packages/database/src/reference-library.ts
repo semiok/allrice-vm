@@ -652,11 +652,13 @@ export async function readEmployeeReferenceSelections(
           checksum: string;
           size_bytes: number | string;
           text_ready: boolean;
+          retention_until: Date | null;
           publication: WorkbenchFilePolicy | null;
         })[]
       >`
     select s.*,r.id as revision_id,r.revision,r.file_name,r.description,r.definition,
-      r.checksum digest,o.checksum,o.size_bytes,coalesce(p.state='ready',false) text_ready,
+      r.checksum digest,o.checksum,o.size_bytes,o.retention_until,
+      coalesce(p.state='ready',false) text_ready,
       to_jsonb(policy) as publication
     from allrice_knowledge_revisions r
     join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
@@ -735,6 +737,7 @@ export async function readEmployeeReferenceSelections(
               ownership,
             }),
             publication: row.publication,
+            validBefore: row.retention_until?.getTime() ?? Infinity,
             canMaintain:
               !row.legacy_company_asset_id &&
               (decision.canMaintain ||

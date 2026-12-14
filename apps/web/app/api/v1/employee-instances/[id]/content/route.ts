@@ -42,7 +42,10 @@ export async function GET(
     );
   } catch (error) {
     failure = sqlState(error);
-    response = employeeHubErrorResponse(error, { logUnhandled: false });
+    response = employeeHubErrorResponse(error, {
+      logUnhandled: false,
+      lockUnavailable: true,
+    });
   }
   const elapsedMs = Math.round(performance.now() - started);
   response.headers.set('cache-control', 'private, no-store');

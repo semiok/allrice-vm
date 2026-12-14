@@ -145,6 +145,7 @@ suite('U1 employee details personal-memory entry', () => {
     const deletions: unknown[] = [];
     const deleteChecks: unknown[] = [];
     let deleted = false;
+    let clearApplied = false;
     let releaseDelete!: () => void;
     const deleteGate = new Promise<void>((resolve) => {
       releaseDelete = resolve;
@@ -195,6 +196,7 @@ suite('U1 employee details personal-memory entry', () => {
       if (request.method() === 'DELETE') {
         deletions.push(request.postDataJSON());
         await deleteGate;
+        if (mode === 'unreceived-delete') return route.abort('failed');
         deleted = true;
         if (mode === 'lost-delete-receipt' || mode === 'pending-delete-check')
           return route.abort('failed');
@@ -203,12 +205,23 @@ suite('U1 employee details personal-memory entry', () => {
       if (path.endsWith('/memories/check')) {
         const body = request.postDataJSON();
         deleteChecks.push(body);
+        if (mode === 'native-receipt') {
+          expect(body).toEqual({
+            instanceId: id(7),
+            workspaceId: id(4),
+            reference: id(2200),
+          });
+          return route.fulfill(json({ status: 'applied', current: true }));
+        }
         expect(body).toEqual({
           ...(deletions[0] as object),
           memoryId: memoryIdFor(id(7), 1000),
           workspaceId: id(4),
         });
-        if (mode === 'pending-delete-check' && deleteChecks.length === 1)
+        if (
+          mode === 'unreceived-delete' ||
+          (mode === 'pending-delete-check' && deleteChecks.length === 1)
+        )
           return route.fulfill(json({ status: 'unknown' }));
         return route.fulfill(
           json({
@@ -226,7 +239,10 @@ suite('U1 employee details personal-memory entry', () => {
           version: body.collectionVersion,
           check: url.searchParams.get('check') === '1',
         });
-        if (clears.length === 1) return route.abort('failed');
+        if (clears.length === 1) {
+          if (mode === 'lost-clear-receipt') clearApplied = true;
+          return route.abort('failed');
+        }
         return route.fulfill(
           json({
             status: 'applied',
@@ -240,6 +256,8 @@ suite('U1 employee details personal-memory entry', () => {
       if (deny) return route.fulfill(json({}, deny));
       const list = memoryPage(target, 1, 0);
       list.active[0]!.summary = target === id(7) ? '周报偏好' : '另一员工';
+      if (clearApplied && target === id(7))
+        list.active[0]!.summary = '清空后添加的记忆';
       list.active[0]!.resident = false;
       list.active[0]!.sourceLabel = 'AI 记住';
       list.counts.active = 27;
@@ -291,6 +309,20 @@ suite('U1 employee details personal-memory entry', () => {
     };
   }
 
+  it('checks the original native reference from the unknown tool result card', async () => {
+    const { page, button, deleteChecks, deletions } = await fixture(
+      390,
+      'native-receipt',
+    );
+    try {
+      await button('员工记忆 · 结果待核对').click();
+      await button('员工记忆 · 已执行').waitFor();
+      expect(deleteChecks).toHaveLength(1);
+      expect(deletions).toHaveLength(0);
+    } finally {
+      await page.close();
+    }
+  });
   it('keeps a delete in flight through dismissal and refresh, and submits it once with the original CAS', async () => {
     const { page, button, deletions, releaseDelete } = await fixture(390);
     try {
@@ -374,13 +406,64 @@ suite('U1 employee details personal-memory entry', () => {
       await button('员工记忆').click();
       await button('核对删除结果').waitFor();
       expect(deleteChecks).toHaveLength(1);
-      expect(reads).toEqual(readsBeforeReceipt);
+      expect(reads).toEqual([...readsBeforeReceipt, id(7)]);
       await button('核对删除结果').click();
+      await expect.poll(() => deleteChecks.length).toBe(2);
+      await button('核对删除结果').waitFor({ state: 'hidden' });
       await page.getByText('还没有员工记忆', { exact: true }).waitFor();
       expect(deleteChecks).toHaveLength(2);
       expect(deletions).toHaveLength(1);
     } finally {
       releaseDelete();
+      await page.close();
+    }
+  });
+  it('keeps the employee list available when the original DELETE never arrived', async () => {
+    const { page, button, deletions, deleteChecks, releaseDelete } =
+      await fixture(390, 'unreceived-delete');
+    try {
+      await button('员工记忆').click();
+      const memory = page.getByRole('button', { name: /^周报偏好/ });
+      await memory.click();
+      await button('删除').click();
+      await button('确认删除').click();
+      await expect.poll(() => deletions.length).toBe(1);
+      releaseDelete();
+      await button('核对删除结果').waitFor();
+      await page.reload();
+      await button('员工记忆').click();
+      await memory.waitFor();
+      await button('核对删除结果').click();
+      await expect.poll(() => deleteChecks.length).toBe(2);
+      await memory.waitFor();
+      expect(deletions).toHaveLength(1);
+    } finally {
+      releaseDelete();
+      await page.close();
+    }
+  });
+  it('restores the original clear key after an employee switch and reload', async () => {
+    const { page, button, clears } = await fixture(390, 'lost-clear-receipt');
+    try {
+      await button('员工记忆').click();
+      await button('清空员工记忆').click();
+      await button('确认清空').click();
+      await button('核对清空结果').waitFor();
+      await page
+        .locator('#switch-target')
+        .evaluate((node: HTMLElement) => node.click());
+      await button('员工记忆').click();
+      await page.getByRole('button', { name: /^另一员工/ }).waitFor();
+      expect(clears).toHaveLength(1);
+      await page.reload();
+      await button('员工记忆').click();
+      await button('核对清空结果').click();
+      await expect.poll(() => clears.length).toBe(2);
+      await button('核对清空结果').waitFor({ state: 'hidden' });
+      await page.getByRole('button', { name: /^清空后添加的记忆/ }).waitFor();
+      expect(clears).toHaveLength(2);
+      expect(clears[1]).toEqual({ ...clears[0], check: true });
+    } finally {
       await page.close();
     }
   });

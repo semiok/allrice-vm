@@ -380,16 +380,24 @@ export async function readEmployeeDetailWorkflowPackages(
   const objects = new Map(
     ids.length
       ? (
-          await sql<{ id: string; checksum: string }[]>`
-    select id,checksum from allrice_storage_objects where id=any(${ids}::uuid[])
+          await sql<
+            { id: string; checksum: string; retention_until: Date | null }[]
+          >`
+    select id,checksum,retention_until from allrice_storage_objects where id=any(${ids}::uuid[])
       and organization_id=${context.organizationId} and workspace_id=${context.workspaceId}
       and owner_id=${context.actor.id} and state='ready' and immutable and deleted_at is null
       and (retention_until is null or retention_until>clock_timestamp())`
-        ).map(({ id, checksum }) => [id, checksum])
+        ).map((row) => [row.id, row])
       : [],
   );
   const byScene = new Map<string | null, EmployeeContentReference[]>();
   return {
+    validBefore: Math.min(
+      Infinity,
+      ...[...objects.values()].map(
+        ({ retention_until }) => retention_until?.getTime() ?? Infinity,
+      ),
+    ),
     methods: [...packages.values()].map(
       ({ package: value }) => value.manifest.method,
     ),
@@ -419,7 +427,8 @@ export async function readEmployeeDetailWorkflowPackages(
             value.package.workflow.status === 'published' &&
             methodAvailable(manifest.method) &&
             refs(manifest).every(
-              ({ objectId, checksum }) => objects.get(objectId) === checksum,
+              ({ objectId, checksum }) =>
+                objects.get(objectId)?.checksum === checksum,
             ),
         ),
       };

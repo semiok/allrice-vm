@@ -134,7 +134,7 @@ function EmployeeMemoryManager(
   const [draft, setDraft] = useState<Draft>();
   const [expanded, setExpanded] = useState<EmployeeMemoryRecord>();
   const [deleting, setDeleting] = useState<DeleteConfirmation>();
-  const [clear, setClear] = useState<Clear>();
+  const [clearDraft, setClear] = useState<Clear>();
   const [error, setError] = useState('');
   const [discard, setDiscard] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -152,6 +152,7 @@ function EmployeeMemoryManager(
       readSource: personalEmployeeMemorySourceReader(props.headers),
     }),
   );
+  const clear = clearDraft ?? client.pendingClear();
   const {
     revoke,
     onAuthenticationRequired,
@@ -307,7 +308,7 @@ function EmployeeMemoryManager(
           cause.reason === 'cas_conflict'
         )
           refresh();
-        else if (!client.hasPendingDelete()) setError(memoryReadFailed);
+        else setError(memoryReadFailed);
       } finally {
         if (!signal.aborted) setLoading(false);
       }
@@ -351,7 +352,7 @@ function EmployeeMemoryManager(
     client.hasPendingDelete();
   const waitingForDeleteReceipt =
     canCheckDelete || (deleting?.checkOnly && !saving);
-  const notice = waitingForDeleteReceipt ? memoryUnknown : error;
+  const notice = error || (waitingForDeleteReceipt ? memoryUnknown : '');
   // r1-exempt(own-text): 只比对本页固定的读取失败提示，决定是否展示重新读取按钮。
   const canRetryRead = notice === memoryReadFailed;
   const retryList = () => {
@@ -370,6 +371,7 @@ function EmployeeMemoryManager(
           clear.key,
           !!clear.unknown,
           lifetime.signal,
+          clear.count,
         );
       else if (deleting) {
         if (deleting.checkOnly) await client.checkDelete(deleting.row.id);
@@ -586,6 +588,7 @@ function EmployeeMemoryManager(
                 </Button>
                 <Button
                   size="field"
+                  disabled={saving || client.hasPendingDelete(expanded.id)}
                   onClick={() =>
                     setDraft({
                       row: expanded,

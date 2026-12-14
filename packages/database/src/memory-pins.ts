@@ -150,15 +150,27 @@ export async function qualifyMemoryOrigins(
     }
   }
   if (archiveByThread.size) {
-    // Retirement may commit while the session SHARE above waits. Read the
-    // audit row in the next statement, with the archive timestamp locked.
-    const retired = await tx<{ id: string }[]>`
+    // The positive Guest archive receipt and a retirement can land while
+    // waiting for the Session lock. Historic rows without either reason are
+    // ambiguous and must not attest an independently readable source.
+    const qualifiedArchives = await tx<{ id: string }[]>`
       select s.id from allrice_chat_sessions s join allrice_audit_events e
         on e.organization_id=s.organization_id and e.occurred_at=s.archived_at
         and e.workspace_id=s.workspace_id and e.actor_id=s.owner_id and e.resource_id=s.id
       where s.id=any(${[...archiveByThread.keys()]}::uuid[])
-        and e.resource_type='chat_session' and e.action='session.retire_native_root'`;
-    for (const { id } of retired) roots.delete(id);
+        and e.resource_type='chat_session' and e.action='session.archive_native_root'
+        and e.decision='recorded' and e.reason='native_archive_confirmed'
+        and not exists (
+          select 1 from allrice_audit_events retired
+          where retired.organization_id=s.organization_id and retired.workspace_id=s.workspace_id
+            and retired.actor_id=s.owner_id and retired.resource_id=s.id
+            and retired.resource_type='chat_session' and retired.action='session.retire_native_root'
+            and retired.occurred_at=s.archived_at
+        )`;
+    const confirmed = new Set(qualifiedArchives.map(({ id }) => id));
+    for (const id of archiveByThread.keys()) {
+      if (!confirmed.has(id)) roots.delete(id);
+    }
   }
   if (caller && !allowed.has('caller:' + caller.messageId))
     throw new DataAccessError('authorization_denied');

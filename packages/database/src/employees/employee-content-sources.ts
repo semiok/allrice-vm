@@ -351,13 +351,17 @@ async function readRegistryAcl(
     where knowledge_revision_id=any(${revisionIds}::uuid[]) order by id ${lock ? sql`for share` : sql``}`;
 }
 
-type SelectedReference =
+type SelectedReferenceWithValidity =
   Awaited<ReturnType<typeof readEmployeeReferenceSelections>> extends Map<
     string,
     infer T
   >
     ? T
     : never;
+type SelectedReference = Pick<
+  SelectedReferenceWithValidity,
+  'selection' | 'publication' | 'canMaintain'
+>;
 function projectReferenceSource(
   ref: EmployeeContentReference,
   ownership: ContentScope,
@@ -501,6 +505,11 @@ export async function readDetailSourceSnapshot(
     assetAccess.set(key, access.get(ownerships[index]!)!);
   }
   const snapshot = {
+    validBefore: Math.min(
+      packages?.validBefore ?? Infinity,
+      ...[...references.values()].map(({ validBefore }) => validBefore),
+      ...memoryRows.map(({ expires_at }) => expires_at?.getTime() ?? Infinity),
+    ),
     assets,
     assetAccess,
     references,

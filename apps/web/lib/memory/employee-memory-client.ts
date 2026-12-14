@@ -1,5 +1,6 @@
 import {
   ApiErrorSchema,
+  ClearEmployeeMemorySchema,
   MemoryReceiptQuerySchema,
   EmployeeMemoryDetailResponseSchema,
   EmployeeMemoryListSchema,
@@ -49,58 +50,66 @@ type Identity = {
 export type MemoryWriteStore = Map<string, Identity>;
 type DeleteReceipt = z.output<typeof MemoryDeleteReceiptQuerySchema>;
 type PendingDelete = { receipt: DeleteReceipt; inFlight: boolean };
-const pageDeletes = new WeakMap<
-  Window,
-  Map<string, Map<string, PendingDelete>>
->();
-const ownerDeletes = new WeakMap<
+type ClearReceipt = z.output<typeof ClearEmployeeMemorySchema>;
+type PendingClear = { receipt: ClearReceipt; count: number; inFlight: boolean };
+type PendingMemoryWrites = {
+  deletes: Map<string, PendingDelete>;
+  clear?: PendingClear;
+};
+const pageWrites = new WeakMap<Window, Map<string, PendingMemoryWrites>>();
+const ownerWrites = new WeakMap<
   MemoryWriteStore,
-  Map<string, Map<string, PendingDelete>>
+  Map<string, PendingMemoryWrites>
 >();
 
-function employeeDeleteReceipts(
-  target: MemoryTarget,
-  writes: MemoryWriteStore,
-) {
+function employeeWriteReceipts(target: MemoryTarget, writes: MemoryWriteStore) {
   const login = target.headers['x-allrice-expected-session-id'];
-  const viewer = target.headers['x-allrice-expected-viewer-id'];
   const key =
-    'allrice:memory-delete:' +
+    'allrice:memory-receipts:' +
     JSON.stringify([
       login ?? target.scopeId,
-      viewer,
+      target.headers['x-allrice-expected-viewer-id'],
       target.headers['x-allrice-organization-id'],
       target.workspaceId,
       target.instanceId,
     ]);
   const host = typeof window === 'undefined' || !login ? undefined : window;
-  let scopes = host ? pageDeletes.get(host) : ownerDeletes.get(writes);
+  let scopes = host ? pageWrites.get(host) : ownerWrites.get(writes);
   if (!scopes) {
     scopes = new Map();
-    if (host) pageDeletes.set(host, scopes);
-    else ownerDeletes.set(writes, scopes);
+    if (host) pageWrites.set(host, scopes);
+    else ownerWrites.set(writes, scopes);
   }
   let pending = scopes.get(key);
   if (!pending) {
-    pending = new Map();
+    pending = { deletes: new Map() };
     scopes.set(key, pending);
     try {
-      for (const value of JSON.parse(
-        host?.sessionStorage.getItem(key) ?? '[]',
-      )) {
+      const stored = JSON.parse(host?.sessionStorage.getItem(key) ?? '{}');
+      for (const value of stored.deletes ?? []) {
         const parsed = MemoryDeleteReceiptQuerySchema.safeParse(value);
         if (
           parsed.success &&
           parsed.data.workspaceId === target.workspaceId &&
           parsed.data.instanceId === target.instanceId
         )
-          pending.set(parsed.data.memoryId, {
+          pending.deletes.set(parsed.data.memoryId, {
             receipt: parsed.data,
             inFlight: false,
           });
       }
+      const clear = ClearEmployeeMemorySchema.safeParse(stored.clear?.receipt);
+      const count = stored.clear?.count;
+      if (
+        clear.success &&
+        clear.data.workspaceId === target.workspaceId &&
+        clear.data.instanceId === target.instanceId &&
+        Number.isSafeInteger(count) &&
+        count >= 0
+      )
+        pending.clear = { receipt: clear.data, count, inFlight: false };
     } catch {
-      // The document still holds the original attempt if browser storage is unavailable.
+      // The document still holds original attempts if browser storage is unavailable.
     }
   }
   const records = pending;
@@ -109,14 +118,23 @@ function employeeDeleteReceipts(
     persist() {
       if (!host) return;
       try {
-        if (!records.size) host.sessionStorage.removeItem(key);
+        if (!records.deletes.size && !records.clear)
+          host.sessionStorage.removeItem(key);
         else
           host.sessionStorage.setItem(
             key,
-            JSON.stringify([...records.values()].map(({ receipt }) => receipt)),
+            JSON.stringify({
+              deletes: [...records.deletes.values()].map(
+                ({ receipt }) => receipt,
+              ),
+              clear: records.clear && {
+                receipt: records.clear.receipt,
+                count: records.clear.count,
+              },
+            }),
           );
       } catch {
-        // A storage failure cannot change the operation's receipt.
+        // A storage failure cannot change an operation's receipt.
       }
     },
   };
@@ -242,6 +260,35 @@ async function digest(value: unknown) {
   ).join('');
 }
 
+export async function checkEmployeeMemoryReceipt(
+  target: Omit<MemoryTarget, 'scopeId'>,
+  reference: string,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const { workspaceId, instanceId, headers } = target;
+  const response = await fetch('/api/v1/memories/check', {
+    method: 'POST',
+    signal,
+    cache: 'no-store',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body: JSON.stringify(
+      MemoryReceiptQuerySchema.parse({ workspaceId, instanceId, reference }),
+    ),
+  });
+  if (!response.ok) await rejectResponse(response);
+  const result = await response.json();
+  signal.throwIfAborted();
+  if (
+    response.status !== 200 ||
+    !['applied', 'no_change'].includes(result?.status) ||
+    typeof result.current !== 'boolean'
+  )
+    return 'unknown';
+  if (result.status === 'no_change') return 'no_change';
+  return result.current ? 'applied' : 'changed';
+}
+
 /** Requests bind the authenticated target at construction. A caller must discard
  * late results after scope changes; no response fabricates owner/scope echoes. */
 export function employeeMemoryClient(
@@ -260,10 +307,8 @@ export function employeeMemoryClient(
     instanceId: target.instanceId,
   };
   const sourceReader = options.readSource;
-  const { pending: deletes, persist: persistDeletes } = employeeDeleteReceipts(
-    target,
-    writes,
-  );
+  const { pending, persist } = employeeWriteReceipts(target, writes);
+  const { deletes } = pending;
   const { lifetimeSignal, assertCurrent } = options;
   const combineSignal = (signal?: AbortSignal) =>
     signal && lifetimeSignal
@@ -324,6 +369,7 @@ export function employeeMemoryClient(
     pair?: MemoryPair,
   ) {
     check(lifetimeSignal);
+    if (row && deletes.has(row.id)) throw new MemoryClientError(memoryUnknown);
     // The complete request signature identifies an intent, excluding CAS. If an
     // uncertain operation is explicitly retried after a refresh, both its key
     // AND original CAS survive. Explicitly changed content is a different
@@ -465,7 +511,7 @@ export function employeeMemoryClient(
       )
         throw new MemoryClientError(memoryUnknown);
       deletes.delete(receipt.memoryId);
-      persistDeletes();
+      persist();
       confirmed = true;
     } finally {
       operation.inFlight = false;
@@ -489,7 +535,7 @@ export function employeeMemoryClient(
     const settle = options.beginWrite?.('memory:' + mutation.idempotencyKey);
     const operation = { receipt, inFlight: true };
     deletes.set(memoryId, operation);
-    persistDeletes();
+    persist();
     let outcome: boolean | 'recorded' = false;
     try {
       const response = await fetch(
@@ -514,7 +560,7 @@ export function employeeMemoryClient(
       operation.inFlight = false;
       if (outcome) {
         deletes.delete(memoryId);
-        persistDeletes();
+        persist();
       }
       settle?.(outcome);
     }
@@ -522,8 +568,62 @@ export function employeeMemoryClient(
   }
 
   async function reconcileDeletes(signal?: AbortSignal) {
-    for (const operation of deletes.values())
-      await reconcileDelete(operation, signal);
+    for (const operation of deletes.values()) {
+      if (operation.inFlight) continue;
+      try {
+        await reconcileDelete(operation, signal);
+      } catch (error) {
+        check(combineSignal(signal));
+        if (error instanceof MemoryAccessLost) throw error;
+        // A miss retains the original key and does not block authorized reads.
+      }
+    }
+  }
+
+  async function submitClear(
+    operation: PendingClear,
+    checkOnly: boolean,
+    signal: AbortSignal,
+  ) {
+    const active = combineSignal(signal);
+    check(active);
+    if (operation.inFlight) throw new MemoryClientError(memoryUnknown);
+    operation.inFlight = true;
+    const { receipt } = operation;
+    let confirmed = false;
+    try {
+      const response = await fetch(
+        '/api/v1/memories/clear' + (checkOnly ? '?check=1' : ''),
+        {
+          method: 'POST',
+          keepalive: !checkOnly,
+          signal: checkOnly ? active : undefined,
+          cache: 'no-store',
+          headers: { ...headers, 'content-type': 'application/json' },
+          body: JSON.stringify(receipt),
+        },
+      );
+      if (!response.ok) await rejectResponse(response);
+      const value = await response.json();
+      if (
+        response.status !== 200 ||
+        value?.operationKey !== receipt.idempotencyKey ||
+        !['applied', 'no_change'].includes(value.status)
+      )
+        throw new MemoryClientError(memoryUnknown);
+      confirmed = true;
+      check(active);
+    } catch (error) {
+      if (!checkOnly && error instanceof MemoryClientError && error.definitive)
+        confirmed = true;
+      throw error;
+    } finally {
+      operation.inFlight = false;
+      if (confirmed) {
+        pending.clear = undefined;
+        persist();
+      }
+    }
   }
 
   return {
@@ -534,60 +634,51 @@ export function employeeMemoryClient(
       if (operation) await reconcileDelete(operation);
     },
     async receipt(reference: string, signal: AbortSignal) {
-      const active = combineSignal(signal);
+      const active = combineSignal(signal) ?? signal;
       check(active);
-      const response = await fetch('/api/v1/memories/check', {
-        method: 'POST',
-        signal: active,
-        headers: { ...headers, 'content-type': 'application/json' },
-        body: JSON.stringify(
-          MemoryReceiptQuerySchema.parse({ ...sourceTarget, reference }),
-        ),
-      });
-      if (!response.ok) await rejectResponse(response);
-      const result = await response.json();
+      const status = await checkEmployeeMemoryReceipt(
+        { ...sourceTarget, headers },
+        reference,
+        active,
+      );
       check(active);
-      if (
-        response.status !== 200 ||
-        !['applied', 'no_change'].includes(result?.status) ||
-        typeof result.current !== 'boolean'
-      )
-        return memoryUnknown;
-      if (result.status === 'no_change') return '原操作没有修改记忆。';
-      return result.current
-        ? '已执行，结果仍然有效。'
-        : '已执行，条目后来有变化。';
+      return {
+        applied: '已执行，结果仍然有效。',
+        no_change: '原操作没有修改记忆。',
+        changed: '已执行，条目后来有变化。',
+        unknown: memoryUnknown,
+      }[status];
     },
     async clear(
       collectionVersion: string,
       idempotencyKey: string,
       checkOnly: boolean,
       signal: AbortSignal,
+      count: number,
     ) {
-      const active = combineSignal(signal);
-      check(active);
-      const response = await fetch(
-        '/api/v1/memories/clear' + (checkOnly ? '?check=1' : ''),
-        {
-          method: 'POST',
-          signal: active,
-          headers: { ...headers, 'content-type': 'application/json' },
-          body: JSON.stringify({
-            ...sourceTarget,
-            collectionVersion,
-            idempotencyKey,
-          }),
-        },
+      check(combineSignal(signal));
+      if (pending.clear) return submitClear(pending.clear, true, signal);
+      if (checkOnly) return;
+      if (deletes.size) throw new MemoryClientError(memoryUnknown, true);
+      const receipt = ClearEmployeeMemorySchema.parse({
+        ...sourceTarget,
+        collectionVersion,
+        idempotencyKey,
+      });
+      pending.clear = { receipt, count, inFlight: false };
+      persist();
+      return submitClear(pending.clear, false, signal);
+    },
+    pendingClear() {
+      const operation = pending.clear;
+      return (
+        operation && {
+          version: operation.receipt.collectionVersion,
+          key: operation.receipt.idempotencyKey,
+          count: operation.count,
+          unknown: true,
+        }
       );
-      if (!response.ok) await rejectResponse(response);
-      const value = await response.json();
-      check(active);
-      if (
-        response.status !== 200 ||
-        value?.operationKey !== idempotencyKey ||
-        !['applied', 'no_change'].includes(value.status)
-      )
-        throw new MemoryClientError(memoryUnknown);
     },
     async list(
       signal?: AbortSignal,

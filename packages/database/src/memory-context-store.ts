@@ -118,6 +118,7 @@ export async function prepareMemoryContext(
   draftInput?:
     MemoryContextStorageDraft | (() => Promise<MemoryContextStorageDraft>),
   operationKey?: string,
+  receiptOnly = false,
 ) {
   const [previous] = await tx<
     StoredRow[]
@@ -134,7 +135,7 @@ export async function prepareMemoryContext(
   const check = await prepareMemoryOrigins(
     tx,
     key,
-    pins.map((p) => p.id),
+    receiptOnly ? [] : pins.map((p) => p.id),
     qualify,
     operationKey,
     undefined,

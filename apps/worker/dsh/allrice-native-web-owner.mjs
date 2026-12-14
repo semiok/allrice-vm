@@ -1609,7 +1609,11 @@ export function observeNativePrompts(
           if (remember && !matchesCommittedToolArguments(call, args))
             return false;
           if (remember && observer.rememberOutcomeUnknown)
-            return observer.rememberOutcomeUnknown;
+            return acceptReply({
+              outcome: 'rejected',
+              code: 'MEMORY_PREDECESSOR_UNKNOWN',
+              text: '前一项记忆操作的结果待核对。本项未执行。',
+            });
           const memoryFact =
             remember && version === quotedMemoryVersion
               ? proveNativeMemoryFact(args, attempt.memoryWriteText)

@@ -90,10 +90,13 @@ import {
   type MemoryRow,
 } from './employee-memory-mutation.ts';
 import {
+  nativeMemorySource,
   preparePendingNativeMemorySource,
   requireLegacyMemorySessionSource,
   requirePendingNativeMemorySource,
 } from '../memory-native-source.ts';
+import { qualifyMemoryOrigins } from '../memory-pins.ts';
+import { residentNativeSourceQualifier } from '../memory-runtime-workflow.ts';
 import { assertEmployeeChatHumanSource } from '../employees/employee-chat-authority.ts';
 import { employeeAccessTransaction } from '../employees/employee-access-cancellation.ts';
 import { captureReferenceSelections } from '../reference-runtime.ts';
@@ -3312,18 +3315,43 @@ async function correctEmployeeMemoryRecord<
     const [origin] = await tx<
       MemoryRow[]
     >`select m.* from allrice_memories m where m.id=${memoryId} and ${ordinaryMemoryPredicate(tx, scope)} and m.archived_at is null`;
-    const nativeSource = await preparePendingNativeMemorySource(
-      tx,
-      context,
-      scope,
-      memoryId,
-    );
-    if (
+    const currentNative =
+      origin?.lifecycle_state === 'durable' &&
+      origin.trust_level === 'derived' &&
+      String(origin.metadata?.memoryWriteVersion) === '3' &&
+      nativeMemorySource(origin.metadata, true);
+    const [archivedSource] = currentNative
+      ? await tx<{ archived: boolean }[]>`
+          select archived_at is not null as archived from allrice_chat_sessions
+          where id=${currentNative.threadId} and organization_id=${scope.organizationId}
+            and workspace_id=${scope.workspaceId} and owner_id=${scope.ownerId}
+            and coalesce(employee_instance_id,employee_assignment_id)=${scope.instanceId}`
+      : [];
+    if (origin && archivedSource?.archived) {
+      const candidate = {
+        ...origin,
+        metadata: origin.metadata,
+        native_source: true,
+      };
+      const proof = await qualifyMemoryOrigins(tx, scope, [candidate], {
+        qualify: residentNativeSourceQualifier(tx, scope, true),
+        sourceMode: 'resident',
+      });
+      if (!proof.permitted(candidate))
+        throw new DataAccessError('authorization_denied');
+    } else if (
       origin &&
       (origin.lifecycle_state !== 'durable' ||
         origin.trust_level !== 'user_confirmed')
-    )
+    ) {
+      const nativeSource = await preparePendingNativeMemorySource(
+        tx,
+        context,
+        scope,
+        memoryId,
+      );
       await assertPendingMemorySource(tx, context, scope, origin, nativeSource);
+    }
     await lockEmployeeMemoryOrder(tx, scope);
     await lockPersonalMemorySource(tx, scope, memoryId);
     return memoryOperation(

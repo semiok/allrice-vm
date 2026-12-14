@@ -852,7 +852,12 @@ suite('memory public management port: real transactions without a Run', () => {
     const port = createEmployeeMemoryPort({
       qualification: {
         async requireCurrentAccess() {
-          if (++checks === 2) denied = true;
+          if (++checks === 2) {
+            denied = true;
+            throw Object.assign(Error('late qualification lock failed'), {
+              code: '40001',
+            });
+          }
           if (denied) throw new DataAccessError('authorization_denied');
         },
       },
@@ -863,6 +868,9 @@ suite('memory public management port: real transactions without a Run', () => {
     });
     expect(consumer.client.hasPendingDelete(memory.id)).toBe(true);
     expect(consumer.replies.map(({ status }) => status)).toEqual([500]);
+    expect(JSON.parse(consumer.replies[0]!.text)).toMatchObject({
+      error: { code: 'INTERNAL_ERROR', retryable: false },
+    });
     const key = consumer.requests[0]!.idempotencyKey;
     const committed = await snapshot(memory.id);
     await expect(consumer.client.remove(memory)).rejects.toMatchObject({

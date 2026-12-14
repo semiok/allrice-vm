@@ -84,7 +84,10 @@ export async function residentCandidates(
   >`
   select m.id,m.revision,m.summary,m.details,m.details is not null "hasDetails",
     m.source_type,m.source_id,m.metadata,m.metadata ? 'allriceEmployeeMemoryV4' native_source
-  from allrice_memories m where ${personalMemoryIndexReadPredicate(sql, scope)}
+  from allrice_memories m join allrice_memory_revisions r
+    on r.memory_id=m.id and r.organization_id=m.organization_id and r.workspace_id=m.workspace_id
+    and r.revision=m.revision and r.summary=m.summary and r.details is not distinct from m.details
+  where ${personalMemoryIndexReadPredicate(sql, scope)}
     ${id ? sql`and m.id=${id}` : sql``}
   order by greatest(m.updated_at,m.last_recalled_at) desc,m.id desc limit ${memoryIndexMaxPins + 1}`;
 }

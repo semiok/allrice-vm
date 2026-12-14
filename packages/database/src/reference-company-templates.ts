@@ -38,11 +38,12 @@ export function selectLegacyReferenceRevision(
   revisionId: string | postgres.Fragment,
   assetId: string | postgres.Fragment,
 ) {
-  return sql`select r.id from allrice_knowledge_revisions r
-    join allrice_company_asset_publications p on p.asset_id=r.legacy_company_asset_id and p.revision_id=r.legacy_company_revision_id
+  return sql`select legacy_revision.id from allrice_knowledge_revisions legacy_revision
+    join allrice_company_asset_publications p on p.asset_id=legacy_revision.legacy_company_asset_id
+      and p.revision_id=legacy_revision.legacy_company_revision_id
     join allrice_company_asset_revisions cr on cr.asset_id=p.asset_id and cr.id=p.revision_id
-    join allrice_storage_objects o on o.id=cr.snapshot_object_id and o.id=r.file_object_id
-    where r.id=${revisionId} and p.asset_id=${assetId} and o.organization_id=cr.organization_id
+    join allrice_storage_objects o on o.id=cr.snapshot_object_id and o.id=legacy_revision.file_object_id
+    where legacy_revision.id=${revisionId} and p.asset_id=${assetId} and o.organization_id=cr.organization_id
       and o.state='ready' and o.immutable and o.deleted_at is null and o.retention_until is null
       and cr.file_metadata->>'checksum'=o.checksum and (cr.file_metadata->>'sizeBytes')::bigint=o.size_bytes
       and cr.file_metadata->>'mediaType'=o.media_type`;

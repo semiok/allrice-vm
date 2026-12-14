@@ -493,9 +493,32 @@ suite(
               throw Error('fixture_actual_execution_denied');
             return this.source(selector, row);
           },
-          storedSources: async (selectors) => {
+          qualifyStoredSources: async (origins) => {
             const row = await readSource();
-            return selectors.map((selector) => this.source(selector, row));
+            const allowed = new Set<string>();
+            for (const origin of origins) {
+              const stored = nativeMemorySource(origin.metadata, true);
+              if (!stored) continue;
+              const resolved = this.source(
+                {
+                  scope: stored.scope,
+                  threadId: stored.threadId,
+                  b: stored.b,
+                  executionBoundaryRef: stored.executionBoundaryRef,
+                  rootOriginRef: stored.rootOriginRef,
+                  nativeCall: stored.nativeCall,
+                },
+                row,
+              );
+              if (
+                resolved.sourceRef === stored.sourceRef &&
+                resolved.kind === stored.kind &&
+                resolved.proof.version === stored.proof.version &&
+                resolved.proof.digest === stored.proof.digest
+              )
+                allowed.add(origin.id);
+            }
+            return { allowed };
           },
           storedSource: async (selector) => {
             // Deliberately independent of execution_live. Current source and

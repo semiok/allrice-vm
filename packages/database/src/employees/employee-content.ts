@@ -1,5 +1,6 @@
 import { builtinModules } from '../builtin-modules.ts';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   EmployeeContentMutationSchema,
   EmployeeContentManifestSchema,
@@ -1685,49 +1686,76 @@ export async function getEmployeeDetails(
   db = getDatabase(),
 ) {
   const instanceId = UuidSchema.parse(instanceIdInput);
-  return db.begin('isolation level repeatable read read only', (tx) =>
-    withContentPrincipalReadSnapshot(tx, context, async () => {
-      const instance = await getEmployeeInstance(context, instanceId, tx);
-      const target = await resolveTarget(
-        context,
-        { kind: 'instance', instanceId },
-        tx,
-        false,
-        instance,
-      );
-      const principal = await readContentPrincipal(context, tx);
-      if (!principal) throw new DataAccessError('authorization_denied');
-      const snapshot = await readDetailsContentSnapshot(
-        context,
-        target,
-        instance,
-        principal,
-        tx,
-      );
-      return EmployeeDetailsSchema.parse({
-        profile: {
-          canManageMemory:
-            principal.writable && builtinModules['employee-memory'],
-          ...(await readDetailsProfile(
-            context,
-            target,
-            instance,
-            tx,
-            principal.writable,
-            true,
-            snapshot.version,
-            instance,
-          )),
-        },
-        content: await readEffectiveContent(
+  const read = () =>
+    db.begin('isolation level repeatable read read only', (tx) =>
+      withContentPrincipalReadSnapshot(tx, context, async () => {
+        const instance = await getEmployeeInstance(context, instanceId, tx);
+        const target = await resolveTarget(
+          context,
+          { kind: 'instance', instanceId },
+          tx,
+          false,
+          instance,
+        );
+        const principal = await readContentPrincipal(context, tx);
+        if (!principal) throw new DataAccessError('authorization_denied');
+        const snapshot = await readDetailsContentSnapshot(
           context,
           target,
-          instanceId,
+          instance,
+          principal,
           tx,
-          undefined,
-          snapshot,
-        ),
-      });
-    }),
-  );
+        );
+        const details = EmployeeDetailsSchema.parse({
+          profile: {
+            canManageMemory:
+              principal.writable && builtinModules['employee-memory'],
+            ...(await readDetailsProfile(
+              context,
+              target,
+              instance,
+              tx,
+              principal.writable,
+              true,
+              snapshot.version,
+              instance,
+            )),
+          },
+          content: await readEffectiveContent(
+            context,
+            target,
+            instanceId,
+            tx,
+            undefined,
+            snapshot,
+          ),
+        });
+        const sessionId = context.sessionId;
+        const [login] = sessionId
+          ? await tx<{ expires_at: Date }[]>`
+            select expires_at from allrice_sessions
+            where id=${sessionId} and user_id=${principal.userId} and revoked_at is null
+              and expires_at>clock_timestamp()`
+          : [];
+        if (sessionId && !login)
+          throw new DataAccessError('authentication_required');
+        return {
+          details,
+          validBefore: Math.min(
+            snapshot.sources.validBefore,
+            login?.expires_at.getTime() ?? Infinity,
+          ),
+        };
+      }),
+    );
+  const before = await read();
+  // The read snapshot no longer occupies a transaction. Resolve the same
+  // bounded access/version projection at delivery with a fresh snapshot.
+  const current = await read();
+  if (
+    Date.now() >= Math.min(before.validBefore, current.validBefore) ||
+    !isDeepStrictEqual(before.details, current.details)
+  )
+    throw new DataAccessError('authorization_denied');
+  return before.details;
 }

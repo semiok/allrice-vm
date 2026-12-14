@@ -33,8 +33,10 @@ type Evidence = {
   action: MemoryAction['action'] | 'clear';
   rootContextRef: string;
   sourceDigest: string;
+  nativeFactDigest?: string;
+  originalPairDigest?: string;
 };
-type Receipt = Evidence & {
+export type MemoryActionReceipt = Evidence & {
   actor: 'owner' | 'assistant';
   kind: 'clear' | 'memory';
   version: 3;
@@ -48,6 +50,7 @@ type Receipt = Evidence & {
   archiveRevision?: number;
   clearKey?: string | null;
 };
+type Receipt = MemoryActionReceipt;
 export function operationScope(tx: Tx, s: Scope) {
   return tx`organization_id=${s.organizationId} and workspace_id=${s.workspaceId} and owner_id=${s.ownerId} and instance_id=${s.instanceId}`;
 }
@@ -70,6 +73,7 @@ function binding(s: Scope, key: string, requestDigest: string, e: Evidence) {
     e.sourceDigest,
     e.rootContextRef,
     e.sourceMessageId ?? null,
+    ...(e.nativeFactDigest ? [e.nativeFactDigest, e.originalPairDigest] : []),
   ]);
 }
 export function effect(key: string, r: Receipt, current: boolean) {
@@ -217,7 +221,26 @@ type ActionSource = {
   sourceDigest: string;
   factSource: string;
   reauthorizedBy?: string;
+  nativeFactDigest?: string;
 };
+
+function matchesArchivedFact(
+  tx: Tx,
+  alias: 'm' | 'old',
+  pair: { summary: string; details: string | null },
+) {
+  const summary = tx(alias + '.summary');
+  const details = tx(alias + '.details');
+  return tx`(
+    coalesce(${details},${summary})=coalesce(${pair.details}::text,${pair.summary})
+    or ${details}=${pair.summary}
+    or ${summary}=${pair.details}::text
+    or (${summary}=${pair.summary} and (
+      ${pair.details}::text is null or ${details} is null
+      or strpos(${details},${pair.details}::text)>0 or strpos(${pair.details}::text,${details})>0
+    ))
+  )`;
+}
 type Snapshot = {
   rootContextRef: string;
   pins: MemoryIndexPin[];
@@ -286,13 +309,11 @@ export async function applyMemoryAction(
  and (m.id=any(${ids}::uuid[]) ${pair ? tx`or m.summary=${pair.summary}` : tx``})) ${
    pair
      ? tx`or (m.archived_at is not null
- and ((m.summary=${pair.summary} and (m.details is null or m.details is not distinct from ${pair.details}::text))
-   or (m.details is not null and m.details=${pair.details}::text)
+ and (${matchesArchivedFact(tx, 'm', pair)}
    or exists (
      select 1 from allrice_memory_revisions old
      where old.memory_id=m.id and old.organization_id=m.organization_id and old.workspace_id=m.workspace_id
-       and ((old.summary=${pair.summary} and (old.details is null or old.details is not distinct from ${pair.details}::text))
-         or (old.details is not null and old.details=${pair.details}::text))
+       and ${matchesArchivedFact(tx, 'old', pair)}
    ))
  and (m.metadata->>'factSource' is not distinct from ${source.factSource}
    or not exists (
@@ -398,6 +419,10 @@ export async function applyMemoryAction(
  values(${s.organizationId},${s.workspaceId},${s.ownerId},'memory.delete','memory',${old.id},'allowed',${action.reason},${context.requestId})`;
   }
   if (action.action !== 'forget' && pair) {
+    if (source.nativeFactDigest) {
+      receipt.nativeFactDigest = source.nativeFactDigest;
+      receipt.originalPairDigest = memoryPairDigest(pair);
+    }
     result = await insertEmployeeMemoryPair(tx, context, s, pair, {
       sourceType: 'message',
       sourceId: source.sourceId,
