@@ -1,10 +1,8 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
-const execute = promisify(execFile);
-
 async function osRead(file: string, args: string[], signal: AbortSignal) {
-  const { stdout, stderr } = await execute(file, args, {
+  const { stdout, stderr } = await promisify(execFile)(file, args, {
     env: { LC_ALL: 'C', NODE_ENV: 'production' },
     signal,
     timeout: 1_500,
