@@ -136,6 +136,7 @@ function retryableAccountObservation(error: unknown): boolean {
 
 export function promptAcceptanceRpcResult(receipt: {
   nativeAccepted: boolean;
+  nativeNotAccepted?: true;
   state: string;
 }) {
   if (receipt.nativeAccepted)
@@ -154,7 +155,9 @@ export function promptAcceptanceRpcResult(receipt: {
       ok: false as const,
       error: {
         code: 'gateway/unavailable',
-        message: 'ENTRY_ACTION_UNAVAILABLE',
+        message: receipt.nativeNotAccepted
+          ? 'ENTRY_PROMPT_NOT_ACCEPTED'
+          : 'ENTRY_ACTION_UNAVAILABLE',
         details: {},
       },
     };
@@ -768,7 +771,24 @@ export function createAccountTaskRuntime(input: {
         target,
         submitted,
         active,
+        undefined,
+        { guardFirstPrompt: true },
       );
+      if (task.unresolvedFirstPrompt)
+        return Response.json({
+          type: 'server-response',
+          rpcId: message.rpcId,
+          result: {
+            ok: false,
+            error: {
+              code: 'gateway/unavailable',
+              message: 'ENTRY_INITIAL_PROMPT_UNRESOLVED',
+              details: task.originalRequestId
+                ? { requestId: task.originalRequestId }
+                : {},
+            },
+          },
+        });
       // A detached HTTP wait leaves the durable ticket for the owner. An
       // early commit is covered by the first read, later commits by the feed.
       const wake = createTaskWake();

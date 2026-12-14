@@ -156,15 +156,20 @@ export function bindEmployeeSessionDisplay(
             ?.closest('[data-slot="conversation.session.header"]')
             ?.querySelector('nav');
           if (!nav) return;
-          const check = () => clean(nav, sessionId);
+          const sanitized = new WeakMap<Element, string>();
+          const check = () => clean(nav, sessionId, sanitized);
           const observer = new MutationObserver(check);
           observer.observe(nav, {
             subtree: true,
             childList: true,
             characterData: true,
           });
+          const off = port.subscribeDirectory(check);
           check();
-          return () => observer.disconnect();
+          return () => {
+            observer.disconnect();
+            off();
+          };
         }, [anchor, sessionId]);
         return <span hidden ref={setAnchor} />;
       },
@@ -192,7 +197,11 @@ export function bindEmployeeSessionDisplay(
     }
     return '新建对话';
   }
-  function clean(nav: Element, id: NativeId) {
+  function clean(
+    nav: Element,
+    id: NativeId,
+    sanitized: WeakMap<Element, string>,
+  ) {
     const ancestry: NativeId[] = [];
     const seen = new Set<NativeId>();
     let cursor: NativeId | undefined = id;
@@ -201,20 +210,26 @@ export function bindEmployeeSessionDisplay(
       ancestry.unshift(cursor);
       cursor = ctx.sessions.subagentAddress(cursor)?.parentSessionId;
     }
-    for (const [index, crumb] of Array.from(nav.children).entries()) {
-      const nativeId = ancestry[index];
+    const crumbs = Array.from(nav.children);
+    for (const [index, crumb] of crumbs.entries()) {
+      const nativeId = ancestry.at(index - crumbs.length);
       if (!nativeId) continue;
-      // The first leaf of later crumbs is the slash separator.
-      for (const leaf of Array.from(crumb.children)) {
+      const leaves = crumb.childElementCount
+        ? Array.from(crumb.children)
+        : [crumb];
+      for (const leaf of leaves) {
         if (!leaf.matches('span, button') || leaf.childElementCount) continue;
         const label = leaf.textContent?.trim();
         if (
           label &&
-          (label === nativeId || UuidSchema.safeParse(label).success)
+          (label === sanitized.get(leaf) ||
+            label === nativeId ||
+            UuidSchema.safeParse(label).success)
         ) {
           const title = safeTitle(nativeId);
+          sanitized.set(leaf, title);
           if (title !== label) leaf.textContent = title;
-        }
+        } else sanitized.delete(leaf);
       }
     }
   }

@@ -36,6 +36,11 @@ export function useSidebarHistory<T>(
     recovering: boolean,
   ) => Promise<SessionReference>,
   onDenied?: (target: T) => void,
+  watchAuthority?: (
+    target: T,
+    signal: AbortSignal,
+    withdraw: () => void,
+  ) => void,
 ) {
   const [history, setHistory] = useState<History<T>>();
   const [revision, setRevision] = useState(0);
@@ -84,12 +89,17 @@ export function useSidebarHistory<T>(
         const update = () => {
           if (joined.aborted) return;
           const state = session.getSnapshot();
-          if (state.removed || state.openState === 'error')
-            failed(state.openError);
+          if (state.removed)
+            failed(new DOMException('History removed', 'NotAllowedError'));
+          else if (state.openState === 'error') failed(state.openError);
         };
         const off = session.subscribe(update);
         joined.addEventListener('abort', off, { once: true });
         update();
+        if (joined.aborted) return;
+        watchAuthority?.(target!, joined, () =>
+          failed(new DOMException('History withdrawn', 'NotAllowedError')),
+        );
         if (joined.aborted) return;
         setHistory({ target: target!, signal, phase: 'open', reference });
         measure('native-open');
@@ -103,7 +113,7 @@ export function useSidebarHistory<T>(
     const clear = () => clearTimeout(timer);
     signal.addEventListener('abort', clear, { once: true });
     return () => lifetime.abort();
-  }, [target, authority, open, onDenied, revision]);
+  }, [target, authority, open, onDenied, watchAuthority, revision]);
 
   return {
     history:

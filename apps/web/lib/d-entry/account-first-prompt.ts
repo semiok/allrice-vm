@@ -1,5 +1,5 @@
 import {
-  DEntryFirstPromptSchema,
+  type DEntryFirstPromptSchema,
   DEntryPromptReceiptSchema,
   DEntryPromptRequestIdSchema,
 } from '@allrice/contracts';
@@ -32,6 +32,12 @@ export function createAccountFirstPromptTracker(
   lifetime: AbortSignal,
 ) {
   const records = new Map<AbortSignal, Pending>();
+  const authority = new WeakMap<AbortSignal, AbortController>();
+  function owner(root: AccountWorkbenchRoot) {
+    let current = authority.get(root.signal);
+    if (!current) authority.set(root.signal, (current = new AbortController()));
+    return current;
+  }
   const listeners = new Set<() => void>();
   const publish = () => listeners.forEach((listener) => listener());
   function update(record: Pending, phase: FirstPrompt['phase']) {
@@ -58,6 +64,15 @@ export function createAccountFirstPromptTracker(
     read(root: AccountWorkbenchRoot) {
       return get(root)?.value;
     },
+    readAuthority(root: AccountWorkbenchRoot) {
+      return owner(root).signal;
+    },
+    withdraw(root: AccountWorkbenchRoot) {
+      const current = owner(root);
+      if (current.signal.aborted) return;
+      current.abort();
+      publish();
+    },
     begin(root: AccountWorkbenchRoot, originalRequestId: string, text: string) {
       const requestId =
         DEntryPromptRequestIdSchema.safeParse(originalRequestId);
@@ -66,6 +81,7 @@ export function createAccountFirstPromptTracker(
         !requestId.success ||
         root.signal.aborted ||
         lifetime.aborted ||
+        owner(root).signal.aborted ||
         (current && current.value.phase !== 'rejected')
       )
         return false;
@@ -83,7 +99,11 @@ export function createAccountFirstPromptTracker(
         }
         if (records.size >= 16) return false;
       }
-      const signal = AbortSignal.any([lifetime, root.signal]);
+      const signal = AbortSignal.any([
+        lifetime,
+        root.signal,
+        owner(root).signal,
+      ]);
       const record: Pending = {
         value: {
           requestId: requestId.data,
@@ -124,7 +144,13 @@ export function createAccountFirstPromptTracker(
       receipt: z.infer<typeof DEntryFirstPromptSchema>,
     ) {
       let record = get(root);
-      if (!record && tracker.begin(root, receipt.requestId, receipt.text)) {
+      if (
+        (!record ||
+          (record.finished &&
+            record.value.phase === 'rejected' &&
+            record.value.requestId !== receipt.requestId)) &&
+        tracker.begin(root, receipt.requestId, receipt.text)
+      ) {
         record = get(root);
         if (record) {
           record.dispatched = true;
@@ -132,7 +158,8 @@ export function createAccountFirstPromptTracker(
         }
       }
       if (record?.value.requestId !== receipt.requestId) return;
-      if (receipt.state === 'failed') update(record, 'failed');
+      if (receipt.nativeNotAccepted) update(record, 'rejected');
+      else if (receipt.state === 'failed') update(record, 'failed');
       else if (record.finished) update(record, 'checking');
     },
     async dispatch(
@@ -169,6 +196,16 @@ export function createAccountFirstPromptTracker(
             body.result?.error?.message === 'ENTRY_TASK_CANCELLED'
           )
             record.forget();
+          else if (
+            body?.type === 'server-response' &&
+            body.rpcId === rpcId &&
+            body.result?.ok === false &&
+            [
+              'ENTRY_PROMPT_NOT_ACCEPTED',
+              'ENTRY_INITIAL_PROMPT_UNRESOLVED',
+            ].includes(body.result.error?.message)
+          )
+            update(record, 'rejected');
           else update(record, 'checking');
         } else update(record, 'checking');
         return response;
@@ -211,15 +248,16 @@ export function createAccountFirstPromptTracker(
       })
         .then(async (response) => {
           signal.throwIfAborted();
-          if ([401, 403, 404, 409].includes(response.status)) {
-            record.forget();
+          if ([401, 403, 404, 409, 410].includes(response.status)) {
+            tracker.withdraw(root);
             return;
           }
           if (!response.ok) return;
           const { receipt } = receiptEnvelope.parse(await response.json());
           signal.throwIfAborted();
           if (receipt?.requestId !== record.value.requestId) return;
-          if (receipt.state === 'failed') update(record, 'failed');
+          if (receipt.nativeNotAccepted) update(record, 'rejected');
+          else if (receipt.state === 'failed') update(record, 'failed');
           else if (receipt.state === 'cancelled' && !receipt.nativeAccepted)
             record.forget();
           else if (receipt.nativeAccepted && receipt.state !== 'uncertain')

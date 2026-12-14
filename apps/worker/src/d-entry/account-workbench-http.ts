@@ -3037,7 +3037,11 @@ export function createDEntryAccountWorkbenchHandlers(
             }),
           ).catch(() => {});
       }
-      async function claimFrame(delivery: AbortSignal, claim: FrameClaim) {
+      async function claimFrame(
+        delivery: AbortSignal,
+        claim: FrameClaim,
+        streamId?: string,
+      ) {
         if (pendingClaims.size >= 32)
           throw new FollowPublicationUnavailable('follow-claim-capacity');
         const started = performance.now();
@@ -3061,6 +3065,7 @@ export function createDEntryAccountWorkbenchHandlers(
                   type: 'follow-publication-offer',
                   peer: publicationPeer,
                   id,
+                  ...(streamId && { streamId }),
                 }),
               ).then(() => {
                 offerSentAt = performance.now();
@@ -3145,7 +3150,7 @@ export function createDEntryAccountWorkbenchHandlers(
         try {
           if (typeof frame === 'function') {
             stage = 'follow-claim';
-            pin = await claimFrame(delivery, frame);
+            pin = await claimFrame(delivery, frame, streamId);
             if (!pin) return;
           }
           stage = pin ? 'follow-publication' : 'publication';

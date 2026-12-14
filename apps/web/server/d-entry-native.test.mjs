@@ -295,6 +295,7 @@ it('uses the Guest-measured work once and retires only the expired or denied fol
           type: 'follow-publication-offer',
           peer: publicationPeer,
           id,
+          streamId,
         }),
       );
     });
@@ -350,18 +351,22 @@ it('uses the Guest-measured work once and retires only the expired or denied fol
     });
     try {
       await vi.waitFor(() => expect(acknowledged).toBe(true));
-      expect(messages).toEqual([]);
+      await vi.waitFor(() =>
+        expect(messages.map(({ streamId }) => streamId)).toEqual([
+          'live-while-history-waits',
+        ]),
+      );
     } finally {
       releaseHistory.resolve();
       await live;
     }
     await vi.waitFor(() =>
       expect(messages.map(({ streamId }) => streamId)).toEqual([
+        'live-while-history-waits',
         'history',
         'queued-history-a',
         'queued-history-b',
         'queued-history-c',
-        'live-while-history-waits',
       ]),
     );
     messages.length = 0;

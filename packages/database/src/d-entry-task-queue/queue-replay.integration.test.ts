@@ -364,6 +364,35 @@ suite('A4 replay of rows persisted before the queue split', () => {
       nativeAccepted: false,
       text: '待核对的首问',
     });
+    const duplicates = await Promise.all(
+      Array.from({ length: 2 }, () => {
+        const duplicateId = randomUUID();
+        return live.enqueuePrompt(
+          context,
+          binding,
+          {
+            requestId: duplicateId,
+            input: {
+              request: {
+                requestId: duplicateId,
+                content: [{ type: 'text', text: '另一条请求' }],
+              },
+            },
+          },
+          AbortSignal.timeout(5_000),
+          undefined,
+          { guardFirstPrompt: true },
+        );
+      }),
+    );
+    expect(duplicates).toEqual(
+      Array.from({ length: 2 }, () => ({
+        id: queued.id,
+        state: 'queued',
+        unresolvedFirstPrompt: true,
+        originalRequestId: requestId,
+      })),
+    );
     const accepted = await live.arm(
       host,
       (await live.reserve(host))!,
@@ -397,6 +426,80 @@ suite('A4 replay of rows persisted before the queue split', () => {
     await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
       values (${otherLogin},${personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
     const freshContext = { ...context, sessionId: otherLogin };
+    const cancelledRequestId = randomUUID();
+    const cancelled = await live.enqueuePrompt(
+      freshContext,
+      binding,
+      {
+        requestId: cancelledRequestId,
+        input: {
+          request: {
+            requestId: cancelledRequestId,
+            content: [{ type: 'text', text: '由用户取消的提问' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+    );
+    expect(await live.cancel(freshContext, cancelled.id)).toBe('cancelled');
+    expect(
+      await live.readPromptReceipt(
+        freshContext,
+        binding.threadId,
+        cancelledRequestId,
+      ),
+    ).toEqual({
+      requestId: cancelledRequestId,
+      state: 'cancelled',
+      nativeAccepted: false,
+    });
+    const rejectedId = randomUUID();
+    await live.enqueuePrompt(
+      freshContext,
+      binding,
+      {
+        requestId: rejectedId,
+        input: {
+          request: {
+            requestId: rejectedId,
+            content: [{ type: 'text', text: '请保持可编辑' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+      undefined,
+      { guardFirstPrompt: true },
+    );
+    const rejected = await live.arm(
+      host,
+      (await live.reserve(host))!,
+      'dispatch',
+    );
+    if (!rejected?.attempt) throw Error('fixture_rejected_prompt');
+    const notAccepted = 'fixture-confirmed-not-accepted';
+    expect(
+      await live.noteNoAcceptance(host, rejected, {
+        retryable: false,
+        receiptId: notAccepted,
+      }),
+    ).toBe(true);
+    expect(await live.terminal(host, rejected, 'failed', notAccepted)).toBe(
+      true,
+    );
+    expect(
+      await live.readPromptReceipt(freshContext, binding.threadId, rejectedId),
+    ).toMatchObject({
+      state: 'failed',
+      nativeAccepted: false,
+      nativeNotAccepted: true,
+    });
+    expect(
+      (await live.read(freshContext, undefined, binding.threadId)).firstPrompt,
+    ).toMatchObject({
+      requestId: rejectedId,
+      nativeNotAccepted: true,
+      text: '请保持可编辑',
+    });
     const failedRequestId = randomUUID();
     const failedTicket = await live.enqueuePrompt(
       freshContext,
@@ -463,6 +566,17 @@ suite('A4 replay of rows persisted before the queue split', () => {
         requestId,
       ),
     ).toBeNull();
+    await db`update person_virtual_machines set phase='deleted', disk_retained=false where vm_id=${vmId}`;
+    expect(
+      await live.readPromptReceipt(
+        freshContext,
+        binding.threadId,
+        failedRequestId,
+      ),
+    ).toBeNull();
+    expect(
+      (await live.read(freshContext, undefined, binding.threadId)).firstPrompt,
+    ).toBeUndefined();
     await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${binding.threadId}`;
     await expect(
       live.readPromptReceipt(context, binding.threadId, requestId),

@@ -313,7 +313,10 @@ export function watchGuideIndustry(
         })),
       );
     } catch (error) {
-      if (!attempt.aborted && panelReadDenied(error)) publish([]);
+      if (!attempt.aborted) {
+        if (panelReadDenied(error)) publish([]);
+        else stale = true;
+      }
     } finally {
       if (reading === controller) reading = undefined;
     }

@@ -80,6 +80,27 @@ function nativePromptAccepted(tx: TransactionSql) {
   ) is true`;
 }
 
+function currentPromptRoot(tx: TransactionSql) {
+  return tx`exists (
+    select 1 from allrice_d_entry_employee_sessions root
+    join person_virtual_machines vm on vm.person_id=root.person_id
+      and vm.organization_id=root.organization_id and vm.vm_id=root.vm_id
+      and vm.disk_retained and vm.phase<>'deleted'
+    where root.thread_id=q.thread_id and root.vm_id=q.vm_id
+      and root.organization_id=q.organization_id and root.person_id=q.person_id
+      and root.workspace_id=q.workspace_id and root.employee_instance_id=q.employee_instance_id
+      and root.native_session_id=q.native_session_id and root.parent_native_session_id is null
+  )`;
+}
+
+function promptPosition(tx: TransactionSql) {
+  return tx`q.source='prompt' and not (q.input ? 'brandMediaAi')
+    and q.input->'request'->>'requestId'=q.request_id
+    and jsonb_typeof(q.input->'request'->'content')='array'
+    and q.input->'request'->'content'<>'[]'::jsonb
+    and (q.state<>'cancelled' or ${nativePromptAccepted(tx)})`;
+}
+
 function editableContentSql(tx: TransactionSql) {
   return tx`case
     when q.state=${sqlState(tx, queueTransitions.edit.from[0])}
@@ -396,7 +417,13 @@ export function createIntakeMethods(
     signal: AbortSignal,
     teamReturnHost?: DEntryTaskHost,
     quotaLocked = false,
-  ) {
+    guardFirstPrompt = false,
+  ): Promise<{
+    id: string;
+    state: DEntryTaskQueueState;
+    unresolvedFirstPrompt?: true;
+    originalRequestId?: string;
+  }> {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
     if (reservedInputKeys.some((key) => key in input.input)) return deny();
@@ -440,6 +467,41 @@ export function createIntakeMethods(
       // submissions in unrelated accounts from gaps in a global sequence.
       const nextPosition = await allocateQuotaPosition(tx, binding.personId);
       if (nextPosition === null) return deny();
+      if (guardFirstPrompt) {
+        // The quota lock serializes simultaneous browser submissions to a
+        // blank root, including separate documents with different request IDs.
+        const [first] = await tx<
+          {
+            id: string;
+            request_id: string;
+            login_session_id: string | null;
+            state: DEntryTaskQueueState;
+            native_accepted: boolean;
+          }[]
+        >`
+          select q.id,q.request_id,q.login_session_id,q.state,
+            ${nativePromptAccepted(tx)} as native_accepted
+          from allrice_d_entry_task_queue q
+          where q.thread_id=${binding.threadId} and q.vm_id=${binding.vmId}
+            and q.native_session_id=${binding.nativeSessionId}
+            and ${promptPosition(tx)} and not q.native_prompt_not_accepted
+          order by q.position limit 1`;
+        if (
+          first &&
+          first.request_id !== input.requestId &&
+          !first.native_accepted &&
+          !['succeeded', 'failed', 'cancelled'].includes(first.state)
+        ) {
+          return {
+            id: first.id,
+            state: first.state,
+            unresolvedFirstPrompt: true as const,
+            ...(first.login_session_id === login && {
+              originalRequestId: first.request_id,
+            }),
+          };
+        }
+      }
       if (source === 'delegation') {
         const issuer = DEntryDelegationOriginSchema.parse(
           input.input.delegation,
@@ -539,6 +601,7 @@ export function createIntakeMethods(
         tx: TransactionSql,
         binding: DEntryEmployeeSessionBinding,
       ) => Promise<void>,
+      promptOptions?: { guardFirstPrompt?: true },
     ) {
       if (
         !context.sessionId ||
@@ -577,6 +640,9 @@ export function createIntakeMethods(
           return context.sessionId;
         },
         signal,
+        undefined,
+        false,
+        promptOptions?.guardFirstPrompt,
       );
     },
 
@@ -811,10 +877,11 @@ export function createIntakeMethods(
             workspace_id: string;
             state: DEntryTaskQueueState;
             native_accepted: boolean;
+            native_prompt_not_accepted: boolean;
           }[]
         >`
           select q.workspace_id,q.state,${nativePromptAccepted(tx)}
-            as native_accepted from allrice_d_entry_task_queue q
+            as native_accepted,q.native_prompt_not_accepted from allrice_d_entry_task_queue q
           where q.id=${taskId} and q.source='prompt' and q.vm_id=${address.vmId}
             and q.native_session_id=${address.nativeSessionId}
             and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
@@ -833,6 +900,9 @@ export function createIntakeMethods(
         return {
           state: row.state,
           nativeAccepted: row.native_accepted,
+          ...(row.native_prompt_not_accepted && {
+            nativeNotAccepted: true as const,
+          }),
         };
       });
     },
@@ -859,17 +929,18 @@ export function createIntakeMethods(
             thread_visible: boolean;
             state: DEntryTaskQueueState | null;
             native_accepted: boolean | null;
+            native_prompt_not_accepted: boolean | null;
           }[]
         >`
           select ${authorizedQueueThread(tx, context, thread)} as thread_visible,
-                 admitted.state, admitted.native_accepted
+                 admitted.state, admitted.native_accepted, admitted.native_prompt_not_accepted
           from (select 1) request
           left join lateral (
-            select q.state, ${nativePromptAccepted(tx)} as native_accepted
+            select q.state, ${nativePromptAccepted(tx)} as native_accepted, q.native_prompt_not_accepted
             from allrice_d_entry_task_queue q
             where q.request_id=${requestId} and q.source='prompt'
               and q.thread_id=${thread} and q.login_session_id=${context.sessionId}
-              and ${visible(tx, context)}
+              and ${visible(tx, context)} and ${currentPromptRoot(tx)}
           ) admitted on true
           where exists (select 1 from allrice_sessions login
             join allrice_users person on person.id=login.user_id and person.status='active'
@@ -883,6 +954,9 @@ export function createIntakeMethods(
               requestId,
               state: receipt.state,
               nativeAccepted: receipt.native_accepted,
+              ...(receipt.native_prompt_not_accepted && {
+                nativeNotAccepted: true,
+              }),
             });
       });
     },
@@ -1021,6 +1095,7 @@ export function createIntakeMethods(
             continuationIdle = settlement?.idle === true;
           }
         }
+        // A cancellation before native acceptance leaves the thread blank.
         const [firstPrompt] =
           thread && context.workspaceId && cursor === undefined && !skip
             ? await tx<
@@ -1028,11 +1103,13 @@ export function createIntakeMethods(
                   requestId: string;
                   state: DEntryTaskQueueState;
                   nativeAccepted: boolean;
+                  nativeNotAccepted: true | null;
                   text: string;
                 }[]
               >`
             select first.request_id as "requestId", first.state,
               first.native_accepted as "nativeAccepted",
+              nullif(first.native_prompt_not_accepted, false) as "nativeNotAccepted",
               left(coalesce((select string_agg(part->>'text', E'\\n' order by ord)
                 from jsonb_array_elements(case
                   when jsonb_typeof(first.content)='array' then first.content
@@ -1040,13 +1117,11 @@ export function createIntakeMethods(
                 where part->>'type'='text' and jsonb_typeof(part->'text')='string'), ''), 131072) as text
             from (
               select q.request_id, q.state, ${nativePromptAccepted(tx)} as native_accepted,
-                q.input->'request'->'content' as content
+                q.input->'request'->'content' as content, q.native_prompt_not_accepted
               from allrice_d_entry_task_queue q
-              where q.thread_id=${thread} and q.source='prompt'
+              where q.thread_id=${thread} and ${promptPosition(tx)}
                 and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
-                and q.input->'request'->>'requestId'=q.request_id
-                and jsonb_typeof(q.input->'request'->'content')='array'
-                and q.input->'request'->'content'<>'[]'::jsonb
+                and ${currentPromptRoot(tx)}
                 and exists (
                   select 1 from allrice_sessions login
                   join allrice_users person on person.id=login.user_id and person.status='active'
@@ -1054,7 +1129,9 @@ export function createIntakeMethods(
                   where login.id=${context.sessionId} and login.user_id=q.person_id
                     and login.revoked_at is null and login.expires_at>clock_timestamp()
                 )
-              order by q.position limit 1
+              order by q.native_prompt_not_accepted,
+                case when q.native_prompt_not_accepted then -q.position else q.position end
+              limit 1
             ) first
             where first.state in ('failed', 'uncertain')
               or (first.state not in ('succeeded', 'cancelled') and not first.native_accepted)
@@ -1064,7 +1141,12 @@ export function createIntakeMethods(
         const view = DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
           ...(continuationIdle !== undefined && { continuationIdle }),
-          ...(firstPrompt && { firstPrompt }),
+          ...(firstPrompt && {
+            firstPrompt: {
+              ...firstPrompt,
+              nativeNotAccepted: firstPrompt.nativeNotAccepted ?? undefined,
+            },
+          }),
           tasks: page.map((row) => {
             const editableText =
               thread !== null

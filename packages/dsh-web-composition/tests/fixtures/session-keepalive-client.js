@@ -22,6 +22,7 @@ window.__ModuleLoader__.load({
         let paint;
         window.__sessionKeepalive = {
           snapshots,
+          refreshCatalog: () => ctx.sessions.refresh(),
           retained: (id) =>
             ctx.sessions.retainInfo(id).getSnapshot().retainedBy,
           live: () =>

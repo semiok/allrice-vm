@@ -11182,10 +11182,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const rejectFirstPrompt = async (route: Route) => {
             const data = route.request().postDataJSON();
             if (data?.endpoint !== 'session/prompt') return route.fallback();
-            const request = JSON.parse(data.envelope).payload.args.request;
+            const { rpcId, payload } = JSON.parse(data.envelope);
+            const request = payload.args.request;
             rejectedRequestId = request.requestId;
             expect(request.sessionId).toBe(created.nativeSessionId);
-            await route.fulfill({ status: 422 });
+            await route.fulfill({
+              json: {
+                type: 'server-response',
+                rpcId,
+                result: {
+                  ok: false,
+                  error: {
+                    code: 'gateway/unavailable',
+                    message: 'ENTRY_PROMPT_NOT_ACCEPTED',
+                    details: {},
+                  },
+                },
+              },
+            });
           };
           await page.route(teamRpcUrl, rejectFirstPrompt);
           try {

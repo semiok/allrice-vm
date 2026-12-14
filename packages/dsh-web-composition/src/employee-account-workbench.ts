@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  Button,
   createWorkbenchQueryDocument,
   StatusNotice,
   WorkbenchQueryProvider,
@@ -331,6 +332,12 @@ export function bindEmployeeAccountWorkbench(
           }
         | undefined;
       let error: string | undefined;
+      let retryView: {
+        root: AccountWorkbenchRoot;
+        draft?: string;
+        resume(draft?: string): void;
+      } | null = null;
+      let catalogRefresh: Promise<void> | undefined;
       let withdrawn = false;
       let expired: (DEntrySelectionInput & { threadId: string }) | null = null;
       let pendingFallbackPanel: MainPanelId | null = null;
@@ -786,6 +793,47 @@ export function bindEmployeeAccountWorkbench(
       const unavailable = 'allrice-account-thread-unavailable' as MainPanelId;
       const pendingWelcome = 'allrice-new-session-pending' as MainPanelId;
       const pendingHistory = 'allrice-session-history-pending' as MainPanelId;
+      const retryPanel = 'allrice-session-history-retry' as MainPanelId;
+      function RetrySessionPanel() {
+        const retry = useSyncExternalStore(subscribe, () => retryView);
+        if (!retry || retry.root.signal.aborted)
+          return createElement(StatusNotice, null, '当前会话不可用。');
+        return createElement(
+          'div',
+          null,
+          retry.draft !== undefined &&
+            createElement(PendingNewSession, {
+              name: employeeName(retry.root.target.employeeInstanceId),
+              draft: retry.draft,
+              onDraft: (value) => {
+                if (retryView === retry) retry.draft = value;
+              },
+            }),
+          createElement(
+            StatusNotice,
+            null,
+            error ?? '暂时无法打开会话。',
+            ' ',
+            createElement(
+              Button,
+              {
+                variant: 'outline',
+                size: 'sm',
+                onClick: () => {
+                  if (retryView === retry) retry.resume(retry.draft);
+                },
+              },
+              '重试',
+            ),
+          ),
+        );
+      }
+      native.slots.inject('main', () =>
+        native.slots.register(
+          { name: 'main', key: retryPanel },
+          RetrySessionPanel,
+        ),
+      );
       const isPendingPanel = (panel: MainPanelId | null) =>
         panel === pendingWelcome || panel === pendingHistory;
       function PendingHistoryPanel() {
@@ -944,19 +992,13 @@ export function bindEmployeeAccountWorkbench(
           )
             return;
           const current = binding.session.getSnapshot();
-          if (
-            current.removed ||
-            [
-              'remote-access/denied',
-              'gateway/forbidden',
-              'session/not-found',
-            ].includes(current.openError?.code ?? '')
-          ) {
-            keepalive.forget(root);
+          if (current.removed || sessionHistoryDenied(current.openError)) {
+            keepalive.withdraw(root);
             withdrawCurrent();
             return;
           }
           if (current.openState === 'open' && !ready) {
+            keepalive.authorize(root);
             ready = true;
             state.measure?.('native-open');
           }
@@ -1004,7 +1046,7 @@ export function bindEmployeeAccountWorkbench(
               row.sessionIds.some((id) => id === nativeSessionId),
           )
         )
-          return workspaces.state === 'error' ? 'unavailable' : 'pending';
+          return 'pending';
         return (
           native.sessions.list
             .getSnapshot()
@@ -1099,7 +1141,7 @@ export function bindEmployeeAccountWorkbench(
         }
         const previous = { selected, clearSelected, withdrawn };
         const previousDisplay = displayState;
-        const draft = request?.creating && request.draft;
+        const draft = request?.draft;
         const controller = new AbortController();
         const signal = AbortSignal.any([
           active,
@@ -1183,6 +1225,8 @@ export function bindEmployeeAccountWorkbench(
           admission?: EmployeePluginSelectionAdmission;
           expectedRoot?: AccountWorkbenchRoot;
           restoreAddress?: string;
+          draft?: string;
+          created?: boolean;
           brandMedia?: {
             calendar: BrandMediaCalendar;
             accept(seed: BrandMediaOpeningSeed): void;
@@ -1226,6 +1270,7 @@ export function bindEmployeeAccountWorkbench(
         if (order !== selectionOrder || active.aborted || caller?.aborted)
           return;
         expired = null;
+        retryView = null;
         const preview =
           !create &&
           (source === 'user' || source === 'history') &&
@@ -1271,7 +1316,7 @@ export function bindEmployeeAccountWorkbench(
         request = {
           controller: current,
           signal,
-          draft: '',
+          draft: options.draft ?? '',
           measure: beginAccountViewTiming(
             create ? 'create' : initial ? 'initial' : 'switch',
           ),
@@ -1347,6 +1392,9 @@ export function bindEmployeeAccountWorkbench(
         if (signal.aborted) cancel();
         else signal.addEventListener('abort', cancel, { once: true });
         let prepare: AccountWorkbenchRoot | undefined;
+        let catalogTimer: ReturnType<typeof setTimeout> | undefined;
+        let stopCatalogWait: (() => void) | undefined;
+        let admittedRoot: AccountWorkbenchRoot | undefined;
         let resumeOpen: (() => void) | undefined;
         async function openBeforeMount(
           root: AccountWorkbenchRoot,
@@ -1391,8 +1439,15 @@ export function bindEmployeeAccountWorkbench(
                 const binding = await reference.ready;
                 opening.throwIfAborted();
                 const state = binding.session.getSnapshot();
-                if (state.removed || sessionHistoryDenied(state.openError))
-                  break;
+                if (state.removed || sessionHistoryDenied(state.openError)) {
+                  failed(
+                    new DOMException(
+                      'Session history withdrawn',
+                      'NotAllowedError',
+                    ),
+                  );
+                  return;
+                }
                 if (
                   state.openState === 'open' &&
                   rootFor(root.target) === root
@@ -1405,8 +1460,11 @@ export function bindEmployeeAccountWorkbench(
                 }
               } catch (error) {
                 if (opening.aborted) return;
-                if (sessionHistoryDenied(error) || !deadline.signal.aborted)
-                  break;
+                if (sessionHistoryDenied(error)) {
+                  failed(error);
+                  return;
+                }
+                if (!deadline.signal.aborted && delay) break;
               } finally {
                 clearTimeout(timeout);
                 if (!handoff) release();
@@ -1415,13 +1473,21 @@ export function bindEmployeeAccountWorkbench(
           } catch {
             // Disposing the provisional reference is normal during navigation.
           }
-          if (!opening.aborted) failed();
+          if (!opening.aborted)
+            failed(
+              new DOMException('Native history unavailable', 'TimeoutError'),
+            );
         }
 
         function tryCommit(root: AccountWorkbenchRoot) {
           if (expectedRoot && root !== expectedRoot) return 'unavailable';
-          const id = catalogTarget(root, create);
-          if (id === 'unavailable' || id === 'pending') return id;
+          const id = catalogTarget(root, create || options.created === true);
+          if (id === 'pending') return id;
+          stopCatalogWait?.();
+          if (id === 'unavailable') {
+            keepalive.withdraw(root);
+            return id;
+          }
           const recheck = authorized && !authorized();
           if (
             !recheck &&
@@ -1533,6 +1599,17 @@ export function bindEmployeeAccountWorkbench(
         }
         const failed = (reason?: unknown) => {
           if (signal.aborted) return;
+          const root = admittedRoot ?? prepare;
+          const denied = sessionHistoryDenied(reason);
+          if (denied && root) {
+            keepalive.withdraw(root);
+            if (activeRoot() === root) {
+              dispatched = false;
+              current.abort();
+              withdrawCurrent(false, false);
+              return;
+            }
+          }
           if (
             reason instanceof AccountThreadDataUnavailable &&
             !create &&
@@ -1551,7 +1628,39 @@ export function bindEmployeeAccountWorkbench(
             withdrawCurrent();
             return;
           }
-          error = '暂时无法打开会话。';
+          error = denied ? '当前会话不可用。' : '暂时无法打开会话。';
+          const recover =
+            root &&
+            !denied &&
+            reason instanceof DOMException &&
+            reason.name === 'TimeoutError' &&
+            source !== 'plugin' &&
+            rootFor(root.target) === root;
+          if (recover) {
+            const created = create || options.created;
+            const next = {
+              root,
+              draft: created ? (request?.draft ?? '') : undefined,
+              resume(draft?: string) {
+                if (rootFor(root.target) === root)
+                  void select(root.target, false, 'user', undefined, {
+                    draft,
+                    created,
+                  });
+              },
+            };
+            retryView = next;
+            root.signal.addEventListener(
+              'abort',
+              () => {
+                if (retryView === next) {
+                  retryView = null;
+                  publish();
+                }
+              },
+              { once: true },
+            );
+          }
           request?.measure('failed');
           const retained =
             (source === 'history' || (source === 'user' && dispatched)) &&
@@ -1584,13 +1693,44 @@ export function bindEmployeeAccountWorkbench(
               void confirmation.then(release, release);
             } else releaseComposer();
           }
+          if (recover && currentIntent()) native.layout.selectPanel(retryPanel);
           publish();
         };
+        function waitForCatalog() {
+          if (catalogTimer !== undefined || signal.aborted) return;
+          const refresh = () => {
+            if (signal.aborted || catalogRefresh) return;
+            catalogRefresh = native.sessions
+              .refresh()
+              .catch(() => {})
+              .finally(() => {
+                catalogRefresh = undefined;
+              });
+          };
+          const another = setTimeout(refresh, 800);
+          catalogTimer = setTimeout(() => {
+            failed(
+              new DOMException('Native catalog timed out', 'TimeoutError'),
+            );
+          }, 6000);
+          function stopWait() {
+            clearTimeout(another);
+            clearTimeout(catalogTimer);
+            catalogTimer = undefined;
+            stopCatalogWait = undefined;
+            signal.removeEventListener('abort', stopWait);
+          }
+          stopCatalogWait = stopWait;
+          signal.addEventListener('abort', stopWait, { once: true });
+          queueMicrotask(refresh);
+        }
         let unsubscribeOpen: (() => void) | undefined;
         function open(admitted: AccountWorkbenchRoot, checkHost = false) {
           unsubscribeOpen?.();
+          admittedRoot = admitted;
           const revoked = () => {
             if (signal.aborted || !currentIntent()) return;
+            keepalive.withdraw(admitted);
             dispatched = false;
             current.abort();
             withdrawCurrent(false, false);
@@ -1615,7 +1755,12 @@ export function bindEmployeeAccountWorkbench(
             // Retaining a native root can synchronously publish the catalog.
             // The same listener must never retain again during that call.
             try {
-              if (tryCommit(root) === 'unavailable') failed();
+              const outcome = tryCommit(root);
+              if (outcome === 'pending') waitForCatalog();
+              else if (outcome === 'unavailable')
+                failed(
+                  new DOMException('Session unavailable', 'NotAllowedError'),
+                );
             } catch {
               failed();
             }

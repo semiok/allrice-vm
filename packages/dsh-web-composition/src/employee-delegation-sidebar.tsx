@@ -41,6 +41,7 @@ import {
   sidebarRetryDelay,
   useSidebarHistory,
 } from './employee-sidebar-history';
+import { childTaskTitle } from './child-pane.cjs';
 import css from './employee-delegation-sidebar.module.css';
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
@@ -357,15 +358,52 @@ export function bindEmployeeDelegationSidebar(
       let label = member.employeeName;
       for (let index = 2; labels.has(label); index++)
         label = member.employeeName + ' · ' + index;
-      tabs.set(member.threadId, {
+      const target = {
         member,
         root,
         source,
         label,
         stop: new AbortController(),
-      });
+      };
+      tabs.set(member.threadId, target);
+      watchMember(target);
     }
     publish();
+  }
+
+  function watchMember(target: ConversationTab) {
+    const id = target.member.nativeSessionId as SessionReference['sessionId'];
+    const signal = AbortSignal.any([
+      target.stop.signal,
+      target.source.signal,
+      ...(target.root ? [target.root.signal] : []),
+    ]);
+    let seen = false;
+    const update = () => {
+      const { ids, phase } = ctx.sessions.list.getSnapshot();
+      const present = ids.includes(id);
+      if (
+        (target.root && target.root !== findRoot(target.member)) ||
+        ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id) ||
+        (seen && phase === 'ready' && !present)
+      ) {
+        forget(target);
+        return;
+      }
+      seen ||= present;
+    };
+    const off = [
+      ctx.sessions.list.subscribe(update),
+      ctx.workspaces.list.subscribe(update),
+      port.subscribeDirectory(update),
+    ];
+    const clear = () => {
+      for (const stop of off) stop();
+      if (target.root?.signal.aborted) forget(target);
+    };
+    if (signal.aborted) clear();
+    else signal.addEventListener('abort', clear, { once: true });
+    update();
   }
 
   function sameMember(row: Member, member: Omit<Member, 'employeeName'>) {
@@ -1035,6 +1073,85 @@ export function bindEmployeeChildHistory(
       EmbeddedConversation,
     ),
   );
+  const deniedChildren = new WeakMap<EmployeeAccountActiveRoot, Set<string>>();
+  const childObservers = new Set<() => void>();
+  const keyFor = ({ parent, child }: ChildHistory) => parent + '/' + child;
+  const isDenied = (target: ChildHistory) =>
+    deniedChildren.get(target.source)?.has(keyFor(target)) === true;
+  function denyChild(target: ChildHistory) {
+    if (isDenied(target)) return;
+    let keys = deniedChildren.get(target.source);
+    if (!keys) deniedChildren.set(target.source, (keys = new Set()));
+    keys.add(keyFor(target));
+    for (const listener of childObservers) listener();
+  }
+  const subscribeChild = (listener: () => void) => {
+    childObservers.add(listener);
+    const off = [
+      selection.subscribe(listener),
+      ctx.sessions.list.subscribe(listener),
+      ctx.workspaces.list.subscribe(listener),
+    ];
+    return () => {
+      childObservers.delete(listener);
+      for (const stop of off) stop();
+    };
+  };
+  function childAddress(target: ChildHistory) {
+    const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds;
+    if (isDenied(target) || archived.includes(target.child)) return 'denied';
+    const address = ctx.sessions.subagentAddress(target.child);
+    if (!address) return;
+    if (address.parentSessionId !== target.parent) return 'denied';
+    const root = target.source.root.target.nativeSessionId;
+    const seen = new Set([target.child]);
+    let next = address.parentSessionId;
+    while (next !== root) {
+      if (seen.has(next) || archived.includes(next)) return 'denied';
+      seen.add(next);
+      const ancestor = ctx.sessions.subagentAddress(next);
+      if (!ancestor) return;
+      next = ancestor.parentSessionId;
+    }
+    return archived.some((id) => id === root) ? 'denied' : address;
+  }
+  function watchChild(
+    target: ChildHistory,
+    signal: AbortSignal,
+    withdraw: () => void,
+  ) {
+    const inspect = () => {
+      const address = childAddress(target);
+      if (
+        address === 'denied' ||
+        (!address && ctx.sessions.list.getSnapshot().phase === 'ready')
+      )
+        withdraw();
+    };
+    const off = subscribeChild(inspect);
+    signal.addEventListener('abort', off, { once: true });
+    inspect();
+  }
+  ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+    ctx.slots.register(
+      { name: 'sidebar.right.pane.tab.title', key: childTab, priority: -200 },
+      ({ useTabInfo }: PropsRuntime<'sidebar.right.pane.tab.title'>) => {
+        const { tab } = useTabInfo();
+        const title = useSyncExternalStore(subscribeChild, () => {
+          const source = selection.getSnapshot();
+          const target =
+            source &&
+            !source.signal.aborted &&
+            childTarget(tab.contentId, source);
+          const address = target && childAddress(target);
+          return address && address !== 'denied'
+            ? childTaskTitle(tab.contentId, ctx.sessions.list.getSnapshot())
+            : '子智能体';
+        });
+        return <span title={title}>{title}</span>;
+      },
+    ),
+  );
   async function reopenChild(
     target: ChildHistory,
     signal: AbortSignal,
@@ -1045,26 +1162,10 @@ export function bindEmployeeChildHistory(
     signal.throwIfAborted();
     if (selection.getSnapshot() !== target.source)
       throw new DOMException('Selection changed', 'AbortError');
-    const address = ctx.sessions.subagentAddress(target.child);
-    const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds;
-    if (!address) throw Error('Child catalog unavailable');
-    if (
-      address.parentSessionId !== target.parent ||
-      archived.includes(target.child)
-    )
+    const address = childAddress(target);
+    if (address === 'denied')
       throw new DOMException('Child history withdrawn', 'NotAllowedError');
-    const root = target.source.root.target.nativeSessionId;
-    const seen = new Set([target.child]);
-    let next = address.parentSessionId;
-    while (next !== root) {
-      if (seen.has(next) || archived.includes(next))
-        throw new DOMException('Child history withdrawn', 'NotAllowedError');
-      seen.add(next);
-      const ancestor = ctx.sessions.subagentAddress(next);
-      if (!ancestor)
-        throw new DOMException('Child history withdrawn', 'NotAllowedError');
-      next = ancestor.parentSessionId;
-    }
+    if (!address) throw Error('Child catalog unavailable');
     const reference = ctx.sessions.retain(address, {
       source: 'allriceChildHistory',
       signal,
@@ -1106,18 +1207,15 @@ export function bindEmployeeChildHistory(
               : noHistory,
           [target, tab.signal, tab.visible, tab.navigation.revision],
         );
-        const denied = useSyncExternalStore(
-          (listener) => ctx.workspaces.list.subscribe(listener),
-          () =>
-            target &&
-            ctx.workspaces.list
-              .getSnapshot()
-              .archivedSessionIds.includes(target.child),
+        const denied = useSyncExternalStore(subscribeChild, () =>
+          target ? childAddress(target) === 'denied' : false,
         );
         const { history, retry } = useSidebarHistory(
           denied ? undefined : target,
           authority,
           reopenChild,
+          denyChild,
+          watchChild,
         );
         return (
           <div className={css.transcript} data-sidebar-chat="">

@@ -117,6 +117,7 @@ export function bindEmployeeSessionKeepalive(
   );
   const entries = new Map<string, CachedSession>();
   const grants = new WeakMap<AbortSignal, number>();
+  const denied = new WeakSet<AbortSignal>();
   const listeners = new Set<() => void>();
   let nextGrant = 0;
   let bytes = 0;
@@ -140,6 +141,7 @@ export function bindEmployeeSessionKeepalive(
     if (
       lifetime.aborted ||
       root.signal.aborted ||
+      denied.has(root.signal) ||
       read?.aborted ||
       !owner ||
       owner.signal.aborted
@@ -251,8 +253,13 @@ export function bindEmployeeSessionKeepalive(
         entries.set(entry.key, entry);
       }
     },
-    forget(root: AccountWorkbenchRoot) {
-      read(root)?.evict();
+    withdraw(root: AccountWorkbenchRoot) {
+      const entry = read(root);
+      denied.add(root.signal);
+      entry?.evict();
+    },
+    authorize(root: AccountWorkbenchRoot) {
+      denied.delete(root.signal);
     },
     subscribe(listener: () => void) {
       listeners.add(listener);

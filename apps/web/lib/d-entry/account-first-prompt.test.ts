@@ -104,3 +104,37 @@ it('does not restore a duplicate draft when the native message beats a lost send
   expect(tracker.finish(root, 'original')).toBe(true);
   expect(tracker.read(root)).toBeUndefined();
 });
+
+it('withdraws a recovered body with the queue grant and refuses to restore it again', () => {
+  const { tracker, root } = fixture();
+  const receipt = {
+    requestId: 'recovered',
+    text: '已经从队列恢复的原问题',
+    state: 'failed',
+    nativeAccepted: true,
+  } as const;
+  tracker.restore(root, receipt);
+  expect(tracker.read(root)?.text).toBe(receipt.text);
+  tracker.withdraw(root);
+  expect(tracker.readAuthority(root).aborted).toBe(true);
+  expect(tracker.read(root)).toBeUndefined();
+  tracker.restore(root, receipt);
+  expect(tracker.read(root)).toBeUndefined();
+});
+
+it('restores an asynchronously confirmed no-effect response as a rejected draft', async () => {
+  const { tracker, root } = fixture();
+  tracker.begin(root, 'original', '原问题仍可编辑');
+  await tracker.dispatch(root, 'original', 'rpc', async () =>
+    Response.json({
+      type: 'server-response',
+      rpcId: 'rpc',
+      result: { ok: false, error: { message: 'ENTRY_PROMPT_NOT_ACCEPTED' } },
+    }),
+  );
+  expect(tracker.finish(root, 'original')).toBe(false);
+  expect(tracker.read(root)).toMatchObject({
+    phase: 'rejected',
+    text: '原问题仍可编辑',
+  });
+});

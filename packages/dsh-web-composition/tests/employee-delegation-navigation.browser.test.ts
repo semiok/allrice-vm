@@ -41,6 +41,7 @@ type Trace = {
   captureSidebarSession(): void;
   replacedSidebarSession(): boolean;
   refreshDirectory(): void;
+  refreshNativeCatalog(): Promise<void>;
   setTeamGrant(enabled: boolean): void;
   rotateTeamGrant(): void;
   inspect(): {
@@ -691,6 +692,30 @@ async function assertTeamSidebar(
     await transfer.dispose();
   }
   await expect.poll(() => uploadedTo).toEqual([first.nativeSessionId]);
+
+  // A confirmed native catalog removal clears the content even while the
+  // authorized business roster still has the old row.
+  await page.route(
+    '**/api/session/list',
+    async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.result.value.items = json.result.value.items.filter(
+        ({ sessionId }: { sessionId: string }) =>
+          sessionId !== colleague.nativeSessionId,
+      );
+      await route.fulfill({ response, json });
+    },
+    { times: 1 },
+  );
+  await page.evaluate(() =>
+    window.__delegationNavigation.refreshNativeCatalog(),
+  );
+  await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
+  await tab('协作会话').waitFor();
+  expect(
+    await pane.getByText('A6-b-start A6-b-complete', { exact: true }).count(),
+  ).toBe(0);
 
   // A cold native catalog still follows by the directory's exact A1 address.
   // An authenticated directory revocation ends the retain and removes content.

@@ -39,6 +39,8 @@ export type NativeTaskQueueSteerResult =
 
 export type UseNativeTaskQueueOptions = Readonly<{
   accountId?: string;
+  accessSignal?: AbortSignal;
+  onAccessLost?(): void;
   onNotify?: (level: 'info' | 'error', text: string) => void;
 }>;
 
@@ -89,6 +91,8 @@ export function useNativeTaskQueue(
   const viewer = scope?.viewerId;
   const session = scope?.loginSessionId;
   const accountId = options?.accountId;
+  const accessSignal = options?.accessSignal;
+  const onAccessLost = options?.onAccessLost;
   const onNotifyRef = useRef(options?.onNotify);
   onNotifyRef.current = options?.onNotify;
 
@@ -184,6 +188,7 @@ export function useNativeTaskQueue(
     }
 
     function loseAccess() {
+      if (!permitted || signal.aborted) return;
       permitted = false;
       version++;
       awaitingSkip = null;
@@ -191,15 +196,14 @@ export function useNativeTaskQueue(
       clearTimeout(timer);
       clearBurst();
       show({
-        view: null,
-        idleReadStartedAt: null,
-        notice: null,
-        readFailed: false,
+        ...empty,
         error: {
           kind: 'permission',
           message: '登录或权限已变化，请刷新工作台。',
         },
       });
+      onAccessLost?.();
+      controller.abort();
     }
 
     function withdrawn(response: Response, missingIsWithdrawal: boolean) {
@@ -700,7 +704,14 @@ export function useNativeTaskQueue(
       scheduleEnqueueBurst,
       cancelEnqueueBurst,
     };
-    document.addEventListener('visibilitychange', visible, { signal });
+    if (accessSignal?.aborted) loseAccess();
+    else
+      accessSignal?.addEventListener('abort', loseAccess, {
+        once: true,
+        signal,
+      });
+    if (!signal.aborted)
+      document.addEventListener('visibilitychange', visible, { signal });
     signal.addEventListener(
       'abort',
       () => {
@@ -717,7 +728,7 @@ export function useNativeTaskQueue(
       document.removeEventListener('visibilitychange', visible);
       owner.current = null;
     };
-  }, [selection, lifetime]);
+  }, [selection, lifetime, accessSignal, onAccessLost]);
 
   const cancel = useCallback(
     async (id: string) => {

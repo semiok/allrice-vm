@@ -176,27 +176,22 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
     ),
   );
 
-  for (const key of [
-    '@deepseek-ai/dsh-client-ui-subagent',
-    'allrice-subagent-history',
-  ]) {
-    ctx.slots.inject('sidebar.right.pane.tab.title', () =>
-      ctx.slots.register(
-        {
-          name: 'sidebar.right.pane.tab.title',
-          key,
-          priority: -200,
-        },
-        ({ useTabInfo, useSessions }) => {
-          const { tab } = useTabInfo();
-          const title = useSessions((snapshot) =>
-            exports.childTaskTitle(tab.contentId, snapshot),
-          );
-          return React.createElement('span', { title }, title);
-        },
-      ),
-    );
-  }
+  ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+    ctx.slots.register(
+      {
+        name: 'sidebar.right.pane.tab.title',
+        key: '@deepseek-ai/dsh-client-ui-subagent',
+        priority: -200,
+      },
+      ({ useTabInfo, useSessions }) => {
+        const { tab } = useTabInfo();
+        const title = useSessions((snapshot) =>
+          exports.childTaskTitle(tab.contentId, snapshot),
+        );
+        return React.createElement('span', { title }, title);
+      },
+    ),
+  );
 };
 
 /**

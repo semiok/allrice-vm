@@ -33,6 +33,7 @@ export const DEntryPromptReceiptSchema = z.strictObject({
   requestId: DEntryPromptRequestIdSchema,
   state: DEntryTaskQueueStateSchema,
   nativeAccepted: z.boolean(),
+  nativeNotAccepted: z.literal(true).optional(),
 });
 export const DEntryFirstPromptSchema = DEntryPromptReceiptSchema.extend({
   state: DEntryTaskQueueStateSchema.exclude(['succeeded', 'cancelled']),

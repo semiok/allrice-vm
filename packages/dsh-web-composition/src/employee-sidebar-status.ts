@@ -187,7 +187,11 @@ export function createEmployeeSidebarStatus(
         projectedQuestionKind(projections, nativeRow?.projectionValues) ??
         (live ? undefined : thread.pendingInteraction);
       const outcome = root && id && outcomes.get(root.signal);
-      if (root && outcome && outcome.activityAt !== nativeRow?.updatedAt)
+      if (
+        root &&
+        outcome &&
+        (running || outcome.activityAt !== nativeRow?.updatedAt)
+      )
         outcomes.delete(root.signal);
       const verified = id && root && outcomes.get(root.signal)?.outcome;
       const completionOutcome =
@@ -252,6 +256,10 @@ export function createEmployeeSidebarStatus(
             type === 'event' &&
             (event.type === 'turn/end' || event.type === 'turn/start'),
         )?.event;
+        if (boundary?.type === 'turn/start') {
+          if (outcomes.delete(root.signal)) notify();
+          return;
+        }
         if (boundary?.type !== 'turn/end') return;
         const reason = boundary.data.reason.kind;
         const outcome =

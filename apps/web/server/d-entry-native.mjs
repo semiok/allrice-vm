@@ -431,12 +431,17 @@ export function createDEntryNativeGateway({
             requestedCloseCode = code;
             peer.close(code);
           };
-          const noteDownlinkFailure = (error, isolated, stage, claimTiming) => {
-            const { streamId, enqueued, sentBytes, started } =
-              downlinkFrame ?? {};
+          const noteDownlinkFailure = (
+            error,
+            isolated,
+            stage,
+            claimTiming,
+            frameLog = downlinkFrame,
+          ) => {
+            const { streamId, enqueued, sentBytes, started } = frameLog ?? {};
             const sqlState = error?.code ?? error?.cause?.code;
             const failure = {
-              phase: stage ?? downlinkFrame?.phase ?? 'read',
+              phase: stage ?? frameLog?.phase ?? 'read',
               streamRef:
                 streamId &&
                 createHash('sha256')
@@ -487,11 +492,41 @@ export function createDEntryNativeGateway({
               streamTerminal,
             );
           // Subscribe before Worker Upgrade can deliver its first frame.
-          // Offers and releases have no content or authorization proof. Acknowledge
-          // them on receive, independent of browser writes and their SQL checks.
-          // Keep application data ordered and bounded without pausing the Worker
-          // socket. Pausing it would also stop later claims and revocations.
+          // History SQL checks must leave follow and revocation controls free.
+          // A short-lived claim starts only when its stream and browser can write.
           const followClaims = new Map();
+          const followOffers = new Map();
+          const streamDeliveries = new Map();
+          const streamBacklog = new Map();
+          const browserWrites = new Set();
+          function offerReadyClaims() {
+            if (
+              !peer ||
+              abort.signal.aborted ||
+              accountCloseCode !== 1000 ||
+              peer.readyState !== WebSocket.OPEN ||
+              worker.readyState !== WebSocket.OPEN ||
+              browserWrites.size
+            )
+              return;
+            const now = globalThis.performance.now();
+            for (const [id, offer] of followOffers) {
+              if (now - offer.received >= accountPublicationClaimMaxMs) {
+                followOffers.delete(id);
+                continue;
+              }
+              if (streamBacklog.has(offer.streamId)) continue;
+              followOffers.delete(id);
+              followClaims.set(id, { started: now, streamId: offer.streamId });
+              worker.ping(
+                accountPublicationClaimPrefix + id,
+                undefined,
+                (error) => {
+                  if (error) loseWorker(error);
+                },
+              );
+            }
+          }
           const accountFrames = account ? new EventEmitter() : undefined;
           const accountDownlink =
             accountFrames &&
@@ -504,7 +539,8 @@ export function createDEntryNativeGateway({
           const closeAccountFrames = () => accountFrames.emit('close');
           const receiveAccountFrame = (message, binary) => {
             if (abort.signal.aborted) return;
-            if (isAccountRevocation(message, binary)) {
+            const revoked = isAccountRevocation(message, binary);
+            if (revoked) {
               noteClose('worker-revoked');
               accountCloseCode = 4403;
             }
@@ -528,18 +564,27 @@ export function createDEntryNativeGateway({
                     type,
                     peer: claimedPeer,
                     id,
+                    streamId,
                   } = JSON.parse(message.toString());
                   const claimId = UuidSchema.parse(id);
                   if (claimedPeer !== publicationPeer)
                     throw Error('D_ENTRY_PUBLICATION_CLAIM');
                   if (type === 'follow-publication-release') {
                     followClaims.delete(claimId);
+                    followOffers.delete(claimId);
                     return;
                   }
-                  if (followClaims.has(claimId))
+                  if (
+                    followClaims.has(claimId) ||
+                    followOffers.has(claimId) ||
+                    (streamId !== undefined &&
+                      (typeof streamId !== 'string' ||
+                        !streamId.length ||
+                        streamId.length > 256))
+                  )
                     throw Error('D_ENTRY_PUBLICATION_CLAIM');
                   const now = globalThis.performance.now();
-                  for (const [pending, started] of followClaims) {
+                  for (const [pending, { started }] of followClaims) {
                     if (
                       now - started <
                       accountPublicationClaimMaxMs + accountPublicationPinMaxMs
@@ -547,21 +592,16 @@ export function createDEntryNativeGateway({
                       break;
                     followClaims.delete(pending);
                   }
-                  if (followClaims.size >= 32) {
+                  const pendingClaims = followClaims.size + followOffers.size;
+                  if (pendingClaims >= 32) {
                     console.info('[d-entry] account follow claim queue full', {
                       connectionRef,
-                      pendingClaims: followClaims.size,
+                      pendingClaims,
                     });
                     return;
                   }
-                  if (
-                    abort.signal.aborted ||
-                    accountCloseCode !== 1000 ||
-                    worker.readyState !== WebSocket.OPEN
-                  )
-                    return;
-                  followClaims.set(claimId, now);
-                  worker.ping(accountPublicationClaimPrefix + claimId);
+                  followOffers.set(claimId, { streamId, received: now });
+                  offerReadyClaims();
                   return;
                 }
               }
@@ -581,9 +621,53 @@ export function createDEntryNativeGateway({
               );
               return;
             }
+            let frame;
+            let streamId;
+            if (publicationPeer && !binary && !revoked) {
+              try {
+                frame = JSON.parse(message.toString());
+                streamId =
+                  frame.pin?.streamId ??
+                  frame.streamId ??
+                  frame.frame?.streamId;
+              } catch (error) {
+                if (accountFrames.listenerCount('error'))
+                  accountFrames.emit('error', error);
+                return;
+              }
+              if (
+                !streamId &&
+                typeof frame.frame === 'string' &&
+                frame.frame.startsWith('{')
+              ) {
+                try {
+                  streamId = JSON.parse(frame.frame)?.streamId;
+                } catch {
+                  /* Opaque payload. */
+                }
+              }
+              if (
+                typeof streamId !== 'string' ||
+                !streamId ||
+                streamId.length > 256
+              )
+                streamId = undefined;
+              if (streamId)
+                streamBacklog.set(
+                  streamId,
+                  (streamBacklog.get(streamId) ?? 0) + 1,
+                );
+            }
             queuedFrames++;
             queuedBytes += message.length;
-            accountFrames.emit('message', message, binary);
+            accountFrames.emit(
+              'message',
+              message,
+              binary,
+              frame,
+              streamId,
+              revoked,
+            );
           };
           if (accountFrames) {
             worker.on('message', receiveAccountFrame);
@@ -688,6 +772,7 @@ export function createDEntryNativeGateway({
               }
             });
             if (account) {
+              offerReadyClaims();
               peer.once('close', (code) => {
                 if (code === 1000 && !firstCloseCause && !firstDownlinkFailure)
                   return;
@@ -810,22 +895,20 @@ export function createDEntryNativeGateway({
               );
               await sent;
             }
+            const newFrameLog = () => ({
+              phase: 'decode',
+              started: globalThis.performance.now(),
+              streamId: undefined,
+              enqueued: false,
+              sentBytes: false,
+            });
             const forward = async (frames, to) => {
-              for await (const [message, binary] of frames) {
-                if (frames === accountDownlink) {
-                  queuedFrames--;
-                  queuedBytes -= message.length;
-                }
-                const frameLog =
-                  account && to === peer
-                    ? (downlinkFrame = {
-                        phase: 'decode',
-                        started: globalThis.performance.now(),
-                        streamId: undefined,
-                        enqueued: false,
-                        sentBytes: false,
-                      })
-                    : undefined;
+              for await (const [
+                message,
+                binary,
+                deliveredFrame,
+                frameLog,
+              ] of frames) {
                 // A typed account close retires the remaining downlink. Any
                 // frame already handed off can finish, but queued frames must
                 // never start a browser write after the Worker has fenced it.
@@ -838,8 +921,8 @@ export function createDEntryNativeGateway({
                   continue;
                 if (binary) throw Error('D_ENTRY_MUX_BINARY');
                 abort.signal.throwIfAborted();
-                const send = (value) =>
-                  new Promise((resolve, reject) => {
+                const send = (value) => {
+                  const written = new Promise((resolve, reject) => {
                     if (frameLog) frameLog.enqueued = true;
                     to.send(value, { binary: false }, (error) => {
                       if (error) reject(error);
@@ -849,6 +932,16 @@ export function createDEntryNativeGateway({
                       }
                     });
                   });
+                  if (frameLog) {
+                    browserWrites.add(written);
+                    const settled = () => {
+                      browserWrites.delete(written);
+                      offerReadyClaims();
+                    };
+                    void written.then(settled, settled);
+                  }
+                  return written;
+                };
                 if (
                   to !== peer ||
                   !publicationPeer ||
@@ -869,7 +962,8 @@ export function createDEntryNativeGateway({
                   await send(message);
                   continue;
                 }
-                const delivered = JSON.parse(message.toString());
+                const delivered =
+                  deliveredFrame ?? JSON.parse(message.toString());
                 const proof = DEntryAccountPublicationSchema.parse(
                   delivered.proof,
                 );
@@ -908,6 +1002,7 @@ export function createDEntryNativeGateway({
                       stage === 'follow-claim-timeout'
                         ? terminal.error.details?.claimTiming
                         : undefined,
+                      frameLog,
                     );
                   }
                   frameLog.phase = 'stream-terminal';
@@ -954,7 +1049,8 @@ export function createDEntryNativeGateway({
                 if (delivered.pin !== undefined) {
                   frameLog.phase = 'pin-receipt';
                   const id = UuidSchema.parse(delivered.pin.id);
-                  const started = followClaims.get(id);
+                  const claim = followClaims.get(id);
+                  const started = claim?.started;
                   followClaims.delete(id);
                   const {
                     observedMs = 0,
@@ -970,6 +1066,8 @@ export function createDEntryNativeGateway({
                     remainingMs <= 0 ||
                     remainingMs > accountPublicationPinMaxMs ||
                     (activityPin !== undefined && activityPin !== true) ||
+                    (claim?.streamId !== undefined &&
+                      claim.streamId !== boundStream) ||
                     (batchFrames && (!activityPin || boundStream !== streamId))
                   )
                     throw Error('D_ENTRY_PUBLICATION_PIN');
@@ -1066,7 +1164,7 @@ export function createDEntryNativeGateway({
                     : error instanceof FollowPinExpired
                       ? 'follow-pin-expired'
                       : 'follow-host-busy';
-                  noteDownlinkFailure(error, true, stage);
+                  noteDownlinkFailure(error, true, stage, undefined, frameLog);
                   // Child activity rides a shared native event/control stream.
                   // Drop an unqueued stale update without cancelling that stream.
                   if (activity) continue;
@@ -1093,6 +1191,74 @@ export function createDEntryNativeGateway({
                 await sent;
               }
             };
+            async function forwardAccount() {
+              let historyDelivery;
+              let failure;
+              const delivering = new Set();
+              function failed(error, log) {
+                if (failure) return;
+                failure = error;
+                downlinkFrame = log;
+                publicationStop.abort(error);
+                if (accountFrames.listenerCount('error'))
+                  accountFrames.emit('error', error);
+              }
+              try {
+                for await (const [
+                  message,
+                  binary,
+                  frame,
+                  streamId,
+                  revoked,
+                ] of accountDownlink) {
+                  const log = newFrameLog();
+                  const live = Boolean(
+                    frame?.pin || frame?.type === 'follow-publication-terminal',
+                  );
+                  const history = !live && !revoked;
+                  const previous = streamId && streamDeliveries.get(streamId);
+                  const delivery = Promise.all([
+                    previous,
+                    history && historyDelivery,
+                  ])
+                    .then(async () => {
+                      queuedFrames--;
+                      queuedBytes -= message.length;
+                      if (failure) return;
+                      await forward([[message, binary, frame, log]], peer);
+                    })
+                    .catch((error) => {
+                      // Allow a typed revocation to drain when a pending
+                      // application publication stops at its final fence.
+                      if (
+                        accountCloseCode === 4403 &&
+                        !revoked &&
+                        !log.enqueued
+                      )
+                        return;
+                      failed(error, log);
+                    })
+                    .finally(() => {
+                      delivering.delete(delivery);
+                      if (streamId) {
+                        const remaining = streamBacklog.get(streamId) - 1;
+                        if (remaining) streamBacklog.set(streamId, remaining);
+                        else streamBacklog.delete(streamId);
+                        if (streamDeliveries.get(streamId) === delivery)
+                          streamDeliveries.delete(streamId);
+                      }
+                      offerReadyClaims();
+                    });
+                  delivering.add(delivery);
+                  if (history) historyDelivery = delivery;
+                  if (streamId) streamDeliveries.set(streamId, delivery);
+                }
+              } catch (error) {
+                failure ??= error;
+              }
+              await Promise.allSettled(delivering);
+              if (failure) throw failure;
+            }
             const [, downlink] = await Promise.allSettled([
               forward(messages(peer), worker).finally(() => {
                 // The Worker can close while an uplink is in flight. Let the
@@ -1104,7 +1270,10 @@ export function createDEntryNativeGateway({
                 )
                   stop();
               }),
-              forward(accountDownlink ?? messages(worker), peer)
+              (accountDownlink
+                ? forwardAccount()
+                : forward(messages(worker), peer)
+              )
                 .then(async () => {
                   if (!account || abort.signal.aborted) return;
                   closeAccountPeer(accountCloseCode);

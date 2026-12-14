@@ -27,7 +27,7 @@ export function PendingNewSession({
   name?: string;
   draft: string;
   onDraft(value: string): void;
-  onEditable(): void;
+  onEditable?(): void;
 }) {
   const input = useRef<HTMLTextAreaElement>(null);
   const focused = useRef(false);
@@ -35,7 +35,7 @@ export function PendingNewSession({
     if (focused.current) return;
     focused.current = true;
     input.current?.focus();
-    onEditable();
+    onEditable?.();
   }, [onEditable]);
   return (
     <section className={css.shell} aria-label="新会话">

@@ -26,6 +26,7 @@ declare global {
     };
     __sessionKeepalive: {
       snapshots(): number[];
+      refreshCatalog(): Promise<void>;
       live(): number[];
       retained(nativeId: string): Record<string, number>;
       setCapacity(value: number): number[];
@@ -236,6 +237,17 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           })});\n${storage.outputFiles[0]!.text}`,
         });
 
+        let hiddenFromCatalog: string | undefined;
+        await page.route('**/api/session/list', async (route) => {
+          if (!hiddenFromCatalog) return route.fallback();
+          const response = await route.fetch();
+          const json = await response.json();
+          json.result.value.items = json.result.value.items.filter(
+            ({ sessionId }: { sessionId: string }) =>
+              sessionId !== hiddenFromCatalog,
+          );
+          await route.fulfill({ response, json });
+        });
         const followOpens: string[] = [];
         const followCancels: string[] = [];
         const referenceErrors: string[] = [];
@@ -244,6 +256,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const childId = 'session-00000000-0000-4000-8000-000000000037';
         let childTimeouts = 0;
         let failChildOnce = true;
+        let denyMainOnce: string | undefined;
         await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
           const upstream = socket.connectToServer();
           const streams = new Map<string, string>();
@@ -256,6 +269,21 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             if (frame.type === 'open' && frame.endpoint === 'session/follow') {
               const address = frame.payload.args.request.address;
               const id = address.sessionId ?? address.childSessionId;
+              if (id === denyMainOnce) {
+                denyMainOnce = undefined;
+                socket.send(
+                  JSON.stringify({
+                    type: 'error',
+                    streamId: frame.streamId,
+                    error: {
+                      code: 'gateway/forbidden',
+                      message: 'History withdrawn',
+                      details: {},
+                    },
+                  }),
+                );
+                return;
+              }
               if (id === childId && failChildOnce) {
                 failChildOnce = false;
                 childTimeouts++;
@@ -394,6 +422,45 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(
           followOpens.filter((id) => id === seeds[3]!.sessionId),
         ).toHaveLength(loadingCount + 1);
+
+        expect(await snapshots()).toContain(4);
+        denyMainOnce = seeds[4]!.sessionId;
+        await show(4);
+        await expect
+          .poll(async () => (await snapshots()).includes(4))
+          .toBe(false);
+        delaySession = seeds[4]!.sessionId;
+        const attemptsBefore = followOpens.filter(
+          (id) => id === delaySession,
+        ).length;
+        await show(4);
+        await expect
+          .poll(() => followOpens.filter((id) => id === delaySession).length)
+          .toBe(attemptsBefore + 1);
+        expect(
+          await page
+            .locator('[data-allrice-session-snapshot]')
+            .getByText(seeds[4]!.text)
+            .count(),
+        ).toBe(0);
+        delaySession = undefined;
+        await show(8);
+        await history(8);
+        await show(3);
+        await history(3);
+
+        hiddenFromCatalog = seeds[10]!.sessionId;
+        await page.evaluate(() => window.__sessionKeepalive.refreshCatalog());
+        await show(10);
+        const retryOpen = page
+          .getByRole('button', { name: '重试', exact: true })
+          .filter({ visible: true });
+        await retryOpen.waitFor({ timeout: 9000 });
+        hiddenFromCatalog = undefined;
+        await retryOpen.click();
+        await history(10);
+        await show(3);
+        await history(3);
 
         const second = await context.newPage();
         second.setDefaultTimeout(8000);
