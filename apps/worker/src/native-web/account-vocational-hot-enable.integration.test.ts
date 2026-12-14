@@ -2923,7 +2923,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         signal,
         { shortRead: true },
       );
-      expect(assertSkillVm).toHaveBeenCalledOnce();
+      expect(assertSkillVm).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ workspaceId: workspace }),
+        binding,
+        signal,
+      );
+      expect(assertSkillVm).toHaveBeenCalledTimes(2);
       const missingSkill = {
         name: 'skill',
         args: { name: 'missing-hf1-skill' },

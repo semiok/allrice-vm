@@ -6,9 +6,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as SkillFence from './skill-dispatch-fence.js';
 
 const mocks = vi.hoisted(() => ({
-  packState: { enabled: false } as { enabled: boolean },
-  packStateError: undefined as Error | undefined,
-  packStateSpy: vi.fn(),
+  packEnabled: false,
+  snapshotError: undefined as Error | undefined,
+  readSnapshot: vi.fn<typeof SkillFence.readSkillDispatchSnapshot>(),
   readActiveOfficialSkills:
     vi.fn<typeof DatabaseModule.readActiveOfficialToolSkills>(),
   readOfficialSkillBody: vi.fn<typeof DatabaseModule.readOfficialSkillBody>(),
@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('./skill-dispatch-fence.js', async (original) => ({
   ...(await original<typeof SkillFence>()),
   readSkillDispatchFence: mocks.readFence,
+  readSkillDispatchSnapshot: mocks.readSnapshot,
 }));
 
 vi.mock('@allrice/database', async (original) => {
@@ -49,11 +50,6 @@ vi.mock('@allrice/database', async (original) => {
     readOfficialSkillBody: mocks.readOfficialSkillBody,
     requireDEntryNativeIdentity: mocks.requireDEntryNativeIdentity,
     subscribeDEntrySkillChanges: mocks.subscribeDEntrySkillChanges,
-    readEmployeeMaterialsSciencePackState: vi.fn(async (...args: unknown[]) => {
-      mocks.packStateSpy(...args);
-      if (mocks.packStateError) throw mocks.packStateError;
-      return mocks.packState;
-    }),
   };
 });
 
@@ -106,9 +102,12 @@ const vm = {
 };
 
 beforeEach(() => {
-  mocks.packState = { enabled: false };
-  mocks.packStateError = undefined;
-  mocks.packStateSpy.mockReset();
+  mocks.packEnabled = false;
+  mocks.snapshotError = undefined;
+  mocks.readSnapshot.mockReset().mockImplementation(async () => {
+    if (mocks.snapshotError) throw mocks.snapshotError;
+    return { fence: 'fence', packEnabled: mocks.packEnabled };
+  });
   mocks.readActiveOfficialSkills.mockReset().mockResolvedValue({
     skills: [],
     managedNames: new Set<string>(),
@@ -148,7 +147,8 @@ it('serves the bundled web-research skill only while it is in the current sessio
   expect(mocks.requireDEntryNativeIdentity).toHaveBeenCalledTimes(1);
   expect(mocks.readActiveOfficialSkills).toHaveBeenCalledTimes(1);
   expect(mocks.observePersonalPackages).toHaveBeenCalledTimes(1);
-  expect(mocks.readFence).toHaveBeenCalledTimes(2);
+  expect(mocks.readSnapshot).toHaveBeenCalledTimes(1);
+  expect(mocks.readFence).toHaveBeenCalledTimes(1);
   expect(await catalog.read(lookup, signal)).toEqual({ kind: 'unavailable' });
   expect(mocks.readOfficialSkillBody).not.toHaveBeenCalled();
 
@@ -171,7 +171,11 @@ it('serves the bundled web-research skill only while it is in the current sessio
   });
   expect(mocks.observePersonalPackages.mock.lastCall?.[3]).toBe(source.name);
   expect(mocks.readOfficialSkillBody).toHaveBeenCalledTimes(1);
-  mocks.readFence.mockResolvedValueOnce('old').mockResolvedValueOnce('new');
+  mocks.readSnapshot.mockResolvedValueOnce({
+    fence: 'old',
+    packEnabled: false,
+  });
+  mocks.readFence.mockResolvedValueOnce('new');
   await expect(catalog.read(lookup, signal)).rejects.toMatchObject({
     reason: 'revision_changed',
   });
@@ -194,7 +198,7 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
     expect(disabledCatalog).toEqual({ kind: 'catalog', entries: [] });
 
     // 2. Enabled on account -> all 10 mat-* skills exposed and readable with scripts/benchmark.py.
-    mocks.packState = { enabled: true };
+    mocks.packEnabled = true;
     const enabledCatalog = await accountSource.read({ kind: 'list' }, signal);
     expect(enabledCatalog.kind).toBe('catalog');
     if (enabledCatalog.kind !== 'catalog') throw Error('Expected catalog');
@@ -248,14 +252,14 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
       collisionCatalog.entries.find((e) => e.name === 'mat-ase-structures')
         ?.revision,
     ).toBe(ase.revision);
-    expect(
-      mocks.packStateSpy.mock.calls.every(
-        (args) => args[3] instanceof AbortSignal,
-      ),
-    ).toBe(true);
+    expect(mocks.readSnapshot).toHaveBeenCalledWith(
+      identity,
+      signal,
+      expect.any(Function),
+    );
 
     // When pack is disabled, the personal skill with the same name is NOT blocked.
-    mocks.packState = { enabled: false };
+    mocks.packEnabled = false;
     const disabledWithPersonal = await accountSource.read(
       { kind: 'list' },
       signal,
@@ -269,8 +273,8 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
     mocks.observePersonalPackages.mockResolvedValue([]);
 
     // 5. Transient PG error MUST reject (fail closed) rather than silently returning an empty catalog!
-    mocks.packState = { enabled: true };
-    mocks.packStateError = new Error('transient pg read timeout');
+    mocks.packEnabled = true;
+    mocks.snapshotError = new Error('transient pg read timeout');
     await expect(accountSource.read({ kind: 'list' }, signal)).rejects.toThrow(
       'transient pg read timeout',
     );
