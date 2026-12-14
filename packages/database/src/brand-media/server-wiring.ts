@@ -40,7 +40,7 @@ import {
   sameDEntryIdentity,
   decodeEmployeeFileMention,
   parseReferenceLink,
-  supportsEmployeeFileMentionText,
+  supportsEmployeeMaterialMention,
   type EmployeeFileMentionPin,
   type BrandMediaArticle,
   type BrandMediaHistoryProof,
@@ -2112,7 +2112,13 @@ export async function authorizeAccountBrandMediaHistory(
           media_type: string;
         }[]
       >`
-    select r.id,s.id as source_id,s.publication_kind is not null as publication,
+    select r.id,s.id as source_id,exists(select 1
+      from allrice_workbench_file_policies p
+      where p.reference_source_id=s.id and p.object_id=r.file_object_id
+        and s.publication_kind is not null and not exists(
+          select 1 from allrice_knowledge_revisions newer
+          where newer.knowledge_source_id=r.knowledge_source_id and newer.status='published'
+            and newer.revision>r.revision)) as publication,
       (s.publication_kind is null and s.legacy_company_asset_id is null
         and exists(
           select 1 from allrice_workbench_reference_bindings b
@@ -2340,14 +2346,14 @@ export async function authorizeAccountBrandMediaHistory(
     )
       continue;
     if (
-      supportsEmployeeFileMentionText({
+      supportsEmployeeMaterialMention({
         mediaType: row.media_type,
         sizeBytes: Number(row.size_bytes),
-      }) ||
-      projectReferenceReadCapabilities(true, true, {
-        ...row,
-        state: states.get(row.id),
-      }).archive
+        readCapabilities: projectReferenceReadCapabilities(true, true, {
+          ...row,
+          state: states.get(row.id),
+        }),
+      })
     )
       allowed.push(proof);
   }

@@ -78,22 +78,34 @@ suite(
           body: body === undefined ? undefined : JSON.stringify(body),
         });
       const route = (id: string) => ({ params: Promise.resolve({ id }) });
-      const preflight = (id: string, workspaceId = x.context.workspaceId!) =>
+      const preflight = (
+        id: string,
+        workspaceId = x.context.workspaceId!,
+        projection = '',
+      ) =>
         selection(
           request(
-            `references/revisions/${id}/selection?workspaceId=${workspaceId}`,
+            `references/revisions/${id}/selection?workspaceId=${workspaceId}${projection}`,
           ),
           route(id),
         );
       const before = await preflight(removed.revisionId);
       expect(before.status).toBe(200);
       expect(
-        ReferenceInputSelectionResultSchema.parse(await before.json()),
+        ReferenceInputSelectionResultSchema.omit({ publication: true }).parse(
+          await before.json(),
+        ),
       ).toMatchObject({
         viewerId: x.context.actor.id,
         workspaceId: x.context.workspaceId,
         selection: removed.pin,
       });
+      const extended = await preflight(
+        removed.revisionId,
+        x.context.workspaceId!,
+        '&projection=quote',
+      );
+      expect(await extended.json()).toMatchObject({ publication: true });
       await changeReferencePublication(x.publisher, removed.sourceId, {
         workspaceId: x.context.workspaceId,
         requestId: randomUUID(),

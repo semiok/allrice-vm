@@ -8,6 +8,7 @@ import type {
   GatewayModelInput,
   GatewayProvider,
   ModelDispatchAuthority,
+  ModelVisualReference,
 } from '../contract.ts';
 import type {
   PersonVmAdmissionPermit,
@@ -16,6 +17,7 @@ import type {
 
 export type PreparedModelReferences = {
   messages: GatewayModelInput['messages'];
+  visualReferences?: readonly ModelVisualReference[];
   withCurrent(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,
@@ -53,6 +55,7 @@ export type ModelGatewayOptions = {
     binding: ModelCallBinding,
     messages: GatewayModelInput['messages'],
     signal: AbortSignal,
+    assertVisualInput?: (signal: AbortSignal) => Promise<void>,
   ): Promise<PreparedModelReferences | undefined>;
   confirmTransportStopped?(
     ownerId: string,

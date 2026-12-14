@@ -115,7 +115,11 @@ async function readDispatchingBrandMediaPrompt(
       login_session_id: string | null;
       request_id: string;
       source: 'prompt';
-      input: { brandMediaAi?: unknown; delegation?: unknown };
+      input: {
+        brandMediaAi?: unknown;
+        delegation?: unknown;
+        teamReturnToLead?: unknown;
+      };
     }[]
   >`select id,login_session_id,request_id,source,input from allrice_d_entry_task_queue
     where organization_id=${binding.organizationId} and person_id=${binding.personId}
@@ -961,6 +965,13 @@ export function createAccountHostCapabilityHandler(
               : undefined);
           if (!task?.login_session_id || task.request_id !== wanted.requestId)
             throw denied();
+          if (
+            !read.grant &&
+            (task.source !== 'prompt' ||
+              task.input.brandMediaAi ||
+              task.input.teamReturnToLead === true)
+          )
+            throw denied();
           const context: RequestContext = {
             requestId: randomUUID(),
             sessionId: task.login_session_id,
@@ -993,8 +1004,9 @@ export function createAccountHostCapabilityHandler(
               const binding = scope.origin.session;
               if ('history' in read.input) {
                 if (
+                  read.grant &&
                   (await readAccountBrandMediaGrant(locked, binding)) !==
-                  read.grant
+                    read.grant
                 )
                   throw denied();
                 const history = await authorizeAccountBrandMediaHistory(
@@ -1007,6 +1019,7 @@ export function createAccountHostCapabilityHandler(
                 checked.throwIfAborted();
                 return history.allowed;
               }
+              if (!read.grant) throw denied();
               const result = await readAccountBrandMediaTool(
                 locked,
                 scope,

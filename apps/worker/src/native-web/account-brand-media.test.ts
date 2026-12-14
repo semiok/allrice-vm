@@ -803,6 +803,7 @@ it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
         });
   const prefix = reminder ? [first, reminder] : [first];
   const next = user('请继续。');
+  const materialProof = { kind: 'link' as const, url: link };
   const appendReply = (
     step: number,
     text: string,
@@ -811,15 +812,16 @@ it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
       brandMediaGrant?: {
         version: 1;
         sessionId: string;
-        grant: string;
+        grant: string | null;
         human: boolean;
         replayed: boolean;
         history: BrandMediaHistoryProof[];
         memoryDigest?: string;
       };
     },
+    turn = 1,
   ) => {
-    const { seq } = session.append('step/start', { turn: 1, step });
+    const { seq } = session.append('step/start', { turn, step });
     if (receipt) {
       const record = {
         phase: 'assistant',
@@ -850,22 +852,24 @@ it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
     });
     session.append(
       'assistant/message',
-      { turn: 1, step, message: assistant, stream: [] },
+      { turn, step, message: assistant, stream: [] },
       append,
     );
-    session.append('tool/result', { turn: 1, step, message: result }, append);
-    session.append('step/end', { turn: 1, step });
+    session.append('tool/result', { turn, step, message: result }, append);
+    session.append('step/end', { turn, step });
     return [assistant, result] as const;
   };
+  const read = vi.fn(async (_agent, _grant, args) =>
+    readable && args && typeof args === 'object' && 'history' in args
+      ? args.history
+      : [],
+  );
   const brand = createAccountBrandMedia(
     ctx,
     {
       input: () => next.id,
       grant: async () => grant,
-      read: async (_agent, _grant, args) =>
-        readable && args && typeof args === 'object' && 'history' in args
-          ? args.history
-          : [],
+      read,
     },
     signal,
     accountBrandMediaDescriptor,
@@ -956,8 +960,23 @@ it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
       joinContextSections,
     );
     expect(withoutModule.request.messages).toEqual(
-      hasSource ? [...prefix, next] : [...prefix, ...unbranded, next],
+      mode === 'reminder' ? [...prefix, next] : [...prefix, ...unbranded, next],
     );
+    if (mode === 'user') {
+      expect(withoutModule.grant).toBeUndefined();
+      expect(withoutModule.history).toEqual([materialProof]);
+      expect(read).toHaveBeenLastCalledWith(
+        agent,
+        undefined,
+        { history: [materialProof] },
+        expect.any(AbortSignal),
+      );
+      expect(brandMediaHistoryGrants.get(withoutModule.request)).toMatchObject({
+        sessionId: agent.id,
+        grant: null,
+        history: [materialProof],
+      });
+    }
     const compacted = await brand.prepare(
       {
         ...request,
@@ -968,6 +987,36 @@ it.each(sourceKinds)('checks BrandMedia sources (%s)', async (mode) => {
     );
     expect(compacted.request.messages).toEqual([...prefix, next]);
     expect(projectedBrandRequests.has(compacted.request)).toBe(true);
+    if (mode === 'user') {
+      const derived = appendReply(
+        1,
+        '解读的下一轮复述',
+        {
+          modelMemoryDigest: 'sha256:' + 'e'.repeat(64),
+          brandMediaGrant: brandMediaHistoryGrants.get(withoutModule.request),
+        },
+        2,
+      );
+      const checkpoint = createUserMessage({
+        source: {
+          kind: 'compact-checkpoint',
+          compactionId: CompactionId('material'),
+        },
+        content: [{ type: 'text', text: '早期压缩含原件解读' }],
+      });
+      session.append('user/message', checkpoint, append);
+      const recovered = {
+        ...request,
+        messages: [checkpoint, ...unbranded, ...derived, next],
+      };
+      expect(
+        (await brand.prepare(recovered, joinContextSections)).request.messages,
+      ).toEqual([...unbranded, ...derived, next]);
+      readable = false;
+      const revoked = await brand.prepare(recovered, joinContextSections);
+      expect(revoked.request.messages).toEqual([next]);
+      expect(revoked.history).toBeUndefined();
+    }
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();

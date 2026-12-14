@@ -109,6 +109,7 @@ export async function readPublicationPage(
     with page as materialized (
       select r.knowledge_source_id as source_id,r.id as revision_id,${seekAt} as seek_at
       ${authorizedPublications(sql, principal, query)}
+      ${mention ? sql`and ${publicationFileAvailable(sql)}` : sql``}
       ${
         cursor
           ? sql`and ${seekAt}<=(${before})

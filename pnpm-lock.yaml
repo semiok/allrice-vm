@@ -712,6 +712,9 @@ importers:
       pptxgenjs:
         specifier: 4.0.1
         version: 4.0.1
+      sharp:
+        specifier: 0.35.5
+        version: 0.35.5(@types/node@22.20.1)
       ws:
         specifier: 8.21.3
         version: 8.21.3

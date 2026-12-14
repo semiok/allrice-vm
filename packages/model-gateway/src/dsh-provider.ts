@@ -114,19 +114,22 @@ import type {
   DshGatewayRoute,
   GatewayProvider,
   ModelCallBinding,
+  ModelVisualReference,
 } from './contract.ts';
 
 export type DshGatewayStreamScope = (
   binding: ModelCallBinding,
   signal: AbortSignal,
   stream: () => AsyncIterable<StreamChunk>,
+  visualReferences?: readonly ModelVisualReference[],
 ) => AsyncIterable<StreamChunk>;
 
 /** Use the existing host subscription loader's LlmRuntime, including its
  * credentials/refresh implementation. This function never opens credentials.
  * The loader's pinned provider profile must use HTTP SSE, not websocket/auto. */
 export function createDshGatewayProvider(
-  llm: Pick<LlmRuntime, 'prepareCall'>,
+  llm: Pick<LlmRuntime, 'prepareCall'> &
+    Partial<Pick<LlmRuntime, 'resolveModelInfo'>>,
   route: DshGatewayRoute,
   fetchOwned?: GatewayProvider['fetchOwned'],
   assertDispatchCurrent?: GatewayProvider['assertDispatchCurrent'],
@@ -136,6 +139,16 @@ export function createDshGatewayProvider(
 ): GatewayProvider {
   return {
     classify: route.classify,
+    async assertVisualInput(signal) {
+      if (!scopeStream)
+        throw new ModelGatewayError('REFERENCE_VISUAL_MODEL_REQUIRED');
+      const info = await (readModelInfo
+        ? readModelInfo(signal)
+        : llm.resolveModelInfo?.(route.provider, route.model, signal));
+      signal.throwIfAborted();
+      if (!info?.inputModalities?.includes('image'))
+        throw new ModelGatewayError('REFERENCE_VISUAL_MODEL_REQUIRED');
+    },
     ...(route.hostedWebSearch
       ? {
           hostedWebSearch: Object.freeze({
@@ -148,7 +161,13 @@ export function createDshGatewayProvider(
     fetchOwned,
     assertDispatchCurrent,
     confirmTransportClosed,
-    async *stream(binding, input, signal, onPredispatchFailure) {
+    async *stream(
+      binding,
+      input,
+      signal,
+      onPredispatchFailure,
+      visualReferences,
+    ) {
       if (
         binding.provider !== route.provider ||
         binding.model !== route.model ||
@@ -191,6 +210,11 @@ export function createDshGatewayProvider(
           },
           signal,
         );
+        if (
+          visualReferences?.length &&
+          (!scopeStream || !prepared.inputModalities?.includes('image'))
+        )
+          throw new ModelGatewayError('REFERENCE_VISUAL_MODEL_REQUIRED');
       } catch (error) {
         onPredispatchFailure?.('prepare-call', error);
         throw error;
@@ -218,7 +242,9 @@ export function createDshGatewayProvider(
           signal,
           sessionId: binding.native.sessionId as GenerateOptions['sessionId'],
         });
-      yield* scopeStream ? scopeStream(binding, signal, stream) : stream();
+      yield* scopeStream
+        ? scopeStream(binding, signal, stream, visualReferences)
+        : stream();
     },
   };
 }

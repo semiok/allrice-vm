@@ -1,6 +1,22 @@
 import { PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  ModelGatewayError,
+  type ModelCallBinding,
+} from '@allrice/model-gateway';
 import type { ReadProductionModelImage } from './model-images.js';
 import type { ReadAuthorizedCall, RunInTurn } from './types.js';
+
+export function assertVisualReferenceAttempt(
+  call: ModelCallBinding,
+  sealed: ModelCallBinding,
+) {
+  if (
+    call.native.attemptKind !== 'assistant' ||
+    !call.native.attemptId ||
+    JSON.stringify(call) !== JSON.stringify(sealed)
+  )
+    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+}
 
 export function createTurnImageReader(
   run: RunInTurn,

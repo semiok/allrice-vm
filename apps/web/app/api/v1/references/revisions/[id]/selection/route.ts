@@ -16,12 +16,16 @@ export async function GET(
   try {
     const context = await referenceContext(request);
     const { id } = await route.params;
-    const workspaceId = UuidSchema.parse(
-      new URL(request.url).searchParams.get('workspaceId'),
-    );
+    const query = new URL(request.url).searchParams;
+    const workspaceId = UuidSchema.parse(query.get('workspaceId'));
     return Response.json(
       ReferenceInputSelectionResultSchema.parse(
-        await readReferenceInputSelection(context, workspaceId, id),
+        await readReferenceInputSelection(
+          context,
+          workspaceId,
+          id,
+          query.get('projection') === 'quote',
+        ),
       ),
       { headers: referenceHeaders },
     );

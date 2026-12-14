@@ -11,6 +11,63 @@ import {
   type ReferenceImageFacts,
 } from '@allrice/contracts';
 
+function isReferenceWebp(bytes: Buffer) {
+  return (
+    bytes.length >= 12 &&
+    bytes.readUInt32BE(0) === 0x52494646 && // RIFF
+    bytes.readUInt32BE(8) === 0x57454250 // WEBP
+  );
+}
+
+function webpDimensions(bytes: Buffer) {
+  if (bytes.readUInt32LE(4) !== bytes.length - 8) return;
+  let canvas: { width: number; height: number } | undefined;
+  let frame: typeof canvas;
+  for (let at = 12; at < bytes.length;) {
+    const data = at + 8;
+    if (data > bytes.length) return;
+    const size = bytes.readUInt32LE(at + 4);
+    const next = data + size + (size % 2);
+    if (next > bytes.length) return;
+    const kind = bytes.toString('latin1', at, at + 4);
+    if (kind === 'ANIM' || kind === 'ANMF') return;
+    if (kind === 'VP8X') {
+      if (at !== 12 || size !== 10 || bytes[data]! & 0x02) return;
+      canvas = {
+        width: bytes.readUIntLE(data + 4, 3) + 1,
+        height: bytes.readUIntLE(data + 7, 3) + 1,
+      };
+    } else if (kind === 'VP8 ') {
+      if (
+        frame ||
+        size <= 10 ||
+        bytes[data]! & 1 ||
+        bytes.readUIntBE(data + 3, 3) !== 0x9d012a
+      )
+        return;
+      frame = {
+        width: bytes.readUInt16LE(data + 6) & 0x3fff,
+        height: bytes.readUInt16LE(data + 8) & 0x3fff,
+      };
+    } else if (kind === 'VP8L') {
+      if (frame || size <= 5 || bytes[data] !== 0x2f) return;
+      const header = bytes.readUInt32LE(data + 1);
+      if (header >>> 29) return;
+      frame = {
+        width: (header & 0x3fff) + 1,
+        height: ((header >>> 14) & 0x3fff) + 1,
+      };
+    }
+    at = next;
+  }
+  if (
+    canvas &&
+    (canvas.width !== frame?.width || canvas.height !== frame.height)
+  )
+    return;
+  return frame;
+}
+
 /** Bounded container inspection only. The public DSH store owns full decode,
  * normalization and durable image identity at the actual tool read. */
 export function inspectReferenceImage(
@@ -22,7 +79,7 @@ export function inspectReferenceImage(
     (enforceLimits && bytes.length > referenceImagePolicy.maximumBytes)
   )
     return null;
-  let mediaType: 'image/png' | 'image/jpeg',
+  let mediaType: ReferenceImageFacts['mediaType'],
     width = 0,
     height = 0;
   if (bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
@@ -98,6 +155,11 @@ export function inspectReferenceImage(
       }
     }
     if (!scan || !ended) return null;
+  } else if (isReferenceWebp(bytes)) {
+    const dimensions = webpDimensions(bytes);
+    if (!dimensions) return null;
+    mediaType = 'image/webp';
+    ({ width, height } = dimensions);
   } else return null;
   if (
     !width ||
@@ -123,6 +185,7 @@ export function referenceReadCapabilities(input: {
   bound?: boolean;
   available: boolean;
   textReady: boolean;
+  quoteOriginal?: boolean;
   definition: unknown;
   checksum: string;
   sizeBytes: number;
@@ -142,8 +205,13 @@ export function referenceReadCapabilities(input: {
     fact.data.width <= referenceImagePolicy.maximumDimension &&
     fact.data.height <= referenceImagePolicy.maximumDimension &&
     fact.data.width * fact.data.height <= referenceImagePolicy.maximumPixels;
+  // The Broker image capability uses the durable PNG/JPEG attachment path.
   const image =
-    (input.publication || !!input.bound) && input.available && validImageFacts;
+    (input.publication || !!input.bound) &&
+    input.available &&
+    validImageFacts &&
+    (fact.data.mediaType !== 'image/webp' ||
+      (input.publication && input.quoteOriginal === true));
   const archiveFact = ReferenceArchiveFactsSchema.safeParse(
     definition?.referenceArchiveFacts,
   );

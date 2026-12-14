@@ -213,6 +213,7 @@ export const ReferenceInputSelectionResultSchema = z
     selection: ReferenceSelectionSchema,
     canReference: z.boolean().optional(),
     readCapabilities: ReferenceReadCapabilitiesSchema.optional(),
+    publication: z.literal(true).optional(),
   })
   .strict();
 

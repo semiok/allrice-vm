@@ -49,4 +49,25 @@ describe('enterprise material revision links', () => {
     url.searchParams.append('referenceRevision', sourceId);
     expect(parseReferenceLink(url.href)).toBeUndefined();
   });
+
+  it('pins a physical PDF page on a short link without broadening URL authority', () => {
+    const origin = 'https://example.test';
+    const trusted = new Set([origin]);
+    expect(parseReferenceLink(origin + path + '#page=2', trusted)).toEqual({
+      revisionId,
+      pdfPage: 2,
+    });
+    for (const fragment of [
+      '#page=0',
+      '#page=02',
+      '#page=10001',
+      '#page=2&other=1',
+    ])
+      expect(
+        parseReferenceLink(origin + path + fragment, trusted),
+      ).toBeUndefined();
+    expect(
+      parseReferenceLink('https://other.test' + path + '#page=2', trusted),
+    ).toBeUndefined();
+  });
 });

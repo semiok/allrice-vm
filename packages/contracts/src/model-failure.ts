@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { modelGovernanceFailureText } from './governance.ts';
 import { isModelConnectionFailure } from './model-connection.ts';
+import { employeeVisualMentionFailureText } from './employee-file-mention.ts';
 
 export const ModelFailureCategorySchema = z.enum([
   'auth',
@@ -268,6 +269,8 @@ export function publicModelFailureMessage(
   reference?: string | null,
   proven?: Pick<ModelFailure, 'category'> | null,
 ) {
+  const visualFailure = employeeVisualMentionFailureText(code);
+  if (visualFailure) return visualFailure;
   const category =
     proven?.category ??
     (isModelFailureCode(code)

@@ -8,6 +8,8 @@ import {
   ReferenceSelectionSchema,
   ReferenceSelectionsSchema,
   UuidSchema,
+  supportsEmployeeMaterialMention,
+  supportsEmployeeMaterialVisual,
   type ReferenceSelection,
   type KnowledgeRetrievalResult,
   type ContentOwnership,
@@ -57,7 +59,7 @@ export async function readReferenceSelection(
   sql: Sql,
   lock: boolean,
   sharedReader?: OrganizationSharedReader,
-  readKind?: 'image' | 'archive' | 'quote-original',
+  readKind?: 'image' | 'archive' | 'quote-original' | 'input-selection',
 ) {
   let publicationSource = false;
   try {
@@ -82,13 +84,35 @@ export async function readReferenceSelection(
     if (source.status !== 'active') throw new ReferenceRuntimeError();
     if (legacy) await assertLegacyReferenceRevision(sql, revisionId, legacy.id);
     const [r] =
-      await sql`select * from allrice_knowledge_revisions where id=${revisionId}
-      and knowledge_source_id=${source.id} and status='published' ${lock ? sql`for share` : sql``}`;
-    if (!r?.file_object_id) throw new ReferenceRuntimeError();
-    const [p] = await sql`select revision_id from allrice_knowledge_processing
+      await sql`select r.* from allrice_knowledge_revisions r where r.id=${revisionId}
+      and r.knowledge_source_id=${source.id} and r.status='published'
+      ${
+        publication
+          ? sql`and not exists(select 1 from allrice_knowledge_revisions newer
+        where newer.knowledge_source_id=r.knowledge_source_id and newer.status='published'
+          and newer.revision>r.revision)`
+          : sql``
+      }
+      ${lock ? sql`for share of r` : sql``}`;
+    if (
+      !r?.file_object_id ||
+      (publication && publication.object_id !== r.file_object_id)
+    )
+      throw new ReferenceRuntimeError();
+    // Quoting an immutable original does not depend on the indexer.
+    const [p] =
+      readKind === 'quote-original'
+        ? []
+        : await sql`select revision_id from allrice_knowledge_processing
       where revision_id=${revisionId} and state='ready' ${lock ? sql`for share` : sql``}`;
     const [o] =
       await sql`select * from allrice_storage_objects where id=${r.file_object_id}
+      ${
+        publication
+          ? sql`and organization_id=${context.organizationId}
+        and workspace_id=${source.workspace_id}`
+          : sql``
+      }
       and state='ready' and immutable and deleted_at is null
       and (retention_until is null or retention_until>clock_timestamp()) ${lock ? sql`for share` : sql``}`;
     if (!o) throw new ReferenceRuntimeError();
@@ -97,20 +121,29 @@ export async function readReferenceSelection(
       bound,
       available: true,
       textReady: !!p,
+      quoteOriginal:
+        readKind === 'quote-original' || readKind === 'input-selection',
       definition: r.definition,
       checksum: o.checksum,
       sizeBytes: Number(o.size_bytes),
     });
+    const original = {
+      mediaType: o.media_type,
+      sizeBytes: Number(o.size_bytes),
+      readCapabilities,
+    };
+    const visualQuote = publication && supportsEmployeeMaterialVisual(original);
     // Exact image reads can verify older publications without stored type facts.
     // Input selection still requires a known readable capability.
     if (
       readKind === 'quote-original'
-        ? !publication
+        ? !publication || !supportsEmployeeMaterialMention(original)
         : readKind === 'image'
           ? !publication && !(bound && readCapabilities.image)
           : readKind === 'archive'
             ? !publication && !(bound && readCapabilities.archive)
-            : !Object.values(readCapabilities).some(Boolean)
+            : !(readKind === 'input-selection' && visualQuote) &&
+              !Object.values(readCapabilities).some(Boolean)
     )
       throw new ReferenceRuntimeError();
     return {
@@ -126,9 +159,10 @@ export async function readReferenceSelection(
       }),
       objectId: o.id as string,
       // Editable metadata is separate from the immutable historical pin.
-      currentPurpose: publication
-        ? ((await readPublicationPurpose(source.id, sql)) ?? r.description)
-        : r.description,
+      currentPurpose:
+        publication && readKind !== 'quote-original'
+          ? ((await readPublicationPurpose(source.id, sql)) ?? r.description)
+          : r.description,
       object: referenceStorageObject(
         o as Parameters<typeof referenceStorageObject>[0],
       ),
@@ -363,6 +397,7 @@ export async function readReferenceInputSelection(
   context: ContentIdentity,
   workspaceId: string,
   revisionId: string,
+  includePublication = false,
 ) {
   UuidSchema.parse(workspaceId);
   UuidSchema.parse(revisionId);
@@ -371,18 +406,26 @@ export async function readReferenceInputSelection(
   return getDatabase().begin(async (tx) => {
     if (!(await readContentPrincipal(context, tx, true)))
       throw new DataAccessError('authorization_denied');
-    const [selection] = await captureReferenceSelections(
+    const current = await readReferenceSelection(
       context,
-      [revisionId],
+      revisionId,
       tx,
-    );
-    const current = await readReferenceSelection(context, revisionId, tx, true);
+      true,
+      undefined,
+      'input-selection',
+    ).catch((error: unknown) => {
+      if (error instanceof ReferenceRuntimeError)
+        throw new ReferenceSelectionUnavailableError([revisionId]);
+      throw error;
+    });
     return {
       viewerId: context.actor.id,
       workspaceId,
-      selection: selection!,
+      selection: current.selection,
       canReference: true,
       readCapabilities: current.readCapabilities,
+      ...(includePublication &&
+        current.publication && { publication: true as const }),
     };
   });
 }

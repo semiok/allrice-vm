@@ -34,10 +34,35 @@ async function pdfReaderRuntime(): Promise<PdfReaderRuntime> {
   };
 }
 
+async function createPdfParser(
+  bytes: Uint8Array,
+  rendering?: { maximumPixels: number },
+) {
+  const { PDFParse, resourcesDirectory: pdfJsResources } =
+    await pdfReaderRuntime();
+  return new PDFParse({
+    data: bytes,
+    isEvalSupported: false,
+    enableXfa: false,
+    useSystemFonts: false,
+    useWorkerFetch: false,
+    cMapUrl: join(pdfJsResources, 'cmaps') + sep,
+    cMapPacked: true,
+    standardFontDataUrl: join(pdfJsResources, 'standard_fonts') + sep,
+    wasmUrl: join(pdfJsResources, 'wasm') + sep,
+    ...(rendering && {
+      stopAtErrors: true,
+      maxImageSize: rendering.maximumPixels,
+      canvasMaxAreaInBytes: 4 * rendering.maximumPixels,
+    }),
+  });
+}
+
 export type PdfReadErrorCode =
   | 'PDF_INPUT_TOO_LARGE'
   | 'PDF_INVALID_OPTIONS'
   | 'PDF_PAGE_OUT_OF_RANGE'
+  | 'PDF_RENDER_LIMIT'
   | 'PDF_PASSWORD_REQUIRED'
   | 'PDF_PARSE_FAILED';
 
@@ -48,6 +73,54 @@ export class PdfReadError extends Error {
   ) {
     super(message);
     this.name = 'PdfReadError';
+  }
+}
+
+/** Rasterize one physical page, bounding PDF.js before it allocates a canvas. */
+export async function renderPdfPage(input: {
+  bytes: Uint8Array;
+  page: number;
+  maximumDimension: number;
+  maximumPixels: number;
+  signal: AbortSignal;
+}): Promise<Uint8Array> {
+  const { page, maximumDimension, maximumPixels, bytes, signal } = input;
+  if (bytes.byteLength > PDF_MAXIMUM_INPUT_BYTES)
+    throw new PdfReadError('PDF_INPUT_TOO_LARGE', 'PDF 超过 20 MiB 解析上限。');
+  signal.throwIfAborted();
+  const parser = await createPdfParser(bytes, { maximumPixels });
+  try {
+    const partial = canonicalPages([page]);
+    const info = await parser.getInfo({ partial, parsePageInfo: true });
+    signal.throwIfAborted();
+    const size = info.pages[0];
+    if (!size || page !== size.pageNumber)
+      throw new PdfReadError('PDF_PAGE_OUT_OF_RANGE', 'PDF 页码超出实际页数。');
+    const { width, height } = size;
+    const scale = Math.min(2, maximumDimension / Math.max(width, height));
+    if (
+      !Number.isFinite(scale) ||
+      width * scale < 1 ||
+      height * scale < 1 ||
+      Math.ceil(width * scale) * Math.ceil(height * scale) > maximumPixels
+    )
+      throw new PdfReadError('PDF_RENDER_LIMIT', 'PDF 页面尺寸超出渲染上限。');
+    const rendered = await parser.getScreenshot({
+      partial,
+      scale,
+      imageBuffer: true,
+      imageDataUrl: false,
+    });
+    signal.throwIfAborted();
+    const image = rendered.pages[0];
+    if (image?.pageNumber !== page || !image.data.length)
+      throw new PdfReadError('PDF_PARSE_FAILED', 'PDF 页面渲染未返回图片。');
+    return image.data;
+  } catch (error) {
+    signal.throwIfAborted();
+    throw parserError(error);
+  } finally {
+    await parser.destroy();
   }
 }
 
@@ -258,19 +331,7 @@ export async function readPdfDocument(input: {
     Math.max(maximumCharacters, 1_000),
     absoluteMaximumCharacters,
   );
-  const { PDFParse, resourcesDirectory: pdfJsResources } =
-    await pdfReaderRuntime();
-  const parser = new PDFParse({
-    data: input.bytes,
-    isEvalSupported: false,
-    enableXfa: false,
-    useSystemFonts: false,
-    useWorkerFetch: false,
-    cMapUrl: join(pdfJsResources, 'cmaps') + sep,
-    cMapPacked: true,
-    standardFontDataUrl: join(pdfJsResources, 'standard_fonts') + sep,
-    wasmUrl: join(pdfJsResources, 'wasm') + sep,
-  });
+  const parser = await createPdfParser(input.bytes);
   let primaryError: PdfReadError | undefined;
   let parsedResult: PdfReadResult | undefined;
   try {

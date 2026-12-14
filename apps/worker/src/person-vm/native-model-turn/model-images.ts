@@ -1,7 +1,9 @@
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import AttachmentStore, {
+  AttachmentId,
   ImageVariantId,
   type ImageAttachmentLimits,
   type ImageAttachmentRef,
@@ -9,13 +11,144 @@ import AttachmentStore, {
   type RequestImageAttachment,
   type StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment';
+import {
+  prepareImageFile,
+  requestImageVariantId,
+} from '@deepseek-ai/dsh-attachment-local';
+import sharp from 'sharp';
+import {
+  referenceImageMediaTypes,
+  referenceImagePolicy,
+} from '@allrice/contracts';
+import { inspectReferenceImage } from '@allrice/database';
 import { z } from 'zod';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import {
   ModelGatewayError,
+  maxModelInputBytes,
   type ModelCallBinding,
+  type ModelVisualReference,
   type DshGatewayStreamScope,
 } from '@allrice/model-gateway';
+
+export const visualReferenceDimension = 2048;
+const visualReferenceBytes = Math.floor(maxModelInputBytes / 6);
+const imageLimits: ImageAttachmentLimits = {
+  maxImageBytes: referenceImagePolicy.maximumBytes,
+  maxImagesPerMessage: 20,
+  maxMessageImageBytes: 200 * 1024 * 1024,
+  maxImagePixels: referenceImagePolicy.maximumPixels,
+  maxImageDimension: referenceImagePolicy.maximumDimension,
+  mediaTypes: [...referenceImageMediaTypes, 'image/gif'],
+};
+
+async function prepareRaster(
+  data: Uint8Array,
+  mediaType: ImageAttachmentRef['mediaType'],
+  maxDimension: number,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<ModelVisualReference> {
+  for (const side of [
+    maxDimension,
+    Math.max(1, Math.floor(maxDimension / 2)),
+  ]) {
+    signal.throwIfAborted();
+    const prepared = await prepareImageFile({ data, mediaType }, imageLimits, {
+      maxDimension: side,
+      maxPixels: side * side,
+      maxBytes,
+    });
+    signal.throwIfAborted();
+    if (prepared.ref.bytes <= maxBytes) return prepared;
+  }
+  throw new ModelGatewayError('REFERENCE_VISUAL_LIMIT');
+}
+
+export async function prepareVisualReference(
+  binding: ModelCallBinding,
+  data: Buffer,
+  expectedType: string | undefined,
+  signal: AbortSignal,
+): Promise<ModelVisualReference> {
+  const facts = inspectReferenceImage(data, false);
+  if (
+    !facts ||
+    (expectedType !== undefined && facts.mediaType !== expectedType)
+  )
+    throw new ModelGatewayError('REFERENCE_VISUAL_INVALID');
+  if (
+    facts.width > imageLimits.maxImageDimension ||
+    facts.height > imageLimits.maxImageDimension ||
+    facts.width * facts.height > imageLimits.maxImagePixels
+  )
+    throw new ModelGatewayError('REFERENCE_VISUAL_LIMIT');
+  try {
+    const raster = await prepareRaster(
+      data,
+      facts.mediaType,
+      visualReferenceDimension,
+      visualReferenceBytes,
+      signal,
+    );
+    // A Host-only identity minted for this attempt. The publication object ID
+    // and native Guest attachment namespace never participate in lookup.
+    const id = createHash('sha256')
+      .update(binding.native.callId)
+      .update(randomUUID())
+      .update(raster.ref.attachmentId)
+      .digest('hex');
+    return {
+      data: raster.data,
+      ref: { ...raster.ref, attachmentId: AttachmentId('sha256:' + id) },
+    };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof ModelGatewayError) throw error;
+    throw new ModelGatewayError('REFERENCE_VISUAL_INVALID', { cause: error });
+  }
+}
+
+async function readVisualReference(
+  image: ModelVisualReference,
+  target: ImageRequestTarget,
+  signal: AbortSignal,
+): Promise<RequestImageAttachment> {
+  const { ref, data } = image;
+  const maxBytes = Math.min(target.maxBytes, ref.bytes);
+  const scale = Math.min(
+    1,
+    target.width / ref.width,
+    target.height / ref.height,
+  );
+  const raster =
+    scale === 1 && ref.bytes <= maxBytes
+      ? image
+      : await prepareRaster(
+          data,
+          ref.mediaType,
+          Math.max(1, Math.floor(Math.max(ref.width, ref.height) * scale)),
+          maxBytes,
+          signal,
+        );
+  const { width, height, mediaType, bytes } = raster.ref;
+  if (width > target.width || height > target.height)
+    throw new ModelGatewayError('REFERENCE_VISUAL_LIMIT');
+  const { hasAlpha } = await sharp(raster.data).metadata();
+  signal.throwIfAborted();
+  return {
+    attachment: ref,
+    data: raster.data,
+    width,
+    height,
+    mediaType,
+    bytes,
+    hasAlpha,
+    variantId: requestImageVariantId(ref, target),
+    depth: 'uchar',
+    space: 'srgb',
+  };
+}
 
 export type ReadProductionModelImage = (
   binding: ModelCallBinding,
@@ -24,8 +157,8 @@ export type ReadProductionModelImage = (
   signal: AbortSignal,
 ) => Promise<RequestImageAttachment | StoredImageAttachment>;
 
-/** PiAi needs DSH's attachment service even with an authorized original
- * reference. Host resolves only this call's native session, never a path. */
+/** PiAi reads a Host-prepared image in this stream's scope, or resolves an
+ * ordinary native attachment against the Guest session's durable proof. */
 export function createProductionModelImages(read: ReadProductionModelImage): {
   plugin: new (ctx: Context) => AttachmentStore;
   stream: DshGatewayStreamScope;
@@ -33,6 +166,7 @@ export function createProductionModelImages(read: ReadProductionModelImage): {
   const operations = new AsyncLocalStorage<{
     binding: ModelCallBinding;
     signal: AbortSignal;
+    visualReferences: readonly ModelVisualReference[] | undefined;
   }>();
   async function readCurrent(
     ref: ImageAttachmentRef,
@@ -46,19 +180,20 @@ export function createProductionModelImages(read: ReadProductionModelImage): {
       : undefined;
     const active = activeLink?.signal ?? current.signal;
     active.throwIfAborted();
+    const visual = current.visualReferences?.find(
+      (image) => image.ref.attachmentId === ref.attachmentId,
+    );
+    if (visual) {
+      if (!sameImage(visual.ref, ref))
+        throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      return target ? readVisualReference(visual, target, active) : visual;
+    }
     const result = await read(current.binding, ref, target, active);
     active.throwIfAborted();
     return result;
   }
   class NativeModelImageStore extends AttachmentStore {
-    readonly imageLimits: ImageAttachmentLimits = {
-      maxImageBytes: 20 * 1024 * 1024,
-      maxImagesPerMessage: 20,
-      maxMessageImageBytes: 200 * 1024 * 1024,
-      maxImagePixels: 64_000_000,
-      maxImageDimension: 8192,
-      mediaTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'],
-    };
+    readonly imageLimits = imageLimits;
     async validateImage(): Promise<void> {
       throw new ModelGatewayError('AUTHORIZATION_DENIED');
     }
@@ -88,10 +223,11 @@ export function createProductionModelImages(read: ReadProductionModelImage): {
       binding: ModelCallBinding,
       signal: AbortSignal,
       operation: () => AsyncIterable<StreamChunk>,
+      visualReferences?: readonly ModelVisualReference[],
     ): AsyncIterable<StreamChunk> {
       return {
         [Symbol.asyncIterator]() {
-          const scope = { binding, signal };
+          const scope = { binding, signal, visualReferences };
           const iterator = operations.run(scope, () =>
             operation()[Symbol.asyncIterator](),
           );

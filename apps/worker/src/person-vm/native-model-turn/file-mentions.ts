@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { NativeScheduledMessage } from '../../native-web/owner.js';
 import type {
@@ -7,15 +8,20 @@ import type {
 } from '../production-dentry-business.js';
 import {
   decodeEmployeeFileMention,
+  encodeReferenceShortId,
   encodeEmployeeFileMention,
+  maximumEmployeeFileMentionPdfPage,
   parseReferenceLink,
+  referenceImagePolicy,
   type DEntryIdentity,
   type EmployeeFileMention,
   type StoragePort,
 } from '@allrice/contracts';
 import {
   createApplicationBuiltinModuleAuthority,
+  readApplicationBuiltinModules,
   readReferenceBytes,
+  ReferenceImageReadError,
   withEmployeeFileMentions,
   type EmployeeFileMentionTarget,
 } from '@allrice/database';
@@ -27,9 +33,15 @@ import {
   ModelGatewayError,
   type ModelCallBinding,
   type GatewayModelInput,
+  type ModelVisualReference,
   type PreparedModelReferences,
 } from '@allrice/model-gateway';
 import { LocalStorageAdapter } from '@allrice/storage';
+import {
+  PdfReadError,
+  renderPdfPage,
+} from '@allrice/office-runtime/pdf-reader';
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import {
   builtInEmployeeHosts,
   configuredPortalEntries,
@@ -37,8 +49,17 @@ import {
   loopbackHosts,
 } from '../../../../web/server/portal-hosts.mjs';
 import { maximumDocumentBytes, parseDocument } from '../../document-reader.js';
+import { HandlerError } from '../../errors.js';
+import {
+  prepareVisualReference,
+  visualReferenceDimension,
+} from './model-images.js';
 
 type Messages = GatewayModelInput['messages'];
+type ReferenceBlock = Extract<
+  Messages[number]['content'][number],
+  { type: 'text' | 'image' }
+>;
 const maximumMentions = 3;
 const maximumCharacters = 300_000;
 const pageCharacters = 120_000;
@@ -47,7 +68,7 @@ const deny = () => new ModelGatewayError('AUTHORIZATION_DENIED');
 type MaterialLink = NonNullable<ReturnType<typeof parseReferenceLink>>;
 type Mention =
   | { index: number; mention: EmployeeFileMention }
-  | { index: number; location: MaterialLink };
+  | { index: number; location: MaterialLink; url: string };
 
 function collectMentions(
   messages: Messages,
@@ -118,15 +139,17 @@ function collectMentions(
           }
           // Find URLs in pasted prose and Markdown. A URL is only a locator:
           // the owning workspace never makes an outbound request to read it.
-          for (const [url] of line.matchAll(
+          for (const [matched] of line.matchAll(
             /https?:\/\/[^\s<>"'(){}，。；！？、（）“”‘’《》【】]+/g,
           )) {
-            const location = parseReferenceLink(
-              url.replace(/[.,;!?\]]+$/, ''),
-              trustedOrigins,
-            );
+            const url = matched.replace(/[.,;!?\]]+$/, '');
+            const location = parseReferenceLink(url, trustedOrigins);
             if (location)
-              add(index + ':' + JSON.stringify(location), { index, location });
+              add(index + ':' + JSON.stringify(location), {
+                index,
+                location,
+                url,
+              });
           }
         }
       }
@@ -171,6 +194,7 @@ export function createProductionFileMentionContext(
     signal: AbortSignal,
     business?: NativeModelBusinessAdmission,
     reminders: readonly NativeScheduledMessage[] = [],
+    assertVisualInput?: (signal: AbortSignal) => Promise<void>,
   ): Promise<PreparedModelReferences | undefined> => {
     const scheduled = new Map(
       reminders.map(({ messageId, digest }) => [messageId, digest]),
@@ -204,6 +228,9 @@ export function createProductionFileMentionContext(
         ? item.mention.pin
         : { kind: 'material-link', location: item.location },
     );
+    // Complete the existing build attestation before either admission takes a
+    // transaction. The in-transaction module check reuses its boot result.
+    await readApplicationBuiltinModules('worker');
     const modules = new Set(
       targets.map(({ kind }) =>
         kind === 'deliverable' ? 'deliverables' : 'enterprise-materials',
@@ -229,11 +256,25 @@ export function createProductionFileMentionContext(
     const readable: NonNullable<(typeof files)[number]>[] = [];
     const unavailable =
       'AllRice 当前无法读取这条企业资料分享链接。请说明未读取，无需访问登录页面。';
-    const additions = new Map<number, { type: 'text'; text: string }[]>();
-    function append(index: number, text: string) {
+    const additions = new Map<number, ReferenceBlock[]>();
+    const visualReferences: ModelVisualReference[] = [];
+    function append(index: number, text: string, image?: ModelVisualReference) {
       const content = additions.get(index) ?? [];
       content.push({ type: 'text', text });
+      if (image) {
+        content.push({ type: 'image', attachment: image.ref });
+        visualReferences.push(image);
+      }
       additions.set(index, content);
+    }
+    let visionChecked = false;
+    async function requireVision(index: number) {
+      if (!assertVisualInput || messages[index]?.role !== 'user')
+        throw new ModelGatewayError('REFERENCE_VISUAL_MODEL_REQUIRED');
+      if (!visionChecked) {
+        await assertVisualInput(signal);
+        visionChecked = true;
+      }
     }
     for (const [fileIndex, file] of files.entries()) {
       const item = mentions[fileIndex]!;
@@ -249,14 +290,32 @@ export function createProductionFileMentionContext(
               threadId: call.allriceThreadRef,
               label: [...file.fileName].slice(0, 80).join(''),
               pin: file.pin,
-              pdfPage: undefined,
+              pdfPage: item.location.pdfPage,
               offset: undefined,
             };
       signal.throwIfAborted();
       let text: string;
       let parserLimit = false;
       let nextPage: number | undefined;
+      const raster =
+        file.pin.kind === 'material' &&
+        (file.image || file.object.mediaType === 'image/webp');
+      const pdf =
+        file.object.mediaType === 'application/pdf' ||
+        file.fileName.toLowerCase().endsWith('.pdf');
+      using readLifetime = createLinkedAbortSignal([signal], {
+        timeoutMs:
+          raster || (file.pin.kind === 'material' && pdf)
+            ? referenceImagePolicy.operationMilliseconds
+            : undefined,
+      });
+      const reading = readLifetime.signal;
       try {
+        if (raster) {
+          if (mention.pdfPage !== undefined || mention.offset)
+            throw new ModelGatewayError('REFERENCE_VISUAL_INVALID');
+          await requireVision(index);
+        }
         const bytes = await readReferenceBytes(
           storage,
           file.object,
@@ -264,11 +323,30 @@ export function createProductionFileMentionContext(
             ? referenceArchivePolicy.maximumBytes
             : maximumDocumentBytes,
           file.archive ? 'archive_bytes' : 'operation_budget',
-          signal,
+          reading,
         );
-        if (file.archive) {
+        if (raster) {
+          const image = await prepareVisualReference(
+            call,
+            bytes,
+            file.image ? undefined : 'image/webp',
+            reading,
+          );
+          readable.push(file);
+          append(
+            index,
+            '授权引用图片，仅供参考。' +
+              JSON.stringify({
+                fileName: file.fileName,
+                pin: file.pin,
+                kind: 'image',
+              }),
+            image,
+          );
+          continue;
+        } else if (file.archive) {
           if (mention.pdfPage !== undefined) throw deny();
-          const zip = await openReferenceArchive(bytes, { signal });
+          const zip = await openReferenceArchive(bytes, { signal: reading });
           try {
             text = JSON.stringify(
               zip.entries.map(({ path, kind, declaredBytes }) => ({
@@ -281,9 +359,6 @@ export function createProductionFileMentionContext(
             zip.close();
           }
         } else {
-          const pdf =
-            file.object.mediaType === 'application/pdf' ||
-            file.fileName.toLowerCase().endsWith('.pdf');
           if (!pdf && mention.pdfPage !== undefined) throw deny();
           const page = mention.pdfPage ?? 1;
           const parsed = await parseDocument({
@@ -294,6 +369,58 @@ export function createProductionFileMentionContext(
             ...(pdf && { pages: [page] }),
           });
           if (pdf) {
+            if (
+              file.pin.kind === 'material' &&
+              parsed.quality === 'no_extractable_text'
+            ) {
+              if (mention.offset)
+                throw new ModelGatewayError('REFERENCE_VISUAL_INVALID');
+              await requireVision(index);
+              const data = await renderPdfPage({
+                bytes,
+                page,
+                maximumDimension: visualReferenceDimension,
+                maximumPixels: referenceImagePolicy.maximumPixels,
+                signal: reading,
+              });
+              const image = await prepareVisualReference(
+                call,
+                Buffer.from(data),
+                'image/png',
+                reading,
+              );
+              const totalPages = parsed.totalPages!;
+              const next =
+                page < Math.min(totalPages, maximumEmployeeFileMentionPdfPage)
+                  ? new URL(
+                      '/r/' +
+                        encodeReferenceShortId(file.pin.revisionId) +
+                        '#page=' +
+                        (page + 1),
+                      'url' in item
+                        ? item.url
+                        : 'https://' + builtInEmployeeHosts[0],
+                    ).href
+                  : undefined;
+              readable.push(file);
+              append(
+                index,
+                '授权引用 PDF 原件的物理页，仅供参考。' +
+                  (next
+                    ? '需阅读下一页时，请让用户在对话中粘贴 next 中的页码链接。'
+                    : '') +
+                  JSON.stringify({
+                    fileName: file.fileName,
+                    pin: file.pin,
+                    kind: 'pdf-page',
+                    page,
+                    totalPages,
+                    next,
+                  }),
+                image,
+              );
+              continue;
+            }
             text = parsed.text;
             parserLimit =
               parsed.warningCodes?.includes('PDF_CONTENT_TRUNCATED') ?? false;
@@ -311,12 +438,32 @@ export function createProductionFileMentionContext(
         }
       } catch (error) {
         signal.throwIfAborted();
+        if (
+          error instanceof ModelGatewayError &&
+          error.code.startsWith('REFERENCE_VISUAL_')
+        )
+          throw error;
+        if (
+          reading.aborted ||
+          (raster &&
+            error instanceof ReferenceImageReadError &&
+            error.code === 'REFERENCE_READ_LIMIT') ||
+          (error instanceof PdfReadError && error.code === 'PDF_RENDER_LIMIT')
+        )
+          throw new ModelGatewayError('REFERENCE_VISUAL_LIMIT');
+        if (
+          error instanceof PdfReadError ||
+          (mention.pdfPage !== undefined &&
+            error instanceof HandlerError &&
+            error.code === 'PDF_PAGE_OUT_OF_RANGE')
+        )
+          throw new ModelGatewayError('REFERENCE_VISUAL_INVALID');
         // A link is optional context. Preserve explicit quote failure semantics.
         if (!('location' in item)) throw error;
         append(index, unavailable);
         continue;
       }
-      signal.throwIfAborted();
+      reading.throwIfAborted();
       const start = position(text, mention.offset ?? 0);
       if (start > text.length || (!nextPage && !text.trim())) {
         if (!('location' in item)) throw deny();
@@ -352,6 +499,7 @@ export function createProductionFileMentionContext(
       );
     }
     return {
+      ...(visualReferences.length && { visualReferences }),
       messages: messages.map((message, index) => {
         const extra = additions.get(index);
         return extra
@@ -373,17 +521,34 @@ export function createProductionFileMentionContext(
             const earlier = readable[i]!;
             if (
               !file ||
-              file.object.id !== earlier.object.id ||
-              file.object.checksum !== earlier.object.checksum ||
-              file.object.mediaType !== earlier.object.mediaType ||
-              file.object.sizeBytes !== earlier.object.sizeBytes ||
+              !isDeepStrictEqual(file.object, earlier.object) ||
               file.fileName !== earlier.fileName ||
-              file.archive !== earlier.archive
+              file.archive !== earlier.archive ||
+              file.image !== earlier.image
             )
               throw deny();
           }
-          if (referenceSignal) await dispatch(tx, referenceSignal);
-          else await dispatch(tx);
+          const expiresAt = Math.min(
+            ...readable.map(({ object }) =>
+              object.retentionUntil === null
+                ? Infinity
+                : Date.parse(object.retentionUntil),
+            ),
+          );
+          const remaining = expiresAt - Date.now();
+          if (remaining <= 0) throw deny();
+          // Compare wall-clock retention as close to the guarded body write
+          // as possible. The transport already has a three-second write bound.
+          using retention = Number.isFinite(remaining)
+            ? createLinkedAbortSignal(
+                [active, ...(referenceSignal ? [referenceSignal] : [])],
+                {
+                  timeoutMs: Math.min(remaining, 2_147_483_647),
+                  timeoutReason: deny(),
+                },
+              )
+            : undefined;
+          await dispatch(tx, retention?.signal ?? referenceSignal);
         }
         if (business) {
           if (transaction && !('savepoint' in transaction)) throw deny();

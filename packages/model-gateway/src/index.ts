@@ -26,6 +26,8 @@ export type {
   ModelGatewayErrorCode,
 } from './contract.ts';
 export { createModelGateway, type PreparedModelReferences } from './gateway.ts';
+export type { ModelVisualReference } from './contract.ts';
+export { maxModelInputBytes } from './turn/wire.ts';
 export {
   createDshGatewayProvider,
   GatewayLlmAdapter,

@@ -53,7 +53,7 @@ export function legacyEmployeePanelDataClient(
     async selectMaterial(input, signal) {
       const response = await fetch(
         `/api/v1/references/revisions/${input.revisionId}/selection?` +
-          query({ workspaceId: input.workspaceId }),
+          query({ workspaceId: input.workspaceId, projection: 'quote' }),
         {
           cache: 'no-store',
           credentials: 'same-origin',

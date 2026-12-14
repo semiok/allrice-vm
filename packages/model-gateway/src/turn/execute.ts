@@ -2,6 +2,8 @@ import postgres, { type Sql } from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
 import {
+  decodeEmployeeFileMention,
+  employeeVisualMentionFailureText,
   isModelConnectionFailure,
   modelConnectionInterruptedCopy,
 } from '@allrice/contracts';
@@ -15,6 +17,7 @@ import {
 } from '../contract.ts';
 import type {
   GatewayModelInput,
+  GatewayProvider,
   ModelCallBinding,
   ModelGatewayAuthority,
   ModelGatewayPort,
@@ -43,6 +46,46 @@ import {
 } from './wire.ts';
 
 const maxCoalescedModelBytes = 64 * 1024;
+
+/** A restored composer token is private history metadata. Only context
+ * produced by the publication gate may give the model file names and pins. */
+function projectMaterialLocators(
+  original: GatewayModelInput['messages'],
+  prepared: GatewayModelInput['messages'],
+) {
+  const replacements = new Map<object, string>();
+  for (const { content } of original) {
+    for (const block of content) {
+      if (
+        block?.type !== 'text' ||
+        typeof block.text !== 'string' ||
+        !block.text.includes('[allrice-file:v1:')
+      )
+        continue;
+      const text = block.text.replace(
+        /\[allrice-file:v1:[^\r\n\]]{1,2030}\]/gu,
+        (token) => {
+          try {
+            return decodeEmployeeFileMention(token)?.pin.kind === 'material'
+              ? '[企业资料引用]'
+              : token;
+          } catch {
+            return token;
+          }
+        },
+      );
+      if (text !== block.text) replacements.set(block, text);
+    }
+  }
+  if (!replacements.size) return prepared;
+  return prepared.map((message) => ({
+    ...message,
+    content: message.content.map((block) => {
+      const text = replacements.get(block);
+      return text === undefined ? block : { type: 'text' as const, text };
+    }),
+  })) as GatewayModelInput['messages'];
+}
 
 type SealPhase = 'pre' | 'reader' | 'post';
 type ReadSealedContext = () => Promise<string | undefined>;
@@ -294,6 +337,7 @@ export function createModelTurnHandler(
     }
     let callId: string | undefined;
     let diagnosed = false;
+    let visualPredispatchFailure: string | undefined;
     let sealPhase: SealPhase | undefined;
     type RequestStage =
       | 'request-input'
@@ -317,6 +361,11 @@ export function createModelTurnHandler(
         | RequestStage,
       error: unknown,
     ) => {
+      if (
+        error instanceof ModelGatewayError &&
+        employeeVisualMentionFailureText(error.code)
+      )
+        visualPredispatchFailure ??= error.code;
       if (diagnosed) return;
       diagnosed = true;
       try {
@@ -518,10 +567,28 @@ export function createModelTurnHandler(
               received.messages,
               sealedMemory,
             );
+            let provider: GatewayProvider | undefined;
+            const selectProvider = () =>
+              (provider ??=
+                typeof options.provider === 'function'
+                  ? options.provider(binding)
+                  : options.provider);
             requestStage = 'file-references';
             const references = received.purpose
               ? undefined
-              : await options.prepareReferences?.(binding, messages, signal);
+              : await options.prepareReferences?.(
+                  binding,
+                  messages,
+                  signal,
+                  async (active) => {
+                    const selected = selectProvider();
+                    if (!selected.assertVisualInput)
+                      throw new ModelGatewayError(
+                        'REFERENCE_VISUAL_MODEL_REQUIRED',
+                      );
+                    await selected.assertVisualInput(active);
+                  },
+                );
             if (references) await assertDelivery(signal, false);
             signal.throwIfAborted();
             requestStage = 'compose-input';
@@ -535,9 +602,24 @@ export function createModelTurnHandler(
               : received;
             const input = {
               ...withSystem,
-              messages: references?.messages ?? messages,
+              messages: projectMaterialLocators(
+                messages,
+                references?.messages ?? messages,
+              ),
             };
             const serialized = JSON.stringify(input);
+            const visualReferences = references?.visualReferences;
+            const visualBytes =
+              visualReferences?.reduce(
+                (total, image) =>
+                  total + 4 * Math.ceil(image.data.byteLength / 3),
+                0,
+              ) ?? 0;
+            if (
+              visualBytes &&
+              Buffer.byteLength(serialized) + visualBytes > maxModelInputBytes
+            )
+              throw new ModelGatewayError('REFERENCE_VISUAL_LIMIT');
             if (
               (trustedContext || references) &&
               Buffer.byteLength(serialized) > maxModelInputBytes
@@ -546,10 +628,7 @@ export function createModelTurnHandler(
             const digest =
               'sha256:' + createHash('sha256').update(serialized).digest('hex');
             requestStage = 'provider-selection';
-            const provider =
-              typeof options.provider === 'function'
-                ? options.provider(binding)
-                : options.provider;
+            const selected = selectProvider();
             requestStage = 'claim-call';
             callId = await options.store.claimCall(binding, digest);
             requestStage = 'provider-stream';
@@ -568,10 +647,11 @@ export function createModelTurnHandler(
               throw new ModelGatewayError('AUTHORIZATION_DENIED');
             transport = createMeteredTransport({
               ...options,
-              provider,
+              provider: selected,
               binding,
               callId,
-              requireCompleteBody,
+              requireCompleteBody: requireCompleteBody || visualBytes > 0,
+              visualInput: visualBytes > 0,
               signal,
               assertCurrent,
               activate,
@@ -700,11 +780,12 @@ export function createModelTurnHandler(
                     },
             });
             iterator = transport.run(() => {
-              const source = provider.stream(
+              const source = selected.stream(
                 binding,
                 input,
                 signal,
                 reportFailure,
+                visualReferences,
               );
               return source[Symbol.asyncIterator]();
             });
@@ -802,6 +883,10 @@ export function createModelTurnHandler(
                 terminal.reason.kind === 'aborted')
             ) {
               const failure = terminal.reason.failure;
+              const failureCode =
+                !last?.dispatchObserved && visualPredispatchFailure
+                  ? visualPredispatchFailure
+                  : failure.code;
               const interrupted =
                 terminal.reason.kind === 'error' &&
                 isModelConnectionFailure(failure.code, failure.message);
@@ -820,8 +905,9 @@ export function createModelTurnHandler(
                   failure: new LlmError(
                     interrupted
                       ? modelConnectionInterruptedCopy
-                      : 'Upstream model request failed',
-                    interrupted ? 'CONNECTION_CLOSED' : failure.code,
+                      : (employeeVisualMentionFailureText(failureCode) ??
+                          'Upstream model request failed'),
+                    interrupted ? 'CONNECTION_CLOSED' : failureCode,
                     {
                       ...(failure.status === undefined
                         ? {}
@@ -1044,7 +1130,8 @@ export function createModelTurnHandler(
               ? 200
               : code === 'DUPLICATE_CALL'
                 ? 409
-                : code === 'INVALID_INPUT'
+                : code === 'INVALID_INPUT' ||
+                    employeeVisualMentionFailureText(code)
                   ? 400
                   : code === 'AUTHORIZATION_DENIED'
                     ? 403
@@ -1062,7 +1149,8 @@ export function createModelTurnHandler(
               failure: new LlmError(
                 code === 'CONNECTION_CLOSED'
                   ? modelConnectionInterruptedCopy
-                  : 'Host model gateway request failed',
+                  : (employeeVisualMentionFailureText(code) ??
+                      'Host model gateway request failed'),
                 code,
               ).failure,
             },

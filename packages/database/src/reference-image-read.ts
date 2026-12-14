@@ -216,7 +216,7 @@ export async function prepareReferenceImageBytes(
       retryable: false,
     });
   const facts = inspectReferenceImage(data, false);
-  if (!facts)
+  if (!facts || facts.mediaType === 'image/webp')
     throw new ReferenceImageReadError({
       code: 'REFERENCE_READ_INVALID',
       reason: 'image_decode',

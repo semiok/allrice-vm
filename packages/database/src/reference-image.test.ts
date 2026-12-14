@@ -1,14 +1,57 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
   inspectReferenceImage,
   referenceReadCapabilities,
 } from './reference-image.ts';
+import { prepareReferenceImageBytes } from './reference-image-read.ts';
 const png = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC',
   'base64',
 );
 describe('server-owned image eligibility facts', () => {
+  it('checks static WebP for a visual quote and blocks durable tool attachment writes', async () => {
+    const webp = Buffer.from(
+      'UklGRh4AAABXRUJQVlA4TBEAAAAvDIACAAdQ2sqUrP+BiOh/AAA=',
+      'base64',
+    );
+    const fact = inspectReferenceImage(webp)!;
+    expect(fact).toMatchObject({
+      mediaType: 'image/webp',
+      width: 13,
+      height: 11,
+      static: true,
+    });
+    const published = {
+      publication: true,
+      available: true,
+      textReady: false,
+      definition: { referenceImageFacts: fact },
+      checksum: fact.checksum,
+      sizeBytes: webp.length,
+    };
+    expect(referenceReadCapabilities(published).image).toBe(false);
+    expect(
+      referenceReadCapabilities({ ...published, quoteOriginal: true }).image,
+    ).toBe(true);
+    const save = vi.fn();
+    await expect(
+      prepareReferenceImageBytes(
+        webp,
+        'static.webp',
+        { deadlineAt: Date.now() + 30_000, route: vi.fn(), save },
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ code: 'REFERENCE_READ_UNSUPPORTED' });
+    expect(save).not.toHaveBeenCalled();
+    expect(inspectReferenceImage(webp.subarray(0, -1))).toBeNull();
+    const animated = Buffer.concat([
+      webp,
+      Buffer.from('414e494d00000000', 'hex'),
+    ]);
+    animated.writeUInt32LE(animated.length - 8, 4);
+    expect(inspectReferenceImage(animated)).toBeNull();
+  });
   it('recognizes complete JPEG bytes and rejects truncated, concatenated and multi-picture containers', () => {
     const jpeg = readFileSync(
       new URL('./fixtures/reference-image.jpg', import.meta.url),

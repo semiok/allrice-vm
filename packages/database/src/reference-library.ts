@@ -13,6 +13,7 @@ import {
   ReferenceActionSchema,
   ReferenceRevisionSchema,
   ReferenceSelectionSchema,
+  supportsEmployeeMaterialVisual,
   ReferenceUploadInputSchema,
   UuidSchema,
   MembershipSchema,
@@ -403,12 +404,18 @@ export function projectReferenceRevision(
     publisherName?: string | null;
   },
 ): ReferenceRevision {
+  const available = s.status === 'active' && r.file_available;
   const readCapabilities = projectReferenceReadCapabilities(
-    s.status === 'active' && r.file_available,
+    available,
     !!publication,
     r,
     bound,
   );
+  const original = {
+    mediaType: r.media_type,
+    sizeBytes: Number(r.size_bytes),
+    readCapabilities,
+  };
   return ReferenceRevisionSchema.parse({
     sourceId: s.id,
     revisionId: r.id,
@@ -425,7 +432,9 @@ export function projectReferenceRevision(
     failure: r.failure,
     fullTextReady: r.full_text_ready,
     readCapabilities,
-    canReference: Object.values(readCapabilities).some(Boolean),
+    canReference:
+      Object.values(readCapabilities).some(Boolean) ||
+      (!!publication && available && supportsEmployeeMaterialVisual(original)),
     canMaintain: !s.legacy_company_asset_id && !bound && canMaintain,
     canRetryProcessing:
       canMaintain &&

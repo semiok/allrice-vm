@@ -522,6 +522,7 @@ export {
   checkReferenceImageSignal,
   readReferenceBytes,
 } from './reference-image-read.ts';
+export { inspectReferenceImage } from './reference-image.ts';
 export * from './brand-media/server-wiring.ts';
 export * from './brand-media/account-ai.ts';
 export * from './employees/employee-module-bindings.ts';

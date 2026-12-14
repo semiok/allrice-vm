@@ -260,6 +260,7 @@ export function createEnterpriseMaterialsPort(
         context,
         value.workspaceId,
         value.revisionId,
+        value.includePublication,
       );
       await current(context, value.workspaceId, signal);
       return result;

@@ -2156,7 +2156,7 @@ export function createProductionNativeModelExecution(
                 (!authorizeAccount || kind === 'session-title')) ||
               (wanted.skillHistoryFence &&
                 (!authorizeAccount || kind === 'session-title')) ||
-              (wanted.brandMediaGrant &&
+              ((wanted.brandMediaGrant || wanted.brandMediaHistory) &&
                 (!authorizeAccount || kind !== 'assistant'))
             )
               return reject();
@@ -3122,8 +3122,9 @@ export function createProductionNativeModelExecution(
       let closing: Promise<void> | undefined;
       const owner: Installed = {
         requiresCompleteModelRequest(call) {
-          return Boolean(
-            calls.get(call.native.callId)?.account?.brandMediaGrant,
+          return (
+            calls.get(call.native.callId)?.account
+              ?.requiresCompleteModelRequest ?? false
           );
         },
         recordsBrandMediaMemory(call) {
@@ -3242,10 +3243,10 @@ export function createProductionNativeModelExecution(
             readAuthorizedCall,
             vocational,
           });
-          return async (call, messages, signal) => {
+          return async (call, messages, signal, assertVisualInput) => {
             const entry = calls.get(call.native.callId);
             const runPrepare = () =>
-              basePrepareReferences(call, messages, signal);
+              basePrepareReferences(call, messages, signal, assertVisualInput);
             const prepared =
               entry?.account?.withPreparedFirstWrite &&
               entry.vocationalFileRequest
