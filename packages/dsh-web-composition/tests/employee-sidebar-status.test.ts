@@ -458,6 +458,9 @@ it.each([
     const f = fixture();
     const root = f.getDirectory().roots[0]!;
     const controller = new AbortController();
+    f.activity.publish(
+      new Map([[nativeId('a1'), { running: false, completionUnread: true }]]),
+    );
     f.sidebar.observeOutcome(
       root,
       {

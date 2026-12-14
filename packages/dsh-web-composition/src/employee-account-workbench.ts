@@ -4,7 +4,12 @@ import {
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
 import { bindEmployeeAntCollab } from './employee-ant-collab.js';
-import { createElement, useSyncExternalStore, type ReactNode } from 'react';
+import {
+  createElement,
+  useLayoutEffect,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import {
   createWorkbenchQueryDocument,
   StatusNotice,
@@ -14,6 +19,7 @@ import {
 } from '@allrice/ui/workbench';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
+import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
@@ -49,7 +55,11 @@ import type {
   BrandMediaOpeningSeed,
 } from './employee-brand-media-reads';
 import { bindEmployeeSessionKeepalive } from './employee-session-keepalive';
-import { bindEmployeeSessionDisplay } from './employee-session-display';
+import {
+  bindEmployeeSessionDisplay,
+  SessionDisplayTail,
+} from './employee-session-display';
+import { sessionHistoryDenied } from './employee-sidebar-history';
 import { beginAccountViewTiming } from '../../../apps/web/lib/d-entry/account-workbench-timing';
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { bindEmployeeBrandMedia } from './employee-brand-media';
@@ -79,6 +89,12 @@ import {
 import { bindEmployeeScienceMention } from './employee-science-mention';
 import { bindSciencePackQueryHub } from './employee-science-pack-http';
 import { bindEmployeeScienceReviewBoard } from './employee-science-review-board';
+
+declare module '@deepseek-ai/dsh-api-session-controller/client' {
+  interface SessionReferenceSourceMap {
+    allriceAccountOpening: unknown;
+  }
+}
 
 export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
@@ -769,6 +785,28 @@ export function bindEmployeeAccountWorkbench(
 
       const unavailable = 'allrice-account-thread-unavailable' as MainPanelId;
       const pendingWelcome = 'allrice-new-session-pending' as MainPanelId;
+      const pendingHistory = 'allrice-session-history-pending' as MainPanelId;
+      const isPendingPanel = (panel: MainPanelId | null) =>
+        panel === pendingWelcome || panel === pendingHistory;
+      function PendingHistoryPanel() {
+        const pending = useSyncExternalStore(subscribe, () => request);
+        const root = pending?.preview && rootFor(pending.preview);
+        const snapshot = useSyncExternalStore(keepalive.subscribe, () =>
+          root && !pending?.signal.aborted ? keepalive.get(root) : undefined,
+        );
+        useLayoutEffect(() => {
+          if (snapshot) pending?.measure('preview');
+        }, [pending, snapshot]);
+        return snapshot
+          ? createElement(SessionDisplayTail, { snapshot })
+          : createElement(StatusNotice, null, '正在打开会话…');
+      }
+      native.slots.inject('main', () =>
+        native.slots.register(
+          { name: 'main', key: pendingHistory },
+          PendingHistoryPanel,
+        ),
+      );
       const pendingName = () => {
         const workspace = port.getDirectory()?.workspace;
         const target = request?.creating;
@@ -949,8 +987,30 @@ export function bindEmployeeAccountWorkbench(
         queueMicrotask(update);
       }
 
+      function catalogTarget(root: AccountWorkbenchRoot, creating: boolean) {
+        const { nativeSessionId, nativeWorkspaceId } = root.target;
+        const workspaces = native.workspaces.list.getSnapshot();
+        if (workspaces.archivedSessionIds.some((id) => id === nativeSessionId))
+          return 'unavailable';
+        if (
+          !creating &&
+          !workspaces.items.some(
+            (row) =>
+              row.workspaceId === nativeWorkspaceId &&
+              row.sessionIds.some((id) => id === nativeSessionId),
+          )
+        )
+          return workspaces.state === 'error' ? 'unavailable' : 'pending';
+        return (
+          native.sessions.list
+            .getSnapshot()
+            .ids.find((id) => id === nativeSessionId) ?? 'pending'
+        );
+      }
+
       function commit(
         root: AccountWorkbenchRoot,
+        id: SessionReference['sessionId'],
         source: 'initial' | 'history' | 'user' | 'plugin' | 'restore',
         current: () => boolean,
         authorized?: () => boolean,
@@ -965,14 +1025,7 @@ export function bindEmployeeAccountWorkbench(
           port.isHostSelectionCurrent?.(root.target) === false
         )
           return 'unavailable';
-        const { nativeSessionId } = root.target;
-        const workspaces = native.workspaces.list.getSnapshot();
-        if (workspaces.archivedSessionIds.some((id) => id === nativeSessionId))
-          return 'unavailable';
-        const id = native.sessions.list
-          .getSnapshot()
-          .ids.find((id) => id === nativeSessionId);
-        if (!id) return 'pending';
+        const nativeSessionId = id;
         if (authorized && !authorized()) return 'recheck';
         const confirmSelection = (
           signal: AbortSignal,
@@ -1169,11 +1222,25 @@ export function bindEmployeeAccountWorkbench(
         if (order !== selectionOrder || active.aborted || caller?.aborted)
           return;
         expired = null;
-        if (create && source === 'user') {
-          const shown = native.layout.panelInfo.getSnapshot().activePanelId;
-          if (shown !== pendingWelcome) pendingFallbackPanel = shown;
-          native.layout.selectPanel(pendingWelcome);
-        }
+        const preview =
+          !create &&
+          (source === 'user' || source === 'history') &&
+          selection.threadId
+            ? selection
+            : undefined;
+        const incoming = preview && rootFor(preview);
+        const panel =
+          create && source === 'user'
+            ? pendingWelcome
+            : incoming && keepalive.get(incoming)
+              ? pendingHistory
+              : null;
+        const shown = native.layout.panelInfo.getSnapshot().activePanelId;
+        if (panel) {
+          if (!isPendingPanel(shown)) pendingFallbackPanel = shown;
+          if (panel !== shown) native.layout.selectPanel(panel);
+        } else if (isPendingPanel(shown))
+          native.layout.selectPanel(pendingFallbackPanel);
         const current = new AbortController();
         const navigation = initial
           ? undefined
@@ -1204,11 +1271,7 @@ export function bindEmployeeAccountWorkbench(
           measure: beginAccountViewTiming(
             create ? 'create' : initial ? 'initial' : 'switch',
           ),
-          ...(source === 'user' &&
-            !create &&
-            selection.threadId && {
-              preview: selection,
-            }),
+          ...(preview && { preview }),
           ...(create && {
             creating: selection,
             creationReceipt,
@@ -1243,8 +1306,9 @@ export function bindEmployeeAccountWorkbench(
                 !active.aborted &&
                 order === selectionOrder &&
                 request?.controller === current &&
-                native.layout.panelInfo.getSnapshot().activePanelId ===
-                  pendingWelcome
+                isPendingPanel(
+                  native.layout.panelInfo.getSnapshot().activePanelId,
+                )
               )
                 native.layout.selectPanel(pendingFallbackPanel);
             });
@@ -1278,12 +1342,91 @@ export function bindEmployeeAccountWorkbench(
         };
         if (signal.aborted) cancel();
         else signal.addEventListener('abort', cancel, { once: true });
+        let prepare: AccountWorkbenchRoot | undefined;
+        async function openBeforeMount(
+          root: AccountWorkbenchRoot,
+          id: SessionReference['sessionId'],
+        ) {
+          const stop = new AbortController();
+          const opening = AbortSignal.any([
+            active,
+            current.signal,
+            root.signal,
+            stop.signal,
+            ...(caller ? [caller] : []),
+          ]);
+          const abandon = () => {
+            if (!committing) stop.abort();
+          };
+          navigation?.addEventListener('abort', abandon, {
+            once: true,
+            signal: opening,
+          });
+          try {
+            for (const delay of [0, 300]) {
+              if (delay)
+                await new Promise<void>((resolve) =>
+                  setTimeout(resolve, delay),
+                );
+              opening.throwIfAborted();
+              const deadline = new AbortController();
+              const timeout = setTimeout(() => deadline.abort(), 6000);
+              const reference = native.sessions.retain(id, {
+                source: 'allriceAccountOpening',
+                signal: AbortSignal.any([opening, deadline.signal]),
+              });
+              let handoff = false;
+              try {
+                const binding = await reference.ready;
+                opening.throwIfAborted();
+                const state = binding.session.getSnapshot();
+                if (state.removed || sessionHistoryDenied(state.openError))
+                  break;
+                if (
+                  state.openState === 'open' &&
+                  rootFor(root.target) === root
+                ) {
+                  handoff = true;
+                  refreshed = false;
+                  open(root);
+                  return;
+                }
+              } catch (error) {
+                if (opening.aborted) return;
+                if (sessionHistoryDenied(error) || !deadline.signal.aborted)
+                  break;
+              } finally {
+                clearTimeout(timeout);
+                if (!handoff) reference.release();
+              }
+            }
+          } catch {
+            // Disposing the provisional reference is normal during navigation.
+          }
+          if (!opening.aborted) failed();
+        }
+
         function tryCommit(root: AccountWorkbenchRoot) {
           if (expectedRoot && root !== expectedRoot) return 'unavailable';
+          const id = catalogTarget(root, create);
+          if (id === 'unavailable' || id === 'pending') return id;
+          const recheck = authorized && !authorized();
+          if (
+            !recheck &&
+            native.sessions.binding(id)?.session.getSnapshot().openState !==
+              'open'
+          ) {
+            if (prepare !== root) {
+              prepare = root;
+              void openBeforeMount(root, id);
+            }
+            return 'opening';
+          }
           committing = true;
           try {
             const outcome = commit(
               root,
+              id,
               source,
               currentIntent,
               authorized,
@@ -1476,6 +1619,10 @@ export function bindEmployeeAccountWorkbench(
             const outcome = tryCommit(root);
             if (outcome !== 'pending') {
               if (outcome === 'unavailable') failed();
+              if (outcome === 'opening') {
+                publish();
+                open(root);
+              }
               return completion;
             }
             // Bootstrap already authorized the initial root.
@@ -2053,6 +2200,12 @@ export function bindEmployeeAccountWorkbench(
                   { ...scope, loginSessionId },
                   signal,
                   publish,
+                  {
+                    current: () =>
+                      selection.getSnapshot()?.root.target
+                        .employeeInstanceId === scope.employeeInstanceId,
+                    subscribe: selection.subscribe,
+                  },
                 );
               },
             }),

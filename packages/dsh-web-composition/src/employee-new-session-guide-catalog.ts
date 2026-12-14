@@ -250,8 +250,10 @@ export function watchGuideIndustry(
   scope: VocationalSkillScope,
   signal: AbortSignal,
   publish: (packs: readonly IndustryPackGuide[]) => void,
+  view: { current(): boolean; subscribe(listener: () => void): () => void },
 ) {
   let reading: AbortController | undefined;
+  let stale = true;
   function readEnabled(
     packs: Awaited<ReturnType<typeof readScopedIndustryPacks>>['packs'],
   ) {
@@ -264,13 +266,15 @@ export function watchGuideIndustry(
     );
   }
   async function refresh() {
-    if (signal.aborted) return;
+    if (signal.aborted || !view.current()) return;
+    stale = false;
     reading?.abort();
-    reading = new AbortController();
-    const attempt = AbortSignal.any([signal, reading.signal]);
+    const controller = new AbortController();
+    reading = controller;
+    const attempt = AbortSignal.any([signal, controller.signal]);
     try {
       const { packs } = await readScopedIndustryPacks(scope, attempt);
-      if (attempt.aborted) return;
+      if (attempt.aborted || !view.current()) return;
       publish(
         readEnabled(packs).map((pack) => ({
           id: pack.packId,
@@ -310,10 +314,13 @@ export function watchGuideIndustry(
       );
     } catch (error) {
       if (!attempt.aborted && panelReadDenied(error)) publish([]);
+    } finally {
+      if (reading === controller) reading = undefined;
     }
   }
   subscribeIndustryPackChanges(() => {
     reading?.abort();
+    stale = true;
     publish([]);
     // The existing document listeners invalidate the shared cache in this event.
     queueMicrotask(refresh);
@@ -325,6 +332,15 @@ export function watchGuideIndustry(
     },
     { signal },
   );
+  const off = view.subscribe(() => {
+    if (stale && view.current()) void refresh();
+    else if (!view.current() && reading) {
+      stale = true;
+      reading.abort();
+      reading = undefined;
+    }
+  });
+  signal.addEventListener('abort', off, { once: true });
   void refresh();
 }
 

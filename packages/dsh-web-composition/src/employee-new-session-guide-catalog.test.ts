@@ -217,6 +217,7 @@ it('keeps a warm guide catalog across views and rejects an old employee grant', 
     personId: 'viewer',
     workspaceId: 'workspace',
     employeeInstanceId: 'employee',
+    threadId: 'thread',
   };
   const watch = vi.fn<Parameters<typeof createGuideCatalogCache>[0]>();
   const cache = createGuideCatalogCache(watch);

@@ -11,7 +11,10 @@ import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
-import type { bindEmployeeSessionKeepalive } from './employee-session-keepalive';
+import type {
+  bindEmployeeSessionKeepalive,
+  SessionDisplaySnapshot,
+} from './employee-session-keepalive';
 import css from './employee-session-display.module.css';
 
 type ViewState = {
@@ -19,6 +22,29 @@ type ViewState = {
   scrollFromEnd: number;
 };
 type NativeId = Parameters<Context['sessions']['binding']>[0];
+
+export function SessionDisplayTail({
+  snapshot,
+  children,
+}: {
+  snapshot?: SessionDisplaySnapshot;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div
+      className={css.snapshot}
+      data-allrice-session-snapshot=""
+      aria-label={snapshot ? '最近消息' : undefined}
+    >
+      {snapshot?.messages.map(({ seq, role, text }) => (
+        <p key={seq} data-role={role}>
+          {text}
+        </p>
+      ))}
+      {children}
+    </div>
+  );
+}
 
 export function bindEmployeeSessionDisplay(
   ctx: Context,
@@ -94,16 +120,7 @@ export function bindEmployeeSessionDisplay(
             {scroll &&
               (snapshot || failed) &&
               createPortal(
-                <div
-                  className={css.snapshot}
-                  data-allrice-session-snapshot=""
-                  aria-label={snapshot ? '最近消息' : undefined}
-                >
-                  {snapshot?.messages.map(({ seq, role, text }) => (
-                    <p key={seq} data-role={role}>
-                      {text}
-                    </p>
-                  ))}
+                <SessionDisplayTail snapshot={snapshot}>
                   {failed && (
                     <div role="status">
                       暂时无法打开会话。{' '}
@@ -116,7 +133,7 @@ export function bindEmployeeSessionDisplay(
                       </Button>
                     </div>
                   )}
-                </div>,
+                </SessionDisplayTail>,
                 scroll,
               )}
           </>

@@ -410,14 +410,30 @@ export function bindEmployeeDelegationSidebar(
         signal.throwIfAborted();
         if (selected() !== source) throw Error('Team unavailable');
         state.roster = [team.lead, ...team.tasks];
+        for (const tab of ctx.sidebarRight.openTabs.getSnapshot()) {
+          if (
+            tab.kind !== tabKind ||
+            tab.sessionId !== source.root.target.nativeSessionId
+          )
+            continue;
+          const id = memberThread(tab.contentId, source);
+          if (!id || state.tabs.has(id)) continue;
+          const member = memberInTeam(source, state.roster, id);
+          if (member) remember(source, member);
+          else {
+            state.tabs.set(id, null);
+            publish();
+          }
+        }
         for (const [id, target] of state.tabs) {
           const member = memberInTeam(source, state.roster, id);
-          if (target === 'read-failed' && member) remember(source, member);
-          else if (
-            target &&
-            target !== 'read-failed' &&
-            (!member || !sameMember(member, target.member))
-          )
+          if (target === 'read-failed') {
+            if (member) remember(source, member);
+            else {
+              state.tabs.set(id, null);
+              publish();
+            }
+          } else if (target && (!member || !sameMember(member, target.member)))
             forget(target);
         }
         return team;
@@ -944,7 +960,7 @@ export function bindEmployeeDelegationSidebar(
   };
 }
 
-const childTab = '@deepseek-ai/dsh-client-ui-subagent';
+const childTab = 'allrice-subagent-history';
 type ChildHistory = {
   source: EmployeeAccountActiveRoot;
   child: SessionReference['sessionId'];
@@ -956,8 +972,7 @@ function childTarget(
   source: EmployeeAccountActiveRoot,
 ): ChildHistory | undefined {
   const url = URL.canParse(contentId) ? new URL(contentId) : undefined;
-  if (url?.protocol !== 'dsh-resource:' || url.hostname !== 'subagentchat')
-    return;
+  if (url?.protocol !== 'dsh-resource:' || url.hostname !== childTab) return;
   const parent = url.searchParams.get('parent');
   const encoded = url.pathname.split('/')[2];
   if (!encoded || !parent || url.pathname !== '/session/' + encoded) return;
@@ -976,6 +991,17 @@ export function bindEmployeeChildHistory(
   ctx: Context,
   selection: EmployeeAccountSelection,
 ) {
+  ctx.effect(() =>
+    ctx.sidebarRightTabs.register({
+      id: childTab,
+      kind: childTab,
+      title: () => '子智能体',
+      canOpen(address) {
+        const source = selection.getSnapshot();
+        return !!source && Boolean(childTarget(address, source));
+      },
+    }),
+  );
   ctx.slots.inject('allrice.child.conversation', () =>
     ctx.slots.register(
       { name: 'allrice.child.conversation' },

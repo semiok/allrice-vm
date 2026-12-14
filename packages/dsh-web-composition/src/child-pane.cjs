@@ -1,4 +1,4 @@
-/* global exports, URL, URLSearchParams, queueMicrotask, MutationObserver, setTimeout, clearTimeout */
+/* global exports, window, URL, URLSearchParams, queueMicrotask, MutationObserver, setTimeout, clearTimeout */
 /**
  * MET-278: native child catalog/body; only navigation, read-only presentation and
  * live title change. The authenticated Host must enforce MET-271 separately.
@@ -45,9 +45,12 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
           parent: address.parentSessionId,
           mode: address.mode,
         });
+        const kind = window.__ALLRICE_ACCOUNT_WORKBENCH__
+          ? 'allrice-subagent-history'
+          : 'subagentchat';
         ctx.sidebarRight.openResource(
-          `dsh-resource://subagentchat/session/${encodeURIComponent(address.childSessionId)}?${query}`,
-          { kind: 'subagentchat', preferNewPane: false },
+          `dsh-resource://${kind}/session/${encodeURIComponent(address.childSessionId)}?${query}`,
+          { kind, preferNewPane: false },
         );
       };
       const Catalog =
@@ -172,22 +175,27 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
     ),
   );
 
-  ctx.slots.inject('sidebar.right.pane.tab.title', () =>
-    ctx.slots.register(
-      {
-        name: 'sidebar.right.pane.tab.title',
-        key: '@deepseek-ai/dsh-client-ui-subagent',
-        priority: -200,
-      },
-      ({ useTabInfo, useSessions }) => {
-        const { tab } = useTabInfo();
-        const title = useSessions((snapshot) =>
-          exports.childTaskTitle(tab.contentId, snapshot),
-        );
-        return React.createElement('span', { title }, title);
-      },
-    ),
-  );
+  for (const key of [
+    '@deepseek-ai/dsh-client-ui-subagent',
+    'allrice-subagent-history',
+  ]) {
+    ctx.slots.inject('sidebar.right.pane.tab.title', () =>
+      ctx.slots.register(
+        {
+          name: 'sidebar.right.pane.tab.title',
+          key,
+          priority: -200,
+        },
+        ({ useTabInfo, useSessions }) => {
+          const { tab } = useTabInfo();
+          const title = useSessions((snapshot) =>
+            exports.childTaskTitle(tab.contentId, snapshot),
+          );
+          return React.createElement('span', { title }, title);
+        },
+      ),
+    );
+  }
 };
 
 /**
@@ -199,7 +207,10 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
 exports.childTaskTitle = function childTaskTitle(address, snapshot) {
   try {
     const url = new URL(address);
-    if (url.protocol !== 'dsh-resource:' || url.hostname !== 'subagentchat')
+    if (
+      url.protocol !== 'dsh-resource:' ||
+      !['subagentchat', 'allrice-subagent-history'].includes(url.hostname)
+    )
       return '子智能体';
     const childId =
       /** @type {import('@deepseek-ai/dsh-subagent/client').SubagentAddress['childSessionId']} */ (

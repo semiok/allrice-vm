@@ -189,10 +189,13 @@ export function createEmployeeSidebarStatus(
       const outcome = root && id && outcomes.get(root.signal);
       if (root && outcome && outcome.activityAt !== nativeRow?.updatedAt)
         outcomes.delete(root.signal);
+      const verified = id && root && outcomes.get(root.signal)?.outcome;
       const completionOutcome =
         running || pendingInteraction
           ? undefined
-          : (id && root && outcomes.get(root.signal)?.outcome) ||
+          : (verified !== 'succeeded' || live?.completionUnread
+              ? verified
+              : undefined) ||
             (id &&
             root &&
             ['failed', 'rejected'].includes(prompt?.(root)?.phase ?? '')
