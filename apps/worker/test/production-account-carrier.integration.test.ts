@@ -894,8 +894,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
       };
       const teamRevoked = await teamRequest();
-      expect(teamRevoked.status).toBe(404);
-      expect(await teamRevoked.json()).toMatchObject({
+      const revokedBody = await teamRevoked.json();
+      expect(teamRevoked.status, JSON.stringify(revokedBody)).toBe(404);
+      expect(revokedBody).toMatchObject({
         error: { code: 'RESOURCE_NOT_FOUND' },
       });
       expect(beforeRecheck).toBeUndefined();

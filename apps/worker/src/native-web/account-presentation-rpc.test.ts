@@ -284,7 +284,6 @@ function fixture(withHistory = true) {
   const signal = new AbortController().signal;
   const scopeId = randomUUID();
   const invokePage = vi.fn<DEntryPrincipalControlScope['invokePage']>();
-  const scope = { invokePage, revoked: signal } as DEntryPrincipalControlScope;
   const title = 'New' + ' '.repeat(175) + 'title';
   const rename = (sessionId = root.rootNativeSessionId) =>
     renameAccountSession(
@@ -292,7 +291,7 @@ function fixture(withHistory = true) {
       host,
       root,
       { request: { sessionId, title } },
-      scope,
+      { invokePage },
       scopeId,
       signal,
       'fixture-job',
@@ -375,7 +374,12 @@ it('uses the scoped native rename for a carrier without a history port', async (
   const f = fixture(false);
   const receipt = { title: 'New title', seq: 17 };
   const fence = vi.fn(async () => {});
-  f.invokePage.mockResolvedValueOnce({ value: receipt, attachments: [] });
+  f.invokePage.mockResolvedValueOnce({
+    kind: 'page',
+    endpoint: 'session/rename',
+    value: receipt,
+    attachments: [],
+  });
   vi.mocked(database.writeDEntryAccountSessionMetadata).mockImplementationOnce(
     async (_ctx, _target, _host, _change, signal, invoke) => {
       expect(await invoke('native-root', signal, fence)).toEqual({

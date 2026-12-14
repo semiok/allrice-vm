@@ -175,7 +175,7 @@ export async function renameAccountSession(
   host: DEntryAccountHostKey,
   root: { identity: DEntryIdentity; rootNativeSessionId: string },
   args: unknown,
-  scope: DEntryPrincipalControlScope,
+  scope: Pick<DEntryPrincipalControlScope, 'invokePage'>,
   scopeId: string,
   signal: AbortSignal,
   jobId: string,
