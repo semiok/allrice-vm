@@ -9874,6 +9874,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let origin: string;
       let bareScheduleWrites = 0;
       const reminder = 'Isolated automation reminder.';
+      const recurringPrompt = 'Return the isolated automation reminder.';
       const gateway = createModelGateway({
         ownerId: randomUUID(),
         authority: {
@@ -10053,9 +10054,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                       role: 'tool',
                       toolCallId: scheduleListIds.get(previous.execution.runId),
                       isError: false,
+                      content: [
+                        {
+                          type: 'text',
+                          text: expect.stringContaining(
+                            '当前上下文无法核对提醒正文的授权。',
+                          ),
+                        },
+                      ],
                     }),
                   );
-                  expect(JSON.stringify(input.messages)).toContain(reminder);
+                  expect(input.messages).toContainEqual(
+                    expect.objectContaining({
+                      role: 'user',
+                      id: call.native.scheduledMessageIds?.[0],
+                      source: { kind: 'schedule' },
+                      content: [
+                        {
+                          type: 'text',
+                          text: expect.stringContaining(recurringPrompt),
+                        },
+                      ],
+                    }),
+                  );
+                  expect(input.messages).not.toContainEqual(
+                    expect.objectContaining({
+                      role: 'assistant',
+                      content: [{ type: 'text', text: reminder }],
+                    }),
+                  );
                 }
               }
               if (call.native.brandMediaAi) {
@@ -10269,7 +10296,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   name: 'schedule_create',
                   argumentsDelta: JSON.stringify({
                     title: 'Isolated recurring reminder',
-                    prompt: 'Return the isolated automation reminder.',
+                    prompt: recurringPrompt,
                     every_seconds: 60,
                   }),
                 };

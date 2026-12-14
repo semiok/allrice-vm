@@ -131,6 +131,119 @@ it('preserves native catalog denials and sanitizes exact argument errors', () =>
   ]);
 });
 
+it('replays only a verified context-free schedule list when the older call context is no longer authorized', () => {
+  const session = Session.create(SessionId('independent-schedule-list'));
+  const model = { provider: 'fixture', model: 'local' };
+  const callId = ToolCallId('historical-schedule-list');
+  const call = createAssistantMessage({
+    source: { ...model, replayState: { fixture: 'previous provider state' } },
+    content: [
+      {
+        type: 'tool-call',
+        name: 'schedule_list',
+        id: callId,
+        arguments: '{ }',
+      },
+    ],
+  });
+  const result = createToolResultMessage({
+    callId,
+    isError: false,
+    content: [{ type: 'text', text: '[{"id":"schedule","title":"提醒"}]' }],
+  });
+  session.append('turn/start', { turn: 1 });
+  const step = session.append('step/start', { turn: 1, step: 1 });
+  appendPluginRecord(session, skillHistoryRecord, {
+    version: 1,
+    phase: 'assistant',
+    anchor: step.seq,
+    sources: [
+      skillHistorySource('retired', 'sha256:' + '1'.repeat(64), 'model'),
+    ],
+  });
+  session.append(
+    'assistant/message',
+    { turn: 1, step: 1, message: call, stream: [] },
+    { surfaceOp: 'append' },
+  );
+  const dispatched = session.append('tool/call', {
+    turn: 1,
+    step: 1,
+    callId,
+    name: 'schedule_list',
+    arguments: '{ }',
+  });
+  appendPluginRecord(session, skillHistoryRecord, {
+    version: 1,
+    phase: 'catalog',
+    callId,
+    digest: skillContentDigest(result.content),
+    replaySession: session.id,
+  });
+  session.append(
+    'tool/result',
+    { turn: 1, step: 1, message: result },
+    {
+      surfaceOp: 'append',
+      sourceEventSeqs: [dispatched.seq],
+    },
+  );
+  session.append('step/end', { turn: 1, step: 1 });
+  session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  session.append('turn/start', { turn: 2 });
+  const events = session.snapshotEvents();
+  const history = readSkillHistory(events, session.id);
+  const request = {
+    ...model,
+    messages: [call, result],
+    tools: [
+      {
+        name: 'schedule_list',
+        description: 'List reminders',
+        parameters: { type: 'object' },
+      },
+    ],
+  };
+  const projected = projectSkillHistory(request, history, new Set(), undefined);
+  expect(projected.sources.size).toBe(0);
+  expect(projected.request.messages).toEqual([
+    {
+      ...call,
+      source: { kind: 'model', ...model },
+      content: [{ ...call.content[0], arguments: '{}' }],
+    },
+    result,
+  ]);
+  const changed = {
+    ...result,
+    content: [{ type: 'text' as const, text: 'unverified content' }],
+  };
+  expect(
+    projectSkillHistory(
+      { ...request, messages: [call, changed] },
+      history,
+      new Set(),
+      undefined,
+    ).request.messages,
+  ).toEqual([]);
+  expect(
+    projectSkillHistory(
+      { ...request, tools: [] },
+      history,
+      new Set(),
+      undefined,
+    ).request.messages,
+  ).toEqual([]);
+  expect(
+    projectSkillHistory(
+      request,
+      readSkillHistory(events, SessionId('other-schedule-session')),
+      new Set(),
+      undefined,
+    ).request.messages,
+  ).toEqual([]);
+});
+
 it('preserves same-version Skill lineage through native pruning, reminders, questions and compaction', () => {
   const session = Session.create(SessionId('native-skill-history-fixture'));
   const model = { provider: 'fixture', model: 'local' };

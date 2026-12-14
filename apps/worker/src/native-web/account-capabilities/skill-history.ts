@@ -63,6 +63,7 @@ type Load = {
 type Resource = Omit<Load, 'phase'> & { phase: 'resource' };
 type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
   phase: 'catalog';
+  replaySession?: Session['id'];
 };
 type Proof = Dispatch | Load | Resource | Catalog;
 declare module '@deepseek-ai/dsh-session/types' {
@@ -113,6 +114,16 @@ function jsonObject(value: unknown): Record<string, unknown> | undefined {
     typeof value === 'string' ? JSON.parse(value) : value;
   if (decoded && typeof decoded === 'object' && !Array.isArray(decoded))
     return decoded as Record<string, unknown>;
+}
+
+export function emptyScheduleListArguments(value: unknown) {
+  if (value === '') return true;
+  try {
+    const args = jsonObject(value);
+    return !!args && Object.keys(args).length === 0;
+  } catch {
+    return false;
+  }
 }
 
 export function nativeScheduleView(value: unknown) {
@@ -284,7 +295,10 @@ function mergeSources(sources: Iterable<readonly string[]>) {
 /** Attribute retained tool results and model-derived messages against the
  * native journal. Earlier sessions without a dispatch proof conservatively
  * inherit any managed Skill instructions they may have seen. */
-export function readSkillHistory(events: readonly SessionEvent[]) {
+export function readSkillHistory(
+  events: readonly SessionEvent[],
+  sessionId?: Session['id'],
+) {
   const byMessage = new Map<string, Lineage>();
   const byCall = new Map<string, Lineage>();
   const toolResults = new Map<
@@ -292,12 +306,19 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     { id: string; callId: string; lineage: Lineage }
   >();
   const loads = new Map<string, Load | Resource>();
-  const catalogReceipts = new Map<string, string>();
+  const catalogReceipts = new Map<string, Catalog>();
+  const replayableSchedules = new Map<
+    string,
+    { assistantId: string; digest: string }
+  >();
   const catalogCorrections = new Map<
     string,
     { callId: string; tool: CatalogTool }
   >();
-  const nativeCalls = new Map<string, { name: string; arguments: string }>();
+  const nativeCalls = new Map<
+    string,
+    { name: string; arguments: string; assistantId: string }
+  >();
   const schedules = new Map<
     string,
     Partial<Record<(typeof scheduleContentFields)[number], StoredContent>>
@@ -344,7 +365,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           typeof record.callId === 'string' &&
           typeof record.digest === 'string'
         )
-          catalogReceipts.set(record.callId, record.digest);
+          catalogReceipts.set(record.callId, record);
         continue;
       }
       if (record.phase === 'load' || record.phase === 'resource') {
@@ -443,7 +464,10 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             byCall.set(block.id, lineage);
             loads.delete(block.id);
             catalogReceipts.delete(block.id);
-            nativeCalls.set(block.id, block);
+            nativeCalls.set(block.id, {
+              ...block,
+              assistantId: event.data.message.id,
+            });
             if (block.name === 'subagent') {
               try {
                 const description = jsonObject(block.arguments)?.description;
@@ -510,7 +534,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           nativeCall && isCatalogTool(nativeCall.name)
             ? nativeCall.name
             : undefined;
-        const catalogDigest = catalogReceipts.get(message.toolCallId);
+        const catalogReceipt = catalogReceipts.get(message.toolCallId);
         catalogReceipts.delete(message.toolCallId);
         const sequence =
           event.sourceEventSeqs?.length === 1
@@ -536,6 +560,19 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
             callId: message.toolCallId,
             tool: correction,
           });
+        if (
+          exactCall &&
+          nativeCall.name === 'schedule_list' &&
+          emptyScheduleListArguments(nativeCall.arguments) &&
+          !message.isError &&
+          sessionId &&
+          catalogReceipt?.replaySession === sessionId &&
+          catalogReceipt.digest === skillContentDigest(message.content)
+        )
+          replayableSchedules.set(message.id, {
+            assistantId: nativeCall.assistantId,
+            digest: catalogReceipt.digest,
+          });
         const fixedDenial =
           message.isError &&
           message.content.length === 1 &&
@@ -546,7 +583,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
           catalogTool &&
           !correction &&
           !fixedDenial &&
-          catalogDigest !== skillContentDigest(message.content);
+          catalogReceipt?.digest !== skillContentDigest(message.content);
         const own =
           name || (resource && !message.isError)
             ? [
@@ -676,6 +713,7 @@ export function readSkillHistory(events: readonly SessionEvent[]) {
     schedules,
     labels,
     catalogCorrections,
+    replayableSchedules,
   };
 }
 
@@ -746,16 +784,28 @@ export function projectSkillHistory(
   }
   // A provider can reuse a call ID on a later assistant message. Pair each
   // result with its preceding occurrence before dropping either side.
-  type Pair = { blocked: boolean };
+  type Pair = { blocked: boolean; scheduleList?: Message };
   const pending = new Map<string, Pair>();
   const calls = new Map<Message, Map<string, Pair>>();
   const results = new Map<Message, Pair>();
+  const replayable = new Set<Message>();
+  const canReplaySchedule =
+    !request.purpose &&
+    request.tools?.some(({ name }) => name === 'schedule_list');
   for (const message of request.messages) {
     if (message.role === 'assistant') {
       const current = new Map<string, Pair>();
       for (const block of message.content) {
         if (block.type !== 'tool-call') continue;
-        const pair = { blocked: !visible(message) };
+        const pair: Pair = { blocked: !visible(message) };
+        if (
+          canReplaySchedule &&
+          message.source?.kind === 'model' &&
+          message.content.length === 1 &&
+          block.name === 'schedule_list' &&
+          emptyScheduleListArguments(block.arguments)
+        )
+          pair.scheduleList = message;
         current.set(block.id, pair);
         pending.set(block.id, pair);
       }
@@ -764,6 +814,19 @@ export function projectSkillHistory(
       const pair = pending.get(message.toolCallId);
       if (!pair) continue;
       pair.blocked ||= !visible(message);
+      const receipt = message.id && history.replayableSchedules.get(message.id);
+      if (
+        pair.blocked &&
+        pair.scheduleList &&
+        !message.isError &&
+        receipt &&
+        receipt.assistantId === pair.scheduleList.id &&
+        receipt.digest === skillContentDigest(message.content)
+      ) {
+        pair.blocked = false;
+        replayable.add(pair.scheduleList);
+        replayable.add(message);
+      }
       results.set(message, pair);
       pending.delete(message.toolCallId);
     }
@@ -774,6 +837,41 @@ export function projectSkillHistory(
   const messages: Message[] = [];
   let projected = false;
   for (const message of request.messages) {
+    if (replayable.has(message)) {
+      // Replay only the empty read call and its exact sanitized result. Old
+      // provider reasoning and the enclosing prompt still need their grants.
+      const block = message.content[0];
+      if (message.role === 'assistant' && block?.type === 'tool-call') {
+        messages.push({
+          role: 'assistant',
+          id: message.id,
+          source: {
+            kind: 'model',
+            provider: message.source.provider,
+            model: message.source.model,
+          },
+          content: [
+            {
+              type: 'tool-call',
+              id: block.id,
+              name: 'schedule_list',
+              arguments: '{}',
+            },
+          ],
+        });
+      } else if (message.role === 'tool') {
+        messages.push({
+          id: message.id,
+          role: 'tool',
+          source: { kind: 'tool', callId: message.toolCallId },
+          toolCallId: message.toolCallId,
+          content: message.content,
+          isError: false,
+        });
+      }
+      projected = true;
+      continue;
+    }
     const catalog = catalogOf(message);
     if (catalog) {
       const safe = trimCatalog(catalog, allowed);

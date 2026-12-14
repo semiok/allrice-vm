@@ -1345,6 +1345,9 @@ process.exit(0);
   );
 
   it('preserves the first failed authorization and records the retry decision before a new attempt', async () => {
+    const { isModelConnectionClosed } = await import(
+      new URL('packages/model-gateway/dist/connection-read.js', checkout).href
+    );
     const source = readFileSync(
       new URL('packages/model-gateway/dist/transport.js', checkout),
       'utf8',
@@ -1368,6 +1371,8 @@ process.exit(0);
           wireSignal: new AbortController().signal,
           retryBudget: undefined,
           retriedWire: false,
+          retriedConnection: false,
+          isModelConnectionClosed,
           observedDispatch: true,
           authorized: false,
           wire: { wroteBody: false },

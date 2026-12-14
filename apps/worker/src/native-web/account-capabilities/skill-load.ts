@@ -12,6 +12,7 @@ import type {
 } from '@deepseek-ai/dsh-tools';
 import {
   coversStoredSkill,
+  emptyScheduleListArguments,
   isPrincipalSkill,
   nativeScheduleView,
   needsLiveSkillProof,
@@ -55,17 +56,20 @@ export function installSkillLoadGuard(
 ) {
   const turns = new WeakMap<Agent['session'], TurnContext>();
   const requests = new WeakMap<AbortSignal, GenerateOptions>();
-  const projectedCatalogs = new WeakSet<ToolExecution>();
+  const projectedCatalogs = new WeakMap<ToolExecution, boolean>();
   ctx.on(
     'tools/result',
     (exec, result) => {
       if (!exec.agent || result.isError) return;
-      if (projectedCatalogs.delete(exec)) {
+      const replaySafe = projectedCatalogs.get(exec);
+      if (replaySafe !== undefined) {
+        projectedCatalogs.delete(exec);
         appendHistory?.(exec.agent.session, {
           version: 1,
           phase: 'catalog',
           callId: exec.callId,
           digest: digest(result.content),
+          ...(replaySafe && { replaySession: exec.agent.session.id }),
         });
         return;
       }
@@ -152,13 +156,19 @@ export function installSkillLoadGuard(
       assistantId: string | undefined,
       value: ToolExecutionSuccess['value'],
     ) {
-      projectedCatalogs.add(exec);
+      let replaySafe =
+        exec.name === 'schedule_list' &&
+        emptyScheduleListArguments(exec.arguments) &&
+        Array.isArray(value) &&
+        value.every(nativeScheduleView);
       if (
         !(Array.isArray(value)
           ? value.some(nativeScheduleView)
           : nativeScheduleView(value))
-      )
+      ) {
+        projectedCatalogs.set(exec, replaySafe);
         return value;
+      }
       const history = readSkillHistory(agent.session.snapshotEvents());
       const current = assistantId
         ? history.byMessage.get(assistantId)
@@ -172,19 +182,26 @@ export function installSkillLoadGuard(
         const safe = { ...row };
         for (const field of scheduleContentFields) {
           if (
-            (assistantId &&
-              exec.name === 'schedule_update' &&
-              args?.id === view.id &&
-              scheduleArgumentMatches(args?.[field], view[field])) ||
-            coversStoredSkill(current, stored?.[field], view[field])
+            assistantId &&
+            exec.name === 'schedule_update' &&
+            args?.id === view.id &&
+            scheduleArgumentMatches(args?.[field], view[field])
           )
             continue;
+          if (coversStoredSkill(current, stored?.[field], view[field])) {
+            if (stored?.[field]?.sources.length) replaySafe = false;
+            continue;
+          }
           safe[field] =
             field === 'title' ? '提醒' : '当前上下文无法核对提醒正文的授权。';
         }
         return safe;
       }
-      return Array.isArray(value) ? value.map(project) : project(value);
+      const projected = Array.isArray(value)
+        ? value.map(project)
+        : project(value);
+      projectedCatalogs.set(exec, replaySafe);
+      return projected;
     },
     async projectAgentLabels(
       exec: ToolDispatchExecution,
@@ -247,7 +264,7 @@ export function installSkillLoadGuard(
         }),
       );
       signal.throwIfAborted();
-      projectedCatalogs.add(exec);
+      projectedCatalogs.set(exec, false);
       return projected;
     },
     recordSkillResource(
@@ -281,7 +298,7 @@ export function installSkillLoadGuard(
         session?.snapshotEvents() ??
         (await ctx.get('sessionController')?.inspect(id, signal))?.events;
       if (!events) throw Error('Native skill history is unavailable');
-      const history = readSkillHistory(events);
+      const history = readSkillHistory(events, id);
       const allowed = new Set<string>();
       const principal = ctx.get('allricePrincipal')?.skills;
       const needsProof =
