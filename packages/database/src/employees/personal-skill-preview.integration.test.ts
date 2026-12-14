@@ -622,13 +622,13 @@ suite('browser Skill source preview and confirmation', () => {
       const items = (await response.json()).official.map((o: unknown) =>
         OfficialSkillViewSchema.parse(o),
       ) as ReturnType<typeof OfficialSkillViewSchema.parse>[];
-      expect(items).toHaveLength(32);
+      expect(items).toHaveLength(36);
       expect(items.filter(({ state }) => state === 'builtin')).toHaveLength(3);
       expect(items.filter(({ state }) => state === 'installed')).toHaveLength(
         6,
       );
       expect(items.filter(({ state }) => state === 'uninstalled')).toHaveLength(
-        23,
+        27,
       );
       const find = (name: string) =>
         items.find((skill) => skill.name === name)!;

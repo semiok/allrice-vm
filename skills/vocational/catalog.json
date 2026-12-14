@@ -1009,6 +1009,118 @@
         }
       ],
       "directory": "skills/vocational/brand-topic"
+    },
+    {
+      "id": "1684f720-b4d9-5dba-b5e9-c359bfac9158",
+      "name": "social-content-writing",
+      "title": "自媒体多平台爆文写作",
+      "shortDescription": "从同一事实底稿写出适合公众号、小红书和短视频等渠道的内容，交付可审阅稿及验证计划。",
+      "details": {
+        "whatItDoes": "从同一事实底稿写出适合公众号、小红书和短视频等渠道的内容，交付可审阅稿及验证计划。",
+        "howToUse": [
+          "整理可公开使用的事实和受众需求",
+          "按渠道重写标题、正文与行动提示",
+          "核对承诺和来源，设计单变量验证"
+        ],
+        "exampleTasks": [
+          "把一份上新资料改写成公众号稿和小红书图文",
+          "用三条真实使用反馈写短视频口播",
+          "为同一篇内容整理两种标题及验证口径"
+        ]
+      },
+      "category": "市场营销",
+      "tags": ["内容选题", "公众号", "短视频"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:1285b9d2806a3ff79c7ffd3e71655f7b6c729d4f85a392b9b0a25288b9f88804",
+      "contentChecksum": "sha256:df6c24e9e274690118a536c058af669ee712b2973e1387e592b2eb93c7b6cc1b",
+      "resources": [],
+      "directory": "skills/vocational/social-content-writing"
+    },
+    {
+      "id": "b3742b76-2576-5c7f-81b6-7e889b5d08db",
+      "name": "brand-positioning-pr",
+      "title": "品牌定位与 PR 通稿",
+      "shortDescription": "用可核实的事实提炼品牌定位、信息支柱和新闻角度，形成可审阅的 PR 通稿。",
+      "details": {
+        "whatItDoes": "用可核实的事实提炼品牌定位、信息支柱和新闻角度，形成可审阅的 PR 通稿。",
+        "howToUse": [
+          "确认受众、新闻事件和可披露事实",
+          "将定位拆成可举证的对外信息",
+          "交付通稿和逐项事实核对表"
+        ],
+        "exampleTasks": [
+          "从产品资料提炼品牌定位与信息支柱",
+          "把发布会简报改成可审阅的新闻通稿",
+          "核对合作发布稿中的引语和数字"
+        ]
+      },
+      "category": "市场营销",
+      "tags": ["定位", "品牌", "新闻稿"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:625cb637ab32e6fab130b7c568706c15b5943403fc74c63123c022aee4efcd4f",
+      "contentChecksum": "sha256:09dd4787222fcd20e7b284874ea8c27f38084da5f34bed0edc165ab675fce1e4",
+      "resources": [],
+      "directory": "skills/vocational/brand-positioning-pr"
+    },
+    {
+      "id": "cc4618f1-10a2-59bf-92e2-7702b0e3eda4",
+      "name": "growth-campaign-copy",
+      "title": "增长活动与私域文案",
+      "shortDescription": "按活动漏斗和触达权限撰写增长活动、落地页及私域文案，附变量和指标口径。",
+      "details": {
+        "whatItDoes": "按活动漏斗和触达权限撰写增长活动、落地页及私域文案，附变量和指标口径。",
+        "howToUse": [
+          "核对人群、触达方式和活动权益",
+          "按转化阶段撰写落地页和触达草稿",
+          "标记发送条件、试验变量和指标"
+        ],
+        "exampleTasks": [
+          "写老客回访落地页与两条触达消息",
+          "为体验课报名整理首次邀请与提醒",
+          "核对上新活动权益和停止触达条件"
+        ]
+      },
+      "category": "市场营销",
+      "tags": ["增长", "私域", "转化"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:a3400ce6354285cd3d07ef3df9d0fc5ba1f73d69f527f6fbf674e62eae81aad7",
+      "contentChecksum": "sha256:80c543c625537f7a776c7aaa3eb0de4fee9075e65b80dea6fbe3183bbef5f295",
+      "resources": [],
+      "directory": "skills/vocational/growth-campaign-copy"
+    },
+    {
+      "id": "1e8628fa-6931-5457-9779-2a1acf01c4fe",
+      "name": "qa-blackbox-testing",
+      "title": "QA 黑盒边界测试",
+      "shortDescription": "按产品约定设计和执行黑盒功能、输入边界与回归验收，交付带证据的用例和缺陷单。",
+      "details": {
+        "whatItDoes": "按产品约定设计和执行黑盒功能、输入边界与回归验收，交付带证据的用例和缺陷单。",
+        "howToUse": [
+          "从产品契约提取可观察的预期",
+          "覆盖主路径、输入边界和状态流转",
+          "汇总实测证据和可复现缺陷"
+        ],
+        "exampleTasks": [
+          "验收草稿保存、取消和刷新恢复",
+          "为表单长度和数量上限制定用例",
+          "复测移动端提交失败与恢复流程"
+        ]
+      },
+      "category": "开发设计",
+      "tags": ["功能验收", "边界", "回归"],
+      "tier": "market",
+      "version": "1.0.0",
+      "requiredToolRefs": [],
+      "sourceChecksum": "sha256:949d69db169c89017cf23fded5e7f66e3d46f37599e2cf79fa9f398543baddcb",
+      "contentChecksum": "sha256:cfabb89c6c7a08fa2d110fa82a7b42b06ab1baa20161745bd78d8cd5d2f19fcc",
+      "resources": [],
+      "directory": "skills/vocational/qa-blackbox-testing"
     }
   ]
 }
