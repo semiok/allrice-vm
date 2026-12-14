@@ -1577,9 +1577,7 @@ suite('production account idle ownership', () => {
               'turn model route waiting on its own SQL lock',
             );
             // The model deadline answers while the relation remains locked.
-            await expect(reading).rejects.toThrow(
-              'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
-            );
+            await expect(reading).rejects.toThrow('暂时无法确认当前模型');
           }, 'allrice_d_entry_account_model_selections');
           await underReadLock(async (blocked, release) => {
             const reading = guestRead(

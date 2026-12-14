@@ -201,6 +201,14 @@ export async function withDEntryEmployeeSessionAuthority<T>(
     active.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
+    // A4 and Gateway completion both acquire the physical row before the
+    // account's task or login locks. Guest I/O uses the committed arm.
+    const [vm] = await tx`select vm_id from person_virtual_machines
+      where vm_id=${target.vmId} and organization_id=${target.organizationId}
+        and person_id=${target.personId} and instance_id=${host.instanceId}
+        and lease_epoch=${host.leaseEpoch} and phase='running'
+        and disk_retained and lease_owner is null for share`;
+    if (!vm) throw new DEntryEmployeeVmUnavailableError();
     const scope = { ...context, workspaceId: target.workspaceId };
     if (!(await readContentPrincipal(scope, tx, true))?.writable) return deny();
     // Lock the authoritative revision before the domain read. A legitimate
@@ -227,11 +235,6 @@ export async function withDEntryEmployeeSessionAuthority<T>(
       currentRoster.employeeVersionId !== current.employeeVersionId
     )
       return deny();
-    const [vm] = await tx`select vm_id from person_virtual_machines
-      where vm_id=${target.vmId} and organization_id=${target.organizationId}
-        and person_id=${target.personId} and instance_id=${host.instanceId}
-        and lease_epoch=${host.leaseEpoch} and phase='running'
-        and disk_retained and lease_owner is null for share`;
     const [thread] = await tx`select id from allrice_chat_sessions
       where id=${target.threadId} and organization_id=${target.organizationId}
         and workspace_id=${target.workspaceId} and owner_id=${target.personId}
@@ -239,12 +242,10 @@ export async function withDEntryEmployeeSessionAuthority<T>(
         and archived_at is null and visibility='private' and execution_generation='4.0'
       for share`;
     if (!thread) return deny();
-    if (!vm) throw new DEntryEmployeeVmUnavailableError();
     active.throwIfAborted();
     return operation(tx, current, active);
   }
-  // A native dispatch can wait on Guest calls that read through the
-  // process pool. Don't lend it the same connection those calls need.
+  // Legacy dispatch callbacks keep their original dedicated connection.
   const dedicated = nativeDispatch ? createDedicatedDatabase(sql) : undefined;
   let joined: Promise<T> | undefined;
   try {

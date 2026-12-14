@@ -1,3 +1,6 @@
+import { addAbortListener } from 'node:events';
+import { performance } from 'node:perf_hooks';
+import { setTimeout as wait } from 'node:timers/promises';
 import { request as httpsRequest } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
@@ -11,6 +14,10 @@ import {
 export const SCIENCE_UPSTREAM_TIMEOUT_MS = 6_000;
 export const SCIENCE_UPSTREAM_MAX_BODY_BYTES = 256 * 1024;
 const MAX_RETRY_AFTER_MS = 60_000;
+export const SEMANTIC_SCHOLAR_ORIGIN = 'https://api.semanticscholar.org';
+const SEMANTIC_SCHOLAR_MIN_INTERVAL_MS = 1_150;
+const SEMANTIC_SCHOLAR_MAX_INTERVAL_MS = 10_000;
+const SEMANTIC_SCHOLAR_MAX_QUEUED = 64;
 
 export type OwnedHttpsJsonResult =
   | {
@@ -26,6 +33,7 @@ export type OwnedHttpsJsonResult =
       readonly retryAfterMs?: number;
     }
   | { readonly kind: 'upstream_error'; readonly status: number }
+  | { readonly kind: 'local_rate_limited' }
   | { readonly kind: 'timeout' }
   | { readonly kind: 'body_too_large' }
   | { readonly kind: 'network_error' };
@@ -339,6 +347,67 @@ function executePinnedHttpsJsonRequest(
   });
 }
 
+function semanticScholarIntervalMs() {
+  const configured = process.env.ALLRICE_S2_MIN_INTERVAL_MS?.trim();
+  if (!configured) return SEMANTIC_SCHOLAR_MIN_INTERVAL_MS;
+  const interval = Number(configured);
+  if (
+    !Number.isInteger(interval) ||
+    interval < SEMANTIC_SCHOLAR_MIN_INTERVAL_MS ||
+    interval > SEMANTIC_SCHOLAR_MAX_INTERVAL_MS
+  )
+    throw Error(
+      'ALLRICE_S2_MIN_INTERVAL_MS must be an integer between 1150 and 10000',
+    );
+  return interval;
+}
+
+// Every S2 endpoint and verifier in this process shares this queue. Measure
+// from completion so a slow DNS/TLS setup cannot compress wire request spacing.
+let semanticScholarTail = Promise.resolve();
+let semanticScholarQueued = 0;
+let semanticScholarNextAt = 0;
+
+async function requestSemanticScholar(
+  signal: AbortSignal,
+  intervalMs: number,
+  send: () => Promise<OwnedHttpsJsonResult>,
+) {
+  signal.throwIfAborted();
+  if (semanticScholarQueued >= SEMANTIC_SCHOLAR_MAX_QUEUED)
+    return { kind: 'local_rate_limited' } as const;
+  semanticScholarQueued += 1;
+  const result = semanticScholarTail.then(async () => {
+    signal.throwIfAborted();
+    for (
+      let remaining = semanticScholarNextAt - performance.now();
+      remaining > 0;
+      remaining = semanticScholarNextAt - performance.now()
+    )
+      await wait(Math.ceil(remaining), undefined, { signal });
+    signal.throwIfAborted();
+    try {
+      return await send();
+    } finally {
+      semanticScholarNextAt = performance.now() + intervalMs;
+    }
+  });
+  semanticScholarTail = result.then(release, release);
+  function release() {
+    semanticScholarQueued -= 1;
+  }
+  // A caller whose batch has ended need not wait for the preceding requests.
+  let abort: ReturnType<typeof addAbortListener> | undefined;
+  try {
+    const aborted = new Promise<never>((_, reject) => {
+      abort = addAbortListener(signal, () => reject(signal.reason));
+    });
+    return await Promise.race([result, aborted]);
+  } finally {
+    abort?.[Symbol.dispose]();
+  }
+}
+
 /**
  * Bounded, owned HTTPS JSON GET helper for host-side science integrations
  * (Crossref, OpenAlex, Semantic Scholar, Materials Project).
@@ -351,18 +420,30 @@ function executePinnedHttpsJsonRequest(
  *  - Strict timeout (default 6s), identity encoding, and streaming cap (default 256 KiB).
  *  - Zero secrets or query-string credentials ever leaked in errors or diagnostics.
  */
+type ScienceRequestOptions = {
+  allowedOrigins: readonly string[];
+  headers?: Record<string, string>;
+  signal: AbortSignal;
+  timeoutMs?: number;
+  maxBytes?: number;
+  fetcher?: OwnedHttpsJsonFetcher;
+};
+
 export async function fetchOwnedScienceJson(
   url: URL,
-  options: {
-    allowedOrigins: readonly string[];
-    headers?: Record<string, string>;
-    signal: AbortSignal;
-    timeoutMs?: number;
-    maxBytes?: number;
-    fetcher?: OwnedHttpsJsonFetcher;
-  },
+  options: ScienceRequestOptions,
 ): Promise<OwnedHttpsJsonResult> {
   assertAllowedScienceHttpsUrl(url, options.allowedOrigins);
+  const send = () => fetchScienceJson(url, options);
+  return url.origin === SEMANTIC_SCHOLAR_ORIGIN
+    ? requestSemanticScholar(options.signal, semanticScholarIntervalMs(), send)
+    : send();
+}
+
+async function fetchScienceJson(
+  url: URL,
+  options: ScienceRequestOptions,
+): Promise<OwnedHttpsJsonResult> {
   const timeoutMs = options.timeoutMs ?? SCIENCE_UPSTREAM_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? SCIENCE_UPSTREAM_MAX_BODY_BYTES;
   const headers: Record<string, string> = {

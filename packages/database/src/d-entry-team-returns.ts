@@ -22,6 +22,8 @@ export type DEntryTeamReturn = {
     employeeInstanceId: string;
     threadId: string;
     nativeSessionId: string;
+    requestId?: string;
+    messageId?: string | null;
     description: string | null;
     authorization: DEntryTeamReturnAuthorization | null;
     state: Extract<DEntryTaskQueueState, 'succeeded' | 'failed' | 'cancelled'>;
@@ -59,7 +61,9 @@ export function readDEntryTeamReturns(
   sql: ISql,
   host: DEntryAccountHostKey,
   runId?: string,
+  scan?: { deferredRunIds?: readonly string[]; limit: number },
 ) {
+  const deferredRunIds = scan?.deferredRunIds ?? [];
   return sql<DEntryTeamReturn[]>`
     select lead.id as "runId", lead.workspace_id as "workspaceId",
       lead.employee_instance_id as "employeeInstanceId", lead.thread_id as "threadId",
@@ -70,6 +74,7 @@ export function readDEntryTeamReturns(
         'id', member.id, 'workspaceId', member.workspace_id,
         'employeeInstanceId', member.employee_instance_id, 'state', member.state,
         'nativeSessionId', member.native_session_id, 'threadId', member.thread_id,
+        'requestId', member.request_id, 'messageId', member.native_message_id,
         'description', member.input->'request'->'content'->0->>'text',
         'authorization', member.input->'teamReturnAuthorization'
       ) order by member.position) as members
@@ -104,6 +109,7 @@ export function readDEntryTeamReturns(
           and r.workspace_id=lead.workspace_id
       )))
       and lead.input->>'teamReturnDismissed' is distinct from 'true'
+      ${deferredRunIds.length ? sql`and not (lead.id=any(${deferredRunIds}::uuid[]))` : sql``}
       and lead.native_message_id is not null
       and login.revoked_at is null and login.expires_at>clock_timestamp()
       and not exists(
@@ -130,5 +136,6 @@ export function readDEntryTeamReturns(
           'employeeInstanceId', lead.employee_instance_id,
           'epoch', member.input->'teamReturnAuthorization'->>'grantEpoch'
         )))
-    order by lead.position`;
+    order by lead.position
+    ${scan ? sql`limit ${scan.limit}` : sql``}`;
 }

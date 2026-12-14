@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
 import {
   DEntryTeamReturnAuthorizationSchema,
+  D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import { deny } from './errors.ts';
@@ -259,7 +260,8 @@ export function createModelAdmissionMethods(
           return assertModelScheduleReceipts(tx, have, schedule, ids);
         }
         const [count] = await tx<{ used: number; busy: boolean }[]>`select
-          count(*)::integer as used, coalesce(bool_or(vm_id=${host.vmId}
+          count(*) filter (where ${limit < D_ENTRY_DELEGATION_RESERVE_THRESHOLD} or source<>'delegation')::integer as used,
+          coalesce(bool_or(vm_id=${host.vmId}
             and native_session_id=${binding.nativeSessionId}),false) as busy
           from allrice_d_entry_task_queue where person_id=${host.personId}
             and state in ${tx(active)} and ${countsAgainstQuota(tx, host)}`;

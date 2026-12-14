@@ -1743,9 +1743,13 @@ export function createDEntryAccountWorkbenchHandlers(
           (rpc && joinsAccountPresentationWrite(rpc)))
           ? createLinkedAbortSignal([service], { timeoutMs: 60_000 })
           : undefined;
+      const promptRpc = rpc?.endpoint === 'session/prompt';
+      using promptBudget = promptRpc
+        ? createLinkedAbortSignal([signal], { timeoutMs: 12_000 })
+        : undefined;
       const operationSignal = brandMedia
         ? bootstrapSignal
-        : (writeBudget?.signal ?? signal);
+        : (promptBudget?.signal ?? writeBudget?.signal ?? signal);
       using observationSignalLink = intent
         ? createLinkedAbortSignal([operationSignal, intent.signal])
         : undefined;
@@ -1772,10 +1776,14 @@ export function createDEntryAccountWorkbenchHandlers(
           ? {
               ...(observedNavigation && {
                 observe: true as const,
+              }),
+              ...((observedNavigation || promptRpc) && {
                 cancellableReads: true as const,
               }),
               renew: {
-                signal: brandMedia ? bootstrapSignal : signal,
+                signal: brandMedia
+                  ? bootstrapSignal
+                  : (promptBudget?.signal ?? signal),
                 ...(requestedWorkspace && {
                   workspaceId: requestedWorkspace,
                 }),

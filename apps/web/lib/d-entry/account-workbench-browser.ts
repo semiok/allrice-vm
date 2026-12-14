@@ -4,6 +4,7 @@ import {
   DEntryDelegationTeamSchema,
   dEntryDelegationStatusBatchLimit,
   accountAntCollabViewStateSchema,
+  accountPromptPendingSchema,
   DEntryPageUnarySchema,
   dEntrySavedThreadUnavailable,
   accountAttachmentBinary,
@@ -2571,13 +2572,85 @@ export function createAccountWorkbenchBrowser(
             const envelope = dEntryNativeRequestEnvelope.parse(
               JSON.parse(init.body),
             );
-            const request = z
-              .object({ sessionId: z.string() })
+            const prompt = z
+              .object({
+                sessionId: z.string(),
+                requestId: z.string().optional(),
+              })
               .parse(envelope.payload.args.request);
-            if (request.sessionId !== root.target.nativeSessionId) {
+            if (prompt.sessionId !== root.target.nativeSessionId) {
               finishRpcTiming('local-error');
               return Promise.resolve(new Response(null, { status: 409 }));
             }
+            const submittedAccount = accountId;
+            const active = init.signal
+              ? AbortSignal.any([signal, init.signal])
+              : signal;
+            const submittedEnvelope = init.body;
+            const requestRpc = (envelope: string, promptTaskId?: string) =>
+              request(
+                'rpc',
+                {
+                  endpoint: 'session/prompt',
+                  envelope,
+                  ...(promptTaskId && { promptTaskId }),
+                },
+                active,
+              );
+            async function requestPromptReceipt() {
+              let reply = await runMutatingWrite(() =>
+                requestRpc(submittedEnvelope),
+              );
+              if (reply.status !== 202) return reply;
+              const pending = accountPromptPendingSchema.parse(
+                await reply.json(),
+              );
+              if (pending.requestId !== prompt.requestId)
+                throw Error('Prompt receipt mismatch');
+              const receiptEnvelope = JSON.stringify({
+                ...envelope,
+                payload: { args: { request: prompt } },
+              });
+              for (;;) {
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                try {
+                  await waitForAcknowledgement(
+                    new Promise<void>((resolve) => {
+                      timer = setTimeout(resolve, 1_000);
+                    }),
+                    active,
+                  );
+                } finally {
+                  clearTimeout(timer);
+                }
+                if (submittedAccount !== accountId)
+                  throw new DOMException(
+                    'Superseded account carrier',
+                    'AbortError',
+                  );
+                try {
+                  reply = await requestRpc(receiptEnvelope, pending.taskId);
+                } catch (error) {
+                  active.throwIfAborted();
+                  if (error instanceof TypeError) continue;
+                  throw error;
+                }
+                if ([502, 503, 504].includes(reply.status)) {
+                  void reply.body?.cancel().catch(() => {});
+                  continue;
+                }
+                if (reply.status !== 202) return reply;
+                const next = accountPromptPendingSchema.parse(
+                  await reply.json(),
+                );
+                if (
+                  next.taskId !== pending.taskId ||
+                  next.requestId !== pending.requestId
+                )
+                  throw Error('Prompt receipt mismatch');
+              }
+            }
+            return trackRpc(requestPromptReceipt());
           } catch {
             finishRpcTiming('local-error');
             return Promise.resolve(new Response(null, { status: 403 }));

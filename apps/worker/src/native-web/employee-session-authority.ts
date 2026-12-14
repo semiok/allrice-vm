@@ -104,10 +104,8 @@ export function createEmployeeSessionAuthority(
           if (!accountHost || !inboxGuest) return deny();
           if (requireCutover)
             await assertDEntryCutoverAdmission(tx, 'account', active);
-          // The physical SHARE pin prevents a lease change and idle stop.
-          // A running Host on this VM can only be replaced after the exact
-          // Guest job has joined. Check the job without locking the Host's
-          // activity row for the duration of its native inbox ACK.
+          // Snapshot the exact job while the VM row is pinned. The A4 arm
+          // retains ownership of the native offer after this short commit.
           const row = await inboxGuest.readHost(host.personId, tx);
           if (
             !row ||
@@ -568,15 +566,10 @@ export function createEmployeeSessionAuthority(
                   binding.preset.employeeRevision
               )
                 return deny();
-              await readCurrentWorkspaceWriteContext(
-                context,
-                target.workspaceId,
-                tx,
-              );
               active.throwIfAborted();
               return send(active, tx);
             },
-            true,
+            false,
             offer,
           );
         },

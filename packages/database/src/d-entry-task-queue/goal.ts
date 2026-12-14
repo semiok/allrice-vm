@@ -8,6 +8,7 @@ import {
   DEntryGoalMutationSchema,
   DEntryGoalRoundReceiptSchema,
   DEntryTaskEnqueueSchema,
+  D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
   sameDEntryAccountHost,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
@@ -290,21 +291,17 @@ export function createGoalMethods(
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${host.personId}) on conflict (person_id) do nothing`;
         const limit = await lockQuota(tx, host.personId);
+        if (limit === null) return null;
         const [capacity] = await tx<{ used: number; busy: boolean }[]>`
-          select count(*) filter (where state in ${tx(active)})::int as used,
+          select count(*) filter (where (${limit < D_ENTRY_DELEGATION_RESERVE_THRESHOLD} or source<>'delegation')
+            and state in ${tx(active)})::int as used,
             coalesce(bool_or(vm_id=${host.vmId}
               and native_session_id=${binding.nativeSessionId}), false) as busy
           from allrice_d_entry_task_queue
           where person_id=${host.personId} and ${countsAgainstQuota(tx, host)}
             and (state in ${tx(active)} or (state='queued' and (source<>'goal'
               or native_attempt_id is not null or native_message_id is not null or checkpoint is not null)))`;
-        if (
-          limit === null ||
-          !capacity ||
-          capacity.used >= limit ||
-          capacity.busy
-        )
-          return null;
+        if (!capacity || capacity.used >= limit || capacity.busy) return null;
         // A repeated request may observe the old activation, but it cannot arm
         // a second mutation, even after its original activation has finished.
         const [duplicate] = await tx`select id from allrice_d_entry_task_queue

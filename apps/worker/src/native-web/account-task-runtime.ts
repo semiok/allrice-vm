@@ -16,6 +16,7 @@ import {
   DEntryAccountHostFenceError,
   getDatabase,
   readDEntryTeamReturns,
+  subscribeDEntryScopedChanges,
   subscribeDEntryTaskWakeups,
   withDatabaseShortReadProjection,
   type DEntryAccountHostStore,
@@ -43,6 +44,16 @@ import { waitForPromptFact } from './prompt-observation.js';
 const idleReconciliationMs = 5_000;
 const nativeReconciliationMs = 1_000;
 const receiptReconciliationMs = 2_000;
+const promptReceiptWaitMs = 5_000;
+const teamReturnRetryMinMs = 4_000;
+const teamReturnRetryMaxMs = 120_000;
+
+export function nextTeamReturnRetry(previousMs = 0) {
+  return Math.min(
+    teamReturnRetryMaxMs,
+    Math.max(teamReturnRetryMinMs, previousMs * 2),
+  );
+}
 
 function createTaskWake() {
   let revision = 0;
@@ -149,7 +160,7 @@ export function promptAcceptanceRpcResult(receipt: {
         details: {},
       },
     };
-  if (['uncertain', 'failed'].includes(receipt.state))
+  if (receipt.state === 'failed')
     return {
       ok: false as const,
       error: {
@@ -264,6 +275,18 @@ export function createAccountTaskRuntime(input: {
   }
   const goalWake = createTaskWake();
   const teamWake = createTaskWake();
+  const teamRetries = new Map<
+    string,
+    { at: number; delayMs: number; memberIds: Set<string> }
+  >();
+  let teamAuthorityRevision = 0;
+  function wakeTeamReturns(taskId?: string) {
+    for (const [runId, retry] of teamRetries) {
+      if (!taskId || runId === taskId || retry.memberIds.has(taskId))
+        teamRetries.delete(runId);
+    }
+    teamWake.pulse();
+  }
   type Wake = ReturnType<typeof createTaskWake>;
   const receipts = new Map<string, Set<Wake>>();
   function pulseReceipts(ticket?: string) {
@@ -316,7 +339,7 @@ export function createAccountTaskRuntime(input: {
       }
       dispatchWake.pulse();
       if (kind === 'settled') {
-        teamWake.pulse();
+        wakeTeamReturns(taskId);
         fullObservationAt = 0;
         observationWake.pulse();
       }
@@ -328,7 +351,7 @@ export function createAccountTaskRuntime(input: {
       observationWake.pulse();
       dispatchWake.pulse();
       goalWake.pulse();
-      teamWake.pulse();
+      wakeTeamReturns();
       pulseReceipts();
     },
   });
@@ -583,6 +606,9 @@ export function createAccountTaskRuntime(input: {
   const resolveTeamReturn = input.resolveTeamReturn;
   const teamObservation = (async () => {
     if (!resolveTeamReturn) return;
+    let authority:
+      Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
+    let scanDelay = 0;
     function pending(error: unknown, leadRunId?: string) {
       if (!lifetime.aborted && !(error instanceof DEntryAccountHostFenceError))
         console.warn('[person-vm] team return pending', {
@@ -594,17 +620,58 @@ export function createAccountTaskRuntime(input: {
     try {
       while (!lifetime.aborted) {
         const revision = teamWake.snapshot();
+        const now = performance.now();
+        const deferred = [...teamRetries].flatMap(([runId, retry]) => {
+          if (now - retry.at > teamReturnRetryMaxMs) teamRetries.delete(runId);
+          return retry.at > now ? [runId] : [];
+        });
         using scan = createLinkedAbortSignal([lifetime], { timeoutMs: 1500 });
         const ready = await withDatabaseShortReadProjection(
           scan.signal,
-          (sql) => readDEntryTeamReturns(sql, input.host),
+          (sql) =>
+            readDEntryTeamReturns(sql, input.host, undefined, {
+              deferredRunIds: deferred,
+              limit: 16,
+            }),
           getDatabase(),
         ).catch((error: unknown) => {
           pending(error);
-          return [];
+          return undefined;
         });
-        for (const delivery of ready) {
+        scanDelay = ready ? 0 : nextTeamReturnRetry(scanDelay);
+        // The shared authority feed is a wake hint. Neither it nor the task
+        // feed proves the resulting report is authorized for delivery.
+        if (!authority && ready?.[0]) {
+          const lead = ready[0];
+          authority = await subscribeDEntryScopedChanges(
+            {
+              ...input.host,
+              workspaceId: lead.workspaceId,
+              employeeInstanceId: lead.employeeInstanceId,
+            },
+            lead.loginSessionId,
+            lifetime,
+            (change) => {
+              // Ordinary permit churn is not a change in report authority.
+              if (change.table === 'person_virtual_machines') return;
+              teamAuthorityRevision++;
+              wakeTeamReturns();
+            },
+            () => {
+              authority = undefined;
+            },
+            undefined,
+            false,
+            true,
+            scan.signal,
+          ).catch((error: unknown) => {
+            pending(error);
+            return undefined;
+          });
+        }
+        for (const delivery of ready ?? []) {
           lifetime.throwIfAborted();
+          const before = teamAuthorityRevision;
           try {
             using signalLink = createLinkedAbortSignal([lifetime], {
               timeoutMs: 10_000,
@@ -623,14 +690,34 @@ export function createAccountTaskRuntime(input: {
               );
             else
               await queue.dismissTeamReturn(input.host, delivery.runId, signal);
+            teamRetries.delete(delivery.runId);
           } catch (error) {
             pending(error, delivery.runId);
+            if (before === teamAuthorityRevision) {
+              const delayMs = nextTeamReturnRetry(
+                teamRetries.get(delivery.runId)?.delayMs,
+              );
+              teamRetries.set(delivery.runId, {
+                at: performance.now() + delayMs,
+                delayMs,
+                memberIds: new Set(delivery.members.map(({ id }) => id)),
+              });
+            }
           }
         }
-        await teamWake.wait(revision, nativeReconciliationMs, lifetime);
+        const remaining = [...teamRetries.values()]
+          .map(({ at }) => at - performance.now())
+          .filter((ms) => ms > 0);
+        await teamWake.wait(
+          revision,
+          scanDelay || Math.min(idleReconciliationMs, ...remaining),
+          lifetime,
+        );
       }
     } catch (error) {
       if (!lifetime.aborted) throw error;
+    } finally {
+      authority?.close();
     }
   })();
   void teamObservation.catch((error: unknown) => closing.abort(error));
@@ -731,63 +818,68 @@ export function createAccountTaskRuntime(input: {
       context: RequestContext,
       envelope: string,
       signal: AbortSignal,
+      promptTaskId?: string,
     ) {
       using activeLink = createLinkedAbortSignal([signal, lifetime]);
       const active = activeLink.signal;
       const message = clientRequestSchema.parse(JSON.parse(envelope));
       if (message.method !== 'session/prompt') throw denied();
-      const invocation = parseDEntryNativeInvocation(
-        message.method,
-        message.payload,
-        'http',
-        active,
-      );
-      const request = z
-        .object({ request: prompt })
-        .parse(invocation.payload.args).request;
+      const args = promptTaskId
+        ? z
+            .object({ args: z.strictObject({ request: prompt.strict() }) })
+            .parse(message.payload).args
+        : parseDEntryNativeInvocation(
+            message.method,
+            message.payload,
+            'http',
+            active,
+          ).payload.args;
+      const request = z.object({ request: prompt }).parse(args).request;
       const target = address(request.sessionId);
-      const binding = await input.authorizePrompt(
-        context,
-        request.sessionId,
-        active,
-      );
-      if (
-        binding.organizationId !== target.organizationId ||
-        binding.personId !== target.personId ||
-        binding.vmId !== target.vmId ||
-        binding.nativeSessionId !== target.nativeSessionId ||
-        binding.parentNativeSessionId !== null
-      )
-        throw denied();
-      const submitted = DEntryTaskEnqueueSchema.parse({
-        requestId: request.requestId,
-        input: invocation.payload.args,
-      });
-      const task = await queue.enqueuePrompt(
-        context,
-        target,
-        submitted,
-        active,
-      );
+      const { requestId } = request;
+      let taskId = promptTaskId;
+      if (!taskId) {
+        const binding = await input.authorizePrompt(
+          context,
+          request.sessionId,
+          active,
+        );
+        if (
+          binding.organizationId !== target.organizationId ||
+          binding.personId !== target.personId ||
+          binding.vmId !== target.vmId ||
+          binding.nativeSessionId !== target.nativeSessionId ||
+          binding.parentNativeSessionId !== null
+        )
+          throw denied();
+        const submitted = DEntryTaskEnqueueSchema.parse({
+          requestId,
+          input: args,
+        });
+        taskId = (await queue.enqueuePrompt(context, target, submitted, active))
+          .id;
+      }
       // A detached HTTP wait leaves the durable ticket for the owner. An
       // early commit is covered by the first read, later commits by the feed.
+      using receiptWait = createLinkedAbortSignal([active], {
+        timeoutMs: promptReceiptWaitMs,
+      });
+      const checking = receiptWait.signal;
       const wake = createTaskWake();
-      const waiters = receipts.get(task.id) ?? new Set<Wake>();
+      const waiters = receipts.get(taskId) ?? new Set<Wake>();
       const firstWaiter = receipts.size === 0;
-      receipts.set(task.id, waiters);
+      receipts.set(taskId, waiters);
       if (firstWaiter) receiptWake.pulse();
       waiters.add(wake);
       try {
         for (;;) {
-          active.throwIfAborted();
+          checking.throwIfAborted();
           const revision = wake.snapshot();
-          const receipt = await queue.readPromptAcceptance(
-            context,
-            target,
-            task.id,
-            submitted.requestId,
+          const receipt = await waitForPromptFact(
+            queue.readPromptAcceptance(context, target, taskId, requestId),
+            checking,
           );
-          active.throwIfAborted();
+          checking.throwIfAborted();
           const result = promptAcceptanceRpcResult(receipt);
           if (result)
             return Response.json({
@@ -795,11 +887,16 @@ export function createAccountTaskRuntime(input: {
               rpcId: message.rpcId,
               result,
             });
-          await wake.wait(revision, undefined, active);
+          await wake.wait(revision, undefined, checking);
         }
+      } catch (error) {
+        active.throwIfAborted();
+        if (error !== checking.reason && !retryableAccountObservation(error))
+          throw error;
+        return Response.json({ taskId, requestId }, { status: 202 });
       } finally {
         waiters.delete(wake);
-        if (waiters.size === 0) receipts.delete(task.id);
+        if (waiters.size === 0) receipts.delete(taskId);
         if (receipts.size === 0) receiptWake.pulse();
       }
     },

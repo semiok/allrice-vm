@@ -14,6 +14,7 @@ import {
 } from '@allrice/database';
 import type { ScienceCitationVerdict } from '@allrice/contracts';
 import {
+  SEMANTIC_SCHOLAR_ORIGIN,
   SCIENCE_UPSTREAM_MAX_BODY_BYTES,
   SCIENCE_UPSTREAM_TIMEOUT_MS,
   fetchOwnedScienceJson,
@@ -23,11 +24,10 @@ import {
 
 export const CROSSREF_ORIGIN = 'https://api.crossref.org';
 export const OPENALEX_ORIGIN = 'https://api.openalex.org';
-export const SEMANTIC_SCHOLAR_ORIGIN = 'https://api.semanticscholar.org';
+export { SEMANTIC_SCHOLAR_ORIGIN } from './owned-https-json.js';
 
 const CROSSREF_MAX_RPS = 8;
 const OPENALEX_MAX_RPS = 15;
-const SEMANTIC_SCHOLAR_MAX_RPS = 5;
 const DOI_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const DOI_CACHE_MAX_ENTRIES = 4_096;
 const MAX_RETRACTION_CSV_BYTES = 64 * 1024 * 1024;
@@ -80,7 +80,6 @@ export interface CitationL1VerifierOptions {
   readonly maxBytes?: number;
   readonly crossrefMaxRps?: number;
   readonly openAlexMaxRps?: number;
-  readonly semanticScholarMaxRps?: number;
   readonly now?: () => number;
   readonly batchBudgetMs?: number;
   readonly batchConcurrency?: number;
@@ -1054,6 +1053,7 @@ function mapTransportFailureOutcome(
   'found' | 'not_found' | 'retracted' | 'skipped' | 'not_configured'
 > {
   switch (result.kind) {
+    case 'local_rate_limited':
     case 'rate_limited':
       return 'rate_limited';
     case 'timeout':
@@ -1105,10 +1105,6 @@ export function createCitationL1Verifier(
   );
   const openAlexLimiter = new SlidingWindowRateLimiter(
     options.openAlexMaxRps ?? OPENALEX_MAX_RPS,
-    now,
-  );
-  const s2Limiter = new SlidingWindowRateLimiter(
-    options.semanticScholarMaxRps ?? SEMANTIC_SCHOLAR_MAX_RPS,
     now,
   );
 
@@ -1243,9 +1239,6 @@ export function createCitationL1Verifier(
     const cached = s2Cache.get(doi);
     if (cached) return { ok: true, fact: cached, fromCache: true };
 
-    const admitted = await s2Limiter.acquire(signal, timeoutMs);
-    if (!admitted)
-      return { ok: false, outcome: 'rate_limited', rateLimitOrigin: 'local' };
     const url = new URL(
       `/graph/v1/paper/DOI:${encodeURIComponent(doi)}`,
       SEMANTIC_SCHOLAR_ORIGIN,
@@ -1265,6 +1258,8 @@ export function createCitationL1Verifier(
       maxBytes,
       fetcher: options.fetcher,
     });
+    if (res.kind === 'local_rate_limited')
+      return { ok: false, outcome: 'rate_limited', rateLimitOrigin: 'local' };
     if (res.kind === 'not_found') {
       const fact: ProviderDoiFact = { status: 'not_found' };
       s2Cache.set(doi, fact);

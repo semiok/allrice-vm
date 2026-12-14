@@ -1,7 +1,37 @@
 import type { z as Zod } from 'zod';
 
-export const accountModelReadTimeoutMs = 3_000;
+export const accountModelReadTimeoutMs = 6_500;
+export const accountModelAuthorityReadMs = 4_500;
+export const accountModelReadFailureHeader = 'x-allrice-model-read-failure';
 export const accountModelSyncCapability = 'native-append-v5';
+
+const modelReadMessages = {
+  timeout: '暂时无法确认当前模型，请稍后核对本次任务的运行状态。',
+  denied: '当前模型或计费连接已不可用，请核对模型选择与权限。',
+  unconfirmed: '暂时无法核对模型操作结果，请先查看本次任务的运行状态。',
+  provider: '模型服务暂时无法响应，请检查当前连接后再继续。',
+};
+
+export class AccountModelSelectionError extends Error {
+  constructor(
+    readonly kind: keyof typeof modelReadMessages,
+    options?: ErrorOptions,
+  ) {
+    super(modelReadMessages[kind], options);
+    this.name = 'AccountModelSelectionError';
+  }
+}
+
+export function accountModelResponseError(response: Response) {
+  const kind = response.headers.get(accountModelReadFailureHeader);
+  if (kind && Object.hasOwn(modelReadMessages, kind))
+    return new AccountModelSelectionError(
+      kind as keyof typeof modelReadMessages,
+    );
+  return new AccountModelSelectionError(
+    response.status === 403 || response.status === 404 ? 'denied' : 'provider',
+  );
+}
 
 export function accountModelSyncOperation(z: typeof Zod) {
   return z.strictObject({

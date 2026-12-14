@@ -1079,10 +1079,8 @@ it.each([
         command === 'prep'
           ? reader.readPrep('session', signal, true)
           : reader.readDispatch('session', signal);
-      const failed = expect(read).rejects.toThrow(
-        'D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE',
-      );
-      await vi.advanceTimersByTimeAsync(2_999);
+      const failed = expect(read).rejects.toThrow('暂时无法确认当前模型');
+      await vi.advanceTimersByTimeAsync(6_499);
       expect(send.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
       await vi.advanceTimersByTimeAsync(1);
       await failed;
@@ -1220,18 +1218,18 @@ it('distinguishes a possible old Worker from overload without replaying dispatch
       }),
     );
     await expect(reader.readPrep('session', signal, true)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+      '模型服务暂时无法响应',
     );
     expect(send).toHaveBeenCalledTimes(2);
     send.mockResolvedValueOnce(
       Response.json({ code: 'LIMIT_EXCEEDED' }, { status: 502 }),
     );
     await expect(reader.readPrep('session', signal, true)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+      '模型服务暂时无法响应',
     );
     send.mockResolvedValueOnce(new Response(null, { status: 502 }));
     await expect(reader.readDispatch('session', signal)).rejects.toThrow(
-      'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+      '模型服务暂时无法响应',
     );
     expect(send).toHaveBeenCalledTimes(4);
   } finally {
@@ -1510,7 +1508,7 @@ it('does not open a third Team grant read after the retry deadline', async () =>
       ),
     ).rejects.toBe(expired);
     expect(send).toHaveBeenCalledTimes(2);
-    expect(timeout.mock.calls).toEqual([[1_000], [2_000]]);
+    expect(timeout.mock.calls).toEqual([[2_250], [2_250]]);
   } finally {
     send.mockRestore();
     timeout.mockRestore();

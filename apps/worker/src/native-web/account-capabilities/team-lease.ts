@@ -12,8 +12,8 @@ import {
   accountToolLeaseFrameLimit,
   accountToolLeaseFrameSchema,
   accountToolLeaseHeartbeatMs,
+  accountToolLeaseInitialMs,
   accountToolLeaseMs,
-  accountToolLeaseRefreshMs,
   type AccountTeamHistoryExclusion,
   type AccountToolGrantKind,
   type AccountToolLeaseBinding,
@@ -287,7 +287,7 @@ export function createAccountToolLeases(input: {
       if (timeout) clearTimeout(timeout);
       timeout = setTimeout(() => connection.abort(lost()), waitMs).unref();
     }
-    armTimeout(accountToolLeaseMs);
+    armTimeout(accountToolLeaseInitialMs);
     try {
       const response = await input.open(agent.id, signal);
       if (
@@ -328,8 +328,7 @@ export function createAccountToolLeases(input: {
               !input.matches(agent, frame.binding) ||
               (root.binding &&
                 !isDeepStrictEqual(root.binding, frame.binding)) ||
-              (!root.binding &&
-                expiresAt - performance.now() <= accountToolLeaseRefreshMs) ||
+              expiresAt <= performance.now() ||
               expiresAt > performance.now() + accountToolLeaseMs
             )
               throw lost();
@@ -504,7 +503,7 @@ export function createAccountToolLeases(input: {
       const root = roots.get(agent);
       if (!root || root.terminal || root.stop.signal.aborted || isReady(root))
         return;
-      const windowMs = 1_500;
+      const windowMs = accountToolLeaseInitialMs;
       const deadline = AbortSignal.any([
         AbortSignal.timeout(windowMs),
         caller,

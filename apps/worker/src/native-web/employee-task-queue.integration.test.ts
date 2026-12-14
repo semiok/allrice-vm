@@ -40,6 +40,7 @@ import type {
 } from '@allrice/contracts';
 import {
   BrandMediaAiTicketSchema,
+  D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   brandMediaAiTool,
   brandMediaRelease,
   DEntryGoalMutationSchema,
@@ -2425,7 +2426,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   it('shares N across employees and schedules, admits the oldest eligible task and serializes a Session', async () => {
     const f = await setup();
-    expect((await f.queue.read(f.context)).activeLimit).toBe(4);
+    expect((await f.queue.read(f.context)).activeLimit).toBe(
+      D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+    );
     expect(await f.queue.readHostActivity(f.initial)).toEqual({
       queued: 0,
       active: 0,
@@ -2479,7 +2482,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
 
-  it('claims other roots during slow preset preparation and leaves the Host writer free during the native ACK', async (test) => {
+  it('claims other roots during slow preset preparation and leaves the Host, login and physical VM rows free during the native ACK', async (test) => {
     const { db } = isolated;
     const f = await setup({ productionFence: true });
     await openModelGate(test);
@@ -2515,15 +2518,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     };
     f.send.mockImplementation(async (task, _active, prepared) => {
       if (!prepared?.withInboxAuthority) throw Error('fixture_missing_fence');
-      return prepared.withInboxAuthority(async (active, tx) => {
+      await prepared.withInboxAuthority(async (active, tx) => {
         await assertEmployeeInboxClaim(tx, f.initial, task, active);
-        if (task.id === first.id) {
-          awaitingAck.resolve();
-          await releaseAck.promise;
-        }
-        active.throwIfAborted();
-        return acceptance(task);
       }, 'exact-job');
+      if (task.id === first.id) {
+        awaitingAck.resolve();
+        await releaseAck.promise;
+      }
+      return acceptance(task);
     });
     const runtime = createAccountTaskRuntime({
       host: f.initial,
@@ -2578,19 +2580,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           where person_id=${f.initial.personId} for update`;
         expect(rows).toHaveLength(1);
       });
-      // The original login and exact physical VM still order revocation.
-      await expect(
-        db.begin(async (tx) => {
-          await tx`select 1 from allrice_sessions
-          where id=${f.context.sessionId} for update nowait`;
-        }),
-      ).rejects.toMatchObject({ code: '55P03' });
-      await expect(
-        db.begin(async (tx) => {
-          await tx`select 1 from person_virtual_machines
-          where person_id=${f.initial.personId} for update nowait`;
-        }),
-      ).rejects.toMatchObject({ code: '55P03' });
+      // The exact dispatch owns the queue slot, leaving revocation and Gateway
+      // completion free to acquire their rows while the inbox ACK is pending.
+      await db.begin(async (tx) => {
+        expect(
+          await tx`select 1 from person_virtual_machines where person_id=${f.initial.personId} for update nowait`,
+        ).toHaveLength(1);
+        expect(
+          await tx`select 1 from allrice_sessions where id=${f.context.sessionId} for update nowait`,
+        ).toHaveLength(1);
+      });
       releaseAck.resolve();
       await state(first.id, 'running');
       expect(await f.state(next.id)).toBe('queued');
@@ -2916,14 +2915,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
   }, 30_000);
 
-  it('keeps an untouched prompt queued when PostgreSQL refuses the isolated dispatch connection', async () => {
+  it('keeps an untouched prompt queued when PostgreSQL refuses the short inbox admission transaction', async () => {
+    const { db } = isolated;
     const f = await setup({ productionFence: true });
     const ticket = await f.prompt(f.a);
     const worker = f.worker(f.initial, undefined, undefined, true);
     const offer = vi.fn(async (task: DEntryTaskClaim) => acceptance(task));
+    let refuseOnce = true;
     f.send.mockImplementation(async (task, _active, authority) => {
       if (!authority?.withInboxAuthority)
         throw Error('Expected an exact native inbox fence');
+      const begin = !refuseOnce
+        ? undefined
+        : vi.spyOn(db, 'begin').mockRejectedValueOnce(
+            Object.assign(Error('fixture connection refused'), {
+              code: '53300',
+            }),
+          );
+      refuseOnce = false;
       try {
         return await authority.withInboxAuthority(() => offer(task));
       } catch (error) {
@@ -2935,23 +2944,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           receiptId: randomUUID(),
           retryable: true,
         };
+      } finally {
+        begin?.mockRestore();
       }
     });
-    const dedicated = vi
-      .spyOn(database, 'createDedicatedDatabase')
-      .mockImplementationOnce(() => {
-        throw Object.assign(new Error('fixture connection refused'), {
-          name: 'PostgresError',
-          code: '53300',
-        });
-      });
-    try {
-      await expect(worker.dispatchOne(signal)).resolves.toBe(true);
-      expect(await f.state(ticket.id)).toBe('queued');
-      expect(offer).not.toHaveBeenCalled();
-    } finally {
-      dedicated.mockRestore();
-    }
+    await expect(worker.dispatchOne(signal)).resolves.toBe(true);
+    expect(await f.state(ticket.id)).toBe('queued');
+    expect(offer).not.toHaveBeenCalled();
     await vi.waitFor(
       async () => expect(await worker.dispatchOne(signal)).toBe(true),
       { timeout: 5_000 },

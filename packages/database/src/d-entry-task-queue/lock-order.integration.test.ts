@@ -1,7 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import type { Sql, TransactionSql } from 'postgres';
 import {
   dEntryEmployeeAgentPresetId,
+  D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   type RequestContext,
 } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -489,6 +491,111 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
       startRunningIssuer,
     };
   }
+
+  it('upgrades the old default and admits delegations while 13 primary Runs overlap', async () => {
+    const a = await setupAccount();
+    const other = await setupAccount();
+    await a.queue.configureAccount(a.host.personId, 4);
+    await other.queue.configureAccount(other.host.personId, 7);
+    const migration = await readFile(
+      new URL(
+        '../../migrations/0286_d_entry_task_quota_default.sql',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    await a.db.unsafe(migration).simple();
+    expect((await a.readQuota()).activeLimit).toBe(
+      D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+    );
+    expect((await other.readQuota()).activeLimit).toBe(7);
+    await a.queue.configureAccount(a.host.personId, 13);
+
+    // Keep every committed native acceptance alive while the other tickets
+    // are issued and reserved. All 13 are running at the same DB snapshot.
+    const leads = [];
+    for (let i = 0; i < 13; i++) {
+      const root = await a.createThread();
+      leads.push({ root, issuer: await a.startRunningIssuer(root) });
+    }
+    async function enqueue(root: Awaited<ReturnType<typeof a.createThread>>) {
+      const requestId = randomUUID();
+      const submitted = {
+        requestId,
+        input: a.promptInput(root.nativeSessionId, requestId, '下一条主任务'),
+      };
+      const enqueue = () =>
+        a.queue.enqueuePrompt(
+          a.context,
+          root,
+          submitted,
+          AbortSignal.timeout(5_000),
+        );
+      const ticket = await enqueue();
+      expect((await enqueue()).id).toBe(ticket.id);
+      return ticket;
+    }
+    const blockedOnSession = await enqueue(leads[0]!.root);
+    const blockedOnQuota = await enqueue(await a.createThread());
+    expect(await a.queue.reserve(a.host)).toBeNull();
+
+    const delegates = [];
+    for (const [index, { root, issuer }] of leads.slice(0, 3).entries()) {
+      const recipient = await a.createThread('colleague');
+      const instructions = `核对第 ${index + 1} 项结果`;
+      const { requestId } = dEntryDelegationDeliveryIds(
+        issuer.id,
+        recipient.employeeInstanceId,
+        instructions,
+      );
+      delegates.push(
+        await a.queue.enqueueDelegation(
+          a.host,
+          recipient,
+          {
+            requestId,
+            input: {
+              ...a.promptInput(
+                recipient.nativeSessionId,
+                requestId,
+                instructions,
+              ),
+              delegation: {
+                runId: issuer.id,
+                nativeSessionId: root.nativeSessionId,
+                callId: randomUUID(),
+              },
+            },
+          },
+          AbortSignal.timeout(5_000),
+        ),
+      );
+    }
+    for (const delegate of delegates) {
+      const reserved = await a.queue.reserve(a.host);
+      expect(reserved?.id).toBe(delegate.id);
+      const armed = (await a.queue.arm(a.host, reserved!, 'dispatch'))!;
+      const messageId = randomUUID();
+      expect(
+        await a.queue.accepted(a.host, armed, {
+          receiptId: messageId,
+          messageId,
+          cursor: 1,
+        }),
+      ).toBe(true);
+    }
+    const running = await a.db<{ source: string; count: number }[]>`
+      select source,count(*)::int as count from allrice_d_entry_task_queue
+      where person_id=${a.host.personId} and state='running' group by source order by source`;
+    expect(running).toEqual([
+      { source: 'delegation', count: 3 },
+      { source: 'prompt', count: 13 },
+    ]);
+    expect(
+      await a.db`select id from allrice_d_entry_task_queue where id in ${a.db([blockedOnSession.id, blockedOnQuota.id])} and state='queued'`,
+    ).toHaveLength(2);
+    expect(await other.queue.reserve(other.host)).toBeNull();
+  }, 30_000);
 
   it('linearizes enqueueDelegation x editQueued without 40P01 in both lock arrival orders', async () => {
     const a = await setupAccount();

@@ -19,7 +19,6 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
-  EmployeeInstanceError,
   DEntryA2WriteFrozenError,
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
@@ -31,18 +30,18 @@ import {
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
   readCurrentWorkspaceWriteContext,
-  readDEntryDelegationEmployee,
+  readDEntryActiveDelegationSessions,
   readDEntryDelegationRoots,
   readDEntryEmployeeSessionOrigin,
   readPersonAutomationRoster,
   requireDEntryNativeIdentity,
   requireDEntryDelegationIssuer,
+  withDatabaseShortRead,
   type DEntryTeamReturn,
   type DEntryDelegationReadRoot,
   type withDEntryBusinessAuthority,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import { PostgresPersonVmStore } from '@allrice/person-vm';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { z } from 'zod';
 import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
@@ -334,24 +333,25 @@ export type AccountDelegationBatchItem = {
   forTeamReturn?: true;
 };
 
-const batchDelegationResultsSchema = z.strictObject({
-  results: z.array(
-    z.discriminatedUnion('ok', [
-      z.strictObject({
-        ok: z.literal(true),
-        result: z.string().max(2048).nullable(),
-      }),
-      z.strictObject({
-        ok: z.literal(false),
-        error: z.enum([
-          'D_ENTRY_DELEGATION_DENIED',
-          'session/not-found',
-          'unavailable',
-        ]),
-      }),
-    ]),
-  ),
-});
+const batchDelegationResultsSchema = (maxLength: number) =>
+  z.strictObject({
+    results: z.array(
+      z.discriminatedUnion('ok', [
+        z.strictObject({
+          ok: z.literal(true),
+          result: z.string().max(maxLength).nullable(),
+        }),
+        z.strictObject({
+          ok: z.literal(false),
+          error: z.enum([
+            'D_ENTRY_DELEGATION_DENIED',
+            'session/not-found',
+            'unavailable',
+          ]),
+        }),
+      ]),
+    ),
+  });
 
 export async function readAccountDelegationStatuses(
   host: DEntryAccountHostKey,
@@ -509,7 +509,7 @@ export async function readAccountDelegationStatuses(
             fallback.push(...chunk);
             continue;
           }
-          const parsed = batchDelegationResultsSchema.parse(raw);
+          const parsed = batchDelegationResultsSchema(2048).parse(raw);
           if (parsed.results.length !== chunk.length)
             throw Error('D_ENTRY_DELEGATION_BATCH_MISMATCH');
           for (const [index, entry] of parsed.results.entries()) {
@@ -614,79 +614,124 @@ export async function resolveAccountTeamReturn(
   host: DEntryAccountHostKey,
   delivery: DEntryTeamReturn,
   signal: AbortSignal,
-  readStatus: (
-    context: RequestContext,
-    id: string,
-  ) => Promise<DEntryDelegationStatus>,
+  readResults: NonNullable<
+    Parameters<typeof readAccountDelegationStatuses>[4]['readResults']
+  >,
   readPreference: (signal: AbortSignal) => Promise<unknown>,
+  assertHost?: (
+    signal: AbortSignal,
+    tx: EmployeeInboxTransaction,
+  ) => Promise<void>,
 ) {
   signal.throwIfAborted();
   const authorization = DEntryTeamReturnAuthorizationSchema.parse(
     delivery.authorization,
   );
   const context = dEntryTeamReturnContext(host, delivery);
-  const grantEpoch = await getDatabase().begin('read only', async (tx) => {
-    await tx`set local statement_timeout = '1500ms'`;
-    if (!(await readContentPrincipal(context, tx))?.writable) return null;
-    return readTeamTaskPluginGrant(tx, {
-      ...host,
-      workspaceId: delivery.workspaceId,
-      employeeInstanceId: delivery.employeeInstanceId,
-    });
-  });
+  const members = delivery.members.filter(
+    ({ authorization: proof }) =>
+      proof?.grantEpoch === authorization.grantEpoch &&
+      proof.preferenceRevision === authorization.preferenceRevision,
+  );
+  const ids = [
+    delivery.nativeSessionId,
+    ...members.map(({ nativeSessionId }) => nativeSessionId),
+  ];
+  const snapshot = await withDatabaseShortRead(
+    signal,
+    async (tx, active) => {
+      await assertHost?.(active, tx);
+      if (!(await readContentPrincipal(context, tx))?.writable) return null;
+      const grantEpoch = await readTeamTaskPluginGrant(tx, {
+        ...host,
+        ...delivery,
+      });
+      if (grantEpoch !== authorization.grantEpoch) return null;
+      const { allowedIds, frozenIds } =
+        await readDEntryActiveDelegationSessions(tx, host, ids, active);
+      if (frozenIds.length) throw new DEntryA2WriteFrozenError();
+      if (!allowedIds.includes(delivery.nativeSessionId)) return null;
+      const roots = await readDEntryDelegationRoots(
+        tx,
+        host,
+        allowedIds,
+        'status',
+      );
+      return { grantEpoch, roots };
+    },
+    getDatabase(),
+    { repeatableRead: true },
+  );
   const confirmPreference = async (checking: AbortSignal) =>
     teamReturnPreferenceMatches(
       await readPreference(checking),
       authorization.preferenceRevision,
     );
-  if (
-    grantEpoch !== authorization.grantEpoch ||
-    !(await confirmPreference(signal))
-  )
-    return null;
-  const observations = await Promise.allSettled(
-    delivery.members.map(async (member) => {
-      try {
-        if (
-          member.authorization?.grantEpoch !== authorization.grantEpoch ||
-          member.authorization.preferenceRevision !==
-            authorization.preferenceRevision
-        )
-          return { status: 'unavailable', result: null };
-        const status = await readStatus(context, member.id);
-        const { employeeName } = await readDEntryDelegationEmployee(
-          { ...context, workspaceId: status.workspaceId },
-          status.employeeInstanceId,
-        );
-        return {
-          memberId: member.id,
-          employee: employeeName,
-          status: status.state,
-          result: status.result ?? null,
-          task: member.description,
-          threadId: status.threadId,
-        };
-      } catch (error) {
-        if (error instanceof DEntryA2WriteFrozenError) throw error;
-        if (
-          (error instanceof DataAccessError &&
-            (error.code === 'authorization_denied' ||
-              error.code === 'not_found')) ||
-          (error instanceof EmployeeInstanceError &&
-            error.code === 'instance_archived')
-        )
-          return { status: 'unavailable', result: null };
-        throw error;
-      }
+  if (!snapshot || !(await confirmPreference(signal))) return null;
+  const authorized = new Map(
+    members.flatMap((member) => {
+      const root = snapshot.roots.get(member.nativeSessionId);
+      return root &&
+        root.workspaceId === member.workspaceId &&
+        root.employeeInstanceId === member.employeeInstanceId &&
+        root.threadId === member.threadId
+        ? [[member.id, { member, root }] as const]
+        : [];
     }),
   );
-  const results = observations.map((entry) => {
-    if (entry.status === 'rejected') throw entry.reason;
-    return entry.value;
+  const succeeded = [...authorized.values()].flatMap(({ member }) =>
+    member.state === 'succeeded' && member.messageId && member.requestId
+      ? [
+          {
+            memberId: member.id,
+            id: member.nativeSessionId,
+            messageId: member.messageId,
+            requestId: member.requestId,
+            forTeamReturn: true as const,
+          },
+        ]
+      : [],
+  );
+  const resultsByMember = new Map<string, string | null>();
+  for (
+    let offset = 0;
+    offset < succeeded.length;
+    offset += accountDelegationBatchLimit
+  ) {
+    signal.throwIfAborted();
+    const chunk = succeeded.slice(offset, offset + accountDelegationBatchLimit);
+    const value = await readResults(
+      { items: chunk.map(({ memberId: _, ...item }) => item) },
+      signal,
+    );
+    const { results } = batchDelegationResultsSchema(
+      DEntryDelegationReturnTextLimit,
+    ).parse(value);
+    if (results.length !== chunk.length)
+      throw Error('D_ENTRY_DELEGATION_BATCH_MISMATCH');
+    for (const [index, result] of results.entries()) {
+      const { memberId } = chunk[index]!;
+      if (result.ok) resultsByMember.set(memberId, result.result);
+      else if (result.error === 'unavailable')
+        throw Error('D_ENTRY_DELEGATION_RESULT_UNAVAILABLE');
+      else authorized.delete(memberId);
+    }
+  }
+  const results = delivery.members.map(({ id }) => {
+    const value = authorized.get(id);
+    if (!value) return { status: 'unavailable', result: null };
+    return {
+      memberId: id,
+      employee: value.root.employeeName,
+      status: value.member.state,
+      result: resultsByMember.get(id) ?? null,
+      task: value.member.description,
+      threadId: value.root.threadId,
+    };
   });
   signal.throwIfAborted();
   return {
-    grantEpoch,
+    grantEpoch: snapshot.grantEpoch,
     confirmPreference,
     disclosedMemberIds: results.flatMap(({ memberId }) =>
       memberId ? [memberId] : [],
@@ -945,30 +990,6 @@ export function createAccountHostDelegate(
       },
     );
   };
-}
-
-export function delegationStatus(
-  { call, assertExact }: Pick<AccountHostNative, 'call' | 'assertExact'>,
-  entry: Entry,
-  owner: NativeWebOwner,
-  context: RequestContext,
-  id: string,
-  signal: AbortSignal,
-  forTeamReturn = false,
-) {
-  const read = () =>
-    readAccountDelegationStatus(entry.host, context, id, signal, {
-      forTeamReturn,
-      assertCurrent: (active) => assertExact(entry, active, true),
-      readResult: (request, active) =>
-        call(entry, 'read-delegation-result', request, active, owner),
-      ...(!forTeamReturn && { cache: (entry.delegationResults ??= new Map()) }),
-    });
-  // A return can inspect the whole team concurrently. Keep its original
-  // dedicated reads so one delivery cannot exhaust the short-read queue.
-  return forTeamReturn
-    ? PostgresPersonVmStore.withDedicatedReads(read)
-    : read();
 }
 
 export type AccountHostDelegate = ReturnType<typeof createAccountHostDelegate>;

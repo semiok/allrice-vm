@@ -1632,7 +1632,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     });
 
-    it('ends a reverse grant while its root lookup still awaits the pool', async () => {
+    it('ends a reverse grant while its root lookup still awaits a short-read slot', async () => {
       const f = await setup();
       const readDb = database.createDedicatedDatabase(f.db, {
         max: 1,
@@ -1641,10 +1641,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       const held = deferred<void>();
       const release = deferred<void>();
-      const occupation = readDb.begin(async () => {
-        held.resolve();
-        await release.promise;
-      });
+      const occupation = database.withDatabaseShortRead(
+        AbortSignal.timeout(5_000),
+        async () => {
+          held.resolve();
+          await release.promise;
+        },
+        readDb,
+      );
       await held.promise;
       useDatabase.mockReturnValue(readDb);
       const active = AbortSignal.timeout(80);

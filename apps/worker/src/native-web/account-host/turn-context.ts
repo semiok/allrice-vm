@@ -91,7 +91,8 @@ export async function pushAccountTurnPreparation(input: {
     () => {},
   );
   try {
-    return await withDEntryAccountReadPublication(
+    const preparedVocational = carrier ? undefined : await catalogRead;
+    const prepared = await withDEntryAccountReadPublication(
       getDatabase(),
       signal,
       async (tx, publication) => {
@@ -168,7 +169,7 @@ export async function pushAccountTurnPreparation(input: {
           ? await readAccountModelForRoot(binding, adapter, tx, true)
           : null;
         if (selectable && !route) throw denied();
-        const readVocational = carrier ? catalog : await catalogRead;
+        const readVocational = preparedVocational ?? catalog;
         const vocational = brandMediaGrant?.aiRoot
           ? []
           : readVocational === projectionUnavailable
@@ -214,15 +215,18 @@ export async function pushAccountTurnPreparation(input: {
               },
             }
           : { locator, preparation: { ...preparation, modelRoute: null } };
-        await (staging = input.stage(candidate, active, () => {
-          if (performance.now() >= loginDeadline) throw denied();
-          publication.publish(() => {
-            sent = true;
-          });
-        }));
-        return candidate;
+        return { candidate, loginDeadline };
       },
     );
+    if (!prepared) return;
+    // The staged route is only a candidate. Inbox admission checks the
+    // same picker revision and connection, and the provider write pins it again.
+    await (staging = input.stage(prepared.candidate, signal, () => {
+      signal.throwIfAborted();
+      if (performance.now() >= prepared.loginDeadline) throw denied();
+      sent = true;
+    }));
+    return prepared.candidate;
   } catch (error) {
     // A missing acknowledgement after handoff cannot authorize a pull retry.
     await staging?.catch(() => {});
@@ -390,11 +394,13 @@ export function readAccountTurnContext(
       if (sessionBinding === accountTurnBindingBlocked)
         return accountTurnBindingPending;
 
-      const verifyBeforeModelRetry = (signal: AbortSignal) =>
-        readBindingDecision(signal, async (tx, active) => {
-          await verifyCurrentHost(active, tx);
-          await readBinding(tx, active);
-        });
+      const verifyBeforeModelRetry = async (
+        active: AbortSignal,
+        tx: Transaction,
+      ) => {
+        await verifyCurrentHost(active, tx);
+        await readBinding(tx, active);
+      };
       const model = body.args.model
         ? readAccountModelChoiceForGuest(
             binding,

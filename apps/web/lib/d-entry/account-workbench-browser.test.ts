@@ -645,6 +645,50 @@ describe('account workbench browser focus', () => {
     unsubscribe.forEach((off) => off());
   });
 
+  it('checks a 202 prompt receipt by the original requestId without posting the input again', async () => {
+    const { first, transport } = fixture();
+    const taskId = crypto.randomUUID();
+    const requestId = crypto.randomUUID();
+    const request = {
+      sessionId: first.nativeSessionId,
+      requestId,
+      content: [{ type: 'text', text: '原始请求' }],
+    };
+    const send = vi.fn(async (_path: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (!body.promptTaskId)
+        return Response.json({ taskId, requestId }, { status: 202 });
+      expect(body.promptTaskId).toBe(taskId);
+      expect(JSON.parse(body.envelope).payload.args).toEqual({
+        request: { requestId, sessionId: request.sessionId },
+      });
+      return Response.json({
+        type: 'server-response',
+        rpcId: 'prompt-rpc',
+        result: { ok: true, value: { accepted: true } },
+      });
+    });
+    vi.stubGlobal('fetch', send);
+    const response = await transport.fetch('api/session/prompt', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: 'client-request',
+        method: 'session/prompt',
+        rpcId: 'prompt-rpc',
+        payload: { args: { request } },
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      result: { value: { accepted: true } },
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(
+      JSON.parse(JSON.parse(String(send.mock.calls[0]![1].body)).envelope)
+        .payload.args.request,
+    ).toEqual(request);
+  });
+
   it('rejects prompts during opening and detached prompts after commit', async () => {
     const { first, next, transport, requests, start, pending, commit } =
       fixture();

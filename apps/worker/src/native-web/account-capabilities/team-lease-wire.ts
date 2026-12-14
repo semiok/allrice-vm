@@ -5,6 +5,8 @@ import type { AccountHistoryClaims } from './team-history.js';
 export const accountToolLeaseContent = 'application/x-ndjson';
 export const accountToolLeaseClock = 'x-allrice-tool-lease-clock';
 export const accountToolLeaseMs = 3_000;
+export const accountToolLeaseInitialMs = 5_000;
+export const accountToolGrantReadTimeoutMs = 2_250;
 export const accountToolLeaseRefreshMs = 1_500;
 export const accountToolLeaseFrameLimit = 64 * 1024;
 export const accountTeamReturnNoticeLimit = 64;

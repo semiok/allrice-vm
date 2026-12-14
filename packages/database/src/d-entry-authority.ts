@@ -421,7 +421,7 @@ export async function subscribeDEntryScopedChanges(
   >,
   loginId: string | undefined,
   signal: AbortSignal,
-  changed: () => void,
+  changed: (change: DEntryAuthorityChange) => void,
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
   includeOfficialSkillChanges = false,
@@ -448,25 +448,25 @@ export async function subscribeDEntryScopedChanges(
             (!skillSetup || !row.scoped_vm) &&
             change.personId === identity.personId
           )
-            changed();
+            changed(change);
           return;
         }
         if (change.schema !== row.schema) return;
         if (change.table === 'allrice_d_entry_a2_revocation_freezes') {
           if (matchesDEntryA2AuthorityHint(change, identity, accountTeam))
-            changed();
+            changed(change);
           return;
         }
         if (change.table === 'allrice_sessions') {
-          if (change.id === loginId) changed();
+          if (change.id === loginId) changed(change);
           return;
         }
         if (change.table === 'allrice_users') {
-          if (change.id === identity.personId) changed();
+          if (change.id === identity.personId) changed(change);
           return;
         }
         if (change.table === 'allrice_organizations') {
-          if (change.id === identity.organizationId) changed();
+          if (change.id === identity.organizationId) changed(change);
           return;
         }
         if (
@@ -476,7 +476,7 @@ export async function subscribeDEntryScopedChanges(
           return;
         if (change.personId && change.personId !== identity.personId) return;
         if (change.table === dEntryTeamTaskPluginChange) {
-          if (accountTeam) changed();
+          if (accountTeam) changed(change);
           return;
         }
         // A delegated read can depend on the lead as well as the selected
@@ -504,7 +504,7 @@ export async function subscribeDEntryScopedChanges(
           )
             return;
         }
-        changed();
+        changed(change);
       },
       lost,
     },

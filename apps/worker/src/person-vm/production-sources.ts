@@ -123,6 +123,7 @@ export function createProductionAccountModelDispatch(
         target,
         {
           connectionId: accountModels.connectionId,
+          pickerRevision: call.accountModelSelection?.pickerRevision,
           model: call.model,
           reasoningEffort:
             call.accountModelSelection?.reasoningEffort ??

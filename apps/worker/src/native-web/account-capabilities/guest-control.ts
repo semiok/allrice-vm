@@ -22,7 +22,12 @@ import {
   DEntryDelegationToolName,
 } from '../account-delegation-wire.js';
 import { nativeDelegationIssuer } from './native-proof.js';
-import { accountModelReadTimeoutMs } from './model-wire.js';
+import {
+  AccountModelSelectionError,
+  accountModelReadTimeoutMs,
+  accountModelResponseError,
+} from './model-wire.js';
+import { accountToolGrantReadTimeoutMs } from './team-lease-wire.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
 import {
   accountTurnContextReceipts,
@@ -107,7 +112,7 @@ export function createAccountGuestTurnReader(
     // The model budget starts before sending and includes the one allowed
     // connect retry, headers and receipt decoding.
     const deadline = args.model ? new AbortController() : undefined;
-    const timeout = Error('D_ENTRY_ACCOUNT_MODEL_UNAVAILABLE');
+    const timeout = new AccountModelSelectionError('timeout');
     const expiresAt = deadline
       ? performance.now() + accountModelReadTimeoutMs
       : Number.POSITIVE_INFINITY;
@@ -181,6 +186,7 @@ export function createAccountGuestTurnReader(
             )
               return accountTurnProtocolUnconfirmed;
           }
+          if (model) throw accountModelResponseError(response);
           throwAccountTurnReadFailure(response);
         },
       );
@@ -197,7 +203,10 @@ export function createAccountGuestTurnReader(
         { id, model, ...(picker && { picker }) },
         caller,
         async (response) => {
-          if (!response.ok) throwAccountTurnReadFailure(response);
+          if (!response.ok) {
+            if (model) throw accountModelResponseError(response);
+            throwAccountTurnReadFailure(response);
+          }
           const value = receipts.dispatchReply.parse(await response.json());
           return 'status' in value ? undefined : value;
         },
@@ -248,7 +257,7 @@ async function readAccountGuestToolGrant(
   command: 'read-ant-collab-grant' | 'read-subagent-grant',
   args: { id: string; forExecution?: true },
   caller: AbortSignal,
-  firstTimeoutMs = 1_000,
+  firstTimeoutMs = accountToolGrantReadTimeoutMs,
 ) {
   const read = async (deadline: AbortSignal) => {
     const signal = AbortSignal.any([caller, deadline]);
@@ -296,7 +305,7 @@ async function readAccountGuestToolGrant(
       // A live Team recheck can contend with native child startup and
       // settlement. Let the Worker complete its bounded 1.5 s shared read.
       recoveryStarted = performance.now();
-      deadline = AbortSignal.timeout(liveTeam ? 2_000 : 1_000);
+      deadline = AbortSignal.timeout(firstTimeoutMs);
     }
     // Concurrent streams can lose several replies in the same short burst.
     // Space recovery attempts from the start of the window so an already

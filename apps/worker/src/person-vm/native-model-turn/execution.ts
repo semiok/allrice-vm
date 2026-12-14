@@ -2349,6 +2349,9 @@ export function createProductionNativeModelExecution(
                     preference && {
                       accountModelSelection: {
                         connectionId: preference.connectionId,
+                        ...(!maintenance && {
+                          pickerRevision: preference.pickerRevision,
+                        }),
                         reasoningEffort: preference.selected.reasoningEffort,
                       },
                     }),

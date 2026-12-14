@@ -122,7 +122,14 @@ export function routeDEntryAccountWorkbenchRpc(
 ): DEntryAccountDocument['rpc'] {
   return (context, request, signal) =>
     request.endpoint === 'session/prompt'
-      ? carrier.task.prompt(context, request.envelope, signal)
+      ? request.promptTaskId
+        ? carrier.task.prompt(
+            context,
+            request.envelope,
+            signal,
+            request.promptTaskId,
+          )
+        : carrier.task.prompt(context, request.envelope, signal)
       : carrier.rpc(context, request, signal);
 }
 
