@@ -439,6 +439,7 @@ export async function subscribeDEntryScopedChanges(
   accountTeam = false,
   setup?: AbortSignal,
   semanticVm = setup !== undefined,
+  browser?: { browserId: string; grantId: string; targetId: string },
 ) {
   const row = semanticVm
     ? await withQueuedDatabaseRead(setup ?? signal, () =>
@@ -464,6 +465,20 @@ export async function subscribeDEntryScopedChanges(
           return;
         }
         if (change.schema !== row.schema) return;
+        if (
+          change.table === 'allrice_browser_workspaces' ||
+          change.table === 'allrice_browser_control_grants' ||
+          change.table === 'allrice_execution_targets'
+        ) {
+          const selected =
+            change.table === 'allrice_browser_workspaces'
+              ? browser?.browserId
+              : change.table === 'allrice_browser_control_grants'
+                ? browser?.grantId
+                : browser?.targetId;
+          if (selected && change.id === selected) changed(change);
+          return;
+        }
         if (change.table === 'allrice_d_entry_a2_revocation_freezes') {
           if (matchesDEntryA2AuthorityHint(change, identity, accountTeam))
             changed(change);

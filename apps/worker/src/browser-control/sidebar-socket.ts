@@ -1,0 +1,259 @@
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocket, WebSocketServer } from 'ws';
+import {
+  parseSidebarBrowserTarget,
+  sidebarBrowserEnabled,
+  sidebarBrowserFrameBytes,
+  sidebarBrowserMessage,
+  sidebarBrowserPayloadBytes,
+  sidebarBrowserWorkerPath,
+} from '@allrice/contracts';
+import {
+  authenticateSession,
+  readDEntrySidebarBrowser,
+  requireDEntryNativeIdentity,
+  subscribeDEntryScopedChanges,
+} from '@allrice/database';
+import type { BrowserScreencastFrame } from '@allrice/browser-control';
+import { dEntryBearer } from '../d-entry/http.js';
+import { currentSidebarBrowserOwner } from './d-entry-workspace.js';
+
+const intervalMs = 1000 / 18;
+
+/** Each peer has one pending JPEG. Slow readers drop frames at the source. */
+export function sidebarFrameSender(
+  peer: Pick<WebSocket, 'readyState' | 'bufferedAmount' | 'send'>,
+  fence: number,
+  current: () => boolean,
+) {
+  let pending: Buffer | undefined;
+  let timer: NodeJS.Timeout | undefined;
+  let next = 0;
+  let stopped = false;
+  const flush = () => {
+    timer = undefined;
+    if (stopped || !current() || peer.readyState !== WebSocket.OPEN) {
+      pending = undefined;
+      return;
+    }
+    if (!pending) return;
+    next = performance.now() + intervalMs;
+    if (peer.bufferedAmount !== 0) {
+      timer = setTimeout(flush, Math.ceil(intervalMs)).unref();
+      return;
+    }
+    const packet = Buffer.allocUnsafe(4 + pending.length);
+    packet.writeUInt32BE(fence);
+    pending.copy(packet, 4);
+    pending = undefined;
+    peer.send(packet, { binary: true, compress: false });
+  };
+  return {
+    offer(frame: BrowserScreencastFrame) {
+      if (
+        stopped ||
+        !current() ||
+        frame.data.length > sidebarBrowserFrameBytes ||
+        frame.data[0] !== 0xff ||
+        frame.data[1] !== 0xd8
+      )
+        return;
+      pending = frame.data;
+      if (!timer)
+        timer = setTimeout(
+          flush,
+          Math.max(0, Math.ceil(next - performance.now())),
+        ).unref();
+    },
+    close() {
+      stopped = true;
+      clearTimeout(timer);
+      pending = undefined;
+    },
+  };
+}
+
+export function createSidebarBrowserWorkerSocket() {
+  const sockets = new Set<() => void>();
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    maxPayload: sidebarBrowserPayloadBytes,
+  });
+  let closing = false;
+  return {
+    matches: (req: IncomingMessage) =>
+      req.url?.split('?')[0] === sidebarBrowserWorkerPath,
+    async upgrade(req: IncomingMessage, socket: Duplex, head: Buffer) {
+      const controller = new AbortController();
+      const signal = controller.signal;
+      let peer: WebSocket | undefined;
+      let stopFrames: (() => void) | undefined;
+      let detach: (() => void) | undefined;
+      let unwatch: (() => void) | undefined;
+      const close = () => {
+        if (signal.aborted) return;
+        controller.abort();
+        stopFrames?.();
+        detach?.();
+        unwatch?.();
+        sockets.delete(close);
+        if (peer) peer.terminate();
+        else socket.destroy();
+      };
+      socket.once('error', close);
+      socket.once('close', close);
+      sockets.add(close);
+      const deadline = setTimeout(close, 8000).unref();
+      try {
+        if (
+          closing ||
+          !sidebarBrowserEnabled() ||
+          req.method !== 'GET' ||
+          req.headers.upgrade?.toLowerCase() !== 'websocket' ||
+          (req.url?.length ?? 0) > 1200
+        )
+          throw Error();
+        const target = parseSidebarBrowserTarget(
+          new URL(req.url!, 'http://127.0.0.1').searchParams,
+        );
+        const context = await authenticateSession(dEntryBearer(req), {
+          organizationId: target.organizationId,
+          workspaceId: target.workspaceId,
+        });
+        if (!context) throw Error();
+        const identity = await requireDEntryNativeIdentity(context, {
+          workspaceId: target.workspaceId,
+          threadId: target.threadId,
+          employeeInstanceId: target.employeeInstanceId,
+        });
+        const authorized = await readDEntrySidebarBrowser(
+          identity,
+          context.sessionId,
+          target,
+        );
+        if (!authorized) throw Error();
+        const owner = currentSidebarBrowserOwner(
+          identity,
+          context.sessionId,
+          target.id,
+        );
+        await owner.check();
+        const watched = await subscribeDEntryScopedChanges(
+          identity,
+          context.sessionId,
+          signal,
+          close,
+          close,
+          identity.threadId,
+          true,
+          false,
+          signal,
+          undefined,
+          authorized.watch,
+        );
+        unwatch = watched.close;
+        await watched.throughCommit(signal);
+        if (!owner.canView(target.fence)) throw Error();
+        signal.throwIfAborted();
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          peer = ws;
+        });
+        if (!peer) throw Error();
+        const ws: WebSocket = peer;
+        const frames = sidebarFrameSender(
+          ws,
+          target.fence,
+          () => !signal.aborted && owner.canView(target.fence),
+        );
+        stopFrames = frames.close;
+        const send = (value: unknown) => {
+          if (
+            !signal.aborted &&
+            ws.readyState === WebSocket.OPEN &&
+            ws.bufferedAmount < 2 * sidebarBrowserFrameBytes
+          )
+            ws.send(JSON.stringify(value), { compress: false });
+        };
+        let ready = false;
+        let busy = false;
+        let seq = 0;
+        let address: string | null = null;
+        ws.on('error', close);
+        ws.on('close', close);
+        ws.on('message', (data, binary) => {
+          if (binary || busy || signal.aborted) {
+            close();
+            return;
+          }
+          busy = true;
+          void (async () => {
+            const message = sidebarBrowserMessage.parse(
+              JSON.parse(data.toString()),
+            );
+            signal.throwIfAborted();
+            if (message.kind === 'ready' && !ready) {
+              ready = true;
+              const detachViewer = await owner.attach(target.fence, {
+                frame: (frame) => {
+                  frames.offer(frame);
+                  const view = owner.view();
+                  if (view.address !== address) {
+                    address = view.address;
+                    send({ kind: 'state', view });
+                  }
+                },
+                point: (point) => send({ kind: 'point', ...point }),
+                stop: close,
+              });
+              if (signal.aborted) {
+                detachViewer();
+                return;
+              }
+              detach = detachViewer;
+              send({ kind: 'state', view: owner.view() });
+            } else if (!ready || !owner.canView(target.fence)) {
+              close();
+            } else if (message.kind === 'input' && message.seq > seq) {
+              seq = message.seq;
+              try {
+                await owner.input(target.fence, message.input);
+                send({ kind: 'ack', seq });
+              } catch {
+                send({ kind: 'ack', seq, failed: true });
+              }
+            } else if (
+              message.kind === 'control' &&
+              message.control.fence === target.fence
+            ) {
+              try {
+                await owner.control(message.control);
+              } catch (error) {
+                const code =
+                  error instanceof Error &&
+                  error.message === 'BROWSER_LOGIN_REQUIRED'
+                    ? 'LOGIN_REQUIRED'
+                    : 'CONTROL_CHANGED';
+                send({ kind: 'notice', code });
+              }
+            } else close();
+          })()
+            .catch(close)
+            .finally(() => {
+              busy = false;
+            });
+        });
+      } catch {
+        close();
+      } finally {
+        clearTimeout(deadline);
+      }
+    },
+    close() {
+      closing = true;
+      for (const stop of sockets) stop();
+      wss.close();
+    },
+  };
+}

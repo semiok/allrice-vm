@@ -12,6 +12,7 @@ export function createWebRuntimeClose({
     if (closing) return closing;
     const pending = [
       server.dEntryNativeGateway,
+      server.sidebarBrowserGateway,
       server.nativeFollowGateway,
       server.terminalGateway,
       server.previewGateway,
