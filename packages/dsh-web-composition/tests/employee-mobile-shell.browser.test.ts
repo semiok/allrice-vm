@@ -262,6 +262,13 @@ suite('mobile employee shell in the installed native profile', () => {
         const card = page.locator('[data-presented-file]');
         await card.waitFor();
         await settle();
+        const mainFlow = page
+          .locator('[data-chat-flow]:not([data-sidebar-right-panel] *)')
+          .first();
+        const mainPadding = await mainFlow.evaluate(
+          (node) => getComputedStyle(node.parentElement!).paddingInlineStart,
+        );
+        expect(Number.parseFloat(mainPadding)).toBeGreaterThan(0);
         const board = page.getByRole('button', {
           name: '打开科研评审板',
           exact: true,
@@ -391,15 +398,21 @@ suite('mobile employee shell in the installed native profile', () => {
         expect(
           await flow.evaluate((n) => {
             const scrollport = n.closest('[data-conversation-scroll]')!;
+            const content = n.getBoundingClientRect();
+            const bounds = scrollport.getBoundingClientRect();
             return {
               padding: getComputedStyle(n.parentElement!).paddingInlineStart,
-              offset: Math.round(
-                n.getBoundingClientRect().left -
-                  scrollport.getBoundingClientRect().left,
-              ),
+              offset: Math.round(content.left - bounds.left),
+              overflows:
+                content.right > bounds.right ||
+                scrollport.scrollWidth > scrollport.clientWidth,
             };
           }),
-        ).toEqual({ padding: '16px', offset: 16 });
+        ).toEqual({
+          padding: mainPadding,
+          offset: Math.round(Number.parseFloat(mainPadding)),
+          overflows: false,
+        });
         await expect
           .poll(() => scroller.evaluate((n) => n.scrollHeight - n.clientHeight))
           .toBeGreaterThan(0);
