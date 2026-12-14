@@ -28,8 +28,11 @@ it('reuses the exact reverse-request proof at ingress and rechecks it for public
     host,
     secret: 'a'.repeat(64),
     stop: new AbortController(),
-    job: { binding: host, jobId },
-  } as Entry;
+    launch: {} as Entry['launch'],
+    web: {} as Entry['web'],
+    profiles: new Map(),
+    job: { binding: host, jobId, wait: vi.fn(), cancelAndWait: vi.fn() },
+  } satisfies Entry;
   const tx = {} as Parameters<
     Parameters<typeof database.withDatabaseShortRead>[1]
   >[0];
@@ -39,14 +42,25 @@ it('reuses the exact reverse-request proof at ingress and rechecks it for public
   vi.spyOn(database, 'withDatabaseShortRead').mockImplementation(
     (signal, read) => read(tx, signal),
   );
+  const preset = {
+    agentPreset: 'fixture-preset',
+    employeeRevision: 1,
+    employeeVersionId: randomUUID(),
+  };
   const origin = vi.spyOn(sessions, 'currentOrigin').mockResolvedValue({
     binding: {
       ...host,
       nativeSessionId: id,
       parentNativeSessionId: null,
       workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      nativeWorkspaceId: randomUUID(),
+      threadId: randomUUID(),
+      cwd: '/work/fixture',
+      preset,
     },
-  } as NonNullable<Awaited<ReturnType<typeof sessions.currentOrigin>>>);
+    preset: { ...preset, instructions: '' },
+  });
   const assertExact = vi.fn(async () => {});
   const revoked = new database.DataAccessError('authorization_denied');
   const dispatch = vi.fn<Parameters<typeof createAccountHostReverseService>[2]>(

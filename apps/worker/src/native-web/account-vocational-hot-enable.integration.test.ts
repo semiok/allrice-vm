@@ -92,11 +92,11 @@ import {
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
   readCurrentAccountGuestSessionOrigin,
-  readCurrentAccountGuestDelegationSessions,
   resolveAccountTeamReturn,
   runAccountTeamDelegation,
   withAccountTeamDelegationAuthority,
 } from './production-account-control.js';
+import { readCurrentAccountGuestDelegationSessions } from './account-host/sessions.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { readAccountDispatchReceipt } from './account-task-observer.js';

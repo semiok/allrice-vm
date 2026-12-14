@@ -666,7 +666,7 @@ export function createAccountTaskRuntime(input: {
             lifetime,
             (change) => {
               // Ordinary permit churn is not a change in report authority.
-              if (change.table === 'person_virtual_machines') return;
+              if (change?.table === 'person_virtual_machines') return;
               teamAuthorityRevision++;
               wakeTeamReturns();
             },

@@ -331,7 +331,7 @@ export async function watchPersonVmEntryAdmission(
  * ambiguous and is passed through for conservative invalidation. */
 export async function subscribeDEntryAccountRouteChanges(
   signal: AbortSignal,
-  changed: (change: DEntryAuthorityChange) => void,
+  changed: (change?: DEntryAuthorityChange) => void,
   lost: (error: unknown) => void,
   sql = getDatabase(),
   source?: Feed,
@@ -421,7 +421,7 @@ export async function subscribeDEntryScopedChanges(
   >,
   loginId: string | undefined,
   signal: AbortSignal,
-  changed: (change: DEntryAuthorityChange) => void,
+  changed: (change?: DEntryAuthorityChange) => void,
   lost: (error: unknown) => void,
   threadId?: DEntryIdentity['threadId'],
   includeOfficialSkillChanges = false,

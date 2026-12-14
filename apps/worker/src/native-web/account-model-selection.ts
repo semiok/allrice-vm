@@ -173,6 +173,23 @@ export function readAccountModelChoiceForGuest(
 ) {
   if (!accountModelSelectionEnabled(adapter, binding.nativeSessionId))
     return null;
+  return readAccountModelAuthority(signal, async (tx, checking, retrying) => {
+    if (retrying) await verifyRetry(checking, tx);
+    return readAccountModelForRoot(binding, adapter, tx);
+  });
+}
+
+/** The Guest control and the model execution admission share the same
+ * transient-read budget. A lost completion after a decision cannot be retried. */
+export function readAccountModelAuthority<T>(
+  signal: AbortSignal,
+  project: (
+    tx: Parameters<typeof lockDEntryAccountModelSelection>[0],
+    checking: AbortSignal,
+    retrying: boolean,
+  ) => Promise<T>,
+  beforeRetry?: (signal: AbortSignal) => Promise<void>,
+) {
   let attempted = false;
   let selected = false;
   let retries = 1;
@@ -188,22 +205,19 @@ export function readAccountModelChoiceForGuest(
           try {
             return await withLinkedAbortSignal(
               [active],
-              (checking) =>
-                withDatabaseShortRead(checking, async (tx) => {
+              async (checking) => {
+                if (retrying) await beforeRetry?.(checking);
+                return withDatabaseShortRead(checking, async (tx) => {
                   try {
-                    if (retrying) await verifyRetry(checking, tx);
-                    const route = await readAccountModelForRoot(
-                      binding,
-                      adapter,
-                      tx,
-                    );
+                    const route = await project(tx, checking, retrying);
                     selected = true;
                     return route;
                   } catch (error) {
                     rejected = { error };
                     throw error;
                   }
-                }),
+                });
+              },
               { timeoutMs: 2_000 },
             );
           } catch (error) {
