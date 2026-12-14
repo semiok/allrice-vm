@@ -1,4 +1,5 @@
 import { UuidSchema } from './common.ts';
+import { maximumEmployeeFileMentionPdfPage } from './employee-file-mention.ts';
 
 export function encodeReferenceShortId(revisionId: string) {
   const hex = UuidSchema.parse(revisionId).toLowerCase().replaceAll('-', '');
@@ -40,7 +41,15 @@ export function referenceShortLinkId(pathname: string) {
 export function parseReferenceLink(
   link: string,
   trustedOrigins?: ReadonlySet<string>,
-) {
+):
+  | {
+      revisionId: string;
+      sourceId?: string;
+      workspaceId?: string;
+      organizationId?: string;
+      pdfPage?: number;
+    }
+  | undefined {
   if (link.length > 2_048) return;
   let url: URL;
   try {
@@ -60,7 +69,16 @@ export function parseReferenceLink(
   )
     return;
   const short = referenceShortLinkId(url.pathname);
-  if (short && !url.search && !url.hash) return { revisionId: short };
+  const page = /^#page=([1-9]\d{0,4})$/u.exec(url.hash)?.[1];
+  const pdfPage = page === undefined ? undefined : Number(page);
+  if (
+    url.hash.startsWith('#page=') &&
+    (pdfPage === undefined || pdfPage > maximumEmployeeFileMentionPdfPage)
+  )
+    return;
+  const pagination = pdfPage === undefined ? {} : { pdfPage };
+  if (short && !url.search && (!url.hash || pdfPage !== undefined))
+    return { revisionId: short, ...pagination };
   if (url.pathname !== '/chatflow') return;
   const unique = (key: string) => {
     const values = url.searchParams.getAll(key);
@@ -82,5 +100,6 @@ export function parseReferenceLink(
     sourceId: source.data,
     workspaceId: workspace.data,
     organizationId: organization.success ? organization.data : undefined,
+    ...pagination,
   };
 }

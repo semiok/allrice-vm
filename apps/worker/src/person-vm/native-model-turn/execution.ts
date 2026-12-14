@@ -3242,10 +3242,10 @@ export function createProductionNativeModelExecution(
             readAuthorizedCall,
             vocational,
           });
-          return async (call, messages, signal) => {
+          return async (call, messages, signal, assertVisualInput) => {
             const entry = calls.get(call.native.callId);
             const runPrepare = () =>
-              basePrepareReferences(call, messages, signal);
+              basePrepareReferences(call, messages, signal, assertVisualInput);
             const prepared =
               entry?.account?.withPreparedFirstWrite &&
               entry.vocationalFileRequest

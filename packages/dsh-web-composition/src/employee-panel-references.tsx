@@ -12,7 +12,7 @@ import {
   type ReferencePublicationQuerySchema,
   decodeEmployeeFileMention,
   employeeFileMentionPrefix,
-  supportsEmployeeFileMentionText,
+  supportsEmployeeMaterialMention,
   encodeEmployeeFileMention,
   ReferenceSelectionSchema,
 } from '@allrice/contracts';
@@ -640,8 +640,7 @@ export function apply(ctx: Context) {
                     (row) =>
                       row.status === 'active' &&
                       row.processing !== 'uploading' &&
-                      (row.readCapabilities?.archive ||
-                        supportsEmployeeFileMentionText(row)),
+                      supportsEmployeeMaterialMention(row),
                   )
                   .map((row) => ({
                     name: row.fileName,
@@ -763,6 +762,20 @@ export function apply(ctx: Context) {
                 checksum,
                 fileName,
               } = actual;
+              if (result.publication) {
+                return `\n${encodeEmployeeFileMention({
+                  threadId,
+                  label: fileName.slice(0, 160),
+                  pin: {
+                    kind: 'material',
+                    sourceId,
+                    revisionId,
+                    revision,
+                    digest,
+                    checksum,
+                  },
+                })}\n`;
+              }
               return `\n引用资料 ${JSON.stringify({
                 sourceId,
                 revisionId,

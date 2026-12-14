@@ -12,6 +12,7 @@ import {
 import type { ProductionNativeModelExecution } from '../production-sources.js';
 import type { NativeTurnCall, ReadAuthorizedCall } from './types.js';
 import { reject } from './reference-request.js';
+import { assertVisualReferenceAttempt } from './image-context.js';
 
 type PrepareReferences = NonNullable<
   Awaited<
@@ -27,7 +28,12 @@ export function createTurnReferenceContext(dependencies: {
 }): PrepareReferences {
   const { calls, prepareFileMentions, readAuthorizedCall, vocational } =
     dependencies;
-  return async function prepareReferences(call, messages, signal) {
+  return async function prepareReferences(
+    call,
+    messages,
+    signal,
+    assertVisualInput,
+  ) {
     const entry = calls.get(call.native.callId);
     if (!entry?.delivery) return undefined;
     using activeLink = createLinkedAbortSignal([
@@ -47,6 +53,11 @@ export function createTurnReferenceContext(dependencies: {
       active,
       entry.business,
       entry.business ? entry.scheduled : undefined,
+      assertVisualInput &&
+        (async (signal) => {
+          assertVisualReferenceAttempt(call, entry.call);
+          await assertVisualInput(signal);
+        }),
     );
     const teamReport = entry.account?.teamReturnReport;
     if (teamReport) {
@@ -57,6 +68,7 @@ export function createTurnReferenceContext(dependencies: {
       );
       if (anchor.length !== 1) return reject();
       return {
+        visualReferences: prepared?.visualReferences,
         messages: modelMessages.map((message) =>
           message === anchor[0]
             ? {
@@ -156,6 +168,7 @@ export function createTurnReferenceContext(dependencies: {
     );
     active.throwIfAborted();
     return {
+      visualReferences: prepared?.visualReferences,
       messages: modelMessages.map((message) =>
         message === selected[0]
           ? {

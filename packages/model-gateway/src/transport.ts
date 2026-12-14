@@ -352,6 +352,7 @@ export function createMeteredTransport(options: {
   store: ModelGatewayStore;
   provider: GatewayProvider;
   requireCompleteBody?: boolean;
+  visualInput?: boolean;
   signal: AbortSignal;
   assertCurrent(signal: AbortSignal): Promise<void>;
   withFirstWritePreparation?(
@@ -658,6 +659,7 @@ export function createMeteredTransport(options: {
             hostedSearch,
             options.binding.provider === 'deepseek',
             managedHostedSearch,
+            options.visualInput,
           );
         else if (
           options.binding.provider === 'deepseek' &&
@@ -667,6 +669,7 @@ export function createMeteredTransport(options: {
           request = await prepareDeepSeekChatRequest(
             request,
             options.binding.model,
+            options.visualInput,
           );
         else if (classification.kind === 'model' && request.body) {
           if (classification.protocol === 'opaque')
@@ -679,6 +682,7 @@ export function createMeteredTransport(options: {
                 classification.protocol === 'openai-responses',
             ),
             classification.protocol,
+            options.visualInput,
           );
         }
         const dispatchInit: RequestInit & { duplex: 'half' } = {

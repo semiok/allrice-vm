@@ -2,6 +2,7 @@ import type {
   ExecutionContext,
   RequestContext,
   RuntimeRunUsage,
+  employeeVisualMentionFailureCopy,
 } from '@allrice/contracts';
 import type {
   PersonVmAdmissionBoundary,
@@ -9,7 +10,11 @@ import type {
   PersonVmAdmissionPermit,
   PersonVmBinding,
 } from '@allrice/person-vm';
-import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm';
+import type {
+  GenerateOptions,
+  ImageBlock,
+  StreamChunk,
+} from '@deepseek-ai/dsh-llm';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Sql } from 'postgres';
 
@@ -215,6 +220,11 @@ export type GatewayModelInput = Pick<
   | 'reasoningEffort'
   | 'purpose'
 >;
+/** Host-side raster for this stream only. It is never part of the Guest wire. */
+export type ModelVisualReference = Readonly<{
+  ref: ImageBlock['attachment'];
+  data: Uint8Array;
+}>;
 export type GatewayFetchClassification = Readonly<{
   kind: 'model' | 'auth-refresh';
   protocol: 'openai-chat-completions' | 'openai-responses' | 'opaque';
@@ -247,6 +257,7 @@ export type ModelPredispatchFailure = (
 ) => void;
 export interface GatewayProvider {
   readonly hostedWebSearch?: ModelRouteKey;
+  assertVisualInput?(signal: AbortSignal): Promise<void>;
   /** Require a confirmed native transport close on every cancellation. */
   readonly requireTransportProof?: true;
   /** Exact owned dispatcher was destroyed and joined. False if still open. */
@@ -272,6 +283,7 @@ export interface GatewayProvider {
     input: GatewayModelInput,
     signal: AbortSignal,
     onPredispatchFailure?: ModelPredispatchFailure,
+    visualReferences?: readonly ModelVisualReference[],
   ): AsyncIterable<StreamChunk>;
   /** Fixed host configuration recognizes its model and refresh endpoints;
    * never select credentials, owners or arbitrary destinations from guest data.
@@ -392,6 +404,7 @@ export type ModelGatewayErrorCode =
   | 'AUTH_TRANSACTION_REQUIRED'
   | 'MISSING_UPSTREAM_TERMINAL'
   | 'PROVIDER_FAILED'
+  | keyof typeof employeeVisualMentionFailureCopy
   | 'LEDGER_UNAVAILABLE';
 export class ModelGatewayError extends Error {
   constructor(

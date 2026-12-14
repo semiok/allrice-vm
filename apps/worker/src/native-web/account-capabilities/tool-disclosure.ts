@@ -647,7 +647,8 @@ function fileInputs(content: UserMessage['content'], scheduled: boolean) {
           if (
             (/^\/r\/[a-zA-Z0-9_-]{22}$/u.test(location.pathname) &&
               !location.search &&
-              !location.hash) ||
+              (!location.hash ||
+                /^#page=[1-9]\d{0,4}$/u.test(location.hash))) ||
             (location.pathname === '/chatflow' &&
               location.searchParams.has('referenceRevision') &&
               location.searchParams.has('referenceSource') &&

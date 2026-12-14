@@ -1,4 +1,6 @@
 import {
+  employeeVisualMentionFailureCopy,
+  employeeVisualMentionFailureText,
   isModelConnectionFailure,
   modelConnectionInterruptedCopy,
   modelGovernanceFailureText,
@@ -39,6 +41,7 @@ export const replyBudgetKept =
 const stopped = '这次任务已停止。';
 
 const byCode: Record<string, string> = {
+  ...employeeVisualMentionFailureCopy,
   DOCUMENT_DELIVERY_INCOMPLETE:
     '文档还没生成完，这次未完成。回复和之前的文件都保留了，你可以让员工接着修改并重新导出。',
   FINAL_DELIVERY_RESPONSE_INVALID: delivery,
@@ -99,7 +102,11 @@ const quiet = new Set([
 
 /** What happened and what to do next for a failure code; never empty. */
 export function replyFailureCopy(code: string | null | undefined) {
-  return (code && byCode[code]) || replyFailureFallback;
+  return (
+    employeeVisualMentionFailureText(code) ||
+    (code && byCode[code]) ||
+    replyFailureFallback
+  );
 }
 
 /** The server's catch-all text, stored when it has nothing more specific. */
@@ -140,6 +147,12 @@ export function presentReplyFailure(input: {
 }): { body: string; notice: string | null } {
   const workflow = personalWorkflowHistoryFailureText(input.code, input.text);
   if (workflow) return { body: workflow, notice: workflow };
+  const visualFailure = employeeVisualMentionFailureText(input.code);
+  if (visualFailure)
+    return {
+      body: input.text === savedGenericFailure ? visualFailure : input.text,
+      notice: visualFailure,
+    };
   const category = input.modelFailureCategory;
   if (
     isModelConnectionFailure(input.code, undefined) ||

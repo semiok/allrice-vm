@@ -32,6 +32,7 @@ export function classifyDeepSeek(
 export async function prepareDeepSeekChatRequest(
   request: Request,
   model: string,
+  visualInput = false,
 ) {
   const payload = await readModelJsonRequest(request);
   if (
@@ -54,5 +55,10 @@ export async function prepareDeepSeekChatRequest(
   // control explicitly; the API defaults to thinking when it is absent.
   delete payload.reasoning_effort;
   payload.thinking = { type: 'disabled' };
-  return replaceModelJsonRequest(request, payload, 'openai-chat-completions');
+  return replaceModelJsonRequest(
+    request,
+    payload,
+    'openai-chat-completions',
+    visualInput,
+  );
 }

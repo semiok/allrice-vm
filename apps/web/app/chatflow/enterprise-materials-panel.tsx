@@ -13,8 +13,11 @@ import { SearchField } from '../../components/search-field';
 import type { z } from 'zod';
 import {
   ReferencePublicationQuerySchema,
+  referenceImageMediaTypes,
+  referenceImagePolicy,
   type ReferenceSearchCursorSchema,
   referenceSearchPolicy,
+  supportsEmployeeMaterialVisual,
   type ReferenceLibraryOptionsSchema,
   type ReferenceRevision,
 } from '@allrice/contracts';
@@ -476,6 +479,20 @@ export function EnterpriseMaterialsPanel(props: {
     if (props.readOnly) return '当前会话为只读，暂不可引用到对话。';
     if (getDeniedRevisions()?.has(r.revisionId) || r.status !== 'active')
       return '当前资料已不可用，暂不可引用到对话。';
+    if (
+      r.publication &&
+      r.processing !== 'uploading' &&
+      r.canReference === true &&
+      supportsEmployeeMaterialVisual(r)
+    )
+      return activeAction?.busy ? '当前操作完成后可引用。' : undefined;
+    if (
+      r.processing !== 'uploading' &&
+      r.sizeBytes > referenceImagePolicy.maximumBytes &&
+      (r.mediaType === 'application/pdf' ||
+        referenceImageMediaTypes.some((type) => type === r.mediaType))
+    )
+      return '原件超过 20 MiB。请缩小图片或拆分 PDF 后重新发布。';
     switch (r.processing) {
       case 'unsupported':
         return '当前格式暂不支持全文检索，暂不可引用到对话。';
@@ -526,6 +543,7 @@ export function EnterpriseMaterialsPanel(props: {
       )
         return;
       if (
+        value.canReference === false ||
         value.viewerId !== props.viewerId ||
         value.workspaceId !== props.workspaceId ||
         value.selection.sourceId !== r.sourceId ||

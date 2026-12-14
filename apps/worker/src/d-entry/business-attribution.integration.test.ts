@@ -2366,6 +2366,44 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       await expect(
         f.business.enterpriseReference(b, revision, signal),
       ).rejects.toThrow();
+      const webp = await publishReference(
+        f.context,
+        {
+          origin: 'upload',
+          workspaceId,
+          requestId: randomUUID(),
+          audience: { scope: 'personal', departmentIds: [] },
+          fileName: 'original.webp',
+          mediaType: 'image/webp',
+          contentBase64: 'UklGRh4AAABXRUJQVlA4TBEAAAAvDIACAAdQ2sqUrP+BiOh/AAA=',
+        },
+        runtimeFixtureStorage(db),
+      );
+      const visual = await f.business.enterpriseReference(
+        b,
+        webp.revisionId,
+        signal,
+      );
+      const pin = {
+        kind: 'material' as const,
+        sourceId: webp.sourceId,
+        revisionId: webp.revisionId,
+        revision: visual.selection.revision,
+        digest: visual.selection.digest,
+        checksum: visual.selection.checksum,
+      };
+      const check = (target: typeof pin) =>
+        siblingReference.withReferences([target], signal, async ([file]) => ({
+          image: file?.image,
+          type: file?.object.mediaType,
+        }));
+      await expect(check(pin)).resolves.toEqual({
+        image: true,
+        type: 'image/webp',
+      });
+      await expect(
+        check({ ...pin, revision: pin.revision + 1 }),
+      ).rejects.toThrow();
       const published = await publishReference(
         f.context,
         {

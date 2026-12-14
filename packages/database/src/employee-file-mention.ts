@@ -1,6 +1,5 @@
 import type { Sql } from 'postgres';
 import {
-  supportsEmployeeFileMentionText,
   type parseReferenceLink,
   type DEntryIdentity,
   type EmployeeFileMentionPin,
@@ -59,9 +58,6 @@ async function requireOriginal(
     );
     const exact = current.selection;
     if (
-      !current.publication ||
-      (!supportsEmployeeFileMentionText(current.object) &&
-        !current.readCapabilities.archive) ||
       (location.sourceId !== undefined &&
         exact.sourceId !== location.sourceId) ||
       (target.kind === 'material' &&
@@ -86,6 +82,7 @@ async function requireOriginal(
       object: current.object,
       fileName: exact.fileName,
       archive: current.readCapabilities.archive,
+      image: current.readCapabilities.image,
     };
   }
   const pin = target;
@@ -128,6 +125,7 @@ async function requireOriginal(
     object: file.object,
     fileName: file.row.file_name,
     archive: file.object.mediaType === 'application/zip',
+    image: false,
   };
 }
 

@@ -5,6 +5,7 @@ import {
   ModelGatewayError,
   type GatewayFetchClassification,
 } from './contract.ts';
+import { maxModelInputBytes } from './turn/wire.ts';
 
 export const OPENAI_RESPONSES_BASE_URL = 'https://api.openai.com/v1';
 export const OPENAI_RESPONSES_URL = OPENAI_RESPONSES_BASE_URL + '/responses';
@@ -162,6 +163,7 @@ export async function replaceModelJsonRequest(
   request: Request,
   payload: Record<string, unknown>,
   protocol: keyof typeof modelRequestFields,
+  visualInput = false,
 ) {
   const headers = new Headers(request.headers);
   headers.delete('content-length');
@@ -171,6 +173,8 @@ export async function replaceModelJsonRequest(
       .map((key) => [key, payload[key]]),
   );
   const json = JSON.stringify(allowed);
+  if (visualInput && Buffer.byteLength(json) > maxModelInputBytes)
+    throw new ModelGatewayError('REFERENCE_VISUAL_LIMIT');
   // Preserve the native Codex SSE encoding after projecting the JSON body.
   const body =
     headers.get('content-encoding') === 'zstd'
@@ -194,6 +198,7 @@ export async function prepareOpenAiResponsesRequest(
   hostedSearch: boolean,
   deepSeek = false,
   managedHostedSearch = hostedSearch,
+  visualInput = false,
 ): Promise<Request> {
   const payload = await readModelJsonRequest(request);
   if (
@@ -282,7 +287,12 @@ export async function prepareOpenAiResponsesRequest(
       delete payload[field];
     payload.reasoning = { effort: 'none' };
   }
-  return replaceModelJsonRequest(request, payload, 'openai-responses');
+  return replaceModelJsonRequest(
+    request,
+    payload,
+    'openai-responses',
+    visualInput,
+  );
 }
 
 type Citation = Readonly<{ start: number; end: number; url: string }>;

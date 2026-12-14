@@ -6,7 +6,6 @@ import {
   DEntryGoalModelReceiptSchema,
   UuidSchema,
   sameDEntryAccountVm,
-  supportsEmployeeFileMentionText,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionAddress,
   type DEntryEmployeeSessionBinding,
@@ -807,7 +806,7 @@ export async function readDEntryBusinessReference(
   scope: DEntryBusinessScope,
   revisionId: string,
 ) {
-  const result = await readReferenceSelection(
+  return readReferenceSelection(
     scope.principal,
     revisionId,
     tx,
@@ -815,13 +814,6 @@ export async function readDEntryBusinessReference(
     undefined,
     'quote-original',
   );
-  if (
-    !result.publication ||
-    (!supportsEmployeeFileMentionText(result.object) &&
-      !result.readCapabilities.archive)
-  )
-    return deny();
-  return result;
 }
 
 export async function readDEntryBusinessDelivery(
@@ -867,6 +859,7 @@ export type DEntryBusinessReference = {
   object: StorageObject;
   fileName: string;
   archive: boolean;
+  image: boolean;
 };
 
 export async function readDEntryBusinessFileMention(
@@ -892,6 +885,7 @@ export async function readDEntryBusinessFileMention(
       object,
       fileName,
       archive: object.mediaType === 'application/zip',
+      image: false,
     };
   }
 
@@ -933,6 +927,7 @@ export async function readDEntryBusinessFileMention(
       object: file.object,
       fileName: exact.fileName,
       archive: file.readCapabilities.archive,
+      image: file.readCapabilities.image,
     };
   } catch (error) {
     if (

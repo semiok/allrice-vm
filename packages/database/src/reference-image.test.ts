@@ -9,6 +9,36 @@ const png = Buffer.from(
   'base64',
 );
 describe('server-owned image eligibility facts', () => {
+  it('reads static WebP dimensions and rejects an incomplete or animated RIFF', () => {
+    const webp = Buffer.from(
+      'UklGRh4AAABXRUJQVlA4TBEAAAAvDIACAAdQ2sqUrP+BiOh/AAA=',
+      'base64',
+    );
+    const fact = inspectReferenceImage(webp)!;
+    expect(fact).toMatchObject({
+      mediaType: 'image/webp',
+      width: 13,
+      height: 11,
+      static: true,
+    });
+    expect(
+      referenceReadCapabilities({
+        publication: true,
+        available: true,
+        textReady: false,
+        definition: { referenceImageFacts: fact },
+        checksum: fact.checksum,
+        sizeBytes: webp.length,
+      }).image,
+    ).toBe(true);
+    expect(inspectReferenceImage(webp.subarray(0, -1))).toBeNull();
+    const animated = Buffer.concat([
+      webp,
+      Buffer.from('414e494d00000000', 'hex'),
+    ]);
+    animated.writeUInt32LE(animated.length - 8, 4);
+    expect(inspectReferenceImage(animated)).toBeNull();
+  });
   it('recognizes complete JPEG bytes and rejects truncated, concatenated and multi-picture containers', () => {
     const jpeg = readFileSync(
       new URL('./fixtures/reference-image.jpg', import.meta.url),

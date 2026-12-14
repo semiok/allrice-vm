@@ -4,6 +4,18 @@ import type {
   GatewayModelInput,
 } from '../../../../packages/model-gateway/src/contract.ts';
 import { createProductionFileMentionContext } from '../../../worker/src/person-vm/production-file-mentions.ts';
+import { createProductionOpenAiRuntime } from '../../../worker/src/person-vm/production-openai-runtime.ts';
+import {
+  createDshGatewayProvider,
+  maxModelInputBytes,
+} from '@allrice/model-gateway';
+import {
+  closeServer,
+  freshCall,
+  gatewayFixture,
+  listen,
+  modelBinding,
+} from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createServer, type ServerResponse } from 'node:http';
 import { createRequire } from 'node:module';
@@ -30,6 +42,7 @@ import {
   employeeSkillAuthorRef,
   EmployeeAuthoredSkillConfirmResultSchema,
   OfficialSkillViewSchema,
+  decodeEmployeeFileMention,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
   makeObjectKey,
@@ -38,6 +51,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  authorizeAccountBrandMediaHistory,
   claimDEntryEmployeeSessionRoot,
   createChatSession,
   createDEntryAuthorityFeed,
@@ -107,6 +121,7 @@ import {
 } from '../../../../packages/database/src/reference-processing.ts';
 import {
   completeReferenceUpload,
+  changeReferencePublication,
   referenceLibraryOptions,
 } from '../../../../packages/database/src/reference-library.ts';
 import { nativeDocumentUrl } from '../chatflow/native-document-location';
@@ -4188,6 +4203,655 @@ suite(
         adopted = new Set(messages.flatMap(({ id }) => (id ? [id] : []))),
       ) => read(call, messages, adopted, active);
     }
+
+    for (const browserMode of [false, true]) {
+      it.skipIf(
+        browserMode && process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1',
+      )(
+        browserMode
+          ? 'sends four published originals from the real materials + button and native composer codec to the visual provider wire'
+          : 'authorizes PNG, JPEG, WebP and scanned PDF through storage, native provider wire, replay and first-write revocation',
+        { timeout: 180_000 },
+        async () => {
+          const organization = 'visual-' + randomUUID();
+          const publisher = await person('admin', organization);
+          const reader = await person('member', organization, 'visual-reader');
+          const outsider = await person();
+          await release(publisher, reader, outsider);
+          const thread = await createChatSession(
+            reader.context,
+            reader.selection,
+            {
+              executionGeneration: '4.0',
+            },
+          );
+          const cases = [
+            {
+              fileName: '引用原件.png',
+              mediaType: 'image/png',
+              bytes: Buffer.from(
+                'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAADElEQVQImWP4z8AAAAMBAQCc479ZAAAAAElFTkSuQmCC',
+                'base64',
+              ),
+            },
+            {
+              fileName: '引用原件.jpg',
+              mediaType: 'image/jpeg',
+              bytes: await readFile(
+                'packages/database/src/fixtures/reference-image.jpg',
+              ),
+            },
+            {
+              fileName: '引用原件.webp',
+              mediaType: 'image/webp',
+              bytes: Buffer.from(
+                'UklGRh4AAABXRUJQVlA4TBEAAAAvDIACAAdQ2sqUrP+BiOh/AAA=',
+                'base64',
+              ),
+            },
+            {
+              fileName: '引用扫描件.pdf',
+              mediaType: 'application/pdf',
+              bytes: await readFile(
+                'tests/fixtures/pdf/04-scanned-image-only.pdf',
+              ),
+            },
+          ];
+          const publications = [];
+          for (const file of cases) {
+            const result = await publisher.client.publishUpload(
+              {
+                ...uploadInput(publisher, file.fileName),
+                mediaType: file.mediaType,
+                contentBase64: file.bytes.toString('base64'),
+                origin: 'upload',
+                purpose: '',
+                audience: { scope: 'company', departmentIds: [] },
+              },
+              signal(),
+            );
+            // Keep the real published bytes and policy while exercising the
+            // retained metadata of originals without a completed text index.
+            await f.db`update allrice_knowledge_processing set state='unsupported'
+              where revision_id=${result.revisionId}`;
+            publications.push({ ...result, ...file });
+          }
+          const fixtureStorage = runtimeFixtureStorage(f.db);
+          const get = vi.fn(fixtureStorage.get.bind(fixtureStorage));
+          const fileContext = createProductionFileMentionContext({ get });
+          const binding = {
+            ...modelBinding(
+              reader.context.actor.id,
+              reader.context.organizationId,
+            ),
+            ...modelCall(reader, thread.id),
+            provider: 'openai',
+            model: 'gpt-4.1-mini',
+            native: {
+              ...modelBinding().native,
+              attemptKind: 'assistant' as const,
+              attemptId: randomUUID(),
+            },
+          };
+          const requests: Record<string, unknown>[] = [];
+          const upstream = createServer((request, response) => {
+            void (async () => {
+              const chunks: Buffer[] = [];
+              for await (const chunk of request)
+                chunks.push(Buffer.from(chunk));
+              requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+              response.writeHead(200, { 'content-type': 'text/event-stream' });
+              const item = {
+                id: 'fixture-output',
+                type: 'message',
+                role: 'assistant',
+              };
+              for (const [type, payload] of [
+                [
+                  'response.created',
+                  { response: { id: 'fixture', status: 'in_progress' } },
+                ],
+                [
+                  'response.output_item.added',
+                  { output_index: 0, item: { ...item, content: [] } },
+                ],
+                [
+                  'response.output_text.delta',
+                  { output_index: 0, content_index: 0, delta: '收到图片' },
+                ],
+                [
+                  'response.output_item.done',
+                  {
+                    output_index: 0,
+                    item: {
+                      ...item,
+                      content: [{ type: 'output_text', text: '收到图片' }],
+                    },
+                  },
+                ],
+                [
+                  'response.completed',
+                  {
+                    response: {
+                      id: 'fixture',
+                      status: 'completed',
+                      output: [],
+                      usage: {
+                        input_tokens: 4,
+                        output_tokens: 2,
+                        total_tokens: 6,
+                      },
+                    },
+                  },
+                ],
+              ] as const)
+                response.write(
+                  'event: ' +
+                    type +
+                    '\ndata: ' +
+                    JSON.stringify({ type, ...payload }) +
+                    '\n\n',
+                );
+              response.end();
+            })().catch((error) => response.destroy(error));
+          });
+          const address = await listen(upstream);
+          const nativeFetch = globalThis.fetch;
+          const fetchSpy = vi
+            .spyOn(globalThis, 'fetch')
+            .mockImplementation((input, init) => {
+              const url = input instanceof Request ? input.url : String(input);
+              if (url === 'https://api.openai.com/v1/responses')
+                return nativeFetch(address + '/v1/responses', {
+                  ...init,
+                  method: 'POST',
+                  headers:
+                    input instanceof Request ? input.headers : init?.headers,
+                });
+              if (!['localhost', '127.0.0.1'].includes(new URL(url).hostname))
+                throw Error('Unexpected non-fixture model endpoint');
+              return nativeFetch(input, init);
+            });
+          const originalKey = process.env.ALLRICE_OPENAI_API_KEY;
+          process.env.ALLRICE_OPENAI_API_KEY = 'synthetic-visual-fixture';
+          let host:
+            | Awaited<ReturnType<typeof createProductionOpenAiRuntime>>
+            | undefined;
+          let gateway: Awaited<ReturnType<typeof gatewayFixture>> | undefined;
+          let browser: Browser | undefined;
+          let web: { root: string; close(): Promise<void> } | undefined;
+          try {
+            host = await createProductionOpenAiRuntime(
+              signal(),
+              'visual-fixture',
+              async () => {
+                throw Error(
+                  'A publication must not use Guest attachment lookup',
+                );
+              },
+              {
+                provider: 'openai',
+                protocol: 'responses',
+                model: binding.model,
+              },
+            );
+            const runtime = host;
+            let beforeWire: (() => Promise<void>) | undefined;
+            let textOnly = false;
+            let adopted = true;
+            gateway = await gatewayFixture({
+              binding,
+              nextBinding: () => {
+                const call = freshCall(binding);
+                return {
+                  ...call,
+                  native: { ...call.native, attemptId: randomUUID() },
+                };
+              },
+              provider: createDshGatewayProvider(
+                runtime.llm,
+                runtime.route,
+                runtime.transport.fetchOwned,
+                async (active) => {
+                  await beforeWire?.();
+                  return runtime.transport.beforeDispatch?.(active);
+                },
+                runtime.scopeStream,
+                undefined,
+                async (active) => {
+                  const { modelInfo } =
+                    await runtime.readCatalogModelMetadata(active);
+                  return textOnly
+                    ? { ...modelInfo, inputModalities: ['text'] }
+                    : modelInfo;
+                },
+              ),
+              prepareReferences: (call, messages, active, assertVisualInput) =>
+                fileContext(
+                  call,
+                  messages,
+                  new Set(
+                    adopted
+                      ? messages.flatMap(({ id }) => (id ? [id] : []))
+                      : [],
+                  ),
+                  active,
+                  undefined,
+                  [],
+                  assertVisualInput,
+                ),
+            });
+            const gate = gateway;
+            const collect = (
+              messages: GatewayModelInput['messages'],
+              system?: string,
+            ) => gate.collect({ ...gate.input(), messages, system });
+            const visualParts = () =>
+              (
+                requests.at(-1)?.input as {
+                  role: string;
+                  content?: { type: string; image_url?: string }[];
+                }[]
+              )
+                .filter(({ role }) => role === 'user')
+                .flatMap(({ content }) => content ?? [])
+                .filter(({ type }) => type === 'input_image');
+            let page: Page | undefined;
+            if (browserMode) {
+              const selected = await bindDirectoryThread(reader, thread.id);
+              const directory = await readDEntryEmployeeDirectory(
+                reader.context,
+                selected,
+                signal(),
+              );
+              const { startInstalledProfile } = await vi.importActual<{
+                startInstalledProfile(
+                  client: URL,
+                ): Promise<{
+                  root: string;
+                  origin: string;
+                  authUrl: string;
+                  close(): Promise<void>;
+                }>;
+              }>(
+                '../../../../packages/dsh-web-composition/tests/installed-profile',
+              );
+              const native = await startInstalledProfile(
+                new URL(
+                  '../../../../packages/dsh-web-composition/tests/fixtures/settings-workbench-client.js',
+                  import.meta.url,
+                ),
+              );
+              web = native;
+              browser = (await createRequire(import.meta.url)(
+                'playwright-core',
+              ).chromium.launch({
+                executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+              })) as Browser;
+              page = await browser.newPage({
+                viewport: { width: 1440, height: 1000 },
+              });
+              await page.context().addCookies([
+                {
+                  name: 'allrice_session',
+                  value: reader.login.token,
+                  url: native.origin,
+                },
+              ]);
+              await page.route('**/api/v1/d-entry/panels/**', async (route) => {
+                const request = route.request();
+                expect(request.method()).toBe('GET');
+                const url = new URL(request.url());
+                const headers = await request.allHeaders();
+                expect(headers.cookie).toContain(
+                  'allrice_session=' + reader.login.token,
+                );
+                const reply = await nativeFetch(
+                  base + url.pathname + url.search,
+                  {
+                    headers: {
+                      ...headers,
+                      host: new URL(base).host,
+                    },
+                  },
+                );
+                await route.fulfill({
+                  status: reply.status,
+                  body: await reply.text(),
+                  headers: Object.fromEntries(reply.headers),
+                });
+              });
+              await page.goto(native.authUrl);
+              const proceed = page.getByRole('button', {
+                name: /^(Continue|继续)$/,
+              });
+              await proceed.waitFor({ timeout: 5000 }).catch(() => {});
+              if (await proceed.isVisible()) await proceed.click();
+              await page.goto(native.origin);
+              await page.waitForFunction(() =>
+                Boolean(Reflect.get(window, '__allriceSettingsWorkbench')),
+              );
+              await page.evaluate(
+                (markup) =>
+                  Reflect.get(window, '__allriceSettingsWorkbench').mount(
+                    markup,
+                  ),
+                `<div hidden id="app" data-organization-id="${reader.context.organizationId}"
+                  data-workspace-id="${selected.workspaceId}" data-viewer-id="${reader.context.actor.id}"
+                  data-employee-instance-id="${selected.employeeInstanceId}" data-thread-id="${thread.id}"
+                  data-login-session-id="${reader.login.id}" data-scope-id="${randomUUID()}"
+                  data-native-session-id="session-00000000-0000-4000-8000-000000000036"></div>
+                 <script id="allrice-employee-directory" type="application/json">${JSON.stringify(directory).replaceAll('<', '\\u003c')}</script>`,
+              );
+              await page
+                .getByRole('button', { name: '企业资料', exact: true })
+                .click();
+            }
+            const originalObjects =
+              async () => f.db`select id,checksum from allrice_storage_objects
+              where organization_id=${publisher.context.organizationId} order by id`;
+            const storedBefore = await originalObjects();
+            const sharp = createRequire(
+              new URL('../../../worker/package.json', import.meta.url),
+            )('sharp');
+            const catalog = await reader.client.queryMaterials(
+              {
+                workspaceId: reader.selection.workspaceId,
+                query: { query: '' },
+              },
+              signal(),
+            );
+            expect(catalog.references).toHaveLength(cases.length);
+            for (const row of catalog.references)
+              expect(row).toMatchObject({
+                processing: 'unsupported',
+                fullTextReady: false,
+                canReference: true,
+              });
+            const candidates = await reader.client.materialCandidates(
+              {
+                workspaceId: reader.selection.workspaceId,
+                query: { query: '引用' },
+              },
+              signal(),
+            );
+            expect(
+              candidates.references.map(({ mediaType }) => mediaType).sort(),
+            ).toEqual(cases.map(({ mediaType }) => mediaType).sort());
+            let pdfPageOne: string | undefined;
+            const savedMentions = [];
+            for (const publication of publications) {
+              const { selection } = await reader.client.selectMaterial(
+                {
+                  workspaceId: reader.selection.workspaceId,
+                  revisionId: publication.revisionId,
+                },
+                signal(),
+              );
+              const { sourceId, revisionId, revision, checksum, digest } =
+                selection;
+              const pin = {
+                kind: 'material' as const,
+                sourceId,
+                revisionId,
+                revision,
+                checksum,
+                digest,
+              };
+              const messages = referenceMessage(thread.id, pin);
+              if (page) {
+                const row = page
+                  .getByRole('region', { name: '企业资料' })
+                  .locator('article')
+                  .filter({ hasText: publication.fileName });
+                await row
+                  .getByRole('button', { name: '引用到对话', exact: true })
+                  .click();
+                const editor = page.locator(
+                  '[data-composer-input][contenteditable="true"]',
+                );
+                await editor
+                  .getByText(publication.fileName, { exact: true })
+                  .waitFor();
+                const refs = await page.evaluate(
+                  async (): Promise<{ text: string }[]> =>
+                    Reflect.get(
+                      window,
+                      '__allriceSettingsWorkbench',
+                    ).references(),
+                );
+                expect(refs).toHaveLength(1);
+                const text = refs[0]!.text.trim();
+                expect(decodeEmployeeFileMention(text)).toMatchObject({
+                  threadId: thread.id,
+                  pin,
+                });
+                expect(decodeEmployeeFileMention(text)?.pin).not.toHaveProperty(
+                  'objectId',
+                );
+                messages[0]!.content[0]!.text = text;
+                await editor.press('ControlOrMeta+a');
+                await editor.press('Backspace');
+                await editor
+                  .getByText(publication.fileName, { exact: true })
+                  .waitFor({ state: 'detached' });
+              }
+              const [user] = messages;
+              const marker = user!.content[0]!.text.split('\n').at(-1)!;
+              savedMentions.push({ messages, marker, publication });
+              const previous = requests.length;
+              const result = await collect(messages);
+              expect(
+                result.at(-1),
+                JSON.stringify({
+                  file: publication.fileName,
+                  terminal: result.at(-1),
+                  requests: requests.length - previous,
+                  gatewayErrors: gate.errors,
+                }),
+              ).toMatchObject({ type: 'finish', reason: { kind: 'stop' } });
+              expect(requests).toHaveLength(previous + 1);
+              expect(visualParts()).toMatchObject([
+                {
+                  image_url: expect.stringMatching(
+                    /^data:image\/(png|jpeg|webp);base64,/,
+                  ),
+                },
+              ]);
+              const image = visualParts()[0]!.image_url!;
+              const raster = Buffer.from(image.split(',')[1]!, 'base64');
+              expect(raster.byteLength).toBeGreaterThan(20);
+              const actualSize = await sharp(raster).metadata();
+              if (publication.mediaType !== 'application/pdf') {
+                const expectedSize = await sharp(publication.bytes).metadata();
+                expect(actualSize).toMatchObject({
+                  width: expectedSize.width,
+                  height: expectedSize.height,
+                });
+                const pixel = (bytes: Buffer): Promise<Buffer> =>
+                  sharp(bytes)
+                    .extract({ left: 0, top: 0, width: 1, height: 1 })
+                    .toColourspace('srgb')
+                    .removeAlpha()
+                    .raw()
+                    .toBuffer();
+                const [actual, expected] = await Promise.all([
+                  pixel(raster),
+                  pixel(publication.bytes),
+                ]);
+                expect(actual).toHaveLength(3);
+                expect(
+                  Math.max(
+                    ...Array.from(actual, (channel, index) =>
+                      Math.abs(channel - expected[index]!),
+                    ),
+                  ),
+                ).toBeLessThanOrEqual(12);
+              } else {
+                expect(actualSize.width).toBeGreaterThan(512);
+                expect(actualSize.height).toBeGreaterThan(512);
+              }
+              expect(JSON.stringify(messages)).not.toContain(image);
+              expect(
+                JSON.stringify([...gate.store.calls.values()]),
+              ).not.toContain(image);
+              if (publication.mediaType === 'application/pdf') {
+                pdfPageOne = image;
+                expect(JSON.stringify(requests.at(-1))).toContain('#page=2');
+              }
+            }
+            expect(await originalObjects()).toEqual(storedBefore);
+            if (browserMode) return;
+
+            const [first, jpeg, webp, pdf] = savedMentions;
+            const link =
+              'https://allrice.bplabs.xyz/r/' +
+              encodeReferenceShortId(pdf!.publication.revisionId);
+            const pageTwo = referenceMessage(
+              thread.id,
+              decodeEmployeeFileMention(pdf!.marker)!.pin,
+            );
+            pageTwo[0]!.content[0]!.text = link + '#page=2';
+            await collect(pageTwo);
+            expect(visualParts()).toHaveLength(1);
+            expect(visualParts()[0]!.image_url).not.toBe(pdfPageOne);
+            expect(JSON.stringify(requests.at(-1))).toContain('"page\\":2');
+            const beforeFailures = requests.length;
+            await expect(
+              collect(jpeg!.messages, 'x'.repeat(maxModelInputBytes - 1500)),
+            ).resolves.toMatchObject([
+              {
+                type: 'finish',
+                reason: {
+                  kind: 'error',
+                  failure: { code: 'REFERENCE_VISUAL_LIMIT' },
+                },
+              },
+            ]);
+            textOnly = true;
+            get.mockClear();
+            await expect(collect(first!.messages)).resolves.toMatchObject([
+              {
+                type: 'finish',
+                reason: {
+                  kind: 'error',
+                  failure: { code: 'REFERENCE_VISUAL_MODEL_REQUIRED' },
+                },
+              },
+            ]);
+            expect(get).not.toHaveBeenCalled();
+            textOnly = false;
+
+            const strangerThread = await createChatSession(
+              outsider.context,
+              outsider.selection,
+              { executionGeneration: '4.0' },
+            );
+            const wrongOwner = modelCall(outsider, strangerThread.id);
+            const wrongPin = decodeEmployeeFileMention(first!.marker)!.pin;
+            const foreign = referenceMessage(strangerThread.id, wrongPin);
+            await expect(
+              fileContext(
+                wrongOwner,
+                foreign,
+                new Set([foreign[0]!.id]),
+                signal(),
+                undefined,
+                [],
+                async () => {},
+              ),
+            ).rejects.toThrow();
+            expect(get).not.toHaveBeenCalled();
+            const scope = {
+              organizationId: reader.context.organizationId,
+              workspaceId: reader.selection.workspaceId,
+              personId: reader.context.actor.id,
+              employeeInstanceId: reader.selection.employeeInstanceId,
+              threadId: thread.id,
+            };
+            const history = [{ kind: 'quote' as const, encoded: webp!.marker }];
+            const authorizeHistory = () =>
+              f.db.begin(
+                async (tx) =>
+                  (
+                    await authorizeAccountBrandMediaHistory(
+                      tx,
+                      reader.context,
+                      scope,
+                      history,
+                      true,
+                    )
+                  ).allowed,
+              );
+            expect(await authorizeHistory()).toEqual(history);
+
+            const change = async (
+              item: typeof first,
+              action: 'delete' | 'audience',
+            ) =>
+              changeReferencePublication(
+                publisher.context,
+                item!.publication.sourceId,
+                {
+                  workspaceId: publisher.selection.workspaceId,
+                  requestId: randomUUID(),
+                  expectedRevision: 1,
+                  ...(action === 'delete'
+                    ? { action }
+                    : {
+                        action,
+                        audience: { scope: 'personal', departmentIds: [] },
+                      }),
+                },
+              );
+            let audienceChanged = false;
+            beforeWire = async () => {
+              beforeWire = undefined;
+              await change(webp, 'audience');
+              audienceChanged = true;
+            };
+            expect((await collect(webp!.messages)).at(-1)).toMatchObject({
+              type: 'finish',
+              reason: { kind: 'error' },
+            });
+            expect(audienceChanged).toBe(true);
+            expect(requests).toHaveLength(beforeFailures);
+            expect(await authorizeHistory()).toEqual([]);
+            await change(first, 'delete');
+            get.mockClear();
+            expect((await collect(first!.messages)).at(-1)).toMatchObject({
+              type: 'finish',
+              reason: { kind: 'error' },
+            });
+            expect(requests).toHaveLength(beforeFailures);
+            expect(get).not.toHaveBeenCalled();
+            adopted = false;
+            expect((await collect(first!.messages)).at(-1)).toMatchObject({
+              type: 'finish',
+              reason: { kind: 'stop' },
+            });
+            expect(visualParts()).toEqual([]);
+            expect(JSON.stringify(requests.at(-1))).not.toContain(
+              first!.marker,
+            );
+            expect(get).not.toHaveBeenCalled();
+          } finally {
+            await gateway?.close();
+            await host?.close();
+            fetchSpy.mockRestore();
+            if (originalKey === undefined)
+              delete process.env.ALLRICE_OPENAI_API_KEY;
+            else process.env.ALLRICE_OPENAI_API_KEY = originalKey;
+            await Promise.all([
+              browser?.close(),
+              web?.close(),
+              closeServer(upstream),
+            ]);
+          }
+        },
+      );
+    }
+
     it('reads pasted short and legacy material links only from authorized adopted 4.0 messages', async () => {
       const organization = 'shared-' + randomUUID();
       const p = await person('admin', organization);

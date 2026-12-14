@@ -2,6 +2,7 @@ import { z } from 'zod';
 
 import { TimestampSchema, UuidSchema } from './common.ts';
 import { modelConnectionInterruptedCopy } from './model-connection.ts';
+import { employeeVisualMentionFailureText } from './employee-file-mention.ts';
 /** Fixed native failure copy; caller may retain a complete reply alongside it. */
 export function nativeExecutionFailureText(
   code: string | null | undefined,
@@ -34,7 +35,8 @@ export function nativeExecutionFailureText(
 export function modelGovernanceFailureText(
   code: string | null | undefined,
 ): string | null {
-  const nativeFailure = nativeExecutionFailureText(code);
+  const nativeFailure =
+    employeeVisualMentionFailureText(code) ?? nativeExecutionFailureText(code);
   if (nativeFailure) return nativeFailure;
   switch (code) {
     case 'DSH_EXECUTION_OUTCOME_UNKNOWN':

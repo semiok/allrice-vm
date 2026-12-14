@@ -89,6 +89,7 @@
     "mdast-util-gfm": "^3.1.0",
     "micromark-extension-gfm": "^3.0.0",
     "pdf-parse": "2.4.5",
+    "sharp": "0.35.5",
     "pdfkit": "0.17.2",
     "playwright-core": "1.62.1",
     "pptxgenjs": "4.0.1",
