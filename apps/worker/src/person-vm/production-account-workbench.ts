@@ -67,6 +67,7 @@ export function createProductionAccountWorkbench(input: {
   lifetime: AbortSignal;
   waitForStartupMemory?: VmStartupMemoryWait | undefined;
   recover?: RuntimeOptions['recover'];
+  recoverPromptAcceptance?: RuntimeOptions['recoverPromptAcceptance'];
   restoreEgress?: RuntimeOptions['restoreEgress'];
   upgradeInProgress?: () => boolean;
   idle: {
@@ -150,6 +151,7 @@ export function createProductionAccountWorkbench(input: {
       readPhysicalStop,
       withIdleFence: idle.withIdleFence,
       recover: input.recover,
+      recoverPromptAcceptance: input.recoverPromptAcceptance,
       restoreEgress: input.restoreEgress,
       onSupervisorError: report,
       async onReady(guest, signal) {

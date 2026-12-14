@@ -284,6 +284,10 @@ import {
 import { streamAccountToolGrants } from './account-host/team-lease.js';
 import type { AccountHostInput, Entry } from './account-host/state.js';
 import { createAccountHostTaskRuntime } from './account-host/tasks.js';
+import {
+  createAccountHostSupervisor,
+  type DEntryAccountHostProcessPort,
+} from './account-host-supervisor.js';
 import { inboxFacts } from './account-host/wire.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { createAccountUpgradeReaders } from '../person-vm/host-lifecycle/account-upgrade-read.js';
@@ -3217,7 +3221,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             const end = request.end;
             // Fail at the real transport boundary, after the local handoff
             // has become possible but before sending fixture bytes.
-            request.end = function (...args: unknown[]) {
+            request.end = function (this: ClientRequest, ...args: unknown[]) {
               request.destroy(reset());
               return Reflect.apply(end, this, args);
             } as typeof request.end;
@@ -4138,28 +4142,58 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ),
     ).resolves.toBeNull();
     expect(await f.state(enqueued.id)).toBe('dispatching');
-    const recovered = await f.hostStore.recoverPromptAcceptance(
-      replacement,
-      nextJobId,
-      prior!,
-      ack,
-      signal,
+    const recover = vi.fn<DEntryAccountHostProcessPort['recover']>(
+      async (_host, received) => ({
+        executionId: received.executionId,
+        predecessor: received.generation,
+        sessionId: received.nativeSessionId,
+        messageId: received.messageId!,
+        cursor: received.cursor!,
+        disposition: 'native-resumable',
+      }),
     );
-    expect(recovered).toMatchObject({
-      stage: 'accepted',
-      messageId: ack.messageId,
-      cursor: ack.cursor,
+    const supervisor = createAccountHostSupervisor({
+      store: f.hostStore,
+      lifetime: signal,
+      process: {
+        async launch() {
+          throw Error('unexpected_launch');
+        },
+        async observe() {
+          return { kind: 'ready', host: replacement, jobId: nextJobId };
+        },
+        recoverPromptAcceptance(key, candidate, active) {
+          return f.hostStore.recoverPromptAcceptance(
+            key,
+            nextJobId,
+            candidate,
+            ack,
+            active,
+          );
+        },
+        recover,
+        withIdleFence: (_host, _active, operation) => operation(null),
+      },
     });
+    await expect(supervisor.acquire(replacement, signal)).resolves.toEqual({
+      kind: 'ready',
+      host: replacement,
+    });
+    expect(recover).toHaveBeenCalledExactlyOnceWith(
+      replacement,
+      expect.objectContaining({
+        stage: 'accepted',
+        messageId: ack.messageId,
+        cursor: ack.cursor,
+      }),
+      expect.any(AbortSignal),
+    );
     await expect(
       f.queue.readPromptAcceptance(f.context, f.a, undefined, requestId),
     ).resolves.toEqual({
       taskId: enqueued.id,
       state: 'running',
       nativeAccepted: true,
-    });
-    await f.hostStore.recordRecovery(replacement, recovered!, {
-      state: 'resume-native',
-      cursor: ack.cursor,
     });
     await expect(f.queue.recoverNext(replacement)).resolves.toMatchObject({
       kind: 'reconcile',

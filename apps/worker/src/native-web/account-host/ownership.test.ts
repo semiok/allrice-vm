@@ -745,16 +745,17 @@ it('keeps a reverse grant proof off the short-read queue during its Team prefere
   const normalProof = vi
     .spyOn(database, 'withDatabaseShortRead')
     .mockImplementation((active, read) => read(transaction, active));
-  const reservedProof = vi
-    .spyOn(database, 'withAccountHostSnapshot')
-    .mockImplementation((_source, active, read) => read(transaction, active));
+  const reservedProof = vi.fn(
+    <T>(_signal: AbortSignal, read: (tx: BusinessTransaction) => Promise<T>) =>
+      read(transaction),
+  );
   const assertExact = vi.fn(async () => {
     dedicated.push(PostgresPersonVmStore.usesDedicatedReads() === true);
     throw rejected;
   });
   const service = createAccountHostReverseService(
     new Map([[current.host.personId, current]]),
-    { assertExact },
+    { assertExact, withDedicatedRead: reservedProof },
     vi.fn(),
   );
   const signal = new AbortController().signal;
@@ -784,7 +785,6 @@ it('keeps a reverse grant proof off the short-read queue during its Team prefere
   await grant(marker.rootId);
   expect(dedicated).toEqual([true, false, false, false]);
   expect(reservedProof).toHaveBeenCalledExactlyOnceWith(
-    source,
     expect.any(AbortSignal),
     expect.any(Function),
   );

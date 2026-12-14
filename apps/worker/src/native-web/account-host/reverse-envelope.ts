@@ -9,7 +9,6 @@ import {
   DEntryAccountHostFenceError,
   createDEntryAccountReadBudget,
   getDatabase,
-  withAccountHostSnapshot,
   withDatabaseShortRead,
   waitForDEntryAccountRead,
   type DEntryAccountReadBudget,
@@ -175,7 +174,11 @@ export type AccountHostCapabilityHandler = (
 
 export function createAccountHostReverseService(
   entries: ReadonlyMap<string, Entry>,
-  { assertExact }: Pick<AccountHostNative, 'assertExact'>,
+  {
+    assertExact,
+    withDedicatedRead,
+  }: Pick<AccountHostNative, 'assertExact'> &
+    Partial<Pick<AccountHostNative, 'withDedicatedRead'>>,
   dispatchCapability: AccountHostCapabilityHandler,
 ): ProductionAccountControlService {
   return {
@@ -442,12 +445,11 @@ export function createAccountHostReverseService(
                     }),
                 );
               }
-              const source = getDatabase();
               const project: Parameters<
-                typeof withAccountHostSnapshot<
+                typeof withDatabaseShortRead<
                   Awaited<ReturnType<typeof currentOrigin>>
                 >
-              >[2] = async (transaction, active) => {
+              >[1] = async (transaction, active) => {
                 lookupStage = 'exact-host';
                 await assertExact(entry, active, true, job.jobId, {
                   transaction,
@@ -467,9 +469,9 @@ export function createAccountHostReverseService(
                 return currentOrigin(entry, id, active, { transaction });
               };
               const read = () =>
-                PostgresPersonVmStore.usesDedicatedReads()
-                  ? withAccountHostSnapshot(source, checking, project)
-                  : withDatabaseShortRead(checking, project, source, {
+                PostgresPersonVmStore.usesDedicatedReads() && withDedicatedRead
+                  ? withDedicatedRead(checking, (tx) => project(tx, checking))
+                  : withDatabaseShortRead(checking, project, getDatabase(), {
                       repeatableRead: true,
                     });
               return watchesToolGrants

@@ -33,8 +33,14 @@ export function createProductionStageAAccountControl(input: AccountHostInput) {
   const native = createAccountHostNative(input, entries);
   const inbox = createAccountHostInbox(input, entries, native);
   const delegate = createAccountHostDelegate(entries, native, inbox);
-  const { control, currentModel, runJournalOwners, recover, close } =
-    createAccountHostLifecycle(input, entries, uploads, native, inbox);
+  const {
+    control,
+    currentModel,
+    runJournalOwners,
+    recover,
+    recoverPromptAcceptance,
+    close,
+  } = createAccountHostLifecycle(input, entries, uploads, native, inbox);
   const dispatch = createAccountHostCapabilityHandler(
     input,
     state,
@@ -49,6 +55,7 @@ export function createProductionStageAAccountControl(input: AccountHostInput) {
     currentModel,
     runJournalOwners,
     recover,
+    recoverPromptAcceptance,
     close,
     openNativeDocument: createAccountHostDocument(
       input,

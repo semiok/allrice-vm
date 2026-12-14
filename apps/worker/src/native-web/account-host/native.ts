@@ -436,6 +436,7 @@ export function createAccountHostNative(
   return {
     assertExact,
     assertOpening,
+    withDedicatedRead: input.store.withDedicatedRead?.bind(input.store),
     readExact,
     assertCarrier,
     call,
