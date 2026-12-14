@@ -54,7 +54,8 @@ const followFailureStages = new Set([
   'follow-host-busy',
 ]);
 const followControlPrefix = '{"type":"follow-publication-';
-const accountDownlinkMaxQueuedFrames = 32;
+// Small terminal bursts must fit while the downstream is ahead by one write.
+const accountDownlinkMaxQueuedFrames = 512;
 const accountDownlinkMaxQueuedBytes = 16 * 1024 * 1024;
 
 const navigationRelays = new Map();
