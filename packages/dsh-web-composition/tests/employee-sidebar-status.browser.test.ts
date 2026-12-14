@@ -209,7 +209,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await composer(a.nativeSessionId).waitFor();
       await aClock.waitFor();
       await aRow.getByRole('img', { name: '已置顶' }).waitFor();
-      await page.getByRole('treeitem', { name: /数据分析.*个工作/ }).click();
+      await page
+        .getByRole('treeitem', { name: '数据分析', exact: true })
+        .click();
       await bRow.waitFor();
       await composer(a.nativeSessionId).waitFor();
       // The native scheduled inbox starts B while A owns the open view.
@@ -218,6 +220,20 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await aRow.locator('svg' + dot('ongoing')).waitFor();
       await bRow.locator(dot('ongoing')).waitFor();
       expect(await aClock.count()).toBe(0);
+      const workingAvatar = page
+        .getByRole('treeitem', { name: '产品策划', exact: true })
+        .locator('svg[data-employee-avatar][data-working="true"]');
+      const avatarDurations = () =>
+        workingAvatar.evaluate((svg) =>
+          svg
+            .getAnimations({ subtree: true })
+            .map((animation) => animation.effect?.getTiming().duration),
+        );
+      expect(await avatarDurations()).toEqual([]);
+      await page.emulateMedia({ reducedMotion: 'no-preference' });
+      expect(await avatarDurations()).toEqual([2400, 2400]);
+      await page.emulateMedia({ reducedMotion: 'reduce' });
+      expect(await avatarDurations()).toEqual([]);
 
       await writeFile(join(fixture, 'release-b'), '');
       await bRow.locator(dot('done')).waitFor();

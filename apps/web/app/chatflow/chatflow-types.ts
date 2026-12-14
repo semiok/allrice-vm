@@ -78,6 +78,9 @@ export interface Employee {
   employeeId: string;
   employeeKey?: string;
   isDefault: boolean;
+  canRename?: boolean;
+  canArchive?: boolean;
+  workCount?: number;
   currentVersion: EmployeeVersion;
   versions: EmployeeVersion[];
 }
@@ -92,6 +95,9 @@ export interface Workspace {
   viewerId?: string | null;
   loginSessionId?: string | null;
   preferences?: UserPreferences;
+  employeeOrderRevision?: number;
+  materialsScienceEnabled?: boolean;
+  writable?: boolean;
   organizationId: string;
   workspaceId: string;
   employees: Employee[];

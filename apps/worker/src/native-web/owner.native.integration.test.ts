@@ -41,6 +41,7 @@ import {
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
 import * as NativeTransport from './transport.js';
+import * as NativeSkillSource from './skill-source.js';
 import {
   NativeAccountWriteCarrierRetired,
   openNativeWebOwner,
@@ -538,6 +539,40 @@ it.skipIf(!cli)(
     };
     const wire = new Map<string, { offers: Offer[]; tools: string[] }>();
     const selected = { sessionId: '', refs: [] as string[], offered: false };
+    const resourceSkill = {
+      name: 'scientific-analysis',
+      revision: 'sha256:' + 'c'.repeat(64),
+    };
+    // The standalone Host has no tenant PG catalogue. Give this synthetic
+    // grant the same source proof as the live skill resource carrier.
+    vi.spyOn(NativeSkillSource, 'nativeWebSkillSource').mockReturnValue({
+      async read(read, signal) {
+        signal.throwIfAborted();
+        if (read.kind !== 'list') return { kind: 'unavailable' };
+        return {
+          kind: 'catalog',
+          entries: selected.refs.includes('workspace.skill.read')
+            ? [
+                {
+                  ...resourceSkill,
+                  description: 'Fixture scientific skill',
+                  userInvocable: false,
+                  modelInvocable: true,
+                },
+              ]
+            : [],
+          ...(read.history && { fence: 'sha256:' + 'd'.repeat(64) }),
+        };
+      },
+      async watch() {
+        return {
+          close: () => true,
+          async throughCommit(signal) {
+            signal.throwIfAborted();
+          },
+        };
+      },
+    });
     const witnesses = new Map<string, string>();
     const arrived = new Set<string>();
     const server = createServer((request, response) => {
@@ -655,7 +690,13 @@ it.skipIf(!cli)(
                 expect(data?.value).toEqual(offer.args);
                 expect(witnesses.has(offer.callId)).toBe(false);
                 witnesses.set(offer.callId, offer.ref);
-                return { outcome: 'result', text: 'voc-qa:' + offer.callId };
+                return {
+                  outcome: 'result',
+                  text: 'voc-qa:' + offer.callId,
+                  ...(offer.ref === 'workspace.skill.read' && {
+                    skillSource: resourceSkill,
+                  }),
+                };
               } catch (error) {
                 failure.reject(error);
                 throw error;

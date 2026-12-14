@@ -1,23 +1,41 @@
 'use client';
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import {
   nativeSubagentActivityUnknown,
   type NativeSubagentRead,
 } from './native-subagent-presentation';
 import {
   Button,
-  IconChevronDownOutlineRegular,
-  IconChevronRightOutlineRegular,
+  IconEllipsisOutlineRegular,
+  IconArchiveOutlineRegular,
+  IconEditOutlineRegular,
+  IconUserOutlineRegular,
   IconClockOutlineRegular,
   IconPlusOutlineRegular,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { useSessionArchive } from './use-session-archive';
 import type { Session, Workspace } from './chatflow-types';
-import { ProjectRowItem, SessionNodeItem } from './dsh-upstream/workspace/Rows';
+import { SessionNodeItem } from './dsh-upstream/workspace/Rows';
+import {
+  Button as WorkbenchButton,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  IconButton,
+} from '@allrice/ui/workbench';
+import type { EmployeeSidebarOrderActions } from './4.0/use-employee-sidebar-order';
+import type { EmployeeSidebarManagement } from './4.0/employee-sidebar-management';
 import {
   employeeAccent,
-  employeeAccentStyle,
   employeeGroups,
   employeePreferenceKey,
   employeeSessionPreview,
@@ -25,6 +43,7 @@ import {
   employeeTranslate,
   readEmployeeExpansion,
 } from './employee-navigation';
+import { EmployeeAvatar } from './employee-avatar';
 import css from './employee-sidebar.module.css';
 import workspaceCss from './dsh-upstream/archive/WorkspaceBrowser.module.css';
 import {
@@ -48,13 +67,18 @@ export function EmployeeSidebarView({
   onEmployeeNavigate,
   onPrepareSession,
   onDetails,
+  onRename,
+  onArchiveEmployee,
+  order,
   archive,
+  directoryPages,
   scheduledSessions,
   renderSessionLeading,
   excludedEmployeeInstanceIds,
   onlyEmployeeInstanceId,
 }: {
   archive?: ReturnType<typeof useSessionArchive>;
+  directoryPages?: EmployeeSidebarManagement['directoryPages'];
   scheduledSessions?: ReadonlySet<string>;
   renderSessionLeading?: (id: string) => ReactNode;
   workspace: Workspace;
@@ -71,18 +95,68 @@ export function EmployeeSidebarView({
   onEmployeeNavigate?: (instanceId: string) => void;
   onPrepareSession?: (id: string) => void;
   onDetails?: (assignmentId: string, returnFocus?: HTMLButtonElement) => void;
+  onRename?: (id: string, opener: HTMLButtonElement) => void;
+  onArchiveEmployee?: (id: string, opener: HTMLButtonElement) => void;
+  order?: EmployeeSidebarOrderActions;
   excludedEmployeeInstanceIds?: ReadonlySet<string>;
   onlyEmployeeInstanceId?: string;
 }) {
   const key = employeePreferenceKey(workspace);
+  const statusId = useId();
   const root = useRef<HTMLDivElement>(null);
   const visibleIds = useRef<string[]>([]);
+  const requestedDirectoryPreviews = useRef(new Set<string>());
   const activeSession = sessions.find((session) => session.id === activeId);
   const reads = nativeReads;
   const [expansion, setExpansion] = useState(() => readEmployeeExpansion(key));
   const [all, setAll] = useState<Record<string, boolean>>({});
   const [rail, setRail] = useState<string | null>(null);
   const latestSelection = useRef(0);
+  const dragSource = useRef<string>(null);
+  const touch = useRef<{ id: string; y: number }>(null);
+  const suppressClick = useRef(false);
+  const [drag, setDrag] = useState<{
+    id: string;
+    target?: string;
+    position?: 'before' | 'after';
+  }>();
+  const [menu, setMenu] = useState<string>();
+  const menuOpener = useRef<HTMLButtonElement>(null);
+
+  function findDropTarget(element: EventTarget | null, y: number) {
+    const heading =
+      element instanceof Element
+        ? element.closest<HTMLElement>('[data-employee-heading]')
+        : null;
+    const target = heading?.dataset.employeeHeading;
+    if (
+      !target ||
+      !heading ||
+      target === dragSource.current ||
+      !order?.ids.includes(target)
+    )
+      return;
+    const bounds = heading.getBoundingClientRect();
+    return {
+      target,
+      position:
+        y < bounds.top + bounds.height / 2
+          ? ('before' as const)
+          : ('after' as const),
+    };
+  }
+
+  function endDrag() {
+    dragSource.current = null;
+    touch.current = null;
+    setDrag(undefined);
+  }
+  function drop(element: EventTarget | null, y: number) {
+    const id = dragSource.current;
+    const next = findDropTarget(element, y);
+    endDrag();
+    if (id && next) void order?.move(id, next.target, next.position);
+  }
   function selectSession(id: string, launcher?: HTMLElement) {
     const order = ++latestSelection.current;
     const row =
@@ -123,22 +197,8 @@ export function EmployeeSidebarView({
       /* Optional preference storage. */
     }
   }, [key, expansion]);
-  const groups = useMemo(
-    () =>
-      employeeGroups(
-        workspace,
-        sessions,
-        activeId,
-        expansion,
-        archive?.filter,
-        archive?.employeeGroups,
-        reads,
-      ).filter(
-        (group) =>
-          !excludedEmployeeInstanceIds?.has(group.key) &&
-          (!onlyEmployeeInstanceId || group.key === onlyEmployeeInstanceId),
-      ),
-    [
+  const groups = useMemo(() => {
+    const rows = employeeGroups(
       workspace,
       sessions,
       activeId,
@@ -146,10 +206,29 @@ export function EmployeeSidebarView({
       archive?.filter,
       archive?.employeeGroups,
       reads,
-      excludedEmployeeInstanceIds,
-      onlyEmployeeInstanceId,
-    ],
-  );
+    ).filter(
+      (group) =>
+        !excludedEmployeeInstanceIds?.has(group.key) &&
+        (!onlyEmployeeInstanceId || group.key === onlyEmployeeInstanceId),
+    );
+    if (!order) return rows;
+    const positions = new Map(order.ids.map((id, index) => [id, index]));
+    return rows.sort(
+      (a, b) =>
+        (positions.get(a.key) ?? Infinity) - (positions.get(b.key) ?? Infinity),
+    );
+  }, [
+    order?.ids,
+    workspace,
+    sessions,
+    activeId,
+    expansion,
+    archive?.filter,
+    archive?.employeeGroups,
+    reads,
+    excludedEmployeeInstanceIds,
+    onlyEmployeeInstanceId,
+  ]);
   useEffect(() => {
     if (!onVisibleSessionsChange) return;
     const visible = new Set<string>();
@@ -179,7 +258,7 @@ export function EmployeeSidebarView({
     return () => observer.disconnect();
   }, [groups, collapsed, all, onVisibleSessionsChange]);
   useEffect(() => {
-    if (collapsed || !archive || archive.loading) return;
+    if (collapsed || directoryPages || !archive || archive.loading) return;
     for (const group of groups) {
       if (
         group.expanded &&
@@ -189,7 +268,28 @@ export function EmployeeSidebarView({
       )
         archive.loadPreview(group.key);
     }
-  }, [archive, collapsed, groups]);
+  }, [archive, collapsed, directoryPages, groups]);
+  useEffect(() => {
+    // The account cursor covers the whole directory. Grab one page when an
+    // employee needs a preview and leave any further pages to the reader.
+    const missing = new Set(
+      !collapsed && directoryPages
+        ? groups
+            .filter(
+              (group) =>
+                group.expanded &&
+                group.sessions.length <
+                  Math.min(employeeSessionPreviewLimit, group.sessionCount),
+            )
+            .map(({ key }) => key)
+        : [],
+    );
+    const pending = [...missing].some(
+      (id) => !requestedDirectoryPreviews.current.has(id),
+    );
+    requestedDirectoryPreviews.current = missing;
+    if (pending && directoryPages?.hasMore()) directoryPages.loadMore();
+  }, [collapsed, directoryPages, groups]);
   if (!groups.length) return <p className={css.empty}>当前没有可用员工</p>;
   const prepareSession = (target: EventTarget) => {
     if (!(target instanceof Element)) return;
@@ -206,6 +306,22 @@ export function EmployeeSidebarView({
       aria-label="员工与工作"
       onPointerOver={(event) => prepareSession(event.target)}
       onFocusCapture={(event) => prepareSession(event.target)}
+      onDragOver={(event) => {
+        if (!dragSource.current) return;
+        const next = findDropTarget(event.target, event.clientY);
+        if (next) {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+        }
+        setDrag({ id: dragSource.current, ...next });
+      }}
+      onDrop={(event) => {
+        if (!dragSource.current) return;
+        event.preventDefault();
+        drop(event.target, event.clientY);
+      }}
+      onDragEnd={endDrag}
+      onScroll={() => setMenu(undefined)}
       onKeyDown={(event) => {
         if (event.key === 'Escape' && rail) {
           event.stopPropagation();
@@ -223,6 +339,7 @@ export function EmployeeSidebarView({
         );
         const color = employee?.currentVersion.manifest.appearance?.accentColor;
         const accent = employeeAccent(group.label, color);
+        const working = group.working;
         if (collapsed) {
           const history: Session[] = [];
           if (rail === group.key) {
@@ -253,7 +370,6 @@ export function EmployeeSidebarView({
                 type="button"
                 className={css.avatar}
                 data-accent={accent}
-                style={employeeAccentStyle(group.label, color)}
                 aria-label={group.label}
                 aria-expanded={rail === group.key}
                 onFocus={() => setRail(group.key)}
@@ -262,7 +378,12 @@ export function EmployeeSidebarView({
                   setRail(group.key);
                 }}
               >
-                {Array.from(group.label)[0]}
+                <EmployeeAvatar
+                  name={group.label}
+                  accentColor={color}
+                  size={28}
+                  working={working}
+                />
               </Button>
               {rail === group.key && (
                 <div
@@ -325,15 +446,24 @@ export function EmployeeSidebarView({
             </div>
           );
         }
+        const canMove =
+          !!order &&
+          order.ids.includes(group.key) &&
+          !order.busy &&
+          !onlyEmployeeInstanceId;
         const preview = employeeSessionPreview(group.sessions, activeId);
         const rows = all[group.key] ? group.sessions : preview.rows;
         const pagination = archive?.employeePages?.[group.key];
         const needsPreview =
+          !directoryPages &&
           !!archive &&
           group.sessions.length <
             Math.min(employeeSessionPreviewLimit, group.sessionCount) &&
           (!pagination || pagination.loading || !!pagination.error);
-        const hasMore = archive?.hasMore(group.key);
+        const hasMore = directoryPages
+          ? directoryPages.hasMore() &&
+            group.sessions.length < group.sessionCount
+          : archive?.hasMore(group.key);
         const remaining = Math.max(0, group.sessionCount - rows.length);
         return (
           <section
@@ -344,7 +474,7 @@ export function EmployeeSidebarView({
             <div
               className={css.employeeCard}
               data-accent={accent}
-              style={employeeAccentStyle(group.label, color)}
+              data-employee-heading={group.key}
               data-active={
                 (showSelection &&
                   (group.containsCurrent ||
@@ -352,47 +482,140 @@ export function EmployeeSidebarView({
                       pendingEmployeeAssignmentId === group.key))) ||
                 undefined
               }
+              data-expanded={group.expanded || undefined}
+              data-dragging={drag?.id === group.key || undefined}
+              data-insert={
+                drag?.target === group.key ? drag?.position : undefined
+              }
+              draggable={canMove}
+              onDragStart={(event) => {
+                if (
+                  !canMove ||
+                  (event.target instanceof Element &&
+                    event.target.closest('[data-employee-actions]'))
+                ) {
+                  event.preventDefault();
+                  return;
+                }
+                dragSource.current = group.key;
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData('text/plain', group.key);
+                setMenu(undefined);
+                setDrag({ id: group.key });
+              }}
             >
-              <div className={css.header}>
-                <ProjectRowItem
-                  group={group}
-                  title={
-                    <span className={css.employeeTitle}>
-                      <span className={css.employeeName}>{group.label}</span>
-                      <IconChevronDownOutlineRegular
-                        className={css.expandIcon}
-                        size={12}
-                      />
-                    </span>
+              <WorkbenchButton
+                variant="ghost"
+                size="inline"
+                className={css.employeeToggle}
+                type="button"
+                role="treeitem"
+                data-row-key={`workspace:${group.key}`}
+                tabIndex={0}
+                aria-label={group.label}
+                aria-describedby={statusId + group.key}
+                aria-expanded={group.expanded}
+                aria-keyshortcuts={
+                  canMove ? 'Alt+ArrowUp Alt+ArrowDown' : undefined
+                }
+                onClick={(event) => {
+                  if (suppressClick.current && event.detail > 0) {
+                    suppressClick.current = false;
+                    return;
                   }
-                  description={
-                    <span className={css.meta}>
-                      <span>{group.sessionCount} 个工作</span>
-                    </span>
-                  }
-                  leading={
-                    <span className={css.initial}>
-                      {Array.from(group.label)[0]}
-                    </span>
-                  }
-                  onToggle={() => {
-                    setExpansion((current) => ({
-                      ...current,
-                      [group.key]: !group.expanded,
-                    }));
+                  setExpansion((current) => ({
+                    ...current,
+                    [group.key]: !group.expanded,
+                  }));
+                  if (group.expanded)
+                    setAll((current) => ({ ...current, [group.key]: false }));
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    !canMove ||
+                    !order ||
+                    !event.altKey ||
+                    !['ArrowUp', 'ArrowDown'].includes(event.key)
+                  )
+                    return;
+                  event.preventDefault();
+                  const index = order.ids.indexOf(group.key);
+                  const before = event.key === 'ArrowUp';
+                  const target = order.ids[index + (before ? -1 : 1)];
+                  if (target)
+                    void order.move(
+                      group.key,
+                      target,
+                      before ? 'before' : 'after',
+                    );
+                }}
+              >
+                <span
+                  className={canMove ? css.touchDrag : undefined}
+                  onPointerDown={(event) => {
+                    suppressClick.current = false;
+                    if (!canMove || event.pointerType !== 'touch') return;
+                    event.currentTarget.setPointerCapture(event.pointerId);
+                    touch.current = { id: group.key, y: event.clientY };
                   }}
-                  t={employeeTranslate}
-                />
+                  onPointerMove={(event) => {
+                    if (
+                      touch.current?.id !== group.key ||
+                      (Math.abs(event.clientY - touch.current.y) < 8 &&
+                        !dragSource.current)
+                    )
+                      return;
+                    dragSource.current = group.key;
+                    const element = document.elementFromPoint(
+                      event.clientX,
+                      event.clientY,
+                    );
+                    setDrag({
+                      id: group.key,
+                      ...findDropTarget(element, event.clientY),
+                    });
+                  }}
+                  onPointerUp={(event) => {
+                    if (!touch.current) return;
+                    suppressClick.current = !!dragSource.current;
+                    drop(
+                      document.elementFromPoint(event.clientX, event.clientY),
+                      event.clientY,
+                    );
+                  }}
+                  onPointerCancel={endDrag}
+                >
+                  <EmployeeAvatar
+                    name={group.label}
+                    accentColor={color}
+                    size={28}
+                    working={working}
+                  />
+                </span>
+                <span className={css.employeeCopy}>
+                  <span className={css.employeeName}>{group.label}</span>
+                  <span id={statusId + group.key} className={css.meta}>
+                    {working ? (
+                      <span className={css.working}>工作中 · </span>
+                    ) : null}
+                    {group.sessionCount || working
+                      ? group.sessionCount + ' 个工作'
+                      : '空闲待命'}
+                  </span>
+                </span>
+              </WorkbenchButton>
+              <div className={css.actions} data-employee-actions>
                 {onNewSession && employee && (
                   <Tooltip
                     label={`和 ${group.label} 开新会话`}
                     side="bottom"
                     align="end"
                   >
-                    <Button
-                      size="sm"
+                    <IconButton
+                      variant="ghost"
+                      size="xs"
                       type="button"
-                      className={css.newChat}
+                      className={css.action}
                       aria-label={`和 ${group.label} 开新会话`}
                       onClick={() => {
                         setExpansion((current) => ({
@@ -402,22 +625,71 @@ export function EmployeeSidebarView({
                         onNewSession(group.key);
                       }}
                     >
-                      <IconPlusOutlineRegular size={16} />
-                    </Button>
+                      <IconPlusOutlineRegular size={15} />
+                    </IconButton>
                   </Tooltip>
                 )}
                 {onDetails && hasDetails && (
-                  <Button
-                    size="sm"
-                    type="button"
-                    className={css.info}
-                    aria-label={`查看${group.label}详情`}
-                    title={`${group.label}介绍`}
-                    onClick={() => onDetails(group.key)}
+                  <DropdownMenu
+                    open={menu === group.key}
+                    onOpenChange={(open) =>
+                      setMenu(open ? group.key : undefined)
+                    }
                   >
-                    <span>详情</span>
-                    <IconChevronRightOutlineRegular size={13} />
-                  </Button>
+                    <DropdownMenuTrigger
+                      render={
+                        <IconButton
+                          variant="ghost"
+                          size="xs"
+                          className={css.action}
+                          aria-label={`${group.label}的员工操作`}
+                          onClick={(event) => {
+                            menuOpener.current = event.currentTarget;
+                          }}
+                          onKeyDown={(event) => {
+                            menuOpener.current = event.currentTarget;
+                          }}
+                        >
+                          <IconEllipsisOutlineRegular size={15} />
+                        </IconButton>
+                      }
+                    />
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem
+                        onClick={() =>
+                          onDetails(group.key, menuOpener.current ?? undefined)
+                        }
+                      >
+                        <IconUserOutlineRegular size={15} /> 员工详情
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        disabled={
+                          !onRename ||
+                          workspace.writable !== true ||
+                          !employee?.canRename
+                        }
+                        onClick={() => {
+                          if (menuOpener.current)
+                            onRename?.(group.key, menuOpener.current);
+                        }}
+                      >
+                        <IconEditOutlineRegular size={15} /> 重命名
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        disabled={
+                          !onArchiveEmployee ||
+                          workspace.writable !== true ||
+                          !employee?.canArchive
+                        }
+                        onClick={() => {
+                          if (menuOpener.current)
+                            onArchiveEmployee?.(group.key, menuOpener.current);
+                        }}
+                      >
+                        <IconArchiveOutlineRegular size={15} /> 归档员工
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 )}
               </div>
             </div>
@@ -511,6 +783,7 @@ export function EmployeeSidebarView({
                   pagination?.error) && (
                   <Button
                     size="sm"
+                    variant="ghost"
                     className={css.more}
                     type="button"
                     disabled={archive?.loading || pagination?.loading}
@@ -520,7 +793,10 @@ export function EmployeeSidebarView({
                         return;
                       }
                       setAll((current) => ({ ...current, [group.key]: true }));
-                      if (hasMore) archive?.loadMore(group.key);
+                      if (hasMore) {
+                        if (directoryPages) directoryPages.loadMore();
+                        else archive?.loadMore(group.key);
+                      }
                     }}
                   >
                     {pagination?.loading

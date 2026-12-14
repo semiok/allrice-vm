@@ -17,17 +17,6 @@
   padding: 16px 24px;
   border-bottom: 1px solid var(--ar-border-subtle);
 }
-.avatar {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: var(--ar-surface-subtle);
-  color: var(--ar-text-secondary);
-  font-size: 16px;
-}
 .identity h2 {
   margin: 0;
   font-size: 16px;

@@ -541,6 +541,9 @@ function EmployeeDetailsReader(props: EmployeeDetailsDialogProps) {
       closeDisabled={!!editor && saving}
       title={editor ? '编辑人设' : 'AI 员工详情'}
       focusEditor={!!editor?.instance}
+      // The sidebar restores focus for a dismissal and passes it to a
+      // plugin when the details dialog hands off to a different surface.
+      restoreFocusOnClose={false}
       form={!!(editor?.instance && data)}
     >
       {editor?.instance && data ? (

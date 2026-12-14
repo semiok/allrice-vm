@@ -317,6 +317,12 @@ export function installEmployeeProductOwner(ctx: Context) {
     if (previous?.tree && previous.tree.activeId !== thread)
       sidebar.update({
         ...previous,
+        activeNativeEmployee: activeNativeSession
+          ? {
+              sessionId: activeNativeSession,
+              employeeInstanceId: selection.employeeInstanceId,
+            }
+          : undefined,
         tree: { ...previous.tree, activeId: thread },
       });
     reflectNativeTitle?.();
@@ -836,6 +842,10 @@ export function installEmployeeProductOwner(ctx: Context) {
       );
       const initial: EmployeeSidebarSnapshot = {
         settingsOpen: false,
+        activeNativeEmployee: {
+          sessionId: activeNativeSession ?? nativeSessionId,
+          employeeInstanceId: selection.employeeInstanceId,
+        },
         tree: {
           workspace,
           sessions,
@@ -962,6 +972,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             if (session.archivedAt && session.id === activeThreadId)
               navigate(selection.employeeInstanceId, undefined, true);
           },
+          onDirectoryChanged: directoryChanged,
           onEmployeeChanged(instance) {
             const current = sidebar.getSnapshot();
             if (

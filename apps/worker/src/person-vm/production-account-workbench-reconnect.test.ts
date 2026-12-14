@@ -168,6 +168,7 @@ async function createReconnectHarness(idleMs: number) {
       workspaceId: root.workspaceId,
       viewerId: root.personId,
       employees: [],
+      employeeOrderRevision: 0,
       sessions: [],
     },
   };

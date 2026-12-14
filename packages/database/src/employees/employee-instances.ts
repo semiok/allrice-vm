@@ -1,3 +1,4 @@
+import { updateEmployeeSidebarMembership } from './employee-sidebar-order.ts';
 import { notifyNativeRosterInsert } from './native-roster-notification.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -1195,7 +1196,7 @@ export async function createEmployeeInstance(
   const create = async (tx: Tx) => {
     // A personal instance starts from the authenticated member, without a
     // pre-existing assignment. Keep the legacy path's assignment lock.
-    await authority(scope, tx, assigned ? true : 'update_user');
+    await authority(scope, tx, 'update_user');
     const ownerId = actorId(scope);
     if (!assigned && value.expectedOwnerId !== ownerId)
       throw new DataAccessError('authorization_denied');
@@ -1242,7 +1243,14 @@ export async function createEmployeeInstance(
     const id = randomUUID();
     const current = assigned
       ? existingAssignment!
-      : await createPersonalEmployeeSource(tx, scope, ownerId, id);
+      : (
+          await createPersonalEmployeeSources(
+            tx,
+            { ...scope, workspaceId: value.workspaceId },
+            ownerId,
+            [id],
+          )
+        )[0]!;
     const profile = assigned
       ? value.profile
       : {
@@ -1273,13 +1281,24 @@ export async function createEmployeeInstance(
     });
     if (!assigned && !(await readContentPrincipal(scope, tx))?.writable)
       throw new DataAccessError('authorization_denied');
-    if (released)
+    if (released) {
+      await updateEmployeeSidebarMembership(
+        tx,
+        {
+          organizationId: scope.organizationId,
+          workspaceId: value.workspaceId,
+          personId: ownerId,
+        },
+        [id],
+        'prepend',
+      );
       await prepareTenantCloudGrants(tx, {
         organizationId: scope.organizationId,
         workspaceId: scope.workspaceId,
         personIds: [ownerId],
         kinds: ['browser'],
       });
+    }
     return { result, released, ownerId };
   };
   if (transaction) return (await create(transaction)).result;
@@ -1298,40 +1317,107 @@ export async function createEmployeeInstance(
 /** Persist the ownership and version expected by existing readers. Using the
  * instance id as its private assignment id keeps general materialization
  * idempotent: this single custom instance is the assignment's root instance. */
-async function createPersonalEmployeeSource(
+async function createPersonalEmployeeSources(
+  tx: Tx,
+  scope: Pick<RequestContext, 'organizationId'> & { workspaceId: string },
+  ownerId: string,
+  ids: readonly string[],
+) {
+  const modelPolicy = await platformEmployeeModelPolicy(tx);
+  const sources = ids.map((id) => {
+    const employeeId = randomUUID();
+    const versionId = randomUUID();
+    const key = `personal-${employeeId}`;
+    const manifest = employeeManifest({
+      key,
+      // Company administration reads this generic version. The owner's
+      // personal profile is written only to the instance and revisions.
+      name: '自定义员工',
+      description: '个人自定义员工',
+      applicableScenarios: [],
+      behaviorRules: [],
+      toolNames: [],
+      runtimePolicy: { harness: 'dsh', ...modelPolicy },
+    });
+    return {
+      id,
+      employee_id: employeeId,
+      employee_version_id: versionId,
+      key,
+      manifest,
+      checksum: employeeManifestChecksum(manifest),
+    };
+  });
+  const payload = tx.json(sources);
+  await tx`insert into allrice_employees (id,organization_id,workspace_id,employee_key,name)
+    select s.employee_id,${scope.organizationId}::uuid,${scope.workspaceId}::uuid,s.key,s.manifest->>'name'
+    from jsonb_to_recordset(${payload}) s(employee_id uuid,key text,manifest jsonb)
+    order by s.employee_id`;
+  await tx`insert into allrice_employee_versions
+    (id,organization_id,workspace_id,employee_id,version,name,description,model,system_prompt,capabilities,manifest,provider_snapshot,skill_version_ids,config_checksum)
+    select s.employee_version_id,${scope.organizationId}::uuid,${scope.workspaceId}::uuid,s.employee_id,1,
+      s.manifest->>'name',s.manifest->>'description',s.manifest#>>'{provider,model}',
+      s.manifest->>'systemPrompt',s.manifest->'capabilities',s.manifest,s.manifest->'provider',
+      s.manifest->'skillVersionIds',s.checksum
+    from jsonb_to_recordset(${payload}) s(employee_id uuid,employee_version_id uuid,manifest jsonb,checksum text)
+    order by s.employee_version_id`;
+  await tx`insert into allrice_employee_assignments
+    (id,organization_id,workspace_id,employee_id,employee_version_id,user_id,is_default,active,assigned_by)
+    select s.id,${scope.organizationId}::uuid,${scope.workspaceId}::uuid,s.employee_id,
+      s.employee_version_id,${ownerId}::uuid,false,true,${ownerId}::uuid
+    from jsonb_to_recordset(${payload}) s(id uuid,employee_id uuid,employee_version_id uuid)
+    order by s.id`;
+  return sources;
+}
+
+/** Persist a pre-authorized personal batch, using the same source and first
+ * revision representation as personal creation. The caller owns admission. */
+export async function createPersonalEmployeeBatch(
   tx: Tx,
   scope: RequestContext & { workspaceId: string },
   ownerId: string,
-  id: string,
+  profiles: readonly EmployeeInstanceProfile[],
 ) {
-  const employeeId = randomUUID();
-  const versionId = randomUUID();
-  const key = `personal-${employeeId}`;
-  const manifest = employeeManifest({
-    key,
-    // Company administration can read the source version. The owner's
-    // personal profile is written only to their instance and its revisions.
-    name: '自定义员工',
-    description: '个人自定义员工',
-    applicableScenarios: [],
-    behaviorRules: [],
-    toolNames: [],
-    runtimePolicy: {
-      harness: 'dsh',
-      ...(await platformEmployeeModelPolicy(tx)),
-    },
+  const ids = profiles.map(() => randomUUID());
+  const sources = await createPersonalEmployeeSources(tx, scope, ownerId, ids);
+  const inputs = sources.map((source, index) => ({
+    id: source.id,
+    version: source.employee_version_id,
+    request_id: randomUUID(),
+    profile: profiles[index]!,
+  }));
+  const rows = await tx<InstanceRow[]>`insert into allrice_employee_instances
+    (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,profile,creation_request_id,creation_input)
+    select r.id,${scope.organizationId}::uuid,${scope.workspaceId}::uuid,${ownerId}::uuid,r.id,'custom',
+      r.version,r.profile,r.request_id,jsonb_build_object(
+        'workspaceId',${scope.workspaceId}::text,'expectedOwnerId',${ownerId}::text,
+        'requestId',r.request_id,'profile',r.profile
+      )
+    from jsonb_to_recordset(${tx.json(inputs)}) r(id uuid, version uuid, request_id uuid, profile jsonb)
+    order by r.id returning *, creation_version_id current_version_id`;
+  const instances = await mapInstances(rows, tx);
+  const byId = new Map(instances.map((instance) => [instance.id, instance]));
+  const result = ids.map((id) => byId.get(id)!);
+  const revisionRows = result.map((instance) => ({
+    id: instance.id,
+    profile: instance.profile,
+    response: instance,
+  }));
+  await tx`insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation,response)
+    select r.id,1,r.profile,'create',r.response
+    from jsonb_to_recordset(${tx.json(revisionRows)}) r(id uuid,profile jsonb,response jsonb)
+    order by r.id`;
+  await tx`insert into allrice_audit_events
+    (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id)
+    select ${scope.organizationId}::uuid,${scope.workspaceId}::uuid,${ownerId}::uuid,
+      'employee.instance.create','employee_instance',r.id,'allowed','employee_market_hire',${scope.requestId}
+    from unnest(${tx.array(ids)}::uuid[]) r(id) order by r.id`;
+  await notifyNativeRosterInsert(tx, 'allrice_employee_instances', {
+    organizationId: scope.organizationId,
+    workspaceId: scope.workspaceId,
+    personId: ownerId,
   });
-  await tx`insert into allrice_employees (id,organization_id,workspace_id,employee_key,name)
-    values(${employeeId},${scope.organizationId},${scope.workspaceId},${key},${manifest.name})`;
-  await tx`insert into allrice_employee_versions
-    (id,organization_id,workspace_id,employee_id,version,name,description,model,system_prompt,capabilities,manifest,provider_snapshot,skill_version_ids,config_checksum)
-    values(${versionId},${scope.organizationId},${scope.workspaceId},${employeeId},1,${manifest.name},${manifest.description},
-      ${manifest.provider.model},${manifest.systemPrompt},${tx.json(manifest.capabilities)},${tx.json(manifest)},
-      ${tx.json(manifest.provider)},${tx.json(manifest.skillVersionIds)},${employeeManifestChecksum(manifest)})`;
-  await tx`insert into allrice_employee_assignments
-    (id,organization_id,workspace_id,employee_id,employee_version_id,user_id,is_default,active,assigned_by)
-    values(${id},${scope.organizationId},${scope.workspaceId},${employeeId},${versionId},${ownerId},false,true,${ownerId})`;
-  return { id, employee_version_id: versionId };
+  return result;
 }
 
 export async function updateEmployeeInstance(
@@ -1538,11 +1624,8 @@ export async function changeEmployeeInstanceLifecycle(
     context = { ...contextInput, workspaceId: value.workspaceId };
   const database = getDatabase();
   const mutate = async (tx: Tx) => {
-    await authority(
-      context,
-      tx,
-      value.operation === 'restore' ? 'update_user' : true,
-    );
+    await tx`set local lock_timeout='500ms'`;
+    await authority(context, tx, 'update_user');
     const before = await getEmployeeInstanceForHistory(context, id, tx);
     const restoresNativeEmployee =
       value.operation === 'restore' &&
@@ -1626,6 +1709,17 @@ export async function changeEmployeeInstanceLifecycle(
       );
     const result = await getEmployeeInstanceForHistory(context, id, tx);
     await tx`update allrice_employee_instance_revisions set response=${tx.json(result)} where instance_id=${id} and revision=${revision}`;
+    if (value.operation === 'archive' || restoresNativeEmployee)
+      await updateEmployeeSidebarMembership(
+        tx,
+        {
+          organizationId: context.organizationId,
+          workspaceId: value.workspaceId,
+          personId: actorId(context),
+        },
+        [id],
+        value.operation === 'archive' ? 'remove' : 'prepend',
+      );
     await auditInstance(tx, context, id, value.operation);
     return result;
   };

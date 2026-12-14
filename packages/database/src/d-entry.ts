@@ -1,8 +1,15 @@
+import {
+  activeDirectoryAssignments,
+  activeDirectoryDeployment,
+  directoryAssignmentVersion,
+} from './employees/employee-directory-sql.ts';
+import { employeeSidebarOrderJoin } from './employees/employee-sidebar-order.ts';
 import { Buffer } from 'node:buffer';
 import {
   DEntryAccountWorkbenchRootSchema,
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
+  EmployeeAccentColorSchema,
   EmployeeInstanceProfileSchema,
   UuidSchema,
   hasDEntryPersonRelease,
@@ -40,6 +47,7 @@ import {
   accountDelegationPublished,
 } from './d-entry-delegation.ts';
 import { personalInstanceNameSql } from './employees/employee-instance-policy.ts';
+import { isOrganizationMaterialsSciencePackEnabled } from './science-citation-gate.ts';
 
 type EntryReader = ReturnType<typeof getDatabase> | TransactionSql;
 
@@ -107,31 +115,6 @@ export class DEntrySavedThreadUnavailable extends DataAccessError {
     super('not_found');
     this.name = 'DEntrySavedThreadUnavailable';
   }
-}
-
-function activeDirectoryAssignments(sql: TransactionSql) {
-  return sql`
-    join allrice_employee_assignments a on a.id=i.assignment_id
-      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
-      and a.user_id=i.owner_id and a.active
-    ${directoryAssignmentVersion(sql)}
-    where i.archived_at is null and ${activeDirectoryDeployment(sql)}`;
-}
-
-function directoryAssignmentVersion(sql: TransactionSql) {
-  return sql`
-    join allrice_employees e on e.id=a.employee_id
-      and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
-      and e.status='active'
-    join allrice_employee_versions v on v.id=a.employee_version_id
-      and v.employee_id=e.id and v.organization_id=a.organization_id
-      and v.workspace_id=a.workspace_id`;
-}
-
-function activeDirectoryDeployment(sql: TransactionSql) {
-  return sql`not exists(select 1 from allrice_platform_employee_tenant_assignments d
-        where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
-          and d.tenant_employee_id=a.employee_id and not d.active)`;
 }
 
 type EntryOwner = { organizationId: string; personId: string };
@@ -571,36 +554,52 @@ async function readDirectoryEmployees(
       employee_version_id: string;
       employee_id: string;
       name: string;
+      inherited_accent: string | null;
       is_default: boolean;
+      is_rice: boolean;
+      order_revision: number;
     }[]
   >`
     select i.id,i.kind,i.profile,a.id assignment_id,a.employee_version_id,
-      v.employee_id,v.name,a.is_default
+      v.employee_id,v.name,a.is_default,v.manifest#>>'{appearance,accentColor}' inherited_accent,
+      i.kind='general' and ${personalInstanceNameSql(sql)} is_rice,
+      coalesce(pref.revision,0) order_revision
     from allrice_employee_instances i
+    ${employeeSidebarOrderJoin(sql, identity)}
     ${activeDirectoryAssignments(sql)}
     and i.organization_id=${identity.organizationId} and i.workspace_id=${identity.workspaceId}
     and i.owner_id=${identity.personId}
     ${documentOnly ? sql`and i.id=${identity.employeeInstanceId}` : sql``}
-    order by i.kind desc,i.created_at,i.id`;
-  return rows.map((row) => {
-    const profile = EmployeeInstanceProfileSchema.parse(row.profile);
-    const currentVersion = {
-      id: row.employee_version_id,
-      manifest: {
-        name: profile.name ?? row.name,
-        description: profile.description,
-        appearance: profile.appearance,
-      },
-    };
-    return {
-      id: row.assignment_id,
-      instanceId: row.id,
-      employeeId: row.employee_id,
-      isDefault: row.is_default && row.kind === 'general',
-      currentVersion,
-      versions: [currentVersion],
-    };
-  });
+    order by pref.position nulls last,i.kind desc,i.created_at,i.id`;
+  return {
+    orderRevision: rows[0]?.order_revision ?? 0,
+    employees: rows.map((row) => {
+      const profile = EmployeeInstanceProfileSchema.parse(row.profile);
+      const accentColor =
+        profile.appearance?.accentColor ??
+        EmployeeAccentColorSchema.safeParse(row.inherited_accent).data;
+      const currentVersion = {
+        id: row.employee_version_id,
+        manifest: {
+          name: profile.name ?? row.name,
+          description: profile.description,
+          appearance: accentColor
+            ? { ...profile.appearance, accentColor }
+            : profile.appearance,
+        },
+      };
+      return {
+        id: row.assignment_id,
+        instanceId: row.id,
+        employeeId: row.employee_id,
+        isDefault: row.is_default && row.kind === 'general',
+        canRename: row.kind === 'custom' || row.is_rice,
+        canArchive: !row.is_rice,
+        currentVersion,
+        versions: [currentVersion],
+      };
+    }),
+  };
 }
 
 async function readAccountDirectorySessions(
@@ -640,6 +639,27 @@ async function readAccountDirectorySessions(
     pending_approval: boolean;
     pending_question: boolean;
   };
+  const visibleSessions = sql`
+      from allrice_chat_sessions s
+      left join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${vmId}
+        and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
+        and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
+        and n.parent_native_session_id is null
+      join allrice_employee_instances i on i.id=s.employee_instance_id
+      join allrice_employee_versions v on v.id=s.employee_version_id
+      where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
+        and s.employee_instance_id=any(${employeeIds}::uuid[])
+        and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
+        ${candidates ? sql`and n.native_session_id=any(${candidates}::text[])` : sql``}
+        and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
+        and (
+          n.native_session_id is not null
+          or exists (
+            select 1 from person_virtual_machines v
+            where v.person_id=s.owner_id and v.organization_id=s.organization_id
+              and v.vm_id=${vmId} and ${accountThreadOnPurgedPriorDisk(sql)}
+          )
+        )`;
   const queryRows = (
     filterThreadId: string | null,
     pageCursor: ReturnType<typeof decodeAccountDirectoryCursor>,
@@ -668,27 +688,8 @@ async function readAccountDirectorySessions(
         exists(select 1 from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
           join allrice_task_questions q on q.run_id=er.run_id and q.pending
           where er.session_id=s.id and er.owner_id=${personId} and r.state in ('queued','running')) pending_question
-      from allrice_chat_sessions s
-      left join allrice_d_entry_employee_sessions n on n.thread_id=s.id and n.vm_id=${vmId}
-        and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
-        and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
-        and n.parent_native_session_id is null
-      join allrice_employee_instances i on i.id=s.employee_instance_id
-      join allrice_employee_versions v on v.id=s.employee_version_id
-      where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
-        and s.employee_instance_id=any(${employeeIds}::uuid[])
-        and s.archived_at is null and s.visibility='private' and s.execution_generation='4.0'
-        ${candidates ? sql`and n.native_session_id=any(${candidates}::text[])` : sql``}
+      ${visibleSessions}
         ${filterThreadId ? sql`and s.id=${filterThreadId}` : sql``}
-        and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
-        and (
-          n.native_session_id is not null
-          or exists (
-            select 1 from person_virtual_machines v
-            where v.person_id=s.owner_id and v.organization_id=s.organization_id
-              and v.vm_id=${vmId} and ${accountThreadOnPurgedPriorDisk(sql)}
-          )
-        )
         and (
           ${pageCursor?.updatedAt ?? null}::text::timestamptz is null
           or ((s.pinned_at is not null and s.archived_at is null), s.updated_at, s.id)
@@ -720,8 +721,25 @@ async function readAccountDirectorySessions(
     const [anchor] = await queryRows(options.anchorThreadId, null, 1);
     if (anchor) page.push(anchor);
   }
+  const workCounts =
+    !candidates && !threadId
+      ? new Map(
+          (
+            await sql<{ employee_instance_id: string; count: number }[]>`
+              select s.employee_instance_id,count(*)::int count
+              ${visibleSessions}
+                and not ${accountDelegationPrepared(sql)}
+              group by s.employee_instance_id
+            `
+          ).map(({ employee_instance_id, count }) => [
+            employee_instance_id,
+            count,
+          ]),
+        )
+      : undefined;
   const rows = page;
   return {
+    workCounts,
     sessions: rows.map((row) => ({
       id: row.id,
       organizationId,
@@ -871,7 +889,7 @@ export async function readDEntryEmployeeDirectoryProjection(
       throw new DataAccessError('authorization_denied');
     if (options.documentOnly)
       await getEmployeeInstance(scope, identity.employeeInstanceId, sql);
-    const employees = await readDirectoryEmployees(
+    const { employees, orderRevision } = await readDirectoryEmployees(
       sql,
       identity,
       options.documentOnly,
@@ -926,8 +944,22 @@ export async function readDEntryEmployeeDirectoryProjection(
           )))
     )
       throw new DataAccessError('not_found');
+    const workCounts = account?.workCounts;
+    const materialsScienceEnabled = options.accountVmId
+      ? await isOrganizationMaterialsSciencePackEnabled(
+          identity.organizationId,
+          sql,
+        )
+      : undefined;
     return {
-      employees,
+      employees: employees.map((employee) => ({
+        ...employee,
+        ...(workCounts && {
+          workCount: workCounts.get(employee.instanceId) ?? 0,
+        }),
+      })),
+      orderRevision,
+      materialsScienceEnabled,
       sessions,
       roots: account?.roots ?? [],
       nextCursor: account?.nextCursor ?? null,
@@ -965,9 +997,11 @@ export async function readDEntryEmployeeDirectoryProjection(
       workspaceId: identity.workspaceId,
       viewerId: identity.personId,
       employees: result.employees,
+      employeeOrderRevision: result.orderRevision,
       sessions: result.sessions,
       ...(options.accountVmId && {
         writable: currentPrincipal?.writable === true,
+        materialsScienceEnabled: result.materialsScienceEnabled === true,
       }),
     },
     roots: result.roots,

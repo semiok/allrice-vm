@@ -38,8 +38,29 @@ export interface ChatSidebarFrameProps {
   onOpenVocationalSkills?: () => void;
   onPrefetchVocationalSkills?: () => void;
   vocationalSkillsActive?: boolean;
+  onOpenEmployeeMarket?: () => void;
+  employeeMarketActive?: boolean;
+  employeeCount?: number;
   onOpenArchive?: () => void;
   employeeArchiveOpen?: boolean;
+}
+
+function EmployeeMarketIcon() {
+  return (
+    <svg
+      width="18"
+      height="18"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M5 9h14v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V9Zm4 0V6a3 3 0 0 1 6 0v3m-10 5h14" />
+    </svg>
+  );
 }
 
 /** Shared AllRice navigation markup; data and command owners are supplied. */
@@ -59,6 +80,9 @@ export function ChatSidebarFrame({
   onOpenVocationalSkills,
   onPrefetchVocationalSkills,
   vocationalSkillsActive = false,
+  onOpenEmployeeMarket,
+  employeeMarketActive = false,
+  employeeCount,
   onOpenArchive,
   employeeArchiveOpen = false,
 }: ChatSidebarFrameProps) {
@@ -318,6 +342,19 @@ export function ChatSidebarFrame({
                     <span>职业技能</span>
                   </Button>
                 )}
+                {onOpenEmployeeMarket && (
+                  <Button
+                    size="md"
+                    variant="ghost"
+                    className={styles.mobileActionRow}
+                    aria-label="员工市场"
+                    aria-current={employeeMarketActive ? 'page' : undefined}
+                    onClick={onOpenEmployeeMarket}
+                  >
+                    <EmployeeMarketIcon />
+                    <span>员工市场</span>
+                  </Button>
+                )}
                 <Button
                   size="md"
                   variant="ghost"
@@ -332,7 +369,11 @@ export function ChatSidebarFrame({
               </div>
 
               <div className={styles.mobileSectionDivider} aria-hidden="true" />
-              <p className={styles.mobileSectionLabel}>AI 员工与会话</p>
+              <p className={styles.mobileSectionLabel}>
+                {onOpenEmployeeMarket
+                  ? `我的员工 ${employeeCount ?? 0}`
+                  : 'AI 员工与会话'}
+              </p>
 
               {archiveBanners}
               <div className={styles.mobileTreeArea}>{employeeTree}</div>
@@ -439,11 +480,32 @@ export function ChatSidebarFrame({
                 <span className={sidebarUi.newSessionLabel}>职业技能</span>
               </Button>
             )}
+            {onOpenEmployeeMarket && (
+              <Button
+                className={`${styles.automationNavigation} ${collapsed ? styles.catalogNavigationCollapsed : ''}`}
+                type="button"
+                aria-label="员工市场"
+                title="员工市场"
+                aria-current={employeeMarketActive ? 'page' : undefined}
+                onClick={onOpenEmployeeMarket}
+              >
+                <EmployeeMarketIcon />
+                <span className={sidebarUi.newSessionLabel}>员工市场</span>
+              </Button>
+            )}
             {archiveBanners}
             <div className={sidebarUi.regionArea}>
-              {!collapsed && !onOpenVocationalSkills && (
-                <p className={employeeSidebarCss.label}>AI 员工</p>
+              {!collapsed && onOpenEmployeeMarket && (
+                <p className={styles.employeeHeading}>
+                  <span>我的员工</span>
+                  <span>{employeeCount ?? 0}</span>
+                </p>
               )}
+              {!collapsed &&
+                !onOpenVocationalSkills &&
+                !onOpenEmployeeMarket && (
+                  <p className={employeeSidebarCss.label}>AI 员工</p>
+                )}
               {employeeTree}
             </div>
           </>

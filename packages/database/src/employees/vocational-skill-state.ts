@@ -47,7 +47,7 @@ import {
   active,
   current,
   readSelections,
-  userKey,
+  writeSelections,
   type Selection,
 } from './vocational-skill-selection.ts';
 
@@ -475,11 +475,7 @@ export async function manageOfficialVocationalSkill(
         : {},
     };
     states[source.id] = next;
-    await tx`
-      insert into allrice_settings(scope_type,scope_id,key,value,updated_by)
-      values ('user',${personId},${userKey(context)},${tx.json(states)},${personId})
-      on conflict(scope_type,scope_id,key) do update
-        set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()`;
+    await writeSelections(tx, context, states);
     if (args.operation === 'disable' || args.operation === 'uninstall')
       await cancelRemovedOfficialOperations(tx, context, args);
     if (

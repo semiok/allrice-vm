@@ -329,7 +329,7 @@ export function registerEmployeeManagementBrowserCases() {
               })),
             )
             .toMatchObject({ focused: true });
-          expect(await create.getByRole('radio').count()).toBe(10);
+          expect(await create.getByRole('radio').count()).toBe(12);
           expect(
             await create
               .getByRole('heading', { name: '人设', exact: true })
@@ -343,44 +343,72 @@ export function registerEmployeeManagementBrowserCases() {
           expect(
             await create
               .getByRole('region', { name: '员工基本信息' })
-              .locator('span[aria-hidden="true"]')
+              .locator('svg[data-employee-avatar]')
               .first()
               .evaluate((node) => {
                 const avatar = node.getBoundingClientRect();
                 const input = node
-                  .parentElement!.querySelector('input')!
+                  .parentElement!.querySelector('[data-employee-name]')!
                   .parentElement!.getBoundingClientRect();
+                const field = node.nextElementSibling!.getBoundingClientRect();
                 return {
-                  radius: getComputedStyle(node).borderTopLeftRadius,
+                  width: avatar.width,
                   height: avatar.height,
                   inputHeight: input.height,
-                  topDelta: avatar.top - input.top,
-                  bottomDelta: avatar.bottom - input.bottom,
+                  centerDelta:
+                    avatar.top +
+                    avatar.height / 2 -
+                    field.top -
+                    field.height / 2,
                 };
               }),
           ).toEqual({
-            radius: '10px',
-            height: 44,
+            width: 56,
+            height: 56,
             inputHeight: 44,
-            topDelta: 0,
-            bottomDelta: 0,
+            centerDelta: 0,
           });
           const colors = create.getByRole('group', { name: '头像颜色' });
           expect(
             await create.getByText('头像颜色', { exact: true }).count(),
           ).toBe(0);
+          for (const color of ['暖石板', '梅紫'])
+            await colors
+              .getByRole('radio', { name: color, exact: true })
+              .waitFor();
+          const layout = await colors
+            .locator('svg[data-employee-avatar]')
+            .evaluateAll((nodes) => {
+              const rows = new Map<number, number>();
+              for (const node of nodes) {
+                const y = node.getBoundingClientRect().y;
+                rows.set(y, (rows.get(y) ?? 0) + 1);
+              }
+              return [...rows.values()];
+            });
+          expect(layout).toEqual([6, 6]);
+          await colors
+            .getByRole('radio', { name: '梅紫', exact: true })
+            .check();
+          expect(
+            await create
+              .getByRole('region', { name: '员工基本信息' })
+              .locator('svg[data-employee-avatar]')
+              .first()
+              .getAttribute('data-employee-avatar'),
+          ).toBe('plum');
+          expect(await colors.locator('input:checked').count()).toBe(1);
           expect(
             await colors
-              .locator('label > span[aria-hidden="true"]')
-              .evaluateAll((nodes) =>
-                nodes.map((node) => getComputedStyle(node).borderTopLeftRadius),
-              ),
-          ).toEqual(Array(10).fill('4px'));
-          expect(
-            await colors
-              .getByText('✓', { exact: true })
-              .evaluate((node) => getComputedStyle(node).outlineStyle),
-          ).toBe('solid');
+              .locator('label:has(input:checked) svg[data-employee-avatar]')
+              .evaluate((node) => {
+                const ring = getComputedStyle(node.parentElement!);
+                return (
+                  ring.borderTopStyle === 'solid' &&
+                  ring.borderTopColor !== 'rgba(0, 0, 0, 0)'
+                );
+              }),
+          ).toBe(true);
           expect(
             await create.getByRole('button', { name: '确认创建' }).isDisabled(),
           ).toBe(true);

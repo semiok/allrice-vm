@@ -655,9 +655,10 @@ export function bindEmployeeAccountWorkbench(
         const creating = request?.signal.aborted
           ? undefined
           : request?.creating;
+        const target = getSelected()?.root.target;
         const activeId = creating
           ? ''
-          : (expired?.threadId ?? getSelected()?.root.target.threadId ?? '');
+          : (expired?.threadId ?? target?.threadId ?? '');
         const preview = request?.signal.aborted ? undefined : request?.preview;
         const previewId =
           preview &&
@@ -677,6 +678,13 @@ export function bindEmployeeAccountWorkbench(
                 settingsOpen: false,
                 error,
                 nativeSessionIds,
+                activeNativeEmployee:
+                  target && target.threadId === activeId
+                    ? {
+                        sessionId: target.nativeSessionId,
+                        employeeInstanceId: target.employeeInstanceId,
+                      }
+                    : undefined,
                 tree: {
                   workspace,
                   sessions,
@@ -1820,6 +1828,7 @@ export function bindEmployeeAccountWorkbench(
         subscribe,
         ...(port.loginSessionId && {
           vocationalSkillsPanel,
+          employeeMarket: true,
           prefetchVocationalSkills: () => prefetchVocationalSkillsRef?.(),
           EmployeePlugins: bindEmployeeDetailPlugins(
             native,

@@ -30,7 +30,6 @@ import { renderEmployeeInstructions } from '../../../apps/worker/src/native-web/
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
-  employeeColorPalette,
   OfficialSkillViewSchema,
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
@@ -77,6 +76,7 @@ import {
 import * as storage from '../../../apps/web/lib/storage/runtime';
 import {
   accountBootstrapSchema,
+  accountDirectorySchema,
   accountSelectReceiptSchema,
   type accountSelectSchema,
   type AccountDirectory,
@@ -612,7 +612,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             page.locator(`[data-row-key="session:thread-${employee}"]`);
           async function selectThread(employee: 'a' | 'b') {
             const header = page.getByRole('treeitem', {
-              name: employee === 'a' ? /产品策划.*个工作/ : /数据分析.*个工作/,
+              name: employee === 'a' ? /^产品策划$/ : /^数据分析$/,
             });
             if ((await header.getAttribute('aria-expanded')) === 'false')
               await header.click();
@@ -669,13 +669,19 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           const newConversation = page.getByRole('button', {
             name: '和 产品策划 开新会话',
           });
+          const openNewConversation = async () => {
+            await page
+              .getByRole('treeitem', { name: '产品策划', exact: true })
+              .hover();
+            await newConversation.click();
+          };
           await page.evaluate(() => {
             window.__a6Creation = {
               count: 0,
               receipt: Promise.withResolvers<string>(),
             };
           });
-          await newConversation.click();
+          await openNewConversation();
           const pendingWelcome = page.getByRole('region', {
             name: '新会话',
             exact: true,
@@ -686,7 +692,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await page
             .getByRole('treeitem', { name: /^新会话/, selected: true })
             .waitFor();
-          await newConversation.click();
+          await openNewConversation();
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(1);
           await page.evaluate(async () => {
             const creation = window.__a6Creation!;
@@ -695,7 +701,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             creation.receipt = Promise.withResolvers<string>();
           });
           await pendingWelcome.waitFor({ state: 'hidden' });
-          await newConversation.click();
+          await openNewConversation();
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(2);
           await page.evaluate(() => {
             window.__a6Observed!.cancelNavigation();
@@ -703,7 +709,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             creation.abandoned = creation.receipt;
             creation.receipt = Promise.withResolvers<string>();
           });
-          await newConversation.click();
+          await openNewConversation();
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(3);
           await page.evaluate(async () => {
             const creation = window.__a6Creation!;
@@ -1783,17 +1789,16 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await typeTabs.getByRole('tab', { name: '通用技能 10' }).click();
         await typeTabs.getByRole('tab', { name: '员工启停 2' }).click();
         await expectSelected(false, true);
-        for (const [tab, glyph, background] of [
-          [selectedEmployee, '产', 'rgb(59, 130, 246)'],
-          [otherEmployee, '运', 'rgb(249, 115, 22)'],
+        for (const [tab, accent, fill] of [
+          [selectedEmployee, 'blue', '#DBE9FB'],
+          [otherEmployee, 'orange', '#FBE1CA'],
         ] as const) {
-          const avatar = tab.locator('span[aria-hidden="true"]');
-          expect(await avatar.textContent()).toBe(glyph);
-          expect(
-            await avatar.evaluate(
-              (element) => getComputedStyle(element).backgroundColor,
-            ),
-          ).toBe(background);
+          const avatar = tab.locator(`svg[data-employee-avatar="${accent}"]`);
+          expect(await avatar.textContent()).toBe('');
+          expect(await avatar.locator('circle').getAttribute('fill')).toBe(
+            fill,
+          );
+          expect((await avatar.boundingBox())?.width).toBe(24);
         }
         await capture('employee-toggles', shelf);
 
@@ -4278,15 +4283,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '数据分析',
             exact: true,
           });
-          const swatch = dataEmployee.locator('[aria-hidden="true"] > span');
+          const swatch = dataEmployee.locator('svg[data-employee-avatar]');
           const mentionLabel = dataEmployee.getByText('数据分析', {
             exact: true,
           });
           const background = (element: Locator) =>
-            element.evaluate((node) => getComputedStyle(node).backgroundColor);
-          const sidebarAvatar = employeeHeader(/数据分析.*个工作/).getByText(
-            '数',
-            { exact: true },
+            element.locator('circle').first().getAttribute('fill');
+          const sidebarAvatar = employeeHeader(/^数据分析$/).locator(
+            'svg[data-employee-avatar]',
           );
           async function exerciseMentionDirectory() {
             const publish = publishFixtureDirectory;
@@ -4345,16 +4349,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }
                   : employee,
               );
-              const orange = await page.evaluate((hex) => {
-                const node = document.createElement('span');
-                node.style.backgroundColor = hex;
-                document.body.append(node);
-                const effective = getComputedStyle(node).backgroundColor;
-                node.remove();
-                return effective;
-              }, employeeColorPalette.orange.value);
               await publishEmployees(recolored, true);
-              await expect.poll(() => background(swatch)).toBe(orange);
+              await expect.poll(() => background(swatch)).toBe('#FBE1CA');
               await materials.and(highlighted).waitFor();
               await publishEmployees(roster, true);
               await expect.poll(() => background(swatch)).toBe(originalColor);
@@ -4376,7 +4372,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   : employee,
               );
               await publishEmployees(renamed, true);
-              await employeeHeader(/数据分析新名字.*个工作/).waitFor();
+              await employeeHeader(/^数据分析新名字$/).waitFor();
               await dataEmployee.waitFor({ state: 'hidden' });
               const renamedEmployee = mentionMenu.getByRole('option', {
                 name: '数据分析新名字',
@@ -4455,15 +4451,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .count(),
               ).toBe(0);
               expect(await dataEmployee.innerText()).toBe('数据分析');
-              expect(await swatch.innerText()).toBe('');
+              expect(await swatch.textContent()).toBe('');
               expect(await background(swatch)).toBe(
                 await background(sidebarAvatar),
               );
               const colorBox = (await swatch.boundingBox())!;
               const nameBox = (await mentionLabel.boundingBox())!;
-              expect(colorBox.width).toBeCloseTo(10);
-              expect(colorBox.height).toBeCloseTo(10);
-              expect(nameBox.x - colorBox.x - colorBox.width).toBeCloseTo(8);
+              expect(colorBox.width).toBeCloseTo(14);
+              expect(colorBox.height).toBeCloseTo(14);
+              expect(nameBox.x - colorBox.x - colorBox.width).toBeCloseTo(6);
               expect(colorBox.y + colorBox.height / 2).toBeCloseTo(
                 nameBox.y + nameBox.height / 2,
               );
@@ -4526,7 +4522,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           });
           try {
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await clickSidebarSession(/^数据分析$/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             await otherEmployee.requested;
             await otherModuleReply;
@@ -4668,13 +4664,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
           async function openDetails(employee: string) {
             const dialog = detailsFor(employee);
-            if (!(await dialog.isVisible()))
+            if (!(await dialog.isVisible())) {
+              await sidebar
+                .getByRole('treeitem', { name: employee, exact: true })
+                .hover();
               await sidebar
                 .getByRole('button', {
-                  name: `查看${employee}详情`,
+                  name: `${employee}的员工操作`,
                   exact: true,
                 })
                 .click();
+              await page
+                .getByRole('menuitem', { name: '员工详情', exact: true })
+                .click();
+            }
             await dialog
               .getByRole('region', { name: '应用插件', exact: true })
               .waitFor();
@@ -6528,7 +6531,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           emitNativeStatus!(roots[0]!.nativeSessionId, false);
           async function reopenFirstEmployee() {
             await waitForThreadAddress(threadId);
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await clickSidebarSession(/^数据分析$/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             // The composer can mount before the Host confirms the history entry.
             await waitForThreadAddress(pendingB.threadId);
@@ -6846,74 +6849,160 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('button', { name: '返回聊天', exact: true })
             .click();
           phase = 'directory-continuation';
-          // Leave the real rc.2 analyst session below 200 newer PG roots.
-          // The planner remains selected. Only the continuation can reveal B.
-          const fill = await db.begin(async (tx) => {
-            const rows = await tx<
-              { id: string }[]
-            >`insert into allrice_chat_sessions
-              (id,organization_id,workspace_id,owner_id,title,visibility,employee_assignment_id,
-               employee_version_id,employee_instance_id,execution_generation,updated_at)
-              select gen_random_uuid(),organization_id,workspace_id,owner_id,'分页工作 '||g,'private',
-                employee_assignment_id,employee_version_id,employee_instance_id,'4.0',clock_timestamp()+interval '1 day'
-              from allrice_chat_sessions cross join generate_series(1,200) g where id=${pendingB.threadId}
-              returning id`;
-            const ids = rows.map((row) => row.id);
-            await tx`insert into allrice_d_entry_employee_root_claims
-              (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
-              select id,gen_random_uuid(),vm_id,native_workspace_id,preset_id
-              from unnest(${ids}::uuid[]) id cross join allrice_d_entry_employee_sessions
-              where vm_id=${vmId} and native_session_id=${pendingB.nativeSessionId} order by id`;
-            await tx`insert into allrice_d_entry_employee_sessions
-              (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,
-               thread_id,native_workspace_id,cwd,preset_id)
-              select p.vm_id,c.operation_id::text,p.organization_id,p.workspace_id,p.person_id,p.employee_instance_id,
-                c.thread_id,p.native_workspace_id,p.cwd,p.preset_id
-              from allrice_d_entry_employee_sessions p join allrice_d_entry_employee_root_claims c
-                on c.vm_id=p.vm_id and c.thread_id=any(${ids}::uuid[])
-              where p.vm_id=${vmId} and p.native_session_id=${pendingB.nativeSessionId}
-              order by c.thread_id`;
-            return ids;
-          });
-          expect(fill).toHaveLength(200);
-          try {
-            const front = await readMentionDirectory();
-            expect(front.nextCursor).toBeTruthy();
-            expect(
-              front.roots.some((root) => root.threadId === pendingB.threadId),
-            ).toBe(false);
-            await publishFixtureDirectory!({
-              ...front,
-              revision: ++directory.revision,
+          const fillDirectory = (
+            source: { threadId: string; nativeSessionId: string },
+            count: number,
+            days: number,
+          ) =>
+            db.begin(async (tx) => {
+              const rows = await tx<
+                { id: string }[]
+              >`insert into allrice_chat_sessions
+                (id,organization_id,workspace_id,owner_id,title,visibility,employee_assignment_id,
+                 employee_version_id,employee_instance_id,execution_generation,updated_at)
+                select gen_random_uuid(),organization_id,workspace_id,owner_id,'分页工作 '||g,'private',
+                  employee_assignment_id,employee_version_id,employee_instance_id,'4.0',
+                  clock_timestamp()+${days}::int * interval '1 day'
+                from allrice_chat_sessions cross join generate_series(1,${count}::int) g where id=${source.threadId}
+                returning id`;
+              const ids = rows.map((row) => row.id);
+              await tx`insert into allrice_d_entry_employee_root_claims
+                (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+                select id,gen_random_uuid(),vm_id,native_workspace_id,preset_id
+                from unnest(${ids}::uuid[]) id cross join allrice_d_entry_employee_sessions
+                where vm_id=${vmId} and native_session_id=${source.nativeSessionId} order by id`;
+              await tx`insert into allrice_d_entry_employee_sessions
+                (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,
+                 thread_id,native_workspace_id,cwd,preset_id)
+                select p.vm_id,c.operation_id::text,p.organization_id,p.workspace_id,p.person_id,p.employee_instance_id,
+                  c.thread_id,p.native_workspace_id,p.cwd,p.preset_id
+                from allrice_d_entry_employee_sessions p join allrice_d_entry_employee_root_claims c
+                  on c.vm_id=p.vm_id and c.thread_id=any(${ids}::uuid[])
+                where p.vm_id=${vmId} and p.native_session_id=${source.nativeSessionId}
+                order by c.thread_id`;
+              return ids;
             });
-            const group = employeeHeader(/数据分析.*200 个工作/);
-            await group.waitFor();
+          // Two newer pages of planner roots hide the analyst's actual thread.
+          // Also check a full page of analyst roots with no automatic preview.
+          const pageSize = 200;
+          const fill = await fillDirectory(
+            { threadId, nativeSessionId: roots[0]!.nativeSessionId },
+            2 * pageSize,
+            1,
+          );
+          expect(fill).toHaveLength(2 * pageSize);
+          const archiveFixtureThreads = () => db`
+            update allrice_chat_sessions set archived_at=now()
+            where id=any(${fill}::uuid[]) and archived_at is null
+          `;
+          try {
+            const group = employeeHeader(/^数据分析$/);
             const more = sidebar
               .getByRole('group', { name: '数据分析的会话' })
               .getByRole('button', { name: /展开其余|展开更多会话/ });
-            if (!(await more.isVisible())) await group.click();
-            const response = page.waitForResponse(
-              (reply) =>
-                reply.url().endsWith('/account/status') &&
-                reply.request().postDataJSON()?.cursor === front.nextCursor,
-            );
-            void response.catch(() => {});
-            await more.click();
-            expect((await response).status()).toBe(200);
-            await sessionRow(pendingB.threadId).click();
-            await waitForThreadAddress(pendingB.threadId);
-            await editor(roots[1]!).waitFor();
-            expect(fixtureHostThread).toBe(pendingB.threadId);
+            const waitForPage = (cursor: string) =>
+              page.waitForResponse(
+                (reply) =>
+                  reply.url().endsWith('/account/status') &&
+                  reply.request().postDataJSON()?.cursor === cursor,
+              );
+            for (const alreadyVisible of [0, 2, pageSize]) {
+              if (alreadyVisible) {
+                await page.evaluate(() => history.back());
+                await waitForThreadAddress(threadId);
+                await editor(roots[0]!).waitFor();
+                if (alreadyVisible === pageSize) await archiveFixtureThreads();
+                fill.push(
+                  ...(await fillDirectory(pendingB, alreadyVisible, 2)),
+                );
+              }
+              if ((await group.getAttribute('aria-expanded')) === 'true')
+                await group.click();
+              const front = await readMentionDirectory();
+              expect(
+                front.workspace.sessions.filter(
+                  (session) =>
+                    session.employeeInstanceId === pendingB.employeeInstanceId,
+                ),
+              ).toHaveLength(alreadyVisible);
+              expect(
+                front.roots.some((root) => root.threadId === pendingB.threadId),
+              ).toBe(false);
+              if (!front.nextCursor)
+                throw Error('Missing first directory cursor');
+              await publishFixtureDirectory!({
+                ...front,
+                revision: ++directory.revision,
+              });
+              const workCount =
+                front.workspace.employees.find(
+                  ({ instanceId }) =>
+                    instanceId === pendingB.employeeInstanceId,
+                )?.workCount ?? 0;
+              expect(workCount).toBeGreaterThan(alreadyVisible);
+              await group
+                .getByText(workCount + ' 个工作', { exact: true })
+                .waitFor();
+              let cursor = front.nextCursor;
+              const previewPage =
+                alreadyVisible < pageSize ? waitForPage(cursor) : undefined;
+              void previewPage?.catch(() => {});
+              await group.click();
+              if (previewPage) {
+                const preview = await previewPage;
+                expect(preview.status()).toBe(200);
+                const second = accountDirectorySchema.parse(
+                  await preview.json(),
+                );
+                expect(
+                  second.roots.some(
+                    ({ threadId }) => threadId === pendingB.threadId,
+                  ),
+                ).toBe(false);
+                if (!second.nextCursor)
+                  throw Error('Missing second directory cursor');
+                cursor = second.nextCursor;
+                await page.waitForFunction(
+                  (id) =>
+                    window.__ALLRICE_ACCOUNT_WORKBENCH__
+                      ?.getDirectory()
+                      ?.workspace.sessions.some(
+                        ({ id: thread }) => thread === id,
+                      ),
+                  second.workspace.sessions[0]!.id,
+                );
+              }
+              const response = waitForPage(cursor);
+              void response.catch(() => {});
+              await more.click();
+              expect((await response).status()).toBe(200);
+              await sessionRow(pendingB.threadId).click();
+              await waitForThreadAddress(pendingB.threadId);
+              await editor(roots[1]!).waitFor();
+              expect(fixtureHostThread).toBe(pendingB.threadId);
+            }
           } finally {
-            await db`update allrice_chat_sessions set archived_at=now() where id=any(${fill}::uuid[])`;
+            await archiveFixtureThreads();
             directory.revision++;
             await publishFixtureDirectory!(browserDirectory());
           }
-          await clickSidebarSession(/产品策划.*个工作/, threadId);
+          await page.waitForFunction(
+            ({ planner, fixture }) => {
+              const sessions =
+                window.__ALLRICE_ACCOUNT_WORKBENCH__?.getDirectory()?.workspace
+                  .sessions;
+              return (
+                sessions?.some(({ id }) => id === planner) &&
+                !sessions.some(({ id }) => id === fixture)
+              );
+            },
+            { planner: threadId, fixture: fill.at(-1)! },
+          );
+          await clickSidebarSession(/^产品策划$/, threadId);
           await waitForThreadAddress(threadId);
           await editor(roots[0]!).waitFor();
           phase = 'switch';
-          const otherHeader = employeeHeader(/数据分析.*个工作/);
+          const otherHeader = employeeHeader(/^数据分析$/);
           const otherThread = sessionRow(pendingB.threadId);
           if (await otherThread.isVisible()) await otherHeader.click();
           await otherThread.waitFor({ state: 'hidden' });
@@ -6990,7 +7079,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await plannerTab.click();
           expect(await plannerTab.getAttribute('aria-selected')).toBe('true');
           expect(await analystTab.getAttribute('aria-selected')).toBe('false');
-          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await clickSidebarSession(/^数据分析$/, pendingB.threadId);
           await pluginShelf.waitFor({ state: 'hidden' });
           await editor(roots[1]!).waitFor();
           await vocationalNavigation.click();
@@ -7000,10 +7089,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           // Switch away and back with the vocational panel unmounted.
           await plannerTab.click();
           expect(await plannerTab.getAttribute('aria-selected')).toBe('true');
-          await clickSidebarSession(/产品策划.*个工作/, threadId);
+          await clickSidebarSession(/^产品策划$/, threadId);
           await pluginShelf.waitFor({ state: 'hidden' });
           await editor(roots[0]!).waitFor();
-          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await clickSidebarSession(/^数据分析$/, pendingB.threadId);
           await editor(roots[1]!).waitFor();
           await vocationalNavigation.click();
           await employeeToggles.click();
@@ -7256,7 +7345,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 db,
               );
               // Stay on A while opening B's details and both B-only entries.
-              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await clickSidebarSession(/^产品策划$/, threadId);
               await editor(roots[0]!).waitFor();
               const aDetails = await openDetails('产品策划');
               await aDetails.getByText('暂无可在此打开的应用插件。').waitFor();
@@ -7280,25 +7369,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await entries.getByRole('button').allTextContents(),
               ).toEqual(['品牌自媒体', '团队任务']);
-              expect(
-                await bDetails
-                  .locator(
-                    '[data-employee-accent="teal"] span[aria-hidden="true"]:has(+ h3)',
-                  )
-                  .evaluate((avatar, accent) => {
-                    const probe = document.createElement('span');
-                    probe.style.backgroundColor = accent;
-                    document.body.append(probe);
-                    try {
-                      return (
-                        getComputedStyle(avatar).backgroundColor ===
-                        getComputedStyle(probe).backgroundColor
-                      );
-                    } finally {
-                      probe.remove();
-                    }
-                  }, employeeColorPalette.teal.value),
-              ).toBe(true);
+              const avatar = bDetails.locator(
+                'svg[data-employee-avatar="teal"]',
+              );
+              expect(await background(avatar)).toBe('#D1EDF1');
+              expect((await avatar.boundingBox())?.width).toBe(48);
               const style = (entry: Locator) =>
                 entry.evaluate((node) => {
                   const css = getComputedStyle(node);
@@ -7411,7 +7486,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               expect(antPreferences).toEqual(teamPreferencesBefore);
               await closeTeamGuide('数据分析');
-              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await clickSidebarSession(/^产品策划$/, threadId);
               await editor(roots[0]!).waitFor();
 
               if (pluginEvidence) {
@@ -7472,7 +7547,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const beforePrompts = promptCount();
 
               const brandOpener = sidebar.getByRole('button', {
-                name: '查看数据分析详情',
+                name: '数据分析的员工操作',
                 exact: true,
               });
               const backFromBrandOpening = brandOpening.getByRole('button', {
@@ -7860,11 +7935,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     await brandFailure.waitFor();
                     expect(await composer(roots[1]!).isVisible()).toBe(false);
                   } else if (invalidate === 'return-from-shell') {
-                    expect(
-                      await backFromBrandOpening.evaluate(
-                        (button) => button === document.activeElement,
-                      ),
-                    ).toBe(true);
+                    await expect
+                      .poll(() =>
+                        backFromBrandOpening.evaluate(
+                          (button) => button === document.activeElement,
+                        ),
+                      )
+                      .toBe(true);
                     await backFromBrandOpening.click();
                     await brandOpening.waitFor({ state: 'hidden' });
                     await expect
@@ -8353,7 +8430,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               // B's native form can already be usable while its ordinary
               // selection receipt and its history push are still pending.
-              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await clickSidebarSession(/^产品策划$/, threadId);
               await waitForFocusedRoot(directory.roots[0]!);
               const addressBeforeSelect = page.url();
               const historyBeforeSelect = await page.evaluate(
@@ -8363,10 +8440,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 pendingB.threadId,
               );
               try {
-                await clickSidebarSession(
-                  /数据分析.*个工作/,
-                  pendingB.threadId,
-                );
+                await clickSidebarSession(/^数据分析$/, pendingB.threadId);
                 await pendingOrdinary.requested;
                 await draft.waitFor();
                 await openDetails('数据分析');
@@ -8388,10 +8462,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await page.goBack();
                 await page.waitForURL(addressBeforeSelect);
                 await waitForFocusedRoot(directory.roots[0]!);
-                await clickSidebarSession(
-                  /数据分析.*个工作/,
-                  pendingB.threadId,
-                );
+                await clickSidebarSession(/^数据分析$/, pendingB.threadId);
               } finally {
                 await pendingOrdinary.close();
               }
@@ -8404,12 +8475,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'preflight-back',
               ] as const) {
                 if (outcome === 'preflight-back') {
-                  await clickSidebarSession(/产品策划.*个工作/, threadId);
+                  await clickSidebarSession(/^产品策划$/, threadId);
                   await waitForFocusedRoot(directory.roots[0]!);
-                  await clickSidebarSession(
-                    /数据分析.*个工作/,
-                    pendingB.threadId,
-                  );
+                  await clickSidebarSession(/^数据分析$/, pendingB.threadId);
                 }
                 await waitForFocusedRoot(pendingB);
                 unlistedThread = threadId;
@@ -8563,12 +8631,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   atPanelReveal || stage === 'selection-handoff';
                 const superseded =
                   reentrant || stage === 'new-native-navigation';
-                await clickSidebarSession(
-                  /数据分析.*个工作/,
-                  pendingB.threadId,
-                );
+                await clickSidebarSession(/^数据分析$/, pendingB.threadId);
                 await waitForFocusedRoot(pendingB);
-                await clickSidebarSession(/产品策划.*个工作/, threadId);
+                await clickSidebarSession(/^产品策划$/, threadId);
                 await waitForFocusedRoot(directory.roots[0]!);
                 await unloadBrandThread();
                 const historyB = await delayHostSelection(pendingB.threadId);
@@ -8723,7 +8788,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               // The previous BrandMedia panel loses its selected A root
               // while rc.2 is revealing B from the employee detail entry.
-              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await clickSidebarSession(/^产品策划$/, threadId);
               await waitForFocusedRoot(directory.roots[0]!);
               const [sourceBinding] = await db<{ revision: number }[]>`
                 select revision from allrice_employee_module_bindings
@@ -8778,7 +8843,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   and module_id=${brandMediaRelease.moduleId}`;
               }
 
-              await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+              await clickSidebarSession(/^数据分析$/, pendingB.threadId);
               await waitForFocusedRoot(pendingB);
               await invalidateBrandPanelLease(pendingB.employeeInstanceId);
               const stableOpening = await holdBrandPanelOpening(
@@ -8849,7 +8914,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         ? directory.roots[0]!
                         : pendingB;
                     if (entry === 'cross-employee') {
-                      await clickSidebarSession(/产品策划.*个工作/, threadId);
+                      await clickSidebarSession(/^产品策划$/, threadId);
                     }
                     await waitForFocusedRoot(source);
                     await openDetails('数据分析');
@@ -9067,7 +9132,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await navigation.click();
               expect((await actualCatalog).status()).toBe(200);
               await catalog
-                .getByRole('tab', { name: '通用技能 32', exact: true })
+                .getByRole('tab', { name: '通用技能 36', exact: true })
                 .waitFor();
               await catalog
                 .getByRole('button', { name: '返回聊天', exact: true })
@@ -9097,7 +9162,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ).toBe(0);
                 expect(
                   await catalog
-                    .getByRole('tab', { name: '通用技能 32', exact: true })
+                    .getByRole('tab', { name: '通用技能 36', exact: true })
                     .isVisible(),
                 ).toBe(true);
                 expect(
@@ -9115,12 +9180,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('tab', { name: /^通用技能(?: \d+)?$/u })
                 .click();
               const cards = catalog.locator('article');
-              await expect.poll(() => cards.count()).toBe(32);
+              await expect.poll(() => cards.count()).toBe(36);
               const filters = catalog.getByRole('tablist', {
                 name: '通用技能筛选',
               });
               await filters
-                .getByRole('tab', { name: '全部 32', exact: true })
+                .getByRole('tab', { name: '全部 36', exact: true })
                 .waitFor();
               await filters
                 .getByRole('tab', { name: '已安装 9', exact: true })
@@ -9140,7 +9205,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .click();
               expect((await shelfHeading.boundingBox())!.x).toBe(allHeadingX);
               await filters
-                .getByRole('tab', { name: '全部 32', exact: true })
+                .getByRole('tab', { name: '全部 36', exact: true })
                 .click();
               const brandTopic = catalog.getByRole('article', {
                 name: '品牌选题',
@@ -9163,7 +9228,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await cards
                   .getByRole('button', { name: '安装', exact: true })
                   .count(),
-              ).toBe(23);
+              ).toBe(27);
               const alpha = catalog.getByRole('article', {
                 name: 'AlphaEar 股票基本面研究',
                 exact: true,
@@ -10191,7 +10256,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   and a.resource_type='chat_session' and a.action='session.brand_media.prepare'
                 limit 1
               ) marker on true where s.person_id=${viewerId}`,
-          ).toEqual([{ visible: 2, archived_fixture: 200, brand_media: 5 }]);
+          ).toEqual([
+            { visible: 2, archived_fixture: fill.length, brand_media: 5 },
+          ]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
           const employeeA = await requireEmployeePanelsAccess(
             context,
@@ -10252,7 +10319,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
-          await clickSidebarSession(/产品策划.*个工作/, threadId);
+          await clickSidebarSession(/^产品策划$/, threadId);
           await editor(roots[0]!).waitFor();
           await guide.locator('[data-guide-pages="2"]').waitFor();
           await composerTeamState(false).waitFor();
@@ -10347,7 +10414,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.route(accountRpcUrl, holdB);
           try {
             if (!(await sessionRow(threadId).isVisible()))
-              await employeeHeader(/产品策划.*个工作/).click();
+              await employeeHeader(/^产品策划$/).click();
             const transition = await composerTeam.evaluate(
               async (element, id) => {
                 const button = element as HTMLButtonElement;
@@ -10403,7 +10470,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               revision: 1,
             });
             await announceSecondEmployeePreference();
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await clickSidebarSession(/^数据分析$/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             // The cross-tab notification removed B's cached view. Its own
             // pending intent remains visible without the write receipt.
@@ -10424,7 +10491,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 isSecondEmployeeSave(response.request()),
               );
               await clickComposerFirstFrame(false);
-              await clickSidebarSession(/产品策划.*个工作/, threadId);
+              await clickSidebarSession(/^产品策划$/, threadId);
               await editor(roots[0]!).waitFor();
               expect(await (await reversed).json()).toMatchObject({
                 result: { ok: true, value: { enabled: false, revision: 2 } },
@@ -10438,7 +10505,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.unroute(accountRpcUrl, holdB);
           }
 
-          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await clickSidebarSession(/^数据分析$/, pendingB.threadId);
           await editor(roots[1]!).waitFor();
           await composerTeamState(false).waitFor();
           await clickComposerAndWaitForSave(true);
@@ -10455,7 +10522,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               revision: beforeLoss.revision + 1,
             });
             await clickComposerFirstFrame(true);
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await clickSidebarSession(/^产品策划$/, threadId);
             await editor(roots[0]!).waitFor();
             const [failed, readback, finalSave] = [
               page.waitForEvent('requestfailed', {
@@ -10490,7 +10557,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             });
             expect(await editor(roots[0]!).isVisible()).toBe(true);
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await clickSidebarSession(/^数据分析$/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             await composerTeamState(true).waitFor();
             await nativeTeam.waitFor();
@@ -10516,7 +10583,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const newer = envelope.payload.args.state;
             newer.enabled = true;
             newer.revision++;
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await clickSidebarSession(/^产品策划$/, threadId);
             await editor(roots[0]!).waitFor();
             const otherTab = await page.request.post(accountRpcUrl, {
               headers: teamRpcHeaders,
@@ -10539,7 +10606,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               'after',
             );
             try {
-              await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+              await clickSidebarSession(/^数据分析$/, pendingB.threadId);
               await editor(roots[1]!).waitFor();
               const oldRead = await currentGrant.entered;
               expect(await composerTeam.count()).toBe(0);
@@ -10588,7 +10655,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               predicate: (failed) => failed === request,
             });
             void cancelled.catch(() => {});
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await clickSidebarSession(/^产品策划$/, threadId);
             await editor(roots[0]!).waitFor();
             await composerTeamState(false).waitFor();
             expect(request.failure()).toBeNull();
@@ -10632,7 +10699,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             expect(rejected.status()).toBe(404);
             phase = 'team-write-across-employees';
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await clickSidebarSession(/^数据分析$/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             await composerTeam.waitFor({ state: 'hidden' });
             expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual(
@@ -10651,11 +10718,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               active,
               db,
             );
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await clickSidebarSession(/^产品策划$/, threadId);
             await editor(roots[0]!).waitFor();
             await composerTeamState(false).waitFor();
             await clickComposerAndWaitForSave(true);
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+            await clickSidebarSession(/^数据分析$/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             await composerTeamState(false).waitFor();
           } finally {
@@ -10816,6 +10883,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const releaseTeamRead = Promise.withResolvers<void>();
           let created: (typeof explicitCreates)[number];
           try {
+            await employeeHeader(/^产品策划$/).hover();
             await page
               .getByRole('button', { name: /和 产品策划 开新会话/ })
               .click();

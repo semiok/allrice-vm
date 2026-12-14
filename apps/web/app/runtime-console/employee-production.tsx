@@ -1,5 +1,6 @@
 'use client';
 
+import { EmployeeAvatar } from '../chatflow/employee-avatar';
 import { SelectField } from '../../components/select-field';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -14,7 +15,6 @@ import {
   employeeToolCatalog,
   prepareEmployeeEditorDefinition,
   employeeColorPalette,
-  employeeColorForeground,
   resolveEmployeeAccent,
   type EmployeePaletteColor,
 } from '@allrice/contracts';
@@ -1155,7 +1155,7 @@ function EmployeeTemplateEditor({
       <>
         <fieldset className={styles.employeeColors}>
           <legend>员工配色</legend>
-          <p>科技十色。选择员工的识别色，保存并发布后同步到前台。</p>
+          <p>选择员工头像的颜色，保存并发布后同步到前台。</p>
           <div className={styles.colorOptions}>
             {(
               Object.entries(employeeColorPalette) as [
@@ -1171,30 +1171,17 @@ function EmployeeTemplateEditor({
                   checked={accent === id}
                   onChange={() => update(['appearance', 'accentColor'], id)}
                 />
-                <span
+                <EmployeeAvatar
+                  accentColor={id}
+                  size={28}
                   className={styles.colorSwatch}
-                  style={{
-                    backgroundColor: color.value,
-                    color: employeeColorForeground(id),
-                  }}
-                  aria-hidden="true"
-                >
-                  {accent === id ? '✓' : ''}
-                </span>
+                />
                 <span>{color.label}</span>
               </label>
             ))}
           </div>
           <div className={styles.colorPreview}>
-            <span
-              style={{
-                backgroundColor: employeeColorPalette[accent].value,
-                color: employeeColorForeground(accent),
-              }}
-              aria-hidden="true"
-            >
-              {draft.name.slice(0, 1)}
-            </span>
+            <EmployeeAvatar accentColor={accent} size={32} />
             <div>
               <strong>{draft.name}</strong>
               <small>
@@ -1903,16 +1890,7 @@ function EmployeeTemplateEditor({
                   disabled={busy}
                   onClick={() => choose(employee)}
                 >
-                  <span
-                    className={styles.avatar}
-                    style={{
-                      backgroundColor: employeeColorPalette[color].value,
-                      color: employeeColorForeground(color),
-                    }}
-                    aria-hidden="true"
-                  >
-                    {employee.name.slice(0, 1)}
-                  </span>
+                  <EmployeeAvatar accentColor={color} size={28} />
                   <span className={styles.employeeCopy}>
                     <strong>{employee.name}</strong>
                     <small>
@@ -1933,16 +1911,7 @@ function EmployeeTemplateEditor({
         <div className={styles.main}>
           <header className={styles.header}>
             <div className={styles.identity}>
-              <span
-                className={styles.avatar}
-                style={{
-                  backgroundColor: employeeColorPalette[accent].value,
-                  color: employeeColorForeground(accent),
-                }}
-                aria-hidden="true"
-              >
-                {draft.name.slice(0, 1)}
-              </span>
+              <EmployeeAvatar accentColor={accent} size={48} />
               <div>
                 <h2>{selected.name}</h2>
                 <span className={styles.muted}>{selected.employeeKey}</span>

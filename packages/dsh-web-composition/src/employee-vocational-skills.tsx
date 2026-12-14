@@ -191,8 +191,15 @@ export function bindEmployeeVocationalSkills(
           (previous) =>
             !workspace.sessions.some(({ id }) => id === previous.id),
         ))
-    )
+    ) {
       cache.reset();
+    } else if (
+      priorWorkspace &&
+      workspace &&
+      priorWorkspace.employees.length !== workspace.employees.length
+    ) {
+      cache.invalidate('skills', 'industry-packs');
+    }
     priorWorkspace = workspace;
     if (workspace?.workspaceId !== watchedWorkspace) {
       stopWatchingCatalogue?.();
