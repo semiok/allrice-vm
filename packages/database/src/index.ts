@@ -544,8 +544,11 @@ export {
 } from './capabilities/person-vm-scheduled-wake.ts';
 export {
   createPostgresPersonalSkillPackageSource,
+  readCurrentPersonalSkillCatalog,
+  type PersonalSkillCatalogVerification,
   type PersonalSkillPackageRead,
 } from './capabilities/personal-skill-package-source.ts';
+export { loadPlatformContentCatalog } from './platform-content/catalog.ts';
 export {
   withEmployeeFileMentions,
   type EmployeeFileMentionTarget,

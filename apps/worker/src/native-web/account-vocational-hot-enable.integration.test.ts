@@ -40,6 +40,7 @@ import {
   readDEntryDelegationTeam,
   runtimePolicyDigest,
   skillBytesChecksum,
+  subscribeDEntrySkillChanges,
   dEntryTeamReturnRequestId,
   requireEmployeePanelsAccess,
   updateEmployeeInstance,
@@ -103,6 +104,132 @@ import { createEmployeeSessionAuthority } from './employee-session-authority.js'
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import * as nativeSkills from './skill-source.js';
 import { createBrowserArtifacts } from '../../../../packages/dsh-web-composition/tests/browser-artifacts.ts';
+import {
+  matchesSkillDispatchFence,
+  readSkillDispatchFence,
+} from './skill-dispatch-fence.js';
+
+it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'admits concurrent first writes for three employees and eight children of one employee',
+  { timeout: 30_000 },
+  async () => {
+    const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    const { db } = fixture;
+    const getDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    try {
+      const { user, org, workspace } = await createRunAuthorityFixture(db);
+      const login = await createSession(user);
+      const context = await authenticateSession(login.token, {
+        organizationId: org,
+        workspaceId: workspace,
+      });
+      if (!context) throw Error('Missing fixture login');
+      const scopes = [];
+      for (let i = 0; i < 3; i++) {
+        const employee = await createEmployeeInstance(context, {
+          expectedOwnerId: user,
+          workspaceId: workspace,
+          requestId: randomUUID(),
+          profile: { name: `Concurrent scientist ${i}` },
+        });
+        scopes.push({
+          organizationId: org,
+          workspaceId: workspace,
+          personId: user,
+          employeeInstanceId: employee.id,
+        });
+      }
+      await db`insert into allrice_organization_industry_packs
+        (organization_id,pack_id,pack_version,release_digest,updated_by,reason)
+        values (${org},'allrice.materials-science','1.0.0',
+          ${'sha256:' + 'a'.repeat(64)},${user},'fixture pack')`;
+      const signal = AbortSignal.timeout(10_000);
+      const readers = await Promise.all(
+        scopes.map(async (scope) => ({
+          scope,
+          fence: (await readSkillDispatchFence(scope, signal, db)) + ':pack',
+        })),
+      );
+      const [lead, ...colleagues] = readers;
+      if (!lead) throw Error('Missing lead reader');
+      const locked = deferred<void>();
+      const release = deferred<void>();
+      const read = ({ scope, fence }: typeof lead) =>
+        db.begin((tx) => matchesSkillDispatchFence(scope, fence, signal, tx));
+      const first = db.begin(async (tx) => {
+        try {
+          expect(
+            await matchesSkillDispatchFence(lead.scope, lead.fence, signal, tx),
+          ).toBe(true);
+          locked.resolve();
+          await release.promise;
+        } catch (error) {
+          locked.reject(error);
+          throw error;
+        }
+      });
+      void first.catch(() => {});
+      try {
+        await locked.promise;
+        const results = [
+          ...(await Promise.allSettled(colleagues.map(read))),
+          ...(await Promise.allSettled(
+            Array.from({ length: 8 }, () => read(lead)),
+          )),
+        ];
+        expect(results).toEqual(
+          results.map(() => ({ status: 'fulfilled', value: true })),
+        );
+      } finally {
+        release.resolve();
+        await first;
+      }
+      const [namespace] = await db<
+        { schema: string }[]
+      >`select current_schema() schema`;
+      const url = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
+      url.searchParams.set('options', `-csearch_path=${namespace!.schema}`);
+      vi.stubEnv('DATABASE_URL', url.toString());
+      const openThread = (employeeInstanceId: string) =>
+        createChatSession(
+          context,
+          {
+            workspaceId: workspace,
+            employeeInstanceId,
+            title: 'Scope notification fixture',
+          },
+          { executionGeneration: '4.0' },
+        );
+      const scoped = await openThread(lead.scope.employeeInstanceId);
+      const unrelated = await openThread(lead.scope.employeeInstanceId);
+      const changed = vi.fn();
+      const lost = vi.fn();
+      const watch = await subscribeDEntrySkillChanges(
+        { ...lead.scope, threadId: scoped.id },
+        context.sessionId ?? undefined,
+        signal,
+        changed,
+        lost,
+      );
+      try {
+        await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${unrelated.id}`;
+        await watch.throughCommit(signal);
+        expect(changed).not.toHaveBeenCalled();
+        await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${scoped.id}`;
+        await watch.throughCommit(signal);
+        expect(changed).toHaveBeenCalledOnce();
+        expect(lost).not.toHaveBeenCalled();
+      } finally {
+        watch.close();
+      }
+    } finally {
+      await closeDEntryAuthorityFeeds();
+      vi.unstubAllEnvs();
+      getDb.mockRestore();
+      await fixture.close();
+    }
+  },
+);
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'executes hot-enabled market and authored Skills alongside memory and Team Tasks on the same running rc.2 conversation',
@@ -330,6 +457,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         messageId?: string;
         delegated?: true;
         runtimeDispatch?: true;
+        stopSkillLoop?: true;
         beforeTool?: () => Promise<void>;
         nativeCalls: NativeCall[];
         nativeResults: { isError: boolean; text: string }[];
@@ -731,6 +859,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const receiver = task && rootsBySession.get(task.nativeSessionId);
               if (!receiver || !turn.messageId)
                 throw Error('Missing accepted delegation');
+              const catalogs = body.messages.filter(
+                (message: { source?: { kind?: string } }) =>
+                  message.source?.kind === 'skill-catalog',
+              );
+              expect(JSON.stringify(catalogs).includes('market-data')).toBe(
+                turn.nativeCalls.some(
+                  ({ name, args }) =>
+                    name === 'skill' &&
+                    z.object({ name: z.literal('market-data') }).safeParse(args)
+                      .success,
+                ),
+              );
               const { epoch } = await readAccountGuestTeamGrant(receiver);
               if (!epoch)
                 throw Error('The receiver needs a current Team grant');
@@ -1401,6 +1541,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'nativeCalls'
           | 'reply'
           | 'runtimeDispatch'
+          | 'stopSkillLoop'
         >,
         active: AbortSignal,
         report?: Awaited<ReturnType<typeof prepareAccountTeamReturn>>,
@@ -1512,7 +1653,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             firstError.promise,
           ]),
         ).resolves.toBe('ended');
-        const expectedFrames = turn.expected ? 2 : turn.nativeCalls.length + 1;
+        const expectedFrames =
+          turn.expected || turn.stopSkillLoop ? 2 : turn.nativeCalls.length + 1;
         if (
           delayedGrant ||
           upgradeGrantTimeout ||
@@ -1568,21 +1710,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ({ runId }) => runId === armed.id,
         );
         if (!candidate) throw Error('Missing production Run journal candidate');
-        const terminal = await fixture.owner.readPersistedRunTerminalFor(
-          dEntryNativeRunJournalSelection(candidate),
-          async (active) => {
-            if (
-              !(await isDEntryNativeRunJournalCurrent(
-                candidate,
-                journalOwner,
-                active,
-              ))
-            )
-              throw Error('Run journal owner changed');
+        const terminal = await vi.waitFor(
+          async () => {
+            const persisted = await fixture.owner.readPersistedRunTerminalFor(
+              dEntryNativeRunJournalSelection(candidate),
+              async (active) => {
+                if (
+                  !(await isDEntryNativeRunJournalCurrent(
+                    candidate,
+                    journalOwner,
+                    active,
+                  ))
+                )
+                  throw Error('Run journal owner changed');
+              },
+              signal,
+            );
+            if (!persisted) throw Error('Missing native turn terminal');
+            return persisted;
           },
-          signal,
+          { timeout: 2_000 },
         );
-        if (!terminal) throw Error('Missing native turn terminal');
         expect(
           await publishDEntryNativeRunTerminal(candidate, terminal, signal, {
             owner: journalOwner,
@@ -1611,6 +1759,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           moreCalls?: NativeCall[];
           prompt?: string;
           reply?: Turn['reply'];
+          stopSkillLoop?: true;
+          queuedTicketId?: string;
+          afterClaim?: () => Promise<void>;
         },
       ) {
         const root = options?.receiver ?? session;
@@ -1632,13 +1783,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ],
           },
         };
-        const ticket = await queue.enqueuePrompt(
-          context,
-          root,
-          { requestId, input },
-          signal,
-        );
-        const armed = await claim(ticket.id);
+        const ticketId =
+          options?.queuedTicketId ??
+          (
+            await queue.enqueuePrompt(
+              context,
+              root,
+              { requestId, input },
+              signal,
+            )
+          ).id;
+        const armed = await claim(ticketId);
+        await options?.afterClaim?.();
         const active = await beginTurn(
           armed,
           root,
@@ -1650,13 +1806,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               : [],
             beforeTool: options?.beforeTool,
             reply: options?.reply,
+            stopSkillLoop: options?.stopSkillLoop,
           },
           signal,
         );
         const terminal = await finishTurn(active);
         if (upgradeGrantTimeout) expect(terminal.reason).toBe('completed');
         expect(
-          await queue.terminal(host, armed, 'succeeded', randomUUID()),
+          await queue.terminal(
+            host,
+            armed,
+            options?.stopSkillLoop ? 'failed' : 'succeeded',
+            randomUUID(),
+          ),
         ).toBe(true);
         return {
           callId: active.turn.callId,
@@ -2761,14 +2923,58 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         signal,
         { shortRead: true },
       );
-      expect(assertSkillVm).toHaveBeenLastCalledWith(
+      expect(assertSkillVm).toHaveBeenNthCalledWith(
+        2,
         expect.objectContaining({ workspaceId: workspace }),
         binding,
         signal,
       );
+      expect(assertSkillVm).toHaveBeenCalledTimes(2);
+      const missingSkill = {
+        name: 'skill',
+        args: { name: 'missing-hf1-skill' },
+      };
+      let queuedAfterFailure: string | undefined;
+      const stopped = await prompt(false, false, missingSkill, {
+        moreCalls: [missingSkill, missingSkill],
+        stopSkillLoop: true,
+        async afterClaim() {
+          const requestId = randomUUID();
+          const ticket = await queue.enqueuePrompt(
+            context,
+            session,
+            {
+              requestId,
+              input: {
+                request: {
+                  sessionId: session.nativeSessionId,
+                  requestId,
+                  mode: 'queue',
+                  content: [
+                    { type: 'text', text: '请按已授权的技能核对周报。' },
+                  ],
+                },
+              },
+            },
+            signal,
+          );
+          queuedAfterFailure = ticket.id;
+          expect(await queue.reserve(host)).toBeNull();
+        },
+      });
+      expect(stopped.results).toEqual([
+        {
+          isError: true,
+          text: expect.stringContaining('unknown or no longer available'),
+        },
+      ]);
+      expect(stopped.terminal.reason).toBe('aborted');
+      if (!queuedAfterFailure)
+        throw Error('Expected a second A4 task before skill cancellation');
       reads.length = 0;
       const loadSkill = { name: 'skill', args: { name } };
       const load = await prompt(false, false, loadSkill, {
+        queuedTicketId: queuedAfterFailure,
         moreCalls: [loadSkill, loadSkill, loadSkill],
         reply(messages) {
           expectSkillRepeatReminder(messages);

@@ -416,15 +416,60 @@ suite(
       vm.assertCurrentBinding.mockRejectedValueOnce(Error('old epoch'));
       await expect(first.read(body, signal)).rejects.toThrow('old epoch');
 
-      // Withdraw after a source read while the Worker is still awaiting the
-      // authenticated VM check. Its post-read pin check must see the change.
-      let checks = 0;
-      vm.assertCurrentBinding.mockImplementation(async () => {
-        if (++checks === 3)
-          await f.db`update allrice_personal_skill_bindings set enabled=false,epoch=epoch+1
-            where installation_id=${installed.installationId}`;
+      vm.assertCurrentBinding
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Error('VM lease changed before delivery'));
+      await expect(first.read(body, signal)).rejects.toThrow(
+        'VM lease changed before delivery',
+      );
+
+      let memberships: { id: string }[] = [];
+      vm.assertCurrentBinding
+        .mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(async () => {
+          memberships = await f.db<{ id: string }[]>`update allrice_memberships
+            set active=false
+            where organization_id=${identity.organizationId} and user_id=${identity.personId}
+              and (workspace_id is null or workspace_id=${identity.workspaceId})
+              and active and role in ('admin','member')
+            returning id`;
+        });
+      try {
+        await expect(first.read(body, signal)).rejects.toMatchObject({
+          reason: 'scope_lost',
+        });
+        expect(memberships.length).toBeGreaterThan(0);
+      } finally {
+        await f.db`update allrice_memberships set active=true
+          where id=any(${memberships.map(({ id }) => id)}::uuid[])`;
+      }
+
+      // Commit withdrawal while the last VM proof is held after the snapshot.
+      // The exact immutable body must stay behind the final SQL comparison.
+      const verifying = deferred();
+      const continueVerification = deferred();
+      vm.assertCurrentBinding
+        .mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(async () => {
+          verifying.resolve();
+          await continueVerification.promise;
+        });
+      const pending = first.read(body, signal);
+      try {
+        await Promise.race([
+          verifying.promise,
+          pending.then(() => {
+            throw Error('Missing final VM proof');
+          }),
+        ]);
+        await f.db`update allrice_personal_skill_bindings set enabled=false,epoch=epoch+1
+          where installation_id=${installed.installationId}`;
+      } finally {
+        continueVerification.resolve();
+      }
+      await expect(pending).rejects.toMatchObject({
+        reason: 'revision_changed',
       });
-      await expect(first.read(body, signal)).rejects.toBeDefined();
       expect(await first.read(body, signal)).toEqual({ kind: 'unavailable' });
     }, 28_000);
 
@@ -1149,6 +1194,12 @@ suite(
           await writer`select pack_id from allrice_organization_industry_packs
             where organization_id=${identity.organizationId}
             and pack_id=${MATERIALS_SCIENCE_PACK_ID} for share`;
+          // The production opt-out also locks the parent employee before its
+          // first binding insert. FK key-share alone would admit an old read.
+          await writer`select id from allrice_employee_instances
+            where id=${identity.employeeInstanceId} and organization_id=${identity.organizationId}
+              and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
+            for no key update`;
           await writer`insert into allrice_employee_module_bindings
           (organization_id, workspace_id, owner_id, instance_id, module_id, contract_version, content_version, digest, revision, revoked_at)
           values (${identity.organizationId}, ${identity.workspaceId}, ${identity.personId}, ${identity.employeeInstanceId}, ${MATERIALS_SCIENCE_PACK_ID}, 1, ${MATERIALS_SCIENCE_PACK_VERSION}, ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST}, 1, clock_timestamp())`;
@@ -1341,7 +1392,7 @@ suite(
         }
 
         // Exact O(1) SQL invariance across 0 / 1 / 8 / 50 module bindings;
-        // 2 PK lookups for double-read read() invariant regardless of 10 mat-* skills or 50 bindings.
+        // The shared catalog snapshot and final revision read each query the pack once.
         expect(counts[0]!.totalSql).toBe(counts[1]!.totalSql);
         expect(counts[1]!.totalSql).toBe(counts[8]!.totalSql);
         expect(counts[8]!.totalSql).toBe(counts[50]!.totalSql);
@@ -1354,7 +1405,7 @@ suite(
         //    pack-state lookup, throws signal.reason before the connection blocker releases,
         //    and leaves the 1-connection pool healthy for subsequent reads.
         let cancelCalls = 0;
-        let holdPoolOnNextAssert = true;
+        let leaseChecks = 0;
         let releaseBlocker!: () => void;
         const blockerGate = new Promise<void>((resolve) => {
           releaseBlocker = resolve;
@@ -1394,8 +1445,7 @@ suite(
 
         const cancelVm = {
           assertCurrentBinding: vi.fn(async () => {
-            if (!holdPoolOnNextAssert) return;
-            holdPoolOnNextAssert = false;
+            if (++leaseChecks !== 2) return;
             let notifyLocked!: () => void;
             const locked = new Promise<void>((resolve) => {
               notifyLocked = resolve;

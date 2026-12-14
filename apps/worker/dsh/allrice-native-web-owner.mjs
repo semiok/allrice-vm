@@ -1442,7 +1442,7 @@ export function observeNativePrompts(
       const acceptReply = (reply) => {
         if (
           vocational &&
-          reply?.outcome === 'result' &&
+          (reply?.outcome === 'result' || reply?.outcome === 'rejected') &&
           reply.skillSource &&
           typeof reply.text === 'string' &&
           typeof reply.skillSource.name === 'string' &&
@@ -1628,10 +1628,19 @@ export function observeNativePrompts(
           };
         }
         const { code, text } = inputRejection;
+        const content = [{ type: 'text', text: 'Error: ' + text }];
+        if (resourceReceipt === inputRejection)
+          recordSkillResource?.(
+            session,
+            exec.callId,
+            resourceReceipt.skillSource,
+            content,
+            true,
+          );
         return {
           ...result,
           error: { message: text, info: { name: 'Error', code } },
-          content: [{ type: 'text', text: 'Error: ' + text }],
+          content,
         };
       }
       // rc.2 also sends unregistered names and short-circuited failures

@@ -325,8 +325,8 @@ export async function publishCapturedDEntryDelivery(
     : undefined;
   async function authorize(tx: TransactionSql) {
     signal.throwIfAborted();
-    await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
     await tx`set local lock_timeout = '500ms'`;
+    await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
     await current(tx);
     signal.throwIfAborted();
   }

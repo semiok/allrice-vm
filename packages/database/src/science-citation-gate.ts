@@ -500,7 +500,7 @@ export async function readEmployeeMaterialsSciencePackState(
     employeeInstanceId: string;
   },
   sql: Sql = getDatabase(),
-  lockForWrite = false,
+  lockForWrite: boolean | 'nowait' = false,
   signal?: AbortSignal,
 ): Promise<EmployeeMaterialsSciencePackState> {
   signal?.throwIfAborted();
@@ -551,6 +551,8 @@ export async function readEmployeeMaterialsSciencePackState(
     // Publication holds pack and employee share locks before checking the
     // optional binding. The pack writer takes the employee row exclusively
     // so even the first opt-out cannot bypass a missing binding row.
+    const lock =
+      lockForWrite === 'nowait' ? sql`for share nowait` : sql`for share`;
     const [pack] = await runAbortable(sql<
       {
         pack_version: string;
@@ -564,13 +566,14 @@ export async function readEmployeeMaterialsSciencePackState(
       where organization_id = ${organizationId}
         and pack_id = ${MATERIALS_SCIENCE_PACK_ID}
         and enabled = true
-      for share`);
+        and current_setting('transaction_isolation') = 'read committed'
+      ${lock}`);
     if (!pack) return { enabled: false };
     const [employee] = await runAbortable(sql<{ id: string }[]>`
       select id from allrice_employee_instances
       where id=${employeeInstanceId} and organization_id=${organizationId}
         and workspace_id=${workspaceId} and owner_id=${ownerId} and archived_at is null
-      for share`);
+      ${lock}`);
     if (!employee) return { enabled: false };
     const [binding] = await runAbortable(sql<{ revoked_at: Date | null }[]>`
       select revoked_at
@@ -580,7 +583,7 @@ export async function readEmployeeMaterialsSciencePackState(
         and owner_id = ${ownerId}
         and instance_id = ${employeeInstanceId}
         and module_id = ${MATERIALS_SCIENCE_PACK_ID}
-      for share`);
+      ${lock}`);
     row = { ...pack, revoked_at: binding?.revoked_at ?? null };
   } else {
     const [joined] = await runAbortable(sql<Row[]>`

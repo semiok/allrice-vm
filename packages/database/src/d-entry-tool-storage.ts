@@ -6,41 +6,72 @@ import { RuntimePolicyError } from './runtime-policy-digest.ts';
 const unavailable = () =>
   new RuntimePolicyError('d_entry_tool_storage_unavailable');
 
-/** Called under the workspace quota lock and live operation authority. The
- * committed pending row charges the bytes and gives the existing native
- * delivery sweeper custody before any data leaves the renderer. */
-export async function reserveDEntryToolStorage(
+type Category = 'exports' | 'uploads';
+
+function storageRows(tx: TransactionSql, objects: readonly StorageObject[]) {
+  return tx`jsonb_to_recordset(${tx.json(
+    objects.map((object) => ({
+      id: object.id,
+      object_key: object.key,
+      media_type: object.mediaType,
+      size_bytes: object.sizeBytes,
+      checksum: object.checksum,
+    })),
+  )}::jsonb)
+    as r(id uuid,object_key text,media_type text,size_bytes bigint,checksum text)`;
+}
+
+export function reserveDEntryToolStorage(
   tx: TransactionSql,
   object: StorageObject,
-  category: 'exports' | 'uploads' = 'exports',
+  category: Category = 'exports',
 ) {
-  const { organizationId, workspaceId, ownerId } = object;
-  const [existing] = await tx<{ id: string; matches: boolean }[]>`
-    select id,(owner_id=${ownerId} and object_key=${object.key} and category=${category}
-      and media_type=${object.mediaType} and size_bytes=${object.sizeBytes} and checksum=${object.checksum}
-      and visibility='private' and immutable and state in ('pending','ready') and deleted_at is null) as matches
-    from allrice_storage_objects where id=${object.id}
-      and organization_id=${organizationId} and workspace_id=${workspaceId} for update`;
-  if (existing) {
-    if (!existing.matches) throw unavailable();
-    return;
-  }
+  return reserveDEntryToolStorageBatch(tx, [object], category);
+}
+
+/** The workspace quota lock protects both the aggregate and the pending
+ * rows. Existing exact reservations are already included in used bytes. */
+export async function reserveDEntryToolStorageBatch(
+  tx: TransactionSql,
+  objects: readonly StorageObject[],
+  category: Category,
+) {
+  const first = objects[0];
+  if (!first) return;
+  const { organizationId, workspaceId, ownerId } = first;
+  const existing = await tx<{ id: string; matches: boolean }[]>`
+    select o.id,(o.owner_id=${ownerId} and o.object_key=r.object_key and o.category=${category}
+      and o.media_type=r.media_type and o.size_bytes=r.size_bytes and o.checksum=r.checksum
+      and o.visibility='private' and o.immutable and o.state in ('pending','ready') and o.deleted_at is null) as matches
+    from ${storageRows(tx, objects)}
+    join allrice_storage_objects o on o.id=r.id
+      and o.organization_id=${organizationId} and o.workspace_id=${workspaceId}
+    order by o.id for update of o`;
+  if (existing.some(({ matches }) => !matches)) throw unavailable();
+  const reserved = new Set(existing.map(({ id }) => id));
+  const pending = objects.filter(({ id }) => !reserved.has(id));
+  if (!pending.length) return;
+  const bytes = pending.reduce((sum, object) => sum + object.sizeBytes, 0);
   const [budget] = await tx<{ available: boolean }[]>`
-    select (q.limit_bytes is null or q.limit_bytes - coalesce(sum(o.size_bytes) filter (where o.state<>'deleted'),0)>=${object.sizeBytes}) as available
+    select (q.limit_bytes is null or q.limit_bytes - coalesce(sum(o.size_bytes) filter (where o.state<>'deleted'),0)>=${bytes}) as available
     from allrice_workspaces w left join allrice_storage_quotas q
       on q.organization_id=w.organization_id and q.workspace_id=w.id
     left join allrice_storage_objects o on o.organization_id=w.organization_id and o.workspace_id=w.id
     where w.organization_id=${organizationId} and w.id=${workspaceId} and w.archived_at is null
     group by q.limit_bytes`;
   if (!budget?.available) throw new RuntimePolicyError('quota_exceeded');
-  await tx`insert into allrice_storage_objects
-    (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,immutable)
-    values(${object.id},${organizationId},${workspaceId},${ownerId},${object.key},${category},${object.mediaType},
-      ${object.sizeBytes},${object.checksum},'private',true)`;
-  await tx`insert into allrice_audit_events
+  await tx`with inserted as (
+    insert into allrice_storage_objects
+      (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,visibility,immutable)
+    select id,${organizationId},${workspaceId},${ownerId},object_key,${category},media_type,size_bytes,checksum,'private',true
+    from ${storageRows(tx, pending)} order by id
+    returning id
+  )
+  insert into allrice_audit_events
     (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
-    values(${organizationId},${workspaceId},${ownerId},${category === 'uploads' ? 'workbench.file.upload.scoped' : 'artifact.native_delivery.reserve'},'storage_object',
-      ${object.id},'allowed','d_entry_vocational_tool')`;
+  select ${organizationId},${workspaceId},${ownerId},
+    ${category === 'uploads' ? 'workbench.file.upload.scoped' : 'artifact.native_delivery.reserve'},
+    'storage_object',id,'allowed','d_entry_vocational_tool' from inserted`;
 }
 
 export async function writeDEntryToolStorage(
@@ -60,16 +91,32 @@ export async function writeDEntryToolStorage(
 }
 
 /** The caller must reauthorize inside the publishing transaction. */
-export async function promoteDEntryToolStorage(
+export function promoteDEntryToolStorage(
   tx: TransactionSql,
   object: StorageObject,
-  category: 'exports' | 'uploads' = 'exports',
+  category: Category = 'exports',
 ) {
-  const [row] =
-    await tx`update allrice_storage_objects set state='ready',updated_at=clock_timestamp()
-    where id=${object.id} and organization_id=${object.organizationId} and workspace_id=${object.workspaceId}
-      and owner_id=${object.ownerId} and object_key=${object.key} and category=${category}
-      and media_type=${object.mediaType} and size_bytes=${object.sizeBytes} and checksum=${object.checksum}
-      and state='pending' and visibility='private' and immutable and deleted_at is null returning id`;
-  if (!row) throw unavailable();
+  return promoteDEntryToolStorageBatch(tx, [object], category);
+}
+
+export async function promoteDEntryToolStorageBatch(
+  tx: TransactionSql,
+  objects: readonly StorageObject[],
+  category: Category,
+) {
+  const first = objects[0];
+  if (!first) return;
+  const { organizationId, workspaceId, ownerId } = first;
+  const updated = await tx`with checked as materialized (
+    select o.id from ${storageRows(tx, objects)}
+    join allrice_storage_objects o on o.id=r.id
+      and o.organization_id=${organizationId} and o.workspace_id=${workspaceId}
+      and o.owner_id=${ownerId} and o.object_key=r.object_key and o.category=${category}
+      and o.media_type=r.media_type and o.size_bytes=r.size_bytes and o.checksum=r.checksum
+      and o.state='pending' and o.visibility='private' and o.immutable and o.deleted_at is null
+    order by o.id for update of o
+  )
+  update allrice_storage_objects o set state='ready',updated_at=clock_timestamp()
+    from checked where o.id=checked.id returning o.id`;
+  if (updated.length !== objects.length) throw unavailable();
 }

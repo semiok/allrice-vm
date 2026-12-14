@@ -478,7 +478,13 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           captureScreenshot: false,
           steps: [{ type: 'scroll', direction: 'down', pixels: 500 }],
         };
-        if (kind === 'reconciliation' || kind === 'project') {
+        const resourceHintRace =
+          kind === 'export' && outcome === 'native_ingress';
+        if (
+          kind === 'reconciliation' ||
+          kind === 'project' ||
+          resourceHintRace
+        ) {
           const id =
             kind === 'reconciliation'
               ? 'b04a0000-0019-4000-8000-000000000001'
@@ -493,6 +499,15 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 [f.a.employeeInstanceId]: { enabled: true, revision: 2 },
               },
             },
+            ...(resourceHintRace && {
+              '023f6252-1ecc-54af-adcf-d0ea5e54e89d': {
+                revision: 1,
+                installed: true,
+                defaultEnabled: false,
+                installationRevision: 1,
+                employees: {},
+              },
+            }),
           };
           await db`insert into allrice_settings(scope_type,scope_id,key,value)
             values('user',${personId},${'vocational-skill-v1:' + organizationId},${db.json(installed)})`;
@@ -696,6 +711,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               'workspace.export.create',
               'workspace.document.read',
               'workspace.skill.read',
+              ...(resourceHintRace ? ['workspace.project'] : []),
             ],
           },
         };
@@ -923,6 +939,40 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             code: 'TOOL_INPUT_INVALID',
             text: expect.stringContaining('path'),
           });
+          await expect(
+            executeVocationalCall(
+              callTool('workspace.skill.read', {
+                skill: 'docx',
+                path: 'references/docx.md',
+              }),
+            ),
+          ).resolves.toMatchObject({
+            outcome: 'rejected',
+            code: 'TOOL_SKILL_NOT_AVAILABLE',
+            text: expect.stringContaining(
+              'office，正文附有 references/docx.md',
+            ),
+            skillSource: {
+              name: 'office',
+              revision: expect.stringMatching(/^sha256:/u),
+            },
+          });
+          await expect(
+            executeVocationalCall(
+              callTool('workspace.skill.read', {
+                skill: 'scientific-analysis',
+                path: 'missing.txt',
+              }),
+            ),
+          ).resolves.toMatchObject({
+            outcome: 'rejected',
+            code: 'TOOL_SKILL_RESOURCE_NOT_FOUND',
+            text: expect.stringContaining('references/workflow.md'),
+            skillSource: {
+              name: 'scientific-analysis',
+              revision: expect.stringMatching(/^sha256:/u),
+            },
+          });
           const readStorage = vi.spyOn(LocalStorageAdapter.prototype, 'get');
           try {
             await expect(
@@ -955,6 +1005,67 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           } finally {
             readStorage.mockRestore();
           }
+          const savedProject = await executeVocationalCall(
+            callTool('workspace.project', {
+              action: 'open',
+              files: [
+                { path: 'src/main.mjs', text: 'export const ready = true;\n' },
+                { path: 'pnpm-lock.yaml', text: projectLock },
+              ],
+            }),
+          );
+          expect(savedProject.outcome).toBe('result');
+          const { project } = JSON.parse(savedProject.text);
+          expect(project).toMatchObject({ projectId: expect.any(String) });
+          // The witness writes precede each storage read. A third actor can
+          // hold Run SHARE as both documents and the project reauthorize.
+          const reading = deferred();
+          const continueReads = deferred();
+          const storageGet = LocalStorageAdapter.prototype.get;
+          let landed = 0;
+          const gatedStorage = vi
+            .spyOn(LocalStorageAdapter.prototype, 'get')
+            .mockImplementation(async function (
+              this: LocalStorageAdapter,
+              ...args
+            ) {
+              if (++landed === 3) reading.resolve();
+              await continueReads.promise;
+              return storageGet.apply(this, args);
+            });
+          const parallel = Promise.all([
+            executeVocationalCall(documentCall({ objectId: word.objectId })),
+            executeVocationalCall(documentCall({ objectId: word.objectId })),
+            executeVocationalCall(
+              callTool('workspace.project', {
+                action: 'read',
+                project,
+                path: 'src/main.mjs',
+              }),
+            ),
+          ]);
+          void parallel.catch(() => {});
+          try {
+            await Promise.race([reading.promise, parallel]);
+            await db.begin(async (tx) => {
+              await tx`select id from allrice_runs where id=${runId} for share`;
+              continueReads.resolve();
+              const results = await parallel;
+              expect(results.map(({ outcome }) => outcome)).toEqual([
+                'result',
+                'result',
+                'result',
+              ]);
+              expect(JSON.parse(results[2]!.text)).toMatchObject({
+                path: 'src/main.mjs',
+                text: 'export const ready = true;\n',
+              });
+            });
+          } finally {
+            continueReads.resolve();
+            await Promise.allSettled([parallel]);
+            gatedStorage.mockRestore();
+          }
           await expect(executeVocationalCall(call)).rejects.toThrow(
             'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
           );
@@ -964,6 +1075,52 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               fact: { ...call.fact, executionSessionRef: f.b.nativeSessionId },
             }),
           ).rejects.toThrow('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+          expect(call.admission.pins.get('workspace.skill.read')).toHaveLength(
+            2,
+          );
+          const wrongSkill = () =>
+            executeVocationalCall(
+              callTool('workspace.skill.read', {
+                skill: 'mistyped-skill',
+                path: 'guide.md',
+              }),
+            );
+          await expect(wrongSkill()).resolves.toMatchObject({
+            outcome: 'rejected',
+            skillSource: { name: 'scientific-analysis' },
+          });
+          const revokeAtDelivery = vi
+            .spyOn(call.admission.account, 'assertAdmission')
+            .mockImplementationOnce(async (active) => {
+              active.throwIfAborted();
+              await manageOfficialVocationalSkill(
+                f.context,
+                {
+                  source: 'official',
+                  workspaceId,
+                  instanceId: f.a.employeeInstanceId,
+                  installationId: pinned.source.id,
+                  expectedRevision: 0,
+                  requestId: randomUUID(),
+                  operation: 'disable',
+                },
+                async () => {},
+                tools,
+              );
+            });
+          try {
+            const correction = await wrongSkill();
+            expect(revokeAtDelivery).toHaveBeenCalledOnce();
+            expect(correction).toMatchObject({
+              outcome: 'rejected',
+              code: 'TOOL_SKILL_NOT_AVAILABLE',
+              skillSource: { name: 'project-development' },
+            });
+            expect(correction.text).toContain('project-development');
+            expect(correction.text).not.toContain('scientific-analysis');
+          } finally {
+            revokeAtDelivery.mockRestore();
+          }
           await revokeSession(f.login.token);
           await expect(
             executeVocationalCall(
@@ -1557,6 +1714,45 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             ).rejects.toThrow('d_entry_tool_authority_unavailable');
             if (!('saved' in stored) || !stored.saved)
               throw Error('Missing project source');
+            if (outcome === 'completed') {
+              const project = stored.project;
+              const list = await witness({ action: 'list', project });
+              const read = await witness({
+                action: 'read',
+                project,
+                path: 'src/main.mjs',
+              });
+              const search = await witness({
+                action: 'search',
+                project,
+                query: 'ready',
+              });
+              await db.begin(async (tx) => {
+                await tx`select id from allrice_runs where id=${runId} for share`;
+                const reads = await Promise.all(
+                  [list, read, search].map((current) =>
+                    executeDEntryProjectWorkspace(current, storage, db),
+                  ),
+                );
+                expect(reads).toMatchObject([
+                  {
+                    files: expect.arrayContaining([
+                      expect.objectContaining({ path: 'src/main.mjs' }),
+                    ]),
+                  },
+                  { text: 'export const ready = true;\n' },
+                  {
+                    matches: [
+                      {
+                        path: 'src/main.mjs',
+                        line: 1,
+                        text: 'export const ready = true;',
+                      },
+                    ],
+                  },
+                ]);
+              });
+            }
             const executeArgs = {
               ...(outcome === 'preview'
                 ? {

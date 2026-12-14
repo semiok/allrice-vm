@@ -28,6 +28,7 @@ import {
   resolveCloudCommandRuntimeLimits,
   type CloudCommandRuntimeLimits,
   runtimeContractEqual,
+  vocationalManagedTools,
   type RuntimeActionBinding,
   type StorageObject,
   projectResolutionCloudArguments,
@@ -42,8 +43,10 @@ import { withDEntryToolOperationPolicy } from './d-entry-tool-operation.ts';
 import { assertDEntryCloudProject } from './d-entry-cloud-project.ts';
 import { readDEntryProjectSourceFact } from './d-entry-project-workspace.ts';
 import { readDEntryRunInputFile } from './d-entry-operation-files.ts';
-import { createPlatformSkillAssetReader } from './platform-content/catalog.ts';
-import { readOfficialResource } from './platform-content/vocational-skill-sources.ts';
+import {
+  readOfficialResourceAtBoot,
+  readSealedOfficialSkillSources,
+} from './platform-content/vocational-skill-sources.ts';
 import {
   RuntimePolicyError,
   runtimePolicyDigest as digest,
@@ -595,16 +598,40 @@ export const dEntryFrozenCloudCommandArguments = z
   })
   .strict();
 
+// Both admission and renewal use this immutable release script. The current
+// operation's skill pin still authorizes the exact manifest resource.
+const reconciliationScript = (() => {
+  try {
+    const { skills } = readSealedOfficialSkillSources(vocationalManagedTools);
+    const source = skills.find(
+      ({ name }) => name === 'business-reconciliation',
+    );
+    const resource = source?.resources.find(
+      ({ path }) => path === 'scripts/reconcile.mjs',
+    );
+    if (!source || !resource) throw new Error('reconciliation_release_missing');
+    const script = new TextDecoder('utf-8', { fatal: true }).decode(
+      readOfficialResourceAtBoot(source, resource),
+    );
+    return { value: { source, resource, script } };
+  } catch (cause) {
+    return {
+      error: new Error('reconciliation_release_unavailable', { cause }),
+    };
+  }
+})();
+
 /** The model call is preserved separately from the command we hand to gVisor.
  * Recheck the active sealed package bytes instead of accepting a script in
  * place of the reconciliation Skill's frozen resource. */
-export async function resolveDEntryCloudCommandArguments(input: {
+export function resolveDEntryCloudCommandArguments(input: {
   tool: string;
   arguments: unknown;
   defaults: CloudCommandRuntimeLimits;
   sources: readonly OfficialSkillSource[];
   signal: AbortSignal;
 }) {
+  input.signal.throwIfAborted();
   if (input.tool === 'python.execute') {
     const args = PythonExecuteArgsSchema.parse(input.arguments);
     if (args.location === 'local' || args.network || args.execution)
@@ -634,13 +661,18 @@ export async function resolveDEntryCloudCommandArguments(input: {
     )
   )
     throw new RuntimePolicyError('cloud_input_changed');
-  const read = await createPlatformSkillAssetReader(undefined, input.signal);
-  const script = new TextDecoder('utf-8', { fatal: true }).decode(
-    await readOfficialResource(source, resource, read),
-  );
+  if ('error' in reconciliationScript) throw reconciliationScript.error;
+  const sealed = reconciliationScript.value;
+  if (
+    source.id !== sealed.source.id ||
+    source.sourceChecksum !== sealed.source.sourceChecksum ||
+    resource.checksum !== sealed.resource.checksum ||
+    resource.bytes !== sealed.resource.bytes
+  )
+    throw new RuntimePolicyError('cloud_frozen_tool_not_allowed');
   return normalizeCloudCommandArguments(
     {
-      script,
+      script: sealed.script,
       inputs: [...inputs].sort((a, b) => a.path.localeCompare(b.path)),
       outputs: [...outputs].sort((a, b) => a.path.localeCompare(b.path)),
     },
@@ -748,7 +780,7 @@ async function checkDEntryCloudCommand(
         const files: { path: string; object: StorageObject }[] = [];
         return { binding, payload, profile, files };
       }
-      const argumentsExpected = await resolveDEntryCloudCommandArguments({
+      const argumentsExpected = resolveDEntryCloudCommandArguments({
         tool: claim.tool,
         arguments: original,
         defaults: payload.arguments.limits,

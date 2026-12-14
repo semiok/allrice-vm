@@ -5,7 +5,7 @@ description: Create, read, edit, and check Word documents (.docx), including rep
 
 # Word documents
 
-Use `python-docx` for DOCX creation and ordinary edits when available. Follow the environment selected in the parent Office skill. For Bash, check the chosen interpreter and `docx` in the same capability probe before writing.
+Use `python-docx` for DOCX creation and ordinary edits. Follow the environment selected in the parent Office skill. For Bash, check the chosen interpreter and `docx` in the same capability probe before writing. If the library is unavailable, provide a labeled text draft. Never assemble an OOXML package by hand or write relationship parts (`.rels`) with `ElementTree`. Save with `python-docx`, reopen the saved file, and run the structure check before delivery.
 
 Keep source scripts, intermediate files, and final documents in the task workspace; the runtime and this skill directory are read-only resources. Use the user's requested language and preserve an existing document's design unless a redesign is requested.
 

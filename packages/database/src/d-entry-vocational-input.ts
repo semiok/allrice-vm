@@ -11,8 +11,8 @@ import { getDatabase } from './core/client.ts';
 import { withDedicatedCallerWriter } from './business-runtime/caller-transaction.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
 import {
-  promoteDEntryToolStorage,
-  reserveDEntryToolStorage,
+  promoteDEntryToolStorageBatch,
+  reserveDEntryToolStorageBatch,
   writeDEntryToolStorage,
 } from './d-entry-tool-storage.ts';
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
@@ -147,6 +147,7 @@ export async function publishDEntryVocationalInputs(
   });
   async function scoped(tx: TransactionSql, callback: () => Promise<void>) {
     signal.throwIfAborted();
+    await tx`set local lock_timeout = '500ms'`;
     await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
     await lockDEntryVocationalInputSkills(tx, organizationId);
     return authorize(tx, signal, async () => {
@@ -165,46 +166,63 @@ export async function publishDEntryVocationalInputs(
       signal.throwIfAborted();
     });
   }
+  const objects = inputs.map(({ object }) => object);
   await withDEntryVocationalInputTransaction(
     (tx) =>
-      scoped(tx, async () => {
-        for (const { object } of inputs)
-          await reserveDEntryToolStorage(tx, object, 'uploads');
-      }),
+      scoped(tx, () => reserveDEntryToolStorageBatch(tx, objects, 'uploads')),
     signal,
     db,
   );
   for (const { object, bytes } of inputs)
     await writeDEntryToolStorage(storage, object, bytes, signal);
+
+  const events = inputs.map(({ object, name }) => ({
+    eventId: cloudStableId(vocationalInputSource + ':event:' + object.id),
+    name,
+    objectId: object.id,
+    payload: {
+      source: vocationalInputSource,
+      taskId,
+      messageId,
+      nativeSessionId,
+      employeeInstanceId,
+      threadId,
+      objectId: object.id,
+      checksum: object.checksum,
+    },
+  }));
   await withDEntryVocationalInputTransaction(
     (tx) =>
       scoped(tx, async () => {
-        for (const { object, name } of inputs) {
-          const id = cloudStableId(
-            vocationalInputSource + ':event:' + object.id,
-          );
-          const payload = {
-            source: vocationalInputSource,
-            taskId,
-            messageId,
-            nativeSessionId,
-            employeeInstanceId,
-            threadId,
-            objectId: object.id,
-            checksum: object.checksum,
-          };
-          const [published] =
-            await tx`select 1 from allrice_run_events where id=${id} and run_id=${runId}
-        and organization_id=${organizationId} and workspace_id=${workspaceId}
-        and event_type='harness.native' and payload=${tx.json(payload)}`;
-          if (published) continue;
-          await promoteDEntryToolStorage(tx, object, 'uploads');
-          await tx`insert into allrice_file_references(organization_id,workspace_id,object_id,session_id,owner_id,file_name)
-        values(${organizationId},${workspaceId},${object.id},${threadId},${personId},${name})`;
-          await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-        select ${id},${organizationId},${workspaceId},${runId},coalesce(max(sequence)+1,0),
-          'harness.native',${tx.json(payload)} from allrice_run_events where run_id=${runId}`;
-        }
+        const existing = await tx<{ id: string; matches: boolean }[]>`
+        select e.id,(e.run_id=${runId} and e.organization_id=${organizationId}
+          and e.workspace_id=${workspaceId} and e.event_type='harness.native'
+          and e.payload=r.payload) matches
+        from jsonb_to_recordset(${tx.json(events)}::jsonb) as r("eventId" uuid,payload jsonb)
+        join allrice_run_events e on e.id=r."eventId"`;
+        if (existing.some(({ matches }) => !matches)) throw unavailable();
+        const published = new Set(existing.map(({ id }) => id));
+        const pending = events.filter(({ eventId }) => !published.has(eventId));
+        if (!pending.length) return;
+        const pendingIds = new Set(pending.map(({ objectId }) => objectId));
+        await promoteDEntryToolStorageBatch(
+          tx,
+          objects.filter(({ id }) => pendingIds.has(id)),
+          'uploads',
+        );
+        const rows = tx.json(pending);
+        await tx`insert into allrice_file_references(organization_id,workspace_id,object_id,session_id,owner_id,file_name)
+        select ${organizationId},${workspaceId},r."objectId",${threadId},${personId},r.name
+        from jsonb_to_recordset(${rows}::jsonb) as r("objectId" uuid,name text)
+        order by r."objectId"`;
+        await tx`with next_event as (
+        select coalesce(max(sequence)+1,0) as sequence from allrice_run_events where run_id=${runId}
+      )
+      insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        select (r.value->>'eventId')::uuid,${organizationId},${workspaceId},${runId},
+          next_event.sequence+r.ordinality-1,'harness.native',r.value->'payload'
+        from next_event cross join jsonb_array_elements(${rows}::jsonb) with ordinality r
+        order by r.ordinality`;
       }),
     signal,
     db,

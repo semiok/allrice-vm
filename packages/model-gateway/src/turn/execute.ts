@@ -1,5 +1,6 @@
 import postgres, { type Sql } from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
+import { setImmediate } from 'node:timers/promises';
 import {
   isModelConnectionFailure,
   modelConnectionInterruptedCopy,
@@ -33,11 +34,15 @@ import {
 import { assertBinding, vmKey } from './binding.ts';
 import type { ModelGatewayOptions, TurnLifecycle } from './types.ts';
 import {
+  encodeModelFrame,
   hasModelPayload,
   maxModelInputBytes,
   readInput,
   send,
+  sendModelFrames,
 } from './wire.ts';
+
+const maxCoalescedModelBytes = 64 * 1024;
 
 type SealPhase = 'pre' | 'reader' | 'post';
 type ReadSealedContext = () => Promise<string | undefined>;
@@ -388,16 +393,16 @@ export function createModelTurnHandler(
         throw error;
       }
     };
-    const sendObserved = (chunk: StreamChunk, active: AbortSignal) =>
+    const sendObservedFrames = (frame: string, active: AbortSignal) =>
       ownedDelivery?.deliver
         ? ownedDelivery.deliver(active, (guard, authority) =>
             authority
               ? withLinkedAbortSignal([active, authority], (current) =>
-                  send(response, chunk, current, guard),
+                  sendModelFrames(response, frame, current, guard),
                 )
-              : send(response, chunk, active, guard),
+              : sendModelFrames(response, frame, active, guard),
           )
-        : send(response, chunk, active);
+        : sendModelFrames(response, frame, active);
     const key = vmKey(binding.vm);
     let finish!: () => void;
     const entry = {
@@ -446,6 +451,7 @@ export function createModelTurnHandler(
         async (signal, activate) => {
           let transport: ReturnType<typeof createMeteredTransport> | undefined;
           let iterator: AsyncIterator<StreamChunk> | undefined;
+          let pendingRead: Promise<IteratorResult<StreamChunk>> | undefined;
           let exhausted = false;
           let transportDrained = false;
           let joinFailure: unknown;
@@ -709,6 +715,8 @@ export function createModelTurnHandler(
             let terminal: Extract<StreamChunk, { type: 'finish' }> | undefined;
             let observingFrames = false;
             let deliveredPayload = false;
+            const next = () =>
+              (pendingRead ??= transport!.run(() => iterator!.next()));
             for (;;) {
               if (
                 observingFrames &&
@@ -717,11 +725,14 @@ export function createModelTurnHandler(
               )
                 assertLocalCurrent(signal);
               else await assertDelivery(signal, observingFrames);
-              const result = await transport.run(() => iterator!.next());
+              const result = await next();
+              pendingRead = undefined;
               if (result.done) {
                 exhausted = true;
                 break;
               }
+              const coalesce =
+                deliveredPayload && ownedDelivery?.coalescePayload;
               if (
                 ownedDelivery &&
                 !deliveredPayload &&
@@ -741,7 +752,34 @@ export function createModelTurnHandler(
                 // checks it at the synchronous write boundary.
                 if (!observesDelivery || !ownedDelivery?.deliver)
                   await assertDelivery(signal);
-                await sendObserved(result.value, signal);
+                let frames = encodeModelFrame(result.value);
+                if (coalesce) {
+                  // Only read ahead through this event-loop turn. A pending
+                  // provider read stays owned by the original iterator. Bound
+                  // the buffer in bytes independently of provider framing.
+                  const boundary = setImmediate();
+                  let bytes = Buffer.byteLength(frames);
+                  while (bytes < maxCoalescedModelBytes) {
+                    signal.throwIfAborted();
+                    const ready = await Promise.race([
+                      next().catch(() => undefined),
+                      boundary,
+                    ]);
+                    if (
+                      !ready ||
+                      ready.done ||
+                      ready.value.type === 'finish' ||
+                      ready.value.type === 'usage'
+                    )
+                      break;
+                    const frame = encodeModelFrame(ready.value);
+                    bytes += Buffer.byteLength(frame);
+                    if (bytes > maxCoalescedModelBytes) break;
+                    frames += frame;
+                    pendingRead = undefined;
+                  }
+                }
+                await sendObservedFrames(frames, signal);
               }
             }
             await transport.drain();
@@ -837,7 +875,7 @@ export function createModelTurnHandler(
                     (!observesDelivery || !ownedDelivery.deliver)
                   )
                     await assertDelivery(signal);
-                  await sendObserved(frame, signal);
+                  await sendObservedFrames(encodeModelFrame(frame), signal);
                 }
               }
               terminalReply = terminal;
@@ -863,6 +901,9 @@ export function createModelTurnHandler(
               } catch (error) {
                 joined = false;
                 joinFailure ??= error;
+              } finally {
+                // Some iterators return before an aborted lookahead settles.
+                await pendingRead?.catch(() => undefined);
               }
             }
             try {

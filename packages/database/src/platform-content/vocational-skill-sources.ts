@@ -8,7 +8,10 @@ import {
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { skillBytesChecksum } from '../skill-bundles.ts';
-import { createPlatformSkillAssetReader } from './catalog.ts';
+import {
+  createPlatformSkillAssetReader,
+  createPlatformSkillReleaseReader,
+} from './catalog.ts';
 
 const schema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -34,22 +37,13 @@ const managedCatalog = z.strictObject({
     .length(7),
 });
 
-export async function readOfficialSkillSources(
-  signal?: AbortSignal,
-  registeredTools?: ReadonlySet<string>,
-) {
-  const read = await createPlatformSkillAssetReader(undefined, signal);
-  const base = schema.parse(
-    JSON.parse((await read('skills/vocational/catalog.json')).toString('utf8')),
-  ).skills;
-  const managed = registeredTools?.size
-    ? managedCatalog.parse(
-        JSON.parse(
-          (await read('skills/vocational/managed-catalog.json')).toString(
-            'utf8',
-          ),
-        ),
-      ).skills
+const baseCatalogPath = 'skills/vocational/catalog.json';
+const managedCatalogPath = 'skills/vocational/managed-catalog.json';
+
+function parseOfficialSkillSources(baseBytes: Buffer, managedBytes?: Buffer) {
+  const base = schema.parse(JSON.parse(baseBytes.toString('utf8'))).skills;
+  const managed = managedBytes
+    ? managedCatalog.parse(JSON.parse(managedBytes.toString('utf8'))).skills
     : [];
   // A complete sealed tool set is required to offer a managed package. Its
   // presence still does not replace the employee's current installation grant.
@@ -72,12 +66,59 @@ export async function readOfficialSkillSources(
     new Set(all.map(({ name }) => name)).size !== all.length
   )
     throw Error('invalid_official_skill_catalog');
+  return all;
+}
+
+function declaredOfficialSkills(
+  skills: readonly OfficialSkillSource[],
+  registeredTools?: ReadonlySet<string>,
+) {
+  return skills.filter(({ requiredToolRefs }) =>
+    requiredToolRefs.every((name) => registeredTools?.has(name)),
+  );
+}
+
+export async function readOfficialSkillSources(
+  signal?: AbortSignal,
+  registeredTools?: ReadonlySet<string>,
+) {
+  const read = await createPlatformSkillAssetReader(undefined, signal);
+  const base = await read(baseCatalogPath);
+  const managed = registeredTools?.size
+    ? await read(managedCatalogPath)
+    : undefined;
   return {
-    skills: all.filter(({ requiredToolRefs }) =>
-      requiredToolRefs.every((name) => registeredTools?.has(name)),
+    skills: declaredOfficialSkills(
+      parseOfficialSkillSources(base, managed),
+      registeredTools,
     ),
     read,
   };
+}
+
+// The installed release is fixed before request-local readers run. Consumers
+// inside PG transactions only use the validated in-memory description.
+const officialRelease = (() => {
+  try {
+    const { read, readRelease } = createPlatformSkillReleaseReader();
+    const skills = parseOfficialSkillSources(
+      readRelease(baseCatalogPath),
+      readRelease(managedCatalogPath),
+    );
+    return { value: { skills, read, readRelease } };
+  } catch (cause) {
+    return {
+      error: new Error('official_skill_release_unavailable', { cause }),
+    };
+  }
+})();
+
+export function readSealedOfficialSkillSources(
+  registeredTools?: ReadonlySet<string>,
+) {
+  if ('error' in officialRelease) throw officialRelease.error;
+  const { skills, read } = officialRelease.value;
+  return { skills: declaredOfficialSkills(skills, registeredTools), read };
 }
 
 export async function readOfficialSkillDefinition(
@@ -118,7 +159,27 @@ export async function readOfficialResource(
   resource: OfficialSkillSource['resources'][number],
   read: AssetReader,
 ) {
-  const content = await read(source.directory + '/' + resource.path);
+  return verifyOfficialResource(
+    resource,
+    await read(source.directory + '/' + resource.path),
+  );
+}
+
+export function readOfficialResourceAtBoot(
+  source: OfficialSkillSource,
+  resource: OfficialSkillSource['resources'][number],
+) {
+  if ('error' in officialRelease) throw officialRelease.error;
+  return verifyOfficialResource(
+    resource,
+    officialRelease.value.readRelease(source.directory + '/' + resource.path),
+  );
+}
+
+function verifyOfficialResource(
+  resource: OfficialSkillSource['resources'][number],
+  content: Buffer,
+) {
   if (
     content.length !== resource.bytes ||
     'sha256:' + createHash('sha256').update(content).digest('hex') !==

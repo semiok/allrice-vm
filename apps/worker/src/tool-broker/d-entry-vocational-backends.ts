@@ -1,3 +1,4 @@
+import type { OfficialSkillSource } from '@allrice/contracts';
 import {
   createDEntryBrowserRun,
   createDEntryBrowserAction,
@@ -165,6 +166,68 @@ export class DEntryVocationalInputError extends HandlerError {
   }
 }
 
+type SkillHintSource = {
+  source: Pick<OfficialSkillSource, 'name' | 'tier' | 'resources'>;
+  revision: string;
+};
+
+/** Build the correction from the pins that survived the final SQL read. */
+export function skillResourceRejection(
+  error: DEntryVocationalInputError,
+  pinned: readonly SkillHintSource[],
+  office: SkillHintSource | undefined,
+) {
+  const rejection = {
+    outcome: 'rejected' as const,
+    code: error.code,
+    text: error.message,
+  };
+  if (
+    error.code !== 'TOOL_SKILL_NOT_AVAILABLE' &&
+    error.code !== 'TOOL_SKILL_RESOURCE_NOT_FOUND'
+  )
+    return rejection;
+  if (!pinned.length) return rejection;
+  const skillSource = ({ source, revision }: SkillHintSource) => ({
+    name: source.name,
+    revision,
+  });
+  const exact = pinned.find(({ source }) => source.name === error.skill);
+  if (
+    !exact &&
+    ['word', 'docx', 'office'].includes(error.skill ?? '') &&
+    office?.source.name === 'office' &&
+    office.source.tier === 'builtin' &&
+    office.source.resources.some(({ path }) => path === 'references/docx.md')
+  ) {
+    return {
+      ...rejection,
+      text:
+        rejection.text +
+        ' Word 指南请用原生 skill 加载 office，正文附有 references/docx.md。',
+      skillSource: skillSource(office),
+    };
+  }
+  const hint =
+    exact ??
+    (error.code === 'TOOL_SKILL_NOT_AVAILABLE' ? pinned[0] : undefined);
+  const paths = hint?.source.resources
+    .filter(({ bytes }) => bytes <= 64_000)
+    .map(({ path }) => path);
+  if (!hint || !paths?.length) return rejection;
+  return {
+    ...rejection,
+    text:
+      rejection.text +
+      ' 可用的技能 ID 是 ' +
+      hint.source.name +
+      '，资源路径为 ' +
+      paths.join('、') +
+      '。',
+    skillSource: skillSource(hint),
+  };
+}
+
 const researchInputMessages = new Set([
   'query 不能为空',
   'url 不能为空',
@@ -207,7 +270,9 @@ export async function prepareDEntryVocationalBackend(
     const tool = claim.tool;
     const args = z.record(z.string(), z.unknown()).parse(input.arguments);
     const authorize = () =>
-      db.begin((tx) => withDEntryDataAction(tx, input, tool, async () => {}));
+      db.begin((tx) =>
+        withDEntryDataAction(tx, input, tool, async () => {}, 'read'),
+      );
     const record = (
       outcome: 'succeeded' | 'failed' | 'canceled',
       itemCount?: number,
@@ -275,8 +340,12 @@ export async function prepareDEntryVocationalBackend(
     const args = dEntryDocumentReadArguments.parse(input.arguments);
     const authorize = () =>
       db.begin((tx) =>
-        withDEntryDataAction(tx, input, 'workspace.document.read', () =>
-          readDEntryRunInputFile(tx, input.runId, claim, args),
+        withDEntryDataAction(
+          tx,
+          input,
+          'workspace.document.read',
+          () => readDEntryRunInputFile(tx, input.runId, claim, args),
+          'read',
         ),
       );
     return async () => {
@@ -315,7 +384,7 @@ export async function prepareDEntryVocationalBackend(
   }
   if (claim.tool === 'workspace.skill.read') {
     const args = dEntrySkillReadArguments.parse(input.arguments);
-    return () =>
+    const authorize = () =>
       db.begin((tx) =>
         withDEntryDataAction(
           tx,
@@ -327,15 +396,16 @@ export async function prepareDEntryVocationalBackend(
             );
             if (!skill)
               throw new DEntryVocationalInputError(
-                '当前无法读取该技能，请使用当前对话中已授权的技能名称。',
+                '当前无法读取该技能。',
                 'TOOL_SKILL_NOT_AVAILABLE',
+                args.skill,
               );
             const resource = skill.source.resources.find(
               ({ path }) => path === args.path,
             );
             if (!resource)
               throw new DEntryVocationalInputError(
-                '此相对路径不存在于已授权的技能中，请使用技能说明中的资源路径。',
+                '当前技能没有该资源路径。',
                 'TOOL_SKILL_RESOURCE_NOT_FOUND',
                 skill.source.name,
               );
@@ -345,20 +415,36 @@ export async function prepareDEntryVocationalBackend(
                 'TOOL_SKILL_RESOURCE_TOO_LARGE',
                 skill.source.name,
               );
-            const bytes = await readOfficialResource(
-              skill.source,
-              resource,
-              readSkillAsset,
-            );
-            return {
-              skill: args.skill,
-              path: args.path,
-              checksum: resource.checksum,
-              content: new TextDecoder('utf8', { fatal: true }).decode(bytes),
-            };
+            return { skill, resource, readSkillAsset };
           },
+          'read',
         ),
       );
+    return async () => {
+      const { skill, resource, readSkillAsset } = await authorize();
+      const bytes = await readOfficialResource(
+        skill.source,
+        resource,
+        readSkillAsset,
+      );
+      signal.throwIfAborted();
+      const current = await authorize();
+      if (
+        current.skill.revision !== skill.revision ||
+        current.resource.checksum !== resource.checksum
+      )
+        throw new HandlerError(
+          'TOOL_SOURCE_CHANGED',
+          '技能资源版本已变更',
+          false,
+        );
+      return {
+        skill: args.skill,
+        path: args.path,
+        checksum: resource.checksum,
+        content: new TextDecoder('utf8', { fatal: true }).decode(bytes),
+      };
+    };
   }
   if (claim.tool === 'workspace.export.create')
     return async () => {

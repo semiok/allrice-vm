@@ -1202,7 +1202,7 @@ export function guestTracePath(runId) {
 }
 
 function guestSkillFifoSource(source) {
-  const start = source.indexOf('const previous = agent');
+  const start = source.indexOf('const viewer = agent ? nativeAgent(agent)');
   const end = source.indexOf('const read = (request, signal)', start);
   const run =
     /const run = async \(\w+, signal, next, \w+ = false, agent, loads = (?:\/\* @__PURE__ \*\/ )?new Map\(\)\) => \{/u.exec(
@@ -1211,22 +1211,23 @@ function guestSkillFifoSource(source) {
   if (!run || start < 0 || end < 0)
     throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo');
   let body = source.slice(start, end);
+  if (
+    body.split('await Promise.all(previous);').length !== 2 ||
+    body.split('await Promise.race(readers);').length !== 2
+  )
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo-wait');
   for (const [anchor, edit] of [
     [
-      'const previous = agent',
-      'const benchQueued = bench42SkillPhase(benchStep, "skill-fifo-wait"); const previous = agent',
+      'const previous = viewer',
+      'let benchQueued = bench42SkillPhase(benchStep, "skill-fifo-wait"); const previous = viewer',
     ],
     [
-      'await Promise.all(previous);',
-      'await Promise.all(previous); benchQueued?.("end"); let benchHeld;',
+      'try {\n            return await current.run(claim, next);\n          } finally {',
+      'benchQueued?.("end"); benchQueued = undefined; const benchHeld = bench42SkillPhase(benchStep, "skill-fifo-next"); try {\n            return await current.run(claim, next);\n          } finally { benchHeld?.("end");',
     ],
     [
-      'return await current.run(',
-      'benchHeld = bench42SkillPhase(benchStep, "skill-fifo-next"); return await current.run(',
-    ],
-    [
-      '} finally {\n      try {',
-      '} finally {\n      benchHeld?.("end"); try {',
+      '} finally {\n      try {\n        if (readers.delete(joined)',
+      '} finally {\n      benchQueued?.("end");\n      try {\n        if (readers.delete(joined)',
     ],
   ])
     body = replaceObservation(body, anchor, edit, 'guest-skill-fifo');
@@ -1239,8 +1240,8 @@ function guestSkillFifoSource(source) {
   );
   source = replaceObservation(
     source,
-    '({ agent, messages, turn, signal }, next) => {',
-    '({ agent, messages, turn, step, signal }, next) => {',
+    '({ agent: routedAgent, messages, turn, signal }, next) => {',
+    '({ agent: routedAgent, messages, turn, step, signal }, next) => {',
     'guest-skill-fifo-step',
   );
   const callStart = source.indexOf(

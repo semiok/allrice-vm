@@ -124,12 +124,18 @@ export async function executeDEntryProjectWorkspace(
       source,
       storage,
     );
-  async function readProject(tx: TransactionSql, project: ProjectVersionRef) {
+  async function assertProjectOpen(
+    tx: TransactionSql,
+    project: ProjectVersionRef,
+  ) {
     const [head] =
       await tx`select project_id from allrice_project_workspace_heads
         where project_id=${project.projectId} and root_run_id=${runId}
           and organization_id=${organizationId} and workspace_id=${workspaceId} and owner_id=${personId} for share`;
     if (!head) fail('project_not_open');
+  }
+  async function readProject(tx: TransactionSql, project: ProjectVersionRef) {
+    await assertProjectOpen(tx, project);
     const current = await readRecordedSource(tx, project.snapshot);
     if (current.document.projectId !== project.projectId)
       fail('project_mismatch');
@@ -275,69 +281,102 @@ export async function executeDEntryProjectWorkspace(
       });
     });
   }
-  return db.begin(async (tx) => {
+  if (
+    args.action === 'list' ||
+    args.action === 'read' ||
+    args.action === 'search'
+  ) {
+    const project = args.project;
+    const authorize = () =>
+      db.begin((tx) =>
+        withDEntryDataAction(
+          tx,
+          authority,
+          tool,
+          async () => {
+            await assertProjectOpen(tx, project);
+            const fact = await readDEntryProjectSourceFact(
+              tx,
+              authority.claim.session,
+              project.snapshot,
+            );
+            if (fact.projectId !== project.projectId) fail('project_mismatch');
+            return fact;
+          },
+          'read',
+        ),
+      );
+    const fact = await authorize();
+    const document = parseProjectSnapshotBytes(
+      await readArtifactBytes(
+        storage,
+        fact.object,
+        projectSourceLimits.snapshotBytes,
+      ),
+    );
+    const current = await authorize();
     if (
-      args.action === 'list' ||
-      args.action === 'read' ||
-      args.action === 'search'
-    ) {
-      return withDEntryDataAction(tx, authority, tool, async () => {
-        const { document } = await readProject(tx, args.project);
-        if (args.action === 'list')
-          return {
-            project: args.project,
-            sourceDigest: document.sourceDigest,
-            files: document.files.map(({ path, sha256, sizeBytes }) => ({
-              path,
-              sha256,
-              sizeBytes,
-            })),
-          };
-        if (args.action === 'read') {
-          const file = document.files.find(({ path }) => path === args.path);
-          if (!file) fail('file_not_found');
-          const text = projectFileText(file);
-          return {
-            project: args.project,
-            path: file.path,
-            checksum: file.sha256,
-            text: text.slice(args.offset, args.offset + args.limit),
-            nextOffset:
-              args.offset + args.limit < text.length
-                ? args.offset + args.limit
-                : null,
-          };
-        }
-        const matches: { path: string; line: number; text: string }[] = [];
-        let count = 0;
-        for (const file of document.files) {
-          let text: string;
-          try {
-            text = projectFileText(file);
-          } catch {
-            continue;
-          }
-          for (const [index, line] of text.split('\n').entries()) {
-            if (!line.includes(args.query)) continue;
-            if (count >= args.offset && matches.length < args.limit)
-              matches.push({
-                path: file.path,
-                line: index + 1,
-                text: line.slice(0, 500),
-              });
-            count++;
-          }
-        }
-        return {
-          project: args.project,
-          matches,
-          nextOffset:
-            args.offset + matches.length < count
-              ? args.offset + matches.length
-              : null,
-        };
-      });
+      current.object.id !== fact.object.id ||
+      current.object.key !== fact.object.key ||
+      current.versionId !== fact.versionId
+    )
+      fail('source_changed');
+    if (document.projectId !== project.projectId) fail('project_mismatch');
+    if (args.action === 'list')
+      return {
+        project: args.project,
+        sourceDigest: document.sourceDigest,
+        files: document.files.map(({ path, sha256, sizeBytes }) => ({
+          path,
+          sha256,
+          sizeBytes,
+        })),
+      };
+    if (args.action === 'read') {
+      const file = document.files.find(({ path }) => path === args.path);
+      if (!file) fail('file_not_found');
+      const text = projectFileText(file);
+      return {
+        project: args.project,
+        path: file.path,
+        checksum: file.sha256,
+        text: text.slice(args.offset, args.offset + args.limit),
+        nextOffset:
+          args.offset + args.limit < text.length
+            ? args.offset + args.limit
+            : null,
+      };
     }
+    const matches: { path: string; line: number; text: string }[] = [];
+    let count = 0;
+    for (const file of document.files) {
+      let text: string;
+      try {
+        text = projectFileText(file);
+      } catch {
+        continue;
+      }
+      for (const [index, line] of text.split('\n').entries()) {
+        if (!line.includes(args.query)) continue;
+        if (count >= args.offset && matches.length < args.limit)
+          matches.push({
+            path: file.path,
+            line: index + 1,
+            text: line.slice(0, 500),
+          });
+        count++;
+      }
+    }
+    return {
+      project: args.project,
+      matches,
+      nextOffset:
+        args.offset + matches.length < count
+          ? args.offset + matches.length
+          : null,
+    };
+  }
+  return db.begin(async (tx) => {
     let prepared: ProjectSnapshot | undefined;
     const artifact = await publishDEntryNativeData(
       tx,

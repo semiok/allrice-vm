@@ -5,6 +5,9 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import {
   DEntryDelegationToolName,
+  MATERIALS_SCIENCE_PACK_ID,
+  MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
+  MATERIALS_SCIENCE_PACK_VERSION,
   dEntryEmployeeAgentPresetId,
   employeeSkillAuthorTool,
   vocationalManagedTools,
@@ -276,10 +279,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       cleanup.push(() => closeServer(billed));
       const transport = createOwnedModelTransport('native-subagent-fixture');
       cleanup.push(() => transport.close());
-      const names = { first: '第一路报数', second: '第二路报数' };
+      const assignments = Array.from({ length: 8 }, (_, index) => ({
+        label: `第 ${index + 1} 路报数`,
+        number: 10 + index,
+      }));
+      const expectedSum = assignments.reduce(
+        (sum, { number }) => sum + number,
+        0,
+      );
+      const expectedReply = '合计：' + expectedSum;
+      const industrySkill = 'mat-ase-structures';
+      const childSkillCalls = new Set<string>();
       const children = new Map<string, DEntryEmployeeSessionBinding>();
       const registrationGrants: string[] = [];
-      const bothCalling = deferred();
+      const allChildrenCalling = deferred();
       const result = deferred<number>();
       const calls = new Map<string, ModelCallBinding>();
       const childCalls: ModelCallBinding[] = [];
@@ -425,6 +438,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const call = calls.get(reference);
             calls.delete(reference);
             if (!call) throw Error('Missing one-use model reference');
+            // The parent stays active while all eight real per-person
+            // stream slots admit its children. It has no slot at this gate.
+            if (
+              startChildren &&
+              dispatchedChildren &&
+              call.native.attemptKind === 'assistant' &&
+              !call.native.parentSessionId
+            )
+              await waitForPromptFact(allChildrenCalling.promise, active);
             attached.redeem!(call, active);
             await gateway.handle(request, response, call, active);
             return;
@@ -858,21 +880,55 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ];
                 }
               } else {
-                if (childCalls.length === 2) bothCalling.resolve();
-                await waitForPromptFact(
-                  bothCalling.promise,
-                  AbortSignal.any([active, AbortSignal.timeout(8_000)]),
-                );
-                const [slots] = await db<{ count: number }[]>`
-              select count(*)::int count from allrice_model_gateway_slots slot
-              join allrice_model_gateway_attempts a on a.id=slot.attempt_id
-              join allrice_model_gateway_calls c on c.id=a.call_id
-              where c.person_id=${user} and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}`;
-                peakChildSlots = Math.max(peakChildSlots, slots?.count ?? 0);
-                const number = messages.includes(names.first) ? 17 : 25;
-                chunks = [
-                  { type: 'text-delta', index: 0, text: '报数结果：' + number },
-                ];
+                try {
+                  expect(schemas).toContain('skill');
+                  const sources = input.messages.flatMap((message) =>
+                    'source' in message ? [message.source] : [],
+                  );
+                  expect(sources).toEqual(
+                    expect.arrayContaining([
+                      expect.objectContaining({
+                        kind: 'skill-catalog',
+                        entries: expect.arrayContaining([
+                          expect.objectContaining({ name: market.name }),
+                          expect.objectContaining({ name: industrySkill }),
+                        ]),
+                      }),
+                      expect.objectContaining({
+                        kind: 'skill-invocation',
+                        name: industrySkill,
+                      }),
+                    ]),
+                  );
+                  expect(messages).toContain('AllRice instruction-only Skill');
+                  const assignment = assignments.find(({ label }) =>
+                    messages.includes(label),
+                  );
+                  if (!assignment) throw Error('Missing native subagent input');
+                  childSkillCalls.add(call.native.sessionId);
+                  if (childSkillCalls.size === assignments.length)
+                    allChildrenCalling.resolve();
+                  await waitForPromptFact(
+                    allChildrenCalling.promise,
+                    AbortSignal.any([active, AbortSignal.timeout(12_000)]),
+                  );
+                  const [slots] = await db<{ count: number }[]>`
+                    select count(*)::int count from allrice_model_gateway_slots slot
+                    join allrice_model_gateway_attempts a on a.id=slot.attempt_id
+                    join allrice_model_gateway_calls c on c.id=a.call_id
+                    where c.person_id=${user} and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}`;
+                  peakChildSlots = Math.max(peakChildSlots, slots?.count ?? 0);
+                  chunks = [
+                    {
+                      type: 'text-delta',
+                      index: 0,
+                      text: '报数结果：' + assignment.number,
+                    },
+                  ];
+                } catch (cause) {
+                  error.reject(cause);
+                  throw cause;
+                }
               }
             } else {
               rootTools.push(schemas);
@@ -993,21 +1049,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } else if (!dispatchedChildren) {
                 expect(schemas).toContain('subagent');
                 dispatchedChildren = true;
-                chunks = Object.values(names).map((name, index) => ({
+                chunks = assignments.map(({ label, number }, index) => ({
                   type: 'tool-call-delta',
                   index,
                   id: ToolCallId(randomUUID()),
                   name: 'subagent',
                   argumentsDelta: JSON.stringify({
-                    description: name,
-                    prompt: name + '，只回答 ' + (index === 0 ? 17 : 25),
+                    description: label,
+                    prompt:
+                      '/' + industrySkill + ' ' + label + '，只回答 ' + number,
                   }),
                 }));
               } else {
-                const numbers = ['报数结果：17', '报数结果：25']
-                  .filter((entry) => messages.includes(entry))
-                  .map((entry) => Number(entry.slice(-2)));
-                if (numbers.length < 2 && !parallelListId) {
+                const numbers = assignments
+                  .map(({ number }) => number)
+                  .filter((number) => messages.includes('报数结果：' + number));
+                const allSettled = numbers.length === assignments.length;
+                if (!allSettled && !parallelListId) {
+                  await waitForPromptFact(allChildrenCalling.promise, active);
                   await vi.waitFor(
                     async () => {
                       const pending = (await readControl(
@@ -1019,18 +1078,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         pending.filter(
                           ({ kind }) => kind === 'subagent-settled',
                         ).length + numbers.length,
-                      ).toBeGreaterThanOrEqual(2);
+                      ).toBeGreaterThanOrEqual(assignments.length);
                     },
                     { timeout: 8000 },
                   );
-                  // Keep the human turn running until both native settlement
+                  // Keep the human turn running until all native settlement
                   // notices are available to its following model step.
                   chunks = [toolCall('list_agents', {})];
-                } else if (numbers.length === 2 && !parallelListId) {
+                } else if (allSettled && !parallelListId) {
                   parallelListId = randomUUID();
                   chunks = [toolCall('list_agents', {}, parallelListId)];
                 } else {
-                  if (numbers.length === 2) {
+                  if (allSettled) {
                     expect(schemas).toEqual(
                       expect.arrayContaining([
                         'list_agents',
@@ -1047,13 +1106,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       ]),
                     );
                   }
-                  summary =
-                    numbers.length === 2
-                      ? '合计：' + numbers.reduce((sum, number) => sum + number)
-                      : '等待报数。';
+                  const sum = numbers.reduce(
+                    (total, number) => total + number,
+                    0,
+                  );
+                  summary = allSettled ? '合计：' + sum : '等待报数。';
                   chunks = [{ type: 'text-delta', index: 0, text: summary }];
-                  if (numbers.length === 2)
-                    result.resolve(Number(summary.slice(-2)));
+                  if (allSettled) result.resolve(sum);
                 }
               }
             }
@@ -1246,6 +1305,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   droppedTeamReads,
                   children: children.size,
                   childModelCalls: childCalls.length,
+                  firstCalls: childSkillCalls.size,
+                  peakChildSlots,
                   rootModelCalls: rootTools.length,
                   summary,
                   diagnostics: fixture.nativeDiagnostics(),
@@ -1420,31 +1481,36 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(initial).toEqual(expect.any(String));
       await prompt('第一条热身');
       await prompt('第二条热身');
+      await db`insert into allrice_organization_industry_packs
+        (organization_id,pack_id,pack_version,release_digest,updated_by,reason)
+        values (${org},${MATERIALS_SCIENCE_PACK_ID},${MATERIALS_SCIENCE_PACK_VERSION},
+          ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST},${user},'Native concurrent industry skill')`;
       startChildren = true;
-      await prompt('派两个子智能体各报一个数，然后你加总', {
-        value: 42,
+      await prompt('派八个子智能体各报一个数，然后你加总', {
+        value: expectedSum,
         completion: result.promise,
-        persisted: { reply: '合计：42', toolCallId: () => parallelListId },
+        persisted: { reply: expectedReply, toolCallId: () => parallelListId },
       });
       startChildren = false;
-      expect(summary).toBe('合计：42');
+      expect(summary).toBe(expectedReply);
       expect(droppedTeamReads).toBe(2);
       expect(
         new Set(childCalls.map(({ native }) => native.sessionId)).size,
-      ).toBe(2);
+      ).toBe(assignments.length);
+      expect(childSkillCalls.size).toBe(assignments.length);
       expect(
         childCalls.every(
           ({ native }) => native.attemptCursor! < rootCursors.at(-1)!,
         ),
       ).toBe(true);
-      expect(peakChildSlots).toBe(2);
+      expect(peakChildSlots).toBe(assignments.length);
       const bills = await db<{ receipt: unknown }[]>`
         select a.receipt from allrice_model_gateway_attempts a
         join allrice_model_gateway_calls c on c.id=a.call_id
         where c.person_id=${user}
           and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}
         order by a.id`;
-      expect(bills).toHaveLength(2);
+      expect(bills).toHaveLength(assignments.length);
       for (const { receipt } of bills)
         expect(receipt).toMatchObject({
           dispatchObserved: true,
@@ -1461,9 +1527,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         select origin->'source'->>'kind' kind, origin->'source'->>'parentRunId' parent_run_id
         from allrice_d_entry_business_run_origins
         where run_id in ${db(childCalls.map(({ execution }) => execution.runId))}`;
-      expect(attributions).toHaveLength(2);
+      expect(attributions).toHaveLength(assignments.length);
       expect(attributions).toEqual(
-        Array.from({ length: 2 }, () => ({
+        Array.from({ length: assignments.length }, () => ({
           kind: 'child',
           parent_run_id: armed!.id,
         })),
@@ -1532,8 +1598,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           releaseChild: () => reinstallation.finishChild.resolve(),
         },
       });
-      expect(children.size).toBe(3);
-      expect(registrationGrants).toEqual([initial, initial, reinstalled]);
+      expect(children.size).toBe(assignments.length + 1);
+      expect(registrationGrants).toEqual([
+        ...assignments.map(() => initial),
+        reinstalled,
+      ]);
       expect(await readControl('fixture-subagent-reply', { id }, signal)).toBe(
         restoredReply,
       );

@@ -47,6 +47,9 @@ import {
   employeeSkillAuthorRef,
   employeeSkillAuthorTool,
   encodeEmployeeFileMention,
+  MATERIALS_SCIENCE_PACK_ID,
+  MATERIALS_SCIENCE_PACK_VERSION,
+  MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
   vocationalManagedTools,
 } from '@allrice/contracts';
 import {
@@ -82,6 +85,7 @@ import {
   readDEntryTeamReturns,
   readDEntryAccountModelPool,
   requireEmployeePanelsAccess,
+  setMeIndustryPackEmployees,
   readPlatformModelSettings,
   readDEntrySessionArchivePage,
   manageOfficialVocationalSkill,
@@ -172,6 +176,7 @@ import {
   listToolBrokerFiles,
 } from '../../../../packages/database/src/execution/tool-broker.ts';
 import { readOfficialSkillSources } from '../../../../packages/database/src/platform-content/vocational-skill-sources.ts';
+import { readSkillDispatchFence } from './skill-dispatch-fence.js';
 import {
   closeServer,
   deferred as gatewayDeferred,
@@ -9705,6 +9710,215 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
     );
     await binding.assertCanIssue(signal);
+    const { db } = isolated;
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${task.id},${f.a.organizationId},${f.a.workspaceId},${f.a.personId},'running','{"generation":"4.0"}')
+      on conflict do nothing`;
+    await db`insert into allrice_organization_industry_packs
+      (organization_id,pack_id,pack_version,release_digest,updated_by,reason)
+      values (${f.a.organizationId},${MATERIALS_SCIENCE_PACK_ID},${MATERIALS_SCIENCE_PACK_VERSION},
+        ${MATERIALS_SCIENCE_PACK_RELEASE_DIGEST},${f.a.personId},'Protected delivery fixture')`;
+    const prepareDelivery = async () => {
+      const fence = await readSkillDispatchFence(admitted.identity, signal, db);
+      const selected = await authorize(
+        f.initial,
+        { ...selector, skillHistoryFence: fence + ':pack' },
+        'assistant',
+        signal,
+      );
+      if (!selected.withSkillDelivery)
+        throw Error('Missing protected delivery fence');
+      return selected.withSkillDelivery;
+    };
+    const firstOptOut = await prepareDelivery();
+    const responseText = '0123456789abcdef'.repeat(65);
+    const upstream = createServer((req, reply) => {
+      req.resume();
+      req.once('end', () => {
+        reply.writeHead(200, { 'content-type': 'text/event-stream' });
+        reply.end(
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        );
+      });
+    });
+    const upstreamUrl = await listen(upstream);
+    const transport = createOwnedModelTransport('protected-delivery-fixture');
+    const previousDebug = db.options.debug;
+    const samples = [];
+    try {
+      const samplesToRun = [
+        [false, 65],
+        [true, 1],
+        [true, 8],
+        [true, 65],
+        [true, 130],
+        [true, 1_040],
+      ] as const;
+      for (const [coalesced, frameCount] of samplesToRun) {
+        const width = responseText.length / frameCount;
+        const deltas = Array.from({ length: frameCount }, (_, index) =>
+          responseText.slice(index * width, (index + 1) * width),
+        );
+        const times: number[] = [];
+        const backends = new Set<number>();
+        const writeBackends = new Set<number>();
+        let recording = false;
+        let sql = 0;
+        let lockStatements = 0;
+        const locksPerWrite: number[] = [];
+        const connectionsPerWrite: number[] = [];
+        db.options.debug = (id, statement) => {
+          if (recording) {
+            sql++;
+            backends.add(id);
+            writeBackends.add(id);
+            if (/for share|pg_try_advisory_xact_lock_shared/i.test(statement))
+              lockStatements++;
+          }
+        };
+        const fixture = await gatewayFixture({
+          authority: {
+            async assertCall(_binding, active) {
+              active.throwIfAborted();
+            },
+            async authorizeUsage() {
+              throw Error('Unexpected fixture usage request');
+            },
+            async confirmOwnerStopped() {
+              throw Error('Unexpected fixture reconciliation');
+            },
+            openDelivery: () => ({
+              signal,
+              ...(coalesced && { coalescePayload: true }),
+              async close() {},
+              async deliver(active, write) {
+                const started = performance.now();
+                recording = true;
+                lockStatements = 0;
+                writeBackends.clear();
+                try {
+                  await firstOptOut(active, (current) =>
+                    write(() => current.throwIfAborted(), current),
+                  );
+                } finally {
+                  recording = false;
+                  locksPerWrite.push(lockStatements);
+                  connectionsPerWrite.push(writeBackends.size);
+                  times.push(performance.now() - started);
+                }
+              },
+            }),
+          },
+          provider: {
+            classify: () => ({
+              kind: 'model',
+              protocol: 'openai-chat-completions',
+            }),
+            fetchOwned: transport.fetchOwned,
+            requireTransportProof: true,
+            async *stream(call, _input, active) {
+              const response = await fetch(upstreamUrl, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: call.model }),
+                signal: active,
+              });
+              await response.text();
+              for (const text of deltas)
+                yield { type: 'text-delta', index: 0, text };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            },
+          },
+        });
+        try {
+          const started = performance.now();
+          let firstResult = 0;
+          const frames: string[] = [];
+          for await (const frame of fixture.adapter.stream(
+            fixture.input(signal),
+          )) {
+            if (frame.type !== 'text-delta') continue;
+            if (!frames.length) firstResult = performance.now() - started;
+            frames.push(frame.text);
+          }
+          expect(frames).toEqual(deltas);
+          expect(times).toHaveLength(
+            coalesced ? Math.min(2, frameCount) : frameCount,
+          );
+          expect(connectionsPerWrite).toEqual(times.map(() => 1));
+          times.sort((a, b) => a - b);
+          samples.push({
+            coalesced,
+            frameCount,
+            responseBytes: Buffer.byteLength(responseText),
+            writes: times.length,
+            sql,
+            physicalConnections: backends.size,
+            maxConnectionsPerWrite: Math.max(...connectionsPerWrite),
+            maxLockStatementsPerWrite: Math.max(...locksPerWrite),
+            firstResultMs: firstResult,
+            authorizationAndWriteP50Ms:
+              times[Math.ceil(times.length * 0.5) - 1],
+            authorizationAndWriteP95Ms:
+              times[Math.ceil(times.length * 0.95) - 1],
+          });
+        } finally {
+          await fixture.close();
+        }
+      }
+      const [baseline, single, ...bursts] = samples;
+      for (const sample of bursts) {
+        expect(sample.sql).toBe(single!.sql * 2);
+        expect(sample.sql).toBeLessThan(baseline!.sql / 8);
+      }
+      console.info(
+        'Protected skill response SQL and latency samples',
+        JSON.stringify(samples),
+      );
+    } finally {
+      db.options.debug = previousDebug;
+      await transport.close();
+      await closeServer(upstream);
+    }
+    const entered = deferred();
+    const finishDrain = deferred();
+    const write = vi.fn(async () => {
+      entered.resolve();
+      await finishDrain.promise;
+    });
+    const delivering = firstOptOut(signal, write);
+    void delivering.catch(() => {});
+    const setEmployeePack = (enabled: boolean) =>
+      setMeIndustryPackEmployees(
+        login,
+        MATERIALS_SCIENCE_PACK_ID,
+        {
+          workspaceId: f.a.workspaceId,
+          employeeIds: [f.a.employeeInstanceId],
+          enabled,
+        },
+        db,
+      );
+    try {
+      await Promise.race([entered.promise, delivering]);
+      // The withdrawal can commit while a previously queued write is draining.
+      await setEmployeePack(false);
+    } finally {
+      finishDrain.resolve();
+      await delivering;
+    }
+    await expect(firstOptOut(signal, write)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(write).toHaveBeenCalledOnce();
+    await setEmployeePack(true);
+    const orgDisable = await prepareDelivery();
+    await db`update allrice_organization_industry_packs set enabled=false,revision=revision+1
+      where organization_id=${f.a.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+    await expect(orgDisable(signal, write)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(write).toHaveBeenCalledOnce();
     await changeTeamTaskPlugin(
       login,
       teamEmployee,
@@ -15284,11 +15498,35 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       for (const id of extraEmployeeIds)
         expect(locked8.get(id)).toBe(f.a.workspaceId);
     });
-    // N=1 fast path avoids redundant 8-table join (4 SQL < 5 SQL); N=2..8 batch is O(1) (5 SQL vs 32 SQL).
-    expect(sqlFor1).toBeLessThan(sqlFor2);
+    expect(sqlFor1).toBe(sqlFor2);
     expect(sqlFor1).toBeLessThanOrEqual(4);
     expect(sqlFor8).toBe(sqlFor2);
     expect(sqlFor8).toBeLessThanOrEqual(5);
+
+    // In partial mode, validate both real recipients and oversized sets
+    // containing inaccessible IDs with the same SQL budget.
+    const partialCounts = new Map<number, number>();
+    for (const size of [0, 1, 8, 50]) {
+      const ids = unsorted8.slice(0, size);
+      while (ids.length < size) ids.push(randomUUID());
+      await db.begin(async (tx) => {
+        const probe = countSqlProxy(tx);
+        const result = await lockCurrentTeamEmployees(
+          probe.tx,
+          host,
+          ids,
+          active,
+          true,
+        );
+        expect([...result.keys()].sort()).toEqual(
+          unsorted8.slice(0, size).sort(),
+        );
+        partialCounts.set(size, probe.count());
+      });
+    }
+    expect(partialCounts.get(0)).toBe(0);
+    for (const size of [1, 8, 50])
+      expect(partialCounts.get(size)).toBe(sqlFor1);
 
     // Partial redaction retains the 7 active colleagues when 1 is archived.
     const deactivatedId = extraEmployeeIds[4]!;

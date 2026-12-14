@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import {
@@ -1596,7 +1599,11 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       compactionId: CompactionId(randomUUID()),
       turn: 1,
     });
-    expect((await load()).result).toMatchObject({ isError: false });
+    expect((await load()).result).toMatchObject({
+      isError: true,
+      error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+    });
+    expect((await load([])).result).toMatchObject({ isError: false });
     session.append(
       'user/message',
       createUserMessage({
@@ -2791,7 +2798,7 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
       isError: true,
       error: {
         info: { code: 'TOOL_INPUT_INVALID' },
-        message: expect.stringContaining('workdir must be a relative path'),
+        message: expect.stringContaining('workdir must resolve within'),
       },
     });
     expect(await h.call('bash', h.shellArgs, { ...h.agent })).toMatchObject({
@@ -2859,7 +2866,12 @@ it('reports correctable Bash input errors and executes only the corrected call',
   try {
     for (const [args, field] of [
       [{ workdir: '../outside' }, 'workdir'],
-      [{ workdir: h.binding.cwd }, 'workdir'],
+      [{ workdir: h.binding.cwd + '-sibling' }, 'workdir'],
+      [
+        { workdir: h.binding.cwd + '/../' + h.binding.employeeInstanceId },
+        'workdir',
+      ],
+      [{ workdir: 'broken\0dir' }, 'workdir'],
       [{ workdir: null }, 'workdir'],
       [{ timeoutMs: 0 }, 'timeoutMs'],
       [{ timeoutMs: 'bad' }, 'timeoutMs'],
@@ -2896,6 +2908,47 @@ it('reports correctable Bash input errors and executes only the corrected call',
       h.call('bash', { ...h.shellArgs, workdir: '.', timeoutMs: 1000 }),
     ).resolves.toMatchObject({ isError: false });
     expect(h.shell).toHaveBeenCalledOnce();
+    await expect(
+      h.call('bash', { ...h.shellArgs, workdir: h.binding.cwd }),
+    ).resolves.toMatchObject({ isError: false });
+    expect(h.shell.mock.lastCall?.[1]).toMatchObject({
+      command: h.shellArgs.command,
+    });
+    await expect(
+      h.call('bash', { ...h.shellArgs, workdir: h.binding.cwd + '/drafts' }),
+    ).resolves.toMatchObject({ isError: false });
+    expect(h.shell.mock.lastCall?.[1]).toMatchObject({
+      command: expect.stringContaining(`cd -P -- '${h.binding.cwd}/drafts'`),
+    });
+    const directory = await mkdtemp(
+      join(await realpath(tmpdir()), 'hf1-workdir-'),
+    );
+    try {
+      const root = join(directory, 'employee');
+      const sibling = join(directory, 'employee-sibling');
+      await mkdir(root);
+      await mkdir(sibling);
+      await symlink(sibling, join(root, 'drafts'));
+      const request = h.shell.mock.lastCall?.[1];
+      if (request?.entry !== 'shell')
+        throw Error('Missing native shell request');
+      const child = spawnSync(
+        'bash',
+        ['-c', request.command.replaceAll(h.binding.cwd, root)],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          timeout: 2_000,
+        },
+      );
+      expect(child.status).toBe(1);
+      expect(child.stdout).toBe('');
+      expect(child.stderr).toContain(
+        'workdir is outside the employee workspace',
+      );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   } finally {
     await h.close();
   }

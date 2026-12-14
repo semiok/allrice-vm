@@ -1,6 +1,7 @@
 import {
   DEntryDelegationOriginSchema,
   DEntryTeamReturnAuthorizationSchema,
+  hasDEntryPersonRelease,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
@@ -12,10 +13,9 @@ import {
   EmployeeInstanceError,
   dEntryTeamReturnContext,
   dEntryTeamReturnRequestId,
-  readCurrentPersonVmWakeEmployee,
+  readDEntryOrganizationRelease,
   readDEntryLoginDispatchDeadline,
   readDEntryTeamReturns,
-  readPersonVmWakeRoster,
   type DEntryTaskClaim,
   type DEntryTeamReturn,
 } from '@allrice/database';
@@ -176,26 +176,13 @@ export async function lockCurrentTeamEmployees(
   const result = new Map<string, string>();
   if (uniqueIds.length === 0) return result;
   signal.throwIfAborted();
-  if (uniqueIds.length === 1) {
-    const current = await readCurrentPersonVmWakeEmployee(
-      tx,
-      host,
-      uniqueIds[0]!,
-      'dispatch',
-      signal,
-    );
-    if (current) result.set(current.employeeInstanceId, current.workspaceId);
-    return result;
-  }
   const rows = await tx<
     {
       workspace_id: string;
       instance_id: string;
-      revision: number;
-      version_id: string;
     }[]
   >`
-    select i.workspace_id, i.id as instance_id, i.revision, a.employee_version_id as version_id
+    select i.workspace_id, i.id as instance_id
     from unnest(${uniqueIds}::uuid[]) with ordinality as wanted(id, ord)
     join allrice_employee_instances i on i.id=wanted.id
       and i.organization_id=${host.organizationId}
@@ -208,7 +195,7 @@ export async function lockCurrentTeamEmployees(
       and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
       and e.status='active'
     join allrice_users u on u.id=i.owner_id and u.status='active'
-    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
     join allrice_workspaces ws on ws.id=i.workspace_id and ws.organization_id=o.id
       and ws.archived_at is null
     join lateral (
@@ -228,30 +215,33 @@ export async function lockCurrentTeamEmployees(
   signal.throwIfAborted();
   if (!rows.length || (!allowPartial && rows.length !== uniqueIds.length))
     return result;
-  const expected = rows.map((row) => ({
-    workspaceId: row.workspace_id,
-    employeeInstanceId: row.instance_id,
-    employeeRevision: row.revision,
-    employeeVersionId: row.version_id,
-  }));
-  const roster = await readPersonVmWakeRoster(tx, host, expected, 'dispatch');
+  // Read again after the employee locks in READ COMMITTED: a deployment
+  // withdrawal can have committed while the roster statement was taking locks.
+  const deployments = await tx<{ instance_id: string; active: boolean }[]>`
+    select i.id as instance_id,d.active
+    from allrice_platform_employee_tenant_assignments d
+    join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
+      and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
+    join allrice_employee_instances i on i.assignment_id=a.id
+    where i.id=any(${rows.map(({ instance_id }) => instance_id)}::uuid[])
+    order by d.id for share of d nowait`;
+  const { policy } = await readDEntryOrganizationRelease(
+    host,
+    tx,
+    true,
+    signal,
+  );
   signal.throwIfAborted();
-  if (roster) {
-    for (const entry of roster.entries)
-      result.set(entry.employeeInstanceId, entry.workspaceId);
-    return result;
-  }
-  if (!allowPartial) return result;
-  for (const entry of expected) {
-    signal.throwIfAborted();
-    const current = await readCurrentPersonVmWakeEmployee(
-      tx,
-      host,
-      entry.employeeInstanceId,
-      'dispatch',
-    );
-    if (current) result.set(current.employeeInstanceId, current.workspaceId);
-  }
+  if (!hasDEntryPersonRelease(policy, host)) return result;
+  const withdrawn = new Set(
+    deployments
+      .filter(({ active }) => !active)
+      .map(({ instance_id }) => instance_id),
+  );
+  if (!allowPartial && withdrawn.size) return result;
+  for (const row of rows)
+    if (!withdrawn.has(row.instance_id))
+      result.set(row.instance_id, row.workspace_id);
   return result;
 }
 

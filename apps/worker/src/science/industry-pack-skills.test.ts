@@ -243,7 +243,7 @@ describe('industry-pack-skills (4.2.5 materials-phase1)', () => {
     );
     const scope = {
       issue,
-      active: true,
+      current: <T>(read: () => Promise<T>) => read(),
       abort: scopeAbort,
       skills: client,
     };
