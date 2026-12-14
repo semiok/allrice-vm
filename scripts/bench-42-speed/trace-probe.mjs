@@ -966,6 +966,9 @@ function followAuthoritySource(source) {
 
 function guestControlHostSource(source) {
   const begin = 'const job = entry.job;';
+  const requestReady = 'transferred = true;';
+  const verify =
+    'waitsForReadAuthority || shortProjection ? assertAttached : verify';
   const end = /grantBudget\?\.dispose\(\);\s+\}(\s+\},\s+\};)/u.exec(source);
   const dispatch = 'return dispatchCapability({';
   const dispatchEnd = '}, response, active);';
@@ -985,17 +988,20 @@ function guestControlHostSource(source) {
       'start',
     ],
     [
-      'let admissionProof;',
+      requestReady,
       'benchControl.logicalRequestKey = ' +
         use +
-        '.hashIdentity(context.requestId);\nlet admissionProof;',
+        '.hashIdentity(context.requestId);\n' +
+        requestReady,
       'request',
     ],
     [
-      'assertCurrent: turnRead ? assertAdmission : verify,',
+      'assertCurrent: ' + verify + ',',
       'assertCurrent: (...args) => ' +
         use +
-        '.logicalPhase(benchControl, "admission", () => (turnRead ? assertAdmission : verify)(...args)),',
+        '.logicalPhase(benchControl, "admission", () => (' +
+        verify +
+        ')(...args)),',
       'admission',
     ],
     [

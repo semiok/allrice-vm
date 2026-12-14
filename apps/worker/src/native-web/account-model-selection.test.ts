@@ -10,6 +10,7 @@ import type { NativeWebModelAdapter } from './launch.js';
 
 vi.mock('@allrice/database', async (actual) => ({
   ...(await actual<typeof database>()),
+  getDatabase: vi.fn(),
   readDEntryAccountModelPool: vi.fn(),
   lockDEntryAccountModelSelection: vi.fn(),
   readDEntryAccountModelSelection: vi.fn(),

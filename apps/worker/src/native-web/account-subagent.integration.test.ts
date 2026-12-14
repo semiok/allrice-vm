@@ -646,7 +646,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           preset,
         });
       });
-      await saveDEntryAccountModelSelection(
+      const modelSelection = await saveDEntryAccountModelSelection(
         context,
         host,
         root,
@@ -778,7 +778,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             send,
             transaction,
           ) {
-            expect(call.accountModelSelection).toEqual(option);
+            expect(call.accountModelSelection).toEqual({
+              ...option,
+              ...(call.native.attemptKind === 'assistant' && {
+                pickerRevision: modelSelection.revision,
+              }),
+            });
             if (call.native.attemptKind === 'assistant')
               expect(effort).toBe(selected.reasoningEffort);
             return withDEntryAccountModelPoolDispatch(

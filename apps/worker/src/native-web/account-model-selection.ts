@@ -10,6 +10,7 @@ import {
   DataAccessError,
   DEntryAccountModelChoiceSchema,
   type DEntryTaskClaim,
+  getDatabase,
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
   withDatabaseShortRead,
@@ -250,16 +251,20 @@ export function readAccountModelAuthority<T>(
               [active],
               async (checking) => {
                 if (retrying) await beforeRetry?.(checking);
-                return withDatabaseShortRead(checking, async (tx) => {
-                  try {
-                    const route = await project(tx, checking, retrying);
-                    selected = true;
-                    return route;
-                  } catch (error) {
-                    rejected = { error };
-                    throw error;
-                  }
-                });
+                return withDatabaseShortRead(
+                  checking,
+                  async (tx) => {
+                    try {
+                      const route = await project(tx, checking, retrying);
+                      selected = true;
+                      return route;
+                    } catch (error) {
+                      rejected = { error };
+                      throw error;
+                    }
+                  },
+                  getDatabase(),
+                );
               },
               { timeoutMs: 2_000 },
             );
