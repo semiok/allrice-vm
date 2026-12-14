@@ -22,6 +22,7 @@ import { DataAccessError } from './data.ts';
 import type { subscribeDEntryScopedChanges } from './d-entry-authority.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import {
+  accountThreadOnPurgedPriorDisk,
   requireDEntryNativeIdentity,
   resolveDEntryIdentity,
 } from './d-entry.ts';
@@ -694,25 +695,31 @@ export async function archiveUnavailableDEntryAccountSession(
       !(await readDEntryOrganizationRelease(identity, tx, true)).released
     )
       return deny();
-    const [session] = await tx<{ version: string; archived_at: Date | null }[]>`
-      select s.xmin::text as version, s.archived_at from allrice_chat_sessions s
+    const [session] = await tx<
+      {
+        version: string;
+        archived_at: Date | null;
+        prior_disk_purged: boolean;
+      }[]
+    >`
+      select s.xmin::text as version, s.archived_at,
+        ${accountThreadOnPurgedPriorDisk(tx)} as prior_disk_purged
+      from allrice_chat_sessions s
+      join person_virtual_machines v on v.person_id=s.owner_id
+        and v.organization_id=s.organization_id and v.vm_id=${host.vmId}
       where s.id=${selection.threadId} and s.organization_id=${identity.organizationId}
         and s.workspace_id=${identity.workspaceId} and s.owner_id=${identity.personId}
         and s.employee_instance_id=${identity.employeeInstanceId}
         and s.execution_generation='4.0' and s.visibility='private'
-      ${locking ? tx`for no key update` : tx`for share`}`;
+      ${locking ? tx`for no key update of s` : tx`for share of s`}`;
     if (!session) return deny();
     const root = await findAccountSessionChangePin(
       tx,
       { ...identity, threadId: selection.threadId },
       host,
     );
-    if (!root) {
-      const [claim] =
-        await tx`select 1 from allrice_d_entry_employee_root_claims
-        where thread_id=${selection.threadId} and vm_id=${host.vmId}`;
-      if (claim) return deny();
-    }
+    if (!root && !session.archived_at && !session.prior_disk_purged)
+      return deny();
     signal.throwIfAborted();
     return { session, root };
   };

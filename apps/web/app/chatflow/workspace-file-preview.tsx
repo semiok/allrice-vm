@@ -112,6 +112,7 @@ export function WorkbenchDeliverablePreview(props: {
   employeeColors?: Record<string, EmployeeAccentColor | undefined>;
   onBack: () => void;
   headerAction?: ReactNode;
+  renderFileHeaderAction?: (file: WorkbenchDeliverable) => ReactNode;
   onSource?: (sessionId: string) => void;
   onPublish?: (file: WorkbenchDeliverable) => void;
   onOpenPublication?: (publication: {
@@ -432,6 +433,10 @@ export function WorkbenchDeliverablePreview(props: {
       <WorkspaceFilePreview
         key={key}
         {...props}
+        headerAction={
+          props.headerAction ??
+          (snapshot && props.renderFileHeaderAction?.(snapshot.file))
+        }
         queryScope={queryScope}
         ownerKey={props.scope}
         title={fileName}

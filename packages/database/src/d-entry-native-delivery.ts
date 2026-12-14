@@ -5,6 +5,7 @@ import { z } from 'zod';
 import {
   isNativeDeliverySourceText,
   makeObjectKey,
+  UuidSchema,
   type DeliveryFormat,
   type RequestContext,
   type StorageObject,
@@ -635,14 +636,6 @@ export async function publishCapturedDEntryDelivery(
             runId,
             operationId: null,
             stepId: candidate.executionId,
-            nativeDeliveryGroup: sha256(
-              JSON.stringify([
-                capture.sessionId,
-                capture.turn,
-                capture.attemptId,
-                directory,
-              ]),
-            ),
             ...(scienceEvaluation && {
               scienceBundle: {
                 packId: scienceEvaluation.packId,
@@ -854,12 +847,13 @@ type NativeDeliverySelection = {
   threadId?: string;
 };
 type NativeDeliveryCoordinate = { coordinate: string; occurrence?: string };
+type NativeDeliveryLookup = NativeDeliveryCoordinate | { versionId: string };
 
 /** Both preview and visible cards qualify the owned thread before this read. */
 async function readDEntryNativeDeliveryProjection(
   context: RequestContext,
   selection: NativeDeliverySelection,
-  coordinates: readonly NativeDeliveryCoordinate[],
+  coordinates: readonly NativeDeliveryLookup[],
 ) {
   const { threadId } = selection;
   if (
@@ -869,7 +863,10 @@ async function readDEntryNativeDeliveryProjection(
   )
     throw new DataAccessError('not_found');
 
-  const requested = coordinates.map(({ coordinate, occurrence }, index) => {
+  const requested = coordinates.map((input, index) => {
+    if ('versionId' in input)
+      return { index, version_id: UuidSchema.parse(input.versionId) };
+    const { coordinate, occurrence } = input;
     const prefix = `dsh-delivery:${z.hash('sha256').parse(coordinate)}:`;
     return {
       index,
@@ -910,23 +907,13 @@ async function readDEntryNativeDeliveryProjection(
     select wanted.index, file.*, visual.series_id as review_series_id,
       visual.id as review_version_id
     from jsonb_to_recordset(${sql.json(requested)}::jsonb)
-      as wanted(index int, prefix text, request_id text)
+      as wanted(index int, prefix text, request_id text, version_id uuid)
     join lateral (
       select d.object_id, d.file_name, o.media_type, o.size_bytes,
         d.series_id, d.id as version_id, (${scienceVisualCondition(sql)}) as science_visual,
-        a.provenance #>> '{scienceBundle,reviewVersionId}' as associated_version,
         case when d.format='docx'
-          and a.request_id like 'dsh-delivery:%'
           and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true'
-          and (a.provenance ? 'nativeDeliveryGroup' or
-            a.provenance #>> '{scienceBundle,manifestType}' in (
-              'research-report-delivery', 'research-figure-bundle',
-              'research-computation-bundle', 'research-characterization-bundle'
-            )
-          ) then a.provenance #>> '{stepId}' end as report_step,
-        a.provenance ->> 'nativeDeliveryGroup' as delivery_group,
-        a.run_id as run_id, a.provenance #>> '{scienceBundle,packId}' as pack_id,
-        a.provenance #>> '{scienceBundle,packVersion}' as pack_version
+          then a.provenance #>> '{scienceBundle,reviewVersionId}' end as associated_version
       from allrice_deliverable_versions d
       join allrice_workbench_artifacts a on a.version_id=d.id
       join allrice_chat_sessions s on s.id=d.session_id and s.organization_id=d.organization_id
@@ -943,44 +930,22 @@ async function readDEntryNativeDeliveryProjection(
         ))
         and coalesce(s.employee_instance_id,s.employee_assignment_id)=${selection.employeeInstanceId}
         and (
-          a.request_id=wanted.request_id or (wanted.request_id is null
+          (d.id=wanted.version_id and a.request_id like 'dsh-delivery:%')
+          or a.request_id=wanted.request_id or (wanted.request_id is null
             and left(a.request_id,length(wanted.prefix))=wanted.prefix
             and a.provenance #>> '{scienceBundle,detachedHistory}' is distinct from 'true')
         )
       order by d.version desc limit 1
     ) file on true
     left join lateral (
-      select candidates.id, candidates.series_id from (
-        select d.id, d.series_id, count(*) over() as matches
-        from allrice_deliverable_versions d
-        join allrice_workbench_artifacts a on a.version_id=d.id
-        join allrice_storage_objects o on o.id=d.object_id
-        ${currentReceipt}
-        where ${scope} and ${ready} and (${scienceVisualCondition(sql)})
-          and (
-            d.id=case when pg_input_is_valid(file.associated_version,'uuid')
-              then file.associated_version::uuid end
-            or (file.associated_version is null and file.report_step is not null
-              and a.run_id=file.run_id and a.provenance #>> '{stepId}'=file.report_step
-              and a.request_id like 'dsh-delivery:%'
-              and (
-                (file.delivery_group is not null
-                  and a.provenance ->> 'nativeDeliveryGroup'=file.delivery_group
-                  and not exists (
-                    select 1 from allrice_deliverable_versions other
-                    join allrice_workbench_artifacts other_artifact on other_artifact.version_id=other.id
-                    where other.session_id=d.session_id and other.organization_id=d.organization_id
-                      and other.workspace_id=d.workspace_id and other.owner_id=d.owner_id
-                      and other.format='docx' and other.series_id<>file.series_id
-                      and other_artifact.run_id=file.run_id
-                      and other_artifact.provenance ->> 'nativeDeliveryGroup'=file.delivery_group
-                  ))
-                or (file.delivery_group is null
-                  and a.provenance #>> '{scienceBundle,packId}'=file.pack_id
-                  and a.provenance #>> '{scienceBundle,packVersion}'=file.pack_version)
-              ))
-          )
-      ) candidates where candidates.matches=1
+      select d.id, d.series_id
+      from allrice_deliverable_versions d
+      join allrice_workbench_artifacts a on a.version_id=d.id
+      join allrice_storage_objects o on o.id=d.object_id
+      ${currentReceipt}
+      where ${scope} and ${ready} and (${scienceVisualCondition(sql)})
+        and d.id=case when pg_input_is_valid(file.associated_version,'uuid')
+          then file.associated_version::uuid end
     ) visual on true
   `;
   const resolved = new Map(
@@ -1013,6 +978,17 @@ export async function readDEntryNativeDeliveryBatch(
   coordinates: readonly Required<NativeDeliveryCoordinate>[],
 ) {
   return readDEntryNativeDeliveryProjection(context, selection, coordinates);
+}
+
+export async function readDEntryNativeDeliveryVersion(
+  context: RequestContext,
+  selection: NativeDeliverySelection,
+  versionId: string,
+) {
+  const [file] = await readDEntryNativeDeliveryProjection(context, selection, [
+    { versionId },
+  ]);
+  return file;
 }
 
 export async function resolveDEntryNativeDelivery(

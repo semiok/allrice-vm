@@ -64,6 +64,51 @@ export function accountThreadRootOnDisk(sql: EntryReader) {
     and ${accountThreadRootRecorded(sql, true)})`;
 }
 
+/** True only when the recorded prior root and the physical loss of its disk are known. */
+export function accountThreadOnPurgedPriorDisk(sql: EntryReader) {
+  return sql`(v.disk_retained and v.phase<>'deleted'
+    and not ${accountThreadRootRecorded(sql, true)}
+    and exists (
+      select 1 from allrice_d_entry_employee_sessions prev
+      where prev.thread_id=s.id and prev.vm_id<>v.vm_id
+        and prev.organization_id=s.organization_id and prev.workspace_id=s.workspace_id
+        and prev.person_id=s.owner_id and prev.employee_instance_id=s.employee_instance_id
+        and prev.parent_native_session_id is null
+    )
+    and not exists (
+      select 1 from (
+        select prev.vm_id from allrice_d_entry_employee_root_claims prev
+        where prev.thread_id=s.id and prev.vm_id<>v.vm_id
+        union
+        select prev.vm_id from allrice_d_entry_employee_sessions prev
+        where prev.thread_id=s.id and prev.vm_id<>v.vm_id
+      ) prior
+      where not exists (
+        select 1 from allrice_audit_events e
+        where e.resource_type='person_vm'
+          and e.action='person_vm.platform.purge-disk.succeeded'
+          and e.organization_id=s.organization_id
+          and e.resource_id=prior.vm_id
+          and e.metadata @> jsonb_build_object('personId', s.owner_id::text)
+        union all
+        select 1 from person_vm_audit a
+        where a.vm_id=prior.vm_id
+          and a.person_id=s.owner_id
+          and a.organization_id=s.organization_id
+          and a.action='delete-disk'
+          and a.result='succeeded'
+      )
+    )
+  )`;
+}
+
+export class DEntrySavedThreadUnavailable extends DataAccessError {
+  constructor() {
+    super('not_found');
+    this.name = 'DEntrySavedThreadUnavailable';
+  }
+}
+
 function activeDirectoryAssignments(sql: TransactionSql) {
   return sql`
     join allrice_employee_assignments a on a.id=i.assignment_id
@@ -365,10 +410,15 @@ export async function requireDEntryNativeIdentity(
     // prior-disk origin. This includes a saved Workbench selection before it
     // can bypass the no-thread discovery path.
     const [thread] = await sql<
-      { execution_generation: string; disk_unavailable: boolean }[]
+      {
+        execution_generation: string;
+        disk_status: 'available' | 'purged' | 'unavailable';
+      }[]
     >`select s.execution_generation,
-        case when v.vm_id is null or ${accountThreadRootOnDisk(sql)} then false
-             else ${accountThreadRootRecorded(sql)} end as disk_unavailable
+        case when v.vm_id is null or ${accountThreadRootOnDisk(sql)} then 'available'
+             when ${accountThreadOnPurgedPriorDisk(sql)} then 'purged'
+             when ${accountThreadRootRecorded(sql)} then 'unavailable'
+             else 'available' end as disk_status
       from allrice_chat_sessions s
       left join person_virtual_machines v
         on v.person_id=s.owner_id and v.organization_id=s.organization_id
@@ -377,7 +427,10 @@ export async function requireDEntryNativeIdentity(
     if (!thread) throw new DataAccessError('not_found');
     if (thread.execution_generation !== '4.0')
       throw new DataAccessError('authorization_denied');
-    if (thread.disk_unavailable) throw new DataAccessError('not_found');
+    if (thread.disk_status === 'purged')
+      throw new DEntrySavedThreadUnavailable();
+    if (thread.disk_status === 'unavailable')
+      throw new DataAccessError('not_found');
   }
   return identity;
 }
@@ -630,43 +683,10 @@ async function readAccountDirectorySessions(
         and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
         and (
           n.native_session_id is not null
-          or (
-            exists (
-              select 1 from person_virtual_machines vm
-              where vm.person_id=s.owner_id and vm.organization_id=s.organization_id
-                and vm.vm_id=${vmId} and vm.disk_retained and vm.phase<>'deleted'
-            )
-            and exists (
-              select 1 from allrice_d_entry_employee_sessions prev
-              where prev.thread_id=s.id and prev.vm_id<>${vmId}
-                and prev.organization_id=s.organization_id and prev.workspace_id=s.workspace_id
-                and prev.person_id=s.owner_id and prev.employee_instance_id=s.employee_instance_id
-                and prev.parent_native_session_id is null
-            )
-            and not exists (
-              select 1 from (
-                select prev.vm_id from allrice_d_entry_employee_root_claims prev
-                where prev.thread_id=s.id and prev.vm_id<>${vmId}
-                union
-                select prev.vm_id from allrice_d_entry_employee_sessions prev
-                where prev.thread_id=s.id and prev.vm_id<>${vmId}
-              ) prior
-              where not exists (
-                select 1 from allrice_audit_events e
-                where e.resource_type='person_vm'
-                  and e.action='person_vm.platform.purge-disk.succeeded'
-                  and e.organization_id=s.organization_id
-                  and e.resource_id=prior.vm_id
-                  and e.metadata @> jsonb_build_object('personId', s.owner_id::text)
-                union all
-                select 1 from person_vm_audit a
-                where a.vm_id=prior.vm_id
-                  and a.person_id=s.owner_id
-                  and a.organization_id=s.organization_id
-                  and a.action='delete-disk'
-                  and a.result='succeeded'
-              )
-            )
+          or exists (
+            select 1 from person_virtual_machines v
+            where v.person_id=s.owner_id and v.organization_id=s.organization_id
+              and v.vm_id=${vmId} and ${accountThreadOnPurgedPriorDisk(sql)}
           )
         )
         and (

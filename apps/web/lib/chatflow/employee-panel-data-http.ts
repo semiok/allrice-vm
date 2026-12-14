@@ -584,7 +584,13 @@ export function createEmployeePanelsHttpClient(
           '/deliverables',
           signal,
           { workspaceId },
-          { query: { ...query, mention: mention ? 1 : undefined } },
+          {
+            query: {
+              ...query,
+              mention: mention ? 1 : undefined,
+              scienceReview: value.objectId ? 1 : undefined,
+            },
+          },
         ),
       );
     },

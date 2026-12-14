@@ -14,6 +14,12 @@ import type {
   Browser,
   Page,
 } from '../../../worker/node_modules/playwright-core/index.js';
+import { createScienceCitationRecheckHttp } from '../../../worker/src/science/board-citation-recheck.js';
+import {
+  CROSSREF_ORIGIN,
+  createCitationL1Verifier,
+  createInMemoryRetractionWatchReader,
+} from '../../../worker/src/science/citation-l1-verifier.js';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import {
   readDEntryNativeDeliveryBatch,
@@ -104,6 +110,9 @@ integration(
     let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
     let browser: Browser;
     let server: Server;
+    const workerLifetime = new AbortController();
+    const declaredDoi = '10.1000/original-declaration';
+    const retainedDoi = '10.1000/retained-without-declaration';
     let origin: string;
     let dshCss = '';
     const failures: string[] = [];
@@ -125,7 +134,7 @@ integration(
     const rasterSeriesId = randomUUID();
     const figSeries = randomUUID();
     const reportStep = randomUUID();
-    const reportGroup = sha256Digest('matching saved capture').slice(7);
+    const unlinkedReportPath = '/work/unlinked-report.docx';
     const wordType =
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
     let structuredRasterObjectId: string;
@@ -235,7 +244,7 @@ integration(
       bytes?: Buffer;
       requestId?: string;
       stepId?: string;
-      nativeDeliveryGroup?: string;
+      reviewVersionId?: string;
       visual?: boolean;
       createdAt: string;
       receipt?: {
@@ -303,8 +312,8 @@ integration(
 
       const provenance = {
         stepId: input.stepId,
-        nativeDeliveryGroup: input.nativeDeliveryGroup,
         scienceBundle: {
+          reviewVersionId: input.reviewVersionId,
           manifestType: input.manifestType,
           title: input.title,
           preview: input.preview,
@@ -835,8 +844,33 @@ integration(
         bytes: highResolutionBytes,
         requestId: requestFor(formalPath),
         stepId: reportStep,
-        nativeDeliveryGroup: reportGroup,
         createdAt: '2026-12-11T07:00:00.000Z',
+        receipt: {
+          verdict: 'warn',
+          summary: {
+            totalCitations: 2,
+            verifiedCount: 0,
+            warnCount: 2,
+            blockedCount: 0,
+            retractedCount: 0,
+            fabricatedCount: 0,
+            warningIds: [],
+            entries: [declaredDoi, retainedDoi].map((doi, index) => ({
+              id: `saved-${index}`,
+              doi,
+              status: 'warn_unverified',
+              reasons: ['crossref_rate_limited'],
+              sources: { crossref: 'rate_limited' },
+              ...(index === 0 && {
+                declaration: {
+                  title: 'Lattice Dynamics in Sodium Chloride',
+                  firstAuthor: 'Curie',
+                  year: 2024,
+                },
+              }),
+            })),
+          },
+        },
       });
       await seedVersion({
         seriesId: randomUUID(),
@@ -850,8 +884,22 @@ integration(
         mediaType: wordType,
         requestId: requestFor(reportPath),
         stepId: reportStep,
-        nativeDeliveryGroup: reportGroup,
+        reviewVersionId: raster.versionId,
         createdAt: '2026-12-11T07:00:00.000Z',
+      });
+      await seedVersion({
+        seriesId: randomUUID(),
+        version: 1,
+        runId,
+        fileName: 'unlinked-report.docx',
+        title: '无确定图谱的历史报告',
+        manifestType: 'research-figure-bundle',
+        preview: {},
+        visual: false,
+        mediaType: wordType,
+        requestId: requestFor(unlinkedReportPath),
+        stepId: reportStep,
+        createdAt: '2026-12-11T06:59:00.000Z',
       });
       rasterObjectId = raster.objectId;
       rasterVersionId = raster.versionId;
@@ -998,11 +1046,39 @@ integration(
           require: async () => undefined,
         } as typeof employeePanelsDependencies.builtinModules,
       });
+      const recheckWorker = createScienceCitationRecheckHttp(
+        workerLifetime.signal,
+        () =>
+          createCitationL1Verifier({
+            retractionWatchReader: createInMemoryRetractionWatchReader([]),
+            fetcher: async (url) => ({
+              kind: 'ok',
+              status: 200,
+              byteLength: 100,
+              data:
+                url.origin === CROSSREF_ORIGIN
+                  ? {
+                      message: {
+                        title: ['Current Provider Record'],
+                        author: [{ family: 'Smith' }],
+                        issued: { 'date-parts': [[2011]] },
+                      },
+                    }
+                  : {
+                      title: 'Current Provider Record',
+                      authorships: [{ author: { display_name: 'Smith' } }],
+                      publication_year: 2011,
+                      is_retracted: false,
+                    },
+            }),
+          }),
+      );
 
       server = createServer(async (req, res) => {
         try {
           const url = new URL(req.url!, origin);
           const path = url.pathname;
+          if (await recheckWorker(req, res, false)) return;
           if (path.startsWith('/api/')) {
             const chunks: Buffer[] = [];
             for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -1237,6 +1313,7 @@ integration(
 
     afterAll(async () => {
       await browser?.close();
+      workerLifetime.abort();
       server?.closeAllConnections();
       if (server) await new Promise<void>((done) => server.close(() => done()));
       vi.restoreAllMocks();
@@ -1246,10 +1323,12 @@ integration(
     }, 30_000);
 
     it('links the Word and raster batch projections to the exact same review version', async () => {
-      const coords = [formalPath, reportPath].map((path) => {
-        const [, coordinate, occurrence] = requestFor(path).split(':');
-        return { coordinate: coordinate!, occurrence: occurrence! };
-      });
+      const coords = [formalPath, reportPath, unlinkedReportPath].map(
+        (path) => {
+          const [, coordinate, occurrence] = requestFor(path).split(':');
+          return { coordinate: coordinate!, occurrence: occurrence! };
+        },
+      );
       const selection = {
         workspaceId: memberUser.workspaceId,
         employeeInstanceId: empEnabled.id,
@@ -1271,7 +1350,9 @@ integration(
           scienceBundle: board,
           previewFile: { fileName: 'NaCl_XRD_计算报告.docx', sizeBytes: 1024 },
         },
+        { previewFile: { fileName: 'unlinked-report.docx' } },
       ]);
+      expect(result[2]?.scienceBundle).toBeUndefined();
       const { coordinate, occurrence } = coords[1]!;
       expect(
         await resolveDEntryNativeDelivery(
@@ -1290,7 +1371,37 @@ integration(
           },
           coords,
         ),
-      ).toEqual([null, null]);
+      ).toEqual([null, null, null]);
+    });
+
+    it('rechecks the published receipt using its original declaration and limits legacy results to DOI lookup', async () => {
+      const response = await fetch(
+        `${origin}/internal/d-entry/science-citations/recheck`,
+        {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${memberUser.session.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            organizationId: memberUser.organizationId,
+            workspaceId: memberUser.workspaceId,
+            employeeInstanceId: empEnabled.id,
+            seriesId: rasterSeriesId,
+            versionId: rasterVersionId,
+            dois: [declaredDoi, retainedDoi],
+          }),
+        },
+      );
+      expect(response.status).toBe(200);
+      expect((await response.json()).items).toMatchObject([
+        { doi: declaredDoi, verdict: 'blocked_fabricated' },
+        {
+          doi: retainedDoi,
+          verdict: 'warn_unverified',
+          detail: 'citation_declaration_unavailable',
+        },
+      ]);
     });
 
     it('annotates a raster-only delivery and restores the last selection while revalidating', async () => {

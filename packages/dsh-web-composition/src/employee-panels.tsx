@@ -344,6 +344,7 @@ function employeePanelView(
       const publish: typeof props.onPublish = publication
         ? (file) => edit({ kind: 'file', file })
         : props.onPublish;
+      const sciencePack = ctx.get?.('allriceScienceReviewPack');
       if (snapshot.filePreview)
         return (
           <WorkbenchDeliverablePreview
@@ -366,6 +367,26 @@ function employeePanelView(
             onAuthStatus={snapshot.files.onAuthStatus}
             onAccessDenied={snapshot.filePreview.onAccessDenied}
             headerAction={previewHeaderAction}
+            renderFileHeaderAction={(file) =>
+              sciencePack &&
+              file.scienceBundle && (
+                <EmployeeScienceReviewEntry
+                  pack={sciencePack}
+                  sessionId={sessionId}
+                  visible={isActive}
+                  destination={file.scienceBundle}
+                  open={() => {
+                    current();
+                    ctx.sidebarRight.openResource(
+                      formatScienceBundleResourceAddress({
+                        sessionId,
+                        ...file.scienceBundle,
+                      }),
+                    );
+                  }}
+                />
+              )
+            }
             active={isActive}
             onBack={() => {
               current();
@@ -874,6 +895,13 @@ function EmployeeDeliveryGroups({
     files: Map<string, z.infer<typeof NativeDeliveryResolutionSchema>>;
   }>();
   const metadataKey = JSON.stringify([scopeKey, coordinatesKey]);
+  const deniedRead = useRef<
+    | {
+        key: string;
+        authority: AbortSignal | undefined;
+      }
+    | undefined
+  >(undefined);
   const current =
     metadata?.key === metadataKey &&
     metadata.authority === authority &&
@@ -902,7 +930,16 @@ function EmployeeDeliveryGroups({
   }, [seen, valid, data]);
 
   useEffect(() => {
-    if (!valid || !seen || !data || !workspaceId || !scopeKey) return;
+    if (
+      !valid ||
+      !seen ||
+      !data ||
+      !workspaceId ||
+      !scopeKey ||
+      (deniedRead.current?.key === metadataKey &&
+        deniedRead.current.authority === authority)
+    )
+      return;
     const controller = new AbortController();
     const signal = AbortSignal.any([
       controller.signal,
@@ -919,19 +956,37 @@ function EmployeeDeliveryGroups({
         sequence: number;
         index: number;
       }[];
-      const pairs = await Promise.all(
-        coords.flatMap((exact) => {
-          const file = nativeDeliveryOccurrence(entries, exact);
-          if (!file) return [];
-          return [
-            (async () => ({
-              key: exact.sequence + ':' + exact.index,
-              coordinate: await deliveryDigest([sessionId, file.path]),
-              occurrence: await deliveryDigest(file.key),
-            }))(),
-          ];
-        }),
-      );
+      const pages = new Map<
+        number,
+        Awaited<ReturnType<typeof readDeliveryHistory>>
+      >();
+      const pairs: { key: string; coordinate: string; occurrence: string }[] =
+        [];
+      for (const exact of coords) {
+        signal.throwIfAborted();
+        let file = nativeDeliveryOccurrence(entries, exact);
+        if (!file) {
+          if (!pages.has(exact.sequence))
+            pages.set(
+              exact.sequence,
+              await readDeliveryHistory(ctx, sessionId, exact.sequence, signal),
+            );
+          file = nativeDeliveryOccurrence(
+            pages.get(exact.sequence) ?? [],
+            exact,
+          );
+        }
+        if (!file?.path.startsWith('/work/')) continue;
+        const [coordinate, occurrence] = await Promise.all([
+          deliveryDigest([sessionId, file.path]),
+          deliveryDigest(file.key),
+        ]);
+        pairs.push({
+          key: exact.sequence + ':' + exact.index,
+          coordinate,
+          occurrence,
+        });
+      }
       signal.throwIfAborted();
       const resolved = new Map<
         string,
@@ -959,8 +1014,11 @@ function EmployeeDeliveryGroups({
       if (revision === scope?.denialRevision)
         setMetadata({ key: metadataKey, authority, revision, files: resolved });
     })().catch((cause: unknown) => {
-      if (!signal.aborted && scope && isWorkbenchReadDeniedStatus(cause))
-        clearDeliverablesScopeOnDenial(scope, { cause });
+      if (signal.aborted || !isWorkbenchReadDeniedStatus(cause)) return;
+      deniedRead.current = { key: metadataKey, authority };
+      const status = getWorkbenchErrorStatus(cause);
+      if (scope && (status === 401 || status === 403))
+        clearDeliverablesScopeOnDenial(scope, { status });
     });
     return () => controller.abort();
   }, [
@@ -1314,6 +1372,23 @@ function nativeDeliveryOccurrence(
     return { path, key: [value.turn, callSequence, value.callId, exact.index] };
 }
 
+async function readDeliveryHistory(
+  ctx: Context,
+  sessionId: PropsRuntime<'conversation.chat.turnTail'>['sessionId'],
+  sequence: number,
+  signal: AbortSignal,
+) {
+  const page = await ctx.remote.session.page(
+    {
+      address: { kind: 'session', sessionId },
+      throughSeq: sequence,
+      maxMessages: 8,
+    },
+    signal,
+  );
+  if (page.ok) return page.value.records;
+}
+
 export function EmployeeNativeDelivery({
   ctx,
   binding,
@@ -1452,16 +1527,14 @@ export function EmployeeNativeDelivery({
         // A restored tab may predate the resident event window. The endpoint
         // already qualifies the exact Session. Its event only selects bytes
         // that the business delivery gate independently verifies.
-        const page = await ctx.remote.session.page(
-          {
-            address: { kind: 'session', sessionId },
-            throughSeq: exact.sequence,
-            maxMessages: 8,
-          },
+        const history = await readDeliveryHistory(
+          ctx,
+          sessionId,
+          exact.sequence,
           active,
         );
-        if (!page.ok) throw Error('DELIVERY_HISTORY_UNAVAILABLE');
-        presented = nativeDeliveryOccurrence(page.value.records, exact);
+        if (!history) throw Error('DELIVERY_HISTORY_UNAVAILABLE');
+        presented = nativeDeliveryOccurrence(history, exact);
       }
       if (
         !presented?.path.startsWith('/work/') ||

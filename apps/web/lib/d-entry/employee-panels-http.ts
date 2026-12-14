@@ -16,6 +16,7 @@ import {
   DataAccessError,
   resolveDEntryNativeDelivery,
   readDEntryNativeDeliveryBatch,
+  readDEntryNativeDeliveryVersion,
   restoreScienceWarningDelivery,
   ScienceCitationGateError,
   ScienceReviewBoardError,
@@ -469,6 +470,25 @@ export function createEmployeePanelsHandlers(
       );
       if (catalog.viewerId !== scope.context.actor.id)
         throw new DataAccessError('authorization_denied');
+      const [file] = catalog.files;
+      if (
+        params.get('scienceReview') === '1' &&
+        file?.objectId === filter.objectId &&
+        file?.artifact &&
+        (file.mediaType === 'image/png' ||
+          file.mediaType ===
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document') &&
+        file.artifact.sessionId === scope.selection.threadId
+      ) {
+        const delivery = await readDEntryNativeDeliveryVersion(
+          scope.context,
+          scope.selection,
+          file.artifact.id,
+        );
+        await scope.requireDeliverables(request.signal);
+        if (delivery?.objectId === file.objectId && delivery.scienceBundle)
+          catalog.files = [{ ...file, scienceBundle: delivery.scienceBundle }];
+      }
       return {
         ...catalog,
         quotableFileIds: quotableWorkbenchFileIds(catalog.files, {

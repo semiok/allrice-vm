@@ -840,7 +840,9 @@ export function createDeliveryScienceGateEvaluator(
     if (!packState.enabled)
       throw new ScienceCitationGateError('pack_not_enabled');
 
-    const verified = await verifier.verifyBatch(extracted.citations, signal);
+    const verified = await verifier.verifyBatch(extracted.citations, signal, {
+      recordDeclarations: true,
+    });
     const hasArchiveWarnings = extracted.archiveWarnings.length > 0;
     const finalVerdict =
       hasArchiveWarnings && verified.verdict !== 'blocked'

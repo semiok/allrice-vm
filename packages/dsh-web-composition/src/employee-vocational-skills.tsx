@@ -2030,9 +2030,6 @@ function VocationalView({
           )
         }
       >
-        {!scope.threadId && section === 'skills' && (
-          <p className={css.muted}>打开员工对话后可管理技能。</p>
-        )}
         {host?.retryAddSkill && section === 'skills' && (
           <StatusNotice tone="danger">
             技能添加表单暂时不可用。{' '}

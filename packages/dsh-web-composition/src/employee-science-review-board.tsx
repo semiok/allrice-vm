@@ -1608,11 +1608,17 @@ const recheckReasons: Record<string, string> = {
 };
 const citationReasons: Record<string, string> = {
   invalid_doi: 'DOI 格式无效',
+  invalid_doi_syntax: 'DOI 格式无效',
   doi_not_found_crossref_and_openalex: 'Crossref 与 OpenAlex 均未找到该 DOI',
   metadata_author_mismatch: '作者信息存在差异',
   metadata_year_mismatch: '出版年份存在差异',
   metadata_title_mismatch: '标题信息存在差异',
   batch_budget_exhausted: '核验时间已达上限',
+  batch_budget_exceeded: '核验时间已达上限',
+  citation_batch_limit_exceeded: '本批引用数量超过核验上限',
+  retraction_watch_hit: '撤稿数据库已收录撤稿记录',
+  citation_declaration_unavailable:
+    '原始引用声明不可用，本次仅复核 DOI，沿用原审计状态',
 };
 
 function citationDetailText(detail: string | undefined) {

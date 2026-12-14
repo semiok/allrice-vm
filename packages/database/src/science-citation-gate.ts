@@ -113,6 +113,12 @@ export type ScienceCitationSourceOutcome = z.infer<
   typeof ScienceCitationSourceOutcomeSchema
 >;
 
+export const ScienceCitationDeclarationSchema = z.strictObject({
+  title: z.string().max(500).optional(),
+  firstAuthor: z.string().max(200).optional(),
+  year: z.number().int().min(1600).max(2200).optional(),
+});
+
 export const ScienceCitationEntrySchema = z
   .object({
     id: z.string().min(1).max(120),
@@ -134,6 +140,7 @@ export const ScienceCitationEntrySchema = z
     retractionNoticeDoi: z.string().max(256).nullable().optional(),
     retractionDate: z.string().max(64).nullable().optional(),
     retractionReason: z.string().max(500).nullable().optional(),
+    declaration: ScienceCitationDeclarationSchema.optional(),
   })
   .strict();
 export type ScienceCitationEntry = z.infer<typeof ScienceCitationEntrySchema>;

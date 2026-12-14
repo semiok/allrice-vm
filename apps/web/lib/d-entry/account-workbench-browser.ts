@@ -5,6 +5,7 @@ import {
   dEntryDelegationStatusBatchLimit,
   accountAntCollabViewStateSchema,
   DEntryPageUnarySchema,
+  dEntrySavedThreadUnavailable,
   accountAttachmentBinary,
   accountAttachmentUploadPath,
   type BrandMediaWorkspaceBootstrapInput,
@@ -68,7 +69,7 @@ import {
 
 const controls = '/api/v1/d-entry/account/';
 const missingThreadReply = z.object({
-  error: z.object({ code: z.literal('NOT_FOUND') }),
+  error: z.object({ code: z.literal(dEntrySavedThreadUnavailable) }),
 });
 
 type DedupedStartupEndpoint =
@@ -299,6 +300,14 @@ function sameSelection(a: DEntrySelectionInput, b: DEntrySelectionInput) {
     a.employeeInstanceId === b.employeeInstanceId &&
     a.threadId === b.threadId
   );
+}
+
+function selectionInput({
+  workspaceId,
+  employeeInstanceId,
+  threadId,
+}: DEntrySelectionInput): DEntrySelectionInput {
+  return { workspaceId, employeeInstanceId, threadId };
 }
 
 export function createAccountWorkbenchBrowser(
@@ -1064,13 +1073,20 @@ export function createAccountWorkbenchBrowser(
           headers,
           signal: renewing,
           body: JSON.stringify({
-            selection,
+            selection: selectionInput(selection),
             vmId: bootstrap.vmId,
             manifestSha256: profile.manifestSha256,
           }),
         }),
         renewing,
       );
+      if (
+        reply.status === 403 &&
+        previousAccount === accountId &&
+        selectionSignal === currentNavigation.signal &&
+        sameSelection(selection, catalogSelection)
+      )
+        return cancel('denied');
       if (reply.status !== 200) return;
       const next = accountBootstrapSchema.parse(await reply.json());
       renewing.throwIfAborted();
@@ -1267,11 +1283,7 @@ export function createAccountWorkbenchBrowser(
         request(
           'select',
           {
-            selection: {
-              workspaceId: target.workspaceId,
-              employeeInstanceId: target.employeeInstanceId,
-              threadId: target.threadId,
-            },
+            selection: selectionInput(target),
             navigation,
             ...(createId && { operationId: createId }),
           },
@@ -1291,6 +1303,8 @@ export function createAccountWorkbenchBrowser(
               (row) =>
                 row.id === target.threadId &&
                 !row.archivedAt &&
+                row.ownerId === viewerId &&
+                row.visibility === 'private' &&
                 sessionEmployeeKey(row) === target.employeeInstanceId,
             )
         )

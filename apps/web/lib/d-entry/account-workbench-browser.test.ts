@@ -19,6 +19,7 @@ import {
 } from './auth-authority-broadcast';
 import {
   accountAttachmentUploadPath,
+  dEntrySavedThreadUnavailable,
   type BrandMediaWorkspaceBootstrapResult,
 } from '@allrice/contracts';
 import {
@@ -1434,6 +1435,7 @@ it('renews an authenticated carrier with its own directory revision and preserve
     path.endsWith('/renew') ? renew(path, init) : original(path, init),
   );
 
+  await f.workbench.onSelectionRestored!(f.first, location.href);
   const oldSocket = f.socket();
   oldSocket.close(1012);
   expect(f.mux).toThrow('Account carrier is renewing');
@@ -1454,27 +1456,55 @@ it('renews an authenticated carrier with its own directory revision and preserve
   expect(history.pushState).not.toHaveBeenCalled();
 });
 
-it('identifies missing data only on an exact known saved selection', async () => {
-  const f = fixture(true, false);
+it.each([
+  { code: dEntrySavedThreadUnavailable, knownThread: true, unavailable: true },
+  { code: 'RESOURCE_NOT_FOUND', knownThread: true, unavailable: false },
+  {
+    code: dEntrySavedThreadUnavailable,
+    knownThread: false,
+    unavailable: false,
+  },
+])(
+  'identifies exact missing data with $code at known thread $knownThread',
+  async ({ code, knownThread, unavailable }) => {
+    const f = fixture(true, false);
+    const original = fetch;
+    vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+      path.endsWith('/select')
+        ? Promise.resolve(Response.json({ error: { code } }, { status: 404 }))
+        : original(path, init),
+    );
+    const selection = {
+      ...f.bootstrap.initial,
+      threadId: knownThread ? f.next.threadId : crypto.randomUUID(),
+    };
+    const answer = f.workbench.openThread(selection, {
+      create: false,
+      signal: new AbortController().signal,
+    });
+    if (unavailable) {
+      await expect(answer).rejects.toBeInstanceOf(AccountThreadDataUnavailable);
+    } else {
+      await expect(answer).rejects.not.toBeInstanceOf(
+        AccountThreadDataUnavailable,
+      );
+    }
+  },
+);
+
+it('withdraws the retained document when renewal confirms denied authority', async () => {
+  const f = fixture();
   const original = fetch;
+  const reads = f.workbench.queryReadAuthority!();
   vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
-    path.endsWith('/select')
-      ? Promise.resolve(
-          Response.json({ error: { code: 'NOT_FOUND' } }, { status: 404 }),
-        )
+    path.endsWith('/renew')
+      ? Promise.resolve(new Response(null, { status: 403 }))
       : original(path, init),
   );
-  const signal = new AbortController().signal;
-  const target = { ...f.bootstrap.initial, threadId: f.next.threadId };
-  await expect(
-    f.workbench.openThread(target, { create: false, signal }),
-  ).rejects.toBeInstanceOf(AccountThreadDataUnavailable);
-  await expect(
-    f.workbench.openThread(
-      { ...target, threadId: crypto.randomUUID() },
-      { create: false, signal },
-    ),
-  ).rejects.not.toBeInstanceOf(AccountThreadDataUnavailable);
+  f.socket().close(1012);
+  await vi.waitFor(() => expect(f.workbench.signal.reason).toBe('denied'));
+  expect(reads.aborted).toBe(true);
+  expect(f.workbench.getDirectory()).toBeNull();
 });
 
 it('binds a read-only team stop to the retained member and exact running turn', async () => {

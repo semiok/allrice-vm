@@ -4,12 +4,13 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 import { LRUCache } from 'lru-cache';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
-import type {
-  ScienceCitationEntry,
-  ScienceCitationSourceOutcome,
-  ScienceCitationSummary,
-  ScienceGateBlockedCitation,
-  ScienceGateBlockedError,
+import {
+  ScienceCitationDeclarationSchema,
+  type ScienceCitationEntry,
+  type ScienceCitationSourceOutcome,
+  type ScienceCitationSummary,
+  type ScienceGateBlockedCitation,
+  type ScienceGateBlockedError,
 } from '@allrice/database';
 import type { ScienceCitationVerdict } from '@allrice/contracts';
 import {
@@ -1533,6 +1534,7 @@ export function createCitationL1Verifier(
   async function verifyBatch(
     citations: readonly CitationVerificationInput[],
     signal: AbortSignal,
+    audit?: { recordDeclarations: true },
   ): Promise<CitationBatchVerificationResult> {
     const started = performance.now();
     signal.throwIfAborted();
@@ -1692,7 +1694,18 @@ export function createCitationL1Verifier(
       })),
     ]
       .sort((left, right) => left.index - right.index)
-      .map(({ entry }) => entry);
+      .map(({ index, entry }) => {
+        if (!audit?.recordDeclarations) return entry;
+        const { title, firstAuthor, year } = citations[index]!;
+        const declaration = ScienceCitationDeclarationSchema.safeParse({
+          title,
+          firstAuthor,
+          year,
+        });
+        return declaration.success
+          ? { ...entry, declaration: declaration.data }
+          : entry;
+      });
 
     let verifiedCount = 0;
     let warnCount = unverifiedOverLimit;

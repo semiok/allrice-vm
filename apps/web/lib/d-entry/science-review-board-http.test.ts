@@ -4,11 +4,19 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { DataAccessError, ScienceReviewBoardError } from '@allrice/database';
+import * as nextHeaders from 'next/headers';
+import * as webIdentity from '../identity/session';
+import * as nativeWorker from './native-worker';
 import {
   createScienceReviewBoardHandlers,
   mapScienceReviewBoardError,
   type ScienceReviewBoardHttpDependencies,
 } from './science-review-board-http';
+
+vi.mock('next/headers', async (original) => ({
+  ...(await original<typeof nextHeaders>()),
+  cookies: vi.fn(),
+}));
 
 const ORG_ID = '11111111-1111-4111-8111-111111111111';
 const WS_ID = '22222222-2222-4222-8222-222222222222';
@@ -335,6 +343,73 @@ describe('science-review-board-http handlers', () => {
     expect(reauthorizeBoard).toHaveBeenCalledTimes(1);
     expect(response.status).toBe(403);
     expect(await response.text()).not.toContain('PRIVATE RESULT');
+  });
+
+  it('withholds a completed DOI recheck when the original delivery loses access', async () => {
+    const session = vi
+      .spyOn(webIdentity, 'getRequestContext')
+      .mockResolvedValue(memberContext());
+    const cookies = vi.mocked(nextHeaders.cookies).mockResolvedValue({
+      get: () => ({ value: 'fixture-session-token' }),
+    } as Awaited<ReturnType<typeof nextHeaders.cookies>>);
+    const doi = '10.1038/fixture-recheck';
+    const providerResult = vi
+      .spyOn(nativeWorker, 'requestScienceCitationRecheck')
+      .mockResolvedValue(
+        Response.json({
+          organizationId: ORG_ID,
+          workspaceId: WS_ID,
+          employeeInstanceId: EMP_ID,
+          viewerId: USER_ID,
+          seriesId: SERIES_ID,
+          versionId: VERSION_ID,
+          items: [{ doi, verdict: 'verified' }],
+        }),
+      );
+    const reauthorizeBoard = vi.fn(async () => {
+      expect(providerResult).toHaveBeenCalledOnce();
+      throw new ScienceReviewBoardError('bundle_not_found');
+    });
+    try {
+      const response = await createScienceReviewBoardHandlers({
+        reauthorizeBoard,
+      }).recheckCitations(
+        new Request('https://allrice.example.test/recheck', {
+          method: 'POST',
+          headers: {
+            ...validIdentityHeaders(),
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            workspaceId: WS_ID,
+            versionId: VERSION_ID,
+            dois: [doi],
+          }),
+        }),
+        {
+          params: Promise.resolve({
+            panelEmployeeInstanceId: EMP_ID,
+            bundleId: SERIES_ID,
+          }),
+        },
+      );
+      expect(reauthorizeBoard).toHaveBeenCalledWith(
+        expect.objectContaining({ sessionId: SESSION_ID }),
+        {
+          workspaceId: WS_ID,
+          employeeInstanceId: EMP_ID,
+          versionIds: [VERSION_ID],
+          requireRelease: true,
+        },
+        expect.any(AbortSignal),
+      );
+      expect(response.status).toBe(404);
+      expect(await response.text()).not.toContain(doi);
+    } finally {
+      providerResult.mockRestore();
+      cookies.mockReset();
+      session.mockRestore();
+    }
   });
 
   it.each(['warn', 'blocked'])(

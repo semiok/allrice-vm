@@ -2834,6 +2834,7 @@ it('binds follow pins to their streams and isolates source denial, failed claims
       ),
     ).toBe(true),
   );
+  expect(received).toHaveLength(1);
   publishSpy.mockClear();
   const baseCount = received.length;
 

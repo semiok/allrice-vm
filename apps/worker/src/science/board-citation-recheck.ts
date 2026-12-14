@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   ScienceCitationRecheckInputSchema,
   ScienceCitationRecheckResultSchema,
@@ -8,6 +8,7 @@ import {
 import {
   authenticateSession,
   DataAccessError,
+  getScienceDeliveryReceipt,
   readScienceBundleSeries,
   reauthorizeScienceBoard,
   ScienceReviewBoardError,
@@ -24,14 +25,22 @@ const inputSchema = ScienceCitationRecheckInputSchema.extend({
 type ResultItem = z.infer<
   typeof ScienceCitationRecheckResultSchema
 >['items'][number];
+type RecheckCitation = {
+  doi: string;
+  previous: ResultItem['verdict'];
+  declaration?: { title?: string; firstAuthor?: string; year?: number };
+};
 
-export function createScienceCitationRecheckHttp(lifetime: AbortSignal) {
-  let verifier: ReturnType<typeof createCitationL1Verifier> | undefined;
+export function createScienceCitationRecheckHttp(
+  lifetime: AbortSignal,
+  createVerifier = createCitationL1Verifier,
+) {
+  let verifier: ReturnType<typeof createVerifier> | undefined;
   const pending = new Map<string, Promise<ResultItem>>();
 
   async function recheck(
     authorityKey: string,
-    citations: readonly { doi: string; title?: string }[],
+    citations: readonly RecheckCitation[],
   ) {
     const missing = citations.filter(
       ({ doi }) => !pending.has(authorityKey + ':' + doi),
@@ -39,9 +48,9 @@ export function createScienceCitationRecheckHttp(lifetime: AbortSignal) {
     if (missing.length) {
       // Every DOI came from the authorized original receipt. Keep these
       // finite upstream reads shared even if one browser closes its panel.
-      verifier ??= createCitationL1Verifier();
+      verifier ??= createVerifier();
       const reading = verifier.verifyBatch(
-        missing,
+        missing.map(({ doi, declaration }) => ({ doi, ...declaration })),
         AbortSignal.any([lifetime, AbortSignal.timeout(30_000)]),
       );
       for (const citation of missing) {
@@ -52,9 +61,22 @@ export function createScienceCitationRecheckHttp(lifetime: AbortSignal) {
             const row = normalized.valid
               ? summary.entries.find(({ doi }) => doi === normalized.doi)
               : undefined;
+            const verdict = row?.status ?? 'warn_unverified';
+            // Earlier receipts have provider metadata only. A successful DOI
+            // lookup cannot verify an absent original title, author or year.
+            if (
+              !citation.declaration &&
+              (verdict === 'verified' ||
+                citation.previous.startsWith('blocked_'))
+            )
+              return {
+                doi: citation.doi,
+                verdict: citation.previous,
+                detail: 'citation_declaration_unavailable',
+              } satisfies ResultItem;
             return {
               doi: citation.doi,
-              verdict: row?.status ?? 'warn_unverified',
+              verdict,
               ...(row?.reasons.length && {
                 detail: row.reasons.join(' · ').slice(0, 400),
               }),
@@ -125,14 +147,37 @@ export function createScienceCitationRecheckHttp(lifetime: AbortSignal) {
       const original = series.versions.find(
         (version) => version.versionId === versionId,
       )?.receipt;
+      if (!original) throw new DataAccessError('not_found');
       const wanted = new Set(dois);
       const authorized = new Map(
-        original?.citationSummary.items
+        original.citationSummary.items
           .filter(({ doi }) => wanted.has(doi))
           .map((item) => [item.doi, item]),
       );
       if (authorized.size !== wanted.size)
         throw new DataAccessError('not_found');
+      const receipt = await getScienceDeliveryReceipt(context, {
+        workspaceId,
+        employeeInstanceId,
+        receiptId: original.id,
+      }).catch((error: unknown) => {
+        // Some retained receipts can only be decoded by the board's legacy
+        // projection. Their DOI stays eligible without an auditable claim.
+        if (error instanceof z.ZodError) return undefined;
+        throw error;
+      });
+      if (
+        receipt &&
+        receipt.deliverableVersionId !== versionId &&
+        receipt.override?.publishedVersionId !== versionId
+      )
+        throw new DataAccessError('not_found');
+      const claims = new Map(
+        receipt?.citationSummary.entries.map(({ doi, declaration }) => [
+          doi,
+          declaration,
+        ]),
+      );
       signal.throwIfAborted();
       const items = await recheck(
         JSON.stringify([
@@ -142,12 +187,21 @@ export function createScienceCitationRecheckHttp(lifetime: AbortSignal) {
           employeeInstanceId,
           versionId,
         ]),
-        [...authorized.values()],
+        [...authorized.values()].map(({ doi, verdict }) => ({
+          doi,
+          previous: verdict,
+          declaration: claims.get(doi),
+        })),
       );
       signal.throwIfAborted();
       await reauthorizeScienceBoard(
         context,
-        { workspaceId, employeeInstanceId, versionIds: [versionId] },
+        {
+          workspaceId,
+          employeeInstanceId,
+          versionIds: [versionId],
+          requireRelease: true,
+        },
         signal,
       );
       const result = ScienceCitationRecheckResultSchema.parse({

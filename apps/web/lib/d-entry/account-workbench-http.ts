@@ -31,6 +31,8 @@ import {
   type DEntryAccountPublicationSource,
   DataAccessError,
   DEntryAccountPublicationSchema,
+  EmployeeInstanceError,
+  requireDEntryNativeIdentity,
 } from '@allrice/database';
 import { cookies } from 'next/headers';
 import { z } from 'zod';
@@ -414,9 +416,31 @@ export async function controlAccountWorkbench(
           input.context.workspaceId !== selection.workspaceId
         )
           throw new DataAccessError('authorization_denied');
-        const upstream = await requestAccountWorkbench(input, 'bootstrap', {
-          selection,
-        });
+        let upstream: Response;
+        try {
+          upstream = await requestAccountWorkbench(input, 'bootstrap', {
+            selection,
+          });
+        } catch (error) {
+          if (error instanceof DEntryWorkerProblem && error.status === 404) {
+            // Bootstrap conceals scoped 404s. Only confirmed loss of this
+            // selection retires the displayed document.
+            try {
+              await requireDEntryNativeIdentity(input.context, selection);
+            } catch (authority) {
+              if (
+                (authority instanceof DataAccessError &&
+                  (authority.code === 'authorization_denied' ||
+                    authority.code === 'not_found')) ||
+                (authority instanceof EmployeeInstanceError &&
+                  authority.code === 'instance_archived')
+              )
+                throw new DataAccessError('authorization_denied');
+              throw authority;
+            }
+          }
+          throw error;
+        }
         if (upstream.status === 202) {
           const preparation = await readDEntryWorkerJson(
             upstream,

@@ -745,6 +745,17 @@ export function createScienceReviewBoardHandlers(
           !body.dois.every((doi) => checked.has(doi))
         )
           throw new DataAccessError('authorization_denied');
+        await (dependencies.reauthorizeBoard ?? reauthorizeScienceBoard)(
+          context,
+          {
+            workspaceId: body.workspaceId,
+            employeeInstanceId,
+            versionIds: [body.versionId],
+            requireRelease: true,
+          },
+          request.signal,
+        );
+        request.signal.throwIfAborted();
         return applyHeaders(Response.json(value));
       } catch (error) {
         if (

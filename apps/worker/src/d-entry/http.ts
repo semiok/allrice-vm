@@ -14,6 +14,7 @@ import {
   DEntryNativePrewarmResultSchema,
   DEntryNativePrewarmStatusQuerySchema,
   DEntryNativeResourceRequestSchema,
+  dEntrySavedThreadUnavailable,
   sameDEntryIdentity,
   type DEntryNativePrewarmStatus,
   type DEntryNativePrewarmTrigger,
@@ -22,6 +23,7 @@ import {
   authenticateSession,
   DataAccessError,
   DEntryAccountMetadataConflict,
+  DEntrySavedThreadUnavailable,
   requireDEntryNativeIdentity,
   getDEntryNativeRootPin,
   runDEntryAdmittedActivity,
@@ -164,6 +166,7 @@ type DEntryHttpProblem = {
   code:
     | 'AUTHENTICATION_REQUIRED'
     | 'RESOURCE_NOT_FOUND'
+    | typeof dEntrySavedThreadUnavailable
     | 'VALIDATION_FAILED'
     | 'CONFLICT'
     | 'DEPENDENCY_UNAVAILABLE';
@@ -178,6 +181,8 @@ function classifyDEntryDomainError(
       return { status: 503, code: 'DEPENDENCY_UNAVAILABLE', retryable: true };
     if (current instanceof DEntryAccountMetadataConflict)
       return { status: 409, code: 'CONFLICT', retryable: false };
+    if (current instanceof DEntrySavedThreadUnavailable)
+      return { status: 404, code: dEntrySavedThreadUnavailable };
     if (current instanceof AccountAttachmentFailure) {
       switch (current.status) {
         case 400:
