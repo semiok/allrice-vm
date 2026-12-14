@@ -63,9 +63,9 @@ it('keeps the native catalog before the panel actions and removes the preset lab
   const { ctx } = setup();
   const openResource = vi.fn();
   Object.assign(ctx.sidebarRight, { openResource });
-  const component = vi.fn((_props: Record<string, unknown>) =>
-    React.createElement('button', null, '原生目录'),
-  );
+  const component = vi.fn<
+    (props: Record<string, unknown>) => React.ReactElement
+  >(() => React.createElement('button', null, '原生目录'));
   const refreshProjection = vi.fn();
   ctx.slots.register(
     { name, id: 'agent-preset', order: -10 },
