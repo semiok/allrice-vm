@@ -2295,6 +2295,12 @@ export function createProductionNativeModelExecution(
                   )
                 : null;
               if (canChoose && !preference) return reject();
+              if (
+                accountAdmission.offerModelRoute &&
+                !maintenance &&
+                !isDeepStrictEqual(accountAdmission.offerModelRoute, preference)
+              )
+                return reject();
               const route = preference?.selected ?? fallback;
               if (!sameModelRoute(wanted, route)) return reject();
               if (

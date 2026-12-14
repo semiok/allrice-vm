@@ -9,6 +9,7 @@ export const DEntryTaskActiveLimitSchema = z
   .min(1)
   .max(2_147_483_647);
 export const D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT = 16;
+export const dEntryTaskModelSelectionKey = 'modelDispatchSelection';
 export const D_ENTRY_DELEGATION_RESERVE_THRESHOLD = 13;
 export const D_ENTRY_DELEGATION_ACTIVE_TASK_LIMIT = 13;
 

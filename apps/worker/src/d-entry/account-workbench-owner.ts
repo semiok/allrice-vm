@@ -120,15 +120,13 @@ export function routeDEntryAccountWorkbenchRpc(
     task: Pick<NativeCarrier['task'], 'prompt'>;
   },
 ): DEntryAccountDocument['rpc'] {
-  return (context, request, signal) =>
+  return (context, request, signal, receiptDeadline) =>
     request.endpoint === 'session/prompt'
-      ? request.promptTaskId
-        ? carrier.task.prompt(
-            context,
-            request.envelope,
-            signal,
-            request.promptTaskId,
-          )
+      ? request.promptReceipt || receiptDeadline !== undefined
+        ? carrier.task.prompt(context, request.envelope, signal, {
+            lookup: request.promptReceipt,
+            deadline: receiptDeadline,
+          })
         : carrier.task.prompt(context, request.envelope, signal)
       : carrier.rpc(context, request, signal);
 }
@@ -1557,7 +1555,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               },
             );
           },
-          rpc(next, request, signal) {
+          rpc(next, request, signal, receiptDeadline) {
             if (request.endpoint === 'workspace/archiveSession')
               return trackWrite(
                 archiveShortcut(
@@ -1568,7 +1566,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                 ),
               );
             if (!joinsAccountPresentationWrite(request))
-              return rpc(next, request, signal);
+              return rpc(next, request, signal, receiptDeadline);
             if (retiring) throw denied();
             return trackPresentationWrite(() => rpc(next, request, signal));
           },

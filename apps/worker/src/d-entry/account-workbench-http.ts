@@ -600,6 +600,7 @@ export interface DEntryAccountDocument {
     context: RequestContext,
     input: z.infer<typeof accountRpcSchema>,
     signal: AbortSignal,
+    promptReceiptDeadline?: number,
   ): Promise<Response>;
   uploadAttachment?(
     context: RequestContext,
@@ -1744,6 +1745,10 @@ export function createDEntryAccountWorkbenchHandlers(
           ? createLinkedAbortSignal([service], { timeoutMs: 60_000 })
           : undefined;
       const promptRpc = rpc?.endpoint === 'session/prompt';
+      // Leave time within the HTTP budget for final authorization/publication.
+      const promptReceiptDeadline = promptRpc
+        ? performance.now() + 8_000
+        : undefined;
       using promptBudget = promptRpc
         ? createLinkedAbortSignal([signal], { timeoutMs: 12_000 })
         : undefined;
@@ -2353,7 +2358,10 @@ export function createDEntryAccountWorkbenchHandlers(
       } else if (rpc) {
         // The Team control records its own phases while it owns the request.
         if (teamRead) teamRead.phase = undefined;
-        const reply = await document.rpc(login, rpc, active);
+        const reply =
+          promptReceiptDeadline === undefined
+            ? await document.rpc(login, rpc, active)
+            : await document.rpc(login, rpc, active, promptReceiptDeadline);
         if (teamRead) teamRead.phase = 'delivery';
         const guard = accountResponseGuard.get(reply);
         let writing = false;

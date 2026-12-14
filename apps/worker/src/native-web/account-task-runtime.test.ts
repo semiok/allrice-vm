@@ -24,6 +24,7 @@ it('returns a committed pending ticket in five seconds and polls it without anot
   const readPromptAcceptance = vi.fn(async () => ({
     state: 'queued',
     nativeAccepted: false,
+    taskId,
   }));
   vi.spyOn(database, 'getDatabase').mockReturnValue(
     {} as ReturnType<typeof database.getDatabase>,
@@ -91,12 +92,28 @@ it('returns a committed pending ticket in five seconds and polls it without anot
     readPromptAcceptance.mockResolvedValue({
       state: 'running',
       nativeAccepted: true,
+      taskId,
     });
+    const discovered = await runtime.prompt(
+      context,
+      envelope({ sessionId: nativeSessionId, requestId }),
+      stop.signal,
+      { lookup: {} },
+    );
+    expect(await discovered.json()).toMatchObject({
+      result: { value: { accepted: true } },
+    });
+    expect(readPromptAcceptance).toHaveBeenLastCalledWith(
+      context,
+      expect.objectContaining({ nativeSessionId }),
+      undefined,
+      requestId,
+    );
     const receipt = await runtime.prompt(
       context,
       envelope({ sessionId: nativeSessionId, requestId }),
       stop.signal,
-      taskId,
+      { lookup: { taskId } },
     );
     expect(await receipt.json()).toEqual({
       type: 'server-response',

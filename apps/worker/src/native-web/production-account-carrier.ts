@@ -2310,7 +2310,7 @@ export function createProductionAccountCarrier(
         injections: held.injections,
       },
       task: {
-        async prompt(context, envelope, signal, promptTaskId) {
+        async prompt(context, envelope, signal, receipt) {
           const input = clientRequestSchema.parse(JSON.parse(envelope));
           const args = DEntryPageRpcRequestSchema.shape.payload.parse(
             input.payload,
@@ -2327,7 +2327,7 @@ export function createProductionAccountCarrier(
           if (target)
             captureDEntryAccountPublicationSource(() => rootSource(target));
           else await authorize(context, request.sessionId, signal);
-          return native.task.prompt(context, envelope, signal, promptTaskId);
+          return native.task.prompt(context, envelope, signal, receipt);
         },
         steerQueued(context, taskId, threadId, signal) {
           return own(

@@ -279,6 +279,7 @@ export function createAccountHostNative(
     owner: NativeWebOwner,
     assertCurrent?: (active: AbortSignal) => Promise<void>,
     beforeSend?: () => void,
+    authorizeSend?: Parameters<NativeWebOwner['readAccountControl']>[5],
   ): Promise<unknown> {
     const recovering =
       command === 'recover-delegation-inbox' ||
@@ -304,6 +305,7 @@ export function createAccountHostNative(
         check,
         transfer.signal,
         beforeSend,
+        authorizeSend,
       );
     const raw = await (recovering
       ? PostgresPersonVmStore.withDedicatedReads(send)

@@ -13,6 +13,7 @@ import {
   getDatabase,
   hasUnsettledDEntryRootEffects,
   readCurrentPersonVmWakeRoster,
+  withDatabaseShortReadProjection,
   readDEntryEmployeeSessionOrigin,
 } from '@allrice/database';
 import { accountRootModelRoutingProof } from '@allrice/model-gateway';
@@ -1013,6 +1014,58 @@ export function createAccountHostLifecycle(
         }));
       });
 
+  const recoverPromptAcceptance: NonNullable<
+    DEntryAccountHostProcessPort['recoverPromptAcceptance']
+  > = async (host, prior, signal) => {
+    if (
+      prior.vmId !== host.vmId ||
+      prior.messageId ||
+      prior.cursor !== null ||
+      (prior.stage !== 'dispatching' && prior.stage !== 'effect-unknown')
+    )
+      return null;
+    const entry = entries.get(host.personId);
+    const owner = entry?.owner;
+    const job = entry?.job;
+    if (!entry || !owner || !job || !sameDEntryAccountHost(entry.host, host))
+      return null;
+    const [offer] = await withDatabaseShortReadProjection(
+      signal,
+      (sql) => sql<
+        { request_id: string; native_attempt_id: string }[]
+      >`select request_id,native_attempt_id from allrice_d_entry_task_queue
+      where id=${prior.executionId} and person_id=${host.personId} and organization_id=${host.organizationId}
+        and vm_id=${host.vmId} and native_session_id=${prior.nativeSessionId} and source='prompt'
+        and state in ('dispatching','uncertain') and claim_generation=${prior.generation}
+        and native_generation=${prior.generation} and native_operation='dispatch'
+        and native_attempt_id is not null and native_message_id is null and no_acceptance_retryable is null`,
+    );
+    if (!offer) return null;
+    const fact = await readInbox(
+      entry,
+      prior.nativeSessionId,
+      {
+        source: 'prompt',
+        requestId: offer.request_id,
+        scopeId: offer.native_attempt_id,
+      },
+      signal,
+      owner,
+    );
+    if (!fact) return null;
+    return input.store.recoverPromptAcceptance(
+      host,
+      job.jobId,
+      prior,
+      {
+        attemptId: offer.native_attempt_id,
+        messageId: fact.messageId,
+        cursor: fact.cursor,
+      },
+      signal,
+    );
+  };
+
   const recover: DEntryAccountHostProcessPort['recover'] = async (
     host,
     prior,
@@ -1156,6 +1209,12 @@ export function createAccountHostLifecycle(
     control,
     currentModel,
     runJournalOwners,
+    recoverPromptAcceptance: (
+      ...args: Parameters<typeof recoverPromptAcceptance>
+    ) =>
+      PostgresPersonVmStore.withDedicatedReads(() =>
+        recoverPromptAcceptance(...args),
+      ),
     recover: (...args: Parameters<typeof recover>) =>
       PostgresPersonVmStore.withDedicatedReads(() => recover(...args)),
     close,

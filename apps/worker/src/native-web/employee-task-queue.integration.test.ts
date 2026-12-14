@@ -4097,6 +4097,72 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   });
 
+  it('records only a positive exact lost Inbox ACK before recovering a joined Host', async () => {
+    const f = await setup({ productionFence: true });
+    const enqueued = await f.prompt(f.a);
+    const reserved = (await f.queue.reserve(f.initial))!;
+    const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+    const ack = acceptance(armed);
+    const replacement = await f.takeover(true);
+    const [prior] = await f.hostStore.readRecoveryCandidates(replacement);
+    expect(prior).toMatchObject({
+      executionId: enqueued.id,
+      stage: 'dispatching',
+      messageId: null,
+    });
+    const current = await f.hostStore.read(replacement.personId);
+    const nextJobId = current!.jobId!;
+    await expect(
+      f.hostStore.recoverPromptAcceptance(
+        replacement,
+        nextJobId,
+        prior!,
+        {
+          ...ack,
+          attemptId: randomUUID(),
+        },
+        signal,
+      ),
+    ).resolves.toBeNull();
+    expect(await f.state(enqueued.id)).toBe('dispatching');
+    const recovered = await f.hostStore.recoverPromptAcceptance(
+      replacement,
+      nextJobId,
+      prior!,
+      ack,
+      signal,
+    );
+    expect(recovered).toMatchObject({
+      stage: 'accepted',
+      messageId: ack.messageId,
+      cursor: ack.cursor,
+    });
+    await expect(
+      f.queue.readPromptAcceptance(
+        f.context,
+        f.a,
+        undefined,
+        enqueued.requestId,
+      ),
+    ).resolves.toEqual({
+      taskId: enqueued.id,
+      state: 'running',
+      nativeAccepted: true,
+    });
+    await f.hostStore.recordRecovery(replacement, recovered!, {
+      state: 'resume-native',
+      cursor: ack.cursor,
+    });
+    await expect(f.queue.recoverNext(replacement)).resolves.toMatchObject({
+      kind: 'reconcile',
+      task: {
+        id: enqueued.id,
+        attempt: { attemptId: ack.attemptId, messageId: ack.messageId },
+      },
+    });
+    expect(await f.queue.reserve(replacement)).toBeNull();
+  });
+
   it('rolls back adoption without an A3 recovery decision and adopts the same native message once proved', async () => {
     const f = await setup();
     const queue = createDEntryTaskQueue(isolated.db, f.hostStore);

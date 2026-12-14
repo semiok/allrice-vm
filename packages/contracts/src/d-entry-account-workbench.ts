@@ -196,7 +196,7 @@ export const accountRpcEndpointSchema = z.union([
 ]);
 
 export const accountPromptPendingSchema = z.strictObject({
-  taskId: UuidSchema,
+  taskId: UuidSchema.optional(),
   requestId: z.string().min(1).max(256),
 });
 
@@ -205,12 +205,12 @@ export const accountRpcSchema = z
     accountId: UuidSchema,
     endpoint: accountRpcEndpointSchema,
     teamThreadId: UuidSchema.optional(),
-    promptTaskId: UuidSchema.optional(),
+    promptReceipt: z.strictObject({ taskId: UuidSchema.optional() }).optional(),
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
   .refine(
-    ({ endpoint, promptTaskId }) =>
-      promptTaskId === undefined || endpoint === 'session/prompt',
+    ({ endpoint, promptReceipt }) =>
+      promptReceipt === undefined || endpoint === 'session/prompt',
   )
   .refine(
     ({ endpoint, teamThreadId }) =>

@@ -3,6 +3,7 @@ import type { TransactionSql } from 'postgres';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
+  dEntryTaskModelSelectionKey,
   DEntryDelegationOriginSchema,
   DEntryTaskActiveLimitSchema,
   DEntryTaskEditTextSchema,
@@ -59,6 +60,7 @@ import { stageDEntryTaskWake } from './wakeups.ts';
 const ownerSkipKey = 'ownerSkipRequest';
 const reservedInputKeys = [
   ownerSkipKey,
+  dEntryTaskModelSelectionKey,
   steerAttemptKey,
   steeredIntoKey,
   admittedSteersKey,
@@ -406,6 +408,11 @@ export function createIntakeMethods(
             = ${accountBrandMediaRoot(tx)}
         for share of s,e`;
       if (!available) return deny();
+      if (teamReturnHost) {
+        const { assertDEntryAccountHostWriter } =
+          await import('../d-entry-account-host.ts');
+        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
+      }
       if (!quotaLocked) {
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${binding.personId}) on conflict (person_id) do nothing`;
@@ -425,13 +432,6 @@ export function createIntakeMethods(
         if (conflict) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       }
 
-      // Member, Session and quota contention precede the Host fence.
-      // Do not wait on a Host writer already holding the usual lock order.
-      if (teamReturnHost) {
-        const { assertDEntryAccountHostWriter } =
-          await import('../d-entry-account-host.ts');
-        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
-      }
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
@@ -458,10 +458,10 @@ export function createIntakeMethods(
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and ${
             source === 'delegation'
-              ? tx`((input - 'nativeDispatchScopeId' - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
+              ? tx`((input - 'nativeDispatchScopeId' - ${dEntryTaskModelSelectionKey} - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
                 ((${tx.json(input.input)}::jsonb - 'teamReturnAuthorization') #- '{delegation,callId}')`
               : source === 'prompt'
-                ? tx`input - 'teamReturnDismissed' - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey} = ${tx.json(input.input)}::jsonb`
+                ? tx`input - 'teamReturnDismissed' - ${dEntryTaskModelSelectionKey} - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey} = ${tx.json(input.input)}::jsonb`
                 : tx`input=${tx.json(input.input)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
@@ -743,6 +743,9 @@ export function createIntakeMethods(
           await assertDEntryCutoverAdmission(tx, 'account');
         }
         signal.throwIfAborted();
+        const { assertDEntryAccountHostWriter } =
+          await import('../d-entry-account-host.ts');
+        await assertDEntryAccountHostWriter(tx, host, false, true);
         const [dismissed] = await tx`update allrice_d_entry_task_queue
           set input=jsonb_set(input,'{teamReturnDismissed}','true'::jsonb)
           where id=${runId} and person_id=${host.personId} and organization_id=${host.organizationId}
@@ -754,9 +757,6 @@ export function createIntakeMethods(
             kind: 'settled',
             taskId: runId,
           });
-        const { assertDEntryAccountHostWriter } =
-          await import('../d-entry-account-host.ts');
-        await assertDEntryAccountHostWriter(tx, host, false, true);
         signal.throwIfAborted();
       });
     },
@@ -766,17 +766,18 @@ export function createIntakeMethods(
     readPromptAcceptance(
       context: RequestContext,
       address: DEntryEmployeeSessionAddress,
-      id: string,
+      id: string | undefined,
       requestId?: string,
     ) {
       if (
+        (!id && !requestId) ||
         !context.sessionId ||
         context.actor.type !== 'user' ||
         address.organizationId !== context.organizationId ||
         address.personId !== context.actor.id
       )
         return deny();
-      const taskId = UuidSchema.parse(id);
+      const taskId = id === undefined ? undefined : UuidSchema.parse(id);
       return transaction(async (tx) => {
         await tx`set local lock_timeout = '500ms'`;
         await tx`set local statement_timeout = '1500ms'`;
@@ -789,12 +790,13 @@ export function createIntakeMethods(
         // Guest. A3 keeps the exact original message and cursor for that ticket.
         const [row] = await tx<
           {
+            id: string;
             workspace_id: string;
             state: DEntryTaskQueueState;
             native_accepted: boolean;
           }[]
         >`
-          select q.workspace_id,q.state,(
+          select q.id,q.workspace_id,q.state,(
             (q.native_attempt_id is not null and q.native_receipt_id is not null
               and q.native_message_id is not null and q.native_cursor is not null)
             or (q.native_operation='resume' and exists (
@@ -804,12 +806,13 @@ export function createIntakeMethods(
                 and f.execution_id=q.id and f.message_id is not null and f.cursor is not null
             ))
           ) is true as native_accepted from allrice_d_entry_task_queue q
-          where q.id=${taskId} and q.source='prompt' and q.vm_id=${address.vmId}
+          where q.source='prompt' and q.vm_id=${address.vmId}
+            ${taskId === undefined ? tx`` : tx`and q.id=${taskId}`}
             and q.native_session_id=${address.nativeSessionId}
             and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
             ${requestId === undefined ? tx`` : tx`and q.request_id=${requestId}`}`;
+        if (!row) return taskId === undefined ? null : deny();
         if (
-          !row ||
           !(
             await readContentPrincipal(
               { ...context, workspaceId: row.workspace_id },
@@ -820,6 +823,7 @@ export function createIntakeMethods(
         )
           return deny();
         return {
+          ...(taskId === undefined && { taskId: row.id }),
           state: row.state,
           nativeAccepted: row.native_accepted,
         };

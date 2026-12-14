@@ -1,3 +1,4 @@
+import { readAccountTaskModelSelection } from '../../native-web/account-model-selection.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -687,6 +688,14 @@ export function createProductionAccountModel(
       return [...extraLogins];
     }
     const steerLoginSessionIds = verifyAdmittedSteers(task);
+    const pinnedModel = readAccountTaskModelSelection(task);
+    if (
+      pinnedModel &&
+      (!pinnedModel.synced ||
+        (pinnedModel.attemptId !== task.attempt?.attemptId &&
+          task.attempt?.operation !== 'resume'))
+    )
+      return denied();
 
     async function assertSteerLoginSessionsActive(
       sql: BusinessTransaction,
@@ -1916,6 +1925,7 @@ export function createProductionAccountModel(
       identity,
       context,
       loginSessionId: task.loginSessionId ?? undefined,
+      offerModelRoute: pinnedModel?.route,
       vocationalSource: task.loginSessionId
         ? {
             instanceId: key.instanceId,

@@ -6,6 +6,8 @@ import {
   assertAccountPreparedModelRoute,
   type AccountPreparedModelRoute,
   readAccountModelForRoot,
+  readAccountTaskModelSelection,
+  recordAccountTaskModelSelection,
 } from '../account-model-selection.js';
 import { reconcileAdoptedBrandMediaImage } from '../account-brand-media-image-meter.js';
 import {
@@ -67,6 +69,7 @@ import {
   joinFailedAccountPrompt,
   withAccountPromptOfferWire,
   withAccountPromptScope,
+  type AuthorizeNativeSend,
 } from '../account-prompt-scope.js';
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import {
@@ -378,7 +381,7 @@ export function createAccountHostTaskRuntime(
     const assertRecoveryHostCurrent = (
       active: AbortSignal,
       tx: EmployeeInboxTransaction,
-    ) => assertExact(entry, active, true, undefined, { transaction: tx });
+    ) => assertExact(entry, active, true, job.jobId, { transaction: tx });
     const verify = (signal: AbortSignal) => assertCarrier(entry, owner, signal);
     const readCurrentInbox: Parameters<
       typeof readAccountDispatchReceipt
@@ -688,6 +691,7 @@ export function createAccountHostTaskRuntime(
         let offered = false;
         let rejected = false;
         let modelSyncSent = false;
+        let modelSyncConfirmed = false;
         let modelSyncJoined = true;
         let modelSyncRegistration:
           Parameters<typeof settleDEntryA2ModelSync>[3] | undefined;
@@ -771,11 +775,7 @@ export function createAccountHostTaskRuntime(
           const prompt = TYPERT_REMOTE.methods['session/prompt']
             .input({ strict: true })
             .create()
-            .parse(
-              source === 'delegation' || task.input.brandMediaAi
-                ? { request: task.input.request }
-                : task.input,
-            );
+            .parse({ request: task.input.request });
           const receipts = [
             ...new Set(
               prompt.request.content
@@ -844,6 +844,10 @@ export function createAccountHostTaskRuntime(
             entry.adapter,
             binding.nativeSessionId,
           );
+          const previousModel = readAccountTaskModelSelection(task);
+          const reuseSyncedModel = Boolean(
+            previousModel?.synced && previousModel.jobId === job.jobId,
+          );
           let modelSync:
             | {
                 operation: AccountModelSyncOperation;
@@ -871,7 +875,7 @@ export function createAccountHostTaskRuntime(
               throw unavailable();
             return { ...prepared, receivedAt };
           }
-          if (entry.modelSyncFence && needsPicker) {
+          if (entry.modelSyncFence && needsPicker && !reuseSyncedModel) {
             // Both preparations identify the adopted Agent. Neither can
             // synchronize the model or send a prompt before the inbox fence.
             modelSyncPreparation = prepareModelSync();
@@ -919,7 +923,8 @@ export function createAccountHostTaskRuntime(
                 modelSync = await modelSyncPreparation;
                 stage = 'prompt-scope';
               }
-              let preparedRoute: AccountPreparedModelRoute | null = null;
+              let preparedRoute: AccountPreparedModelRoute | null =
+                previousModel?.route ?? null;
               if (staged && 'authority' in staged) {
                 const { authority: proof, locator, preparation } = staged;
                 if (
@@ -939,12 +944,18 @@ export function createAccountHostTaskRuntime(
                 )
                   throw denied();
                 if (proof.route && preparation.modelRoute)
-                  preparedRoute = {
+                  const stagedRoute = {
                     ...proof.route,
                     selected: DEntryAccountModelChoiceSchema.parse(
                       preparation.modelRoute,
                     ),
                   };
+                if (
+                  preparedRoute &&
+                  !isDeepStrictEqual(preparedRoute, stagedRoute)
+                )
+                  throw denied();
+                preparedRoute = stagedRoute;
               }
               const checkDispatch = async (
                 active: AbortSignal,
@@ -967,6 +978,47 @@ export function createAccountHostTaskRuntime(
                     signal: active,
                   });
               };
+              const authorizeOffer =
+                (
+                  caller: AbortSignal,
+                  verify: (
+                    active: AbortSignal,
+                    tx: EmployeeInboxTransaction,
+                  ) => Promise<void>,
+                ): AuthorizeNativeSend =>
+                async (write) => {
+                  for (
+                    let pauseMs = 100;
+                    ;
+                    pauseMs = Math.min(400, pauseMs * 2)
+                  ) {
+                    caller.throwIfAborted();
+                    let handedOff = false;
+                    try {
+                      await withInboxAuthority(async (active, tx) => {
+                        await checkDispatch(active, tx);
+                        await verify(active, tx);
+                        const loginDeadline =
+                          await readDEntryLoginDispatchDeadline(
+                            tx,
+                            authority.context,
+                          );
+                        active.throwIfAborted();
+                        caller.throwIfAborted();
+                        if (performance.now() >= loginDeadline) throw denied();
+                        // No remote preparation or ACK runs in this transaction.
+                        // Holding current authority ends at the synchronous write.
+                        handedOff = true;
+                        write();
+                      }, 'exact-job');
+                      return;
+                    } catch (error) {
+                      if (handedOff || !retryAccountPromptPreparation(error))
+                        throw error;
+                      await delay(pauseMs, undefined, { signal: caller });
+                    }
+                  }
+                };
               const checkRoute = async (tx: EmployeeInboxTransaction) => {
                 if (!needsPicker) return null;
                 if (preparedRoute) {
@@ -1029,7 +1081,23 @@ export function createAccountHostTaskRuntime(
                     }
                   : prompt,
               } as const;
-              if (needsPicker && !modelSync) throw denied();
+              if (needsPicker && !modelSync && !reuseSyncedModel)
+                throw denied();
+              if (reuseSyncedModel) {
+                await withInboxAuthority(async (current, tx) => {
+                  await checkDispatch(current, tx);
+                  const route = await checkRoute(tx);
+                  if (!route) throw denied();
+                  await recordAccountTaskModelSelection(
+                    tx,
+                    task,
+                    job.jobId,
+                    route,
+                    true,
+                  );
+                  preparedRoute = route;
+                }, 'exact-job');
+              }
               if (modelSync) {
                 stage = 'model-route';
                 const { route, loginDeadline } = await withInboxAuthority(
@@ -1037,6 +1105,13 @@ export function createAccountHostTaskRuntime(
                     await checkDispatch(active, tx);
                     const route = await checkRoute(tx);
                     if (!route) throw denied();
+                    await recordAccountTaskModelSelection(
+                      tx,
+                      task,
+                      job.jobId,
+                      route,
+                      false,
+                    );
                     const loginDeadline = await readDEntryLoginDispatchDeadline(
                       tx,
                       authority.context,
@@ -1100,6 +1175,14 @@ export function createAccountHostTaskRuntime(
                         modelSyncSent = true;
                         beforeSend();
                       },
+                      authorizeOffer(preparing, async (_active, tx) => {
+                        await assertAccountPreparedModelRoute(
+                          binding,
+                          entry.adapter,
+                          tx,
+                          route,
+                        );
+                      }),
                     ),
                   async () => {
                     const exit = await job.cancelAndWait(
@@ -1144,10 +1227,24 @@ export function createAccountHostTaskRuntime(
                   entry.stop.abort(failure);
                   reportInboxFailure('sync-model-join', failure, preparing);
                 }
-                if (!result.ok) throw result.error;
-                // A joined model-sync registration may be retired before the
-                // newly admitted turn starts registering its own effects.
+                if (
+                  result.joined &&
+                  (result.outcome === 'written' ||
+                    result.outcome === 'unchanged')
+                ) {
+                  // This CAS records a completed local setup, tied to this job
+                  // and attempt. A later retry still has to authorize the pin.
+                  await recordAccountTaskModelSelection(
+                    getDatabase(),
+                    task,
+                    job.jobId,
+                    route,
+                    true,
+                  );
+                  modelSyncConfirmed = true;
+                }
                 if (!(await settleModelSync(preparing))) throw unavailable();
+                if (!result.ok && !modelSyncConfirmed) throw result.error;
               }
               stage = 'attachment-receipts';
               if (!(await confirmAttachments(preparing))) throw denied();
@@ -1174,22 +1271,6 @@ export function createAccountHostTaskRuntime(
                   assertAttached,
                 );
               }
-              stage = 'inbox-authority';
-              const deadline = await withInboxAuthority(async (active, tx) => {
-                await checkDispatch(active, tx);
-                await report?.assertBeforeOffer(tx, active);
-                if (preparedRoute)
-                  await assertAccountPreparedModelRoute(
-                    binding,
-                    entry.adapter,
-                    tx,
-                    preparedRoute,
-                  );
-                return readDEntryLoginDispatchDeadline(tx, authority.context);
-              }, 'exact-job');
-              // The committed A4 arm protects the slot across the RPC. The
-              // exact attached job owns the inbox occurrence. Model and tool
-              // egress still recheck current authority before any external effect.
               let joinedScope = false;
               const offer = (async () => {
                 stage = 'inbox-offer';
@@ -1200,15 +1281,39 @@ export function createAccountHostTaskRuntime(
                   AbortSignal.timeout(nativePromptPreparationMs),
                 ]);
                 await assertAttached(active);
-                if (performance.now() >= deadline) throw denied();
                 const offering = beginInboxOffer(active);
-                offered = true;
-                const wire: { error?: Error } = {};
+                let rejectedBeforeSend: { error: unknown } | undefined;
+                const authorize = authorizeOffer(
+                  offering,
+                  async (current, tx) => {
+                    await report?.assertBeforeOffer(tx, current);
+                    if (preparedRoute)
+                      await assertAccountPreparedModelRoute(
+                        binding,
+                        entry.adapter,
+                        tx,
+                        preparedRoute,
+                      );
+                  },
+                );
+                const wire = {
+                  error: undefined as Error | undefined,
+                  authorize: (send: () => void) =>
+                    authorize(() => {
+                      offered = true;
+                      send();
+                    }).catch((error: unknown) => {
+                      if (!offered) rejectedBeforeSend = { error };
+                      throw error;
+                    }),
+                };
                 try {
                   await withAccountPromptOfferWire(wire, () =>
                     scope.invoke(invocation, offering),
                   );
+                  if (!offered) throw unavailable();
                 } catch (error) {
+                  if (!offered) throw rejectedBeforeSend?.error ?? error;
                   rejected =
                     !!error &&
                     typeof error === 'object' &&
@@ -1347,7 +1452,7 @@ export function createAccountHostTaskRuntime(
           // ticket eligible for the next Host. A lost ACK took the branch above.
           const retryable =
             !offered &&
-            !modelSyncSent &&
+            (!modelSyncSent || modelSyncConfirmed) &&
             (timedOut ||
               retryAccountPromptPreparation(error, signal) ||
               (task.input.teamReturnToLead === true &&
@@ -1418,7 +1523,8 @@ export function createAccountHostTaskRuntime(
           acceptance: { receiptId: messageId, ...proof },
         };
       },
-      async resume(task, checkpointId, signal, markOffered, tx) {
+      authorizeResumeAtSend: true,
+      async resume(task, checkpointId, signal, markOffered, tx, authorizeSend) {
         const source = task.checkpoint?.source;
         if (
           !task.attempt ||
@@ -1456,6 +1562,7 @@ export function createAccountHostTaskRuntime(
                 ? (active) => assertRecoveryHostCurrent(active, tx)
                 : undefined,
               markOffered,
+              authorizeSend,
             ),
           );
         if (

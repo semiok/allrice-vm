@@ -1,12 +1,15 @@
 import { z } from 'zod';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
+  dEntryTaskModelSelectionKey,
   ACCOUNT_SOL_HIGH,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import {
   lockDEntryAccountModelSelection,
   DataAccessError,
+  DEntryAccountModelChoiceSchema,
+  type DEntryTaskClaim,
   readDEntryAccountModelPool,
   readDEntryAccountModelSelection,
   withDatabaseShortRead,
@@ -103,6 +106,46 @@ export async function readAccountModelForRoot(
 export type AccountPreparedModelRoute = NonNullable<
   Awaited<ReturnType<typeof readAccountModelForRoot>>
 >;
+
+const taskModelSelection = z.strictObject({
+  attemptId: z.uuid(),
+  jobId: z.string().min(1).max(256),
+  route: z.strictObject({
+    connectionId: z.string().min(1).max(256),
+    pickerRevision: z.int().nonnegative().nullable(),
+    selected: DEntryAccountModelChoiceSchema,
+  }),
+  synced: z.boolean(),
+});
+
+export function readAccountTaskModelSelection(task: DEntryTaskClaim) {
+  const saved = task.input[dEntryTaskModelSelectionKey];
+  return saved === undefined ? null : taskModelSelection.parse(saved);
+}
+
+export async function recordAccountTaskModelSelection(
+  sql: NonNullable<ModelQuery>,
+  task: DEntryTaskClaim,
+  jobId: string,
+  route: AccountPreparedModelRoute,
+  synced: boolean,
+) {
+  const fact = taskModelSelection.parse({
+    attemptId: task.attempt?.attemptId,
+    jobId,
+    route,
+    synced,
+  });
+  const [row] = await sql`update allrice_d_entry_task_queue
+    set input=jsonb_set(input, array[${dEntryTaskModelSelectionKey}]::text[], ${sql.json(fact)}::jsonb)
+    where id=${task.id} and person_id=${task.personId} and organization_id=${task.organizationId}
+      and vm_id=${task.vmId} and native_session_id=${task.nativeSessionId}
+      and state='dispatching' and native_operation='dispatch' and native_message_id is null
+      and claim_id=${task.claimId} and native_attempt_id=${fact.attemptId}
+      and native_generation=${task.attempt!.generation} and no_acceptance_retryable is null
+    returning id`;
+  if (!row) throw new DataAccessError('authorization_denied');
+}
 
 /** Recheck only the pinned choice. A preparation cannot authorize resolving
  * a different route after the picker, provider, or employee policy changes. */

@@ -13,7 +13,6 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
-  assertDEntryCutoverAdmission,
   claimDEntryDelegatedEmployeeSessionRoot,
   claimDEntryEmployeeSessionRoot,
   DataAccessError,
@@ -102,10 +101,7 @@ export function createEmployeeSessionAuthority(
       async (tx, current, active) => {
         if (offer === 'exact-job') {
           if (!accountHost || !inboxGuest) return deny();
-          if (requireCutover)
-            await assertDEntryCutoverAdmission(tx, 'account', active);
-          // Snapshot the exact job while the VM row is pinned. The A4 arm
-          // retains ownership of the native offer after this short commit.
+          await assertDEntryAccountHostWriter(tx, accountHost, requireCutover);
           const row = await inboxGuest.readHost(host.personId, tx);
           if (
             !row ||

@@ -2587,67 +2587,97 @@ export function createAccountWorkbenchBrowser(
               ? AbortSignal.any([signal, init.signal])
               : signal;
             const submittedEnvelope = init.body;
-            const requestRpc = (envelope: string, promptTaskId?: string) =>
+            const requestRpc = (
+              envelope: string,
+              caller: AbortSignal,
+              promptReceipt?: { taskId?: string },
+            ) =>
               request(
                 'rpc',
                 {
                   endpoint: 'session/prompt',
                   envelope,
-                  ...(promptTaskId && { promptTaskId }),
+                  ...(promptReceipt && { promptReceipt }),
                 },
-                active,
+                caller,
               );
             async function requestPromptReceipt() {
-              let reply = await runMutatingWrite(() =>
-                requestRpc(submittedEnvelope),
-              );
-              if (reply.status !== 202) return reply;
-              const pending = accountPromptPendingSchema.parse(
-                await reply.json(),
-              );
-              if (pending.requestId !== prompt.requestId)
-                throw Error('Prompt receipt mismatch');
+              if (!prompt.requestId) return new Response(null, { status: 403 });
+              const originalRequestId = prompt.requestId;
+              let taskId: string | undefined;
+              function readPending(reply: Response) {
+                return reply.json().then((value: unknown) => {
+                  const pending = accountPromptPendingSchema.parse(value);
+                  if (
+                    pending.requestId !== originalRequestId ||
+                    (taskId !== undefined && pending.taskId !== taskId)
+                  )
+                    throw Error('Prompt receipt mismatch');
+                  taskId ??= pending.taskId;
+                });
+              }
+              const transient = (reply: Response) =>
+                [502, 503, 504, 524].includes(reply.status);
+              try {
+                const reply = await runMutatingWrite(() =>
+                  requestRpc(submittedEnvelope, active),
+                );
+                if (reply.status === 202) await readPending(reply);
+                else if (!transient(reply)) return reply;
+                else void reply.body?.cancel().catch(() => {});
+              } catch {
+                active.throwIfAborted();
+                // The write may have committed even if its HTTP response was lost.
+              }
               const receiptEnvelope = JSON.stringify({
                 ...envelope,
                 payload: { args: { request: prompt } },
               });
+              const discovery = AbortSignal.timeout(18_000);
               for (;;) {
+                const checking = taskId
+                  ? active
+                  : AbortSignal.any([active, discovery]);
                 let timer: ReturnType<typeof setTimeout> | undefined;
                 try {
                   await waitForAcknowledgement(
                     new Promise<void>((resolve) => {
                       timer = setTimeout(resolve, 1_000);
                     }),
-                    active,
+                    checking,
                   );
+                  if (submittedAccount !== accountId)
+                    throw new DOMException(
+                      'Superseded account carrier',
+                      'AbortError',
+                    );
+                  const reply = await requestRpc(receiptEnvelope, checking, {
+                    taskId,
+                  });
+                  if (reply.status === 202) await readPending(reply);
+                  else if (!transient(reply)) return reply;
+                  else void reply.body?.cancel().catch(() => {});
+                } catch (error) {
+                  active.throwIfAborted();
+                  if (!taskId && discovery.aborted) {
+                    return Response.json({
+                      type: 'server-response',
+                      rpcId: envelope.rpcId,
+                      result: {
+                        ok: false,
+                        error: {
+                          code: 'gateway/unavailable',
+                          message:
+                            '暂时无法确认本次提交，请稍后在原会话的任务队列核对运行状态。',
+                          details: { requestId: originalRequestId },
+                        },
+                      },
+                    });
+                  }
+                  if (!(error instanceof TypeError)) throw error;
                 } finally {
                   clearTimeout(timer);
                 }
-                if (submittedAccount !== accountId)
-                  throw new DOMException(
-                    'Superseded account carrier',
-                    'AbortError',
-                  );
-                try {
-                  reply = await requestRpc(receiptEnvelope, pending.taskId);
-                } catch (error) {
-                  active.throwIfAborted();
-                  if (error instanceof TypeError) continue;
-                  throw error;
-                }
-                if ([502, 503, 504].includes(reply.status)) {
-                  void reply.body?.cancel().catch(() => {});
-                  continue;
-                }
-                if (reply.status !== 202) return reply;
-                const next = accountPromptPendingSchema.parse(
-                  await reply.json(),
-                );
-                if (
-                  next.taskId !== pending.taskId ||
-                  next.requestId !== pending.requestId
-                )
-                  throw Error('Prompt receipt mismatch');
               }
             }
             return trackRpc(requestPromptReceipt());

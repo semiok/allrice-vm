@@ -831,13 +831,13 @@ export function createAccountTaskRuntime(input: {
       context: RequestContext,
       envelope: string,
       signal: AbortSignal,
-      promptTaskId?: string,
+      options?: { lookup?: { taskId?: string }; deadline?: number },
     ) {
       using activeLink = createLinkedAbortSignal([signal, lifetime]);
       const active = activeLink.signal;
       const message = clientRequestSchema.parse(JSON.parse(envelope));
       if (message.method !== 'session/prompt') throw denied();
-      const args = promptTaskId
+      const args = options?.lookup
         ? z
             .object({ args: z.strictObject({ request: prompt.strict() }) })
             .parse(message.payload).args
@@ -850,8 +850,8 @@ export function createAccountTaskRuntime(input: {
       const request = z.object({ request: prompt }).parse(args).request;
       const target = address(request.sessionId);
       const { requestId } = request;
-      let taskId = promptTaskId;
-      if (!taskId) {
+      let taskId = options?.lookup?.taskId;
+      if (!options?.lookup) {
         const binding = await input.authorizePrompt(
           context,
           request.sessionId,
@@ -874,16 +874,19 @@ export function createAccountTaskRuntime(input: {
       }
       // A detached HTTP wait leaves the durable ticket for the owner. An
       // early commit is covered by the first read, later commits by the feed.
+      const pending = () =>
+        Response.json({ taskId, requestId }, { status: 202 });
+      const availableMs = (options?.deadline ?? Infinity) - performance.now();
+      if (availableMs <= 0) return pending();
       using receiptWait = createLinkedAbortSignal([active], {
-        timeoutMs: promptReceiptWaitMs,
+        timeoutMs: Math.max(
+          1,
+          Math.min(promptReceiptWaitMs, Math.floor(availableMs)),
+        ),
       });
       const checking = receiptWait.signal;
       const wake = createTaskWake();
-      const waiters = receipts.get(taskId) ?? new Set<Wake>();
-      const firstWaiter = receipts.size === 0;
-      receipts.set(taskId, waiters);
-      if (firstWaiter) receiptWake.pulse();
-      waiters.add(wake);
+      let waiters: Set<Wake> | undefined;
       try {
         for (;;) {
           checking.throwIfAborted();
@@ -893,6 +896,9 @@ export function createAccountTaskRuntime(input: {
             checking,
           );
           checking.throwIfAborted();
+          if (!receipt) return pending();
+          taskId ??= receipt.taskId;
+          if (!taskId) throw denied();
           const result = promptAcceptanceRpcResult(receipt, {
             taskId,
             requestId,
@@ -903,17 +909,29 @@ export function createAccountTaskRuntime(input: {
               rpcId: message.rpcId,
               result,
             });
+          if (!waiters) {
+            const firstWaiter = receipts.size === 0;
+            waiters = receipts.get(taskId) ?? new Set<Wake>();
+            receipts.set(taskId, waiters);
+            waiters.add(wake);
+            if (firstWaiter) receiptWake.pulse();
+            // Re-read after subscribing to cover an acceptance committed
+            // between discovery of the task and registration of this waiter.
+            continue;
+          }
           await wake.wait(revision, undefined, checking);
         }
       } catch (error) {
         active.throwIfAborted();
         if (error !== checking.reason && !retryableAccountObservation(error))
           throw error;
-        return Response.json({ taskId, requestId }, { status: 202 });
+        return pending();
       } finally {
-        waiters.delete(wake);
-        if (waiters.size === 0) receipts.delete(taskId);
-        if (receipts.size === 0) receiptWake.pulse();
+        if (waiters && taskId) {
+          waiters.delete(wake);
+          if (waiters.size === 0) receipts.delete(taskId);
+          if (receipts.size === 0) receiptWake.pulse();
+        }
       }
     },
   };

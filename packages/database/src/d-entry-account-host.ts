@@ -37,6 +37,7 @@ import {
 } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import type { DEntryTaskExecutionTransition } from './d-entry-task-queue.ts';
+import { lockQuota } from './d-entry-task-queue/sql.ts';
 
 type HostPhase = 'starting' | 'running' | 'stopping' | 'stopped';
 type StopReason = 'idle' | 'crash';
@@ -1521,6 +1522,66 @@ export function createDEntryAccountHostStore(
           from allrice_d_entry_account_execution_fences
           where ${predecessorRecovery(tx, key)}`;
         return rows.map(execution);
+      });
+    },
+
+    /** Attach a positive original inbox receipt after registerJob and before
+     * recovery selects a continuation. Reserving this generation required
+     * the prior Host's recorded, exact stop. An absent receipt proves nothing. */
+    async recoverPromptAcceptance(
+      key: DEntryAccountHostKey,
+      jobId: string,
+      prior: DEntryAccountExecutionFence,
+      proof: { attemptId: string; messageId: string; cursor: number },
+      signal: AbortSignal,
+    ) {
+      if (
+        prior.vmId !== key.vmId ||
+        prior.generation === key.generation ||
+        (prior.stage !== 'dispatching' && prior.stage !== 'effect-unknown') ||
+        prior.messageId !== null ||
+        prior.cursor !== null ||
+        !proof.messageId ||
+        proof.messageId.length > 256 ||
+        !Number.isSafeInteger(proof.cursor) ||
+        proof.cursor < 0
+      )
+        return denied();
+      signal.throwIfAborted();
+      return sql.begin(async (tx) => {
+        await tx`set local lock_timeout = '500ms'`;
+        await tx`set local statement_timeout = '1500ms'`;
+        if (options.requireCutover)
+          await assertDEntryCutoverAdmission(tx, 'account', signal);
+        await lockCurrentVm(tx, key);
+        const current = await exact(tx, key, ['starting', 'running']);
+        if (
+          current.jobId !== jobId ||
+          (await lockQuota(tx, key.personId)) === null
+        )
+          return denied();
+        const [ticket] = await tx`update allrice_d_entry_task_queue
+          set state='running',native_message_id=${proof.messageId},native_receipt_id=${proof.messageId},
+            native_cursor=${proof.cursor},updated_at=clock_timestamp()
+          where id=${prior.executionId} and person_id=${key.personId} and organization_id=${key.organizationId}
+            and vm_id=${key.vmId} and native_session_id=${prior.nativeSessionId} and source='prompt'
+            and state in ('dispatching','uncertain') and claim_generation=${prior.generation}
+            and native_generation=${prior.generation} and native_operation='dispatch'
+            and native_attempt_id=${proof.attemptId} and native_message_id is null and native_cursor is null
+            and no_acceptance_retryable is null returning id`;
+        if (!ticket) return null;
+        const [fence] = await tx<
+          ExecutionRow[]
+        >`update allrice_d_entry_account_execution_fences
+          set stage='accepted', message_id=${proof.messageId}, cursor=${proof.cursor}
+          where person_id=${key.personId} and organization_id=${key.organizationId} and vm_id=${key.vmId}
+            and execution_id=${prior.executionId} and native_session_id=${prior.nativeSessionId}
+            and generation=${prior.generation} and stage=${prior.stage}
+            and message_id is null and cursor is null and superseded_by is null
+            and recovery_generation is distinct from ${key.generation} returning *`;
+        if (!fence) return denied();
+        signal.throwIfAborted();
+        return execution(fence);
       });
     },
 

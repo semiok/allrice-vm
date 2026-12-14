@@ -202,13 +202,12 @@ export async function readDEntryAccountModelSelection(
     model: row.model,
     reasoningEffort: row.effort,
   });
-  return selected.success
-    ? {
-        selected: selected.data,
-        connectionId: row.connection_id,
-        revision: row.revision,
-      }
-    : null;
+  if (!selected.success) throw deny();
+  return {
+    selected: selected.data,
+    connectionId: row.connection_id,
+    revision: row.revision,
+  };
 }
 
 /** A missing picker row also needs to be ordered against its first save. */
