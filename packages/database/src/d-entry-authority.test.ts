@@ -50,6 +50,10 @@ vi.mock('pg', async () => {
 vi.mock('./core/client.ts', () => ({
   getDatabase: () => state.read,
   registerDatabaseCloseHook: vi.fn(),
+  withQueuedDatabaseRead: (
+    _signal: AbortSignal,
+    read: () => Promise<unknown>,
+  ) => read(),
 }));
 vi.mock('./d-entry.ts', () => ({
   requireDEntryNativeIdentity: state.identity,
@@ -111,6 +115,97 @@ const feed = () => {
 };
 
 describe('authority subscription lifecycle (driver double; not PG commit proof)', () => {
+  it('abandons a bounded skill subscription before a delayed LISTEN becomes ready', async () => {
+    const source = feed();
+    const client = state.clients[0]!;
+    const listening = deferred();
+    client.query.mockImplementationOnce(() => listening.promise);
+    const lifetime = new AbortController();
+    const setup = new AbortController();
+    const abandoned = { changed: vi.fn(), lost: vi.fn() };
+    try {
+      const adding = source.subscribe(abandoned, lifetime.signal, setup.signal);
+      const rejected = expect(adding).rejects.toThrow('skill setup deadline');
+      await vi.waitFor(() => expect(client.query).toHaveBeenCalledOnce());
+      setup.abort(Error('skill setup deadline'));
+      await rejected;
+      expect(client.end).not.toHaveBeenCalled();
+
+      const live = { changed: vi.fn(), lost: vi.fn() };
+      const accepted = source.subscribe(live, lifetime.signal);
+      listening.resolve();
+      const close = await accepted;
+      client.emit('notification', {
+        channel: 'allrice_person_vm_admission',
+        payload: identity.personId,
+      });
+      expect(abandoned.changed).not.toHaveBeenCalled();
+      expect(abandoned.lost).not.toHaveBeenCalled();
+      expect(live.changed).toHaveBeenCalledOnce();
+      close();
+    } finally {
+      listening.resolve();
+      await source.close();
+    }
+    expect(client.end).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])(
+    'uses semantic VM hints for skills when the trigger is enabled (%s)',
+    async (scopedVm) => {
+      vi.stubEnv('DATABASE_URL', 'postgres://test.invalid/not-connected');
+      state.read.mockResolvedValue([
+        { schema: 'isolated', scoped_vm: scopedVm },
+      ]);
+      const signal = new AbortController().signal;
+      const raw = vi.fn();
+      const skill = vi.fn();
+      const lost = vi.fn();
+      try {
+        await subscribeDEntryScopedChanges(
+          identity,
+          context.sessionId!,
+          signal,
+          raw,
+          lost,
+          identity.threadId,
+          true,
+        );
+        await subscribeDEntrySkillChanges(
+          identity,
+          context.sessionId!,
+          signal,
+          skill,
+          lost,
+        );
+        const socket = state.clients[0]!;
+        socket.emit('notification', {
+          channel: 'allrice_person_vm_admission',
+          payload: identity.personId,
+        });
+        expect(raw).toHaveBeenCalledOnce();
+        expect(skill).toHaveBeenCalledTimes(scopedVm ? 0 : 1);
+        socket.emit('notification', {
+          channel: dEntryAuthorityChannel,
+          payload: JSON.stringify({
+            schema: 'isolated',
+            table: 'person_virtual_machines',
+            organizationId: identity.organizationId,
+            workspaceId: null,
+            personId: identity.personId,
+            id: null,
+          }),
+        });
+        expect(skill).toHaveBeenCalledTimes(scopedVm ? 1 : 2);
+        socket.emit('end');
+        expect(lost).toHaveBeenCalledTimes(2);
+      } finally {
+        await closeDEntryAuthorityFeeds();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it('delivers session title hints without notifying authority subscriptions', async () => {
     const changed = vi.fn();
     const sessionTitleChanged = vi.fn();

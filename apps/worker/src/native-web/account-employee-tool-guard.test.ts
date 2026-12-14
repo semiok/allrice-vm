@@ -1243,6 +1243,7 @@ async function managedFixture(
   const agent = {
     id: nativeSessionId,
     options: {},
+    cancel: vi.fn(),
     session: delegated
       ? ctx.sessions.create(SessionId(nativeSessionId), {})
       : { id: nativeSessionId, header: {}, append },
@@ -1500,7 +1501,8 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
   const h = await managedFixture('read-only', undefined, undefined, true);
   try {
     const { session } = h.agent;
-    session.append('turn/start', { turn: 1 });
+    let turn = 1;
+    session.append('turn/start', { turn });
     const messages: GenerateOptions['messages'] = [];
     let step = 0;
     const load = async (context = messages) => {
@@ -1532,7 +1534,7 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
               },
             ],
           }),
-          turn: 1,
+          turn,
           step: ++step,
           stream: [],
         },
@@ -1552,7 +1554,7 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       });
       session.append(
         'tool/result',
-        { turn: 1, step, message },
+        { turn, step, message },
         { surfaceOp: 'append' },
       );
       messages.push(message, ...(result.additionalContexts ?? []));
@@ -1560,9 +1562,9 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
     };
     const first = (await load()).result;
     expect(first, JSON.stringify(first)).toMatchObject({ isError: false });
-    for (let count = 2; count <= 9; count++) {
+    for (let count = 2; count <= 3; count++) {
       h.invalidateSkillCatalog();
-      const { result, outbound } = await load();
+      const { result } = await load();
       expect(result).toMatchObject({
         isError: true,
         error: { info: { code: 'SKILL_ALREADY_LOADED' } },
@@ -1573,37 +1575,44 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
           text: '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。',
         },
       ]);
-      if ([4, 6, 9].includes(count)) {
-        const reminder = outbound.messages.find(
-          (message) =>
-            message.role === 'user' &&
-            'source' in message &&
-            message.source?.kind === 'repeat-tool-reminder' &&
-            message.source.form === 'notice' &&
-            message.source.summary === `skill × ${count - 1}`,
-        );
-        expect(reminder?.content[0]?.type).toBe('text');
-        if (count > 4)
-          expect(reminder?.content[0]).toMatchObject({
-            text: expect.stringContaining(
-              JSON.stringify({ name: h.skill.name }),
-            ),
-          });
-      }
     }
-    // A removed result must not count even when the original journal survives.
+    const fourth = await load();
+    expect(fourth.outbound.messages).toContainEqual(
+      expect.objectContaining({
+        source: expect.objectContaining({
+          kind: 'repeat-tool-reminder',
+          summary: 'skill × 3',
+        }),
+      }),
+    );
+    expect(fourth.result).toMatchObject({
+      error: { info: { code: 'SKILL_LOAD_LIMIT' } },
+    });
+    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
+      { keepInbox: true },
+    );
+    const restart = () => {
+      session.append('turn/end', { turn, reason: { kind: 'completed' } });
+      session.append('turn/start', { turn: ++turn });
+    };
+    restart();
+    // When the result is absent from the active context the skill can reload.
     expect((await load([])).result).toMatchObject({ isError: false });
     h.changeSkillVersion();
     expect((await load()).result).toMatchObject({ isError: false });
     session.append('compaction/end', {
       compactionId: CompactionId(randomUUID()),
-      turn: 1,
+      turn,
     });
     expect((await load()).result).toMatchObject({
       isError: true,
       error: { info: { code: 'SKILL_ALREADY_LOADED' } },
     });
-    expect((await load([])).result).toMatchObject({ isError: false });
+    expect((await load([])).result).toMatchObject({
+      error: { info: { code: 'SKILL_LOAD_LIMIT' } },
+    });
+    restart();
     session.append(
       'user/message',
       createUserMessage({
@@ -2383,13 +2392,14 @@ it('joins retained account Hosts whose installed scienceProxy capability differs
 });
 
 it('offers and executes the pinned native skill loader only for the scoped employee', async () => {
-  const h = await managedFixture();
+  const h = await managedFixture('read-only', undefined, undefined, true);
   try {
     const prompt = await h.ctx.systemPrompt.assemble({
       scope: h.agent,
       agent: h.agent,
     });
     expect(prompt.tools.map(({ name }) => name)).toContain('skill');
+    h.agent.session.append('turn/start', { turn: 1 });
     const loaded = await h.call('skill', { name: h.skill.name });
     expect(loaded.isError ? loaded.error : undefined).toBeUndefined();
     expect(loaded).toMatchObject({
@@ -2407,6 +2417,69 @@ it('offers and executes the pinned native skill loader only for the scoped emplo
       error: { message: expect.stringContaining('no longer available') },
     });
   } finally {
+    await h.close();
+  }
+});
+
+it('fences ten overlapping calls through the installed native Skill runtime', async () => {
+  const h = await managedFixture('read-only', undefined, undefined, true);
+  let unblock!: () => void;
+  const held = new Promise<void>((resolve) => {
+    unblock = resolve;
+  });
+  const entered = vi.fn();
+  const detach = h.ctx.on(
+    'tools/execute',
+    (exec, next) => {
+      if (exec.name === 'skill') entered();
+      return next();
+    },
+    { prepend: true },
+  );
+  try {
+    const original = h.readCurrent.getMockImplementation()!;
+    h.readCurrent.mockImplementationOnce(async (...args) => {
+      await held;
+      return original(...args);
+    });
+    h.agent.session.append('turn/start', { turn: 1 });
+    const pending = Promise.all(
+      Array.from({ length: 10 }, () =>
+        h.ctx.tools.execute({
+          agent: h.agent,
+          name: 'skill',
+          callId: ToolCallId(randomUUID()),
+          arguments: { name: h.skill.name },
+          signal: new AbortController().signal,
+        }),
+      ),
+    );
+    await vi.waitFor(() => {
+      expect(entered).toHaveBeenCalledTimes(10);
+      expect(h.readCurrent).toHaveBeenCalledOnce();
+    });
+    unblock();
+    const results = await pending;
+    expect(results.slice(0, 3)).toMatchObject(
+      Array.from({ length: 3 }, () => ({
+        isError: false,
+        value: { name: h.skill.name, content: h.skill.content },
+      })),
+    );
+    expect(results.slice(3)).toMatchObject(
+      Array.from({ length: 7 }, () => ({
+        isError: true,
+        error: { info: { code: 'SKILL_LOAD_LIMIT' } },
+      })),
+    );
+    expect(h.readCurrent).toHaveBeenCalledTimes(6);
+    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
+      { keepInbox: true },
+    );
+  } finally {
+    unblock();
+    detach();
     await h.close();
   }
 });

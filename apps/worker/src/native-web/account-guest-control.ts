@@ -172,6 +172,7 @@ export const inject = [
   'agentTeams',
   'storageDomain',
   'agents',
+  'allricePrincipal',
   'attachments',
   'commands',
   'connection',

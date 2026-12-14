@@ -1,8 +1,7 @@
 import { addAbortListener } from 'node:events';
 import { dEntryStartupTiming } from './startup-timing.js';
 import { sameDEntryIdentity } from '@allrice/contracts';
-import { createLinkedAbortSignal, PersonVmError } from '@allrice/person-vm';
-import { DataAccessError } from '@allrice/database';
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PromptContentPart } from '@deepseek-ai/dsh-api-session-controller/types';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
@@ -33,8 +32,10 @@ import {
   type PrincipalSkillRead,
   type PrincipalSkillResult,
 } from '@allrice/d-entry-principal/types';
-import { SkillAuthorityError } from '../native-web/skill-dispatch-fence.js';
-import { accountAuthorityTemporarilyUnavailable } from '../person-vm/model-authorization/authority-read.js';
+import {
+  observePrincipalSkills,
+  type PrincipalSkillSource,
+} from './principal-skills.js';
 
 type StreamFrame =
   | DEntryScopedStreamFrame
@@ -183,17 +184,6 @@ function boundedSkillResult(
     content: part,
     ...(end < content.length && { next: end }),
   };
-}
-
-function skillReadFailure(error: unknown) {
-  if (error instanceof SkillAuthorityError) return error.reason;
-  if (accountAuthorityTemporarilyUnavailable(error)) return 'lock_busy';
-  if (
-    error instanceof DataAccessError ||
-    (error instanceof PersonVmError && error.code === 'AUTHORIZATION_DENIED')
-  )
-    return 'scope_lost';
-  return 'read_failed';
 }
 
 export type PrincipalInvocationObservation = Readonly<{
@@ -529,20 +519,7 @@ export function createDEntryPrincipalControl(
         call: PrincipalInvocationCall,
         signal: AbortSignal,
       ) => Promise<PrincipalInvocationObservation | undefined>,
-      skillSource?: {
-        read(
-          read: PrincipalSkillRead,
-          signal: AbortSignal,
-        ): Promise<PrincipalSkillResult>;
-        watch(
-          signal: AbortSignal,
-          changed: () => void,
-          lost: (error: unknown) => void,
-        ): Promise<{
-          close(): void;
-          throughCommit(signal: AbortSignal): Promise<void>;
-        }>;
-      },
+      skillSource?: PrincipalSkillSource,
     ): DEntryPrincipalActivity {
       if (stopped) throw Error('PRINCIPAL_CONTROL_CLOSED');
       caller.throwIfAborted();
@@ -676,17 +653,6 @@ export function createDEntryPrincipalControl(
               opening.invoke(root.remote, { issue }, signal),
             );
             const { handle } = wire;
-            let skillWatch:
-              ReturnType<NonNullable<typeof skillSource>['watch']> | undefined;
-            let catalog: string | undefined;
-            let skillGeneration = 0;
-            let feedLost = false;
-            const pageCatalog = (result?: PrincipalSkillResult) =>
-              JSON.stringify(
-                result?.kind === 'catalog'
-                  ? result.entries.filter(({ userInvocable }) => userInvocable)
-                  : [],
-              );
             const trackSkill = (task: Promise<void>) => {
               operations.add(task);
               void task.then(
@@ -697,47 +663,28 @@ export function createDEntryPrincipalControl(
                 },
               );
             };
-            const skillChanged = () => {
-              if (business.aborted) return;
-              const generation = ++skillGeneration;
-              try {
-                handle.send({ type: 'skills-changed' });
-              } catch (error) {
-                revoked.abort(error);
-                return;
-              }
-              if (!skillSource || catalog === undefined || !skillListeners.size)
-                return;
-              trackSkill(
-                (async () => {
-                  let next;
+            const skills =
+              skillSource &&
+              observePrincipalSkills(
+                skillSource,
+                business,
+                (command) => {
                   try {
-                    next = feedLost
-                      ? undefined
-                      : await skillSource.read({ kind: 'list' }, business);
-                  } catch {
-                    // A failed recheck cannot leave a previously granted catalog visible.
+                    handle.send(command);
+                  } catch (error) {
+                    revoked.abort(error);
                   }
-                  if (business.aborted || generation !== skillGeneration)
-                    return;
-                  const digest = pageCatalog(next);
-                  if (catalog === digest) return;
-                  catalog = digest;
-                  for (const listener of skillListeners) listener();
-                })(),
+                },
+                () => {
+                  try {
+                    for (const listener of skillListeners) listener();
+                  } catch (error) {
+                    revoked.abort(error);
+                  }
+                },
+                trackSkill,
               );
-            };
-            const watchSkills = (source: NonNullable<typeof skillSource>) =>
-              (skillWatch ??= source
-                .watch(business, skillChanged, () => {
-                  feedLost = true;
-                  skillChanged();
-                })
-                .then((observation) => {
-                  if (business.aborted) observation.close();
-                  else detachSkills = observation.close;
-                  return observation;
-                }));
+            detachSkills = skills?.close;
             relay = new Relay(
               handle,
               issue.scopeId,
@@ -760,64 +707,12 @@ export function createDEntryPrincipalControl(
                   const { id, read } = frame;
                   skillReads.set(id, stop);
                   const task = Promise.resolve()
-                    .then(async () => {
-                      let result: PrincipalSkillResult = {
-                        kind: 'unavailable',
-                      };
-                      try {
-                        if (skillSource) {
-                          const watch = await watchSkills(skillSource);
-                          if (read.kind === 'list' && read.page)
-                            catalog ??= '[]';
-                          const attempts =
-                            read.kind === 'list' && read.page ? 2 : 1;
-                          for (let attempt = 0; attempt < attempts; attempt++) {
-                            if (feedLost)
-                              throw new SkillAuthorityError('feed_lost');
-                            const generation = skillGeneration;
-                            const readResult = await skillSource.read(
-                              read,
-                              active,
-                            );
-                            // This listener cut joins commits during the SQL
-                            // reads, before a catalog or body can escape.
-                            try {
-                              await watch.throughCommit(active);
-                            } catch {
-                              active.throwIfAborted();
-                              throw new SkillAuthorityError('feed_lost');
-                            }
-                            if (feedLost)
-                              throw new SkillAuthorityError('feed_lost');
-                            if (generation !== skillGeneration) {
-                              if (attempt + 1 < attempts) continue;
-                              throw new SkillAuthorityError('catalog_changed');
-                            }
-                            result = readResult;
-                            break;
-                          }
-                        }
-                      } catch (error) {
-                        if (!active.aborted)
-                          console.warn('[d-entry skill read] unavailable', {
-                            reason: feedLost
-                              ? 'feed_lost'
-                              : skillReadFailure(error),
-                            kind: read.kind,
-                          });
-                      }
-                      if (!active.aborted) {
-                        if (
-                          read.kind === 'list' &&
-                          read.page &&
-                          result.kind === 'catalog'
-                        )
-                          catalog = pageCatalog(result);
+                    .then(() => {
+                      const deliver = (result: PrincipalSkillResult) => {
+                        if (active.aborted) return;
                         let part = boundedSkillResult(read, result);
                         handle.send({ type: 'skill-result', id, result: part });
-                        // A body without an offset is a single authorized
-                        // read. Queue all bounded frames at the same commit
-                        // cut, before returning control to the event loop.
+                        // Queue all bounded frames at the same authority cut.
                         if (read.kind === 'body' && read.offset === undefined) {
                           while (
                             part.kind === 'body' &&
@@ -834,7 +729,10 @@ export function createDEntryPrincipalControl(
                             });
                           }
                         }
-                      }
+                      };
+                      return skills
+                        ? skills.deliver(read, active, deliver)
+                        : deliver({ kind: 'unavailable' });
                     })
                     .finally(() => {
                       readLink.dispose();
@@ -1184,6 +1082,7 @@ export function createDEntryPrincipalControl(
             return {
               opened: first,
               revoked: business,
+              ...(skills && { pinSkillPublication: skills.pinPublication }),
               async invoke(call, active) {
                 const value = await invoke(call, active);
                 if ('kind' in value) throw unknown();

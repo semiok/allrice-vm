@@ -1,4 +1,3 @@
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
@@ -7,6 +6,7 @@ import type {
   ToolExecutionResult,
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
+import { deferredPromptFact } from '../prompt-observation.js';
 import { installSkillLoadGuard } from './skill-load.js';
 
 const missing: ToolExecutionResult = {
@@ -17,6 +17,68 @@ const missing: ToolExecutionResult = {
   },
   content: [{ type: 'text', text: 'Unknown skill' }],
 };
+
+it('serializes ten calls by normalized name and counts rejected authority reads', async () => {
+  const ctx = new Context();
+  const guard = installSkillLoadGuard(ctx, () => '');
+  const agent = { session: {}, cancel: vi.fn() } as unknown as Agent;
+  const signal = new AbortController().signal;
+  const load = (index: number) =>
+    guard.execute(
+      {
+        agent,
+        arguments: { name: index % 2 ? ' CAMPAIGN-PLAN ' : 'campaign-plan' },
+        signal,
+        callId: String(index),
+        token: Symbol(),
+      } as unknown as ToolDispatchExecution,
+      signal,
+      'committed-assistant',
+      authorize,
+    );
+  const gate = deferredPromptFact<void>();
+  const started = deferredPromptFact<void>();
+  const failure = Error('temporarily unable to read employee authority');
+  const authorize = vi.fn(async () => {
+    started.resolve();
+    await gate.promise;
+    throw failure;
+  });
+  await expect(load(0)).resolves.toMatchObject({
+    error: { info: { code: 'SKILL_LOAD_CONTEXT' } },
+  });
+  expect(authorize).not.toHaveBeenCalled();
+  ctx.emit('session/event', agent.session, {
+    type: 'turn/start',
+    data: { turn: 1 },
+  } as SessionEvent);
+  const calls = Promise.allSettled(
+    Array.from({ length: 10 }, (_, index) => load(index)),
+  );
+  await started.promise;
+  expect(authorize).toHaveBeenCalledOnce();
+  gate.resolve();
+  const results = await calls;
+  expect(results.slice(0, 3)).toEqual(
+    Array.from({ length: 3 }, () => ({ status: 'rejected', reason: failure })),
+  );
+  expect(results.slice(3)).toEqual(
+    Array.from({ length: 7 }, () => ({
+      status: 'fulfilled',
+      value: expect.objectContaining({
+        error: {
+          message: expect.any(String),
+          info: { name: 'SkillLoadError', code: 'SKILL_LOAD_LIMIT' },
+        },
+      }),
+    })),
+  );
+  expect(authorize).toHaveBeenCalledTimes(3);
+  expect(agent.cancel).toHaveBeenCalledExactlyOnceWith(
+    { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
+    { keepInbox: true },
+  );
+});
 
 it('retains distinct failed load attempts across compaction and stops only the current Agent', async () => {
   const ctx = new Context();
@@ -35,16 +97,14 @@ it('retains distinct failed load attempts across compaction and stops only the c
     }) as unknown as Agent;
   const owner = agent('owner');
   const other = agent('other');
-  const binding = {
-    organizationId: 'tenant',
-    personId: 'owner',
-    employeeInstanceId: 'employee',
-  } as DEntryEmployeeSessionBinding;
   const signal = new AbortController().signal;
-  const event = (agent: Agent, type: SessionEvent['type']) =>
-    ctx.emit('session/event', agent.session, { type } as SessionEvent);
+  const event = (agent: Agent, type: SessionEvent['type'], turn = 1) =>
+    ctx.emit('session/event', agent.session, {
+      type,
+      data: { turn },
+    } as SessionEvent);
   const next = vi.fn(async () => missing);
-  const load = (target: Agent, assistantId: string, employee = binding) =>
+  const load = (target: Agent, assistantId: string) =>
     guard.execute(
       {
         agent: target,
@@ -54,9 +114,8 @@ it('retains distinct failed load attempts across compaction and stops only the c
         token: Symbol(),
       } as unknown as ToolDispatchExecution,
       signal,
-      employee,
       assistantId,
-      next,
+      (load) => load(next),
     );
 
   event(owner, 'turn/start');
@@ -72,9 +131,6 @@ it('retains distinct failed load attempts across compaction and stops only the c
   event(owner, 'compaction/prune');
   event(owner, 'compaction/end');
   await expect(load(other, 'second')).resolves.toEqual(missing);
-  await expect(
-    load(owner, 'second', { ...binding, employeeInstanceId: 'different' }),
-  ).resolves.toEqual(missing);
   await expect(load(owner, 'second')).resolves.toMatchObject({
     error: { info: { code: 'SKILL_LOAD_LIMIT' } },
   });
@@ -89,7 +145,7 @@ it('retains distinct failed load attempts across compaction and stops only the c
   });
   expect(next).toHaveBeenCalledTimes(count);
   event(owner, 'turn/end');
-  event(owner, 'turn/start');
+  event(owner, 'turn/start', 2);
   await expect(load(owner, 'new-turn')).resolves.toEqual(missing);
   expect(owner.cancel).toHaveBeenCalledOnce();
 });
@@ -123,13 +179,9 @@ it.each([true, false])(
       session: {},
       cancel: vi.fn(),
     } as unknown as Agent;
-    const binding = {
-      organizationId: 'tenant',
-      personId: 'owner',
-      employeeInstanceId: 'employee',
-    } as DEntryEmployeeSessionBinding;
     ctx.emit('session/event', agent.session, {
       type: 'turn/start',
+      data: { turn: 1 },
     } as SessionEvent);
     const load = (id: string, result: ToolExecutionResult) =>
       guard.execute(
@@ -141,9 +193,8 @@ it.each([true, false])(
           token: Symbol(),
         } as unknown as ToolDispatchExecution,
         signal,
-        binding,
         id,
-        async () => result,
+        (load) => load(async () => result),
       );
     const success: ToolExecutionResult = {
       isError: false,
@@ -193,13 +244,9 @@ it('counts user-only failures against their exact current skill revision', async
     session: {},
     cancel: vi.fn(),
   } as unknown as Agent;
-  const binding = {
-    organizationId: 'tenant',
-    personId: 'owner',
-    employeeInstanceId: 'employee',
-  } as DEntryEmployeeSessionBinding;
   ctx.emit('session/event', agent.session, {
     type: 'turn/start',
+    data: { turn: 1 },
   } as SessionEvent);
   const load = (id: string) =>
     guard.execute(
@@ -211,9 +258,8 @@ it('counts user-only failures against their exact current skill revision', async
         token: Symbol(),
       } as unknown as ToolDispatchExecution,
       signal,
-      binding,
       id,
-      async () => missing,
+      (load) => load(async () => missing),
     );
   await expect(load('first-version')).resolves.toEqual(missing);
   version = '2';

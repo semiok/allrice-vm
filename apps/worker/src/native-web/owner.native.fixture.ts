@@ -536,7 +536,7 @@ export async function setupNativeWebFixture(
        import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(accountModuleUrl('account-guest-control.js'))};
        import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(accountModuleUrl('account-ant-collab.js'))};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(accountModuleUrl('employee-session-native.js'))};
-       export const inject = ['tools', 'fs', 'sessionProjections', 'workingDirectory', 'shellEnv', 'userQuestions',
+       export const inject = ['tools', 'fs', 'sessionProjections', 'workingDirectory', 'shellEnv', 'userQuestions', 'allricePrincipal',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
          'skills',
@@ -759,6 +759,13 @@ export async function setupNativeWebFixture(
                      reply: reply?.data.message.content
                        .filter(block => block.type === 'text').map(block => block.text).join('') ?? null,
                      preStepCompaction,
+                     ...(body.args.skillResults && { skillResults: events.slice(start + 1, anchor + boundary + 1)
+                       .filter(event => event.type === 'tool/result')
+                       .map(({ data }) => ({
+                         callId: data.message.toolCallId,
+                         isError: data.message.isError,
+                         code: data.error?.code,
+                       })) }),
                    } });
                  }
                  if (body.command === 'read-delegation-result')
@@ -941,7 +948,15 @@ export async function setupNativeWebFixture(
       bootGate,
       `
       import { appendFileSync, existsSync } from 'node:fs';
-      export { inject } from ${JSON.stringify(pathToFileURL(join(dshHome, 'native-web/owner.mjs')).href)};
+      export { inject } from ${JSON.stringify(
+        pathToFileURL(
+          join(
+            dshHome,
+            'native-web',
+            managedModel || accountModel ? 'owner-with-model.mjs' : 'owner.mjs',
+          ),
+        ).href,
+      )};
       export async function apply(ctx) {
         const { fiber: owner } = await new Promise(resolve => {
           const find = () => {

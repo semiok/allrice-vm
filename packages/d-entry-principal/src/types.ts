@@ -68,6 +68,7 @@ export type PrincipalSkillResult =
       kind: 'catalog';
       entries: readonly PrincipalSkillSummary[];
       fence?: string;
+      observation?: string;
     }>
   | Readonly<{ kind: 'body'; content: string; next?: number }>
   | Readonly<{ kind: 'unavailable' }>;
@@ -76,6 +77,7 @@ export const PRINCIPAL_SKILL_FRAME_MAX_BYTES = 112 * 1024;
 export type PrincipalScopeCommand =
   | CloseCommand
   | Readonly<{ type: 'skill-result'; id: string; result: PrincipalSkillResult }>
+  | Readonly<{ type: 'skills-pending' | 'skills-stable' }>
   | Readonly<{ type: 'skills-changed' }>
   | Readonly<{ type: 'confirm-follow-delivery'; followId: string }>;
 
@@ -151,10 +153,12 @@ export type DEntryPageNativeCall = Readonly<{
   args: Readonly<Record<string, JsonValue>>;
   followId?: string;
 }>;
+export type PrincipalSkillObservation = Readonly<{ id: string; fence: string }>;
 export type DEntryPageNativeResult = Readonly<{
   kind: 'page';
   endpoint: string;
   value?: JsonValue;
+  skillObservation?: PrincipalSkillObservation;
   attachments: readonly Readonly<{
     path: readonly (string | number)[];
     bytes: Uint8Array;
@@ -211,6 +215,10 @@ export interface DEntryPrincipalControlScope {
   readonly opened: Extract<ScopeFrame, { type: 'opened' }>;
   readonly revoked: AbortSignal;
   subscribeSkillChanges?(changed: () => void): () => void;
+  pinSkillPublication?(observation: PrincipalSkillObservation): {
+    verify(signal: AbortSignal): Promise<void>;
+    assertCurrent(): void;
+  };
   invoke(
     call: DEntryScopedUnaryCall,
     signal: AbortSignal,

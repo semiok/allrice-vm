@@ -1,5 +1,4 @@
 import type {} from '@allrice/d-entry-principal/host';
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -36,32 +35,50 @@ type CommittedLoad = {
 };
 type SkillAttempts = {
   settled: Promise<void>;
+  calls: Set<string | symbol>;
   failed: Map<string | symbol, ToolExecutionFailure>;
   revision?: string;
   loaded?: { assistantId: string; managed: boolean; revision: string };
 };
+type AgentAttempts = {
+  stopped?: string;
+  skills: Map<string, SkillAttempts>;
+};
 type TurnContext = {
+  turn: number;
   pending: Map<
     string,
     { name: string; proof?: Omit<CommittedLoad, 'messageId'> }
   >;
   committed: Map<string, CommittedLoad>;
-  attempts: Map<string, SkillAttempts>;
+  attempts: WeakMap<Agent, AgentAttempts>;
 };
 type SkillLookup = { cwd: string; signal: AbortSignal; scope: Agent };
-const newTurnContext = (): TurnContext => ({
+const newTurnContext = (turn: number): TurnContext => ({
+  turn,
   pending: new Map(),
   committed: new Map(),
-  attempts: new Map(),
+  attempts: new WeakMap(),
 });
 const repeatMessage =
   '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。';
 const stoppedMessage =
   '同一技能已连续两次加载失败，本轮已停止。请核对当前技能目录后再继续。';
+const budgetMessage =
+  '同一技能本轮已尝试加载三次，本轮已停止。请核对当前技能目录后再继续。';
+const attemptLimit = 3;
+
+export type ExecuteSkillLoad = (
+  run: () => Promise<ToolExecutionResult>,
+) => Promise<ToolExecutionResult>;
 
 function loadFailure(
   message: string,
-  code: 'SKILL_ALREADY_LOADED' | 'SKILL_LOAD_LIMIT',
+  code:
+    | 'SKILL_ALREADY_LOADED'
+    | 'SKILL_LOAD_LIMIT'
+    | 'SKILL_LOAD_CONTEXT'
+    | 'SKILL_CALL_REPLAY',
 ): ToolExecutionResult {
   return {
     isError: true,
@@ -151,9 +168,10 @@ export function installSkillLoadGuard(
     (session, event) => {
       const current = turns.get(session);
       if (event.type === 'turn/end') {
-        turns.delete(session);
+        if (current?.turn === event.data.turn) turns.delete(session);
       } else if (event.type === 'turn/start') {
-        turns.set(session, newTurnContext());
+        if (current?.turn !== event.data.turn)
+          turns.set(session, newTurnContext(event.data.turn));
       } else if (
         current &&
         (event.type === 'compaction/start' ||
@@ -388,40 +406,47 @@ export function installSkillLoadGuard(
           }),
       };
     },
-    /** Called only inside the employee tool guard, with live scoped authority. */
+    /** Reserve an attempt before the employee authority read. Each native
+     * Agent/session is pinned to one employee by the account session guard. */
     async execute(
       exec: ToolDispatchExecution,
       invocation: AbortSignal,
-      binding: DEntryEmployeeSessionBinding,
       assistantId: string | undefined,
-      next: () => Promise<ToolExecutionResult>,
+      authorize: (load: ExecuteSkillLoad) => Promise<ToolExecutionResult>,
     ): Promise<ToolExecutionResult> {
-      const { agent, arguments: args, signal } = exec;
+      const { agent: routed, arguments: args } = exec;
       const request = requests.get(invocation);
+      const invalid = () =>
+        loadFailure(
+          '当前无法确认技能加载所属的运行轮次。',
+          'SKILL_LOAD_CONTEXT',
+        );
       if (
-        !agent ||
+        !routed ||
         !args ||
         typeof args !== 'object' ||
         !('name' in args) ||
         typeof args.name !== 'string'
       )
-        return next();
+        return invalid();
+      const agents = ctx.get('agents');
+      const agent = agents ? agents.get(routed.id) : routed;
+      if (!agent || agent.session !== routed.session) return invalid();
       const { name } = args;
       const current = turns.get(agent.session);
-      if (!current) return next();
+      if (!current) return invalid();
       const sameContext = () => turns.get(agent.session) === current;
-      const key = JSON.stringify([
-        binding.organizationId,
-        binding.personId,
-        binding.employeeInstanceId,
-        agent.id,
-        name.trim().toLowerCase(),
-      ]);
-      const lane: SkillAttempts = current.attempts.get(key) ?? {
+      const key = name.trim().toLowerCase();
+      const attempts: AgentAttempts = current.attempts.get(agent) ?? {
+        skills: new Map(),
+      };
+      current.attempts.set(agent, attempts);
+      const lane = attempts.skills.get(key) ?? {
         settled: Promise.resolve(),
+        calls: new Set<string | symbol>(),
         failed: new Map<string | symbol, ToolExecutionFailure>(),
       };
-      current.attempts.set(key, lane);
+      attempts.skills.set(key, lane);
       const previous = lane.settled;
       let release!: () => void;
       lane.settled = new Promise<void>((done) => {
@@ -429,24 +454,49 @@ export function installSkillLoadGuard(
       });
       try {
         await previous;
-        signal.throwIfAborted();
-        if (!sameContext()) return next();
-        if (lane.failed.size >= 2)
-          return loadFailure(stoppedMessage, 'SKILL_LOAD_LIMIT');
-        const call = assistantId
-          ? JSON.stringify([assistantId, exec.callId])
-          : exec.token;
-        const replay = lane.failed.get(call);
-        return replay ?? (await executeCurrent(agent, current, call));
+        if (!sameContext()) return invalid();
+        if (attempts.stopped)
+          return loadFailure(attempts.stopped, 'SKILL_LOAD_LIMIT');
+        invocation.throwIfAborted();
+        const call =
+          assistantId && !exec.parent
+            ? JSON.stringify([assistantId, exec.callId])
+            : exec.token;
+        if (lane.calls.has(call))
+          return (
+            lane.failed.get(call) ??
+            loadFailure('该次技能调用已处理。', 'SKILL_CALL_REPLAY')
+          );
+        if (lane.calls.size >= attemptLimit)
+          return stopTurn(agent, budgetMessage);
+        lane.calls.add(call);
+        return await authorize((next) =>
+          executeCurrent(agent, current, call, next),
+        );
       } finally {
         release();
+      }
+
+      function stopTurn(agent: Agent, message: string) {
+        attempts.stopped = message;
+        agent.cancel(
+          { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
+          { keepInbox: true },
+        );
+        return loadFailure(message, 'SKILL_LOAD_LIMIT');
       }
 
       async function executeCurrent(
         agent: Agent,
         current: TurnContext,
         call: string | symbol,
+        next: () => Promise<ToolExecutionResult>,
       ): Promise<ToolExecutionResult> {
+        const { signal } = exec;
+        signal.throwIfAborted();
+        if (!sameContext()) return invalid();
+        if (attempts.stopped)
+          return loadFailure(attempts.stopped, 'SKILL_LOAD_LIMIT');
         const skills = ctx.get('skills');
         const workingDirectory = ctx.get('workingDirectory');
         const principal = ctx.get('allricePrincipal')?.skills;
@@ -494,7 +544,10 @@ export function installSkillLoadGuard(
               : !isPrincipalSkill(winner) &&
                 (await localRevision(name, lookup)));
           signal.throwIfAborted();
-          if (sameContext() && revision === prior.revision)
+          if (!sameContext()) return invalid();
+          if (attempts.stopped)
+            return loadFailure(attempts.stopped, 'SKILL_LOAD_LIMIT');
+          if (revision === prior.revision)
             return loadFailure(repeatMessage, 'SKILL_ALREADY_LOADED');
           current.committed.delete(name);
         }
@@ -535,6 +588,7 @@ export function installSkillLoadGuard(
               : await localRevision(name, lookup, undefined, false);
             if (
               !revision ||
+              signal.aborted ||
               !sameContext() ||
               principal?.skillDiscoveryChanged()
             )
@@ -545,11 +599,7 @@ export function installSkillLoadGuard(
           }
           lane.failed.set(call, result);
           if (lane.failed.size < 2) return result;
-          agent.cancel(
-            { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
-            { keepInbox: true },
-          );
-          return loadFailure(stoppedMessage, 'SKILL_LOAD_LIMIT');
+          return stopTurn(agent, stoppedMessage);
         }
         const value = result.value;
         if (!value || typeof value !== 'object' || Array.isArray(value))

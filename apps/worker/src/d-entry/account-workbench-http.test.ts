@@ -60,9 +60,10 @@ vi.mock('@allrice/database', async (original) => ({
   >(async (_login, signal, deliver) => deliver(() => signal.throwIfAborted())),
 }));
 
-async function fixture(t: {
-  onTestFinished(callback: () => Promise<void>): void;
-}) {
+async function fixture(
+  t: { onTestFinished(callback: () => Promise<void>): void },
+  publishAccount?: typeof database.publishDEntryAccountOutput,
+) {
   const scope = {
     accountId: randomUUID(),
     organizationId: randomUUID(),
@@ -177,6 +178,7 @@ async function fixture(t: {
       authenticate,
       assertOpen,
       explainBrowserDenial,
+      publishAccount,
     },
   );
   const responseClosed = vi.fn();
@@ -285,6 +287,90 @@ async function fixture(t: {
     },
   };
 }
+
+it.each(['catalog_changed', 'feed_lost'] as const)(
+  'withholds the native skill page if %s arrives at final publication',
+  async (cause) => {
+    const atPublication = deferred();
+    const resume = deferred();
+    const skillFence = 'sha256:' + 'b'.repeat(64);
+    const publish = vi.fn<typeof database.publishDEntryAccountOutput>(
+      async (proof, _token, signal, write) => {
+        expect(proof.sources).toEqual([
+          expect.objectContaining({ skillFence }),
+        ]);
+        atPublication.resolve();
+        await resume.promise;
+        signal.throwIfAborted();
+        write();
+      },
+    );
+    const f = await fixture({ onTestFinished }, publish);
+    const root = {
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+      nativeSessionId: 'fixture-root',
+    };
+    f.assertCurrent.mockImplementation(async () => {
+      captureDEntryAccountPublicationOwner(
+        {
+          host: {
+            organizationId: f.scope.organizationId,
+            personId: f.original.actor.id,
+            vmId: f.vmId,
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+            generation: randomUUID(),
+          },
+          jobId: 'skill-page-job',
+        },
+        root,
+      );
+    });
+    const release = vi.fn();
+    const verify = vi.fn(async () => {});
+    let revoked = false;
+    f.rpc.mockImplementationOnce(async () => {
+      const reply = Response.json({
+        result: { ok: true, value: { skills: ['protected-skill-name'] } },
+      });
+      captureDEntryAccountPublicationSource(() => ({ ...root, skillFence }));
+      accountResponseGuard.set(reply, {
+        skillFence,
+        verify,
+        release,
+        assertCurrent() {
+          if (revoked) throw new database.SkillAuthorityError(cause);
+        },
+      });
+      return reply;
+    });
+    try {
+      const response = f.post('rpc', {
+        endpoint: 'skills/list',
+        envelope: JSON.stringify({
+          type: 'client-request',
+          rpcId: randomUUID(),
+          method: 'skills/list',
+          payload: { args: { sessionId: root.nativeSessionId } },
+        }),
+      });
+      await atPublication.promise;
+      expect(verify).toHaveBeenCalledOnce();
+      revoked = true;
+      resume.resolve();
+      const rejected = await response;
+      expect(rejected.ok).toBe(false);
+      expect(await rejected.text()).not.toContain('protected-skill-name');
+      expect(
+        rejected.headers.get(database.accountPublicationHeader),
+      ).toBeNull();
+      expect(release).toHaveBeenCalledOnce();
+    } finally {
+      resume.resolve();
+    }
+  },
+);
 
 async function brandMediaFixture(t: Parameters<typeof fixture>[0]) {
   const f = await fixture(t);
