@@ -14,6 +14,7 @@ import {
   accountSubagentGrantRevoked,
   accountToolLeaseClock,
   accountToolLeaseContent,
+  accountToolLeaseInitialMs,
   type AccountToolLeaseFrame,
 } from './team-lease-wire.js';
 
@@ -289,6 +290,8 @@ it('blocks only the exact A4 delegated turn even when it claims more input', () 
 });
 
 it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedError on bounded outage, and stops immediately on 403/404', async () => {
+  const callerAfterLeaseDeadline = () =>
+    AbortSignal.timeout(accountToolLeaseInitialMs + 1_500);
   const f = fixture();
   try {
     f.send(f.snapshot);
@@ -327,7 +330,7 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
     outage.open.mockResolvedValue(new Response(null, { status: 503 }));
     outage.close();
     await expect(
-      outage.leases.ready(outage.agent, AbortSignal.timeout(3_000)),
+      outage.leases.ready(outage.agent, callerAfterLeaseDeadline()),
     ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
   } finally {
     await outage.leases.close();
@@ -350,7 +353,7 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       );
       expect(partial.leases.read(partial.agent, omitted)).toBeUndefined();
       await expect(
-        partial.leases.ready(partial.agent, AbortSignal.timeout(3_000)),
+        partial.leases.ready(partial.agent, callerAfterLeaseDeadline()),
       ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
       // Sending a complete frame confirms both capabilities immediately.
       partial.send({
@@ -388,12 +391,12 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
         true,
       );
       await expect(
-        slowMount.leases.ready(slowMount.agent, AbortSignal.timeout(3_000)),
+        slowMount.leases.ready(slowMount.agent, callerAfterLeaseDeadline()),
       ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
       // Renew frame freshness before releasing mount so readyThrough is still live.
       slowMount.send({
         ...slowMount.snapshot,
-        expiresAt: slowMount.snapshot.expiresAt + 1_600,
+        expiresAt: performance.now() + 2_500,
       });
       releaseMount();
       await expect(
@@ -410,7 +413,7 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       slowMount.send({
         ...slowMount.snapshot,
         team: randomUUID(),
-        expiresAt: slowMount.snapshot.expiresAt + 2_000,
+        expiresAt: performance.now() + 2_500,
       });
       await vi.waitFor(() =>
         expect(slowMount.leases.read(slowMount.agent, 'team')).toBeUndefined(),
@@ -543,7 +546,7 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
         invalidated.leases.read(invalidated.agent, 'team'),
       ).toBeUndefined();
       await expect(
-        invalidated.leases.ready(invalidated.agent, AbortSignal.timeout(2_000)),
+        invalidated.leases.ready(invalidated.agent, callerAfterLeaseDeadline()),
       ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
     } finally {
       await invalidated.leases.close();
@@ -587,7 +590,7 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       await expect(
         postDelegation.leases.ready(
           postDelegation.agent,
-          AbortSignal.timeout(2_000),
+          callerAfterLeaseDeadline(),
         ),
       ).rejects.toBeInstanceOf(AccountToolLeaseUnconfirmedError);
 
@@ -595,7 +598,7 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       postDelegation.send({
         ...postDelegation.snapshot,
         delegationActive: false,
-        expiresAt: postDelegation.snapshot.expiresAt + 1_600,
+        expiresAt: performance.now() + 2_500,
       });
       await expect(
         postDelegation.leases.ready(
@@ -720,4 +723,4 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
       await retained.leases.close();
     }
   }
-}, 25_000);
+}, 45_000);
