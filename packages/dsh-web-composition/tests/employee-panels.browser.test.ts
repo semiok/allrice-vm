@@ -1625,6 +1625,9 @@ suite('installed native employee panels with synthetic business owner', () => {
                   .evaluateAll((rows) =>
                     rows.map((row) => {
                       row.prepend(document.createTextNode('47.1 KB · '));
+                      // Shape the native subtitle as one text run, like the
+                      // visible delivery metadata, before comparing pixels.
+                      row.normalize();
                       return row.textContent;
                     }),
                   );

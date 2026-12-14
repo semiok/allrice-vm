@@ -1,10 +1,10 @@
 import {
-  Button,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
 import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
+import { Button } from '@allrice/ui/workbench';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -247,9 +247,9 @@ function NewSessionGuide({
   const returnTo = useRef<{ page: NewSessionGuidePage; top: number }>(
     undefined,
   );
-  const detailLauncher = useRef<HTMLButtonElement>(null);
-  const buttons = useRef(new Map<GuideButton, HTMLButtonElement>());
-  const backButton = useRef<HTMLButtonElement>(null);
+  const detailLauncher = useRef<HTMLElement>(null);
+  const buttons = useRef(new Map<GuideButton, HTMLElement>());
+  const backButton = useRef<HTMLElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const alive = useRef(false);
   const detailRequest = useRef<AbortController>(undefined);
@@ -385,7 +385,7 @@ function NewSessionGuide({
     return ctx.sessions.binding(sessionId);
   }
 
-  function rememberButton(key: GuideButton, node: HTMLButtonElement | null) {
+  function rememberButton(key: GuideButton, node: HTMLElement | null) {
     if (node) {
       buttons.current.set(key, node);
       return;
@@ -419,7 +419,7 @@ function NewSessionGuide({
     setPage(next);
   }
 
-  function showExample(example: Example, launcher: HTMLButtonElement) {
+  function showExample(example: Example, launcher: HTMLElement) {
     if (!current()) return;
     const span = inputActions.captureInsertion();
     if (!draftSpan.current || draftSpan.current.draftRev !== span.draftRev)
@@ -611,7 +611,7 @@ function NewSessionGuide({
                 ref={backButton}
                 size="sm"
                 variant="ghost"
-                icon={<IconChevronLeftOutlineRegular />}
+                startIcon={<IconChevronLeftOutlineRegular />}
                 onClick={() => setPage(undefined)}
               >
                 返回新会话
@@ -643,6 +643,7 @@ function NewSessionGuide({
                       ref={(node) => rememberButton(id, node)}
                       className={css.row}
                       variant="outline"
+                      size="tile"
                       onClick={(event) =>
                         showExample(
                           { kind: id, title, description, example },
@@ -694,6 +695,7 @@ function NewSessionGuide({
                             ref={(node) => rememberButton(key, node)}
                             className={css.row}
                             variant="outline"
+                            size="tile"
                             onClick={(event) =>
                               showExample(example, event.currentTarget)
                             }
@@ -750,6 +752,7 @@ function NewSessionGuide({
                       ref={(node) => rememberButton(item, node)}
                       className={css.card}
                       variant="outline"
+                      size="tile"
                       data-guide-page={item}
                       onPointerDown={capture}
                       onClick={() => showPage(item)}

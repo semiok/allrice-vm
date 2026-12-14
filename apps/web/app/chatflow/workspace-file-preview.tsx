@@ -56,7 +56,7 @@ import type { WorkbenchFileReferenceProps } from './use-workbench-file-reference
 import { useWorkbenchFileReference } from './use-workbench-file-reference';
 import { WorkbenchPanelAlert } from './workbench-panel-alert';
 import detail from './workbench-files-panel.module.css';
-import { employeeAccentStyle } from './employee-navigation';
+import { EmployeeAvatar } from './employee-persona-card';
 import { formatWorkbenchFileSize } from '../../lib/chatflow/file-size';
 import { useWorkbenchFileFavorite } from './use-workbench-file-favorite';
 import { WorkbenchIcon } from './workbench-modules';
@@ -751,6 +751,7 @@ export function WorkspaceFilePreview(props: {
         <dd>{formatWorkbenchFileSize(sizeBytes)}</dd>
       </>
     );
+  const author = props.deliverable?.sources[0];
   const footer = props.deliverable ? (
     <footer className={detail.detailFooter}>
       <dl className={detail.metadata}>
@@ -761,22 +762,14 @@ export function WorkspaceFilePreview(props: {
             : '我的上传'}
         </dt>
         <dd>
-          {props.deliverable.origin === 'business-deliverable' &&
-          props.deliverable.sources[0] ? (
+          {props.deliverable.origin === 'business-deliverable' && author ? (
             <span className={detail.deliveryAuthor}>
-              <span
+              <EmployeeAvatar
                 className={detail.employeeAvatar}
-                style={employeeAccentStyle(
-                  props.deliverable.sources[0]!.employeeName,
-                  props.employeeColors?.[
-                    props.deliverable.sources[0]!.employeeInstanceId
-                  ],
-                )}
-                aria-hidden="true"
-              >
-                {Array.from(props.deliverable.sources[0]!.employeeName)[0]}
-              </span>
-              {props.deliverable.sources[0]!.employeeName}
+                name={author.employeeName}
+                accentColor={props.employeeColors?.[author.employeeInstanceId]}
+              />
+              {author.employeeName}
             </span>
           ) : (
             '我'

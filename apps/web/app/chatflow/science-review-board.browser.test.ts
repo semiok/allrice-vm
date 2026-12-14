@@ -1992,12 +1992,42 @@ integration(
           await page.getByRole('button', { name: /独立第二版 · v2/ }).waitFor();
 
           await page.getByRole('button', { name: '切换交付卡片' }).click();
-          await page
-            .getByRole('button', { name: '查看详情', exact: true })
-            .click();
+          const details = page.getByRole('button', {
+            name: '查看详情',
+            exact: true,
+          });
+          const appearance = (button: Element) => {
+            const style = getComputedStyle(button);
+            const surface = getComputedStyle(button, '::before');
+            return {
+              geometry: {
+                height: button.getBoundingClientRect().height,
+                radius: style.borderRadius,
+                fontSize: style.fontSize,
+                fontWeight: style.fontWeight,
+                padding: style.padding,
+              },
+              text: style.color,
+              border: surface.borderColor,
+              fill: surface.backgroundColor,
+            };
+          };
+          const neutral = await details.evaluate(appearance);
+          expect(neutral.geometry).toMatchObject({
+            height: 28,
+            radius: '8px',
+            fontSize: '12px',
+            padding: '0px 10px',
+          });
+          await details.click();
           const back = page.getByRole('button', { name: '‹ 交付成果' });
           const entry = page.getByRole('button', { name: '去评审板查看' });
           await entry.waitFor();
+          const green = await entry.evaluate(appearance);
+          expect(green.geometry).toEqual(neutral.geometry);
+          expect(green.text).not.toBe(neutral.text);
+          expect(green.border).not.toBe(neutral.border);
+          expect(green.fill).not.toBe(neutral.fill);
           const assertSameRow = async () => {
             const left = (await back.boundingBox())!;
             const right = (await entry.boundingBox())!;

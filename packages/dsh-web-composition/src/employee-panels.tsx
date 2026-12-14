@@ -27,7 +27,10 @@ import type {} from '@deepseek-ai/dsh-api-remotes/client';
 import type {} from '@deepseek-ai/dsh-api-session-controller/client';
 import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
-import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
+import {
+  DeliveryFileAction,
+  DocumentPreviewLoading,
+} from '../../../apps/web/app/chatflow/document-preview-controls';
 import { preloadNativePdfPreview } from '../../../apps/web/app/chatflow/native-document-preview';
 import { savePanelDownload } from '../../../apps/web/lib/chatflow/employee-panel-data';
 import { formatWorkbenchFileSize } from '../../../apps/web/lib/chatflow/file-size';
@@ -83,7 +86,8 @@ import {
 import type { ReferencePublicationTarget } from '../../../apps/web/app/chatflow/reference-publication-dialog';
 import type { ReferencePublicationOptions } from '../../../apps/web/app/chatflow/use-reference-publication-options';
 import '@allrice/ui/tokens.css';
-import css from './employee-panels.module.css';
+import css from './employee-panel-delivery.module.css';
+import { EmployeePanelSurface } from './employee-panel-surface';
 import {
   createEmployeePanelsDataPort,
   type EmployeePanelsDataResolver,
@@ -456,8 +460,8 @@ export function EmployeePanelBody({
   );
   if (!snapshot || !attached || signal.aborted) return null;
   return (
-    <div
-      className={`${css.surface} ${css.body}`}
+    <EmployeePanelSurface
+      part="body"
       key={snapshot.scopeKey}
       hidden={!tab.visible}
     >
@@ -470,7 +474,7 @@ export function EmployeePanelBody({
         kind={kind}
         active={tab.visible}
       />
-    </div>
+    </EmployeePanelSurface>
   );
 }
 
@@ -492,7 +496,7 @@ export function EmployeePanelsHeader({
         sidebar.closeIn(sessionId, tab.id);
   }, [ctx, sessionId]);
   return snapshot ? (
-    <div className={`${css.surface} ${css.header}`}>
+    <EmployeePanelSurface part="header">
       <EmployeePanelsEntries
         ctx={ctx}
         binding={binding}
@@ -500,7 +504,7 @@ export function EmployeePanelsHeader({
         snapshot={snapshot}
         filesUnread={filesUnread}
       />
-    </div>
+    </EmployeePanelSurface>
   ) : null;
 }
 
@@ -627,18 +631,12 @@ function EmployeeScienceReviewEntry({
 }) {
   if (!pack.useEnabled(sessionId, visible)) return null;
   return destination ? (
-    <Button
-      type="button"
-      variant="outline"
-      size="sm"
+    <DeliveryFileAction
+      label="去评审板查看"
+      tone="success"
       className={css.deliveryReviewAction}
-      onClick={(event) => {
-        event.stopPropagation();
-        open();
-      }}
-    >
-      去评审板查看
-    </Button>
+      onOpen={open}
+    />
   ) : (
     <WorkbenchGuideAction
       icon={<IconChecklistOutlineRegular size={27} />}
@@ -663,7 +661,7 @@ export function EmployeePanelsGuide({
   const sciencePack = ctx.get?.('allriceScienceReviewPack');
   if (!snapshot || !tab.visible) return null;
   return (
-    <div className={`${css.surface} ${css.body}`}>
+    <EmployeePanelSurface part="body">
       <WorkbenchStart
         additionalEntry={
           sciencePack && (
@@ -693,7 +691,7 @@ export function EmployeePanelsGuide({
           tab.actions.openTab(employeePanelKinds[kind], { replaceTab: true });
         }}
       />
-    </div>
+    </EmployeePanelSurface>
   );
 }
 
@@ -763,12 +761,9 @@ export function NativeDeliveryVersionAction({
   );
   if (!coords || !snapshot?.files.dataClient) return null;
   return (
-    <Button
-      type="button"
-      size="sm"
-      variant="outline"
-      onClick={(event) => {
-        event.stopPropagation();
+    <DeliveryFileAction
+      label={label}
+      onOpen={() => {
         openDeliveryOccurrence(
           ctx,
           binding,
@@ -778,9 +773,7 @@ export function NativeDeliveryVersionAction({
           coords.index,
         );
       }}
-    >
-      {label}
-    </Button>
+    />
   );
 }
 
@@ -1075,18 +1068,11 @@ function EmployeeDeliveryGroups({
               onPreview={open}
               actions={
                 <div className={css.deliveryActions}>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      open();
-                    }}
-                    aria-label={'查看详情 ' + name}
-                  >
-                    查看详情
-                  </Button>
+                  <DeliveryFileAction
+                    label="查看详情"
+                    ariaLabel={'查看详情 ' + name}
+                    onOpen={open}
+                  />
                   {sciencePack && destination && (
                     <EmployeeScienceReviewEntry
                       pack={sciencePack}
@@ -1297,7 +1283,7 @@ function WorkspaceSvgDownload({
     }
   }
   return (
-    <div className={`${css.surface} ${css.body}`}>
+    <EmployeePanelSurface part="body">
       <Button
         type="button"
         size="sm"
@@ -1312,7 +1298,7 @@ function WorkspaceSvgDownload({
           无法下载此文件，请检查访问权限后重试。
         </WorkbenchToastNotice>
       )}
-    </div>
+    </EmployeePanelSurface>
   );
 }
 
@@ -1628,7 +1614,7 @@ export function EmployeeNativeDelivery({
       </WorkbenchToastNotice>
     );
   return (
-    <div className={`${css.surface} ${css.body}`}>
+    <EmployeePanelSurface part="body">
       {current?.objectId ? (
         <EmployeePanelContent
           ctx={ctx}
@@ -1706,7 +1692,7 @@ export function EmployeeNativeDelivery({
       ) : (
         <DocumentPreviewLoading label="正在读取交付成果…" />
       )}
-    </div>
+    </EmployeePanelSurface>
   );
 }
 

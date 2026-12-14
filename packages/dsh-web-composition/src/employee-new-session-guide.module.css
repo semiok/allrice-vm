@@ -176,14 +176,10 @@
   flex-direction: column;
   align-items: stretch;
   justify-content: flex-start;
-  block-size: auto;
   min-inline-size: 0;
   overflow: hidden;
-  padding: 0;
   gap: 0;
-  border: 1px solid var(--ar-border);
   border-radius: var(--dsw-radius-lg);
-  background: var(--ar-surface-raised);
   text-align: start;
   white-space: normal;
   transition: background-color 0.2s ease;
@@ -196,20 +192,12 @@
   --guide-active-field: 0.17;
 }
 
-.grid .card:is(:hover, :focus-visible) {
-  background: var(--ar-surface-subtle);
-}
-
 :global(body[data-ds-dark-theme]) .grid .card {
   --guide-ink: 55%;
   --guide-paper: 9%;
   --guide-tint: 24%;
   --guide-field: 0.14;
   --guide-active-field: 0.14;
-}
-
-:global(body[data-ds-dark-theme]) .grid .card:is(:hover, :focus-visible) {
-  background: var(--ar-surface);
 }
 
 .copy {
@@ -357,13 +345,16 @@
 
 .list .row {
   justify-content: flex-start;
-  block-size: auto;
-  min-block-size: 72px;
   border-radius: var(--dsw-radius-md);
-  padding: 12px;
-  gap: 13px;
   text-align: start;
   white-space: normal;
+}
+
+.row:not(:has(.preview)) > .rowCopy {
+  box-sizing: border-box;
+  min-block-size: 70px;
+  align-content: center;
+  padding: 11px;
 }
 
 .list .row:has(.preview) {
@@ -373,7 +364,6 @@
   gap: 0;
   min-inline-size: 0;
   overflow: hidden;
-  padding: 0;
 }
 
 .preview {
@@ -386,7 +376,11 @@
 }
 
 .row:is(:hover, :focus-visible) .preview {
-  background: color-mix(in srgb, var(--ar-surface-subtle), var(--ar-text) 3%);
+  background: color-mix(
+    in srgb,
+    var(--ar-surface-subtle),
+    var(--dsw-alias-label-primary) 3%
+  );
 }
 
 .previewArt {

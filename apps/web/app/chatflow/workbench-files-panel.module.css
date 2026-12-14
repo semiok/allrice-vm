@@ -72,15 +72,13 @@
   gap: var(--ar-space-1);
   vertical-align: middle;
 }
-.employeeAvatar {
+.deliveryAuthor .employeeAvatar {
   display: inline-grid;
   place-items: center;
   flex: none;
   width: 18px;
   height: 18px;
-  border-radius: 5px;
-  background: var(--employee-start, var(--dsw-alias-bg-module-platform));
-  color: var(--employee-avatar-foreground, var(--dsw-alias-label-primary));
+  border-radius: var(--ar-radius-xs);
   font: var(--ar-font-caption);
 }
 .metadata {
@@ -253,10 +251,8 @@
 .error.error.error {
   color: var(--ar-danger-text);
 }
-@media (max-width: 600px) {
-  .deliveryDetail .error {
-    margin-inline: var(--ar-space-2, 8px);
-  }
+.deliveryDetail .error {
+  margin-inline: var(--document-side-inset, var(--ar-space-5));
 }
 
 .notice {

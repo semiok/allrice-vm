@@ -1,7 +1,5 @@
-import {
-  Button,
-  IconChevronRightOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button } from '@allrice/ui/workbench';
+import { IconChevronRightOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useMemo, useRef } from 'react';
 import type { IndustryPackGuide } from './employee-new-session-guide-catalog';
 import { NewSessionGuideDetailArt } from './employee-new-session-guide-detail-art';
@@ -20,7 +18,7 @@ export function ScienceGuidePanel({
   open(
     pack: IndustryPackGuide,
     entry: ScienceGuideEntry,
-    launcher: HTMLButtonElement,
+    launcher: HTMLElement,
   ): void;
 }) {
   const headings = useRef(new Map<ScienceGuideGroup, HTMLHeadingElement>());
@@ -52,6 +50,7 @@ export function ScienceGuidePanel({
               <Button
                 key={kind}
                 variant="outline"
+                size="tile"
                 className={css.row}
                 onClick={() => {
                   const heading = headings.current.get(kind);
@@ -92,6 +91,7 @@ export function ScienceGuidePanel({
                   <Button
                     key={pack.id + ':' + entry.id}
                     variant="outline"
+                    size="tile"
                     className={css.row}
                     aria-haspopup="dialog"
                     onClick={(event) => open(pack, entry, event.currentTarget)}

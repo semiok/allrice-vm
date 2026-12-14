@@ -34,7 +34,7 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
-import css from './employee-delegation-team.module.css';
+import css from './employee-delegation-sidebar.module.css';
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {

@@ -1,5 +1,5 @@
 import { forwardRef, type ComponentProps, type ReactNode } from 'react';
-import { BackButton, IconButton } from '@allrice/ui/workbench';
+import { BackButton, Button, IconButton } from '@allrice/ui/workbench';
 import { IconChevronLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { LoadingIndicator } from './dsh-upstream/document/LoadingIndicator';
 import styles from './document-reader.module.css';
@@ -24,6 +24,37 @@ export function DocumentBackButton({
       </BackButton>
       {action}
     </div>
+  );
+}
+
+export function DeliveryFileAction({
+  label,
+  ariaLabel,
+  tone,
+  className,
+  onOpen,
+}: {
+  label: string;
+  ariaLabel?: string;
+  tone?: 'neutral' | 'success';
+  className?: string;
+  onOpen: () => void;
+}) {
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="compact"
+      tone={tone}
+      className={className}
+      aria-label={ariaLabel}
+      onClick={(event) => {
+        event.stopPropagation();
+        onOpen();
+      }}
+    >
+      {label}
+    </Button>
   );
 }
 
