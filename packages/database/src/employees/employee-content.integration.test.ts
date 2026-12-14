@@ -26,7 +26,10 @@ import {
 } from '../reference-runtime.ts';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { WorkflowDefinitionSchema } from '@allrice/contracts';
+import {
+  EmployeeDetailsSchema,
+  WorkflowDefinitionSchema,
+} from '@allrice/contracts';
 import type {
   EmployeeContentMutation,
   EmployeeContentReference,
@@ -82,6 +85,7 @@ import {
   mutateCompanyAsset,
 } from '../company-assets.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
+import { traceMemory } from '../memory-performance.fixture.ts';
 import { sceneSkillFixture } from './employee-scene-skills.fixture.ts';
 import { seedHistoricalEmployeeContent } from './employee-method-history.fixture.ts';
 import {
@@ -116,6 +120,8 @@ import {
   loadPersonalRuntimeSceneSkill,
   listPersonalRuntimeSceneSkills,
 } from './employee-runtime-content.ts';
+const employeeDetailsEndpoint =
+  '../../../../apps/web/app/api/v1/employee-instances/[id]/content/route.ts';
 const browser = vi.hoisted(() => ({ context: null as RequestContext | null }));
 function contentGate<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -5118,6 +5124,239 @@ suite(
         )[0]?.revision,
       ).toBe(saved.revision);
     });
+    it('MET-308 bounds actual detail SQL for 0, 1, 8 and 50 references across the three authorized layers', async () => {
+      const s = await setup();
+      const sources = Array.from({ length: 50 }, (_, i) =>
+        text(`Detail fact ${i}`),
+      );
+      const partitions = [
+        {
+          setId: randomUUID(),
+          ownership: {
+            scope: 'company' as const,
+            organizationId: s.company.organizationId,
+          },
+          target: { kind: 'employee' as const, employeeId: s.employeeId },
+          start: 0,
+          end: 16,
+        },
+        {
+          setId: randomUUID(),
+          ownership: {
+            scope: 'department' as const,
+            organizationId: s.company.organizationId,
+            departmentId: s.dept.id,
+          },
+          target: { kind: 'employee' as const, employeeId: s.employeeId },
+          start: 16,
+          end: 32,
+        },
+        {
+          setId: s.base.setId,
+          ownership: s.base.ownership,
+          target: s.base.target,
+          start: 32,
+          end: 50,
+        },
+      ];
+      const allRefs = sources.map(
+        ({ contentId, revisionId, kind, title, body }) => ({
+          contentId,
+          revisionId,
+          sourceKind: kind,
+          digest: runtimePolicyDigest({ kind, title, body }),
+        }),
+      );
+      for (const layer of partitions) {
+        const { start, end, ...target } = layer;
+        for (let offset = start; offset < end; offset += 16) {
+          const textEdits = sources.slice(offset, Math.min(end, offset + 16));
+          await seedHistoricalEmployeeContent(
+            f.db,
+            s.a,
+            s.draft({
+              ...target,
+              textEdits,
+              manifest: {
+                schemaVersion: 1,
+                common: textEdits.map(({ contentId }) => ({
+                  sourceKind: 'draft_text',
+                  contentId,
+                })),
+                scenes: [],
+                declaredConflicts: [],
+              },
+            }),
+            { active: true },
+          );
+        }
+      }
+      const counts: number[] = [];
+      const { GET } = (await import(employeeDetailsEndpoint)) as {
+        GET(
+          request: Request,
+          args: { params: Promise<{ id: string }> },
+        ): Promise<Response>;
+      };
+      browser.context = s.a;
+      for (const total of [0, 1, 8, 50]) {
+        for (const { start, end, ...target } of partitions) {
+          const common = allRefs.slice(
+            start,
+            Math.max(start, Math.min(end, total)),
+          );
+          await seedHistoricalEmployeeContent(
+            f.db,
+            s.a,
+            s.draft({
+              ...target,
+              manifest: {
+                schemaVersion: 1,
+                common,
+                scenes: [],
+                declaredConflicts: [],
+              },
+            }),
+            { active: true },
+          );
+        }
+        const scalar = await getEffectiveEmployeeContent(s.a, s.instance.id);
+        const trace = await traceMemory(f.db);
+        try {
+          const response = await trace.measure(
+            'employee-detail',
+            total,
+            () =>
+              GET(
+                new Request(
+                  `http://localhost/api/v1/employee-instances/${s.instance.id}/content`,
+                ),
+                { params: Promise.resolve({ id: s.instance.id }) },
+              ),
+            2,
+          );
+          expect(response.status).toBe(200);
+          expect(response.headers.get('cache-control')).toBe(
+            'private, no-store',
+          );
+          expect(response.headers.has('x-allrice-request-id')).toBe(true);
+          const details = EmployeeDetailsSchema.parse(await response.json());
+          const queries = trace.queries();
+          counts.push(queries.length);
+          const starts = queries.flatMap((query, index) =>
+            query.trim().startsWith('begin') ? [index] : [],
+          );
+          expect(starts).toHaveLength(2);
+          expect(starts[1]! - starts[0]!).toBeLessThanOrEqual(21);
+          expect(queries.length - starts[1]!).toBeLessThanOrEqual(21);
+          expect(details.content).toEqual(scalar);
+          expect(details.content.layers).toHaveLength(3);
+          expect(details.content.sources).toHaveLength(total);
+          expect(
+            details.content.sources.every((source) => source.available),
+          ).toBe(true);
+        } finally {
+          await trace.close();
+        }
+      }
+      expect(counts[0]).toBeLessThanOrEqual(counts[1]!);
+      expect(counts[1]).toBe(counts[2]);
+      // The 50-reference sample also includes department-owned assets.
+      expect(counts[3]! - counts[1]!).toBeLessThanOrEqual(2);
+      expect(Math.max(...counts)).toBeLessThanOrEqual(40);
+    });
+
+    it.each(['login expires', 'membership is withdrawn'] as const)(
+      'rejects employee details when %s after the original snapshot',
+      async (change) => {
+        const s = await setup();
+        const { GET } = await import(employeeDetailsEndpoint);
+        let reads = 0;
+        const database = new Proxy(f.db, {
+          get(db, key) {
+            if (key !== 'begin') return Reflect.get(db, key);
+            return async (...args: Parameters<typeof db.begin>) => {
+              const value = await Reflect.apply(db.begin, db, args);
+              if (++reads === 1) {
+                if (change === 'login expires')
+                  await db`update allrice_sessions set expires_at=clock_timestamp() where id=${s.a.sessionId!}`;
+                else
+                  await db`update allrice_memberships set active=false
+                  where organization_id=${s.a.organizationId} and user_id=${s.a.actor.id}`;
+              }
+              return value;
+            };
+          },
+        });
+        browser.context = s.a;
+        vi.mocked(client.getDatabase).mockReturnValue(database);
+        try {
+          const response = await GET(
+            new Request(
+              `http://localhost/api/v1/employee-instances/${s.instance.id}/content`,
+            ),
+            { params: Promise.resolve({ id: s.instance.id }) },
+          );
+          expect([401, 403]).toContain(response.status);
+          expect(await response.json()).not.toHaveProperty('profile');
+        } finally {
+          vi.mocked(client.getDatabase).mockReturnValue(f.db);
+        }
+      },
+    );
+
+    it.each([
+      [undefined, 500],
+      ['55P03', 503],
+      ['40001', 503],
+      ['40P01', 503],
+    ] as const)(
+      'diagnoses a quick details failure with SQLSTATE %s as %s',
+      async (code, status) => {
+        const s = await setup();
+        const { GET } = await import(employeeDetailsEndpoint);
+        const error = Object.assign(new Error('private marker'), {
+          code,
+          table_name: 'private table',
+        });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        browser.context = s.a;
+        vi.mocked(client.getDatabase).mockReturnValue(
+          new Proxy(f.db, {
+            get(db, key) {
+              if (key === 'begin') return () => Promise.reject(error);
+              return Reflect.get(db, key);
+            },
+          }),
+        );
+        try {
+          const response = await GET(
+            new Request(
+              `http://localhost/api/v1/employee-instances/${s.instance.id}/content`,
+            ),
+            { params: Promise.resolve({ id: s.instance.id }) },
+          );
+          expect(response.status).toBe(status);
+          expect(response.headers.get('x-allrice-request-id')).toBeTruthy();
+          expect(JSON.stringify(await response.json())).not.toContain(
+            'private marker',
+          );
+          expect(warn.mock.calls).toEqual([
+            [
+              '[employee-content] request',
+              expect.objectContaining({ sqlState: code, status }),
+            ],
+          ]);
+          expect(JSON.stringify(warn.mock.calls)).not.toContain(
+            'private table',
+          );
+        } finally {
+          warn.mockRestore();
+          vi.mocked(client.getDatabase).mockReturnValue(f.db);
+        }
+      },
+    );
+
     it('MET182 current details bind persona, general preferences and effective content to one authorized instance', async () => {
       const s = await setup();
       const rule = text('DETAILS_ACTIVE_RULE');

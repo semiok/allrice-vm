@@ -268,12 +268,50 @@ export async function memoryOperation<
     metadata: unknown;
   }) => Promise<boolean>,
 ) {
-  const digest = memoryContentDigest(JSON.stringify({ operation, request }));
+  const digest = memoryOperationDigest(operation, request);
+  const prior = await readMemoryOperation(
+    tx,
+    scope,
+    operation,
+    key,
+    digest,
+    responseSchema,
+    qualifyOrigin,
+  );
+  if (prior) return prior;
+  const response = await mutate();
+  await tx`insert into allrice_employee_memory_operations
+    (organization_id,workspace_id,owner_id,instance_id,operation_key,operation,request_digest,memory_id,response)
+    values(${scope.organizationId},${scope.workspaceId},${scope.ownerId},${scope.instanceId},${key},
+      ${operation},${digest},${response.id},${tx.json(response)})`;
+  return response;
+}
+
+export function memoryOperationDigest(operation: string, request: unknown) {
+  return memoryContentDigest(JSON.stringify({ operation, request }));
+}
+
+export async function readMemoryOperation<
+  T extends { id: string; revision: number },
+>(
+  tx: Sql,
+  scope: EmployeeMemoryScope,
+  operation: 'create' | 'correct' | 'promote' | 'archive',
+  key: string,
+  digest: string,
+  responseSchema: z.ZodType<T>,
+  qualifyOrigin?: (origin: {
+    source_type: string;
+    source_id: string | null;
+    metadata: unknown;
+  }) => Promise<boolean>,
+) {
   const lockKey = `employee-memory:${scope.organizationId}:${scope.workspaceId}:${scope.ownerId}:${scope.instanceId}:${key}`;
   await tx`select pg_advisory_xact_lock(hashtextextended(${lockKey},0))`;
   const [prior] = await tx<
     {
       request_digest: string;
+      operation: string;
       response: unknown;
       revision: number;
       archived_at: Date | null;
@@ -283,7 +321,7 @@ export async function memoryOperation<
       metadata: unknown;
     }[]
   >`
-    select op.request_digest,op.response,m.revision,m.archived_at,m.source_type,m.source_id,m.metadata,
+    select op.request_digest,op.operation,op.response,m.revision,m.archived_at,m.source_type,m.source_id,m.metadata,
       (${qualifyOrigin ? tx`${memoryScopePredicate(tx, scope)} and (m.expires_at is null or m.expires_at>clock_timestamp())` : ordinaryMemoryPredicate(tx, scope)}) ordinary_current
     from allrice_employee_memory_operations op join allrice_memories m
       on m.id=op.memory_id and m.organization_id=op.organization_id and m.workspace_id=op.workspace_id
@@ -292,7 +330,7 @@ export async function memoryOperation<
       and op.owner_id=${scope.ownerId} and op.instance_id=${scope.instanceId} and op.operation_key=${key}
     for share of m`;
   if (prior) {
-    if (prior.request_digest !== digest)
+    if (prior.request_digest !== digest || prior.operation !== operation)
       throw new EmployeeMemoryConflict({
         domain: 'employee_memory',
         reason: 'idempotency_conflict',
@@ -312,10 +350,4 @@ export async function memoryOperation<
       });
     return response;
   }
-  const response = await mutate();
-  await tx`insert into allrice_employee_memory_operations
-    (organization_id,workspace_id,owner_id,instance_id,operation_key,operation,request_digest,memory_id,response)
-    values(${scope.organizationId},${scope.workspaceId},${scope.ownerId},${scope.instanceId},${key},
-      ${operation},${digest},${response.id},${tx.json(response)})`;
-  return response;
 }

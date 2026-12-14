@@ -130,6 +130,7 @@ export type NativeModelBusinessAdmission = Readonly<{
       index: string,
       tx: BusinessTransaction,
       active: AbortSignal,
+      proof: string,
     ) => Promise<T>,
     codex?: ModelDispatchAuthority['codex'],
   ): Promise<T>;
@@ -645,7 +646,7 @@ export function createProductionDEntryBusiness(input: {
               // A delegation may read the recipient's confirmed knowledge.
               // It cannot get a tool receipt that attests to user-authored facts.
               const delegated = request.source.kind === 'delegation';
-              const rows = await readDEntryBusinessMemory(
+              const { rows, proof } = await readDEntryBusinessMemory(
                 tx,
                 scope,
                 undefined,
@@ -671,7 +672,7 @@ export function createProductionDEntryBusiness(input: {
                 }
               }
               if (codex) await lockNativeMemoryCodexDispatch(tx, codex);
-              return use(index, tx, signal);
+              return use(index, tx, signal, proof);
             },
           ),
       };
@@ -704,8 +705,10 @@ export function createProductionDEntryBusiness(input: {
       return result;
     },
     memoryIndex(request: DEntryBusinessRequest, signal: AbortSignal) {
-      return withCurrent(request, signal, (scope, tx) =>
-        readDEntryBusinessMemory(tx, scope),
+      return withCurrent(
+        request,
+        signal,
+        async (scope, tx) => (await readDEntryBusinessMemory(tx, scope)).rows,
       );
     },
     memoryDetail(
@@ -714,7 +717,9 @@ export function createProductionDEntryBusiness(input: {
       signal: AbortSignal,
     ) {
       return withCurrent(request, signal, async (scope, tx) => {
-        const [row] = await readDEntryBusinessMemory(tx, scope, id);
+        const {
+          rows: [row],
+        } = await readDEntryBusinessMemory(tx, scope, id);
         return row ?? deny();
       });
     },

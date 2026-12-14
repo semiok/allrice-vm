@@ -130,9 +130,11 @@ function setup() {
     methodPins: [method] as EmployeeContentReference[],
   };
   const queries: string[] = [];
+  const sceneFilter = 'and (p.scene_id is null or p.scene_id=?)';
   const sql = Object.assign(
     (strings: TemplateStringsArray, ...values: unknown[]) => {
       const query = strings.join('?').replace(/\s+/g, ' ').trim();
+      if (query === sceneFilter) return { fragment: query, values };
       if (query === 'for share' || query === '') return { fragment: query };
       queries.push(query);
       if (
@@ -154,12 +156,27 @@ function setup() {
         query.includes(
           'from allrice_workflow_packages p join allrice_workflow_revisions',
         )
-      )
+      ) {
+        expect(values.slice(0, 7)).toEqual([
+          [packageRow.workflow_revision_id],
+          scope.organizationId,
+          scope.workspaceId,
+          scope.ownerId,
+          scope.assignmentId,
+          scope.employeeId,
+          scope.instanceId,
+        ]);
+        expect(values[7]).toEqual({
+          fragment: sceneFilter,
+          values: [request.sceneId],
+        });
         return Promise.resolve(
-          packageRow.scene_id === null || values.includes(packageRow.scene_id)
+          packageRow.scene_id === null ||
+            packageRow.scene_id === request.sceneId
             ? [packageRow]
             : [],
         );
+      }
       if (query.startsWith('select * from allrice_employee_workflow_bindings'))
         return Promise.resolve(
           bound.workflow_revision_id === request.workflowRevisionId

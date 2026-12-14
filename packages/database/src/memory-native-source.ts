@@ -23,7 +23,10 @@ import {
 import { readLockedNativeMemoryScopeAuthority } from './memory-runtime-current.ts';
 import { readWorkflowStoredMemorySource } from './memory-runtime-workflow.ts';
 import { ordinaryMemoryPredicate } from './workspace/employee-memory-primitives.ts';
-import type { EmployeeMemoryScope } from './workspace/employee-memory.ts';
+import {
+  memoryContentDigest,
+  type EmployeeMemoryScope,
+} from './workspace/employee-memory.ts';
 
 export const nativeMemoryMetadataKey = 'allriceEmployeeMemoryV4';
 export const NativeMemorySourceSchema =
@@ -41,6 +44,7 @@ export type NativeMemorySource = z.infer<typeof NativeMemorySourceSchema>;
 
 export function nativeMemorySource(
   metadata: unknown,
+  tolerateInvalid = false,
 ): NativeMemorySource | null {
   if (
     !metadata ||
@@ -48,9 +52,12 @@ export function nativeMemorySource(
     !(nativeMemoryMetadataKey in metadata)
   )
     return null;
-  return NativeMemorySourceSchema.parse(
+  const parsed = NativeMemorySourceSchema.safeParse(
     Reflect.get(metadata, nativeMemoryMetadataKey),
   );
+  if (parsed.success) return parsed.data;
+  if (tolerateInvalid) return null;
+  throw parsed.error;
 }
 
 export function memoryBusinessScope(scope: EmployeeMemoryScope) {
@@ -68,6 +75,30 @@ export function sameMemoryBusinessScope(left: unknown, right: unknown) {
   return Object.keys(a).every(
     (key) => Reflect.get(a, key) === Reflect.get(b, key),
   );
+}
+
+/** Independent native namespace. Content, source proof and current revisions
+ * do not change this original-call key. Opaque original refs retain all bytes.
+ * This is memory's operation identity, not a claimed producer key format. */
+export function nativeMemoryOperationKey(source: NativeMemorySource) {
+  const c = source.nativeCall;
+  return `candidate:native:v1:${memoryContentDigest(
+    JSON.stringify([
+      source.canonicalTool,
+      source.b,
+      source.nativeOwnerRef,
+      source.nativeProfileRef,
+      source.threadId,
+      source.executionBoundaryRef,
+      source.rootOriginRef,
+      c.rootSessionRef,
+      c.parentSessionRef,
+      c.sessionRef,
+      c.callRef,
+      c.toolId,
+      c.toolVersion,
+    ]),
+  )}`;
 }
 
 export async function requireStoredNativeMemorySource(

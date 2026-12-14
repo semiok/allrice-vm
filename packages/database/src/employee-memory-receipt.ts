@@ -1,6 +1,8 @@
-import type {
-  MemoryReceiptQuerySchema,
-  RequestContext,
+import {
+  EmployeeMemoryMutationInputSchema,
+  PersonalEmployeeMemorySchema,
+  type MemoryReceiptQuerySchema,
+  type RequestContext,
 } from '@allrice/contracts';
 import type { z } from 'zod';
 import { getDatabase } from './core/client.ts';
@@ -10,7 +12,11 @@ import { lockEmployeeMemoryOrder } from './employee-memory-management.ts';
 import { checkNativeMemoryEffect } from './employee-memory-runtime.ts';
 import { locateNativeMemoryTool } from './memory-runtime-workflow.ts';
 import { prepareMemoryOrigins, retryMemorySource } from './memory-pins.ts';
-import { employeeMemoryAccess } from './workspace/employee-memory.ts';
+import {
+  employeeMemoryAccess,
+  memoryOperationDigest,
+  readMemoryOperation,
+} from './workspace/employee-memory.ts';
 import {
   operationScope,
   originalOperation,
@@ -25,6 +31,49 @@ export async function checkMemoryReceipt(
   query: z.output<typeof MemoryReceiptQuerySchema>,
   signal: AbortSignal,
 ) {
+  if ('memoryId' in query) {
+    const { workspaceId, instanceId, memoryId, idempotencyKey } = query;
+    const mutation = EmployeeMemoryMutationInputSchema.parse({
+      instanceId,
+      idempotencyKey,
+      pairDigest: query.pairDigest,
+      expectedRevision: query.expectedRevision,
+    });
+    return withRetryableTransaction(
+      getDatabase(),
+      async (tx) => {
+        await tx`select set_config('statement_timeout','5s',true),set_config('lock_timeout','2s',true)`;
+        const { scope } = await employeeMemoryAccess(
+          context,
+          workspaceId,
+          instanceId,
+          tx,
+          'read',
+        );
+        await lockEmployeeMemoryOrder(tx, scope);
+        const result = await readMemoryOperation(
+          tx,
+          scope,
+          'archive',
+          idempotencyKey,
+          memoryOperationDigest('archive', { memoryId, ...mutation }),
+          PersonalEmployeeMemorySchema,
+        );
+        return result
+          ? {
+              status: 'applied' as const,
+              current: true,
+              operationKey: idempotencyKey,
+            }
+          : unknown;
+      },
+      {
+        site: 'employee-memory-archive-receipt',
+        signal,
+        retryLockTimeout: false,
+      },
+    );
+  }
   const { reference, workspaceId, instanceId } = query;
   if (!reference.startsWith('run:')) {
     const {

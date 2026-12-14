@@ -35,7 +35,12 @@ export async function traceMemory(db: Sql) {
   return {
     traced,
     queries: () => reads.map((r) => r.query.toLowerCase()),
-    async measure<T>(name: string, total: number, run: () => Promise<T>) {
+    async measure<T>(
+      name: string,
+      total: number,
+      run: () => Promise<T>,
+      transactionLimit = 1,
+    ) {
       reads.length = 0;
       const start = performance.now();
       const result = await run();
@@ -56,7 +61,7 @@ export async function traceMemory(db: Sql) {
         }),
       );
       expect(connections).toBe(1);
-      expect(txs).toBeLessThanOrEqual(1);
+      expect(txs).toBeLessThanOrEqual(transactionLimit);
       expect(reads.length).toBeLessThanOrEqual(40);
       return result;
     },

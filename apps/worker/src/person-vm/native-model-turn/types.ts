@@ -144,6 +144,7 @@ export type NativeTurnCall = {
     pins: { id: string; revision: string }[];
   };
   confirmedMemoryDocument?: string;
+  confirmedMemoryProof?: string;
   memoryAuthor?: PromptOwner;
   delegated: boolean;
   prompts: readonly NativePromptOccurrence[];

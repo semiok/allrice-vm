@@ -16,7 +16,10 @@ import {
 } from '../api-error-response';
 import { pgConcurrencyErrorResponse } from '../execution/responses';
 
-export function employeeHubErrorResponse(error: unknown) {
+export function employeeHubErrorResponse(
+  error: unknown,
+  { logUnhandled = true, lockUnavailable = false } = {},
+) {
   if (
     error instanceof EmployeeContentError &&
     error.code === 'workflow_invalid'
@@ -144,17 +147,20 @@ export function employeeHubErrorResponse(error: unknown) {
       message = '当前员工的模型与认证配置不匹配，请检查已发布版本的模型设置。';
     }
   } else if (!isRequestValidationError(error)) {
-    const pgResponse = pgConcurrencyErrorResponse(error);
+    const pgResponse = pgConcurrencyErrorResponse(error, {
+      log: logUnhandled,
+      lockUnavailable,
+    });
     if (pgResponse) return pgResponse;
-    if (error instanceof Error) {
+    if (logUnhandled && error instanceof Error) {
       console.error('Unhandled EmployeeHub request error', {
         name: error.name,
         message: error.message,
       });
-      status = 500;
-      code = 'INTERNAL_ERROR';
-      message = 'EmployeeHub request failed';
     }
+    status = 500;
+    code = 'INTERNAL_ERROR';
+    message = 'EmployeeHub request failed';
   }
   return apiProblem({ status, code, message });
 }

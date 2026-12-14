@@ -1372,6 +1372,60 @@ suite('cancellable admission to the ordinary PostgreSQL pool', () => {
     }
   }, 15_000);
 
+  it('settles the original query when its separate CancelRequest socket fails to open', async () => {
+    const url = fixtureUrl();
+    const observer = postgres(url.href, { max: 2 });
+    const held = deferred();
+    const release = deferred();
+    const lock = randomUUID();
+    let dials = 0;
+    const pool = postgres(url.href, {
+      max: 1,
+      fetch_types: false,
+      socket: async () => {
+        if (++dials === 2)
+          throw Error('CancelRequest fixture rejected the dial');
+        const socket = createConnection({
+          host: url.hostname,
+          port: Number(url.port),
+        });
+        await once(socket, 'connect');
+        return socket;
+      },
+    } as Parameters<typeof postgres>[1]);
+    const blocking = observer.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtext(${lock}))`;
+      held.resolve();
+      await release.promise;
+    });
+    try {
+      await held.promise;
+      const [backend] = await pool<
+        { pid: number }[]
+      >`select pg_backend_pid() pid`;
+      const query = pool`select pg_advisory_xact_lock(hashtext(${lock})), 42 as value`;
+      const result = query.execute();
+      await expect
+        .poll(
+          async () =>
+            (
+              await observer`select wait_event_type from pg_stat_activity where pid=${backend!.pid}`
+            )[0]?.wait_event_type,
+        )
+        .toBe('Lock');
+      query.cancel();
+      await expect.poll(() => dials).toBe(2);
+      release.resolve();
+      expect((await result)[0]).toMatchObject({ value: 42 });
+      expect((await pool`select pg_backend_pid() pid`)[0]).toEqual(backend);
+    } finally {
+      release.resolve();
+      await blocking;
+      await pool.end({ timeout: 2 });
+      await observer.end({ timeout: 2 });
+    }
+  });
+
   it('resolves sql.close() across cold-start cancel, backoff cancel, and custom socket failures without stale ending state', async () => {
     const url = fixtureUrl();
     const proxySockets = new Set<Socket>();

@@ -114,6 +114,9 @@ function fixture() {
   };
 }
 
+const assetSourceBatch =
+  'from unnest(?::uuid[],?::uuid[]) p(asset_id,revision_id) join allrice_company_assets a';
+
 // Static row fixtures for the existing freeze/read functions. This records SQL
 // routing; it does not evaluate SQL scope predicates or prove PostgreSQL ACLs,
 // transaction isolation, locks, publication visibility, or rollback.
@@ -125,11 +128,12 @@ function reader(
   } = {},
 ) {
   const statements: string[] = [];
+  const assetSourceBatches: unknown[][] = [];
   const query = vi.fn<
     (
       ...args: [TemplateStringsArray | readonly string[], ...unknown[]]
     ) => unknown
-  >((parts) => {
+  >((parts, ...parameters) => {
     if (!('raw' in parts)) return { identifiers: parts };
     const text = parts.join('?').replace(/\s+/g, ' ').trim();
     if (!text || text.startsWith("a.active and e.status='active'"))
@@ -190,12 +194,17 @@ function reader(
             ],
       );
     }
-    if (text.includes('from allrice_company_assets a join')) {
+    if (text.includes(assetSourceBatch)) {
+      assetSourceBatches.push(parameters.slice(0, 4));
       return Promise.resolve([f.assetRow]);
     }
     throw Error(`unexpected_sql_fixture_query: ${text}`);
   });
-  return { sql: query as unknown as TransactionSql, statements };
+  return {
+    sql: query as unknown as TransactionSql,
+    statements,
+    assetSourceBatches,
+  };
 }
 
 function forbidPool() {
@@ -225,11 +234,14 @@ describe('employee runtime content preparation transaction forwarding', () => {
     expect(pool).not.toHaveBeenCalled();
     expect(personalSource).toHaveBeenCalledWith(f.input.instance, tx.sql);
     expect(content.layers[0]?.common).toEqual([f.reference]);
-    expect(
-      tx.statements.some((text) =>
-        text.includes('from allrice_company_assets a join'),
-      ),
-    ).toBe(true);
+    expect(tx.assetSourceBatches).toEqual([
+      [
+        [f.reference.contentId],
+        [f.reference.revisionId],
+        f.context.organizationId,
+        f.context.workspaceId,
+      ],
+    ]);
     const { checksum, ...index } = content;
     expect(checksum).toBe(runtimePolicyDigest(index));
     expect(JSON.stringify(content)).not.toContain(
@@ -257,16 +269,15 @@ describe('employee runtime content preparation transaction forwarding', () => {
     expect(pool).toHaveBeenCalledTimes(2);
     expect(personalSource).toHaveBeenCalledWith(f.input.instance, freeze.sql);
     expect(content.layers[0]?.common).toEqual([f.reference]);
-    expect(
-      freeze.statements.some((text) =>
-        text.includes('from allrice_company_assets a join'),
-      ),
-    ).toBe(false);
-    expect(
-      read.statements.some((text) =>
-        text.includes('from allrice_company_assets a join'),
-      ),
-    ).toBe(true);
+    expect(freeze.assetSourceBatches).toEqual([]);
+    expect(read.assetSourceBatches).toEqual([
+      [
+        [f.reference.contentId],
+        [f.reference.revisionId],
+        f.context.organizationId,
+        f.context.workspaceId,
+      ],
+    ]);
   });
 
   it('propagates freeze errors before the body read', async () => {

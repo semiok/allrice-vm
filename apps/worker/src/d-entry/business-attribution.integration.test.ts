@@ -32,6 +32,7 @@ import {
   createDEntryCutoverGateStore,
   createDEntryTaskQueue,
   createEmployeeInstance,
+  createPersonalEmployeeMemory,
   createSession,
   dEntryReleasePolicyKey,
   dEntryGoalRoundFromModelReceipt,
@@ -304,12 +305,14 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
       });
     }
     async function seedMemory(member: typeof a, summary: string) {
-      const id = randomUUID();
-      await db`insert into allrice_memories(id,organization_id,workspace_id,employee_id,owner_id,instance_id,
-        content,summary,details,source_type,lifecycle_state,trust_level)
-        values(${id},${f.org},${f.workspace},${member.employeeId},${f.user},${member.employee.id},
-        ${summary + '\nprivate detail'},${summary},'private detail','user','durable','user_confirmed')`;
-      return id;
+      const memory = await createPersonalEmployeeMemory(context!, {
+        workspaceId: f.workspace,
+        instanceId: member.employee.id,
+        idempotencyKey: randomUUID(),
+        summary,
+        details: 'private detail',
+      });
+      return memory.id;
     }
     async function child(member = a) {
       const parent = member.address.nativeSessionId;

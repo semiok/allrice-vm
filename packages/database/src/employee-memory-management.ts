@@ -12,7 +12,8 @@ import {
 } from '@allrice/contracts';
 import {
   activeMemory,
-  residentPrefix,
+  qualifiedResidentRows,
+  residentCandidates,
 } from './workspace/employee-memory-read.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 import { getDatabase } from './core/client.ts';
@@ -166,8 +167,13 @@ async function readManaged(
   const pageVersion = runtimePolicyDigest({ version, ordering, scope, search });
   if ((activeCursor || pendingCursor) && expected !== pageVersion)
     throw new EmployeeMemoryConflict();
-  const { prefix } = await residentPrefix(tx, scope);
-  const selected = new Set(prefix.map((row) => row.id));
+  const resident = await qualifiedResidentRows(
+    tx,
+    scope,
+    await residentCandidates(tx, scope),
+    { lock: false },
+  );
+  const selected = new Set(resident.map((row) => row.id));
   function page(isActive: boolean, cursor?: string) {
     const [time, id] = cursor?.split('/') ?? [];
     const order = isActive

@@ -1700,7 +1700,16 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
             invokeNative(retry).then((result) => ({ result })),
             nextFrame.then((frame) => ({ frame })),
           ]),
-        ).toMatchObject({ result: unknown });
+        ).toMatchObject({
+          result: {
+            isError: true,
+            error: {
+              message: '前一项记忆操作的结果待核对。本项未执行。',
+              info: { code: 'MEMORY_PREDECESSOR_UNKNOWN' },
+            },
+          },
+        });
+        expect(runs).toBe(0);
         f.end(1);
         expect(await nextFrame).toBe('ended');
         return;

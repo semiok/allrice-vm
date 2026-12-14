@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   UuidSchema,
   ApplicationBuiltinModulesProjectionSchema,
+  nativeMemoryRememberVersion,
   type AdoptedHumanSourceProjection,
   type RequestContext,
   type StoredHumanSourceSelectorProjection,
@@ -25,7 +26,25 @@ import {
   readLockedNativeMemoryAuthority,
   type readLockedNativeMemoryScopeAuthority,
 } from './memory-runtime-current.ts';
-import { runtimePolicyDigest } from './runtime-policy-digest.ts';
+import {
+  RuntimePolicyError,
+  runtimePolicyDigest,
+} from './runtime-policy-digest.ts';
+import {
+  memoryBusinessScope,
+  nativeMemorySource,
+  nativeMemoryOperationKey,
+} from './memory-native-source.ts';
+import {
+  EmployeeMemoryConflict,
+  type EmployeeMemoryScope,
+} from './workspace/employee-memory.ts';
+import { memoryPairDigest } from './workspace/employee-memory-primitives.ts';
+import {
+  verifyReceipt,
+  type MemoryActionReceipt,
+} from './workspace/memory-action.ts';
+import type { SourceQualifier } from './memory-pins.ts';
 
 export type NativeMemoryRootObservation = Readonly<
   ({ mode: 'issue'; nativeRequestRef: string } | { mode: 'restore' }) & {
@@ -75,7 +94,7 @@ const deny = (): never => {
 
 function project(
   evidence: Evidence,
-  authority: SourceAuthority,
+  authority: Pick<SourceAuthority, 'scope'>,
 ): MemoryRuntimeExecution {
   const { original, call, nativeRequestRef } = evidence;
   const nativeCall = call
@@ -107,6 +126,7 @@ function project(
     nativeSessionRef: nativeCall?.sessionRef ?? original.rootSessionRef,
     parentSessionRef: nativeCall?.parentSessionRef ?? null,
     moduleConfigRevisionRef: original.moduleConfigRevisionRef,
+    ...(call?.tool.memoryFact && { memoryFact: call.tool.memoryFact }),
     moduleOrigin: {
       kind: 'builtin',
       moduleId: 'employee-memory',
@@ -160,6 +180,136 @@ function source(
     : { ...value, kind: human.kind };
 }
 
+/** The already authorized management or business reader can independently
+ * qualify an active memory. No original login, Guest or conversation body is
+ * read or reactivated. The caller controls whether the snapshot needs locks. */
+export function residentNativeSourceQualifier(
+  tx: Sql | TransactionSql,
+  scope: EmployeeMemoryScope,
+  lock: boolean,
+): SourceQualifier {
+  return async (rows, roots) => {
+    const expectedScope = memoryBusinessScope(scope);
+    const candidates = rows.flatMap((row) => {
+      const stored = nativeMemorySource(row.metadata, true);
+      return row.native_source &&
+        row.source_type === 'message' &&
+        row.source_id === null &&
+        stored &&
+        isDeepStrictEqual(stored.scope, expectedScope) &&
+        UuidSchema.safeParse(stored.nativeCall.callRef).success
+        ? [{ id: row.id, stored, key: nativeMemoryOperationKey(stored) }]
+        : [];
+    });
+    if (!candidates.length) return { allowed: new Set<string>() };
+    const records = await readStoredMemoryEvidenceBatch(
+      tx,
+      {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+        personId: scope.ownerId,
+        employeeInstanceId: scope.instanceId,
+      },
+      candidates.map(({ stored }) => stored),
+      roots,
+      lock,
+    );
+    const byRef = new Map(
+      records.map((record) => [record.nativeRequestRef, record]),
+    );
+    const applied = await tx<
+      {
+        operation_key: string;
+        memory_id: string;
+        request_digest: string;
+        response: MemoryActionReceipt;
+        summary: string;
+        details: string | null;
+      }[]
+    >`
+      select op.operation_key,op.memory_id,op.request_digest,op.response,r.summary,r.details
+      from allrice_employee_memory_operations op
+      join allrice_memories m on m.id=op.memory_id and m.organization_id=op.organization_id
+        and m.workspace_id=op.workspace_id and m.owner_id=op.owner_id and m.instance_id=op.instance_id
+      join allrice_memory_revisions r on r.memory_id=m.id and r.organization_id=m.organization_id
+        and r.workspace_id=m.workspace_id and r.revision=1 and r.trust_level='derived'
+        and r.changed_by=op.owner_id and r.summary is not null
+      where op.operation_key=any(${[...new Set(candidates.map(({ key }) => key))]}::text[])
+        and op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
+        and op.owner_id=${scope.ownerId} and op.instance_id=${scope.instanceId}
+        and m.metadata->>'operationKey'=op.operation_key
+        and op.operation in ('create','correct') and op.response->>'status'='applied'
+        and op.response->>'revision'='1'
+        and (m.revision=1 or ((select count(*) from allrice_memory_revisions history
+          where history.memory_id=m.id and history.revision<=m.revision)=m.revision and not exists (
+          select 1 from allrice_memory_revisions later
+          where later.memory_id=m.id and later.revision>1 and later.revision<=m.revision
+            and (later.changed_by<>m.owner_id or (
+              not (m.archived_at is not null and later.revision=m.revision)
+              and not exists (
+                select 1 from allrice_employee_memory_operations correction
+                where correction.organization_id=m.organization_id and correction.workspace_id=m.workspace_id
+                  and correction.owner_id=m.owner_id and correction.instance_id=m.instance_id
+                  and correction.memory_id=m.id and correction.operation='correct'
+                  and correction.response->>'revision'=later.revision::text
+                  and correction.response->>'version' is distinct from '3'
+              )
+            ))
+        )))`;
+    const byKey = new Map(applied.map((row) => [row.operation_key, row]));
+    const allowed = new Set<string>();
+    for (const { id, stored, key } of candidates) {
+      const record = byRef.get(stored.nativeCall.callRef);
+      const operation = byKey.get(key);
+      if (!record || !operation || operation.memory_id !== id) continue;
+      const { binding, nativeOwnerRef, nativeProfileRef } = project(record, {
+        scope: expectedScope,
+      });
+      const human = observedHuman(record.call);
+      if (
+        stored.threadId === binding.threadId &&
+        stored.b === binding.b &&
+        stored.executionBoundaryRef === binding.executionBoundaryRef &&
+        stored.rootOriginRef === binding.rootOriginRef &&
+        isDeepStrictEqual(stored.nativeCall, binding.nativeCall) &&
+        stored.sourceRef ===
+          runtimePolicyDigest(record.call.tool.human.occurrence) &&
+        stored.nativeOwnerRef === nativeOwnerRef &&
+        stored.nativeProfileRef === nativeProfileRef &&
+        stored.kind === human.kind &&
+        stored.proof.version === human.proofVersion &&
+        stored.proof.digest === human.proofDigest
+      ) {
+        if (
+          stored.nativeCall.toolVersion === nativeMemoryRememberVersion &&
+          (!record.call.tool.memoryFact ||
+            record.call.tool.memoryFact.actionDigest !==
+              operation.response.nativeFactDigest ||
+            operation.response.originalPairDigest !==
+              memoryPairDigest(operation))
+        )
+          continue;
+        try {
+          verifyReceipt(
+            scope,
+            key,
+            operation.request_digest,
+            operation.response,
+            runtimePolicyDigest(stored),
+          );
+          allowed.add(id);
+        } catch (error) {
+          if (!(
+            error instanceof EmployeeMemoryConflict ||
+            error instanceof RuntimePolicyError
+          ))
+            throw error;
+        }
+      }
+    }
+    return { allowed };
+  };
+}
 export async function readWorkflowStoredMemorySource(
   tx: Sql | TransactionSql,
   context: RequestContext,
@@ -351,16 +501,21 @@ export function workflowMemoryRuntime(
             source: source(evidence, authority()),
           };
         },
-        async storedSources(selectors, roots) {
-          const selected = authority();
-          const records = await readStoredMemoryEvidenceBatch(
+        async qualifyStoredSources(rows, roots) {
+          const scope = authority().scope;
+          const result = await residentNativeSourceQualifier(
             tx,
-            selected.identity,
-            selectors,
-            roots,
-          );
+            {
+              organizationId: scope.organizationId,
+              workspaceId: scope.workspaceId,
+              ownerId: scope.ownerId,
+              instanceId: scope.employeeInstanceId,
+              employeeId: scope.employeeId,
+            },
+            true,
+          )(rows, roots);
           signal.throwIfAborted();
-          return records.map((r) => source(r, selected));
+          return result;
         },
         async storedSource(selector) {
           return readWorkflowStoredMemorySource(
