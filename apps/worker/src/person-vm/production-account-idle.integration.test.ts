@@ -1351,10 +1351,10 @@ suite('production account idle ownership', () => {
                       code: '55P03',
                     }),
                   );
-                const recheck = vi.fn(async (active: AbortSignal) => {
+                const recheck = vi.fn<typeof verify>(async (active, tx) => {
                   if (recheck.mock.calls.length === 1)
                     await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
-                  await verify(active);
+                  await verify(active, tx);
                 });
                 try {
                   return await choose(binding, adapter, caller, recheck);

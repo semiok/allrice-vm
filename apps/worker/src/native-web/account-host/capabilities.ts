@@ -1280,6 +1280,11 @@ export function createAccountHostCapabilityHandler(
           throw denied();
       };
       assertBinding(origin);
+      // The legacy reverse read can wait in egress admission after the
+      // origin lookup. Verify the live job at the start of model selection.
+      await readWithCurrentHost(checking, (active) =>
+        assertExact(entry, active, true, job.jobId, { shortRead: true }),
+      );
       let selected: Awaited<ReturnType<typeof readAccountModelForGuest>>;
       try {
         selected = await readAccountModelForGuest(

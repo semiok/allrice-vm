@@ -2119,9 +2119,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       expect(returnedToOldRoom.result).toMatchObject({ isError: false });
       for (const interruption of [
-        { command: 'read-ant-collab-grant', delayMs: 1_250 },
-        { command: 'read-subagent-grant', delayMs: 2_250 },
-        { command: 'read-ant-collab-grant', delayMs: 45, disconnect: true },
+        {
+          command: 'read-ant-collab-grant',
+          delayMs: 1_250,
+          abortExpected: false,
+        },
+        { command: 'read-subagent-grant', delayMs: 2_250, abortExpected: true },
+        {
+          command: 'read-ant-collab-grant',
+          delayMs: 45,
+          disconnect: true,
+          abortExpected: true,
+        },
       ] as const) {
         const fault = { ...interruption, reads: 0, aborted: false };
         delayedGrant = fault;
@@ -2134,7 +2143,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         } finally {
           delayedGrant = undefined;
         }
-        expect(fault).toMatchObject({ aborted: true });
+        expect(fault).toMatchObject({ aborted: interruption.abortExpected });
         expect(fault.reads).toBeGreaterThanOrEqual(3);
       }
       const instruction = '请独立报一个整数。';
