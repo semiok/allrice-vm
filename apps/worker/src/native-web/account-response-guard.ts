@@ -4,6 +4,11 @@ export const accountResponseGuard = new WeakMap<
   (
     | { verify(signal: AbortSignal): Promise<void> }
     | {
+        skillFence: string;
+        verify(signal: AbortSignal): Promise<void>;
+        assertCurrent(): void;
+      }
+    | {
         publish(
           write: (body?: string) => void,
           signal: AbortSignal,

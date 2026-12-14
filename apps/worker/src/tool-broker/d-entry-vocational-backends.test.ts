@@ -87,24 +87,39 @@ it('builds a correction from the pins that survive delivery', () => {
     code: missing.code,
     text: missing.message,
   });
-  const office = {
-    revision: current.revision,
-    source: {
-      ...source('office', 'current', 'references/docx.md').source,
-      tier: 'builtin' as const,
-    },
-  };
-  expect(
-    skillResourceRejection(
-      new DEntryVocationalInputError(unknown.message, unknown.code, 'docx'),
-      [current],
-      office,
-    ),
-  ).toMatchObject({
-    text: expect.stringContaining('office，正文附有 references/docx.md'),
-    skillSource: { name: 'office', revision: 'current' },
-  });
 });
+
+it.each([
+  ['word', 'docx'],
+  ['excel', 'xlsx'],
+  ['powerpoint', 'pptx'],
+])(
+  'points %s/%s to the authorized three-format Office guide',
+  (alias, format) => {
+    const resources = ['docx', 'xlsx', 'pptx'].map((name) => ({
+      path: `references/${name}.md`,
+      bytes: 100,
+      checksum: 'sha256:' + '1'.repeat(64),
+    }));
+    const office = {
+      revision: 'current',
+      source: { name: 'office', tier: 'builtin' as const, resources },
+    };
+    for (const skill of [alias, format, 'office']) {
+      const error = new DEntryVocationalInputError(
+        '当前无法读取该技能。',
+        skill === 'office'
+          ? 'TOOL_SKILL_RESOURCE_NOT_FOUND'
+          : 'TOOL_SKILL_NOT_AVAILABLE',
+        skill,
+      );
+      expect(skillResourceRejection(error, [office], office)).toMatchObject({
+        text: '当前无法读取该技能。 请使用原生 skill 加载 office，正文包含 Word、Excel 和 PowerPoint 对应的 docx、xlsx、pptx 指南。',
+        skillSource: { name: 'office', revision: 'current' },
+      });
+    }
+  },
+);
 
 it('classifies skill resource errors before reading any bytes and retains the checksum guard', async () => {
   const bytes = Buffer.from('authorized resource');

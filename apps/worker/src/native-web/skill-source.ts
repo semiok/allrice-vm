@@ -10,6 +10,7 @@ import {
   skillBytesChecksum,
   subscribeDEntrySkillChanges,
   withQueuedDatabaseRead,
+  withDatabaseShortRead,
 } from '@allrice/database';
 import {
   type DEntryScopeIssue,
@@ -186,7 +187,6 @@ export function nativeWebSkillSource(
     read: PrincipalSkillRead,
     signal: AbortSignal,
   ): Promise<PrincipalSkillResult> => {
-    const db = getDatabase();
     const name = read.kind === 'body' ? read.name : undefined;
     if (account && name !== undefined)
       await vm.assertCurrentBinding(context, binding, signal, {
@@ -195,8 +195,9 @@ export function nativeWebSkillSource(
     else await vm.assertCurrentBinding(context, binding, signal);
     signal.throwIfAborted();
     const audits: (() => Promise<void>)[] = [];
-    const snapshot = await withQueuedDatabaseRead(signal, () =>
-      db.begin('isolation level repeatable read read only', async (tx) => {
+    const snapshot = await withDatabaseShortRead(
+      signal,
+      async (tx, signal) => {
         signal.throwIfAborted();
         const current = await requireDEntryNativeIdentity(context, selection, {
           tx,
@@ -228,7 +229,9 @@ export function nativeWebSkillSource(
         );
         signal.throwIfAborted();
         return { fence, packEnabled, official, platform, personal };
-      }),
+      },
+      getDatabase(),
+      { repeatableRead: true },
     ).finally(async () => {
       for (const record of audits) await record();
     });
@@ -314,13 +317,16 @@ export function nativeWebSkillSource(
     // Asset reads can outlive a VM lease. Refresh that lease before comparing
     // the final SQL revision so a change during the refresh cannot disclose.
     await vm.assertCurrentBinding(context, binding, signal);
-    const current = await readSkillDispatchFence(
-      identity,
-      signal,
-      db,
-      undefined,
-      context.sessionId,
+    const current = await withQueuedDatabaseRead(signal, () =>
+      readSkillDispatchFence(
+        identity,
+        signal,
+        getDatabase(),
+        undefined,
+        context.sessionId,
+      ),
     );
+    signal.throwIfAborted();
     if (current !== snapshot.fence)
       throw new SkillAuthorityError('revision_changed');
     if (read.kind === 'body')
@@ -356,6 +362,7 @@ export function nativeWebSkillSource(
       signal: AbortSignal,
       changed: () => void,
       lost: (error: unknown) => void,
+      setup?: AbortSignal,
     ) {
       return subscribeDEntrySkillChanges(
         identity,
@@ -363,6 +370,7 @@ export function nativeWebSkillSource(
         signal,
         changed,
         lost,
+        setup,
       );
     },
   };

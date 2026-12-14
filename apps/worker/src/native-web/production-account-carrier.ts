@@ -1959,6 +1959,7 @@ export function createProductionAccountCarrier(
         scope: DEntryPrincipalControlScope,
         scopeId: string,
         signal: AbortSignal,
+        holdForPublication: () => () => void,
       ) => Promise<T>,
       carrierChecked?: true,
     ) {
@@ -1979,13 +1980,22 @@ export function createProductionAccountCarrier(
       };
       signal.throwIfAborted();
       const activity = native.owner.acquirePrincipal(issue, signal, context);
+      let held = false;
+      const holdForPublication = () => {
+        held = true;
+        return () => {
+          void activity.close().catch(() => {
+            console.error('[d-entry skills] publication scope close failed');
+          });
+        };
+      };
       try {
         const scope = await activity.run(signal);
         return await withLinkedAbortSignal([scope.revoked, signal], (active) =>
-          run(scope, issue.scopeId, active),
+          run(scope, issue.scopeId, active, holdForPublication),
         );
       } finally {
-        await activity.close();
+        if (!held) await activity.close();
       }
     }
 
@@ -3304,7 +3314,7 @@ export function createProductionAccountCarrier(
               context,
               facts,
               team?.signal ?? signal,
-              async (scope, scopeId, active) => {
+              async (scope, scopeId, active, holdForPublication) => {
                 try {
                   if (method === 'session/attachment' && checked) {
                     const result = await scope.invoke(
@@ -3441,6 +3451,26 @@ export function createProductionAccountCarrier(
                     value === undefined ? undefined : z.json().parse(value),
                     result.attachments,
                   );
+                  if (method === 'skills/list') {
+                    const observation = result.skillObservation;
+                    if (!observation || !checked || checked.resource.teamSource)
+                      throw denied();
+                    const guard = scope.pinSkillPublication?.(observation);
+                    if (!guard) throw denied();
+                    await guard.verify(active);
+                    if (hasDEntryAccountPublicationCapture()) {
+                      captureDEntryAccountPublicationSource(() => ({
+                        ...rootSource(checked.resource.root),
+                        skillFence: observation.fence,
+                      }));
+                      accountResponseGuard.set(reply, {
+                        ...guard,
+                        skillFence: observation.fence,
+                        release: holdForPublication(),
+                      });
+                    }
+                    return reply;
+                  }
                   if (checked)
                     return confirmTeamRead(
                       reply,

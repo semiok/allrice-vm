@@ -99,8 +99,10 @@ import {
 } from './production-account-control.js';
 import { waitForPromptFact } from './prompt-observation.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
+import { readAccountDispatchReceipt } from './account-task-observer.js';
 import { prepareAccountTeamReturn } from './account-team-return-authority.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import { createEmployeeTaskDispatcher } from './employee-task-queue.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import * as nativeSkills from './skill-source.js';
 import { createBrowserArtifacts } from '../../../../packages/dsh-web-composition/tests/browser-artifacts.ts';
@@ -457,7 +459,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         messageId?: string;
         delegated?: true;
         runtimeDispatch?: true;
-        stopSkillLoop?: true;
+        stopSkillLoopAfter?: number;
         beforeTool?: () => Promise<void>;
         nativeCalls: NativeCall[];
         nativeResults: { isError: boolean; text: string }[];
@@ -863,7 +865,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 (message: { source?: { kind?: string } }) =>
                   message.source?.kind === 'skill-catalog',
               );
-              expect(JSON.stringify(catalogs).includes('market-data')).toBe(
+              expect(
+                JSON.stringify(catalogs).includes('market-data'),
+                JSON.stringify({
+                  catalog: catalogs.map(
+                    (message: { source?: unknown }) => message.source,
+                  ),
+                  nativeCalls: turn.nativeCalls,
+                  recentSkillReads: reads.slice(-4),
+                }),
+              ).toBe(
                 turn.nativeCalls.some(
                   ({ name, args }) =>
                     name === 'skill' &&
@@ -1489,6 +1500,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         throw Error('Missing production model reference route');
       const originalPid = fixture.child.pid;
       const reads: unknown[] = [];
+      let churnVmPermitDuringBody = false;
+      let committedVmPermits = 0;
       const source = nativeSkills.nativeWebSkillSource;
       const skillProbe = vi
         .spyOn(nativeSkills, 'nativeWebSkillSource')
@@ -1497,9 +1510,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           return (
             real && {
               ...real,
-              async watch(signal, changed, lost) {
+              async watch(signal, changed, lost, setup) {
                 try {
-                  const observation = await real.watch(signal, changed, lost);
+                  const observation = await real.watch(
+                    signal,
+                    changed,
+                    lost,
+                    setup,
+                  );
                   reads.push('watch-ready');
                   return observation;
                 } catch (error) {
@@ -1510,6 +1528,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               async read(request, signal) {
                 try {
                   const response = await real.read(request, signal);
+                  if (churnVmPermitDuringBody && request.kind === 'body') {
+                    // Commit a real raw VM admission hint between the skill SQL
+                    // read and its notification delivery cut.
+                    churnVmPermitDuringBody = false;
+                    await db`update person_virtual_machines
+                      set admission_revision=admission_revision+1
+                      where person_id=${user}`;
+                    committedVmPermits++;
+                  }
                   reads.push({
                     request,
                     kind: response.kind,
@@ -1541,7 +1568,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'nativeCalls'
           | 'reply'
           | 'runtimeDispatch'
-          | 'stopSkillLoop'
+          | 'stopSkillLoopAfter'
         >,
         active: AbortSignal,
         report?: Awaited<ReturnType<typeof prepareAccountTeamReturn>>,
@@ -1654,7 +1681,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ]),
         ).resolves.toBe('ended');
         const expectedFrames =
-          turn.expected || turn.stopSkillLoop ? 2 : turn.nativeCalls.length + 1;
+          turn.stopSkillLoopAfter ??
+          (turn.expected ? 2 : turn.nativeCalls.length + 1);
         if (
           delayedGrant ||
           upgradeGrantTimeout ||
@@ -1759,7 +1787,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           moreCalls?: NativeCall[];
           prompt?: string;
           reply?: Turn['reply'];
-          stopSkillLoop?: true;
+          stopSkillLoopAfter?: number;
           queuedTicketId?: string;
           afterClaim?: () => Promise<void>;
         },
@@ -1806,7 +1834,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               : [],
             beforeTool: options?.beforeTool,
             reply: options?.reply,
-            stopSkillLoop: options?.stopSkillLoop,
+            stopSkillLoopAfter: options?.stopSkillLoopAfter,
           },
           signal,
         );
@@ -1816,7 +1844,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await queue.terminal(
             host,
             armed,
-            options?.stopSkillLoop ? 'failed' : 'succeeded',
+            options?.stopSkillLoopAfter ? 'failed' : 'succeeded',
             randomUUID(),
           ),
         ).toBe(true);
@@ -1969,7 +1997,49 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           signal,
         }),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
-      await change('disable');
+      const pageId = randomUUID();
+      const observedPage = fixture.owner.acquirePrincipal(
+        {
+          scopeId: pageId,
+          access: 'page',
+          identity,
+          root: {
+            nativeSessionId: SessionId(sessionId),
+            rootOriginDigest: 'fixture-native-create-proof',
+            rootBindingRef: 'fixture-owner-root',
+          },
+        },
+        signal,
+        context,
+      );
+      try {
+        const page = await observedPage.run(signal);
+        const catalog = await page.invokePage(
+          {
+            kind: 'page',
+            scopeId: pageId,
+            endpoint: 'skills/list',
+            args: { request: { sessionId } },
+          },
+          signal,
+        );
+        expect(catalog.value).toMatchObject({
+          skills: expect.arrayContaining([
+            expect.objectContaining({ name: market.name }),
+          ]),
+        });
+        if (!catalog.skillObservation || !page.pinSkillPublication)
+          throw Error('Missing scoped native catalog observation');
+        const publication = page.pinSkillPublication(catalog.skillObservation);
+        await publication.verify(signal);
+        await change('disable');
+        await expect(publication.verify(signal)).rejects.toHaveProperty(
+          'reason',
+          'catalog_changed',
+        );
+      } finally {
+        await observedPage.close();
+      }
       await prompt(false);
       await assertTerminalWrite();
       expect(teamReadCount).toBeGreaterThanOrEqual(7);
@@ -2252,7 +2322,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     upstreamUnavailable: false,
                     runtimeDispatch: true,
                     nativeCalls: checksSkillRepeat
-                      ? Array.from({ length: 4 }, () => ({
+                      ? Array.from({ length: 3 }, () => ({
                           name: 'skill',
                           args: { name: market.name },
                         }))
@@ -2380,7 +2450,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     isError: false,
                     text: expect.stringContaining(instructions),
                   },
-                  repeatedSkillResult,
                   repeatedSkillResult,
                   repeatedSkillResult,
                 ]);
@@ -2639,6 +2708,135 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(directRoster.colleagues).not.toContainEqual(
         expect.objectContaining({ id: colleague.id }),
       );
+      const repeatedDelegation = await prompt(
+        false,
+        false,
+        {
+          name: DEntryDelegationToolName,
+          args: {
+            operation: 'delegate',
+            employeeInstanceId: colleague.id,
+            instructions: '独立核对市场技能的授权目录。',
+          },
+        },
+        { reply: () => '已委派技能目录核对。' },
+      );
+      expect(repeatedDelegation.terminal.reason).toBe('completed');
+      const repeatedReceipt = z
+        .object({ state: z.literal('queued'), delegationId: z.string() })
+        .parse(JSON.parse(repeatedDelegation.result!.text));
+      const repeated = deliveries.get(repeatedReceipt.delegationId)!;
+      expect(repeated.root.employeeInstanceId).toBe(colleague.id);
+      await change('enable', colleague.id);
+      await teamControl(
+        {
+          ...(await teamControl(undefined, repeated.root.nativeSessionId)),
+          enabled: true,
+        },
+        repeated.root.nativeSessionId,
+      );
+      const repeatedTask = await claim(repeated.id);
+      const readRecipientInbox: Parameters<
+        typeof readAccountDispatchReceipt
+      >[0] = async (root, wanted, active) =>
+        z
+          .object({
+            messageId: z.string(),
+            cursor: z.number().int().nonnegative(),
+            terminal: z.enum(['succeeded', 'failed']).nullable(),
+          })
+          .nullable()
+          .parse(
+            await fixtureControl('read-inbox', { id: root, ...wanted }, active),
+          );
+      const recipient = await beginTurn(
+        repeatedTask,
+        repeated.root,
+        {
+          expected: false,
+          upstreamUnavailable: false,
+          runtimeDispatch: true,
+          nativeCalls: Array.from({ length: 5 }, () => ({
+            name: 'skill',
+            args: { name: market.name },
+          })),
+          stopSkillLoopAfter: 4,
+        },
+        signal,
+      );
+      const acceptedRecipient = await readAccountDispatchReceipt(
+        readRecipientInbox,
+        repeatedTask,
+        signal,
+        recipient.ack.messageId,
+      );
+      if (!acceptedRecipient)
+        throw Error('Missing native recipient acceptance');
+      expect(await queue.accepted(host, repeatedTask, acceptedRecipient)).toBe(
+        true,
+      );
+      expect((await finishTurn(recipient)).reason).toBe('aborted');
+      expect(recipient.turn.nativeResults).toEqual([
+        { isError: false, text: expect.stringContaining(instructions) },
+        repeatedSkillResult,
+        repeatedSkillResult,
+      ]);
+      const observeRecipient = vi.fn(
+        async (task: DEntryTaskClaim, active: AbortSignal) => {
+          const attempt = task.attempt!;
+          expect(task.id).toBe(repeatedTask.id);
+          const receipt = await readRecipientInbox(
+            task.nativeSessionId,
+            {
+              requestId: task.requestId,
+              source: 'delegation',
+              messageId: recipient.ack.messageId,
+            },
+            active,
+          );
+          if (receipt?.terminal !== 'failed')
+            throw Error('Missing native abort terminal');
+          expect(receipt.messageId).toBe(recipient.ack.messageId);
+          expect(receipt.cursor).toBe(acceptedRecipient.cursor);
+          return {
+            kind: receipt.terminal,
+            executionId: task.id,
+            attemptId: attempt.attemptId,
+            receiptId: receipt.messageId,
+            acceptance: {
+              messageId: receipt.messageId,
+              cursor: receipt.cursor,
+              receiptId: receipt.messageId,
+            },
+          };
+        },
+      );
+      const cancelledRecipient = createEmployeeTaskDispatcher({
+        host,
+        queue,
+        lifetime: signal,
+        sessionNative: nativePort,
+        sessionAuthority: createEmployeeSessionAuthority(nativePort),
+        scheduleAuthority: { withCurrent: unexpected },
+        recoveryAuthority: { withCurrent: unexpected },
+        nativeInbox: {
+          send: unexpected,
+          resume: unexpected,
+          observe: observeRecipient,
+        },
+      });
+      await expect(
+        cancelledRecipient.observeRunning(signal, [repeatedTask.id]),
+      ).resolves.toBe(true);
+      expect(observeRecipient).toHaveBeenCalledOnce();
+      await expect(cancelledRecipient.dispatchOne(signal)).resolves.toBe(false);
+      expect(await queue.reserve(host)).toBeNull();
+      expect(
+        await db`select state from allrice_d_entry_task_queue
+        where native_session_id=${repeated.root.nativeSessionId}
+          and source='delegation'`,
+      ).toEqual([{ state: 'failed' }]);
+      await change('disable', colleague.id);
       const {
         confirmEmployeePanelAuthoredSkill,
         readEmployeePanelAuthoredSkill,
@@ -2937,7 +3135,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let queuedAfterFailure: string | undefined;
       const stopped = await prompt(false, false, missingSkill, {
         moreCalls: [missingSkill, missingSkill],
-        stopSkillLoop: true,
+        stopSkillLoopAfter: 2,
         async afterClaim() {
           const requestId = randomUUID();
           const ticket = await queue.enqueuePrompt(
@@ -2973,14 +3171,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         throw Error('Expected a second A4 task before skill cancellation');
       reads.length = 0;
       const loadSkill = { name: 'skill', args: { name } };
+      churnVmPermitDuringBody = true;
       const load = await prompt(false, false, loadSkill, {
         queuedTicketId: queuedAfterFailure,
-        moreCalls: [loadSkill, loadSkill, loadSkill],
+        moreCalls: [loadSkill, loadSkill],
         reply(messages) {
           expectSkillRepeatReminder(messages);
           return '已按技能完成核对。';
         },
       });
+      expect(committedVmPermits).toBe(1);
       expect(load.result, JSON.stringify(reads)).toMatchObject({
         isError: false,
         text: expect.stringContaining(marker),
@@ -2988,6 +3188,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(load.terminal.reason).toBe('completed');
       expect(load.results.slice(1)).toEqual([
         repeatedSkillResult,
+        repeatedSkillResult,
+      ]);
+      const capped = await prompt(false, false, loadSkill, {
+        moreCalls: [loadSkill, loadSkill, loadSkill, loadSkill],
+        stopSkillLoopAfter: 4,
+      });
+      expect(capped.terminal.reason).toBe('aborted');
+      expect(capped.result).toMatchObject({
+        isError: false,
+        text: expect.stringContaining(marker),
+      });
+      expect(capped.results.slice(1)).toEqual([
         repeatedSkillResult,
         repeatedSkillResult,
       ]);

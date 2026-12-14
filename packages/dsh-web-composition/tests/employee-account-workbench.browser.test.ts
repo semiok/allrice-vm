@@ -39,6 +39,7 @@ import type {
   DEntryPageInput,
   DEntryPageNativeCall,
   DEntryPageNativeResult,
+  DEntryScopeIssue,
 } from '../../d-entry-principal/src/types';
 import * as releasedProfile from '../../../apps/worker/src/d-entry/released-profile';
 import {
@@ -69,6 +70,7 @@ import {
 import * as database from '../../database/src/core/client';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
 import { publishBrandMediaReference } from '../../../apps/worker/test/account-brand-media-reference.fixture';
+import { fixtureSkillPageAuthority } from '../../../apps/worker/test/account-skill-page.fixture';
 import { createRunAuthorityFixture } from '../../database/src/run-authority.fixture';
 import {
   createRuntimeFixtureDatabase,
@@ -3279,10 +3281,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       return { ok: true, value: [] };
                     },
                     acquirePrincipal(
-                      _issue: unknown,
-                      _signal: AbortSignal,
+                      issue: DEntryScopeIssue,
+                      lifetime: AbortSignal,
                       login: typeof context,
                     ) {
+                      const skills = fixtureSkillPageAuthority(
+                        db,
+                        issue.identity,
+                        login.sessionId,
+                        AbortSignal.any([lifetime, revoked.signal]),
+                      );
                       const hold =
                         heldAppearance.current?.loginId === login.sessionId
                           ? heldAppearance.current
@@ -3293,7 +3301,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           if (hold) await whileFixtureOpen(hold.release);
                           return {
                             revoked: revoked.signal,
-                            invokePage: sendNativeRpc,
+                            pinSkillPublication: skills.pinSkillPublication,
+                            invokePage(
+                              call: DEntryPageNativeCall,
+                              signal: AbortSignal,
+                            ) {
+                              return call.endpoint === 'skills/list'
+                                ? skills.seal(signal, () =>
+                                    sendNativeRpc(call, signal),
+                                  )
+                                : sendNativeRpc(call, signal);
+                            },
                             streamPage(
                               call: DEntryPageNativeCall,
                               signal: AbortSignal,
@@ -3383,7 +3401,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                               ),
                           };
                         },
-                        close: async () => {},
+                        close: async () => skills.close(),
                       };
                     },
                   },

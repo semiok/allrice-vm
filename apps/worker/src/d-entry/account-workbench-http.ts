@@ -2367,9 +2367,14 @@ export function createDEntryAccountWorkbenchHandlers(
           const checked = await awaitAccountAuthorityRead(active, () =>
             current(active),
           );
+          const skillGuard =
+            rpc.endpoint === 'skills/list' && guard && 'skillFence' in guard
+              ? guard
+              : undefined;
           const write = (body: Buffer | string = bytes) => {
             active.throwIfAborted();
             if (response.destroyed) return;
+            skillGuard?.assertCurrent();
             if (guard) response.once('close', release);
             response
               .writeHead(reply.status, {
@@ -2397,12 +2402,24 @@ export function createDEntryAccountWorkbenchHandlers(
               rpc.endpoint === 'session/attachment') &&
             capture.sources.length > 0 &&
             capture.sources.every((source) => source.a2WriteOpen === true);
-          if (guard && capture.owner && !previewGuard && !teamGuard) {
+          const pinnedSkill =
+            skillGuard &&
+            capture.sources.some(
+              (source) => source.skillFence === skillGuard.skillFence,
+            );
+          if (
+            guard &&
+            capture.owner &&
+            !previewGuard &&
+            !teamGuard &&
+            !pinnedSkill
+          ) {
             // These responses rely on a mutable proof local to the producer.
             // Their existing guard cannot cover a Web send.
             throw denied();
           }
           if (capture.owner) {
+            await skillGuard?.verify(active);
             // Preview and Team history responses already verified pre-read
             // authority before Guest I/O; publishBody extends the exact root +
             // delegation/colleague + A2 freeze proof through Worker and Web's

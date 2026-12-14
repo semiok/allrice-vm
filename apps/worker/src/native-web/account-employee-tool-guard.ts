@@ -39,6 +39,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type {
   ToolDefinition,
+  ToolDispatchExecution,
   ToolExecution,
   ToolExecutionResult,
   ToolExecutionSuccess,
@@ -63,7 +64,10 @@ import {
   type ReadAccountToolLease,
 } from './account-capabilities/team-lease.js';
 import type { AccountScheduleWrite } from './account-host/wire.js';
-import { installSkillLoadGuard } from './account-capabilities/skill-load.js';
+import {
+  installSkillLoadGuard,
+  type ExecuteSkillLoad,
+} from './account-capabilities/skill-load.js';
 import type { AppendSkillHistory } from './account-capabilities/skill-history.js';
 import {
   accountDisclosurePolicy,
@@ -209,7 +213,7 @@ function withoutHumanAccountTools(
 }
 
 export const accountEmployeeToolPromptProof =
-  'account-employee-tool-prompt-v21';
+  'account-employee-tool-prompt-v22';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 export const accountScienceProxyProof = 'account-managed-science-proxy-v1';
 
@@ -2671,10 +2675,58 @@ export function installAccountEmployeeToolGuard(
     ]);
   });
 
+  function committedAssistant(
+    exec: ToolDispatchExecution,
+    assistant?: AssistantMessage,
+  ) {
+    const calls = assistant?.content.filter(
+      (block) => block.type === 'tool-call' && block.id === exec.callId,
+    );
+    return calls?.length === 1 &&
+      calls[0]?.type === 'tool-call' &&
+      calls[0].name === exec.name
+      ? assistant
+      : undefined;
+  }
+
+  const skillLoads = options.skillLoads;
+  const skillDispatches = new WeakMap<
+    ToolDispatchExecution,
+    ExecuteSkillLoad
+  >();
+  if (skillLoads)
+    ctx.on(
+      'tools/execute',
+      (exec, next) => {
+        if (exec.name !== 'skill') return next();
+        const assistant = exec.agent && assistants.get(exec.agent.session);
+        // The Guest depends on the principal service. Prepend the budget to
+        // that service's discovery hook, including its initial scope read.
+        return skillLoads.execute(
+          exec,
+          exec.signal,
+          committedAssistant(exec, assistant)?.id,
+          async (load) => {
+            skillDispatches.set(exec, load);
+            try {
+              return await next();
+            } finally {
+              skillDispatches.delete(exec);
+            }
+          },
+        );
+      },
+      { prepend: true },
+    );
+
   ctx.on('tools/execute', async (exec, next) => {
     const access = approved(exec.agent, exec.name);
     if (!access) throw Error(unavailable);
+    const load = skillDispatches.get(exec);
+    if (exec.name === 'skill' && skillLoads && !load) throw Error(unavailable);
     const previous = exec.signal;
+    const assistant = assistants.get(access.agent.session);
+    const committed = committedAssistant(exec, assistant);
     if (
       ((isAccountAntCollabTool(exec.name) || isSubagentTool(exec.name)) &&
         options.brandMedia?.hasProtectedContext(access.agent, previous)) ||
@@ -2682,16 +2734,6 @@ export function installAccountEmployeeToolGuard(
         options.brandMedia?.blocksProtectedTransfer(access.agent, previous))
     )
       throw Error(unavailable);
-    const assistant = assistants.get(access.agent.session);
-    const calls = assistant?.content.filter(
-      (block) => block.type === 'tool-call' && block.id === exec.callId,
-    );
-    const committed =
-      calls?.length === 1 &&
-      calls[0]?.type === 'tool-call' &&
-      calls[0].name === exec.name
-        ? assistant
-        : undefined;
     const subagent = access.subagent && subagentDispatches.get(previous);
     if (
       access.subagent &&
@@ -2715,15 +2757,12 @@ export function installAccountEmployeeToolGuard(
         throw Error(unavailable);
       if (readToolLease) {
         const offered = offeredTeamTools.get(previous);
-        const call = calls?.[0];
         if (
           offered?.agent !== access.agent ||
           offered.epoch !== assembled.epoch ||
           offered.definitions.get(exec.name) !== access.definition ||
           !assistant ||
-          calls?.length !== 1 ||
-          call?.type !== 'tool-call' ||
-          call.name !== exec.name ||
+          committed !== assistant ||
           !offered.tools.some(
             (schema) =>
               schema.name === exec.name &&
@@ -2864,15 +2903,7 @@ export function installAccountEmployeeToolGuard(
           if ('timeoutMs' in args)
             assertShellTimeout(args.timeoutMs, options.shellInputError);
         }
-        return exec.name === 'skill' && options.skillLoads
-          ? options.skillLoads.execute(
-              exec,
-              previous,
-              binding,
-              committed?.id,
-              next,
-            )
-          : next();
+        return load ? load(next) : next();
       };
       if (vocational || epoch) await assertCurrent(read);
       else if (access.ant && usesToolLease(access.agent))

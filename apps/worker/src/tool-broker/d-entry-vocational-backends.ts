@@ -193,19 +193,25 @@ export function skillResourceRejection(
     revision,
   });
   const exact = pinned.find(({ source }) => source.name === error.skill);
+  const officeGuide = exact ?? office;
   if (
-    !exact &&
-    ['word', 'docx', 'office'].includes(error.skill ?? '') &&
-    office?.source.name === 'office' &&
-    office.source.tier === 'builtin' &&
-    office.source.resources.some(({ path }) => path === 'references/docx.md')
+    ['office', 'word', 'docx', 'excel', 'xlsx', 'powerpoint', 'pptx'].includes(
+      error.skill?.toLowerCase() ?? '',
+    ) &&
+    officeGuide?.source.name === 'office' &&
+    officeGuide.source.tier === 'builtin' &&
+    ['docx', 'xlsx', 'pptx'].every((format) =>
+      officeGuide.source.resources.some(
+        ({ path }) => path === `references/${format}.md`,
+      ),
+    )
   ) {
     return {
       ...rejection,
       text:
         rejection.text +
-        ' Word 指南请用原生 skill 加载 office，正文附有 references/docx.md。',
-      skillSource: skillSource(office),
+        ' 请使用原生 skill 加载 office，正文包含 Word、Excel 和 PowerPoint 对应的 docx、xlsx、pptx 指南。',
+      skillSource: skillSource(officeGuide),
     };
   }
   const hint =

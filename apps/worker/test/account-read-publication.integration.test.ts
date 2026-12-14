@@ -15,7 +15,9 @@ import { Socket, type AddressInfo } from 'node:net';
 import {
   dEntryEmployeeAgentPresetId,
   type DEntryAccountHostKey,
+  type RequestContext,
 } from '@allrice/contracts';
+import type { DEntryScopeIssue } from '@allrice/d-entry-principal/types';
 import {
   accountPublicationClaimPrefix,
   accountPublicationHeader,
@@ -105,6 +107,7 @@ import {
 } from '../src/d-entry/account-workbench-http.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import { fixtureSkillPageAuthority } from './account-skill-page.fixture.js';
 import { createProductionEgressAuthority } from '../src/person-vm/production-egress-authority.js';
 import { bindProductionAccountControl } from '../src/person-vm/production-sources.js';
 
@@ -2613,86 +2616,104 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       const fakeOwner = {
         revoked: stop.signal,
-        acquirePrincipal: () => ({
-          async run() {
-            return {
-              opened: { followWithdrawals: true },
-              revoked: stop.signal,
-              async invoke(call: { endpoint: string; args: unknown }) {
-                guestInvocations.push(call);
-                return {
-                  endpoint: call.endpoint,
-                  value: {
-                    attachment: {
-                      attachmentId: 'att-child-1',
-                      mediaType: 'image/png',
-                      bytes: 16,
-                      width: 1,
-                      height: 1,
-                    },
-                    data: Buffer.from('CHILD_ATTACHMENT').toString('base64'),
-                  },
-                };
-              },
-              async invokePage(call: { endpoint: string; args: unknown }) {
-                guestInvocations.push(call);
-                if (call.endpoint === 'allrice/follow-publication') {
+        acquirePrincipal(
+          issue: DEntryScopeIssue,
+          caller: AbortSignal,
+          login: RequestContext,
+        ) {
+          const skills = fixtureSkillPageAuthority(
+            db,
+            issue.identity,
+            login.sessionId,
+            AbortSignal.any([caller, stop.signal]),
+          );
+          return {
+            async run() {
+              return {
+                opened: { followWithdrawals: true },
+                revoked: stop.signal,
+                pinSkillPublication: skills.pinSkillPublication,
+                async invoke(call: { endpoint: string; args: unknown }) {
+                  guestInvocations.push(call);
                   return {
                     endpoint: call.endpoint,
                     value: {
-                      validForMs: 1000,
-                      value: {
-                        type: 'snapshot',
-                        events: ['CHILD_FOLLOW_FRAME'],
+                      attachment: {
+                        attachmentId: 'att-child-1',
+                        mediaType: 'image/png',
+                        bytes: 16,
+                        width: 1,
+                        height: 1,
                       },
+                      data: Buffer.from('CHILD_ATTACHMENT').toString('base64'),
                     },
-                    attachments: [],
                   };
-                }
-                if (call.endpoint === 'session/projections') {
+                },
+                async invokePage(
+                  call: { endpoint: string; args: unknown },
+                  active: AbortSignal,
+                ) {
+                  guestInvocations.push(call);
+                  if (call.endpoint === 'allrice/follow-publication') {
+                    return {
+                      endpoint: call.endpoint,
+                      value: {
+                        validForMs: 1000,
+                        value: {
+                          type: 'snapshot',
+                          events: ['CHILD_FOLLOW_FRAME'],
+                        },
+                      },
+                      attachments: [],
+                    };
+                  }
+                  if (call.endpoint === 'session/projections') {
+                    return {
+                      endpoint: call.endpoint,
+                      value: {
+                        kind: 'sequenced',
+                        asOfSeq: 1,
+                        values: { title: 'Child Title' },
+                      },
+                      attachments: [],
+                    };
+                  }
+                  if (call.endpoint === 'skills/list') {
+                    return skills.seal(active, async () => ({
+                      endpoint: call.endpoint,
+                      value: {
+                        skills: [
+                          { name: 'child-skill', description: 'Fixture skill' },
+                        ],
+                      },
+                      attachments: [],
+                    }));
+                  }
                   return {
                     endpoint: call.endpoint,
-                    value: {
-                      kind: 'sequenced',
-                      asOfSeq: 1,
-                      values: { title: 'Child Title' },
-                    },
+                    value: childPagePayload,
                     attachments: [],
                   };
-                }
-                if (call.endpoint === 'skills/list') {
-                  return {
-                    endpoint: call.endpoint,
-                    value: {
-                      skills: [
-                        { name: 'child-skill', description: 'Fixture skill' },
-                      ],
-                    },
-                    attachments: [],
+                },
+                async *streamPage(call: {
+                  endpoint: string;
+                  args: unknown;
+                  scopeId: string;
+                }) {
+                  guestStreams.push(call);
+                  yield {
+                    scopeId: call.scopeId,
+                    value: { allriceFollowFrame: randomUUID() },
                   };
-                }
-                return {
-                  endpoint: call.endpoint,
-                  value: childPagePayload,
-                  attachments: [],
-                };
-              },
-              async *streamPage(call: {
-                endpoint: string;
-                args: unknown;
-                scopeId: string;
-              }) {
-                guestStreams.push(call);
-                yield {
-                  scopeId: call.scopeId,
-                  value: { allriceFollowFrame: randomUUID() },
-                };
-              },
-              async *stream() {},
-            };
-          },
-          async close() {},
-        }),
+                },
+                async *stream() {},
+              };
+            },
+            async close() {
+              skills.close();
+            },
+          };
+        },
       };
       const loadNext = createRequire(
         new URL('../../web/package.json', import.meta.url),

@@ -40,6 +40,10 @@ import {
   readDEntryAccountModelSelection,
 } from './d-entry-account-model-selection.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import {
+  matchesSkillDispatchFence,
+  SkillAuthorityError,
+} from './d-entry-skill-fence.ts';
 import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { readEmployeeMaterialsSciencePackState } from './science-citation-gate.ts';
@@ -82,6 +86,10 @@ const sourceSchema = z.object({
   modelSelectionRevision: z.int().nonnegative().nullable().optional(),
   modelRoutes: z.array(modelRouteSchema).optional(),
   a2WriteOpen: z.literal(true).optional(),
+  skillFence: z
+    .string()
+    .regex(/^sha256:[a-f0-9]{64}$/)
+    .optional(),
 });
 
 export const DEntryAccountPublicationSchema = z.strictObject({
@@ -1229,6 +1237,28 @@ export async function publishDEntryAccountOutput(
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
         throw error;
       });
+      for (const source of sources) {
+        if (!source.skillFence) continue;
+        if (!owner || !source.threadId || delegation)
+          throw new DEntryAccountPublicationSourceDenied();
+        const matches = await matchesSkillDispatchFence(
+          {
+            organizationId,
+            workspaceId,
+            personId,
+            employeeInstanceId: source.employeeInstanceId,
+            threadId: source.threadId,
+          },
+          source.skillFence,
+          active,
+          tx,
+        ).catch((error: unknown) => {
+          if (error instanceof SkillAuthorityError || isDenial(error))
+            throw new DEntryAccountPublicationSourceDenied();
+          throw error;
+        });
+        if (!matches) throw new DEntryAccountPublicationSourceDenied();
+      }
       if (
         delegation === 'team-with-grant' &&
         !(await readTeamTaskPluginGrant(

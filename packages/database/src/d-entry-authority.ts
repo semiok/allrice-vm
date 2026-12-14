@@ -2,6 +2,7 @@ import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
+import { addAbortListener } from 'node:events';
 import { Client } from 'pg';
 import type { Sql, TransactionSql } from 'postgres';
 import { randomUUID } from 'node:crypto';
@@ -13,7 +14,11 @@ import {
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
-import { getDatabase, registerDatabaseCloseHook } from './core/client.ts';
+import {
+  getDatabase,
+  registerDatabaseCloseHook,
+  withQueuedDatabaseRead,
+} from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import {
   dEntryAuthorityChannel,
@@ -235,18 +240,34 @@ export function createDEntryAuthorityFeed(
         void drainFences();
       });
     },
-    async subscribe(listener: Subscription, signal: AbortSignal) {
+    async subscribe(
+      listener: Subscription,
+      signal: AbortSignal,
+      setup?: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      setup?.throwIfAborted();
       const cancel = () => listener.lost(signal.reason);
       signal.addEventListener('abort', cancel, { once: true });
+      let waiting: Disposable | undefined;
       try {
-        // Cancellation does not abandon a pending database connect/LISTEN.
-        // Its actual promise still settles before the caller leaves setup.
-        await ready;
+        if (setup) {
+          // The process owns connect/LISTEN and joins the socket on shutdown.
+          // A bounded scope can detach its candidate before LISTEN settles.
+          await Promise.race([
+            ready,
+            new Promise<never>((_, reject) => {
+              waiting = addAbortListener(setup, () => reject(setup.reason));
+            }),
+          ]);
+          setup.throwIfAborted();
+        } else await ready;
         signal.throwIfAborted();
         if (failed) throw unavailable;
         listeners.add(listener);
         return () => listeners.delete(listener);
       } finally {
+        waiting?.[Symbol.dispose]();
         signal.removeEventListener('abort', cancel);
       }
     },
@@ -315,16 +336,7 @@ export async function subscribeDEntryAccountRouteChanges(
   sql = getDatabase(),
   source?: Feed,
 ) {
-  signal.throwIfAborted();
-  const [row] = await sql<{ schema: string; scoped_vm: boolean }[]>`
-    select current_schema() schema, exists (
-      select 1 from pg_trigger
-      where tgrelid=to_regclass('person_virtual_machines')
-        and tgname='allrice_d_entry_vm_route_changed'
-        and tgenabled in ('O','A')
-    ) scoped_vm`;
-  signal.throwIfAborted();
-  if (!row?.schema) throw new DataAccessError('authorization_denied');
+  const row = await readAuthorityHintSchema(sql, signal, true);
   const feed = source ?? defaultFeed();
   const close = await feed.subscribe(
     {
@@ -341,6 +353,27 @@ export async function subscribeDEntryAccountRouteChanges(
     signal,
   );
   return { close, throughCommit: feed.observeThroughCommit };
+}
+
+async function readAuthorityHintSchema(
+  sql: Sql,
+  signal: AbortSignal,
+  semanticVm: boolean,
+) {
+  signal.throwIfAborted();
+  const [row] = semanticVm
+    ? await sql<{ schema: string; scoped_vm: boolean }[]>`
+        select current_schema() schema, exists (
+          select 1 from pg_trigger
+          where tgrelid=to_regclass('person_virtual_machines')
+            and tgname='allrice_d_entry_vm_route_changed'
+            and tgenabled in ('O','A')
+        ) scoped_vm`
+    : await sql<{ schema: string; scoped_vm?: boolean }[]>`
+        select current_schema() schema`;
+  signal.throwIfAborted();
+  if (!row?.schema) throw new DataAccessError('authorization_denied');
+  return row;
 }
 
 export function matchesDEntryA2AuthorityHint(
@@ -393,13 +426,13 @@ export async function subscribeDEntryScopedChanges(
   threadId?: DEntryIdentity['threadId'],
   includeOfficialSkillChanges = false,
   accountTeam = false,
+  skillSetup?: AbortSignal,
 ) {
-  signal.throwIfAborted();
-  const [row] = await getDatabase()<
-    { schema: string }[]
-  >`select current_schema() schema`;
-  signal.throwIfAborted();
-  if (!row?.schema) throw new DataAccessError('authorization_denied');
+  const row = skillSetup
+    ? await withQueuedDatabaseRead(skillSetup, () =>
+        readAuthorityHintSchema(getDatabase(), skillSetup, true),
+      )
+    : await readAuthorityHintSchema(getDatabase(), signal, false);
   const feed = defaultFeed();
   const close = await feed.subscribe(
     {
@@ -409,7 +442,13 @@ export async function subscribeDEntryScopedChanges(
           change.table === 'person_virtual_machines' &&
           change.schema === '*'
         ) {
-          if (change.personId === identity.personId) changed();
+          // The skill observer consumes the 0275 semantic VM hints. Existing
+          // raw observers and schemas pending migration still fence on them.
+          if (
+            (!skillSetup || !row.scoped_vm) &&
+            change.personId === identity.personId
+          )
+            changed();
           return;
         }
         if (change.schema !== row.schema) return;
@@ -470,6 +509,7 @@ export async function subscribeDEntryScopedChanges(
       lost,
     },
     signal,
+    skillSetup,
   );
   return { close, throughCommit: feed.observeThroughCommit };
 }
@@ -487,6 +527,7 @@ export function subscribeDEntrySkillChanges(
   signal: AbortSignal,
   changed: () => void,
   lost: (error: unknown) => void,
+  setup = signal,
 ) {
   return subscribeDEntryScopedChanges(
     identity,
@@ -496,6 +537,8 @@ export function subscribeDEntrySkillChanges(
     lost,
     identity.threadId,
     true,
+    false,
+    setup,
   );
 }
 

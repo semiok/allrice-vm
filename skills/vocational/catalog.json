@@ -24,8 +24,8 @@
       "tier": "builtin",
       "version": "1.7.9",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:ca8c55c84c90f8a7c638d499427939b147baf530c37da4d6679fb0a65060cc49",
-      "contentChecksum": "sha256:f44c20404a14b5083c9bd6fdcff03b8142c4fdf52c55b7f22248bef8ad959076",
+      "sourceChecksum": "sha256:0adb52905d946bf2f57a2f7619c3fb2f46bac523c5e21efdc278644688d1cbf2",
+      "contentChecksum": "sha256:e28757f88f6035d4700a8ef014dc647735ac317c2c19a26c1004980a7497f4fe",
       "resources": [
         {
           "path": "references/LICENSE.dsh",

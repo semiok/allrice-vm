@@ -31,6 +31,8 @@ import {
   readDEntryAccountModelPool,
 } from './d-entry-account-model-selection.ts';
 import {
+  DEntryAccountPublicationSchema,
+  DEntryAccountPublicationSourceDenied,
   DEntryAccountPublicationStale,
   publishDEntryAccountOutput,
 } from './d-entry-account-publication.ts';
@@ -40,6 +42,7 @@ import {
   pinDEntryEmployeeSession,
 } from './d-entry-employee-session.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
+import { readSkillDispatchFence } from './d-entry-skill-fence.ts';
 import { archiveUnavailableDEntryAccountSession } from './d-entry-native-root.ts';
 import { createEmployeeInstance } from './employees/employee-instances.ts';
 import { authenticateSession, createSession } from './identity.ts';
@@ -278,6 +281,44 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     await expect(publish(true)).rejects.toBeInstanceOf(
       DEntryAccountPublicationStale,
     );
+    const skills = (defaultEnabled: boolean) =>
+      db.json({
+        office: {
+          revision: 1,
+          installationRevision: 1,
+          installed: true,
+          defaultEnabled,
+          employees: {},
+        },
+      });
+    const skillKey = `vocational-skill-v1:${f.org}`;
+    await db`insert into allrice_settings(scope_type,scope_id,key,value,updated_by)
+      values('user',${f.user},${skillKey},${skills(true)},${f.user})`;
+    const skillFence = await readSkillDispatchFence(
+      binding,
+      new AbortController().signal,
+      db,
+    );
+    const receipt = DEntryAccountPublicationSchema.parse({
+      ...proof,
+      sources: [{ ...proof.sources[0]!, skillFence }],
+    });
+    const sendSkills = vi.fn();
+    const publishSkills = () =>
+      publishDEntryAccountOutput(
+        receipt,
+        login.token,
+        new AbortController().signal,
+        sendSkills,
+        db,
+      );
+    await expect(publishSkills()).resolves.toBeUndefined();
+    await db`update allrice_settings set value=${skills(false)}
+      where scope_type='user' and scope_id=${f.user} and key=${skillKey}`;
+    await expect(publishSkills()).rejects.toBeInstanceOf(
+      DEntryAccountPublicationSourceDenied,
+    );
+    expect(sendSkills).toHaveBeenCalledOnce();
     const portalExpiresAt = Date.now() + 30_000;
     const portalEnqueue = vi.fn();
     const publishPortal = () =>

@@ -939,24 +939,26 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             code: 'TOOL_INPUT_INVALID',
             text: expect.stringContaining('path'),
           });
-          await expect(
-            executeVocationalCall(
-              callTool('workspace.skill.read', {
-                skill: 'docx',
-                path: 'references/docx.md',
-              }),
-            ),
-          ).resolves.toMatchObject({
-            outcome: 'rejected',
-            code: 'TOOL_SKILL_NOT_AVAILABLE',
-            text: expect.stringContaining(
-              'office，正文附有 references/docx.md',
-            ),
-            skillSource: {
-              name: 'office',
-              revision: expect.stringMatching(/^sha256:/u),
-            },
-          });
+          for (const format of ['docx', 'xlsx', 'pptx']) {
+            await expect(
+              executeVocationalCall(
+                callTool('workspace.skill.read', {
+                  skill: format,
+                  path: `references/${format}.md`,
+                }),
+              ),
+            ).resolves.toMatchObject({
+              outcome: 'rejected',
+              code: 'TOOL_SKILL_NOT_AVAILABLE',
+              text: expect.stringContaining(
+                '原生 skill 加载 office，正文包含 Word、Excel 和 PowerPoint 对应的 docx、xlsx、pptx 指南',
+              ),
+              skillSource: {
+                name: 'office',
+                revision: expect.stringMatching(/^sha256:/u),
+              },
+            });
+          }
           await expect(
             executeVocationalCall(
               callTool('workspace.skill.read', {

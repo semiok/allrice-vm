@@ -4,8 +4,23 @@ import { expect, it } from 'vitest';
 import { skillBytesChecksum } from '../skill-bundles.ts';
 import {
   readOfficialSkillBody,
+  readOfficialResource,
   readOfficialSkillSources,
 } from './vocational-skill-sources.ts';
+
+it.each(['docx', 'xlsx', 'pptx'])(
+  'loads the verified Office %s guide in the native skill body',
+  async (format) => {
+    const { skills, read } = await readOfficialSkillSources();
+    const office = skills.find(({ name }) => name === 'office')!;
+    const path = `references/${format}.md`;
+    const guide = office.resources.find((resource) => resource.path === path)!;
+    const verified = await readOfficialResource(office, guide, read);
+    const body = await readOfficialSkillBody(office, read);
+    expect(body).toContain(path);
+    expect(body).toContain(verified.toString('utf8').trim());
+  },
+);
 
 async function checkImports({
   skills,

@@ -9,7 +9,7 @@ description: 在当前工作区读取和核对 Office 文件，使用已有本�
 
 ## 读取与制作
 
-Word 的技能 ID 是 `office`。调用原生 `skill` 加载 `office` 时，正文会附带 `references/docx.md`。生成或编辑 DOCX 必须用 `python-docx` 并在保存后重开验证。运行环境缺少 `docx` 时可交付标明格式的文本草稿。禁止手写 OOXML 包或用 `ElementTree` 重写任何 `.rels` 文件。
+请使用原生 `skill` 加载 `office`。正文包含 Word、Excel 和 PowerPoint 对应的 `docx`、`xlsx`、`pptx` 指南。生成或编辑 DOCX 必须用 `python-docx` 并在保存后重开验证。运行环境缺少 `docx` 时可交付标明格式的文本草稿。禁止手写 OOXML 包或用 `ElementTree` 重写任何 `.rels` 文件。
 
 1. Word、Excel、PowerPoint 分别按包内原生指南 `references/docx.md`、`references/xlsx.md`、`references/pptx.md` 工作。优先用当前工作区已经具备的格式处理工具。先复查文件类型和关键内容，再将副本写入当前员工目录，保留原件。使用 Bash 时按下文轻量探测；缺少读写能力时请用户提供当前可读格式，或交付并标明文本草稿。
 2. 检查标识和数值口径。保留前导零、负数、空值与单位；Excel 要区分公式、缓存值和手算结果。修订 Word 或 PPT 时，复读改动段、标题或幻灯片，并核对未改动部分。PDF 先查看现成可读内容，遇到图像页或提取不全就标注范围。

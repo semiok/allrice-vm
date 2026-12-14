@@ -1968,6 +1968,7 @@ class PrincipalService extends TypertRemoteService {
           this.terminalOwners.set(key, scope);
         }
         let value: unknown;
+        let skillObservation: DEntryPageNativeResult['skillObservation'];
         try {
           const dispatch = () =>
             this.ctx.typertGateway.invoke({
@@ -1977,10 +1978,14 @@ class PrincipalService extends TypertRemoteService {
               peer: modelInput ? scope.currentPeer() : scope.parent,
               signal: active,
             });
-          // The registry call above can overlap a catalog refresh.
-          value = await (endpoint === 'skills/list'
-            ? this.skills.run(scope, active, dispatch, true)
-            : nativeArgs === args
+          if (endpoint === 'skills/list')
+            ({ value, skillObservation } = await this.skills.runPage(
+              scope,
+              active,
+              dispatch,
+            ));
+          else
+            value = await (nativeArgs === args
               ? dispatch()
               : scope.current(dispatch, active));
           if (terminal) {
@@ -2040,6 +2045,7 @@ class PrincipalService extends TypertRemoteService {
           kind: 'page',
           endpoint,
           ...encodePageNativeResult(descriptor, visible),
+          ...(skillObservation && { skillObservation }),
         };
       }, active);
     });

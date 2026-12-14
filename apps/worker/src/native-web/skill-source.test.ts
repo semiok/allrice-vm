@@ -45,6 +45,10 @@ vi.mock('@allrice/database', async (original) => {
   return {
     ...actual,
     getDatabase: () => fakeSql,
+    withDatabaseShortRead: async (
+      signal: AbortSignal,
+      read: (tx: unknown, active: AbortSignal) => unknown,
+    ) => read(fakeSql, signal),
     readCurrentPersonalSkillCatalog: mocks.observePersonalPackages,
     readActiveOfficialToolSkills: mocks.readActiveOfficialSkills,
     readOfficialSkillBody: mocks.readOfficialSkillBody,

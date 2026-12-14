@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
+import { addAbortListener } from 'node:events';
 import { symbols, type Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SessionId } from '@deepseek-ai/dsh-session';
@@ -16,6 +16,7 @@ import {
   PRINCIPAL_SKILL_BODY_MAX_LENGTH,
   type DEntryScopeIssue,
   type PrincipalScopeCommand,
+  type PrincipalSkillObservation,
   type PrincipalSkillRead,
   type PrincipalSkillResult,
   type PrincipalSkillSummary,
@@ -23,9 +24,11 @@ import {
 } from './types.js';
 
 type SkillNotice = Extract<ScopeFrame, { type: 'skill-read' | 'skill-cancel' }>;
+const unavailable = () => Error('暂时无法核对技能授权，请稍后继续对话。');
 
 export class PrincipalSkillClient {
   private changes = new AbortController();
+  private pending?: { ready: Promise<void>; release(): void };
   private readonly bodyReads = new Map<string, Promise<string | undefined>>();
   private readonly reads = new Map<
     string,
@@ -42,59 +45,86 @@ export class PrincipalSkillClient {
     return AbortSignal.any([this.lifetime, this.changes.signal]);
   }
 
+  async whenStable(signal: AbortSignal) {
+    const active = AbortSignal.any([signal, this.lifetime]);
+    active.throwIfAborted();
+    while (this.pending) {
+      let listener: Disposable | undefined;
+      try {
+        await Promise.race([
+          this.pending.ready,
+          new Promise<never>((_, reject) => {
+            listener = addAbortListener(active, () => reject(active.reason));
+          }),
+        ]);
+      } finally {
+        listener?.[Symbol.dispose]();
+      }
+      active.throwIfAborted();
+    }
+  }
+
   async read(command: PrincipalSkillRead, signal?: AbortSignal) {
+    return (await this.readObserved(command, signal)).result;
+  }
+
+  async readObserved(command: PrincipalSkillRead, signal?: AbortSignal) {
     const active = signal
       ? AbortSignal.any([signal, this.lifetime])
       : this.lifetime;
     active.throwIfAborted();
     const id = randomUUID();
-    return new Promise<PrincipalSkillResult>((resolve, reject) => {
-      const parts: string[] = [];
-      let length = 0;
-      const finish = () => {
-        this.reads.delete(id);
-        active.removeEventListener('abort', cancel);
-      };
-      const cancel = () => {
-        finish();
-        if (!this.lifetime.aborted)
-          this.send({ type: 'skill-cancel', scopeId: this.scopeId, id });
-        reject(active.reason);
-      };
-      this.reads.set(id, (result) => {
-        if (
-          command.kind === 'body' &&
-          command.offset === undefined &&
-          result.kind === 'body'
-        ) {
-          length += result.content.length;
+    return new Promise<{ result: PrincipalSkillResult; changed: AbortSignal }>(
+      (resolve, reject) => {
+        const parts: string[] = [];
+        let length = 0;
+        const finish = () => {
+          this.reads.delete(id);
+          active.removeEventListener('abort', cancel);
+        };
+        const cancel = () => {
+          finish();
+          if (!this.lifetime.aborted)
+            this.send({ type: 'skill-cancel', scopeId: this.scopeId, id });
+          reject(active.reason);
+        };
+        this.reads.set(id, (result) => {
           if (
-            !result.content.length ||
-            length > PRINCIPAL_SKILL_BODY_MAX_LENGTH ||
-            (result.next !== undefined && result.next !== length)
+            command.kind === 'body' &&
+            command.offset === undefined &&
+            result.kind === 'body'
           ) {
-            result = { kind: 'unavailable' };
-          } else {
-            parts.push(result.content);
-            if (result.next !== undefined && !active.aborted) return;
-            result = { kind: 'body', content: parts.join('') };
+            length += result.content.length;
+            if (
+              !result.content.length ||
+              length > PRINCIPAL_SKILL_BODY_MAX_LENGTH ||
+              (result.next !== undefined && result.next !== length)
+            ) {
+              result = { kind: 'unavailable' };
+            } else {
+              parts.push(result.content);
+              if (result.next !== undefined && !active.aborted) return;
+              result = { kind: 'body', content: parts.join('') };
+            }
           }
-        }
-        finish();
-        if (active.aborted) reject(active.reason);
-        else resolve(result);
-      });
-      active.addEventListener('abort', cancel, { once: true });
-      this.send({
-        type: 'skill-read',
-        scopeId: this.scopeId,
-        id,
-        read: command,
-      });
-    });
+          finish();
+          if (active.aborted) reject(active.reason);
+          // A fresh response can follow skills-changed on this same wire.
+          else resolve({ result, changed: this.revisionSignal() });
+        });
+        active.addEventListener('abort', cancel, { once: true });
+        this.send({
+          type: 'skill-read',
+          scopeId: this.scopeId,
+          id,
+          read: command,
+        });
+      },
+    );
   }
 
   async readBody(name: string, revision: string, signal: AbortSignal) {
+    await this.whenStable(signal);
     const changed = this.revisionSignal();
     signal.throwIfAborted();
     const key = JSON.stringify([name, revision]);
@@ -113,13 +143,15 @@ export class PrincipalSkillClient {
     }
     let cancel!: () => void;
     try {
-      return await Promise.race([
+      const content = await Promise.race([
         reading,
         new Promise<never>((_, reject) => {
           cancel = () => reject(signal.reason);
           signal.addEventListener('abort', cancel, { once: true });
         }),
       ]);
+      await this.whenStable(signal);
+      return changed.aborted ? undefined : content;
     } catch (error) {
       signal.throwIfAborted();
       if (!changed.aborted) throw error;
@@ -131,15 +163,38 @@ export class PrincipalSkillClient {
   receive(
     command: Extract<
       PrincipalScopeCommand,
-      { type: 'skill-result' | 'skills-changed' }
+      {
+        type:
+          | 'skill-result'
+          | 'skills-changed'
+          | 'skills-pending'
+          | 'skills-stable';
+      }
     >,
   ) {
+    if (command.type === 'skill-result') {
+      this.reads.get(command.id)?.(command.result);
+      return;
+    }
+    if (command.type === 'skills-pending') {
+      if (!this.pending) {
+        let release!: () => void;
+        const ready = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        this.pending = { ready, release };
+      }
+      return;
+    }
     if (command.type === 'skills-changed') {
       this.changes.abort(new Error('Principal skill catalog changed'));
       this.changes = new AbortController();
       this.bodyReads.clear();
       this.invalidate();
-    } else this.reads.get(command.id)?.(command.result);
+    }
+    const pending = this.pending;
+    delete this.pending;
+    pending?.release();
   }
 }
 
@@ -155,7 +210,12 @@ const opaque = {
   description: 'AllRice instruction-only Skill',
 };
 
-type LoadedSkill = { revision: string; content: string };
+type LoadedSkill = {
+  revision: string;
+  content: string;
+  scope: Scope;
+  changed: AbortSignal;
+};
 type CatalogProof = {
   entries: readonly PrincipalSkillSummary[];
   changed: AbortSignal;
@@ -165,6 +225,7 @@ type CatalogObservation = {
   entries: readonly PrincipalSkillSummary[];
   changed: AbortSignal;
   cwd?: string;
+  publication?: PrincipalSkillObservation;
 };
 
 function nativeAgent(agent: Agent): Agent {
@@ -175,6 +236,17 @@ function nativeAgent(agent: Agent): Agent {
 }
 
 type CatalogViewer = { scope?: Scope; catalog?: CatalogObservation };
+
+function isParentRelay(
+  source: { kind: string; senderSessionId?: unknown },
+  parentId: string | undefined,
+) {
+  return (
+    parentId !== undefined &&
+    source.kind === 'agent-message' &&
+    source.senderSessionId === parentId
+  );
+}
 
 function sourceScope(message: {
   source: { kind: string };
@@ -273,6 +345,10 @@ export function installPrincipalSkillProvider(
     { turn: number; scope?: Scope; catalog?: CatalogProof }
   >();
   const childAdmissions = new WeakMap<Agent, { parent: Agent; scope: Scope }>();
+  const childInputs = new WeakMap<
+    Agent,
+    Map<string, { parent: Agent; scope: Scope }>
+  >();
   const completedLoads = new WeakMap<
     ToolExecution,
     LoadedSkill & { name: string }
@@ -292,7 +368,10 @@ export function installPrincipalSkillProvider(
       registry?.invalidate();
   };
   const liveScope = (scope: Scope | undefined) =>
-    scope && !scope.abort.signal.aborted && scope.issue.access !== 'history'
+    scope &&
+    scopes.get(scope.issue.scopeId) === scope &&
+    !scope.abort.signal.aborted &&
+    scope.issue.access !== 'history'
       ? scope
       : undefined;
   const run = async <T>(
@@ -318,7 +397,11 @@ export function installPrincipalSkillProvider(
       for (;;) {
         signal.throwIfAborted();
         const accepted = liveScope(scope);
-        if (accepted) await accepted.current(async () => {}, signal);
+        if (accepted)
+          await accepted.current(
+            () => accepted.skills.whenStable(signal),
+            signal,
+          );
         let observation = observed.get(viewer);
         if (
           !observation ||
@@ -368,7 +451,7 @@ export function installPrincipalSkillProvider(
       : claim.signal;
     return claim.scope.current(
       () =>
-        claim.scope.skills.read(
+        claim.scope.skills.readObserved(
           request.kind === 'list' && claim.page
             ? { kind: 'list', page: true }
             : request,
@@ -385,11 +468,21 @@ export function installPrincipalSkillProvider(
           name: 'allrice-capabilities',
           async list({ cwd, signal }) {
             const claim = current.getStore();
-            const changed = claim?.scope.skills.revisionSignal();
-            const result = await read({ kind: 'list', history: true }, signal);
+            const reply = await read({ kind: 'list', history: true }, signal);
+            const result = reply?.result;
+            const changed = reply?.changed;
+            if (claim && result?.kind !== 'catalog') claim.catalog = undefined;
             if (claim && changed && result?.kind === 'catalog') {
               claim.firstCatalogChange ??= changed;
-              claim.catalog = { entries: result.entries, changed, cwd };
+              claim.catalog = {
+                entries: result.entries,
+                changed,
+                cwd,
+                publication:
+                  result.observation && result.fence
+                    ? { id: result.observation, fence: result.fence }
+                    : undefined,
+              };
               const turn = claim.agent && turns.get(claim.agent);
               if (
                 turn?.scope === claim.scope &&
@@ -441,14 +534,20 @@ export function installPrincipalSkillProvider(
             const active = signal
               ? AbortSignal.any([claim.signal, signal])
               : claim.signal;
+            const changed = claim.scope.skills.revisionSignal();
             const content = await claim.scope.current(
               () =>
                 claim.scope.skills.readBody(candidate.name, revision, active),
               active,
             );
-            if (content !== undefined) {
+            if (content !== undefined && !changed.aborted) {
               const { name, description, whenToUse, invocation } = candidate;
-              claim.loads.set(name, { revision: candidate.locator, content });
+              claim.loads.set(name, {
+                revision: candidate.locator,
+                content,
+                scope: claim.scope,
+                changed,
+              });
               return {
                 name,
                 description,
@@ -483,18 +582,55 @@ export function installPrincipalSkillProvider(
         childAdmissions.set(nativeAgent(agent), { parent: creator, scope });
     });
     target.on(
+      'agent/inbox/inserted',
+      ({ agent: routed, message }) => {
+        const agent = nativeAgent(routed);
+        const { origin, parentSession } = agent.session.header;
+        if (origin !== 'subagent' || !parentSession) return;
+        const visibleParent = target.agents.get(parentSession);
+        if (!visibleParent) return;
+        const parent = nativeAgent(visibleParent);
+        if (!target.agents.isOwnedBy(agent.id, parent)) return;
+
+        const source = message.source;
+        const initial = childAdmissions.get(agent);
+        let scope: Scope | undefined;
+        if (
+          source.kind === 'user' &&
+          !('rpcId' in source) &&
+          !('principal' in source)
+        ) {
+          childAdmissions.delete(agent);
+          if (initial?.parent === parent) scope = liveScope(initial.scope);
+        } else if (isParentRelay(source, parent.id)) {
+          // Warm continuations may reuse the Agent without an agent/created
+          // event. Pin the sender's scope at native inbox admission.
+          scope = liveScope(turns.get(parent)?.scope);
+        }
+        if (!scope) return;
+        const inputs = childInputs.get(agent) ?? new Map();
+        inputs.set(message.id, { parent, scope });
+        childInputs.set(agent, inputs);
+      },
+      { global: true },
+    );
+    target.on(
+      'agent/inbox/discarded',
+      ({ agent, message }) => {
+        childInputs.get(nativeAgent(agent))?.delete(message.id);
+      },
+      { global: true },
+    );
+    target.on(
       'agent/pre-step',
       async ({ agent: routedAgent, messages, turn, signal }, next) => {
         const agent = nativeAgent(routedAgent);
         if (turns.get(agent)?.turn !== turn) turns.delete(agent);
-        const inputs = messages.filter(({ source }) => source.kind === 'user');
-        const childAdmission = childAdmissions.get(agent);
-        childAdmissions.delete(agent);
-        const parentScope =
-          childAdmission &&
-          target.agents.isOwnedBy(agent.id, childAdmission.parent)
-            ? liveScope(childAdmission.scope)
-            : undefined;
+        const parentId = agent.session.header.parentSession;
+        const inputs = messages.filter(
+          ({ source }) =>
+            source.kind === 'user' || isParentRelay(source, parentId),
+        );
         if (inputs.length) {
           const existing = turns.get(agent)?.scope;
           const root =
@@ -513,6 +649,15 @@ export function installPrincipalSkillProvider(
               ),
           );
           const authorized = inputs.map((message) => {
+            const admitted = childInputs.get(agent);
+            const inherited = admitted?.get(message.id);
+            admitted?.delete(message.id);
+            if (
+              inherited &&
+              target.agents.get(inherited.parent.id) === inherited.parent &&
+              target.agents.isOwnedBy(agent.id, inherited.parent)
+            )
+              return liveScope(inherited.scope);
             const scopeId = sourceScope(message);
             const scope = scopeId ? liveScope(scopes.get(scopeId)) : undefined;
             const rootId =
@@ -520,20 +665,13 @@ export function installPrincipalSkillProvider(
                 ? scope.issue.root.nativeSessionId
                 : undefined;
             const rootAgent = rootId && target.agents.get(rootId as SessionId);
-            // Explicit actions keep their own principal. The native child
-            // seed can use only the parent scope captured at materialization.
+            // Explicit actions keep their own principal.
             if (
               rootId === agent.id ||
               (rootAgent &&
                 target.agents.isOwnedBy(agent.id, nativeAgent(rootAgent)))
             )
               return scope;
-            if (
-              parentScope &&
-              !('rpcId' in message.source) &&
-              !('principal' in message.source)
-            )
-              return parentScope;
             const source = message.source;
             const principal =
               'principal' in source ? source.principal : undefined;
@@ -565,21 +703,6 @@ export function installPrincipalSkillProvider(
                 ? scope
                 : undefined,
           });
-        } else if (parentScope && childAdmission) {
-          const delivered = messages
-            .map(
-              ({ source }): { kind: string; senderSessionId?: unknown } =>
-                source,
-            )
-            .filter(({ kind }) => kind === 'agent-message');
-          if (
-            delivered.length > 0 &&
-            delivered.every(
-              ({ senderSessionId }) =>
-                senderSessionId === childAdmission.parent.id,
-            )
-          )
-            turns.set(agent, { turn, scope: parentScope });
         }
         const claimed = turns.get(agent);
         const loads = new Map<string, LoadedSkill>();
@@ -591,9 +714,9 @@ export function installPrincipalSkillProvider(
             if (decision.kind === 'reject') return decision;
             const claim = current.getStore();
             const requireUnchangedObservation = () => {
-              if (claim?.firstCatalogChange?.aborted)
-                throw Error('暂时无法核对技能授权，请稍后继续对话。');
+              if (claim?.firstCatalogChange?.aborted) throw unavailable();
             };
+            if (claim) await claim.scope.skills.whenStable(signal);
             requireUnchangedObservation();
             const fresh = decision.messages.find((message) =>
               nativeCatalog(message.source),
@@ -620,6 +743,7 @@ export function installPrincipalSkillProvider(
                 scope: agent,
                 signal,
               });
+              if (claim) await claim.scope.skills.whenStable(signal);
               requireUnchangedObservation();
               const winners = new Map(
                 view.skills
@@ -649,8 +773,7 @@ export function installPrincipalSkillProvider(
                   winners.size &&
                 pins.every((pin) => pin !== undefined) &&
                 matchesCatalogBody(original, catalog.entries);
-              if (fresh && !verified)
-                throw Error('暂时无法核对技能授权，请稍后继续对话。');
+              if (fresh && !verified) throw unavailable();
               if (
                 verified &&
                 (fresh ||
@@ -727,15 +850,61 @@ export function installPrincipalSkillProvider(
           return result;
         const loaded = loads.get(value.name);
         if (!loaded || loaded.content !== value.content) return result;
+        if (!(await currentLoad(loaded, exec.signal))) throw unavailable();
         completedLoads.set(exec, { name: value.name, ...loaded });
         return result;
       },
       { prepend: true },
     );
+    target.on(
+      'tools/post-execute',
+      async (exec, result, next) => {
+        const loaded = completedLoads.get(exec);
+        const decision = await next();
+        if (
+          result.isError ||
+          !loaded ||
+          (await currentLoad(loaded, exec.signal))
+        )
+          return decision;
+        completedLoads.delete(exec);
+        return {
+          kind: 'block',
+          feedback: [{ type: 'text', text: unavailable().message }],
+        };
+      },
+      { prepend: true },
+    );
   });
+  async function currentLoad(loaded: LoadedSkill, signal: AbortSignal) {
+    if (!liveScope(loaded.scope) || loaded.changed.aborted) return false;
+    await loaded.scope.skills.whenStable(signal);
+    return Boolean(liveScope(loaded.scope) && !loaded.changed.aborted);
+  }
   return {
     invalidate,
     run,
+    runPage<T>(scope: Scope, signal: AbortSignal, next: () => T) {
+      return run(
+        scope,
+        signal,
+        async () => {
+          const value = await next();
+          await scope.skills.whenStable(signal);
+          const claim = current.getStore();
+          const catalog = claim?.catalog;
+          if (
+            !liveScope(scope) ||
+            !catalog?.publication ||
+            catalog.changed.aborted ||
+            claim?.firstCatalogChange?.aborted
+          )
+            throw unavailable();
+          return { value, skillObservation: catalog.publication };
+        },
+        true,
+      );
+    },
     takeToolLoad(exec: ToolExecution) {
       const loaded = completedLoads.get(exec);
       completedLoads.delete(exec);
@@ -760,30 +929,29 @@ export function installPrincipalSkillProvider(
       const agent = nativeAgent(routedAgent);
       const claim = turns.get(agent);
       if (!claim) return;
-      const unavailable = () => Error('暂时无法核对技能授权，请稍后继续对话。');
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const scope = liveScope(claim.scope);
-        if (!scope || turns.get(agent) !== claim) throw unavailable();
-        const catalog = await scope.current(async () => {
-          if (claim.catalog && !claim.catalog.changed.aborted)
-            return claim.catalog;
-          const changed = scope.skills.revisionSignal();
-          const result = await scope.skills.read(
-            { kind: 'list', history: true },
-            signal,
-          );
-          if (result.kind === 'catalog' && result.fence && !changed.aborted)
-            return { entries: result.entries, changed, fence: result.fence };
-        }, signal);
-        if (!liveScope(scope) || turns.get(agent) !== claim)
-          throw unavailable();
-        if (catalog && !catalog.changed.aborted) {
-          claim.catalog = catalog;
-          return catalog;
-        }
-        if (attempt === 0) await delay(75, undefined, { signal });
-      }
-      throw unavailable();
+      const scope = liveScope(claim.scope);
+      if (!scope) throw unavailable();
+      const catalog = await scope.current(async () => {
+        await scope.skills.whenStable(signal);
+        if (claim.catalog && !claim.catalog.changed.aborted)
+          return claim.catalog;
+        const { result, changed } = await scope.skills.readObserved(
+          { kind: 'list', history: true },
+          signal,
+        );
+        await scope.skills.whenStable(signal);
+        if (result.kind === 'catalog' && result.fence && !changed.aborted)
+          return { entries: result.entries, changed, fence: result.fence };
+      }, signal);
+      if (
+        !liveScope(scope) ||
+        turns.get(agent) !== claim ||
+        !catalog ||
+        catalog.changed.aborted
+      )
+        throw unavailable();
+      claim.catalog = catalog;
+      return catalog;
     },
   };
 }

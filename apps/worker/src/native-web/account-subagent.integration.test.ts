@@ -317,6 +317,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         result: deferred<number>(),
         childId: '',
       };
+      const fuse = {
+        active: false,
+        rootCalls: 0,
+        childCalls: 0,
+        callIds: Array.from({ length: 10 }, () => ToolCallId(randomUUID())),
+      };
       const restoredReply = '热重装最终答案：4';
       const waitingForChild = '已收到热重装子级中继。';
       const storedLabel = '受技能来源保护的子级标签 ' + randomUUID();
@@ -853,7 +859,19 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(call.native.parentSessionId).toBe(root.nativeSessionId);
               expect(children.has(call.native.sessionId)).toBe(true);
               childCalls.push(call);
-              if (reinstallation.active) {
+              if (fuse.active) {
+                expect(call.native.sessionId).toBe(reinstallation.childId);
+                expect(schemas).toContain('skill');
+                expect(messages).toContain(market.name);
+                expect(++fuse.childCalls).toBe(1);
+                chunks = fuse.callIds.map((id, index) => ({
+                  type: 'tool-call-delta',
+                  index,
+                  id,
+                  name: 'skill',
+                  argumentsDelta: JSON.stringify({ name: market.name }),
+                }));
+              } else if (reinstallation.active) {
                 const phase = reinstallation;
                 phase.childId = call.native.sessionId;
                 expect(
@@ -970,6 +988,43 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     error.reject(cause);
                     throw cause;
                   }
+                  chunks = [
+                    { type: 'text-delta', index: 0, text: ordinaryReply },
+                  ];
+                }
+              } else if (fuse.active) {
+                if (++fuse.rootCalls === 1) {
+                  chunks = [
+                    toolCall('send_message', {
+                      agent_id: reinstallation.childId,
+                      message: '请继续核对市场技能。',
+                    }),
+                  ];
+                } else {
+                  await expect
+                    .poll(async () =>
+                      readControl(
+                        'fixture-subagent-turn',
+                        {
+                          id: reinstallation.childId,
+                          toolCallId: fuse.callIds[0],
+                          skillResults: true,
+                        },
+                        active,
+                      ),
+                    )
+                    .toMatchObject({
+                      reason: {
+                        kind: 'aborted',
+                        reason: { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
+                      },
+                      skillResults: fuse.callIds.map((callId, index) =>
+                        expect.objectContaining({
+                          callId,
+                          isError: index > 0,
+                        }),
+                      ),
+                    });
                   chunks = [
                     { type: 'text-delta', index: 0, text: ordinaryReply },
                   ];
@@ -1373,7 +1428,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     terminal?.reason ===
                       (candidate.runId === task.id
                         ? terminalReason
-                        : 'completed') &&
+                        : fuse.active &&
+                            candidate.attempt.sessionId ===
+                              reinstallation.childId
+                          ? 'aborted'
+                          : 'completed') &&
                     publishDEntryNativeRunTerminal(
                       candidate,
                       terminal,
@@ -1708,6 +1767,47 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(
         await db`select state from allrice_runs where id=${armed!.id}`,
       ).toEqual([{ state: 'canceled' }]);
+      blockedCompaction.armed = false;
+      const beforeFuse = childCalls.length;
+      fuse.active = true;
+      await prompt('请原来的子智能体再核对一次市场技能。');
+      fuse.active = false;
+      expect(fuse.childCalls).toBe(1);
+      const fused = childCalls.slice(beforeFuse);
+      expect(fused).toHaveLength(1);
+      const fusedLedger =
+        await db`select c.binding->'native'->>'attemptKind' as kind,
+          c.native_key like '%:authority' as reservation,
+          a.id is not null as attempted, a.receipt, slot.attempt_id is not null as held
+          from allrice_model_gateway_calls c
+          left join allrice_model_gateway_attempts a on a.call_id=c.id
+          left join allrice_model_gateway_slots slot on slot.attempt_id=a.id
+          where c.binding->'execution'->>'runId'=${fused[0]!.execution.runId}
+            and c.binding->'native'->>'sessionId'=${reinstallation.childId}
+          order by reservation desc`;
+      expect(fusedLedger).toEqual([
+        // The gateway reserves authority before creating its metered call.
+        {
+          kind: 'assistant',
+          reservation: true,
+          attempted: false,
+          receipt: null,
+          held: false,
+        },
+        {
+          kind: 'assistant',
+          reservation: false,
+          attempted: true,
+          receipt: expect.objectContaining({
+            outcome: 'closed',
+            usage: expect.objectContaining({
+              totalTokens: 22,
+              usageComplete: true,
+            }),
+          }),
+          held: false,
+        },
+      ]);
     } finally {
       try {
         for (const close of cleanup.reverse()) await close();
