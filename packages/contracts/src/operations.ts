@@ -263,6 +263,38 @@ export const DeliveryFormatSchema = z.enum([
 ]);
 export type DeliveryFormat = z.infer<typeof DeliveryFormatSchema>;
 
+// Native present records source files as the existing "text" delivery format.
+// The filename carries the language; the stored bytes are served as plain text.
+const nativeDeliverySourceExtensions = new Set([
+  '.py',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.mjs',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.sh',
+  '.sql',
+  '.cif',
+  '.xyz',
+  '.pdb',
+  '.poscar',
+  '.vasp',
+  '.bib',
+  '.tex',
+  '.svg',
+]);
+
+export function isNativeDeliverySourceText(fileName: string): boolean {
+  const name = fileName.toLowerCase();
+  const dot = name.lastIndexOf('.');
+  return (
+    name === 'poscar' ||
+    (dot > 0 && nativeDeliverySourceExtensions.has(name.slice(dot)))
+  );
+}
+
 export const DeliverableVersionSchema = z
   .object({
     id: UuidSchema,

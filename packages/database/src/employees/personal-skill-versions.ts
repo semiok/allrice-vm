@@ -19,10 +19,14 @@ import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import {
   readContentPrincipal,
+  readContentWorkspaceMemberships,
   type ContentIdentity,
 } from '../content-maintenance.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
-import { getEmployeeInstance } from './employee-instances.ts';
+import {
+  getEmployeeInstance,
+  readCurrentEmployeeBindingTargets,
+} from './employee-instances.ts';
 import { enterEmployeeContentChat } from './employee-content-chat.ts';
 import {
   employeeChatIdentity,
@@ -146,22 +150,10 @@ export async function personalSkillUpdateImpact(
     join allrice_employee_instances e on e.id=b.instance_id
     join allrice_employee_assignments a on a.id=e.assignment_id join allrice_employees emp on emp.id=a.employee_id
     where b.installation_id=${id} and b.organization_id=${scope.organizationId} and b.owner_id=${owner(scope)} order by b.id
-    ${lock ? tx`for share of b,e,a,w nowait` : tx``}`;
+    ${lock ? tx`for share of b nowait` : tx``}`;
   if ((!allowUnbound && !rows.length) || rows.length > 128)
     throw new PersonalSkillError('limit');
-  for (const row of rows) {
-    const context = { ...scope, workspaceId: row.workspace_id as string };
-    // The outer admission already holds organization/user/session/person locks.
-    // Additional workspace membership rows must stay valid through publication;
-    // NOWAIT lets the existing whole-transaction retry preserve lock order.
-    if (lock)
-      await tx`select id from allrice_memberships where organization_id=${scope.organizationId} and user_id=${owner(scope)}
-      and active and (workspace_id is null or workspace_id=${context.workspaceId}) order by id for share nowait`;
-    if (!(await readContentPrincipal(context, tx))?.writable)
-      throw new DataAccessError('authorization_denied');
-    await getEmployeeInstance(context, row.instance_id, tx);
-  }
-  return rows.map((r) => ({
+  const bindings = rows.map((r) => ({
     id: r.id as string,
     instanceId: r.instance_id as string,
     workspaceId: r.workspace_id as string,
@@ -170,6 +162,44 @@ export async function personalSkillUpdateImpact(
     enabled: r.enabled as boolean,
     epoch: r.epoch as number,
   }));
+  await requirePersonalSkillBindingTargets(tx, scope, bindings, lock);
+  return bindings;
+}
+
+export async function requirePersonalSkillBindingTargets(
+  tx: ContentTx,
+  scope: ContentIdentity,
+  targets: readonly { instanceId: string; workspaceId: string }[],
+  lock: boolean,
+) {
+  if (!targets.length) return [];
+  const workspaceIds = [
+    ...new Set(
+      targets.map(({ workspaceId }) =>
+        UuidSchema.parse(workspaceId).toLowerCase(),
+      ),
+    ),
+  ].sort();
+  // The writer already holds the organization, person and current login.
+  // Use sorted NOWAIT reads for the additional workspace and assignment rows.
+  if (lock) {
+    await tx`select id from allrice_workspaces where organization_id=${scope.organizationId}
+      and id=any(${workspaceIds}::uuid[]) order by id for share nowait`;
+    await tx`select id from allrice_memberships where organization_id=${scope.organizationId}
+      and user_id=${owner(scope)} and active
+      and (workspace_id is null or workspace_id=any(${workspaceIds}::uuid[]))
+      order by id for share nowait`;
+  }
+  const principal = await readContentPrincipal(scope, tx);
+  if (!principal?.writable) throw new DataAccessError('authorization_denied');
+  const memberships = await readContentWorkspaceMemberships(
+    tx,
+    principal,
+    workspaceIds,
+  );
+  if (workspaceIds.some((id) => memberships.get(id) !== true))
+    throw new DataAccessError('authorization_denied');
+  return readCurrentEmployeeBindingTargets(scope, targets, tx, lock);
 }
 
 /** A browser preview must disclose the same complete set as the existing

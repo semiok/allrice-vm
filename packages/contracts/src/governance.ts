@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { TimestampSchema, UuidSchema } from './common.ts';
+import { modelConnectionInterruptedCopy } from './model-connection.ts';
 /** Fixed native failure copy; caller may retain a complete reply alongside it. */
 export function nativeExecutionFailureText(
   code: string | null | undefined,
@@ -14,6 +15,9 @@ export function nativeExecutionFailureText(
       return '本轮交付事实尚不能完整核验，已有文件与原回复已保留；任务没有自动重跑。';
     case 'DSH_TRANSPORT':
       return '模型连接中断，本轮未完成。已产生的内容和工具结果已保留，可展开“工作过程”查看；任务没有整轮重跑。';
+    case 'CONNECTION_CLOSED':
+    case 'DSH_CONNECTION_CLOSED':
+      return modelConnectionInterruptedCopy;
     case 'DSH_TIMEOUT':
       return '等待模型响应超时，本轮未完成。已产生的内容和工具结果已保留，可展开“工作过程”查看；任务没有整轮重跑。';
     case 'DSH_PI_AI_ERROR':

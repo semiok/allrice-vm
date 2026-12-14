@@ -1930,6 +1930,7 @@ export function createAccountWorkbenchBrowser(
     })
     .loose();
 
+  let readStopBoundary: ((sessionId: string) => number | undefined) | undefined;
   const workbench: EmployeeAccountWorkbenchPort = {
     ...directory,
     signal,
@@ -1941,6 +1942,12 @@ export function createAccountWorkbenchBrowser(
       broadcastAuthEpoch('logout', authSourceId);
       cancel('sign-in');
       return true;
+    },
+    bindStopBoundary(read) {
+      readStopBoundary = read;
+      return () => {
+        if (readStopBoundary === read) readStopBoundary = undefined;
+      };
     },
     queryReadAuthority: () => businessReads.signal,
     subscribeQueryReadAuthority(listener) {
@@ -2447,12 +2454,37 @@ export function createAccountWorkbenchBrowser(
             return Promise.resolve(new Response(null, { status: 403 }));
           }
         }
+        let envelope = init.body;
+        if (endpoint.data === 'session/cancel' && readStopBoundary) {
+          try {
+            const parsed = dEntryNativeRequestEnvelope.safeParse(
+              JSON.parse(envelope),
+            );
+            if (parsed.success && parsed.data.method === endpoint.data) {
+              const args = parsed.data.payload.args;
+              const request = z
+                .object({ sessionId: z.string() })
+                .safeParse(args.request);
+              const allriceTurnStart = request.success
+                ? readStopBoundary(request.data.sessionId)
+                : undefined;
+              if (allriceTurnStart !== undefined)
+                envelope = JSON.stringify({
+                  ...parsed.data,
+                  payload: { args: { ...args, allriceTurnStart } },
+                });
+            }
+          } catch {
+            finishRpcTiming('local-error');
+            return Promise.resolve(new Response(null, { status: 403 }));
+          }
+        }
         const fields = {
           endpoint: endpoint.data,
           envelope:
             endpoint.data === 'session/create'
-              ? nameRestoredSession(init.body)
-              : init.body,
+              ? nameRestoredSession(envelope)
+              : envelope,
         };
         if (endpoint.data === 'session/modelCatalog') {
           let outcome:

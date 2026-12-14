@@ -16,7 +16,6 @@ export const previewImageMediaTypes = {
   webp: 'image/webp',
   bmp: 'image/bmp',
   ico: 'image/x-icon',
-  svg: 'image/svg+xml',
 } as const;
 export type PreviewImageMediaType =
   (typeof previewImageMediaTypes)[keyof typeof previewImageMediaTypes];
@@ -49,9 +48,12 @@ export function previewExtension(
   mediaType: string,
 ) {
   const name = fileName?.replaceAll('\\', '/').split('/').at(-1) ?? '';
+  const media = mediaType.toLowerCase().split(';')[0]!.trim();
+  // SVG is source text even if metadata and the filename disagree.
+  if (media === 'image/svg+xml') return 'svg';
   return (
     (name.includes('.') ? name.split('.').at(-1)!.toLowerCase() : '') ||
-    mediaExtensions[mediaType.toLowerCase().split(';')[0]!] ||
+    mediaExtensions[media] ||
     ''
   );
 }

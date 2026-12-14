@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 
 const mocks = vi.hoisted(() => ({
   exportDEntryWorkspaceData: vi.fn(),
@@ -6,6 +7,7 @@ const mocks = vi.hoisted(() => ({
   createDEntryReconciliationExport: vi.fn(),
   executeDEntryProjectWorkspace: vi.fn(),
   publishDEntryReconciliationExport: vi.fn(),
+  withDEntryDataAction: vi.fn(),
 }));
 
 vi.mock('@allrice/database', async (importOriginal) => {
@@ -16,6 +18,7 @@ vi.mock('@allrice/database', async (importOriginal) => {
     createDEntryReconciliationExport: mocks.createDEntryReconciliationExport,
     executeDEntryProjectWorkspace: mocks.executeDEntryProjectWorkspace,
     publishDEntryReconciliationExport: mocks.publishDEntryReconciliationExport,
+    withDEntryDataAction: mocks.withDEntryDataAction,
   };
 });
 
@@ -41,6 +44,68 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+});
+
+it('classifies skill resource errors before reading any bytes and retains the checksum guard', async () => {
+  const bytes = Buffer.from('authorized resource');
+  const checksum = 'sha256:' + createHash('sha256').update(bytes).digest('hex');
+  const readSkillAsset = vi.fn(async () => bytes);
+  const source = {
+    name: 'authorized-skill',
+    directory: 'authorized-directory',
+    resources: [
+      { path: 'small.txt', bytes: bytes.length, checksum },
+      { path: 'large.txt', bytes: 64_001, checksum },
+    ],
+  };
+  mocks.withDEntryDataAction.mockImplementation((_tx, _input, _tool, execute) =>
+    execute({}, { skills: [{ source }], readSkillAsset }),
+  );
+  const read = async (skill: string, path: string) => {
+    const input = {
+      runId: id(1),
+      workerId: 'worker-1',
+      requestId: id(2),
+      storageRoot: '/tmp/unused',
+      signal: new AbortController().signal,
+      transaction: {},
+      arguments: { skill, path },
+      claim: { tool: 'workspace.skill.read' },
+    } as unknown as Parameters<typeof prepareDEntryVocationalBackend>[0];
+    const db = {
+      begin: async (operation: (tx: unknown) => unknown) => operation({}),
+    };
+    return (
+      await prepareDEntryVocationalBackend(input, {
+        db: db as unknown as NonNullable<
+          Parameters<typeof prepareDEntryVocationalBackend>[1]
+        >['db'],
+      })
+    )();
+  };
+  await expect(read('unavailable', 'small.txt')).rejects.toMatchObject({
+    code: 'TOOL_SKILL_NOT_AVAILABLE',
+    skill: undefined,
+  });
+  await expect(read(source.name, 'missing.txt')).rejects.toMatchObject({
+    code: 'TOOL_SKILL_RESOURCE_NOT_FOUND',
+    skill: source.name,
+  });
+  await expect(read(source.name, 'large.txt')).rejects.toMatchObject({
+    code: 'TOOL_SKILL_RESOURCE_TOO_LARGE',
+    skill: source.name,
+  });
+  expect(readSkillAsset).not.toHaveBeenCalled();
+  await expect(read(source.name, 'small.txt')).resolves.toEqual({
+    skill: source.name,
+    path: 'small.txt',
+    checksum,
+    content: bytes.toString(),
+  });
+  readSkillAsset.mockResolvedValueOnce(Buffer.alloc(bytes.length));
+  await expect(read(source.name, 'small.txt')).rejects.toThrow(
+    'official_skill_resource_changed',
+  );
 });
 
 describe('4.2 vocational backend downloadUrl origin qualification', () => {

@@ -6,6 +6,7 @@ export * from './static-browser.ts';
 export type ServiceName = 'web' | 'worker';
 export * from './message-feedback.ts';
 export * from './model-failure.ts';
+export * from './model-connection.ts';
 export * from './work-methods.ts';
 export * from './user-preferences.ts';
 export type HealthStatus = 'live' | 'ready' | 'not_ready';

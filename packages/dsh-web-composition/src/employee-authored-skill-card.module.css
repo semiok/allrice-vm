@@ -14,14 +14,16 @@
 
 .header,
 .title,
-.actions {
+.actions,
+.notice {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--ar-space-2);
 }
 
-.header {
+.header,
+.notice {
   justify-content: space-between;
 }
 

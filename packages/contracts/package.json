@@ -20,6 +20,10 @@
       "types": "./dist/team-task-plugin.d.ts",
       "default": "./dist/team-task-plugin.js"
     },
+    "./model-connection": {
+      "types": "./dist/model-connection.d.ts",
+      "default": "./dist/model-connection.js"
+    },
     "./employee-application-plugin": {
       "types": "./dist/employee-application-plugin.d.ts",
       "default": "./dist/employee-application-plugin.js"

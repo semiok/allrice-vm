@@ -1,5 +1,9 @@
 import postgres, { type Sql } from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
+import {
+  isModelConnectionFailure,
+  modelConnectionInterruptedCopy,
+} from '@allrice/contracts';
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import {
@@ -22,6 +26,10 @@ import {
 } from '@allrice/person-vm';
 import { createMeteredTransport, measureGatewayStage } from '../transport.ts';
 import { deniedByIdentityOrData, runGatewayAdmission } from '../admission.ts';
+import {
+  isModelConnectionClosed,
+  retryModelConnectionRead,
+} from '../connection-read.ts';
 import { assertBinding, vmKey } from './binding.ts';
 import type { ModelGatewayOptions, TurnLifecycle } from './types.ts';
 import {
@@ -369,7 +377,9 @@ export function createModelTurnHandler(
         const observed = options.authority.assertDeliveryObserved;
         if (delivery && observed && (!ownedDelivery || observingFrames)) {
           delivery.throwIfAborted();
-          await observed(binding, active);
+          await retryModelConnectionRead(active, () =>
+            observed(binding, active),
+          );
           delivery.throwIfAborted();
           active.throwIfAborted();
         } else await assertCurrent(active);
@@ -409,9 +419,11 @@ export function createModelTurnHandler(
         throw new ModelGatewayError('ADMISSION_CLOSED');
     };
     const assertCurrent = async (currentSignal: AbortSignal) => {
-      assertLocalCurrent(currentSignal);
-      await options.authority.assertCall(binding, currentSignal);
-      currentSignal.throwIfAborted();
+      await retryModelConnectionRead(currentSignal, async () => {
+        assertLocalCurrent(currentSignal);
+        await options.authority.assertCall(binding, currentSignal);
+        currentSignal.throwIfAborted();
+      });
     };
     try {
       await assertCurrent(signal).catch((error: unknown) => {
@@ -746,6 +758,9 @@ export function createModelTurnHandler(
                 terminal.reason.kind === 'aborted')
             ) {
               const failure = terminal.reason.failure;
+              const interrupted =
+                terminal.reason.kind === 'error' &&
+                isModelConnectionFailure(failure.code, failure.message);
               if (!last)
                 reportFailure(
                   'provider-stream',
@@ -759,8 +774,10 @@ export function createModelTurnHandler(
                 reason: {
                   kind: terminal.reason.kind,
                   failure: new LlmError(
-                    'Upstream model request failed',
-                    failure.code,
+                    interrupted
+                      ? modelConnectionInterruptedCopy
+                      : 'Upstream model request failed',
+                    interrupted ? 'CONNECTION_CLOSED' : failure.code,
                     {
                       ...(failure.status === undefined
                         ? {}
@@ -958,7 +975,9 @@ export function createModelTurnHandler(
           ? error.code
           : deniedByIdentityOrData(error)
             ? 'AUTHORIZATION_DENIED'
-            : 'PROVIDER_FAILED';
+            : isModelConnectionClosed(error)
+              ? 'CONNECTION_CLOSED'
+              : 'PROVIDER_FAILED';
       const rebind = code === 'EXECUTION_REBIND_REQUIRED';
       if (!response.destroyed) {
         if (
@@ -993,8 +1012,12 @@ export function createModelTurnHandler(
             type: 'finish',
             reason: {
               kind: rebind ? 'aborted' : 'error',
-              failure: new LlmError('Host model gateway request failed', code)
-                .failure,
+              failure: new LlmError(
+                code === 'CONNECTION_CLOSED'
+                  ? modelConnectionInterruptedCopy
+                  : 'Host model gateway request failed',
+                code,
+              ).failure,
             },
           }) + '\n',
         );

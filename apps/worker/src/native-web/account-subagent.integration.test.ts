@@ -191,7 +191,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const market = skills.find(({ name }) => name === 'market-data');
       if (!market) throw Error('Missing official market-data fixture Skill');
       let skillRevision = 0;
-      for (const operation of ['install', 'enable'] as const) {
+      const changeMarket = async (
+        operation: 'install' | 'enable' | 'disable',
+      ) => {
         const updated = await manageOfficialVocationalSkill(
           context,
           {
@@ -201,7 +203,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             requestId: randomUUID(),
             expectedRevision: skillRevision,
             operation,
-            ...(operation === 'enable' && { instanceId: employee.id }),
+            ...(operation !== 'install' && { instanceId: employee.id }),
           },
           async (current, tx) => {
             await requireEmployeePanelsAccess(
@@ -218,7 +220,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           vocationalManagedTools,
         );
         skillRevision = updated.revision;
-      }
+      };
+      await changeMarket('install');
+      await changeMarket('enable');
       const marketNames = vocationalTools
         .filter(({ ref }) => market.requiredToolRefs.includes(ref))
         .map(({ name }) => name);
@@ -301,6 +305,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         childId: '',
       };
       const restoredReply = '热重装最终答案：4';
+      const waitingForChild = '已收到热重装子级中继。';
+      const storedLabel = '受技能来源保护的子级标签 ' + randomUUID();
+      const invalidScope = 'invalid-catalog-scope';
+      let checkCatalog:
+        | { callId: string; started: boolean; allowed: boolean; invalid?: true }
+        | undefined;
       const ordinaryReply = '普通对话已完成。';
       const compactedSummary = '保留批号 A52 和观察值 37。';
       let parallelListId: string | undefined;
@@ -794,6 +804,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 reasoning_effort: input.reasoningEffort,
               }),
               signal: active,
+            }).catch((cause: unknown) => {
+              error.reject(cause);
+              throw cause;
             });
             if (!wire.ok) throw Error('Unexpected isolated provider status');
             const schemas = (input.tools ?? []).map(
@@ -863,10 +876,53 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             } else {
               rootTools.push(schemas);
-              if (reinstallation.active) {
+              if (checkCatalog) {
+                if (!checkCatalog.started) {
+                  checkCatalog.started = true;
+                  chunks = [
+                    toolCall(
+                      'list_agents',
+                      checkCatalog.invalid ? { scope: invalidScope } : {},
+                      checkCatalog.callId,
+                    ),
+                  ];
+                } else {
+                  const catalog = input.messages.find(
+                    (message) =>
+                      message.role === 'tool' &&
+                      message.toolCallId === checkCatalog?.callId,
+                  );
+                  try {
+                    expect(catalog).toMatchObject({
+                      role: 'tool',
+                      isError: checkCatalog.invalid === true,
+                    });
+                    const content = JSON.stringify(catalog?.content);
+                    if (checkCatalog.invalid) {
+                      expect(content).toContain('INVALID_ARGS');
+                      expect(content).toContain(
+                        'scope 只能是 children 或 descendants',
+                      );
+                      expect(content).not.toContain(invalidScope);
+                    } else {
+                      expect(content).toContain(reinstallation.childId);
+                      expect(content.includes(storedLabel), content).toBe(
+                        checkCatalog.allowed,
+                      );
+                    }
+                  } catch (cause) {
+                    error.reject(cause);
+                    throw cause;
+                  }
+                  chunks = [
+                    { type: 'text-delta', index: 0, text: ordinaryReply },
+                  ];
+                }
+              } else if (reinstallation.active) {
                 const phase = reinstallation;
                 switch (++phase.rootCalls) {
                   case 1:
+                    expect(messages).toContain(market.name);
                     expect(schemas).toEqual(
                       expect.arrayContaining([
                         'subagent',
@@ -878,7 +934,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     chunks = [
                       toolCall('subagent', {
-                        description: '热重装独立计算',
+                        description: storedLabel,
                         prompt:
                           '计算 2+2。先用 send_message 告知主会话，再给出最终结果。',
                       }),
@@ -893,7 +949,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     phase.listId = randomUUID();
                     chunks = [toolCall('list_agents', {}, phase.listId)];
                     break;
-                  default:
+                  case 3:
                     expect(input.messages).toEqual(
                       expect.arrayContaining([
                         expect.objectContaining({
@@ -909,44 +965,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         schemas.includes(name),
                       ),
                     ).toBe(false);
-                    if (phase.rootCalls === 3) {
-                      phase.finishChild.resolve();
-                      await vi.waitFor(
-                        async () => {
-                          const trace = await readControl(
-                            'fixture-subagent-queue',
-                            { id },
-                            active,
-                          );
-                          expect(trace).toEqual(
-                            expect.arrayContaining([
-                              {
-                                kind: 'subagent-settled',
-                                sender: phase.childId,
-                              },
-                            ]),
-                          );
-                        },
-                        { timeout: 8_000 },
-                      );
-                      chunks = [
-                        {
-                          type: 'text-delta',
-                          index: 0,
-                          text: '已收到热重装子级中继。',
-                        },
-                      ];
-                    } else {
-                      expect(messages).toContain('热重装子级完成：4');
-                      chunks = [
-                        {
-                          type: 'text-delta',
-                          index: 0,
-                          text: restoredReply,
-                        },
-                      ];
-                      phase.result.resolve(4);
-                    }
+                    chunks = [
+                      { type: 'text-delta', index: 0, text: waitingForChild },
+                    ];
+                    break;
+                  default:
+                    expect(phase.rootCalls).toBe(4);
+                    expect(messages).toContain('热重装子级完成：4');
+                    expect(messages).not.toContain('热重装子级中继：4');
+                    expect(messages).not.toContain(market.name);
+                    expect(
+                      vocationalTools.some(({ name }) =>
+                        schemas.includes(name),
+                      ),
+                    ).toBe(false);
+                    chunks = [
+                      { type: 'text-delta', index: 0, text: restoredReply },
+                    ];
+                    phase.result.resolve(4);
                 }
               } else if (!startChildren) {
                 if (compactions.length)
@@ -971,7 +1007,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const numbers = ['报数结果：17', '报数结果：25']
                   .filter((entry) => messages.includes(entry))
                   .map((entry) => Number(entry.slice(-2)));
-                if (numbers.length === 2 && !parallelListId) {
+                if (numbers.length < 2 && !parallelListId) {
+                  await vi.waitFor(
+                    async () => {
+                      const pending = (await readControl(
+                        'fixture-subagent-queue',
+                        { id },
+                        active,
+                      )) as { kind: string }[];
+                      expect(
+                        pending.filter(
+                          ({ kind }) => kind === 'subagent-settled',
+                        ).length + numbers.length,
+                      ).toBeGreaterThanOrEqual(2);
+                    },
+                    { timeout: 8000 },
+                  );
+                  // Keep the human turn running until both native settlement
+                  // notices are available to its following model step.
+                  chunks = [toolCall('list_agents', {})];
+                } else if (numbers.length === 2 && !parallelListId) {
                   parallelListId = randomUUID();
                   chunks = [toolCall('list_agents', {}, parallelListId)];
                 } else {
@@ -1074,6 +1129,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           value: number;
           completion: Promise<number>;
           persisted?: { reply: string; toolCallId(): string | undefined };
+          idle?: { reply: string; releaseChild(): void };
         },
         terminalReason: 'completed' | 'error' | 'aborted' = 'completed',
       ) {
@@ -1168,6 +1224,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             signal,
           );
         };
+        if (expected?.idle) {
+          await expect.poll(readTurn, { timeout: 8000 }).toMatchObject({
+            reason: { kind: 'completed' },
+            reply: expected.idle.reply,
+          });
+          expect(
+            await fixture.owner.readNativeRootWakeFor(context!, id, signal),
+          ).toEqual({ kind: 'clear' });
+          expected.idle.releaseChild();
+        }
         if (expected)
           await expect(
             waitForPromptFact(
@@ -1179,6 +1245,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   turn: await readTurn(),
                   droppedTeamReads,
                   children: children.size,
+                  childModelCalls: childCalls.length,
+                  rootModelCalls: rootTools.length,
+                  summary,
+                  diagnostics: fixture.nativeDiagnostics(),
                 }),
                 { cause },
               );
@@ -1186,13 +1256,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             `Root model calls: ${rootTools.length}, registered children: ${children.size}, child model calls: ${childCalls.length}`,
           ).resolves.toBe(expected.value);
         if (terminalReason !== 'aborted' && (!expected || expected.persisted))
-          await expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
-            reason: { kind: terminalReason },
-            reply:
-              terminalReason === 'completed'
-                ? (expected?.persisted?.reply ?? ordinaryReply)
-                : null,
-          });
+          await Promise.race([
+            expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
+              reason: { kind: terminalReason },
+              reply:
+                terminalReason === 'completed'
+                  ? (expected?.persisted?.reply ?? ordinaryReply)
+                  : null,
+            }),
+            error.promise,
+          ]);
         expect(
           rootTools.length > rootRequests,
           JSON.stringify({
@@ -1454,6 +1527,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await prompt('重新安装后派一个子智能体算 2+2，检查清单并汇总。', {
         value: 4,
         completion: reinstallation.result.promise,
+        idle: {
+          reply: waitingForChild,
+          releaseChild: () => reinstallation.finishChild.resolve(),
+        },
       });
       expect(children.size).toBe(3);
       expect(registrationGrants).toEqual([initial, initial, reinstalled]);
@@ -1478,6 +1555,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       ]);
       reinstallation.active = false;
+      checkCatalog = { callId: randomUUID(), started: false, allowed: true };
+      await prompt('读取仍符合当前技能权限的子级目录。');
+      checkCatalog = {
+        callId: randomUUID(),
+        started: false,
+        allowed: false,
+        invalid: true,
+      };
+      await prompt('用错误的范围读取子级目录并核对修正提示。');
+      await changeMarket('disable');
+      checkCatalog = { callId: randomUUID(), started: false, allowed: false };
+      await prompt('撤销技能授权后再次读取子级目录。');
+      checkCatalog = undefined;
+      await changeMarket('enable');
       // Cross the native token-meter pressure threshold only after the second
       // long prompt. The following turn starts compression before step/start.
       const history = ' Batch A52 reports observation value 37.'.repeat(2500);

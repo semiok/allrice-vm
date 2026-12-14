@@ -1,4 +1,6 @@
 import {
+  isModelConnectionFailure,
+  modelConnectionInterruptedCopy,
   modelGovernanceFailureText,
   modelFailureText,
   personalWorkflowHistoryFailureText,
@@ -43,6 +45,8 @@ const byCode: Record<string, string> = {
   FINAL_DELIVERY_EVIDENCE_UNAVAILABLE:
     '交付结果待确认，已有文件和回复都保留了，没有自动重做。请先打开文件看看，需要时让员工补全。',
   DSH_TRANSPORT: `连接中断，这次未完成。${kept}你可以让员工接着做。`,
+  CONNECTION_CLOSED: modelConnectionInterruptedCopy,
+  DSH_CONNECTION_CLOSED: modelConnectionInterruptedCopy,
   DSH_TIMEOUT: `等待回复超时，这次未完成。${kept}你可以稍后让员工接着做。`,
   DSH_PI_AI_ERROR: model,
   DSH_TURN_FAILED: '这次执行未完成。已有内容已保留，请联系管理员处理。',
@@ -136,6 +140,22 @@ export function presentReplyFailure(input: {
 }): { body: string; notice: string | null } {
   const workflow = personalWorkflowHistoryFailureText(input.code, input.text);
   if (workflow) return { body: workflow, notice: workflow };
+  const category = input.modelFailureCategory;
+  if (
+    isModelConnectionFailure(input.code, undefined) ||
+    ((!category || category === 'transport' || category === 'unknown') &&
+      (isModelConnectionFailure(input.code, input.text) ||
+        input.nativeText === modelConnectionInterruptedCopy))
+  ) {
+    const copy = modelConnectionInterruptedCopy;
+    const saved =
+      /* r1-exempt(display): 历史失败正文只在等于已知诊断或服务端固定文案时替换 */
+      input.text === savedGenericFailure ||
+      /* r1-exempt(display): 仅比较已知诊断和服务端固定文案 */
+      savedCodes.has(input.text) ||
+      isModelConnectionFailure(undefined, input.text);
+    return { body: saved ? copy : input.text, notice: copy };
+  }
   if (input.modelFailureCategory) {
     const copy = modelFailureText(input.modelFailureCategory, input.reference);
     const saved =

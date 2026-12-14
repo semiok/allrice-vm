@@ -41,6 +41,11 @@ export {
 export { createOwnedModelTransport } from './owned-transport.ts';
 export { observeOwnedModelDispatch } from './native-close.ts';
 export {
+  isModelConnectionClosed,
+  retryModelConnectionRead,
+  withConnectionReadRetryBudget,
+} from './connection-read.ts';
+export {
   classifyOpenAiResponses,
   OPENAI_RESPONSES_BASE_URL,
 } from './openai-responses.ts';

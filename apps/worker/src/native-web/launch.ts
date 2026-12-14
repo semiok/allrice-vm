@@ -131,19 +131,33 @@ async function managedModelFiles(directory: string, cliPath: string) {
   const resolve = createRequire(import.meta.url);
   const dist = dirname(resolve.resolve('@allrice/model-gateway'));
   const modules = await Promise.all(
-    ['dsh-provider.js', 'contract.js', 'scoped-routes.js'].map(
-      async (name) => ({
-        path: posix.join(directory, name),
-        contents: await readFile(join(dist, name), 'utf8'),
-        mode: 0o600,
-      }),
-    ),
+    [
+      'dsh-provider.js',
+      'contract.js',
+      'scoped-routes.js',
+      'connection-read.js',
+    ].map(async (name) => ({
+      path: posix.join(directory, name),
+      contents: await readFile(join(dist, name), 'utf8'),
+      mode: 0o600,
+    })),
   );
   return [
     ...modules,
     {
+      path: posix.join(directory, 'model-connection.js'),
+      contents: await readFile(
+        resolve.resolve('@allrice/contracts/model-connection'),
+        'utf8',
+      ),
+      mode: 0o600,
+    },
+    {
       path: posix.join(directory, 'package.json'),
-      contents: '{"type":"module"}',
+      contents: JSON.stringify({
+        type: 'module',
+        imports: { '#model-connection': './model-connection.js' },
+      }),
       mode: 0o600,
     },
     {

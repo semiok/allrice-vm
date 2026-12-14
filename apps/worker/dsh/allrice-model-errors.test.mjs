@@ -14,12 +14,36 @@ const finish = (failure = {}) => ({
 });
 
 describe('AllRice model failure compatibility', () => {
+  it.each([
+    { code: 'PI_AI_ERROR', message: 'terminated' },
+    { code: 'UNKNOWN', message: 'terminated' },
+    { code: 'PI_AI_ERROR', message: 'CONNECTION_CLOSED' },
+    { code: 'CONNECTION_CLOSED', message: 'Internal close detail' },
+  ])(
+    'presents an interrupted connection without a retryable transport code (%j)',
+    (failure) => {
+      const original = finish(failure);
+      expect(
+        normalizeModelFailure(original, { provider: 'deepseek' }).reason
+          .failure,
+      ).toEqual({
+        code: 'CONNECTION_CLOSED',
+        message: '模型连接中断。请检查当前输出，再继续对话。',
+      });
+      expect(original.reason.failure).toEqual(failure);
+    },
+  );
   it('classifies only the exact Codex overload receipt, retaining the message and original chunk', () => {
     const original = finish();
     const mapped = normalizeModelFailure(original, options);
     expect(mapped.reason.failure).toEqual({ code: 'SERVER', message });
     expect(original.reason.failure.code).toBe('PI_AI_ERROR');
     expect(mapped.reason.failure).not.toHaveProperty('httpStatus');
+  });
+
+  it('retains an explicit authorization failure with a generic message', () => {
+    const denied = finish({ code: 'AUTH', message: 'terminated' });
+    expect(normalizeModelFailure(denied, options)).toBe(denied);
   });
 
   it.each([

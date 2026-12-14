@@ -98,6 +98,7 @@ import {
   teamReturnPreferenceMatches,
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
+import { matchesSkillDispatchFence } from '../../native-web/skill-dispatch-fence.js';
 import {
   sameManagedRecipient,
   type ManagedStreamSelection,
@@ -169,6 +170,7 @@ export function createProductionAccountModel(
       subagentGrantEpoch?: string;
       brandMediaGrant?: string;
       brandMediaHistory?: BrandMediaHistoryProof[];
+      skillHistoryFence?: string;
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
@@ -1396,6 +1398,7 @@ export function createProductionAccountModel(
                   tx,
                   undefined,
                   allowSucceeded,
+                  'delivery',
                 );
                 const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
@@ -1406,6 +1409,7 @@ export function createProductionAccountModel(
                   tx,
                   context,
                 );
+                await assertSkillContext(active, tx, 'delivery');
                 active.throwIfAborted();
                 assertCurrent?.();
                 if (performance.now() >= deadline) return denied();
@@ -1572,10 +1576,28 @@ export function createProductionAccountModel(
     ) {
       return lockTaskAdmission(signal, tx, false);
     }
+    async function assertSkillContext(
+      signal: AbortSignal,
+      tx: BusinessTransaction,
+      phase: 'first-write' | 'delivery',
+    ) {
+      if (
+        wanted.skillHistoryFence &&
+        !(await matchesSkillDispatchFence(
+          session,
+          wanted.skillHistoryFence,
+          signal,
+          tx,
+          phase,
+        ))
+      )
+        return denied();
+    }
     async function lockPluginModelDispatch(
       signal: AbortSignal,
       tx: BusinessTransaction,
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
+      phase: 'first-write' | 'delivery' = 'first-write',
     ) {
       const pinned = wanted.managed ? firstWrite.getStore() : undefined;
       if (wanted.managed && (!pinned || pinned.attempt !== attempt))
@@ -1588,6 +1610,9 @@ export function createProductionAccountModel(
       );
       if (teamReturnTask && !wanted.teamGrantEpoch)
         await assertFirstWriteRecipient(signal, tx);
+      // The Guest's catalog result is only a proposal. Compare it while
+      // holding the relevant SQL locks through the existing socket gate.
+      if (phase === 'first-write') await assertSkillContext(signal, tx, phase);
       if (!pinned) return assertCurrent;
       return () => {
         pinned.signal.throwIfAborted();
@@ -1599,6 +1624,7 @@ export function createProductionAccountModel(
       tx: BusinessTransaction,
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
       allowSucceededTerminal = false,
+      phase: 'first-write' | 'delivery' = 'first-write',
     ) {
       using authorization = createLinkedAbortSignal([signal, guest.revoked]);
       const active = authorization.signal;
@@ -1607,6 +1633,7 @@ export function createProductionAccountModel(
         active,
         tx,
         readLockedPrincipal,
+        phase,
       );
       if (!assertCurrent) return;
       return () => {
@@ -1919,7 +1946,8 @@ export function createProductionAccountModel(
         teamReturnTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
-        wanted.subagentGrantEpoch
+        wanted.subagentGrantEpoch ||
+        wanted.skillHistoryFence
           ? lockPluginModelDispatch
           : undefined,
       withTeamReturnDelivery: teamReturnTask

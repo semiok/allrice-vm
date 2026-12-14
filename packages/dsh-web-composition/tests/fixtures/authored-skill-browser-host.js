@@ -140,7 +140,10 @@ export function apply(ctx) {
           type: 'finish',
           reason: {
             kind: 'error',
-            failure: { code: 'PI_AI_ERROR', message: 'Fixture model failure' },
+            failure:
+              continuationRequests === 1
+                ? { code: 'PI_AI_ERROR', message: 'Fixture model failure' }
+                : { code: 'UNKNOWN', message: 'terminated' },
           },
         };
         return;

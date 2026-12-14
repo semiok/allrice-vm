@@ -32,7 +32,10 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
-import { readContentPrincipal } from '../content-maintenance.ts';
+import {
+  readContentPrincipal,
+  type ContentIdentity,
+} from '../content-maintenance.ts';
 import { isBaseRiceInstance } from './employee-instance-policy.ts';
 import {
   employeeManifest,
@@ -755,7 +758,7 @@ async function assignment(
   return rows[0];
 }
 
-function activeAssignmentPredicate(sql: Sql) {
+export function activeAssignmentPredicate(sql: Sql) {
   return sql`a.active and e.status='active'
     and not exists(select 1 from allrice_platform_employee_tenant_assignments d
       where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
@@ -989,6 +992,55 @@ export async function getEmployeeInstance(
   await assignment(context, instance.assignmentId, sql);
   if (instance.archivedAt) throw new EmployeeInstanceError('instance_archived');
   return instance;
+}
+
+/** Resolve an already-authorized owner's exact targets in one statement.
+ * Callers check current workspace memberships and take the principal locks
+ * before acquiring the assignment and instance rows in their common order. */
+export async function readCurrentEmployeeBindingTargets(
+  context: ContentIdentity,
+  targets: readonly { instanceId: string; workspaceId: string }[],
+  sql: Sql,
+  lock = false,
+) {
+  if (!targets.length) return [];
+  const personId = actorId(context);
+  const keys = targets.map(
+    ({ instanceId, workspaceId }) =>
+      [
+        UuidSchema.parse(instanceId).toLowerCase(),
+        UuidSchema.parse(workspaceId).toLowerCase(),
+      ] as const,
+  );
+  const ids = [...new Set(keys.map(([id]) => id))].sort();
+  const workspaceIds = [
+    ...new Set(keys.map(([, workspaceId]) => workspaceId)),
+  ].sort();
+  const assignmentIds = sql`
+    select i.assignment_id from allrice_employee_instances i
+    where i.id=any(${ids}::uuid[]) and i.organization_id=${context.organizationId}
+      and i.workspace_id=any(${workspaceIds}::uuid[]) and i.owner_id=${personId}`;
+  if (lock) {
+    await sql`select id from allrice_employee_assignments
+      where id in (${assignmentIds}) order by id for share nowait`;
+    await sql`select id from allrice_employee_instances where id=any(${ids}::uuid[])
+      and organization_id=${context.organizationId} and workspace_id=any(${workspaceIds}::uuid[])
+      and owner_id=${personId} order by id for share nowait`;
+  }
+  const rows = await sql<InstanceRow[]>`
+    select i.*,a.employee_version_id current_version_id
+    from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id and a.user_id=i.owner_id
+    join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+    where i.id=any(${ids}::uuid[]) and i.organization_id=${context.organizationId}
+      and i.workspace_id=any(${workspaceIds}::uuid[]) and i.owner_id=${personId}
+      and i.archived_at is null and ${activeAssignmentPredicate(sql)}
+    order by i.id`;
+  const workspaces = new Map(rows.map((row) => [row.id, row.workspace_id]));
+  if (keys.some(([id, workspace]) => workspaces.get(id) !== workspace))
+    throw new DataAccessError('not_found');
+  return mapInstances(rows, sql);
 }
 
 /** Read-only owner history survives archival/withdrawal. Execution and edits

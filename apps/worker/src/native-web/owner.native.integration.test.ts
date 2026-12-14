@@ -2063,7 +2063,7 @@ it.skipIf(!cli)(
     const releaseModel = deferred();
     void evidence.promise.catch(() => {});
     const name = 'fixture-vocational-skill';
-    const revision = 'fixture-package-version';
+    const revision = 'sha256:' + '7'.repeat(64);
     const content = 'Use the verified primary filing before quoting a figure.';
     const read = vi.fn<
       NonNullable<ReturnType<typeof SkillSource.nativeWebSkillSource>>['read']
@@ -2071,6 +2071,7 @@ it.skipIf(!cli)(
       if (request.kind === 'list')
         return {
           kind: 'catalog',
+          fence: 'sha256:' + '8'.repeat(64),
           entries: [
             {
               name,
@@ -2333,24 +2334,18 @@ it
         const attempt = attempts.get(
           String(request.headers['x-allrice-model-call-reference']),
         );
-        if (attempt === 1)
+        if (attempt === 1) {
+          // The unverified catalog is advisory for the native human witness
+          // and is removed before provider dispatch.
+          expect(JSON.stringify(body.messages)).not.toContain('fixture-skill');
           expect(body.messages).toEqual(
             expect.arrayContaining([
-              expect.objectContaining({
-                source: expect.objectContaining({
-                  kind: 'skill-catalog',
-                  entries: expect.arrayContaining([
-                    expect.objectContaining({
-                      name: 'fixture-skill',
-                    }),
-                  ]),
-                }),
-              }),
               expect.objectContaining({
                 source: expect.objectContaining({ kind: 'model-selection' }),
               }),
             ]),
           );
+        }
         if (afterResult && attempt === memoryAttempt)
           expect(JSON.stringify(body)).toContain('品牌自媒体使用说明');
         if (attempt === memoryAttempt + 1) {

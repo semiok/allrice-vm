@@ -532,13 +532,14 @@ export async function setupNativeWebFixture(
        import { appendPluginRecord } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session')).href)};
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(accountModuleUrl('account-employee-tool-guard.js'))};
        import { accountHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/team-history.js'))};
+       import { skillHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/skill-history.js'))};
        import { createAccountGuestBrandMedia, createAccountGuestDelegationTool, createAccountVocationalTools, nativeDelegationResult, readAccountNativeInbox, readAccountAntCollabStatus, setAccountAntCollabStatus, readAccountGuestSessionBinding, readAccountGuestSubagentGrant, readAccountGuestTeamGrant, readAccountGuestVocationalTools, readNativeDelegationJournal } from ${JSON.stringify(accountModuleUrl('account-guest-control.js'))};
        import { createAccountAntCollab, createAccountAntCollabPreferenceStore } from ${JSON.stringify(accountModuleUrl('account-ant-collab.js'))};
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(accountModuleUrl('employee-session-native.js'))};
        export const inject = ['tools', 'fs', 'sessionProjections', 'workingDirectory', 'shellEnv', 'userQuestions',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
          ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
-         ...(${Boolean(isolated.accountBrandMedia)} ? ['skills'] : []),
+         'skills',
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountVocationalControl)} ? ['connection'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['fileUploads'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
@@ -827,10 +828,11 @@ export async function setupNativeWebFixture(
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
              brandMedia = createAccountGuestBrandMedia(ctx, config, lifetime.signal, () => brandOrigin, z);
            }
-           const { admitMemoryTools, prepareTeamModelRequest } = await installAccountEmployeeTools(ctx, {
+           const { admitMemoryTools, prepareTeamModelRequest, prepareSkillHistory, observeSkillLoadContext, recordSkillResource } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
              brandMedia, joinContextSections, antCollab, subagents,
              readToolTurn: id => readToolTurn?.(id) ?? 'other',
+             appendSkillHistory: (session, record) => appendPluginRecord(session, skillHistoryRecord, record),
              ...(${isolated.accountBrandMedia === 'production-control'} && {
                appendAccountHistory: (session, record) => appendPluginRecord(session, accountHistoryRecord, record),
              }),
@@ -862,7 +864,7 @@ export async function setupNativeWebFixture(
                throw Error('Goal definition collection changed the account tool or prompt service');
            }
            ctx.provide('allriceAccountGuestReady', {
-             admitMemoryTools, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
+             admitMemoryTools, prepareSkillHistory, observeSkillLoadContext, recordSkillResource, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
                async prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent) {
                  return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent)) ?? { request };
                },
@@ -905,7 +907,7 @@ export async function setupNativeWebFixture(
          }
          await ctx.plugin(createAccountShellExecutor(modules.shell, new AsyncLocalStorage(), {
            async run() { throw Error('No Linux execution in the account startup fixture'); },
-         }));
+         }, modules.HarnessError));
          // Match the single enrolled fixture employee without Linux provisioning.
          const employee = ${JSON.stringify(principalProfile)};
          ctx.provide('allriceAccountWorkspaceScope', {

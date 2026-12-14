@@ -1,10 +1,22 @@
+import {
+  isModelConnectionFailure,
+  modelConnectionInterruptedCopy,
+} from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionSnapshot } from '@deepseek-ai/dsh-api-session-controller/client';
-import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
-import { Button } from '@allrice/ui/workbench';
+import type { ChatNodeViewProps } from '@deepseek-ai/dsh-client-ui-chat/client';
+import { Button, StatusNotice } from '@allrice/ui/workbench';
 import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
-import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import type {
+  PropsRuntime,
+  StoredEntry,
+} from '@deepseek-ai/dsh-client-ui-slots';
+import {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ComponentType,
+} from 'react';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -31,11 +43,63 @@ function sessionIdle(session: SessionSnapshot) {
   );
 }
 
+function bindConnectionNotice(ctx: Context) {
+  const name = 'conversation.chat.node';
+  ctx.slots.inject(name, () => {
+    let source: StoredEntry | undefined;
+    let remove: (() => void) | undefined;
+    let active = true;
+    function reconcile() {
+      if (!active) return;
+      const native = ctx.slots
+        .entries(name)
+        .find(
+          (entry) =>
+            entry.options.key === 'turn-error' &&
+            (entry.options.priority ?? 0) === 0 &&
+            entry.locale === 'chat',
+        );
+      if (native === source) return;
+      source = native;
+      remove?.();
+      remove = undefined;
+      if (!native) return;
+      const Native = native.component as ComponentType<
+        ChatNodeViewProps<'turn-error'>
+      >;
+      remove = ctx.slots.register(
+        { name, key: 'turn-error', priority: -10, locale: 'chat' },
+        (props) =>
+          isModelConnectionFailure(
+            props.node.data.code,
+            props.node.data.message,
+          ) ? (
+            <StatusNotice tone="danger">
+              {modelConnectionInterruptedCopy}
+            </StatusNotice>
+          ) : (
+            <Native {...props} />
+          ),
+      );
+    }
+    const off = ctx.on('slots/changed', (key) => {
+      if (key === name) queueMicrotask(reconcile);
+    });
+    reconcile();
+    return () => {
+      active = false;
+      off();
+      remove?.();
+    };
+  });
+}
+
 export function bindEmployeeTurnContinuation(
   ctx: Context,
   selection: EmployeeAccountSelection,
   refreshQueue: (sessionId: string) => void,
 ) {
+  bindConnectionNotice(ctx);
   // The existing input dock owns the durable queue read. A turn footer shares
   // its idle verdict and asks that same owner to refresh after the turn closes.
   type IdleRead = { view: EmployeeAccountActiveRoot; startedAt: number };
@@ -124,8 +188,8 @@ export function bindEmployeeTurnContinuation(
       if (
         props.turn.status !== 'closed' ||
         reason?.kind !== 'error' ||
-        !reason.error.code ||
-        !continuableErrors.has(reason.error.code)
+        (!continuableErrors.has(reason.error.code ?? '') &&
+          !isModelConnectionFailure(reason.error.code, reason.error.message))
       )
         return null;
       return <Continuation key={props.turn.end?.seq} slot={props} />;

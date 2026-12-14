@@ -145,6 +145,20 @@ it('treats a successful selection without text capability as withdrawn', async (
   await expect(client.referenceName(pin)).resolves.toBe('活动指南.txt · v1');
 });
 
+it('requires a named ready event before exposing the current grant', async () => {
+  const { client, fetcher } = setup();
+  fetcher.mockResolvedValue(
+    new Response('data: {}\n\nevent: unrelated\ndata: {}\n\n', {
+      headers: { 'content-type': 'text/event-stream' },
+    }),
+  );
+  const ready = vi.fn();
+  const revoked = vi.fn();
+  await client.observe(ready, revoked);
+  expect(ready).not.toHaveBeenCalled();
+  expect(revoked).toHaveBeenCalledOnce();
+});
+
 it.each(['server', 'carrier'] as const)(
   'settles a split ready event and cleans up on %s close',
   async (by) => {

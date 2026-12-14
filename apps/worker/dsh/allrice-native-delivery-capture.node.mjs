@@ -86,6 +86,59 @@ test('captures bytes, rejects replacement, and does not re-read after confirmati
   await assert.rejects(finish([{ path: document }]), /FILE_CHANGED/);
 });
 
+test('captures all supported code and research source names in batches of at most eight', async (t) => {
+  const { work, signal } = await workspace(t);
+  const names = [
+    'source.py',
+    'source.ts',
+    'source.tsx',
+    'source.js',
+    'source.mjs',
+    'source.yaml',
+    'source.yml',
+    'source.toml',
+    'source.sh',
+    'source.sql',
+    'sample.cif',
+    'sample.xyz',
+    'sample.pdb',
+    'sample.poscar',
+    'sample.vasp',
+    'refs.bib',
+    'report.tex',
+    'diagram.SVG',
+    'POSCAR',
+  ];
+  await Promise.all(names.map((name) => writeFile(join(work, name), name)));
+  for (let offset = 0; offset < names.length; offset += 8) {
+    const batch = names.slice(offset, offset + 8);
+    const finish = await captureNativeDelivery(
+      fs,
+      batch.map((path) => ({ path })),
+      work,
+      work,
+      signal,
+    );
+    const result = await finish(
+      batch.map((name) => ({ path: join(work, name) })),
+    );
+    assert.deepEqual(
+      result.map((row) => Buffer.from(row.base64, 'base64').toString()),
+      batch,
+    );
+  }
+  await assert.rejects(
+    captureNativeDelivery(
+      fs,
+      names.slice(0, 9).map((path) => ({ path })),
+      work,
+      work,
+      signal,
+    ),
+    /FILES_INVALID/,
+  );
+});
+
 test('rejects path escape, private directories, symlinks, hard links, and FIFOs', async (t) => {
   const { root, work, document, signal } = await workspace(t);
   const other = join(root, 'elsewhere');

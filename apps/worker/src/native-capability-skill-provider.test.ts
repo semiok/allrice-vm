@@ -8,7 +8,6 @@ import {
   createBuiltinSkillSourcesPort,
   runtimePolicyDigest,
   skillBytesChecksum,
-  type createPostgresPersonalSkillPackageSource,
 } from '@allrice/database';
 import { Context } from '@deepseek-ai/cordis';
 import Agents from '@deepseek-ai/dsh-agent';
@@ -88,7 +87,9 @@ async function fixture() {
       signal.throwIfAborted();
       return stored;
     }),
-  } satisfies ReturnType<typeof createPostgresPersonalSkillPackageSource>;
+  } satisfies Parameters<
+    typeof registerNativeCapabilitySkillProvider
+  >[1]['personal'];
   const host = {
     builtin: {
       ...builtin,

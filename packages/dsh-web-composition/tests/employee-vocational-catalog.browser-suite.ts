@@ -1409,6 +1409,29 @@ export function registerVocationalCatalogTests() {
           });
           expect(nativePrompts).toBe(promptsBeforeContinuation);
           expect(await readFile(continuationProbe, 'utf8')).toBe('1');
+          await draft.fill('验证连接中断提示。');
+          await page
+            .getByRole('button', { name: '发送消息', exact: true })
+            .click();
+          const interruption = page.getByRole('alert').filter({
+            hasText: '模型连接中断。请检查当前输出，再继续对话。',
+          });
+          await interruption.waitFor();
+          await continueDraft.waitFor();
+          await capture(page, interruption, out, 'model-connection', {
+            verify: async () => {
+              expect(
+                await page.getByText('terminated', { exact: true }).count(),
+              ).toBe(0);
+              expect(
+                await failureRow
+                  .getByText('PI_AI_ERROR', { exact: true })
+                  .count(),
+              ).toBe(1);
+              expect(await readFile(continuationProbe, 'utf8')).toBe('2');
+              expect(nativePrompts).toBe(promptsBeforeContinuation + 1);
+            },
+          });
           const composerMessage = '另一条原生输入提示也和输入框对齐。';
           await page.evaluate(
             (text) => window.__a6Observed!.notifyComposer(text),

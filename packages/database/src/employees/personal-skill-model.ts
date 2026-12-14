@@ -4,10 +4,12 @@ import {
   type PersonalSkillPackage,
   type PersonalSkillPin,
 } from '@allrice/contracts';
-import { DataAccessError } from '../data.ts';
-import type { ContentIdentity } from '../content-maintenance.ts';
+import {
+  readContentPrincipal,
+  type ContentIdentity,
+} from '../content-maintenance.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
-import { getEmployeeInstance } from './employee-instances.ts';
+import { activeAssignmentPredicate } from './employee-instances.ts';
 import type { ContentSql } from './employee-content-model.ts';
 
 export class PersonalSkillError extends Error {
@@ -98,47 +100,41 @@ export async function readPersonalSkillInventory(
     where i.organization_id=${context.organizationId} and i.owner_id=${owner(context)}
       and (${id ?? null}::uuid is null or i.id=${id ?? null}) order by i.created_at desc limit 128`;
   const bindings = rows.length
-    ? await sql`select b.*,emp.name as employee_name,e.profile from allrice_personal_skill_bindings b
-    join allrice_employee_instances e on e.id=b.instance_id and e.archived_at is null
-    join allrice_employee_assignments a on a.id=e.assignment_id and a.active
-    join allrice_employees emp on emp.id=a.employee_id
+    ? await sql`select b.*,e.name as employee_name,instance.profile from allrice_personal_skill_bindings b
+    join allrice_employee_instances instance on instance.id=b.instance_id
+      and instance.organization_id=b.organization_id and instance.workspace_id=b.workspace_id
+      and instance.owner_id=b.owner_id and instance.archived_at is null
+    join allrice_employee_assignments a on a.id=instance.assignment_id
+      and a.organization_id=b.organization_id and a.workspace_id=b.workspace_id and a.user_id=b.owner_id
+    join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
     where b.installation_id in ${sql(rows.map((r) => r.id))} and b.organization_id=${context.organizationId}
-      and b.owner_id=${owner(context)} and b.workspace_id=${context.workspaceId}
+      and b.owner_id=${owner(context)} and b.workspace_id=${context.workspaceId} and ${activeAssignmentPredicate(sql)}
       ${onlyCurrent ? sql`and b.instance_id=${currentInstanceId!}` : sql``}
     order by b.id`
     : [];
-  const readable = new Map(
-    currentInstanceId ? [[currentInstanceId, true]] : [],
-  );
+  // All candidate bindings share this owner and workspace. A posting caller
+  // may already have proved its current instance within the same scope.
+  const workspaceReadable =
+    bindings.some((binding) => binding.instance_id !== currentInstanceId) &&
+    !!(await readContentPrincipal(context, sql));
   const byInstallation = new Map<string, (typeof bindings)[number][]>();
   for (const binding of bindings) {
+    if (!workspaceReadable && binding.instance_id !== currentInstanceId)
+      continue;
     const existing = byInstallation.get(binding.installation_id);
     if (existing) existing.push(binding);
     else byInstallation.set(binding.installation_id, [binding]);
   }
   const results = [];
   for (const row of rows) {
-    const visible = [];
-    for (const b of byInstallation.get(row.id) ?? []) {
-      if (!readable.has(b.instance_id)) {
-        try {
-          await getEmployeeInstance(context, b.instance_id, sql);
-          readable.set(b.instance_id, true);
-        } catch (error) {
-          if (!(error instanceof DataAccessError)) throw error;
-          readable.set(b.instance_id, false);
-        }
-      }
-      if (!readable.get(b.instance_id)) continue;
-      visible.push({
-        id: b.id,
-        instanceId: b.instance_id,
-        workspaceId: b.workspace_id,
-        enabled: b.enabled,
-        epoch: b.epoch,
-        label: b.profile?.name ?? b.employee_name,
-      });
-    }
+    const visible = (byInstallation.get(row.id) ?? []).map((binding) => ({
+      id: binding.id,
+      instanceId: binding.instance_id,
+      workspaceId: binding.workspace_id,
+      enabled: binding.enabled,
+      epoch: binding.epoch,
+      label: binding.profile?.name ?? binding.employee_name,
+    }));
     // The library belongs to the person, independently of a revoked binding.
     results.push({
       skill: PersonalSkillItemSchema.parse({

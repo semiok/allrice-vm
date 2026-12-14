@@ -7,8 +7,32 @@ import {
   registerDatabaseCloseHook,
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
+import { retryModelConnectionRead } from '@allrice/model-gateway';
 import { deferredPromptFact } from '../../native-web/prompt-observation.js';
-import { awaitAccountVmShortRead } from './authority-read.js';
+import {
+  awaitAccountAuthorityRead,
+  awaitAccountVmShortRead,
+} from './authority-read.js';
+
+it('shares one reconnect across the gateway and Worker authorization readers', async () => {
+  const signal = new AbortController().signal;
+  const closed = Object.assign(Error('terminated'), {
+    code: 'CONNECTION_CLOSED',
+  });
+  const read = vi.fn().mockRejectedValue(closed);
+  const run = () =>
+    retryModelConnectionRead(signal, () =>
+      awaitAccountAuthorityRead(signal, read),
+    );
+  await expect(run()).rejects.toBe(closed);
+  expect(read).toHaveBeenCalledTimes(2);
+  read
+    .mockClear()
+    .mockRejectedValueOnce(closed)
+    .mockResolvedValueOnce('current');
+  await expect(run()).resolves.toBe('current');
+  expect(read).toHaveBeenCalledTimes(2);
+});
 
 it('leaves a full short-read queue without adding a retry outside the pool', async () => {
   const busy = Object.assign(Error('DATABASE_SHORT_READ_POOL_BUSY'), {

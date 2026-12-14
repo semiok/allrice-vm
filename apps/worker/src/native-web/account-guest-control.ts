@@ -17,6 +17,7 @@ import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type * as NativeSession from '@deepseek-ai/dsh-session';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
+import { skillHistoryRecord } from './account-capabilities/skill-history.js';
 import type * as NativeSystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import type * as NativeLlm from '@deepseek-ai/dsh-llm';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -1002,6 +1003,9 @@ export async function apply(ctx: Context, config: Configuration) {
     admitMemoryTools,
     admitScienceProxyTool,
     prepareTeamModelRequest,
+    prepareSkillHistory,
+    observeSkillLoadContext,
+    recordSkillResource,
     hasManagedWebSearch,
     hasScienceProxy,
   } = await installAccountEmployeeTools(ctx, {
@@ -1054,6 +1058,8 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     appendAccountHistory: (session, record) =>
       appendPluginRecord(session, accountHistoryRecord, record),
+    appendSkillHistory: (session, record) =>
+      appendPluginRecord(session, skillHistoryRecord, record),
     readTeamReturnNotices(root) {
       const agent = ctx.agents.get(root);
       return agent && toolLeases.returnNotices(agent);
@@ -1931,6 +1937,7 @@ export async function apply(ctx: Context, config: Configuration) {
       const principal = Object.freeze({
         kind: 'allrice-d-entry' as const,
         scopeId,
+        steerTargetMessageId: allriceOccurrence,
         identity: Object.freeze({
           organizationId: binding.organizationId,
           workspaceId: binding.workspaceId,
@@ -2520,6 +2527,9 @@ export async function apply(ctx: Context, config: Configuration) {
     admitMemoryTools,
     admitScienceProxyTool,
     prepareTeamModelRequest,
+    prepareSkillHistory,
+    observeSkillLoadContext,
+    recordSkillResource,
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
     setVocationalTools: vocational.tools.setVocationalTools,

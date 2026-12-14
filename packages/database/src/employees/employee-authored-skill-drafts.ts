@@ -11,11 +11,13 @@ import {
   employeeSkillAuthorRef,
   type DEntryEmployeeSessionBinding,
   type EmployeeAuthoredSkillPreview,
+  type PersonalSkillItem,
   type RequestContext,
 } from '@allrice/contracts';
 import { z } from 'zod';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
+import { readLiveEmployeePanelIdentity } from '../employee-panels-access.ts';
 import { readOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
 import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import { skillBytesChecksum } from '../skill-bundles.ts';
@@ -23,6 +25,7 @@ import type { ContentTx } from './employee-content-model.ts';
 import {
   getEmployeeInstance,
   listEmployeeInstances,
+  readCurrentEmployeeBindingTargets,
   resolveEmployeeSessionInstance,
 } from './employee-instances.ts';
 import { personalSkillItems, owner } from './personal-skill-model.ts';
@@ -44,7 +47,11 @@ type DraftPreview = z.infer<typeof descriptor>;
 export class EmployeeSkillDraftError extends Error {
   constructor(
     readonly code:
-      'name_conflict' | 'target_changed' | 'version_not_increased' | 'limit',
+      | 'name_conflict'
+      | 'target_changed'
+      | 'version_not_increased'
+      | 'limit'
+      | 'expired',
   ) {
     super(code);
   }
@@ -375,6 +382,42 @@ export type EmployeeSkillDraftScope = {
   threadId: string;
 };
 
+/** The write has already committed. Compare the entire visible receipt at
+ * response time without touching its idempotency record or installed version. */
+export async function assertEmployeeAuthoredSkillReceiptCurrent(
+  context: RequestContext,
+  scope: EmployeeSkillDraftScope,
+  draftId: string,
+  receipt: PersonalSkillItem,
+) {
+  await getDatabase().begin(
+    'isolation level repeatable read read only',
+    async (tx) => {
+      const identity = await readLiveEmployeePanelIdentity(tx, context, {
+        workspaceId: context.workspaceId,
+        employeeInstanceId: scope.instanceId,
+        threadId: scope.threadId,
+      });
+      if (
+        identity.employeeVersionId !== scope.employeeVersionId ||
+        identity.employeeRevision !== scope.employeeRevision ||
+        receipt.source.kind !== 'employee_authored' ||
+        receipt.source.draftId !== draftId ||
+        receipt.source.employeeInstanceId !== scope.instanceId
+      )
+        throw new DataAccessError('authorization_denied');
+      const [current] = await personalSkillItems(context, tx, receipt.id);
+      if (
+        current?.state !== 'installed' ||
+        current.versionId !== receipt.versionId ||
+        current.revision !== receipt.revision ||
+        !isDeepStrictEqual(current.bindings, receipt.bindings)
+      )
+        throw new DataAccessError('authorization_denied');
+    },
+  );
+}
+
 export async function readEmployeeAuthoredSkillDraft(
   context: RequestContext,
   scope: EmployeeSkillDraftScope,
@@ -384,8 +427,8 @@ export async function readEmployeeAuthoredSkillDraft(
   if (!context.sessionId || context.actor.type !== 'user')
     throw new DataAccessError('authorization_denied');
   const db = getDatabase();
-  // Pending drafts and confirmation use the issuing login. Read-only callers
-  // can see the scoped receipt once confirmation has erased the draft archive.
+  // The route pins current employee and thread access before reading and
+  // again before delivery. The draft's login remains execution provenance.
   const [row] = await db<
     {
       archive: Uint8Array | null;
@@ -405,13 +448,13 @@ export async function readEmployeeAuthoredSkillDraft(
     left join allrice_personal_skill_receipts r on r.request_id=d.id
       and r.organization_id=d.organization_id and r.owner_id=d.owner_id
       and r.request_input->>'purpose'='d-entry-authored-skill-confirm-v1'
+    join allrice_sessions login on login.id=${context.sessionId} and login.user_id=d.owner_id
+      and login.revoked_at is null and login.expires_at>clock_timestamp()
     where d.id=${UuidSchema.parse(draftId)} and d.organization_id=${context.organizationId}
       and d.workspace_id=${context.workspaceId} and d.owner_id=${owner(context)}
       and d.employee_instance_id=${scope.instanceId} and d.thread_id=${scope.threadId}
-      and (d.login_session_id=${context.sessionId}
-        or (${!archive} and r.response is not null and d.archive is null))
-      and (r.response is not null or (d.employee_version_id=${scope.employeeVersionId}
-        and d.employee_revision=${scope.employeeRevision}))`;
+      and d.employee_version_id=${scope.employeeVersionId}
+      and d.employee_revision=${scope.employeeRevision}`;
   if (!row) throw new DataAccessError('not_found');
   const preview = descriptor.parse(row.preview);
   const receipt = row.response
@@ -470,12 +513,79 @@ export async function readEmployeeAuthoredSkillDraft(
     : row.expired
       ? 'expired'
       : 'pending';
+  const recheckImpact =
+    !archive && status === 'pending'
+      ? () =>
+          db.begin('isolation level repeatable read read only', async (tx) => {
+            const identity = await readLiveEmployeePanelIdentity(tx, context, {
+              workspaceId: context.workspaceId,
+              employeeInstanceId: scope.instanceId,
+              threadId: scope.threadId,
+            });
+            if (
+              identity.employeeVersionId !== scope.employeeVersionId ||
+              identity.employeeRevision !== scope.employeeRevision
+            )
+              throw new DataAccessError('authorization_denied');
+            const candidates = await readCurrentEmployeeBindingTargets(
+              context,
+              employees.map((employee) => ({
+                instanceId: employee.id,
+                workspaceId: employee.workspaceId,
+              })),
+              tx,
+            );
+            const currentCandidates = new Map(
+              candidates.map((employee) => [employee.id, employee]),
+            );
+            if (
+              employees.some((employee) => {
+                const current = currentCandidates.get(employee.id);
+                return (
+                  current?.revision !== employee.revision ||
+                  current.source.employeeVersionId !==
+                    employee.source.employeeVersionId
+                );
+              })
+            )
+              throw new DataAccessError('authorization_denied');
+            const [current] = await tx`select d.id
+              from allrice_employee_authored_skill_drafts d
+              where d.id=${draftId} and d.organization_id=${context.organizationId}
+                and d.owner_id=${owner(context)}
+                and d.workspace_id=${context.workspaceId} and d.employee_instance_id=${scope.instanceId}
+                and d.thread_id=${scope.threadId} and d.employee_version_id=${scope.employeeVersionId}
+                and d.employee_revision=${scope.employeeRevision} and d.digest=${row.digest}
+                and d.archive is not null and d.expires_at>clock_timestamp()
+                ${
+                  target.operation === 'update'
+                    ? tx`and exists (
+                  select 1 from allrice_personal_skill_installations s
+                  where s.id=${target.installationId} and s.organization_id=d.organization_id
+                    and s.owner_id=d.owner_id and s.state='installed'
+                    and s.revision=${target.expectedRevision} and s.current_version_id=${target.expectedVersionId})`
+                    : tx``
+                }`;
+            if (!current) throw new DataAccessError('not_found');
+            if (target.operation !== 'update') return;
+            const bindings = await personalSkillUpdateImpact(
+              tx,
+              context,
+              target.installationId,
+              false,
+              true,
+            );
+            if (runtimePolicyDigest(bindings) !== target.bindingsDigest)
+              throw new DataAccessError('not_found');
+          })
+      : undefined;
   return {
     bytes: row.archive,
     digest: row.digest,
     target: preview.target,
     definitionDigest: preview.definitionDigest,
     receipt,
+    recheckImpact,
     enabledEmployeeIds: receipt
       ? z.array(UuidSchema).parse(row.enabled_employee_ids)
       : undefined,

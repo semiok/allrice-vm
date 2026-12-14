@@ -619,6 +619,7 @@ export async function executeVocationalCall(input: {
     argumentsDigest: runtimePolicyDigest(args),
   };
   let backendAdmissionStarted = false;
+  let personalResourceSource: { name: string; revision: string } | undefined;
   const prepare = async (transaction: BusinessTransaction) => {
     backendAdmissionStarted = false;
     await transaction`set local lock_timeout = '1500ms'`;
@@ -758,6 +759,10 @@ export async function executeVocationalCall(input: {
         let end = Math.min(offset + 16_384, content.length);
         const last = content.charCodeAt(end - 1);
         if (end < content.length && last >= 0xd800 && last <= 0xdbff) end--;
+        personalResourceSource = {
+          name: skill,
+          revision: selected.historyRevision,
+        };
         return {
           kind: 'skill-resource',
           skill,
@@ -902,15 +907,14 @@ export async function executeVocationalCall(input: {
     typeof result.skill === 'string'
       ? result.skill
       : undefined;
-  if (
-    !skills.some(
-      ({ source, revision }) =>
-        (!resourceSource || source.name === resourceSource) &&
-        skillPins.some(
-          (pin) => pin.id === source.id && pin.revision === revision,
-        ),
-    )
-  ) {
+  const publishedSkill = skills.find(
+    ({ source, revision }) =>
+      (!resourceSource || source.name === resourceSource) &&
+      skillPins.some(
+        (pin) => pin.id === source.id && pin.revision === revision,
+      ),
+  );
+  if (!publishedSkill) {
     logVocationalToolFailure(fact.name, 'delivery', signal, 'SKILL_REVOKED');
     throw unavailable();
   }
@@ -923,5 +927,14 @@ export async function executeVocationalCall(input: {
       outcome: 'unknown' as const,
       text: 'The result exceeded the delivery limit. Check the original operation before retrying.',
     };
-  return { outcome: 'result' as const, text };
+  const skillSource =
+    personalResourceSource ??
+    (resourceSource
+      ? { name: publishedSkill.source.name, revision: publishedSkill.revision }
+      : undefined);
+  return {
+    outcome: 'result' as const,
+    text,
+    ...(skillSource && { skillSource }),
+  };
 }

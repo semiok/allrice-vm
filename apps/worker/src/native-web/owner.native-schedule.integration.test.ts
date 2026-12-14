@@ -17,7 +17,7 @@ import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   closeServer,
@@ -34,6 +34,7 @@ import {
 } from './account-employee-tool-guard.js';
 import type { AccountScheduleWrite } from './account-host/wire.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
+import * as SkillSource from './skill-source.js';
 import {
   deferredPromptFact,
   waitForPromptFact,
@@ -437,7 +438,12 @@ it.skipIf(!cli)(
 it.skipIf(!cli).each([
   { fixtureMemory: false, realDelivery: false, coldDelivery: false },
   { fixtureMemory: true, realDelivery: false, coldDelivery: false },
-  { fixtureMemory: false, realDelivery: true, coldDelivery: false },
+  {
+    fixtureMemory: false,
+    realDelivery: true,
+    coldDelivery: false,
+    skillHistoryReplay: true,
+  },
   { fixtureMemory: false, realDelivery: true, coldDelivery: true },
   {
     fixtureMemory: false,
@@ -452,7 +458,7 @@ it.skipIf(!cli).each([
     denyScheduledModel: true,
   },
 ])(
-  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery, denyModel=$denyScheduledModel, revokeConfirmation=$revokeConfirmation)',
+  'shares a native reminder with the Host wake reader (memory=$fixtureMemory, delivery=$realDelivery, cold=$coldDelivery, denyModel=$denyScheduledModel, revokeConfirmation=$revokeConfirmation, skillHistory=$skillHistoryReplay)',
   { tags: ['manual:ALLRICE_NATIVE_WEB_TEST_CLI'], timeout: 30000 },
   async ({
     fixtureMemory,
@@ -460,6 +466,7 @@ it.skipIf(!cli).each([
     coldDelivery,
     denyScheduledModel,
     revokeConfirmation,
+    skillHistoryReplay,
   }) => {
     type RequestKind = 'title' | 'ordinary' | 'reminder';
     const references = new Map<string, RequestKind>();
@@ -529,8 +536,56 @@ it.skipIf(!cli).each([
       current: NativeToolObservation['human'];
       original: Omit<NativeToolObservation['human'], 'kind'>;
     }>();
-    const title = 'Synthetic reminder for the Host wake reader';
-    const prompt = 'Acknowledge this synthetic reminder without using tools.';
+    const title =
+      'Synthetic reminder ' +
+      (skillHistoryReplay ? randomUUID() : 'for the Host wake reader');
+    const skillMarker = 'Private reminder catalog sample ' + randomUUID();
+    const skillName = 'private-reminder';
+    let skillRevision = 'sha256:' + '4'.repeat(64);
+    let skillDescription = skillMarker;
+    let skillEnabled = true;
+    let replay:
+      | {
+          callId: string;
+          started: boolean;
+          authorized: boolean;
+          result: ReturnType<typeof deferredPromptFact<void>>;
+        }
+      | undefined;
+    const prompt = skillHistoryReplay
+      ? 'Run the reminder described as ' + skillMarker
+      : 'Acknowledge this synthetic reminder without using tools.';
+    if (skillHistoryReplay) {
+      const source = vi
+        .spyOn(SkillSource, 'nativeWebSkillSource')
+        .mockReturnValue({
+          async read(request) {
+            if (request.kind !== 'list') return { kind: 'unavailable' };
+            return {
+              kind: 'catalog',
+              fence: 'sha256:' + '5'.repeat(64),
+              entries: skillEnabled
+                ? [
+                    {
+                      name: skillName,
+                      description: skillDescription,
+                      revision: skillRevision,
+                      modelInvocable: true,
+                      userInvocable: true,
+                    },
+                  ]
+                : [],
+            };
+          },
+          watch: async () => ({
+            close: () => true,
+            throughCommit: async () => {},
+          }),
+        });
+      cleanup.push(async () => {
+        source.mockRestore();
+      });
+    }
     const server = createServer((request, response) => {
       if (request.url === '/v1/stream') streamRequests++;
       void (async () => {
@@ -662,6 +717,56 @@ it.skipIf(!cli).each([
         references.delete(reference);
         const body = Buffer.concat(chunks);
         const payload = wireArguments.parse(JSON.parse(body.toString('utf8')));
+        const reread = kind === 'ordinary' && replay ? replay : undefined;
+        const list = reread && !reread.started;
+        if (skillHistoryReplay) {
+          const messages = JSON.stringify(payload.messages);
+          if (kind === 'ordinary' && ordinaryStreams === 0) {
+            expect(messages).toContain(skillName);
+            expect(messages).toContain(skillMarker);
+          } else if (kind === 'reminder') {
+            expect(messages).toContain(prompt);
+            expect(messages).not.toContain(skillName);
+          } else if (reread) {
+            expect(messages).toContain('Start an unrelated request.');
+            if (!reread.authorized) {
+              expect(messages).not.toContain(skillMarker);
+              expect(messages).not.toContain(title);
+            }
+            expect(messages.includes(skillName)).toBe(skillEnabled);
+            if (list) reread.started = true;
+            else {
+              if (!Array.isArray(payload.messages))
+                throw Error('Missing model messages');
+              const result = payload.messages.find(
+                (message) =>
+                  message &&
+                  typeof message === 'object' &&
+                  !Array.isArray(message) &&
+                  message.role === 'tool' &&
+                  message.toolCallId === reread.callId,
+              );
+              expect(result).toMatchObject({
+                isError: false,
+                content: [
+                  expect.objectContaining({
+                    text: expect.stringContaining(
+                      '"id":"' + confirmationId + '"',
+                    ),
+                  }),
+                ],
+              });
+              const rendered = JSON.stringify(result);
+              expect(rendered.includes(prompt), rendered).toBe(
+                reread.authorized,
+              );
+              expect(rendered.includes(title), rendered).toBe(
+                reread.authorized,
+              );
+              reread.result.resolve();
+            }
+          }
+        }
         if (kind === 'ordinary' && ordinaryStreams === 0)
           firstBodyDigest = createHash('sha256').update(body).digest('hex');
         if (kind === 'ordinary' && ordinaryStreams === 1 && !fixtureMemory) {
@@ -710,16 +815,28 @@ it.skipIf(!cli).each([
                     after_seconds: 600,
                   }),
                 }
-              : rememberId
+              : list && reread
                 ? {
                     type: 'tool-call-delta',
                     index: 0,
-                    id: rememberId,
-                    name: 'mcp__allrice__memory_remember',
+                    id: reread.callId,
+                    name: 'schedule_list',
                     argumentsDelta: '{}',
                   }
-                : { type: 'text-delta', index: 0, text: 'Reminder scheduled.' },
-            ...(create
+                : rememberId
+                  ? {
+                      type: 'tool-call-delta',
+                      index: 0,
+                      id: rememberId,
+                      name: 'mcp__allrice__memory_remember',
+                      argumentsDelta: '{}',
+                    }
+                  : {
+                      type: 'text-delta',
+                      index: 0,
+                      text: 'Reminder scheduled.',
+                    },
+            ...(create && !skillHistoryReplay
               ? [
                   'mcp__allrice__memory_read',
                   'mcp__allrice__memory_remember',
@@ -734,7 +851,7 @@ it.skipIf(!cli).each([
                   argumentsDelta: '{}',
                 }))
               : []),
-            ...(create
+            ...(create && !skillHistoryReplay
               ? [
                   {
                     type: 'tool-call-delta',
@@ -748,7 +865,7 @@ it.skipIf(!cli).each([
             {
               type: 'finish',
               reason: {
-                kind: create || rememberId ? 'tool-calls' : 'stop',
+                kind: create || list || rememberId ? 'tool-calls' : 'stop',
               },
             },
           ]
@@ -788,6 +905,10 @@ it.skipIf(!cli).each([
         cleanup,
         undefined,
         {
+          ...(skillHistoryReplay && {
+            accountHost: true,
+            nativeMemoryEnabled: true,
+          }),
           nativeToolEvidenceProbe: `
           import { writeFile } from 'node:fs/promises';
           import { withNativeToolEvidence, withNativeMemoryToolPublication } from './owner.mjs';
@@ -880,10 +1001,17 @@ it.skipIf(!cli).each([
         digest: expect.stringMatching(/^sha256:[a-f0-9]{64}$/),
       });
       expect(attempt.observation.firstMemoryAttempt).toBe(!afterSteer);
-      expect(attempt.observation.memoryToolVersions).toEqual({
-        memory_read: null,
-        memory_remember: fixtureMemory ? handlerVersion : null,
-      });
+      expect(attempt.observation.memoryToolVersions).toEqual(
+        skillHistoryReplay
+          ? {
+              memory_read: 'allrice-native-employee-memory-v3',
+              memory_remember: 'allrice-native-employee-memory-v3',
+            }
+          : {
+              memory_read: null,
+              memory_remember: fixtureMemory ? handlerVersion : null,
+            },
+      );
       if (afterSteer) {
         if (!attempt.observation.originalHuman)
           throw Error('Original adopted occurrence unavailable');
@@ -982,11 +1110,12 @@ it.skipIf(!cli).each([
     }
 
     const executionId = randomUUID();
+    const threadId = randomUUID();
     const execution = owner.acquirePrincipal(
       {
         scopeId: executionId,
         access: 'execute',
-        identity: { ...identity, threadId: randomUUID() },
+        identity: { ...identity, threadId },
         root: {
           nativeSessionId: sessionId,
           rootOriginDigest: 'manual-test-native-create-only',
@@ -1139,6 +1268,14 @@ it.skipIf(!cli).each([
     }
     if (fixtureMemory) {
       expect(ordinaryStreams).toBe(5);
+      expect(
+        publishedMemoryCalls,
+        'the same-step schedule write must not publish memory',
+      ).not.toContain(mixedMemoryCallId);
+      expect(
+        publishedMemoryCalls,
+        'the later write must not borrow the previous input',
+      ).not.toContain(afterScheduleCallId);
       expect(publishedMemoryCalls).toEqual([memoryCallId, steeredMemoryCallId]);
       expect(await readFile(memoryMarker(), 'utf8')).toBe(
         'committed-private-fixture-call',
@@ -1153,22 +1290,27 @@ it.skipIf(!cli).each([
       await expect(readFile(memoryMarker(), 'utf8')).rejects.toMatchObject({
         code: 'ENOENT',
       });
-    expect(seen.map(({ name }) => name).sort()).toEqual([
-      'fixture_tool_evidence',
-      'schedule_create',
-    ]);
-    expect(seen.find(({ callId }) => callId === handlerCallId)).toMatchObject({
-      name: 'fixture_tool_evidence',
-      attemptId: schedule.id,
-      human: schedule.observation,
-      dispatch: { kind: 'sealed-handler', version: handlerVersion },
-    });
-    expect(
-      await readFile(
-        join(roots.at(-1)!, 'dsh/native-web/fixture-tool-marker'),
-        'utf8',
-      ),
-    ).toBe(handlerCallId);
+    expect(seen.map(({ name }) => name).sort()).toEqual(
+      skillHistoryReplay
+        ? ['schedule_create']
+        : ['fixture_tool_evidence', 'schedule_create'],
+    );
+    if (!skillHistoryReplay) {
+      expect(seen.find(({ callId }) => callId === handlerCallId)).toMatchObject(
+        {
+          name: 'fixture_tool_evidence',
+          attemptId: schedule.id,
+          human: schedule.observation,
+          dispatch: { kind: 'sealed-handler', version: handlerVersion },
+        },
+      );
+      expect(
+        await readFile(
+          join(roots.at(-1)!, 'dsh/native-web/fixture-tool-marker'),
+          'utf8',
+        ),
+      ).toBe(handlerCallId);
+    }
     await execution.close();
 
     const nativeSchedules = await hostCatalog();
@@ -1318,6 +1460,84 @@ it.skipIf(!cli).each([
         expect(streamRequests).toBe(streamsBeforeDelivery);
       } else {
         await checkWire(wires.reminder.promise);
+      }
+      if (skillHistoryReplay) {
+        const address = {
+          kind: 'session' as const,
+          sessionId: SessionId(sessionId),
+        };
+        expect(
+          await owner.waitNativeTurnEnd(context, address, turn, signal),
+        ).toMatchObject({ reason: 'completed' });
+        scheduledArmed = false;
+        for (const [index, phase] of [
+          'authorized',
+          'revoked',
+          'upgraded',
+        ].entries()) {
+          skillEnabled = phase !== 'revoked';
+          if (phase === 'upgraded') {
+            skillDescription = 'Replacement reminder description';
+            skillRevision = 'sha256:' + '6'.repeat(64);
+          }
+          const result = deferredPromptFact<void>();
+          replay = {
+            callId: randomUUID(),
+            started: false,
+            authorized: phase === 'authorized',
+            result,
+          };
+          const scopeId = randomUUID();
+          const followUp = owner.acquirePrincipal(
+            {
+              scopeId,
+              access: 'execute',
+              identity: { ...identity, threadId },
+              root: {
+                nativeSessionId: sessionId,
+                rootOriginDigest: 'manual-test-native-create-only',
+                rootBindingRef: 'manual-test-no-sql-permit',
+              },
+            },
+            signal,
+            context,
+          );
+          cleanup.push(() => followUp.close());
+          const followScope = await followUp.run(signal);
+          await expect(
+            followScope.invoke(
+              {
+                endpoint: 'session/prompt',
+                scopeId,
+                args: Native.methods['session/prompt']
+                  .input({ strict: true })
+                  .create()
+                  .parse({
+                    request: {
+                      sessionId,
+                      requestId: randomUUID(),
+                      content: [
+                        { type: 'text', text: 'Start an unrelated request.' },
+                      ],
+                      mode: 'queue',
+                    },
+                  }),
+              },
+              signal,
+            ),
+          ).resolves.toMatchObject({ value: { accepted: true } });
+          await checkWire(result.promise);
+          expect(
+            await owner.waitNativeTurnEnd(
+              context,
+              address,
+              turn + index + 1,
+              signal,
+            ),
+          ).toMatchObject({ reason: 'completed' });
+          await followUp.close();
+        }
+        replay = undefined;
       }
       if (coldDelivery) return;
       expect(await hostCatalog()).toMatchObject([

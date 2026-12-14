@@ -118,7 +118,11 @@ export type NativeToolInputRejection = Readonly<{
   text: string;
 }>;
 export type NativeMemoryToolResult =
-  | Readonly<{ outcome: 'result' | 'unknown'; text: string }>
+  | Readonly<{
+      outcome: 'result' | 'unknown';
+      text: string;
+      skillSource?: { name: string; revision: string };
+    }>
   | NativeToolInputRejection;
 export type PublishNativeMemoryCall = (
   fact: NativeMemoryToolObservation,

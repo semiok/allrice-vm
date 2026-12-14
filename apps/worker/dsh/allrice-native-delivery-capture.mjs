@@ -24,6 +24,25 @@ const deliveryExtensions = new Set([
   '.jpeg',
   '.webp',
   '.zip',
+  // Keep this Guest allowlist aligned with the native delivery contract.
+  '.py',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.mjs',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.sh',
+  '.sql',
+  '.cif',
+  '.xyz',
+  '.pdb',
+  '.poscar',
+  '.vasp',
+  '.bib',
+  '.tex',
+  '.svg',
 ]);
 
 function isBoundaryPath(path, root) {
@@ -119,7 +138,8 @@ export async function captureNativeDelivery(fs, files, cwd, root, signal) {
     if (
       !isBoundaryPath(path, root) ||
       captured.has(path) ||
-      !deliveryExtensions.has(posix.extname(path).toLowerCase())
+      (!deliveryExtensions.has(posix.extname(path).toLowerCase()) &&
+        posix.basename(path).toLowerCase() !== 'poscar')
     )
       throw Error('NATIVE_DELIVERY_FILES_INVALID');
     const nameIdentity = await lstat(path, { bigint: true });

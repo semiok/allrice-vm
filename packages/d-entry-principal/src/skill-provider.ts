@@ -1,10 +1,14 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type {} from '@deepseek-ai/dsh-tools';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import type { ToolExecution } from '@deepseek-ai/dsh-tools';
 import {
   BUNDLED_SKILL_RANK,
+  escapeText,
+  isModelInvocable,
   type SkillProviderControl,
 } from '@deepseek-ai/dsh-skill';
 import {
@@ -13,12 +17,14 @@ import {
   type PrincipalScopeCommand,
   type PrincipalSkillRead,
   type PrincipalSkillResult,
+  type PrincipalSkillSummary,
   type ScopeFrame,
 } from './types.js';
 
 type SkillNotice = Extract<ScopeFrame, { type: 'skill-read' | 'skill-cancel' }>;
 
 export class PrincipalSkillClient {
+  private changes = new AbortController();
   private readonly reads = new Map<
     string,
     (result: PrincipalSkillResult) => void
@@ -29,6 +35,10 @@ export class PrincipalSkillClient {
     private readonly send: (notice: SkillNotice) => void,
     private readonly invalidate: () => void,
   ) {}
+
+  revisionSignal() {
+    return AbortSignal.any([this.lifetime, this.changes.signal]);
+  }
 
   async read(command: PrincipalSkillRead, signal?: AbortSignal) {
     const active = signal
@@ -85,8 +95,11 @@ export class PrincipalSkillClient {
       { type: 'skill-result' | 'skills-changed' }
     >,
   ) {
-    if (command.type === 'skills-changed') this.invalidate();
-    else this.reads.get(command.id)?.(command.result);
+    if (command.type === 'skills-changed') {
+      this.changes.abort(new Error('Principal skill catalog changed'));
+      this.changes = new AbortController();
+      this.invalidate();
+    } else this.reads.get(command.id)?.(command.result);
   }
 }
 
@@ -101,6 +114,8 @@ const opaque = {
   kind: 'opaque' as const,
   description: 'AllRice instruction-only Skill',
 };
+
+type LoadedSkill = { revision: string; content: string };
 
 function sourceScope(message: {
   source: { kind: string };
@@ -125,6 +140,57 @@ function sourceScope(message: {
     return principal.scopeId;
 }
 
+function nativeCatalog(source: unknown) {
+  if (!source || typeof source !== 'object') return;
+  const entry = source as {
+    kind?: unknown;
+    form?: unknown;
+    entries?: { name: string; description: string }[];
+    allriceCatalogRevisions?: unknown;
+  };
+  if (
+    entry.kind === 'skill-catalog' &&
+    entry.form === 'catalog' &&
+    Array.isArray(entry.entries) &&
+    entry.entries.every(
+      (skill) =>
+        typeof skill?.name === 'string' &&
+        typeof skill.description === 'string',
+    )
+  )
+    return {
+      entries: entry.entries,
+      revisions: Array.isArray(entry.allriceCatalogRevisions)
+        ? entry.allriceCatalogRevisions
+        : undefined,
+    };
+}
+
+function catalogDescription(description: string) {
+  // rc.2 model catalog description normalization in the sealed preset.
+  const text = description.replaceAll(/\s+/gu, ' ').trim();
+  return text.length <= 500 ? text : text.slice(0, 497) + '...';
+}
+
+function matchesCatalogBody(
+  message: Extract<SessionEvent, { type: 'user/message' }>['data'],
+  entries: readonly { name: string; description: string }[],
+) {
+  const [body] = message.content;
+  if (message.content.length !== 1 || body?.type !== 'text') return false;
+  const lines = body.text.split('\n');
+  const start = lines.indexOf('<available_skills>') + 1;
+  const end = lines.indexOf('</available_skills>', start);
+  return (
+    start > 0 &&
+    end === start + entries.length &&
+    entries.every(
+      ({ name, description }, index) =>
+        lines[start + index] === '- `' + name + '`: ' + escapeText(description),
+    )
+  );
+}
+
 /** Preserve the initiating native peer across a queued turn. Never borrow a
  * scope from another login merely because it is available in this process. */
 export function installPrincipalSkillProvider(
@@ -132,9 +198,25 @@ export function installPrincipalSkillProvider(
   scopes: ReadonlyMap<string, Scope>,
 ) {
   const current = new AsyncLocalStorage<
-    { scope: Scope; signal: AbortSignal; page: boolean } | undefined
+    | {
+        scope: Scope;
+        signal: AbortSignal;
+        page: boolean;
+        loads: Map<string, LoadedSkill>;
+        firstCatalogChange?: AbortSignal;
+        catalog?: {
+          entries: readonly PrincipalSkillSummary[];
+          changed: AbortSignal;
+          cwd?: string;
+        };
+      }
+    | undefined
   >();
-  const turns = new WeakMap<Agent, { turn: number; scope: Scope }>();
+  const turns = new WeakMap<Agent, { turn: number; scope?: Scope }>();
+  const completedLoads = new WeakMap<
+    ToolExecution,
+    LoadedSkill & { name: string }
+  >();
   let registry: SkillProviderControl | undefined;
   const discovery = new Map<Agent | undefined, Promise<void>>();
   const invalidate = () => registry?.invalidate();
@@ -150,6 +232,7 @@ export function installPrincipalSkillProvider(
     next: () => T,
     page = false,
     agent?: Agent,
+    loads = new Map<string, LoadedSkill>(),
   ): Promise<Awaited<T>> => {
     // Native pre-step and skill lookup key their catalog by the exact Agent.
     // Logins using that Agent take turns. A page lookup can resolve either
@@ -166,7 +249,7 @@ export function installPrincipalSkillProvider(
       invalidate();
       const accepted = bound(scope);
       return await current.run(
-        accepted && { scope: accepted, signal, page },
+        accepted && { scope: accepted, signal, page, loads },
         next,
       );
     } finally {
@@ -194,8 +277,14 @@ export function installPrincipalSkillProvider(
         registry = control;
         return {
           name: 'allrice-capabilities',
-          async list({ signal }) {
+          async list({ cwd, signal }) {
+            const claim = current.getStore();
+            const changed = claim?.scope.skills.revisionSignal();
             const result = await read({ kind: 'list' }, signal);
+            if (claim && changed && result?.kind === 'catalog') {
+              claim.firstCatalogChange ??= changed;
+              claim.catalog = { entries: result.entries, changed, cwd };
+            }
             // The native model catalog updates only for a complete observation.
             // A successful Worker reply is complete within this discovery turn.
             return {
@@ -238,12 +327,16 @@ export function installPrincipalSkillProvider(
             );
             if (content !== undefined) {
               const { name, description, whenToUse, invocation } = candidate;
+              claim.loads.set(name, { revision: candidate.locator, content });
               return {
                 name,
                 description,
                 ...(whenToUse && { whenToUse }),
                 invocation,
                 ...source,
+                // Private to the loaded definition. The native skill tool
+                // renders instructions without the provider's metadata.
+                metadata: { allriceRevision: candidate.locator },
                 content,
               };
             }
@@ -253,48 +346,255 @@ export function installPrincipalSkillProvider(
     );
     target.on(
       'agent/pre-step',
-      ({ agent, messages, turn, signal }, next) => {
+      async ({ agent, messages, turn, signal }, next) => {
         if (turns.get(agent)?.turn !== turn) turns.delete(agent);
-        if (messages.length) {
-          const inputs = messages.filter(
-            ({ source }) => source.kind === 'user',
+        const inputs = messages.filter(({ source }) => source.kind === 'user');
+        if (inputs.length) {
+          const existing = turns.get(agent)?.scope;
+          const root =
+            existing?.issue.access === 'execute' && existing.issue.root;
+          const events = agent.session.snapshotEvents();
+          const boundary = events.findLast(
+            (event) => event.type === 'turn/start',
           );
-          const id = inputs[0] && sourceScope(inputs[0]);
-          const scope =
-            id && inputs.every((message) => sourceScope(message) === id)
-              ? bound(scopes.get(id))
-              : undefined;
-          if (scope) turns.set(agent, { scope, turn });
-          else if (inputs.length) turns.delete(agent);
+          const currentInputs = new Map(
+            events
+              .slice((boundary?.seq ?? -1) + 1)
+              .flatMap((event) =>
+                event.type === 'user/message'
+                  ? [[event.data.id, event.data] as const]
+                  : [],
+              ),
+          );
+          const authorized = inputs.map((message) => {
+            const scopeId = sourceScope(message);
+            const scope = scopeId ? bound(scopes.get(scopeId)) : undefined;
+            if (scope) return scope;
+            const source = message.source;
+            const principal =
+              'principal' in source ? source.principal : undefined;
+            const targetId =
+              principal &&
+              typeof principal === 'object' &&
+              'steerTargetMessageId' in principal &&
+              principal.steerTargetMessageId;
+            const original =
+              typeof targetId === 'string'
+                ? currentInputs.get(targetId as typeof message.id)
+                : undefined;
+            if (
+              scopeId &&
+              original &&
+              existing &&
+              root &&
+              root.nativeSessionId === agent.id &&
+              boundary?.data.turn === turn &&
+              sourceScope(original) === existing.issue.scopeId
+            )
+              return bound(existing);
+          });
+          const scope = authorized[0];
+          turns.set(agent, {
+            turn,
+            scope:
+              scope && authorized.every((item) => item === scope)
+                ? scope
+                : undefined,
+          });
         }
         const claimed = turns.get(agent);
+        const loads = new Map<string, LoadedSkill>();
         return run(
           claimed?.turn === turn ? claimed.scope : undefined,
           signal,
-          next,
+          async () => {
+            const decision = await next();
+            if (decision.kind === 'reject') return decision;
+            const claim = current.getStore();
+            const requireUnchangedObservation = () => {
+              if (claim?.firstCatalogChange?.aborted)
+                throw Error('暂时无法核对技能授权，请稍后继续对话。');
+            };
+            requireUnchangedObservation();
+            const fresh = decision.messages.find((message) =>
+              nativeCatalog(message.source),
+            );
+            const events = fresh ? [] : agent.session.snapshotEvents();
+            const previous = fresh
+              ? undefined
+              : agent.session.surface.nodes
+                  .map((seq) => events[seq])
+                  .findLast(
+                    (event) =>
+                      event?.type === 'user/message' &&
+                      nativeCatalog(event.data.source),
+                  );
+            const original =
+              fresh ??
+              (previous?.type === 'user/message' ? previous.data : undefined);
+            const catalog = original && nativeCatalog(original.source);
+            const observed = claim?.catalog;
+            let replacement: typeof original;
+            if (catalog && original && catalog.entries.length && observed) {
+              const view = await target.skills.snapshot({
+                cwd: observed.cwd,
+                scope: agent,
+                signal,
+              });
+              requireUnchangedObservation();
+              const winners = new Map(
+                view.skills
+                  .filter(isModelInvocable)
+                  .map((skill) => [skill.name, skill]),
+              );
+              const revisions = new Map(
+                observed.entries.map((entry) => [entry.name, entry.revision]),
+              );
+              const pins = catalog.entries.map(({ name, description }) => {
+                const winner = winners.get(name);
+                if (
+                  !winner ||
+                  description !== catalogDescription(winner.description)
+                )
+                  return undefined;
+                return winner.provider === source.provider
+                  ? revisions.get(name)
+                  : null;
+              });
+              const verified =
+                view.complete &&
+                claim?.catalog === observed &&
+                !observed.changed.aborted &&
+                catalog.entries.length === winners.size &&
+                new Set(catalog.entries.map(({ name }) => name)).size ===
+                  winners.size &&
+                pins.every((pin) => pin !== undefined) &&
+                matchesCatalogBody(original, catalog.entries);
+              if (fresh && !verified)
+                throw Error('暂时无法核对技能授权，请稍后继续对话。');
+              if (
+                verified &&
+                (fresh ||
+                  pins.some((pin, index) => pin !== catalog.revisions?.[index]))
+              ) {
+                const pinnedSource = {
+                  ...original.source,
+                  allriceCatalogRevisions: pins,
+                };
+                replacement = {
+                  ...original,
+                  id: fresh?.id ?? (randomUUID() as typeof original.id),
+                  source: pinnedSource,
+                };
+              }
+            }
+            const messages =
+              !fresh && replacement
+                ? [...decision.messages, replacement]
+                : decision.messages;
+            return {
+              ...decision,
+              messages: messages.map((message) => {
+                if (message === fresh && replacement) return replacement;
+                const fact = message.source;
+                if (
+                  fact.kind !== 'skill-invocation' ||
+                  !('name' in fact) ||
+                  typeof fact.name !== 'string'
+                )
+                  return message;
+                const loaded = loads.get(fact.name);
+                return loaded
+                  ? {
+                      ...message,
+                      source: {
+                        ...fact,
+                        allriceSkillRevision: loaded.revision,
+                      },
+                    }
+                  : message;
+              }),
+            };
+          },
           false,
           agent,
+          loads,
         );
       },
       { prepend: true },
     );
     target.on(
       'tools/execute',
-      (exec, next) => {
+      async (exec, next) => {
         if (exec.name !== 'skill') return next();
         const agent = exec.agent;
-        return run(
+        const loads = new Map<string, LoadedSkill>();
+        const result = await run(
           agent ? turns.get(agent)?.scope : undefined,
           exec.signal,
           next,
           false,
           agent,
+          loads,
         );
+        const value = !result.isError ? result.value : undefined;
+        if (
+          !value ||
+          typeof value !== 'object' ||
+          Array.isArray(value) ||
+          value.provider !== source.provider ||
+          typeof value.name !== 'string'
+        )
+          return result;
+        const loaded = loads.get(value.name);
+        if (!loaded || loaded.content !== value.content) return result;
+        completedLoads.set(exec, { name: value.name, ...loaded });
+        return result;
       },
       { prepend: true },
     );
   });
-  return { invalidate, run };
+  return {
+    invalidate,
+    run,
+    takeToolLoad(exec: ToolExecution) {
+      const loaded = completedLoads.get(exec);
+      completedLoads.delete(exec);
+      return loaded;
+    },
+    observedModelRevision(name: string) {
+      const catalog = current.getStore()?.catalog;
+      return catalog && !catalog.changed.aborted
+        ? catalog.entries.find(
+            (skill) => skill.name === name && skill.modelInvocable,
+          )?.revision
+        : undefined;
+    },
+    async readCurrent(agent: Agent, signal: AbortSignal) {
+      const claim = turns.get(agent);
+      if (!claim) return;
+      const unavailable = () => Error('暂时无法核对技能授权，请稍后继续对话。');
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const scope = bound(claim.scope);
+        if (!scope || turns.get(agent) !== claim) throw unavailable();
+        const changed = scope.skills.revisionSignal();
+        const result = await scope.skills.read(
+          { kind: 'list', history: true },
+          signal,
+        );
+        if (
+          result.kind === 'catalog' &&
+          result.fence &&
+          !changed.aborted &&
+          bound(scope) &&
+          turns.get(agent) === claim
+        )
+          return { entries: result.entries, changed, fence: result.fence };
+        if (attempt === 0) await delay(75, undefined, { signal });
+      }
+      throw unavailable();
+    },
+  };
 }
 
 const source = {

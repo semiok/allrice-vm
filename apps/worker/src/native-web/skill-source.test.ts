@@ -14,8 +14,7 @@ const mocks = vi.hoisted(() => ({
   requireCurrentWorkspaceWriteAuthority: vi.fn(async () => {}),
   requireDEntryNativeIdentity: vi.fn(),
   subscribeDEntrySkillChanges: vi.fn(),
-  personalListPins: vi.fn(async () => [] as unknown[]),
-  personalReadPackage: vi.fn(),
+  observePersonalPackages: vi.fn(async () => [] as unknown[]),
   platformRows: [] as unknown[],
 }));
 
@@ -32,8 +31,7 @@ vi.mock('@allrice/database', async (original) => {
     ...actual,
     getDatabase: () => fakeSql,
     createPostgresPersonalSkillPackageSource: () => ({
-      listPackagePins: mocks.personalListPins,
-      readPackage: mocks.personalReadPackage,
+      observeCurrentPackages: mocks.observePersonalPackages,
     }),
     readActiveOfficialSkills: mocks.readActiveOfficialSkills,
     readOfficialSkillBody: mocks.readOfficialSkillBody,
@@ -107,8 +105,7 @@ beforeEach(() => {
     read: vi.fn(),
   });
   mocks.readOfficialSkillBody.mockReset();
-  mocks.personalListPins.mockReset().mockResolvedValue([]);
-  mocks.personalReadPackage.mockReset();
+  mocks.observePersonalPackages.mockReset().mockResolvedValue([]);
   mocks.requireDEntryNativeIdentity.mockResolvedValue(identity);
   vm.assertCurrentBinding.mockReset().mockResolvedValue(undefined);
 });
@@ -206,17 +203,19 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
     });
 
     // 4. Colliding personal skill named "mat-ase-structures" must NOT erase enabled industry skills.
-    mocks.personalListPins.mockResolvedValue([{ id: 'pin-collision' }]);
-    mocks.personalReadPackage.mockResolvedValue({
-      definition: {
-        name: 'mat-ase-structures',
-        description: 'User personal colliding skill',
-        content: '# user colliding body',
-        invocation: { userInvocable: true, modelInvocable: true },
+    mocks.observePersonalPackages.mockResolvedValue([
+      {
+        pin: { id: 'pin-collision' },
+        definition: {
+          name: 'mat-ase-structures',
+          description: 'User personal colliding skill',
+          content: '# user colliding body',
+          invocation: { userInvocable: true, modelInvocable: true },
+        },
+        manifest: null,
+        employeeAuthored: false,
       },
-      manifest: null,
-      employeeAuthored: false,
-    });
+    ]);
     const collisionCatalog = await accountSource.read({ kind: 'list' }, signal);
     expect(collisionCatalog.kind).toBe('catalog');
     if (collisionCatalog.kind !== 'catalog') throw Error('Expected catalog');
@@ -243,7 +242,7 @@ describe('nativeWebSkillSource materials-science pack gating', () => {
         'mat-ase-structures',
       ]);
     }
-    mocks.personalListPins.mockResolvedValue([]);
+    mocks.observePersonalPackages.mockResolvedValue([]);
 
     // 5. Transient PG error MUST reject (fail closed) rather than silently returning an empty catalog!
     mocks.packState = { enabled: true };

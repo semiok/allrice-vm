@@ -44,6 +44,10 @@ const selectionSchema = z.strictObject({
   adapterId: z.string().regex(/^[a-f0-9]{64}$/),
   recipient: z.string().length(43),
   subagentGrantEpoch: z.uuid().optional(),
+  skillHistoryFence: z
+    .string()
+    .regex(/^sha256:[a-f0-9]{64}(?::pack)?$/u)
+    .optional(),
 });
 
 export type ManagedStreamSelection = z.infer<typeof selectionSchema>;

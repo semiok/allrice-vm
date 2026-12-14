@@ -231,6 +231,106 @@ async function memoryProvider(endpoint: string) {
   cleanup.push(() => owner.close());
   return { ...native.provider, fetchOwned: owner.fetchOwned };
 }
+
+const connectionClosed = () =>
+  Object.assign(new Error('fixture connection closed'), {
+    code: 'CONNECTION_CLOSED',
+  });
+
+it.each([true, false])(
+  'reuses one metered attempt only with owned zero-write proof (%s)',
+  async (owned) => {
+    const upstream = await upstreamFixture();
+    cleanup.push(upstream.close);
+    const provider = await memoryProvider(upstream.url);
+    const read = vi
+      .fn(async (_binding, signal: AbortSignal) => signal.throwIfAborted())
+      .mockRejectedValueOnce(
+        new Error('wrapped authority read', { cause: connectionClosed() }),
+      );
+    let fetches = 0;
+    const f = await gatewayFixture({
+      authority: {
+        assertCall: read,
+        async authorizeUsage(context) {
+          return {
+            personId: context.actor.id,
+            organizationId: context.organizationId,
+          };
+        },
+        async confirmOwnerStopped() {
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+      },
+      async prepareReferences(_binding, messages) {
+        return {
+          messages,
+          async withCurrent(signal, _authority, dispatch) {
+            signal.throwIfAborted();
+            await dispatch(undefined);
+          },
+        };
+      },
+      provider: {
+        ...provider,
+        fetchOwned(fetch, request, init, authority) {
+          if (++fetches === 1) {
+            if (!owned) throw connectionClosed();
+            return provider.fetchOwned(
+              async () => {
+                throw connectionClosed();
+              },
+              request,
+              init,
+              authority,
+            );
+          }
+          return provider.fetchOwned(fetch, request, init, authority);
+        },
+      },
+    });
+    cleanup.push(f.close);
+    const chunks = await f.collect();
+    expect(read.mock.calls.length).toBeGreaterThan(1);
+    expect(fetches).toBe(owned ? 2 : 1);
+    expect(f.store.calls.size).toBe(1);
+    expect(upstream.requests).toHaveLength(owned ? 1 : 0);
+    expect([...f.store.rows.values()]).toMatchObject([
+      { dispatchObserved: owned },
+    ]);
+    expect(chunks.at(-1)).toMatchObject({
+      type: 'finish',
+      reason: owned ? { kind: 'stop' } : { kind: 'error' },
+    });
+  },
+);
+
+it('preserves received text and does not dispatch again after upstream disconnects', async () => {
+  const f = await setup({ hold: true, tools: true });
+  const chunks: StreamChunk[] = [];
+  for await (const chunk of f.adapter.stream(f.input())) {
+    chunks.push(chunk);
+    if (chunk.type === 'tool-call-delta')
+      f.upstream.requests[0]!.response.destroy();
+  }
+  expect(chunks.some((chunk) => chunk.type === 'text-delta')).toBe(true);
+  expect(chunks.some((chunk) => chunk.type === 'tool-call-delta')).toBe(true);
+  expect(chunks.at(-1)).toMatchObject({
+    type: 'finish',
+    reason: {
+      kind: 'error',
+      failure: {
+        code: 'CONNECTION_CLOSED',
+        message: '模型连接中断。请检查当前输出，再继续对话。',
+      },
+    },
+  });
+  expect(f.upstream.requests).toHaveLength(1);
+  expect([...f.store.rows.values()]).toMatchObject([
+    { dispatchObserved: true },
+  ]);
+});
+
 it.each([
   'current',
   'fenced',

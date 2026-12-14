@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { modelGovernanceFailureText } from './governance.ts';
+import { isModelConnectionFailure } from './model-connection.ts';
 
 export const ModelFailureCategorySchema = z.enum([
   'auth',
@@ -42,7 +43,7 @@ export function modelFailureText(
 export function isModelFailureCode(code: string | null | undefined) {
   return (
     !!code &&
-    /^DSH_(?:PI_AI_ERROR|AUTH|INVALID_CREDENTIAL|QUOTA|ACCOUNT_QUOTA|RATE_LIMIT|SERVER|TRANSPORT|TIMEOUT|CONTEXT_WINDOW_EXCEEDED|INVALID_REQUEST|EMPTY_RESPONSE)$/.test(
+    /^DSH_(?:PI_AI_ERROR|AUTH|INVALID_CREDENTIAL|QUOTA|ACCOUNT_QUOTA|RATE_LIMIT|SERVER|TRANSPORT|CONNECTION_CLOSED|TIMEOUT|CONTEXT_WINDOW_EXCEEDED|INVALID_REQUEST|EMPTY_RESPONSE)$/.test(
       code,
     )
   );
@@ -54,6 +55,7 @@ export function classifyModelFailure(
   status?: unknown,
   code?: unknown,
 ): ModelFailureCategory {
+  if (isModelConnectionFailure(code, message)) return 'transport';
   // Native dsh-llm rc.2 codes are explicit provider failure states.
   switch (code) {
     case 'AUTH':

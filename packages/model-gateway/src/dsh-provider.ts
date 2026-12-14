@@ -15,6 +15,11 @@ import type {
   BrandMediaMemoryFrames,
 } from '@allrice/contracts';
 import {
+  isModelConnectionFailure,
+  modelConnectionInterruptedCopy,
+} from '#model-connection';
+import { isModelConnectionClosed } from './connection-read.ts';
+import {
   isModelCallReference,
   MODEL_BRAND_MEDIA_MEMORY_FIELD,
   MODEL_BRAND_MEDIA_MEMORY_HEADER,
@@ -53,6 +58,17 @@ type ManagedGuestModelCall = {
   }[];
   readonly historicalModels?: readonly LlmResolvedModelInfo[];
   readonly lifetime?: AbortSignal;
+  prepareSkillHistory?(
+    request: GenerateOptions,
+    signal: AbortSignal,
+  ): Promise<{
+    request: GenerateOptions;
+    fence?: string;
+  }>;
+  observeSkillLoadContext?(
+    request: GenerateOptions,
+    invocation?: AbortSignal,
+  ): void;
   prepareBrandMediaModelRequest?(request: GenerateOptions): Promise<{
     request: GenerateOptions;
     grant?: string;
@@ -80,6 +96,7 @@ type ManagedGuestModelCall = {
         subagentGrantEpoch?: string;
         brandMediaGrant?: string;
         brandMediaHistory?: readonly BrandMediaHistoryProof[];
+        skillHistoryFence?: string;
       } & TeamHistory
     >,
     signal: AbortSignal,
@@ -290,6 +307,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
         if (finalized?.request) options = finalized.request;
         const team = finalized ?? projected;
         if (team?.revoked) signal = AbortSignal.any([signal, team.revoked]);
+        const skill = await this.managed.prepareSkillHistory?.(options, signal);
+        if (skill) options = skill.request;
         signal.throwIfAborted();
         const selection = {
           provider,
@@ -307,6 +326,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
           }),
           ...(brand?.grant && { brandMediaGrant: brand.grant }),
           ...(brand?.history?.length && { brandMediaHistory: brand.history }),
+          ...(skill?.fence && { skillHistoryFence: skill.fence }),
         };
         const issued = this.managed.managedStream
           ? await this.managed.resolveCallReference(
@@ -359,6 +379,16 @@ export class GatewayLlmAdapter extends LlmAdapter {
           };
         }
       }
+      // The gateway may remove memory-bound history against its live seal.
+      // The Guest cannot use that history as a receipt still visible upstream.
+      this.managed?.observeSkillLoadContext?.(
+        options.messages.some(
+          (message) => MODEL_BRAND_MEDIA_MEMORY_FIELD in message,
+        )
+          ? { ...options, messages: [] }
+          : options,
+        invocation,
+      );
       yield* this.streamRequest(
         options,
         signal,
@@ -368,6 +398,19 @@ export class GatewayLlmAdapter extends LlmAdapter {
         validateToolCallIds,
         recordBrandMediaMemory,
       );
+    } catch (error) {
+      if (
+        !signal?.aborted &&
+        (isModelConnectionClosed(error) ||
+          (error instanceof TypeError &&
+            isModelConnectionFailure(undefined, error.message)))
+      )
+        throw new LlmError(
+          modelConnectionInterruptedCopy,
+          'CONNECTION_CLOSED',
+          { cause: error },
+        );
+      throw error;
     } finally {
       await release?.();
     }
@@ -500,6 +543,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
           yield chunk;
         }
       }
+      if (!terminal && response.ok)
+        throw new LlmError(modelConnectionInterruptedCopy, 'CONNECTION_CLOSED');
       if (buffer.trim() || !terminal)
         throw new LlmError(
           'Host gateway stream ended without terminal',

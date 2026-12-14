@@ -30,6 +30,7 @@ import { parseFileAddress } from '@deepseek-ai/dsh-util-workspace-path';
 import { EnterpriseMaterialsPanel } from '../../../apps/web/app/chatflow/enterprise-materials-panel';
 import { DocumentPreviewLoading } from '../../../apps/web/app/chatflow/document-preview-controls';
 import { preloadNativePdfPreview } from '../../../apps/web/app/chatflow/native-document-preview';
+import { savePanelDownload } from '../../../apps/web/lib/chatflow/employee-panel-data';
 import { WorkbenchToastNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   WorkbenchFilesPanel,
@@ -670,6 +671,8 @@ export function EmployeePanelsGuide({
 }
 
 const nativeDeliveryTab = 'allrice-native-delivery';
+const workspaceSvgTab = 'allrice-workspace-svg';
+const nativeFilePattern = 'dsh-resource://file/session/[\\s\\S]+';
 const exactDeliveryResource = 'dsh-resource://allrice-delivery-version/';
 
 function presentedCoordinates(actionUrl: string, sessionId: string) {
@@ -1005,6 +1008,102 @@ function visibleNativeDelivery(ctx: Context, address: string) {
   } catch {
     // A disposed native Session does not own any deliverable addresses.
   }
+}
+
+function workspaceSvgAddress(ctx: Context, address: string) {
+  const file = parseFileAddress(address);
+  if (file?.scope !== 'session' || visibleNativeDelivery(ctx, address)) return;
+  // Claim every session SVG even before the session list supplies its cwd.
+  // The byte operation still resolves the path under the live owner scope.
+  const name = file.path.split('/').at(-1);
+  if (name && /\.svg$/iu.test(name)) return { ...file, name };
+}
+
+/** Raw workspace links use the same scoped byte operation as the native
+ * download action. Their bytes are handed to an attachment URL only. */
+function WorkspaceSvgDownload({
+  ctx,
+  binding,
+  sessionId,
+  useTabInfo,
+}: PropsRuntime<'sidebar.right.pane.tab'> & {
+  ctx: Context;
+  binding: EmployeePanelsBinding;
+}) {
+  const snapshot = useOwner(binding, sessionId);
+  const { tab } = useTabInfo();
+  const file = workspaceSvgAddress(ctx, tab.contentId);
+  const key =
+    snapshot &&
+    `${snapshot.scopeKey}\0${tab.contentId}\0${tab.navigation.revision}`;
+  const [download, setDownload] = useState<{
+    key: string;
+    busy?: true;
+    failed?: true;
+  }>();
+  if (
+    !snapshot ||
+    !key ||
+    !file ||
+    file.sessionId !== sessionId ||
+    !tab.visible ||
+    binding.signal.aborted ||
+    tab.signal.aborted ||
+    snapshot.dataAuthority?.aborted
+  )
+    return null;
+  const state = download?.key === key ? download : undefined;
+  async function save() {
+    if (!file || !key || !snapshot) return;
+    const active = AbortSignal.any([
+      binding.signal,
+      tab.signal,
+      ...(snapshot.dataAuthority ? [snapshot.dataAuthority] : []),
+    ]);
+    const check = () => {
+      assertEmployeePanelSession(ctx, sessionId);
+      assertEmployeePanelsCurrent(binding, sessionId, snapshot, active);
+    };
+    setDownload({ key, busy: true });
+    try {
+      check();
+      const result = await ctx.remote.workspaceFiles.readBytes(
+        sessionId,
+        file.path,
+        {},
+        active,
+      );
+      check();
+      if (!result.ok) throw result.error;
+      const { data, eof } = result.value;
+      if (!eof) throw Error('Workspace attachment incomplete');
+      savePanelDownload(
+        new Blob([new Uint8Array(data)], { type: 'application/octet-stream' }),
+        file.name,
+      );
+      setDownload({ key });
+    } catch {
+      if (!active.aborted) setDownload({ key, failed: true });
+    }
+  }
+  return (
+    <div className={`${css.surface} ${css.body}`}>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        disabled={state?.busy}
+        onClick={() => void save()}
+      >
+        {state?.busy ? '正在下载…' : '下载 SVG'}
+      </Button>
+      {state?.failed && (
+        <WorkbenchToastNotice>
+          无法下载此文件，请检查访问权限后重试。
+        </WorkbenchToastNotice>
+      )}
+    </div>
+  );
 }
 
 async function deliveryDigest(value: readonly (string | number)[]) {
@@ -1391,7 +1490,7 @@ export function apply(ctx: Context) {
               id: nativeDeliveryTab,
               kind: nativeDeliveryTab,
               patterns: [
-                'dsh-resource://file/session/[\\s\\S]+',
+                nativeFilePattern,
                 exactDeliveryResource + '[\\s\\S]+',
               ],
               priority: 'extension',
@@ -1405,6 +1504,32 @@ export function apply(ctx: Context) {
                 '交付成果',
             }),
           );
+          deliveryScope.inject(['remote.workspaceFiles'], (workspaceScope) => {
+            workspaceScope.effect(() =>
+              workspaceScope.sidebarRightTabs.register({
+                id: workspaceSvgTab,
+                kind: workspaceSvgTab,
+                patterns: [nativeFilePattern],
+                priority: 'extension',
+                canOpen: (address) =>
+                  !!workspaceSvgAddress(workspaceScope, address),
+                title: (address) =>
+                  workspaceSvgAddress(workspaceScope, address)?.name ?? 'SVG',
+              }),
+            );
+            workspaceScope.slots.inject('sidebar.right.pane.tab', () =>
+              workspaceScope.slots.register(
+                { name: 'sidebar.right.pane.tab', key: workspaceSvgTab },
+                (props: PropsRuntime<'sidebar.right.pane.tab'>) => (
+                  <WorkspaceSvgDownload
+                    {...props}
+                    ctx={workspaceScope}
+                    binding={binding}
+                  />
+                ),
+              ),
+            );
+          });
           deliveryScope.slots.inject('sidebar.right.pane.tab', () =>
             deliveryScope.slots.register(
               { name: 'sidebar.right.pane.tab', key: nativeDeliveryTab },

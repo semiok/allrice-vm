@@ -11,9 +11,12 @@ import {
   vocationalManagedTools,
   localFileMediaType,
   personalSkillLimits,
+  type PersonalSkillItem,
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  assertEmployeeAuthoredSkillReceiptCurrent,
+  EmployeeSkillDraftError,
   PersonalSkillError,
   ReferenceLibraryError,
   getVocationalSkillPanelCatalog,
@@ -113,6 +116,7 @@ async function requireSkillWrite(
     threadId: scope.selection.threadId,
     assertCurrent: scope.current,
     assertWriteCurrent: scope.assertWriteCurrent,
+    assertPortalCredential: scope.assertPortalCredential,
     requireCurrentAccess,
   };
 }
@@ -122,7 +126,17 @@ function skillWriteError(
   operation: 'confirm' | 'disable' | 'preview' | 'manage' | 'read',
 ) {
   let response: Response;
-  if (error instanceof SkillPreviewError || error instanceof FileArchiveError)
+  if (error instanceof EmployeeSkillDraftError && error.code === 'expired')
+    response = apiProblem({
+      status: 410,
+      code: 'VALIDATION_FAILED',
+      retryable: false,
+      message: '技能预览已过期，请让员工重新提交。',
+    });
+  else if (
+    error instanceof SkillPreviewError ||
+    error instanceof FileArchiveError
+  )
     response = apiProblem({
       status: 422,
       code: 'VALIDATION_FAILED',
@@ -390,14 +404,22 @@ export async function readEmployeePanelAuthoredSkill(
   route: DraftRoute,
 ) {
   try {
-    const { context, draftScope, draftId, assertCurrent } =
-      await authoredSkillScope(request, route);
-    const { view } = await readEmployeeAuthoredSkillDraft(
+    const {
+      context,
+      draftScope,
+      draftId,
+      assertCurrent,
+      assertPortalCredential,
+    } = await authoredSkillScope(request, route);
+    const { view, recheckImpact } = await readEmployeeAuthoredSkillDraft(
       context,
       draftScope,
       draftId,
     );
     await assertCurrent();
+    if (recheckImpact) await recheckImpact();
+    assertPortalCredential();
+    request.signal.throwIfAborted();
     return Response.json(view, { headers: workbenchFileHeaders });
   } catch (error) {
     return skillWriteError(error, 'read');
@@ -414,6 +436,7 @@ export async function confirmEmployeePanelAuthoredSkill(
       draftScope,
       draftId,
       assertCurrent,
+      assertPortalCredential,
       assertWriteCurrent,
       requireCurrentAccess,
     } = await authoredSkillScope(request, route);
@@ -429,6 +452,21 @@ export async function confirmEmployeePanelAuthoredSkill(
     );
     const status =
       draft.target.operation === 'install' ? 'installed' : 'upgraded';
+    async function deliver(skill: PersonalSkillItem) {
+      await assertCurrent();
+      await assertEmployeeAuthoredSkillReceiptCurrent(
+        context,
+        draftScope,
+        draftId,
+        skill,
+      );
+      assertPortalCredential();
+      request.signal.throwIfAborted();
+      return Response.json(
+        EmployeeAuthoredSkillConfirmResultSchema.parse({ status, skill }),
+        { headers: workbenchFileHeaders },
+      );
+    }
     if (draft.receipt) {
       const skill = await replayEmployeeAuthoredSkillConfirmation(
         context,
@@ -441,12 +479,10 @@ export async function confirmEmployeePanelAuthoredSkill(
         requireCurrentAccess,
         assertWriteCurrent,
       );
-      await assertCurrent();
-      return Response.json(
-        EmployeeAuthoredSkillConfirmResultSchema.parse({ status, skill }),
-        { headers: workbenchFileHeaders },
-      );
+      return await deliver(skill);
     }
+    if (draft.view.status === 'expired')
+      throw new EmployeeSkillDraftError('expired');
     if (
       !draft.bytes ||
       draft.view.status !== 'pending' ||
@@ -516,14 +552,7 @@ export async function confirmEmployeePanelAuthoredSkill(
       requireCurrentAccess,
       assertWriteCurrent,
     );
-    await assertCurrent();
-    return Response.json(
-      EmployeeAuthoredSkillConfirmResultSchema.parse({
-        status,
-        skill: result.skill,
-      }),
-      { headers: workbenchFileHeaders },
-    );
+    return await deliver(result.skill);
   } catch (error) {
     return skillWriteError(error, 'confirm');
   }

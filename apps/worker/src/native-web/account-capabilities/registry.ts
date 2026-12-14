@@ -4,9 +4,10 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import type { GenerateOptions, HarnessError } from '@deepseek-ai/dsh-llm';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type { ShellExecutor } from '@deepseek-ai/dsh-shell';
+import type { renderSkillContent } from '@deepseek-ai/dsh-skill';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import type { NativeWebModelAdapter } from '../launch.js';
@@ -129,6 +130,8 @@ export function accountEmployeePresetTools(
 
 export type AccountEmployeeToolModules = {
   shell: ShellExecutorClass;
+  HarnessError: typeof HarnessError;
+  renderSkillContent: typeof renderSkillContent;
   delegationDepthOf(agent: Agent): number;
   tools: ReadonlyMap<NativeToolPackage, CordisPlugin>;
 };
@@ -159,15 +162,35 @@ export async function loadAccountEmployeeToolModules(
     tools.set(name, (await import(pkg)) as CordisPlugin);
   }
   // The copied Guest control module has no DSH packages in its ancestors.
-  // Resolve the exact helper used by the sealed native schedule plugin.
+  // Resolve helpers from the same packages as the sealed native tools.
   const scheduleRequire = createRequire(
     webRequire.resolve('@deepseek-ai/dsh-tool-schedule'),
   );
-  const { delegationDepthOf } = (await import(
-    pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
-  )) as Pick<AccountEmployeeToolModules, 'delegationDepthOf'>;
-  if (typeof delegationDepthOf !== 'function') throw Error(unavailable);
-  return { shell, tools, delegationDepthOf };
+  const skillRequire = createRequire(
+    webRequire.resolve('@deepseek-ai/dsh-tool-skill'),
+  );
+  const toolRequire = createRequire(
+    skillRequire.resolve('@deepseek-ai/dsh-tools'),
+  );
+  const [{ delegationDepthOf }, { HarnessError }, { renderSkillContent }] =
+    await Promise.all([
+      import(
+        pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
+      ) as Promise<Pick<AccountEmployeeToolModules, 'delegationDepthOf'>>,
+      import(
+        pathToFileURL(toolRequire.resolve('@deepseek-ai/dsh-llm')).href
+      ) as Promise<Pick<AccountEmployeeToolModules, 'HarnessError'>>,
+      import(
+        pathToFileURL(skillRequire.resolve('@deepseek-ai/dsh-skill')).href
+      ) as Promise<Pick<AccountEmployeeToolModules, 'renderSkillContent'>>,
+    ]);
+  if (
+    typeof delegationDepthOf !== 'function' ||
+    typeof HarnessError !== 'function' ||
+    typeof renderSkillContent !== 'function'
+  )
+    throw Error(unavailable);
+  return { shell, tools, delegationDepthOf, HarnessError, renderSkillContent };
 }
 
 export function createAccountEmployeeToolRegistry(ctx: Context) {

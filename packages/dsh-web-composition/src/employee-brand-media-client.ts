@@ -342,7 +342,7 @@ export function createEmployeeBrandMediaClient(
       )
         throw new EmployeePluginUnavailableError();
       const reader = response.body.getReader();
-      const consume = createSseDataConsumer();
+      const consume = createSseDataConsumer('ready');
       const cancel = () => {
         void reader.cancel().catch(() => {});
       };

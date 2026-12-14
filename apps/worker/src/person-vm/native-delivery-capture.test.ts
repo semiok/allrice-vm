@@ -38,7 +38,7 @@ it.runIf(process.platform === 'linux')(
         timeout: 10_000,
       },
     );
-    expect(stdout).toContain('# pass 4');
+    expect(stdout).toContain('# pass 5');
     expect(stdout).toContain('# fail 0');
   },
 );

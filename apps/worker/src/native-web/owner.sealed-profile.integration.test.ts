@@ -440,13 +440,51 @@ it(
       await waitForPromptFact(firstReference.promise, signal);
       await first.observed.assertClaimed(signal);
       const queued = await prompt('Keep this follow-up in the inbox.');
-      const cancel = (messageId: string, id: string = sessionId) =>
+      const follow = Session.methods['session/follow'];
+      const journal = scope.stream(
+        {
+          scopeId: issue.scopeId,
+          endpoint: 'session/follow',
+          args: follow
+            .input({ strict: true })
+            .create()
+            .parse({
+              request: { address: { kind: 'session', sessionId } },
+            }),
+        },
+        signal,
+      );
+      let turnStart: number;
+      try {
+        const opening = await journal[Symbol.asyncIterator]().next();
+        const frame = follow.result.create().parse(opening.value?.value);
+        const boundary =
+          frame.type === 'snapshot' &&
+          frame.records.findLast(
+            ({ event }) =>
+              event.type === 'turn/start' || event.type === 'turn/end',
+          )?.event;
+        if (!boundary || boundary.type !== 'turn/start')
+          throw Error('Missing active native turn boundary');
+        turnStart = boundary.seq;
+      } finally {
+        await journal.close();
+      }
+      const cancel = (
+        messageId: string,
+        id: string = sessionId,
+        boundary = turnStart,
+      ) =>
         controls.invokePage(
           {
             kind: 'page',
             scopeId: pageIssue.scopeId,
             endpoint: 'session/cancel',
-            args: { request: { sessionId: id }, allriceOccurrence: messageId },
+            args: {
+              request: { sessionId: id },
+              allriceOccurrence: messageId,
+              allriceTurnStart: boundary,
+            },
           },
           signal,
         );
@@ -454,6 +492,9 @@ it(
       await expect(cancel(queued.messageId)).rejects.toMatchObject({
         code: 'session/not-found',
       });
+      await expect(
+        cancel(first.messageId, sessionId, turnStart + 1),
+      ).rejects.toMatchObject({ code: 'session/not-found' });
       await expect(cancel(first.messageId)).resolves.toMatchObject({
         value: { accepted: true },
       });

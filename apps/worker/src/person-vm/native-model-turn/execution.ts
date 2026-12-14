@@ -2151,6 +2151,8 @@ export function createProductionNativeModelExecution(
                 (!authorizeAccount || kind === 'session-title')) ||
               (wanted.subagentGrantEpoch &&
                 (!authorizeAccount || kind === 'session-title')) ||
+              (wanted.skillHistoryFence &&
+                (!authorizeAccount || kind === 'session-title')) ||
               (wanted.brandMediaGrant &&
                 (!authorizeAccount || kind !== 'assistant'))
             )

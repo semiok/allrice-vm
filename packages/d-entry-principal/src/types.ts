@@ -52,7 +52,7 @@ export type CloseCommand = 'close';
 /** Only the authenticated Node owner exchanges these frames. A browser
  * principal never receives a locator, body or capability credential. */
 export type PrincipalSkillRead =
-  | Readonly<{ kind: 'list'; page?: true }>
+  | Readonly<{ kind: 'list'; page?: true; history?: true }>
   | Readonly<{ kind: 'body'; name: string; revision: string; offset?: number }>;
 export type PrincipalSkillSummary = Readonly<{
   name: string;
@@ -61,9 +61,14 @@ export type PrincipalSkillSummary = Readonly<{
   revision: string;
   userInvocable: boolean;
   modelInvocable: boolean;
+  materialPack?: true;
 }>;
 export type PrincipalSkillResult =
-  | Readonly<{ kind: 'catalog'; entries: readonly PrincipalSkillSummary[] }>
+  | Readonly<{
+      kind: 'catalog';
+      entries: readonly PrincipalSkillSummary[];
+      fence?: string;
+    }>
   | Readonly<{ kind: 'body'; content: string; next?: number }>
   | Readonly<{ kind: 'unavailable' }>;
 export const PRINCIPAL_SKILL_BODY_MAX_LENGTH = 500_000;

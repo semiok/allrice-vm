@@ -87,6 +87,7 @@ const cancelReply = cancel.result.create();
 const accountCancelArgs = z.strictObject({
   request: object,
   allriceOccurrence: z.string().min(1).max(256),
+  allriceTurnStart: z.number().int().nonnegative(),
 });
 type TerminalRef = z.infer<typeof terminalRef>;
 type TerminalReservation = {
@@ -1852,8 +1853,11 @@ class PrincipalService extends TypertRemoteService {
     raw: unknown,
     signal: AbortSignal,
   ): Promise<DEntryPageNativeResult> {
-    const { request: rawRequest, allriceOccurrence } =
-      accountCancelArgs.parse(raw);
+    const {
+      request: rawRequest,
+      allriceOccurrence,
+      allriceTurnStart,
+    } = accountCancelArgs.parse(raw);
     const { request } = cancelArgs.parse({ request: rawRequest });
     const { sessionId } = request;
     if (
@@ -1900,6 +1904,7 @@ class PrincipalService extends TypertRemoteService {
     // step so this proof cannot stop a successor turn.
     if (
       boundary?.type !== 'turn/start' ||
+      boundary.seq !== allriceTurnStart ||
       !events
         .slice(boundary.seq + 1)
         .some(

@@ -87,7 +87,7 @@
       "upstreamVersion": "0.2.1-rc.2",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-model-errors.mjs",
-      "reason": "Normalize only the exact openai-codex PI_AI_ERROR overload receipt to SERVER at the public llm/stream seam, before accounting observers. Reuse native bounded request retries; preserve unknown usage, settlement ACK gates and completed tools. Generic processing errors remain unchanged. No DSH source, dependency, policy or whole-Run replay changes. Retirement criteria and wire evidence are recorded in the reuse decisions. In 0.2.1 the exact premature Codex WebSocket 1000/1006 PI_AI_ERROR forms also map to TRANSPORT here; native retry priority, bounds, no whole-Run replay and unknown settlement remain unchanged."
+      "reason": "Normalize only the exact openai-codex PI_AI_ERROR overload receipt to SERVER at the public llm/stream seam, before accounting observers. Reuse native bounded request retries; preserve unknown usage, settlement ACK gates and completed tools. Generic processing errors remain unchanged. No DSH source, dependency, policy or whole-Run replay changes. Retirement criteria and wire evidence are recorded in the reuse decisions. In 0.2.1 the exact premature Codex WebSocket 1000/1006 PI_AI_ERROR forms also map to TRANSPORT here; native retry priority, bounds, no whole-Run replay and unknown settlement remain unchanged. The rc.2 connection-closed diagnostic is localized without promoting it to a native retryable TRANSPORT failure. The gateway separately handles joined zero-write reconnects within the metered attempt."
     },
     {
       "id": "allrice-office-native-v1",

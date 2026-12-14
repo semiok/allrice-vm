@@ -18,6 +18,7 @@ vi.mock('../storage/runtime', () => ({
   getStorageAdapter: () => ports.storage,
 }));
 import { readStaticArtifactPreview } from './static-artifact-preview';
+import { previewExtension } from '../chatflow/document-preview-policy';
 const object = {
   id: 'object',
   sizeBytes: 100,
@@ -42,7 +43,7 @@ const file = (
   object: { ...object, sizeBytes, mediaType },
 });
 describe('native preview dispatch', () => {
-  it.each(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'svg'])(
+  it.each(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico'])(
     'uses native image mode for %s and the 32 MiB complete-file cap',
     async (extension) => {
       const result = await readStaticArtifactPreview(
@@ -117,22 +118,41 @@ describe('native preview dispatch', () => {
       ).toMatchObject({ kind: 'html' });
     },
   );
-  it.each(['ts', 'py', 'yaml', 'json', 'xml', 'unknown'])(
-    'reads %s as paged text even when MIME is generic',
-    async (extension) => {
-      const bytes = Buffer.from('text\n中文');
-      const input = file(`source.${extension}`, bytes.length);
-      input.object.checksum = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
-      ports.storage.get.mockResolvedValue(new Blob([bytes]).stream());
-      expect(await readStaticArtifactPreview(input)).toMatchObject({
-        kind: 'text',
-        text: 'text\n中文',
-        offset: 1,
-        lines: 2,
-        eof: true,
-      });
-    },
-  );
+  it.each([
+    'source.py',
+    'source.ts',
+    'source.tsx',
+    'source.js',
+    'source.mjs',
+    'source.yaml',
+    'source.yml',
+    'source.toml',
+    'source.sh',
+    'source.sql',
+    'sample.cif',
+    'sample.xyz',
+    'sample.pdb',
+    'sample.poscar',
+    'sample.vasp',
+    'refs.bib',
+    'report.tex',
+    'POSCAR',
+    'source.json',
+    'source.xml',
+    'source.unknown',
+  ])('reads %s as paged text even when MIME is generic', async (name) => {
+    const bytes = Buffer.from('text\n中文');
+    const input = file(name, bytes.length);
+    input.object.checksum = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+    ports.storage.get.mockResolvedValue(new Blob([bytes]).stream());
+    expect(await readStaticArtifactPreview(input)).toMatchObject({
+      kind: 'text',
+      text: 'text\n中文',
+      offset: 1,
+      lines: 2,
+      eof: true,
+    });
+  });
   it.each(['zip', 'mp4', 'avif'])(
     'keeps unsupported binary %s out of the text reader',
     async (extension) => {
@@ -168,7 +188,6 @@ describe('n4 authorized fixed-resource preview', () => {
   it.each([
     ['file.pdf', 'pdf'],
     ['file.png', 'image'],
-    ['file.svg', 'image'],
     ['file.html', 'html'],
     ['file.csv', 'spreadsheet'],
     ['file.tsv', 'spreadsheet'],
@@ -181,6 +200,28 @@ describe('n4 authorized fixed-resource preview', () => {
     expect(ports.read).not.toHaveBeenCalled();
     expect(ports.storage.get).not.toHaveBeenCalled();
   });
+  it.each([
+    ['diagram.SvG', 'text/html'],
+    ['diagram.svg', 'application/octet-stream'],
+    ['diagram.html', 'image/svg+xml; charset=utf-8'],
+    ['diagram', 'image/svg+xml'],
+  ])(
+    'treats SVG as plain source by filename or MIME (%s, %s)',
+    async (name, mediaType) => {
+      const text =
+        '<svg xmlns="http://www.w3.org/2000/svg"><title>Diagram</title></svg>';
+      const input = authorized(name, text);
+      input.object.mediaType = mediaType;
+      expect(previewExtension(name, mediaType)).toBe('svg');
+      expect(await readStaticArtifactPreview(input)).toMatchObject({
+        kind: 'text',
+        mediaType: 'text/plain',
+        text,
+      });
+      expect(input.resource.bytes).not.toHaveBeenCalled();
+      expect(input.resource.open).toHaveBeenCalledOnce();
+    },
+  );
   it.each(['html', 'svg', 'csv', 'tsv'])(
     'source view for %s uses the same complete UTF-8 stream and line offsets',
     async (extension) => {

@@ -395,6 +395,7 @@ export function readPromptOrigins(
   let unclassified = false;
   let onlyTeamRelays = true;
   const subagentEpochs = new Set();
+  const relayMessageIds = [];
   for (let seq = start.seq + 1; seq <= cursor; seq++) {
     const event = events[seq];
     if (event.type === 'turn/end' || event.type === 'turn/start') return null;
@@ -446,8 +447,16 @@ export function readPromptOrigins(
     }
     const claims = readDelegated(event, turn);
     if (!claims?.length) return null;
-    onlyTeamRelays &&= isTeamRelay(event, turn);
-    subagentEpochs.add(readSubagentEpoch(event, turn));
+    const teamRelay = isTeamRelay(event, turn);
+    const subagentEpoch = readSubagentEpoch(event, turn);
+    onlyTeamRelays &&= teamRelay;
+    subagentEpochs.add(subagentEpoch);
+    if (
+      (teamRelay || subagentEpoch) &&
+      (source.kind === 'agent-message' || source.kind === 'subagent-settled') &&
+      typeof event.data.id === 'string'
+    )
+      relayMessageIds.push(event.data.id);
     if (!prompts.size) delegated = true;
     for (const occurrence of claims) {
       collectPrompt(inherited, occurrence);
@@ -469,6 +478,7 @@ export function readPromptOrigins(
       }),
     ...(scheduled.length > 0 && { scheduled }),
     ...(goal && { goal }),
+    ...(relayMessageIds.length && { relayMessageIds }),
   };
 }
 
@@ -581,6 +591,76 @@ export async function observePromptOrigins(
   }
 }
 
+export async function readSkillInputAdmission(
+  scope,
+  session,
+  request,
+  delegations,
+  signal,
+  canCompactBeforeStep,
+) {
+  if (
+    !session ||
+    !isNativeOrdinaryRoot(session.header) ||
+    request.purpose === 'session-title' ||
+    delegations.toolTurn(session.id) === 'human'
+  )
+    return;
+  const turn = delegations.turn(session);
+  const cursor = session.seq - 1;
+  const origin = await observePromptOrigins(
+    scope,
+    session,
+    cursor,
+    turn,
+    request.purpose ?? 'assistant',
+    delegations,
+    signal,
+    canCompactBeforeStep,
+  );
+  if (!origin || delegations.turn(session) !== turn) return;
+  const inheritedRelay =
+    origin.delegated &&
+    origin.prompts.length === origin.inherited.length &&
+    (origin.teamRelay || !!origin.subagentGrantEpoch);
+  if (!origin.goal && !origin.scheduled && !inheritedRelay) return;
+  const ids = new Set([
+    ...(origin.goal ? [origin.goal.messageId] : []),
+    ...(origin.scheduled ?? []).map(({ messageId }) => messageId),
+    ...(inheritedRelay ? (origin.relayMessageIds ?? []) : []),
+  ]);
+  const inputs = new Map(
+    session
+      .snapshotEvents()
+      .slice(0, cursor + 1)
+      .flatMap(({ type, data }) =>
+        type === 'user/message' && ids.has(data.id) ? [[data.id, data]] : [],
+      ),
+  );
+  const admitted = new Set();
+  for (const message of request.messages) {
+    if (message.role !== 'user') continue;
+    const input = inputs.get(message.id);
+    if (!input) continue;
+    if (
+      !isDeepStrictEqual(input.source, message.source) ||
+      !isDeepStrictEqual(input.content, message.content)
+    )
+      return;
+    admitted.add(message);
+  }
+  // Native pre-step compaction can precede the user/message event. It has the
+  // turn claim but no independent message bytes. Later steps may instead see
+  // a checkpoint for a message still proven by the current durable turn.
+  if (inputs.size || request.purpose === 'compaction')
+    return {
+      messages: admitted,
+      ids: new Set(inputs.keys()),
+      turn: origin.turn,
+      independentOfHuman: inheritedRelay || origin.prompts.length === 0,
+    };
+}
+
 // Version 1 covers ordered, exact text blocks only. No content or tool
 // arguments cross the owner carrier. An unsupported block has no proof.
 const nativeToolBodyClaims = new Map();
@@ -589,6 +669,11 @@ const publishedMemoryTools = new WeakMap();
 const hostMemoryTools = new WeakSet();
 const publishedVocationalTools = new WeakMap();
 const isVocationalTool = (name) => name.startsWith('mcp__allrice__vocational_');
+const scheduleMutationTools = new Set([
+  'schedule_create',
+  'schedule_update',
+  'schedule_delete',
+]);
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
 const unknownMemoryCandidate = Object.freeze({
@@ -979,7 +1064,12 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
 
 /** Carry only the inbox facts for an exact scoped prompt through the existing
  * authenticated owner transport. A waiter is registered before dispatch. */
-export function observeNativePrompts(scope, lifetime, capture) {
+export function observeNativePrompts(
+  scope,
+  lifetime,
+  capture,
+  recordSkillResource,
+) {
   const observers = new Map();
   const sources = new Map();
   const turns = new WeakMap();
@@ -1348,7 +1438,17 @@ export function observeNativePrompts(scope, lifetime, capture) {
       if (nativeToolBodyClaims.has(exec.token)) return next();
       const vocational = publishedVocationalTools.has(definition);
       let inputRejection;
+      let resourceReceipt;
       const acceptReply = (reply) => {
+        if (
+          vocational &&
+          reply?.outcome === 'result' &&
+          reply.skillSource &&
+          typeof reply.text === 'string' &&
+          typeof reply.skillSource.name === 'string' &&
+          /^sha256:[a-f0-9]{64}$/.test(reply.skillSource.revision)
+        )
+          resourceReceipt = reply;
         if (reply?.outcome !== 'rejected') return reply;
         inputRejection = reply;
         // Hold details until this exact invocation reaches DSH's result seam.
@@ -1419,10 +1519,17 @@ export function observeNativePrompts(scope, lifetime, capture) {
           )
             return false;
           const remember = inHost && toolId === 'memory_remember';
+          // A sibling may still be running. Use the assistant's committed
+          // batch for the same-step schedule write before any result exists.
           if (
             toolId === 'memory_remember' &&
             (!attempt.memoryWriteEligible ||
-              !isNativeOrdinaryRoot(session.header))
+              !isNativeOrdinaryRoot(session.header) ||
+              attempt.assistant.data.message.content.some(
+                (block) =>
+                  block.type === 'tool-call' &&
+                  scheduleMutationTools.has(block.name),
+              ))
           )
             return inHost
               ? acceptReply({
@@ -1482,6 +1589,17 @@ export function observeNativePrompts(scope, lifetime, capture) {
         nativeToolBodyClaims.delete(exec.token);
       }
       const claimed = inboxClaims.get(session);
+      if (
+        resourceReceipt &&
+        !result.isError &&
+        result.value === resourceReceipt.text
+      )
+        recordSkillResource?.(
+          session,
+          exec.callId,
+          resourceReceipt.skillSource,
+          [{ type: 'text', text: resourceReceipt.text }],
+        );
       // DSH accepts structured failures from tools/execute. The relocated
       // Guest owner can project the authorized receipt without loading DSH.
       if (
@@ -3539,7 +3657,12 @@ export function applyNativeWebOwner(
           const select = managed?.selectScopedModel;
           if (scoped && typeof select !== 'function')
             throw Error('Native managed model policy is unavailable');
-          const promptFacts = observeNativePrompts(scope, signal, current);
+          const promptFacts = observeNativePrompts(
+            scope,
+            signal,
+            current,
+            account?.recordSkillResource,
+          );
           if (modelAdapter.vocationalTools?.length) {
             if (!account?.setVocationalTools)
               throw Error(
@@ -4343,6 +4466,20 @@ export function applyNativeWebOwner(
                   ...(retained && { historicalModels: retained }),
                   lifetime: signal,
                   resolveCallReference,
+                  prepareSkillHistory:
+                    account?.prepareSkillHistory &&
+                    ((request, active) =>
+                      account.prepareSkillHistory(request, active, () =>
+                        readSkillInputAdmission(
+                          scope,
+                          currentSession(request.sessionId),
+                          request,
+                          delegations,
+                          active,
+                          promptFacts.canCompactBeforeStep,
+                        ),
+                      )),
+                  observeSkillLoadContext: account?.observeSkillLoadContext,
                   ...(modelAdapter.managedStream &&
                   account?.takeManagedTurnReceipt
                     ? { managedStream: true }

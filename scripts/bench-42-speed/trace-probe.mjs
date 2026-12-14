@@ -1205,7 +1205,7 @@ function guestSkillFifoSource(source) {
   const start = source.indexOf('const previous = agent');
   const end = source.indexOf('const read = (request, signal)', start);
   const run =
-    /const run = async \(\w+, signal, next, \w+ = false, agent\) => \{/u.exec(
+    /const run = async \(\w+, signal, next, \w+ = false, agent, loads = (?:\/\* @__PURE__ \*\/ )?new Map\(\)\) => \{/u.exec(
       source.slice(Math.max(0, start - 160), start),
     )?.[0];
   if (!run || start < 0 || end < 0)
@@ -1234,7 +1234,7 @@ function guestSkillFifoSource(source) {
   source = replaceObservation(
     source,
     run,
-    run.replace('false, agent)', 'false, agent, benchStep)'),
+    run.replace(') => {', ', benchStep) => {'),
     'guest-skill-fifo-run',
   );
   source = replaceObservation(
@@ -1243,16 +1243,25 @@ function guestSkillFifoSource(source) {
     '({ agent, messages, turn, step, signal }, next) => {',
     'guest-skill-fifo-step',
   );
-  const call =
-    /return run\(\s*claimed\?\.turn === turn \? claimed\.scope : void 0,\s*signal,\s*next,\s*false,\s*agent\s*\);/u.exec(
-      source,
-    )?.[0];
+  const callStart = source.indexOf(
+    'return run(\n          claimed?.turn === turn ? claimed.scope : void 0,',
+  );
+  const callEnd = source.indexOf(
+    '\n      },\n      { prepend: true }',
+    callStart,
+  );
+  const preStep = source.slice(callStart, callEnd);
+  const call = /false,\s*agent,\s*loads\s*\);/u.exec(preStep)?.[0];
   if (!call) throw Error('BENCH_TRACE_ANCHOR_CHANGED guest-skill-fifo-call');
-  return replaceObservation(
-    source,
-    call,
-    'return run(claimed?.turn === turn ? claimed.scope : void 0, signal, next, false, agent, { sessionId: agent.session.id, turn, step });',
-    'guest-skill-fifo-call',
+  return (
+    source.slice(0, callStart) +
+    replaceObservation(
+      preStep,
+      call,
+      'false, agent, loads, { sessionId: agent.session.id, turn, step });',
+      'guest-skill-fifo-call',
+    ) +
+    source.slice(callEnd)
   );
 }
 

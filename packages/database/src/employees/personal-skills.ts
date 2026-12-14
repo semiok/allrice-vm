@@ -1234,7 +1234,7 @@ export async function resolveAccountAuthoredSkillResource(
   path: string,
 ) {
   const [version] =
-    await tx`select v.id,v.version,v.resource_manifest,v.package_checksum,
+    await tx`select i.id installation_id,v.id,v.version,v.resource_manifest,v.package_checksum,
       v.definition_checksum,b.id binding_id,b.epoch
     from allrice_personal_skill_installations i
     join allrice_personal_skill_versions v on v.id=i.current_version_id
@@ -1264,5 +1264,20 @@ export async function resolveAccountAuthoredSkillResource(
     packageChecksum: version.package_checksum as string,
     bindingId: version.binding_id as string,
     bindingEpoch: version.epoch as number,
+    historyRevision: skillBytesChecksum(
+      JSON.stringify(
+        PersonalSkillPinSchema.parse({
+          organizationId: context.organizationId,
+          ownerId: owner(context),
+          instanceId,
+          installationId: version.installation_id,
+          versionId: version.id,
+          bindingId: version.binding_id,
+          bindingEpoch: version.epoch,
+          definitionChecksum: version.definition_checksum,
+          packageChecksum: version.package_checksum,
+        }),
+      ),
+    ),
   };
 }

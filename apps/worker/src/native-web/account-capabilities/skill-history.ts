@@ -1,0 +1,975 @@
+import type { Session } from '@deepseek-ai/dsh-session';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
+import { createHash } from 'node:crypto';
+import { accountEmployeeToolUnavailable } from './native-proof.js';
+import {
+  isNativeCompactionRecord,
+  isNativeTurnAdvisory,
+} from './tool-disclosure.js';
+
+export function isPrincipalSkill(skill: {
+  provider?: unknown;
+  resourceBase?: unknown;
+}): skill is {
+  provider: 'allrice-capabilities';
+  resourceBase: { kind: 'opaque'; description: string };
+} {
+  const resources = skill.resourceBase;
+  return (
+    skill.provider === 'allrice-capabilities' &&
+    !!resources &&
+    typeof resources === 'object' &&
+    'kind' in resources &&
+    resources.kind === 'opaque' &&
+    'description' in resources &&
+    resources.description === 'AllRice instruction-only Skill'
+  );
+}
+export const skillHistoryRecord = 'plugin:allrice/skill-history';
+const unknownSource = 'unknown';
+const managedInstructions =
+  /^<skill_content name="([a-z0-9]+(?:-[a-z0-9]+)*)">\n<skill_resources>\nResources for this skill: AllRice instruction-only Skill\n/u;
+const revisionPattern = /^sha256:[a-f0-9]{64}$/u;
+type Message = GenerateOptions['messages'][number];
+export type SkillInputAdmission = {
+  readonly messages: ReadonlySet<Message>;
+  readonly ids: ReadonlySet<string>;
+  readonly turn: number;
+  readonly independentOfHuman: boolean;
+};
+type Phase = 'assistant' | 'compaction';
+type Dispatch = {
+  version: 1;
+  phase: Phase;
+  anchor: number;
+  sources: string[];
+  admitted?: AdmittedLineage;
+};
+type AdmittedLineage = {
+  turn: number;
+  ids: readonly string[];
+  ordinary: readonly string[];
+};
+type Lineage = { sources: readonly string[]; admitted?: AdmittedLineage };
+type Load = {
+  version: 1;
+  phase: 'load';
+  callId: string;
+  name: string;
+  revision: string;
+  digest: string;
+};
+type Resource = Omit<Load, 'phase'> & { phase: 'resource' };
+type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
+  phase: 'catalog';
+  replaySession?: Session['id'];
+};
+type Proof = Dispatch | Load | Resource | Catalog;
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    [skillHistoryRecord]: Proof;
+  }
+}
+export type AppendSkillHistory = (session: Session, record: Proof) => void;
+
+export const skillContentDigest = (value: unknown) =>
+  createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+export function skillHistorySource(
+  name: string,
+  revision: string,
+  mode: 'model' | 'user',
+) {
+  return `${mode}:${name}:${revision}`;
+}
+
+const readManagedName = (message: Pick<Message, 'content'>) => {
+  const block = message.content[0];
+  if (block?.type !== 'text') return;
+  // r1-exempt(own-text): 匹配 DSH 技能工具或显式调用生成的固定信封头，仅据此识别需复查授权的正文。
+  return managedInstructions.exec(block.text)?.[1];
+};
+
+const noSources: readonly string[] = [];
+export const scheduleContentFields = ['title', 'prompt'] as const;
+type CatalogTool = 'list_agents' | 'schedule_list' | 'schedule_update';
+const catalogArgumentHelp: Record<CatalogTool, string> = {
+  list_agents: 'scope 只能是 children 或 descendants，也可以省略。',
+  schedule_list: 'schedule_list 不需要参数，请传入空对象。',
+  schedule_update:
+    'id 必须是当前提醒的字符串 ID。title 和 prompt 若提供必须是字符串，最多指定一种定时方式。',
+};
+function isCatalogTool(name: string): name is CatalogTool {
+  return (
+    name === 'list_agents' ||
+    name === 'schedule_list' ||
+    name === 'schedule_update'
+  );
+}
+type StoredContent = { digest: string; sources: readonly string[] };
+
+function jsonObject(value: unknown): Record<string, unknown> | undefined {
+  const decoded: unknown =
+    typeof value === 'string' ? JSON.parse(value) : value;
+  if (decoded && typeof decoded === 'object' && !Array.isArray(decoded))
+    return decoded as Record<string, unknown>;
+}
+
+export function emptyScheduleListArguments(value: unknown) {
+  if (value === '') return true;
+  try {
+    const args = jsonObject(value);
+    return !!args && Object.keys(args).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+export function nativeScheduleView(value: unknown) {
+  if (
+    value &&
+    typeof value === 'object' &&
+    'id' in value &&
+    typeof value.id === 'string' &&
+    'title' in value &&
+    typeof value.title === 'string' &&
+    'prompt' in value &&
+    typeof value.prompt === 'string'
+  )
+    return value as Record<string, unknown> & {
+      id: string;
+      title: string;
+      prompt: string;
+    };
+}
+
+export function scheduleArgumentMatches(value: unknown, stored: string) {
+  return typeof value === 'string' && value.trim() === stored;
+}
+
+export function coversStoredSkill(
+  current: Lineage | undefined,
+  stored: StoredContent | undefined,
+  text: string,
+) {
+  const ordinary = current?.admitted?.ordinary ?? current?.sources;
+  return (
+    !!stored &&
+    stored.digest === skillContentDigest(text) &&
+    stored.sources.every(
+      (source) => source !== unknownSource && ordinary?.includes(source),
+    )
+  );
+}
+
+function catalogOf(message: Message) {
+  if (message.role !== 'user' || !('source' in message)) return;
+  const source = message.source;
+  if (
+    source?.kind !== 'skill-catalog' ||
+    source.form !== 'catalog' ||
+    !Array.isArray(source.entries) ||
+    source.entries.some(
+      (entry) =>
+        !entry ||
+        typeof entry.name !== 'string' ||
+        typeof entry.description !== 'string',
+    )
+  )
+    return;
+  const revisions =
+    'allriceCatalogRevisions' in source && source.allriceCatalogRevisions;
+  const pins = source.entries.map(({ name }, index) => {
+    const revision = Array.isArray(revisions) && revisions[index];
+    if (revision === null) return null;
+    return typeof revision === 'string' && revisionPattern.test(revision)
+      ? skillHistorySource(name, revision, 'model')
+      : unknownSource;
+  });
+  return { message, source, pins, revisions };
+}
+
+function trimCatalog(
+  catalog: NonNullable<ReturnType<typeof catalogOf>>,
+  allowed: ReadonlySet<string>,
+) {
+  const { message, source, pins, revisions } = catalog;
+  const keep = pins.map((pin) => pin === null || allowed.has(pin));
+  if (keep.every(Boolean)) return message;
+  if (!keep.some(Boolean)) return;
+  const body = message.content[0];
+  if (message.content.length !== 1 || body?.type !== 'text') return;
+  // The native renderer uses one escaped line per normalized source entry.
+  // Remove only corresponding lines from that existing frame.
+  const lines = body.text.split('\n');
+  const start = lines.indexOf('<available_skills>') + 1;
+  const end = lines.indexOf('</available_skills>', start);
+  if (
+    start === 0 ||
+    end !== start + keep.length ||
+    source.entries.some(
+      ({ name }, index) =>
+        !lines[start + index]?.startsWith('- `' + name + '`: '),
+    )
+  )
+    return;
+  const content = [
+    {
+      ...body,
+      text: lines
+        .filter(
+          (_, index) => index < start || index >= end || keep[index - start],
+        )
+        .join('\n'),
+    },
+  ];
+  return message.id
+    ? {
+        ...message,
+        id: message.id,
+        source: {
+          ...source,
+          entries: source.entries.filter((_, index) => keep[index]),
+          ...(Array.isArray(revisions) && {
+            allriceCatalogRevisions: revisions.filter(
+              (_, index) => keep[index],
+            ),
+          }),
+        },
+        content,
+      }
+    : { role: 'user' as const, content };
+}
+
+function isSkillResourceCall(name: string, args: string) {
+  if (name === 'mcp__allrice__vocational_workspace_skill_read') return true;
+  // The sealed Guest reads the already-published native tool name from the journal.
+  if (name !== 'mcp__allrice__vocational_author_personal_skill') return false;
+  try {
+    return JSON.parse(args)?.operation === 'read_resource';
+  } catch {
+    return false;
+  }
+}
+
+function isSkillResourceStatus(content: Message['content']) {
+  const [block] = content;
+  if (content.length !== 1 || block?.type !== 'text') return false;
+  if (block.text === '{"kind":"skill-resource-stale"}') return true;
+  // The authored resource parser returns fixed parameter names without
+  // echoing any supplied values or resolving the resource.
+  if (
+    !block.text.startsWith(
+      '{"kind":"skill-validation-error","code":"invalid_arguments",',
+    )
+  )
+    return false;
+  try {
+    const result = JSON.parse(block.text);
+    return (
+      JSON.stringify(result) === block.text &&
+      Object.keys(result).length === 4 &&
+      result.kind === 'skill-validation-error' &&
+      result.code === 'invalid_arguments' &&
+      Array.isArray(result.missingFields) &&
+      result.missingFields.every((field: string) =>
+        ['skillName', 'resourcePath', 'resourcePin'].includes(field),
+      ) &&
+      Array.isArray(result.invalidFields) &&
+      result.invalidFields.every((field: string) =>
+        ['skillMd', 'files', 'installationId', 'changeSummary'].includes(field),
+      )
+    );
+  } catch {
+    return false;
+  }
+}
+
+function mergeSources(sources: Iterable<readonly string[]>) {
+  const merged = new Set<string>();
+  for (const pins of sources) for (const pin of pins) merged.add(pin);
+  return [...merged];
+}
+
+/** Attribute retained tool results and model-derived messages against the
+ * native journal. Earlier sessions without a dispatch proof conservatively
+ * inherit any managed Skill instructions they may have seen. */
+export function readSkillHistory(
+  events: readonly SessionEvent[],
+  sessionId?: Session['id'],
+) {
+  const byMessage = new Map<string, Lineage>();
+  const byCall = new Map<string, Lineage>();
+  const toolResults = new Map<
+    number,
+    { id: string; callId: string; lineage: Lineage }
+  >();
+  const loads = new Map<string, Load | Resource>();
+  const catalogReceipts = new Map<string, Catalog>();
+  const replayableSchedules = new Map<
+    string,
+    { assistantId: string; digest: string }
+  >();
+  const catalogCorrections = new Map<
+    string,
+    { callId: string; tool: CatalogTool }
+  >();
+  const nativeCalls = new Map<
+    string,
+    { name: string; arguments: string; assistantId: string }
+  >();
+  const schedules = new Map<
+    string,
+    Partial<Record<(typeof scheduleContentFields)[number], StoredContent>>
+  >();
+  const labels = new Map<string, StoredContent>();
+  const spawnDescriptions = new Map<string, readonly string[]>();
+  const resourceCalls = new Set<string>();
+  const questions = new Map<string, readonly string[]>();
+  const summaries = new Map<number, { id: string; lineage: Lineage }>();
+  const inherited = new Set<string>();
+  let assistant:
+    { anchor: number; turn: number; lineage?: Lineage } | undefined;
+  let lastAssistantSources: readonly string[] | undefined;
+  let compaction:
+    | { anchor: number; turn: number | null; id: string; lineage?: Lineage }
+    | undefined;
+
+  function attach(
+    id: string,
+    sources: readonly string[],
+    admitted?: AdmittedLineage,
+  ) {
+    byMessage.set(id, { sources, admitted });
+    for (const source of sources) inherited.add(source);
+  }
+  const fallback = () => [...inherited];
+
+  for (const event of events) {
+    const recordEvent = event as {
+      type: string;
+      ignorable?: boolean;
+      data: unknown;
+    };
+    if (
+      recordEvent.type === skillHistoryRecord &&
+      recordEvent.ignorable &&
+      recordEvent.data &&
+      typeof recordEvent.data === 'object'
+    ) {
+      const record = recordEvent.data as Proof;
+      if (record.version !== 1) continue;
+      if (record.phase === 'catalog') {
+        if (
+          typeof record.callId === 'string' &&
+          typeof record.digest === 'string'
+        )
+          catalogReceipts.set(record.callId, record);
+        continue;
+      }
+      if (record.phase === 'load' || record.phase === 'resource') {
+        if (
+          typeof record.callId === 'string' &&
+          typeof record.name === 'string' &&
+          typeof record.revision === 'string' &&
+          revisionPattern.test(record.revision) &&
+          typeof record.digest === 'string'
+        )
+          loads.set(record.callId, record);
+        continue;
+      }
+      const target =
+        record.phase === 'assistant'
+          ? assistant
+          : record.phase === 'compaction'
+            ? compaction
+            : undefined;
+      if (
+        target &&
+        target.anchor === record.anchor &&
+        Array.isArray(record.sources) &&
+        record.sources.every((source) => typeof source === 'string')
+      ) {
+        const proof = record.admitted;
+        const admitted =
+          typeof proof?.turn === 'number' &&
+          proof.turn === target.turn &&
+          Array.isArray(proof.ids) &&
+          proof.ids.length > 0 &&
+          proof.ids.length <= 64 &&
+          proof.ids.every((id) => typeof id === 'string' && id.length > 0) &&
+          Array.isArray(proof.ordinary) &&
+          proof.ordinary.every(
+            (source) =>
+              typeof source === 'string' && record.sources.includes(source),
+          )
+            ? proof
+            : undefined;
+        target.lineage = { sources: record.sources, admitted };
+      }
+      continue;
+    }
+    switch (event.type) {
+      case 'turn/start':
+        lastAssistantSources = undefined;
+        break;
+      case 'step/start':
+        spawnDescriptions.clear();
+        assistant = { anchor: event.seq, turn: event.data.turn };
+        break;
+      case 'assistant/attempt':
+        if (assistant) assistant.lineage = undefined;
+        break;
+      case 'step/end':
+      case 'turn/end':
+        spawnDescriptions.clear();
+        assistant = undefined;
+        break;
+      case 'subagent/catalog': {
+        const { childId, label } = event.data;
+        const sources = label && spawnDescriptions.get(label);
+        if (typeof label === 'string' && sources)
+          labels.set(childId, { digest: skillContentDigest(label), sources });
+        else if (label !== undefined) labels.delete(childId);
+        break;
+      }
+      case 'compaction/start':
+        compaction = {
+          anchor: event.seq,
+          turn: event.data.turn,
+          id: event.data.compactionId,
+        };
+        break;
+      case 'compaction/summary':
+        if (
+          compaction?.id === event.data.compactionId &&
+          event.data.llmStreamCall === true
+        )
+          summaries.set(event.seq, {
+            id: compaction.id,
+            lineage: compaction.lineage ?? { sources: fallback() },
+          });
+        break;
+      case 'compaction/end':
+        compaction = undefined;
+        break;
+      case 'assistant/message': {
+        const lineage = assistant?.lineage ?? { sources: fallback() };
+        const { sources, admitted } = lineage;
+        lastAssistantSources = sources;
+        attach(event.data.message.id, sources, admitted);
+        for (const block of event.data.message.content)
+          if (block.type === 'tool-call') {
+            byCall.set(block.id, lineage);
+            loads.delete(block.id);
+            catalogReceipts.delete(block.id);
+            nativeCalls.set(block.id, {
+              ...block,
+              assistantId: event.data.message.id,
+            });
+            if (block.name === 'subagent') {
+              try {
+                const description = jsonObject(block.arguments)?.description;
+                if (typeof description === 'string')
+                  spawnDescriptions.set(description, sources);
+              } catch {
+                // The native call cannot produce a label from invalid JSON.
+              }
+            }
+            if (block.name === 'ask_user_question')
+              questions.set(
+                block.id,
+                mergeSources([questions.get(block.id) ?? noSources, sources]),
+              );
+            if (isSkillResourceCall(block.name, block.arguments))
+              resourceCalls.add(block.id);
+            else resourceCalls.delete(block.id);
+          }
+        break;
+      }
+      case 'tool/result': {
+        const { message } = event.data;
+        const op = event.surfaceOp;
+        const previous =
+          typeof op === 'object' &&
+          op.op === 'replace' &&
+          op.startSeq === op.endSeq &&
+          event.sourceEventSeqs?.length === 1 &&
+          event.sourceEventSeqs[0] === op.startSeq
+            ? toolResults.get(op.startSeq)
+            : undefined;
+        if (
+          previous &&
+          previous.id === message.id &&
+          previous.callId === message.toolCallId
+        ) {
+          // The native pruner preserves message and call identity, and names
+          // the exact result replaced. It changes the bytes, not their source.
+          toolResults.set(event.seq, previous);
+          attach(
+            message.id,
+            previous.lineage.sources,
+            previous.lineage.admitted,
+          );
+          break;
+        }
+        const load = loads.get(message.toolCallId);
+        loads.delete(message.toolCallId);
+        const resource =
+          resourceCalls.delete(message.toolCallId) &&
+          !isSkillResourceStatus(message.content);
+        const name =
+          !message.isError &&
+          (resource && load?.phase === 'resource'
+            ? load.name
+            : readManagedName(message));
+        const revision =
+          name &&
+          load?.name === name &&
+          load.digest === skillContentDigest(message.content) &&
+          load.revision;
+        const nativeCall = nativeCalls.get(message.toolCallId);
+        const catalogTool =
+          nativeCall && isCatalogTool(nativeCall.name)
+            ? nativeCall.name
+            : undefined;
+        const catalogReceipt = catalogReceipts.get(message.toolCallId);
+        catalogReceipts.delete(message.toolCallId);
+        const sequence =
+          event.sourceEventSeqs?.length === 1
+            ? event.sourceEventSeqs[0]
+            : undefined;
+        const executed = sequence === undefined ? undefined : events[sequence];
+        const exactCall =
+          nativeCall &&
+          executed?.type === 'tool/call' &&
+          executed.data.callId === message.toolCallId &&
+          executed.data.name === nativeCall.name &&
+          executed.data.arguments === nativeCall.arguments &&
+          executed.data.step === event.data.step &&
+          executed.data.turn === event.data.turn;
+        const correction =
+          exactCall &&
+          message.isError &&
+          event.data.error?.name === 'ToolArgsError' &&
+          event.data.error.code === 'INVALID_ARGS' &&
+          catalogTool;
+        if (correction)
+          catalogCorrections.set(message.id, {
+            callId: message.toolCallId,
+            tool: correction,
+          });
+        if (
+          exactCall &&
+          nativeCall.name === 'schedule_list' &&
+          emptyScheduleListArguments(nativeCall.arguments) &&
+          !message.isError &&
+          sessionId &&
+          catalogReceipt?.replaySession === sessionId &&
+          catalogReceipt.digest === skillContentDigest(message.content)
+        )
+          replayableSchedules.set(message.id, {
+            assistantId: nativeCall.assistantId,
+            digest: catalogReceipt.digest,
+          });
+        const fixedDenial =
+          message.isError &&
+          message.content.length === 1 &&
+          message.content[0]?.type === 'text' &&
+          message.content[0].text ===
+            'Error: ' + accountEmployeeToolUnavailable;
+        const unprovenCatalog =
+          catalogTool &&
+          !correction &&
+          !fixedDenial &&
+          catalogReceipt?.digest !== skillContentDigest(message.content);
+        const own =
+          name || (resource && !message.isError)
+            ? [
+                name && revision
+                  ? skillHistorySource(name, revision, 'model')
+                  : unknownSource,
+              ]
+            : unprovenCatalog
+              ? [unknownSource]
+              : noSources;
+        const call = byCall.get(message.toolCallId);
+        if (
+          call &&
+          exactCall &&
+          !message.isError &&
+          nativeCall &&
+          (nativeCall.name === 'schedule_create' ||
+            nativeCall.name === 'schedule_update') &&
+          message.content.length === 1 &&
+          message.content[0]?.type === 'text'
+        ) {
+          try {
+            const written = nativeScheduleView(
+              jsonObject(message.content[0].text),
+            );
+            const args = jsonObject(nativeCall.arguments);
+            if (
+              written &&
+              args &&
+              (nativeCall.name === 'schedule_create' || args.id === written.id)
+            ) {
+              const fields = schedules.get(written.id) ?? {};
+              for (const field of scheduleContentFields) {
+                if (!scheduleArgumentMatches(args[field], written[field]))
+                  continue;
+                const digest = skillContentDigest(written[field]);
+                if (fields[field]?.digest !== digest)
+                  fields[field] = {
+                    digest,
+                    sources: call.sources,
+                  };
+              }
+              schedules.set(written.id, fields);
+            }
+          } catch {
+            // No payload proof is minted from an unparseable receipt.
+          }
+        }
+        const lineage = {
+          sources: mergeSources([call?.sources ?? fallback(), own]),
+          admitted: call?.admitted && {
+            turn: call.admitted.turn,
+            ids: call.admitted.ids,
+            ordinary: mergeSources([call.admitted.ordinary, own]),
+          },
+        };
+        toolResults.set(event.seq, {
+          id: message.id,
+          callId: message.toolCallId,
+          lineage,
+        });
+        attach(message.id, lineage.sources, lineage.admitted);
+        break;
+      }
+      case 'user/message': {
+        const message = event.data;
+        const source = message.source;
+        switch (source.kind) {
+          case 'skill-catalog': {
+            const catalog = catalogOf(message);
+            attach(
+              message.id,
+              catalog?.pins.filter((source) => source !== null) ?? [
+                unknownSource,
+              ],
+            );
+            break;
+          }
+          case 'skill-invocation': {
+            const name = readManagedName(message);
+            if (!name) break;
+            const revision =
+              'allriceSkillRevision' in source && source.allriceSkillRevision;
+            attach(message.id, [
+              typeof revision === 'string' && revisionPattern.test(revision)
+                ? skillHistorySource(name, revision, 'user')
+                : unknownSource,
+            ]);
+            break;
+          }
+          case 'compact-checkpoint': {
+            const summary = isNativeCompactionRecord(event)
+              ? event.sourceEventSeqs
+                  ?.map((seq) => summaries.get(seq))
+                  .find((item) => item?.id === source.compactionId)
+              : undefined;
+            attach(
+              message.id,
+              summary?.lineage.sources ?? fallback(),
+              summary?.lineage.admitted,
+            );
+            break;
+          }
+          case 'user':
+            break;
+          case 'user-question-reply':
+            // The answer packet also contains the model's original questions.
+            attach(message.id, questions.get(source.callId) ?? fallback());
+            break;
+          case 'repeat-tool-reminder':
+            // The native detailed notice quotes the repeated arguments.
+            attach(message.id, lastAssistantSources ?? fallback());
+            break;
+          default:
+            if (!isNativeTurnAdvisory(message)) attach(message.id, fallback());
+        }
+        break;
+      }
+    }
+  }
+  return {
+    byMessage,
+    questions,
+    inherited,
+    assistant,
+    compaction,
+    schedules,
+    labels,
+    catalogCorrections,
+    replayableSchedules,
+  };
+}
+
+function messageSources(
+  message: Message,
+  history: ReturnType<typeof readSkillHistory>,
+): readonly string[] {
+  const catalog = catalogOf(message);
+  if (catalog) return catalog.pins.filter((pin) => pin !== null);
+  const recorded = message.id && history.byMessage.get(message.id)?.sources;
+  if (recorded) return recorded;
+  const source =
+    message.role === 'user' && 'source' in message ? message.source : undefined;
+  if (source?.kind === 'skill-catalog') return [unknownSource];
+  if (source?.kind === 'user-question-reply')
+    return history.questions.get(source.callId) ?? [...history.inherited];
+  if (
+    source?.kind === 'repeat-tool-reminder' ||
+    source?.kind === 'compact-checkpoint' ||
+    source?.kind === 'goal' ||
+    source?.kind === 'agent-message' ||
+    source?.kind === 'subagent-settled' ||
+    // The native Schedule declaration omits its input source.
+    (source?.kind as string | undefined) === 'schedule'
+  )
+    return [...history.inherited];
+  if (
+    (message.role === 'tool' || source?.kind === 'skill-invocation') &&
+    readManagedName(message)
+  )
+    return [unknownSource];
+  return noSources;
+}
+
+export function projectSkillHistory(
+  request: GenerateOptions,
+  history: ReturnType<typeof readSkillHistory>,
+  allowed: ReadonlySet<string>,
+  append: ((proof: Dispatch) => void) | undefined,
+  admission?: SkillInputAdmission,
+) {
+  const sourcesFor = (message: Message) => messageSources(message, history);
+  function admissionsFor(message: Message): AdmittedLineage | undefined {
+    if (!message.id || !admission?.ids.size) return;
+    if (message.role === 'user' && admission.messages.has(message))
+      return { turn: admission.turn, ids: [message.id], ordinary: noSources };
+    const inherited = history.byMessage.get(message.id)?.admitted;
+    if (
+      inherited?.turn === admission.turn &&
+      inherited.ids.every((id) => admission.ids.has(id))
+    )
+      return inherited;
+  }
+  const correctionFor = (message: Message) =>
+    message.role === 'tool' && message.id
+      ? history.catalogCorrections.get(message.id)
+      : undefined;
+  function visible(message: Message) {
+    const correction = correctionFor(message);
+    return (
+      (!correction ||
+        (message.role === 'tool' &&
+          correction.callId === message.toolCallId)) &&
+      (admissionsFor(message)?.ordinary ?? sourcesFor(message)).every(
+        (source) => allowed.has(source),
+      )
+    );
+  }
+  // A provider can reuse a call ID on a later assistant message. Pair each
+  // result with its preceding occurrence before dropping either side.
+  type Pair = { blocked: boolean; scheduleList?: Message };
+  const pending = new Map<string, Pair>();
+  const calls = new Map<Message, Map<string, Pair>>();
+  const results = new Map<Message, Pair>();
+  const replayable = new Set<Message>();
+  const canReplaySchedule =
+    !request.purpose &&
+    request.tools?.some(({ name }) => name === 'schedule_list');
+  for (const message of request.messages) {
+    if (message.role === 'assistant') {
+      const current = new Map<string, Pair>();
+      for (const block of message.content) {
+        if (block.type !== 'tool-call') continue;
+        const pair: Pair = { blocked: !visible(message) };
+        if (
+          canReplaySchedule &&
+          message.source?.kind === 'model' &&
+          message.content.length === 1 &&
+          block.name === 'schedule_list' &&
+          emptyScheduleListArguments(block.arguments)
+        )
+          pair.scheduleList = message;
+        current.set(block.id, pair);
+        pending.set(block.id, pair);
+      }
+      if (current.size) calls.set(message, current);
+    } else if (message.role === 'tool') {
+      const pair = pending.get(message.toolCallId);
+      if (!pair) continue;
+      pair.blocked ||= !visible(message);
+      const receipt = message.id && history.replayableSchedules.get(message.id);
+      if (
+        pair.blocked &&
+        pair.scheduleList &&
+        !message.isError &&
+        receipt &&
+        receipt.assistantId === pair.scheduleList.id &&
+        receipt.digest === skillContentDigest(message.content)
+      ) {
+        pair.blocked = false;
+        replayable.add(pair.scheduleList);
+        replayable.add(message);
+      }
+      results.set(message, pair);
+      pending.delete(message.toolCallId);
+    }
+  }
+  const sources = new Set<string>();
+  const admittedInputSources = new Set<string>();
+  const usedAdmissions = new Set<string>();
+  const messages: Message[] = [];
+  let projected = false;
+  for (const message of request.messages) {
+    if (replayable.has(message)) {
+      // Replay only the empty read call and its exact sanitized result. Old
+      // provider reasoning and the enclosing prompt still need their grants.
+      const block = message.content[0];
+      if (message.role === 'assistant' && block?.type === 'tool-call') {
+        messages.push({
+          role: 'assistant',
+          id: message.id,
+          source: {
+            kind: 'model',
+            provider: message.source.provider,
+            model: message.source.model,
+          },
+          content: [
+            {
+              type: 'tool-call',
+              id: block.id,
+              name: 'schedule_list',
+              arguments: '{}',
+            },
+          ],
+        });
+      } else if (message.role === 'tool') {
+        messages.push({
+          id: message.id,
+          role: 'tool',
+          source: { kind: 'tool', callId: message.toolCallId },
+          toolCallId: message.toolCallId,
+          content: message.content,
+          isError: false,
+        });
+      }
+      projected = true;
+      continue;
+    }
+    const catalog = catalogOf(message);
+    if (catalog) {
+      const safe = trimCatalog(catalog, allowed);
+      if (safe !== message) projected = true;
+      if (safe) {
+        messages.push(safe);
+        for (const pin of catalog.pins)
+          if (pin && allowed.has(pin)) sources.add(pin);
+      }
+      continue;
+    }
+    if (!visible(message) || results.get(message)?.blocked) {
+      projected = true;
+      continue;
+    }
+    if (
+      message.role === 'assistant' &&
+      message.content.some(
+        (block) =>
+          block.type === 'tool-call' &&
+          calls.get(message)?.get(block.id)?.blocked,
+      )
+    ) {
+      projected = true;
+      const content = message.content.filter(
+        (block) =>
+          block.type !== 'tool-call' ||
+          !calls.get(message)?.get(block.id)?.blocked,
+      );
+      if (!content.length) continue;
+      messages.push({ ...message, content });
+    } else {
+      const correction = correctionFor(message);
+      if (correction && message.role === 'tool') {
+        projected = true;
+        messages.push({
+          ...message,
+          isError: true,
+          content: [
+            {
+              type: 'text',
+              text:
+                '参数无效（INVALID_ARGS）。' +
+                catalogArgumentHelp[correction.tool],
+            },
+          ],
+        });
+      } else messages.push(message);
+    }
+    const admitted = admissionsFor(message);
+    for (const source of sourcesFor(message)) {
+      // The Host proves the native occurrence for this turn. Keep the input's
+      // lineage in the dispatch record so later turns still recheck it.
+      if (admitted && !admitted.ordinary.includes(source)) {
+        admittedInputSources.add(source);
+        for (const id of admitted.ids) usedAdmissions.add(id);
+      } else sources.add(source);
+    }
+  }
+  const phase = request.purpose === 'compaction' ? 'compaction' : 'assistant';
+  const boundary =
+    request.purpose === 'session-title' ? undefined : history[phase];
+  if (
+    append &&
+    boundary &&
+    (projected ||
+      sources.size ||
+      admittedInputSources.size ||
+      history.inherited.size)
+  )
+    append({
+      version: 1,
+      phase,
+      anchor: boundary.anchor,
+      sources: [...new Set([...sources, ...admittedInputSources])],
+      // A subsequent native step can use its own tool results while the same
+      // inputs are still admitted. A separate Skill-authorized source must
+      // always go through its own current fence.
+      ...(usedAdmissions.size &&
+        admission && {
+          admitted: {
+            turn: admission.turn,
+            ids: [...usedAdmissions],
+            ordinary: [...sources],
+          },
+        }),
+    });
+  return {
+    request: projected ? { ...request, messages } : request,
+    sources,
+  };
+}
+
+export function needsLiveSkillProof(
+  request: GenerateOptions,
+  history: ReturnType<typeof readSkillHistory>,
+) {
+  return request.messages.some((message) =>
+    messageSources(message, history).some((source) => source !== unknownSource),
+  );
+}
