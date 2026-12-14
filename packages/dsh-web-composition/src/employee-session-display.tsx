@@ -78,14 +78,15 @@ export function bindEmployeeSessionDisplay(
           '[data-conversation-scroll]',
         );
         useLayoutEffect(() => {
-          if (!root || !snapshot || !scroll) return;
-          scroll.classList.add(css.snapshotScroll);
+          const scopeClass = css.snapshotScroll;
+          if (!root || !snapshot || !scroll || !scopeClass) return;
+          scroll.classList.add(scopeClass);
           scroll.scrollTop = Math.max(
             0,
             scroll.scrollHeight - scroll.clientHeight - snapshot.scrollFromEnd,
           );
           getViewState().measure?.('preview');
-          return () => scroll.classList.remove(css.snapshotScroll);
+          return () => scroll.classList.remove(scopeClass);
         }, [root, snapshot, scroll]);
         useLayoutEffect(() => {
           if (!root || !scroll || state !== 'open') return;
