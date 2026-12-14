@@ -393,7 +393,7 @@ it.each(['schedule', 'subagent-settled'])(
       claimedSubagentEpoch: () => epoch,
     };
     const request = { messages: [previous, current] };
-    const signal = new AbortController().signal;
+    const signal = new globalThis.AbortController().signal;
     const read = (input = request) =>
       readSkillInputAdmission(scope, session, input, delegations, signal);
     expect(await read()).toEqual({
