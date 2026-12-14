@@ -1731,6 +1731,13 @@ export function bindEmployeeAccountWorkbench(
           const revoked = () => {
             if (signal.aborted || !currentIntent()) return;
             keepalive.withdraw(admitted);
+            // A replacement grant invalidates this acknowledgement. The
+            // previous authorized view still owns the focus and URL.
+            const replacement = rootFor(admitted.target);
+            if (replacement && replacement !== admitted) {
+              failed();
+              return;
+            }
             dispatched = false;
             current.abort();
             withdrawCurrent(false, false);

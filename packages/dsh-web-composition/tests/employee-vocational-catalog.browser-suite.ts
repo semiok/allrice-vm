@@ -1080,12 +1080,24 @@ export function registerVocationalCatalogTests() {
           });
           await routeManagedAccountEntry(page, host.origin);
           const dockKey = `dsh.sidebar-right.v1.${target.nativeSessionId}`;
+          const storedDockKey =
+            'allrice:d-entry:conversation:v1:' +
+            [
+              uuid(8),
+              target.organizationId,
+              target.personId,
+              target.workspaceId,
+              target.employeeInstanceId,
+              target.threadId,
+            ].join('/') +
+            '/' +
+            dockKey;
           await page.addInitScript(
             ({ sessionId, key }) => {
-              if (localStorage.getItem(key)) return;
+              if (sessionStorage.getItem(key)) return;
               const files = 'allrice-employee-panels.files';
               const workflow = 'allrice-employee-panels.workflow';
-              localStorage.setItem(
+              sessionStorage.setItem(
                 key,
                 JSON.stringify({
                   bySession: {
@@ -1126,7 +1138,7 @@ export function registerVocationalCatalogTests() {
                 }),
               );
             },
-            { sessionId: target.nativeSessionId, key: dockKey },
+            { sessionId: target.nativeSessionId, key: storedDockKey },
           );
           const licenseRead = Promise.withResolvers<void>();
           pendingIndustry = licenseRead.promise;
