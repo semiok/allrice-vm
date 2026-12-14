@@ -1498,7 +1498,7 @@ it('withdraws the retained document when renewal confirms denied authority', asy
   const reads = f.workbench.queryReadAuthority!();
   vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
     path.endsWith('/renew')
-      ? Promise.resolve(new Response(null, { status: 403 }))
+      ? Promise.resolve(new Response(null, { status: 410 }))
       : original(path, init),
   );
   f.socket().close(1012);
@@ -1506,6 +1506,24 @@ it('withdraws the retained document when renewal confirms denied authority', asy
   expect(reads.aborted).toBe(true);
   expect(f.workbench.getDirectory()).toBeNull();
 });
+
+it.each([403, 503])(
+  'keeps reading after an unconfirmed renewal failure %i',
+  async (status) => {
+    const f = fixture();
+    const original = fetch;
+    const reads = f.workbench.queryReadAuthority!();
+    const renew = vi.fn(async () => new Response(null, { status }));
+    vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+      path.endsWith('/renew') ? renew() : original(path, init),
+    );
+    f.socket().close(1012);
+    await vi.waitFor(() => expect(renew).toHaveBeenCalledOnce());
+    expect(f.workbench.signal.aborted).toBe(false);
+    expect(reads.aborted).toBe(false);
+    expect(f.workbench.getDirectory()).not.toBeNull();
+  },
+);
 
 it('binds a read-only team stop to the retained member and exact running turn', async () => {
   const f = fixture();

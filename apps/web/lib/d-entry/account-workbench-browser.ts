@@ -1063,40 +1063,30 @@ export function createAccountWorkbenchBrowser(
     const previousAccount = accountId;
     const selectionSignal = currentNavigation.signal;
     const renewing = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    const current = () =>
+      previousAccount === accountId &&
+      selectionSignal === currentNavigation.signal &&
+      sameSelection(selection, catalogSelection);
     renewal = (async () => {
-      const reply = acceptAccountReply(
-        await fetch(controls + 'renew', {
-          method: 'POST',
-          credentials: 'same-origin',
-          cache: 'no-store',
-          redirect: 'error',
-          headers,
-          signal: renewing,
-          body: JSON.stringify({
-            selection: selectionInput(selection),
-            vmId: bootstrap.vmId,
-            manifestSha256: profile.manifestSha256,
-          }),
+      const reply = await fetch(controls + 'renew', {
+        method: 'POST',
+        credentials: 'same-origin',
+        cache: 'no-store',
+        redirect: 'error',
+        headers,
+        signal: renewing,
+        body: JSON.stringify({
+          selection: selectionInput(selection),
+          vmId: bootstrap.vmId,
+          manifestSha256: profile.manifestSha256,
         }),
-        renewing,
-      );
-      if (
-        reply.status === 403 &&
-        previousAccount === accountId &&
-        selectionSignal === currentNavigation.signal &&
-        sameSelection(selection, catalogSelection)
-      )
-        return cancel('denied');
+      });
+      if (!current()) return;
+      acceptAccountReply(reply, renewing);
       if (reply.status !== 200) return;
       const next = accountBootstrapSchema.parse(await reply.json());
       renewing.throwIfAborted();
-      if (
-        previousAccount !== accountId ||
-        selectionSignal !== currentNavigation.signal ||
-        !sameSelection(selection, catalogSelection) ||
-        !sameSelection(selection, next.initial)
-      )
-        return;
+      if (!current() || !sameSelection(selection, next.initial)) return;
       if (
         next.vmId !== bootstrap.vmId ||
         next.profile.manifestSha256 !== profile.manifestSha256

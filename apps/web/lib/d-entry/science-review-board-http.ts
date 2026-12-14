@@ -15,6 +15,7 @@ import {
   MarkScienceAnnotationAddressedInputSchema,
   ScienceReviewBoardError,
   addScienceBundleAnnotation,
+  bindDEntryAccountHttpPublication,
   createScienceRevisionDraft,
   listScienceBundles,
   markScienceBundleAnnotationAddressed,
@@ -732,7 +733,9 @@ export function createScienceReviewBoardHandlers(
           ),
           ScienceCitationRecheckResultSchema.parse,
         );
-        const checked = new Set(value.items.map(({ doi }) => doi));
+        const checked = new Map(
+          value.items.map(({ entryIndex, doi }) => [entryIndex, doi]),
+        );
         if (
           value.organizationId !== context.organizationId ||
           value.viewerId !== context.actor.id ||
@@ -740,9 +743,12 @@ export function createScienceReviewBoardHandlers(
           value.employeeInstanceId !== employeeInstanceId ||
           value.seriesId !== seriesId ||
           value.versionId !== body.versionId ||
+          value.receiptId !== body.receiptId ||
           checked.size !== value.items.length ||
-          checked.size !== new Set(body.dois).size ||
-          !body.dois.every((doi) => checked.has(doi))
+          checked.size !== body.entries.length ||
+          !body.entries.every(
+            ({ entryIndex, doi }) => checked.get(entryIndex) === doi,
+          )
         )
           throw new DataAccessError('authorization_denied');
         await (dependencies.reauthorizeBoard ?? reauthorizeScienceBoard)(
@@ -756,7 +762,21 @@ export function createScienceReviewBoardHandlers(
           request.signal,
         );
         request.signal.throwIfAborted();
-        return applyHeaders(Response.json(value));
+        bindDEntryAccountHttpPublication({
+          organizationId: context.organizationId,
+          personId: context.actor.id,
+          workspaceId: body.workspaceId,
+          loginSessionId: context.sessionId,
+          sources: [],
+          scienceCitation: {
+            employeeInstanceId,
+            versionId: body.versionId,
+            receiptId: body.receiptId,
+          },
+        });
+        return applyHeaders(Response.json(value), {
+          'cache-control': 'private, no-store, no-transform',
+        });
       } catch (error) {
         if (
           error instanceof DEntryWorkerTransportUnavailable ||

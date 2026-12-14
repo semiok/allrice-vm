@@ -32,6 +32,7 @@ import {
   DataAccessError,
   DEntryAccountPublicationSchema,
   EmployeeInstanceError,
+  IdentityError,
   requireDEntryNativeIdentity,
 } from '@allrice/database';
 import { cookies } from 'next/headers';
@@ -415,7 +416,7 @@ export async function controlAccountWorkbench(
           input.context.workspaceId &&
           input.context.workspaceId !== selection.workspaceId
         )
-          throw new DataAccessError('authorization_denied');
+          return reply(new Response(null, { status: 410 }));
         let upstream: Response;
         try {
           upstream = await requestAccountWorkbench(input, 'bootstrap', {
@@ -435,7 +436,7 @@ export async function controlAccountWorkbench(
                 (authority instanceof EmployeeInstanceError &&
                   authority.code === 'instance_archived')
               )
-                throw new DataAccessError('authorization_denied');
+                return reply(new Response(null, { status: 410 }));
               throw authority;
             }
           }
@@ -451,7 +452,7 @@ export async function controlAccountWorkbench(
               workspaceId: selection.workspaceId,
             })
           )
-            throw new DataAccessError('authorization_denied');
+            return reply(new Response(null, { status: 503 }));
           return reply(Response.json(preparation, { status: 202 }));
         }
         const renewed = await readDEntryWorkerJson(
@@ -476,7 +477,7 @@ export async function controlAccountWorkbench(
             renewed.directory,
           )
         )
-          throw new DataAccessError('authorization_denied');
+          return reply(new Response(null, { status: 503 }));
         return reply(Response.json(renewed));
       }
       case 'first-entry': {
@@ -885,6 +886,12 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
+    if (
+      operation === 'renew' &&
+      error instanceof IdentityError &&
+      error.code === 'authorization_denied'
+    )
+      return reply(new Response(null, { status: 410 }));
     if (
       operation === 'status' &&
       error instanceof DEntryWorkerProblem &&

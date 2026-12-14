@@ -3,7 +3,11 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   type RequestContext,
 } from '@allrice/contracts';
-import { DataAccessError, ScienceReviewBoardError } from '@allrice/database';
+import {
+  DataAccessError,
+  ScienceReviewBoardError,
+  withDEntryAccountHttpPublication,
+} from '@allrice/database';
 import * as nextHeaders from 'next/headers';
 import * as webIdentity from '../identity/session';
 import * as nativeWorker from './native-worker';
@@ -345,7 +349,10 @@ describe('science-review-board-http handlers', () => {
     expect(await response.text()).not.toContain('PRIVATE RESULT');
   });
 
-  it('withholds a completed DOI recheck when the original delivery loses access', async () => {
+  it.each([
+    ['binds the exact source for HTTP publication', 200],
+    ['withholds the result when the original delivery loses access', 404],
+  ])('DOI recheck %s', async (_label, status) => {
     const session = vi
       .spyOn(webIdentity, 'getRequestContext')
       .mockResolvedValue(memberContext());
@@ -353,6 +360,7 @@ describe('science-review-board-http handlers', () => {
       get: () => ({ value: 'fixture-session-token' }),
     } as Awaited<ReturnType<typeof nextHeaders.cookies>>);
     const doi = '10.1038/fixture-recheck';
+    const receiptId = ANNOT_ID;
     const providerResult = vi
       .spyOn(nativeWorker, 'requestScienceCitationRecheck')
       .mockResolvedValue(
@@ -363,34 +371,42 @@ describe('science-review-board-http handlers', () => {
           viewerId: USER_ID,
           seriesId: SERIES_ID,
           versionId: VERSION_ID,
-          items: [{ doi, verdict: 'verified' }],
+          receiptId,
+          items: [{ entryIndex: 0, doi, verdict: 'verified' }],
         }),
       );
     const reauthorizeBoard = vi.fn(async () => {
       expect(providerResult).toHaveBeenCalledOnce();
-      throw new ScienceReviewBoardError('bundle_not_found');
+      if (status === 404) throw new ScienceReviewBoardError('bundle_not_found');
+      return true;
     });
     try {
-      const response = await createScienceReviewBoardHandlers({
-        reauthorizeBoard,
-      }).recheckCitations(
-        new Request('https://allrice.example.test/recheck', {
-          method: 'POST',
-          headers: {
-            ...validIdentityHeaders(),
-            'content-type': 'application/json',
-          },
-          body: JSON.stringify({
-            workspaceId: WS_ID,
-            versionId: VERSION_ID,
-            dois: [doi],
-          }),
-        }),
-        {
-          params: Promise.resolve({
-            panelEmployeeInstanceId: EMP_ID,
-            bundleId: SERIES_ID,
-          }),
+      const { response, proof } = await withDEntryAccountHttpPublication(
+        async (current) => {
+          const response = await createScienceReviewBoardHandlers({
+            reauthorizeBoard,
+          }).recheckCitations(
+            new Request('https://allrice.example.test/recheck', {
+              method: 'POST',
+              headers: {
+                ...validIdentityHeaders(),
+                'content-type': 'application/json',
+              },
+              body: JSON.stringify({
+                workspaceId: WS_ID,
+                versionId: VERSION_ID,
+                receiptId,
+                entries: [{ entryIndex: 0, doi }],
+              }),
+            }),
+            {
+              params: Promise.resolve({
+                panelEmployeeInstanceId: EMP_ID,
+                bundleId: SERIES_ID,
+              }),
+            },
+          );
+          return { response, proof: current() };
         },
       );
       expect(reauthorizeBoard).toHaveBeenCalledWith(
@@ -403,8 +419,25 @@ describe('science-review-board-http handlers', () => {
         },
         expect.any(AbortSignal),
       );
-      expect(response.status).toBe(404);
-      expect(await response.text()).not.toContain(doi);
+      expect(response.status).toBe(status);
+      if (status === 200) {
+        expect(proof).toEqual({
+          organizationId: ORG_ID,
+          personId: USER_ID,
+          workspaceId: WS_ID,
+          loginSessionId: SESSION_ID,
+          sources: [],
+          scienceCitation: {
+            employeeInstanceId: EMP_ID,
+            versionId: VERSION_ID,
+            receiptId,
+          },
+        });
+        expect(await response.json()).toMatchObject({ receiptId });
+      } else {
+        expect(proof).toBeUndefined();
+        expect(await response.text()).not.toContain(doi);
+      }
     } finally {
       providerResult.mockRestore();
       cookies.mockReset();

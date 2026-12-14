@@ -50,6 +50,7 @@ import {
 import {
   ScienceAnnotationAnchorSchema,
   type ScienceAnnotationAnchor,
+  type ScienceCitationRecheckEntry,
   type ScienceManifestType,
 } from '@allrice/contracts';
 import '@allrice/ui/tokens.css';
@@ -1617,6 +1618,8 @@ const citationReasons: Record<string, string> = {
   batch_budget_exceeded: '核验时间已达上限',
   citation_batch_limit_exceeded: '本批引用数量超过核验上限',
   retraction_watch_hit: '撤稿数据库已收录撤稿记录',
+  openalex_is_retracted: 'OpenAlex 标记该文献已撤稿',
+  crossref_type_retraction: 'Crossref 将该记录标记为撤稿',
   citation_declaration_unavailable:
     '原始引用声明不可用，本次仅复核 DOI，沿用原审计状态',
 };
@@ -1642,21 +1645,22 @@ function L1CitationPopover({
 }: {
   receipt: ScienceBundleVersionClient['receipt'];
   recheck?: (
-    dois: readonly string[],
+    entries: readonly ScienceCitationRecheckEntry[],
     signal: AbortSignal,
   ) => Promise<ScienceCitationRecheckItem[]>;
 }) {
   const active = useRef<AbortController>(undefined);
   const [checked, setChecked] = useState<
-    ReadonlyMap<string, ScienceCitationRecheckItem>
+    ReadonlyMap<number, ScienceCitationRecheckItem>
   >(new Map());
-  const [pending, setPending] = useState<readonly string[]>([]);
+  const [pending, setPending] = useState<readonly number[]>([]);
   const [failed, setFailed] = useState(false);
   useEffect(() => () => active.current?.abort(), []);
   if (!receipt || receipt.citationVerdict === 'not_applicable') return null;
   const { citationSummary: summary, citationVerdict: verdict } = receipt;
   const items = summary.items.map((item) => {
-    const latest = checked.get(item.doi);
+    const latest =
+      item.entryIndex === undefined ? undefined : checked.get(item.entryIndex);
     return latest
       ? {
           ...item,
@@ -1668,27 +1672,28 @@ function L1CitationPopover({
   });
   const attention = items.filter(({ verdict }) => verdict !== 'verified');
   const verified = items.filter(({ verdict }) => verdict === 'verified');
-  const reviewable = attention.filter(({ doi }) => isSafeDoiHref(doi));
+  const reviewable = attention.flatMap(({ doi, entryIndex }) =>
+    entryIndex !== undefined && isSafeDoiHref(doi) ? [{ entryIndex, doi }] : [],
+  );
   const verifiedCount =
     summary.verified +
     verified.length -
     summary.items.filter(({ verdict }) => verdict === 'verified').length;
 
-  async function retry(dois: readonly string[]) {
+  async function retry(entries: readonly ScienceCitationRecheckEntry[]) {
     if (active.current || !recheck) return;
     const controller = new AbortController();
     active.current = controller;
-    const requested = [...new Set(dois)];
-    setPending(requested);
+    setPending(entries.map(({ entryIndex }) => entryIndex));
     setFailed(false);
     try {
-      const results = await recheck(requested, controller.signal);
+      const results = await recheck(entries, controller.signal);
       if (!controller.signal.aborted)
         setChecked(
           (before) =>
             new Map([
               ...before,
-              ...results.map((item) => [item.doi, item] as const),
+              ...results.map((item) => [item.entryIndex, item] as const),
             ]),
         );
     } catch {
@@ -1705,6 +1710,7 @@ function L1CitationPopover({
     <div className={css.l1RowList}>
       {items.map((item, index) => {
         const href = isSafeDoiHref(item.doi);
+        const { entryIndex } = item;
         return (
           <div
             key={`${item.doi}:${index}`}
@@ -1736,15 +1742,15 @@ function L1CitationPopover({
               {item.source}
               {item.detail ? ` · ${citationDetailText(item.detail)}` : ''}
             </div>
-            {allowRetry && recheck && href && (
+            {allowRetry && recheck && href && entryIndex !== undefined && (
               <Button
                 size="sm"
                 variant="ghost"
                 disabled={pending.length > 0}
                 aria-label={'重新核验 ' + item.doi}
-                onClick={() => void retry([item.doi])}
+                onClick={() => void retry([{ entryIndex, doi: item.doi }])}
               >
-                {pending.includes(item.doi) ? '核验中…' : '重新核验'}
+                {pending.includes(entryIndex) ? '核验中…' : '重新核验'}
               </Button>
             )}
           </div>
@@ -1796,7 +1802,7 @@ function L1CitationPopover({
             size="sm"
             variant="outline"
             disabled={pending.length > 0}
-            onClick={() => void retry(reviewable.map(({ doi }) => doi))}
+            onClick={() => void retry(reviewable)}
           >
             批量重新核验
           </Button>
@@ -3228,13 +3234,14 @@ function ScienceReviewBoardContent({
             key={receipt?.id}
             receipt={receipt}
             recheck={
-              activeVersion && seriesData
-                ? (dois, signal) =>
+              activeVersion && seriesData && receipt
+                ? (entries, signal) =>
                     cache.recheckCitations(
                       scopeRef.current,
                       seriesData.seriesId,
                       activeVersion.versionId,
-                      dois,
+                      receipt.id,
+                      entries,
                       signal,
                     )
                 : undefined

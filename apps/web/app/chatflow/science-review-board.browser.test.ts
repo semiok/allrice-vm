@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
@@ -9,11 +10,13 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
   makeObjectKey,
+  type ScienceCitationRecheckEntry,
 } from '@allrice/contracts';
 import type {
   Browser,
   Page,
 } from '../../../worker/node_modules/playwright-core/index.js';
+import { deferred } from '../../../worker/src/d-entry/native-entry.fixture.js';
 import { createScienceCitationRecheckHttp } from '../../../worker/src/science/board-citation-recheck.js';
 import {
   CROSSREF_ORIGIN,
@@ -25,6 +28,11 @@ import {
   readDEntryNativeDeliveryBatch,
   resolveDEntryNativeDelivery,
 } from '../../../../packages/database/src/d-entry-native-delivery.ts';
+import {
+  bindDEntryAccountHttpPublication,
+  DEntryAccountPublicationSourceDenied,
+  publishDEntryAccountOutput,
+} from '../../../../packages/database/src/d-entry-account-publication.ts';
 import { createEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
 import {
   authenticateSession,
@@ -43,6 +51,7 @@ import {
 import { createEmployeePanelsHandlers } from '../../lib/d-entry/employee-panels-http';
 import { employeePanelsDependencies } from '../../lib/d-entry/employee-panels-context';
 import { createScienceReviewBoardHandlers } from '../../lib/d-entry/science-review-board-http';
+import { handleDEntryBrowserHttp } from '../../server.mjs';
 
 const ports = vi.hoisted(() => ({ context: vi.fn(), storage: vi.fn() }));
 vi.mock('../../lib/storage/runtime', () => ({
@@ -131,6 +140,7 @@ integration(
     const candidateId = randomUUID();
     let rasterObjectId: string;
     let rasterVersionId: string;
+    let rasterReceiptId: string;
     const rasterSeriesId = randomUUID();
     const figSeries = randomUUID();
     const reportStep = randomUUID();
@@ -329,8 +339,8 @@ integration(
            ${memberUser.user.id}, ${input.runId}, 'file', ${db.json(provenance as never)},
            ${input.requestId ?? `req-${versionId}`}, ${sha256Digest(`req-${versionId}`)}, ${input.createdAt})`;
 
-      if (input.receipt) {
-        const receiptId = randomUUID();
+      const receiptId = input.receipt ? randomUUID() : undefined;
+      if (input.receipt && receiptId) {
         await db`
           insert into allrice_science_delivery_receipts
             (id, organization_id, workspace_id, owner_id, thread_id, run_id, request_id,
@@ -347,7 +357,7 @@ integration(
              ${db.json(input.receipt.summary as never)}, ${db.json({ env: 'materials-phase1-native' } as never)},
              ${input.createdAt})`;
       }
-      return { versionId, objectId, checksum };
+      return { versionId, objectId, checksum, receiptId };
     }
 
     async function seedPngCandidate(input: {
@@ -848,27 +858,29 @@ integration(
         receipt: {
           verdict: 'warn',
           summary: {
-            totalCitations: 2,
-            verifiedCount: 0,
+            totalCitations: 3,
+            verifiedCount: 1,
             warnCount: 2,
             blockedCount: 0,
             retractedCount: 0,
             fabricatedCount: 0,
             warningIds: [],
-            entries: [declaredDoi, retainedDoi].map((doi, index) => ({
-              id: `saved-${index}`,
-              doi,
-              status: 'warn_unverified',
-              reasons: ['crossref_rate_limited'],
-              sources: { crossref: 'rate_limited' },
-              ...(index === 0 && {
-                declaration: {
-                  title: 'Lattice Dynamics in Sodium Chloride',
-                  firstAuthor: 'Curie',
-                  year: 2024,
-                },
+            entries: [declaredDoi, retainedDoi, retainedDoi].map(
+              (doi, index) => ({
+                id: `saved-${index}`,
+                doi,
+                status: index === 2 ? 'verified' : 'warn_unverified',
+                reasons: index === 2 ? [] : ['crossref_rate_limited'],
+                sources: { crossref: index === 2 ? 'found' : 'rate_limited' },
+                ...(index === 0 && {
+                  declaration: {
+                    title: 'Lattice Dynamics in Sodium Chloride',
+                    firstAuthor: 'Curie',
+                    year: 2024,
+                  },
+                }),
               }),
-            })),
+            ),
           },
         },
       });
@@ -903,6 +915,7 @@ integration(
       });
       rasterObjectId = raster.objectId;
       rasterVersionId = raster.versionId;
+      rasterReceiptId = raster.receiptId!;
       await seedVersion({
         seriesId: rasterSeriesId,
         version: 2,
@@ -1374,7 +1387,7 @@ integration(
       ).toEqual([null, null, null]);
     });
 
-    it('rechecks the published receipt using its original declaration and limits legacy results to DOI lookup', async () => {
+    it('rechecks each retained declaration independently, even when two rows have the same DOI', async () => {
       const response = await fetch(
         `${origin}/internal/d-entry/science-citations/recheck`,
         {
@@ -1389,19 +1402,125 @@ integration(
             employeeInstanceId: empEnabled.id,
             seriesId: rasterSeriesId,
             versionId: rasterVersionId,
-            dois: [declaredDoi, retainedDoi],
+            receiptId: rasterReceiptId,
+            entries: [declaredDoi, retainedDoi, retainedDoi].map(
+              (doi, entryIndex) => ({ entryIndex, doi }),
+            ),
           }),
         },
       );
       expect(response.status).toBe(200);
-      expect((await response.json()).items).toMatchObject([
-        { doi: declaredDoi, verdict: 'blocked_fabricated' },
+      const result = await response.json();
+      expect(result.receiptId).toBe(rasterReceiptId);
+      expect(result.items).toMatchObject([
+        { entryIndex: 0, doi: declaredDoi, verdict: 'blocked_fabricated' },
         {
+          entryIndex: 1,
           doi: retainedDoi,
           verdict: 'warn_unverified',
           detail: 'citation_declaration_unavailable',
         },
+        { entryIndex: 2, doi: retainedDoi, verdict: 'verified' },
       ]);
+    });
+
+    it('sends zero DOI result bytes when the source session is archived before the HTTP handoff', async () => {
+      const bytes = JSON.stringify({ doi: declaredDoi, verdict: 'verified' });
+      const enteredPublication = deferred<void>();
+      const releasePublication = deferred<void>();
+      let pause = false;
+      let publicationFailure: unknown;
+      const publication = {
+        organizationId: memberUser.organizationId,
+        workspaceId: memberUser.workspaceId,
+        personId: memberUser.user.id,
+        loginSessionId: memberUser.context.sessionId!,
+        sources: [],
+        scienceCitation: {
+          employeeInstanceId: empEnabled.id,
+          versionId: rasterVersionId,
+          receiptId: rasterReceiptId,
+        },
+      };
+      const http = createServer((request, response) => {
+        void handleDEntryBrowserHttp(
+          request,
+          response,
+          () => {
+            bindDEntryAccountHttpPublication(publication);
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(bytes);
+          },
+          async (proof, token, signal, enqueue) => {
+            if (pause) {
+              enteredPublication.resolve();
+              await releasePublication.promise;
+            }
+            try {
+              await publishDEntryAccountOutput(
+                proof,
+                token,
+                signal,
+                enqueue,
+                fixture.db,
+              );
+            } catch (cause) {
+              publicationFailure = cause;
+              throw cause;
+            }
+          },
+        );
+      });
+      http.listen(0, '127.0.0.1');
+      await once(http, 'listening');
+      const address = http.address();
+      if (!address || typeof address === 'string')
+        throw new Error('Missing test HTTP port');
+      const recheck = (signal: AbortSignal) =>
+        fetch(
+          `http://127.0.0.1:${address.port}/api/v1/d-entry/employees/${empEnabled.id}/science/bundles/${rasterSeriesId}/recheck`,
+          {
+            method: 'POST',
+            headers: { cookie: 'allrice_session=' + memberUser.session.token },
+            signal,
+          },
+        );
+      let archived = false;
+      const stop = new AbortController();
+      try {
+        const signal = AbortSignal.any([
+          stop.signal,
+          AbortSignal.timeout(7000),
+        ]);
+        const allowed = await recheck(signal);
+        expect(allowed.status, String(publicationFailure)).toBe(200);
+        expect(await allowed.text()).toBe(bytes);
+
+        pause = true;
+        const pending = recheck(signal);
+        expect(
+          await Promise.race([
+            enteredPublication.promise.then(() => true),
+            pending.then(() => false),
+          ]),
+        ).toBe(true);
+        await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+        archived = true;
+        releasePublication.resolve();
+        const refused = await pending;
+        expect(refused.status).toBe(403);
+        expect(publicationFailure).toBeInstanceOf(
+          DEntryAccountPublicationSourceDenied,
+        );
+        expect((await refused.arrayBuffer()).byteLength).toBe(0);
+      } finally {
+        stop.abort();
+        releasePublication.resolve();
+        if (archived)
+          await fixture.db`update allrice_chat_sessions set archived_at=null where id=${threadId}`;
+        http.closeAllConnections();
+        await new Promise<void>((resolve) => http.close(() => resolve()));
+      }
     });
 
     it('annotates a raster-only delivery and restores the last selection while revalidating', async () => {
@@ -2181,11 +2300,14 @@ integration(
         await page.route(
           `**/science/bundles/${figSeries}/recheck`,
           async (route) => {
-            const { versionId, dois } = route.request().postDataJSON() as {
+            const { versionId, receiptId, entries } = route
+              .request()
+              .postDataJSON() as {
               versionId: string;
-              dois: string[];
+              receiptId: string;
+              entries: ScienceCitationRecheckEntry[];
             };
-            rechecks.push(dois);
+            rechecks.push(entries.map(({ doi }) => doi));
             await route.fulfill({
               json: {
                 organizationId: memberUser.organizationId,
@@ -2194,8 +2316,9 @@ integration(
                 employeeInstanceId: empEnabled.id,
                 seriesId: figSeries,
                 versionId,
-                items: dois.map((doi) => ({
-                  doi,
+                receiptId,
+                items: entries.map((entry) => ({
+                  ...entry,
                   verdict:
                     rechecks.length === 1 ? 'warn_unverified' : 'verified',
                 })),

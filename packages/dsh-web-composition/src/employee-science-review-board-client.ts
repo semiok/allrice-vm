@@ -7,6 +7,7 @@ import {
   TimestampSchema,
   UuidSchema,
   type ScienceAnnotationAnchor,
+  type ScienceCitationRecheckEntry,
   type ScienceManifestType,
 } from '@allrice/contracts';
 import { z } from 'zod';
@@ -191,6 +192,7 @@ const ScienceBundlePreviewClientSchema = z
 const ScienceCitationItemClientSchema = z
   .object({
     doi: z.string().min(1).max(256),
+    entryIndex: z.int().nonnegative().optional(),
     title: z.string().min(1).max(400).optional(),
     verdict: z.enum([
       'verified',
@@ -918,13 +920,22 @@ export function createScienceReviewBoardCache() {
       scope: ScienceReviewBoardScope,
       seriesId: string,
       versionId: string,
-      dois: readonly string[],
+      receiptId: string,
+      entries: readonly ScienceCitationRecheckEntry[],
       signal: AbortSignal,
     ) {
-      const sorted = [...new Set(dois)].sort();
+      const sorted = [...entries].sort(
+        (left, right) => left.entryIndex - right.entryIndex,
+      );
       return runScopedRead(
         scope,
-        JSON.stringify(['citation-recheck', seriesId, versionId, sorted]),
+        JSON.stringify([
+          'citation-recheck',
+          seriesId,
+          versionId,
+          receiptId,
+          sorted,
+        ]),
         undefined,
         signal,
         undefined,
@@ -942,7 +953,8 @@ export function createScienceReviewBoardCache() {
               body: JSON.stringify({
                 workspaceId: scope.workspaceId,
                 versionId,
-                dois: sorted,
+                receiptId,
+                entries: sorted,
               }),
               signal: active,
             },
@@ -952,7 +964,11 @@ export function createScienceReviewBoardCache() {
             await response.json(),
           );
           assertScopeMatches(scope, value);
-          if (value.seriesId !== seriesId || value.versionId !== versionId)
+          if (
+            value.seriesId !== seriesId ||
+            value.versionId !== versionId ||
+            value.receiptId !== receiptId
+          )
             throw new Error('Citation recheck version changed');
           return value.items;
         },

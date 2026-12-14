@@ -48,6 +48,15 @@ import {
 } from './server/d-entry-native.mjs';
 import { observePreviewHttp } from './server/preview-diagnostics.mjs';
 
+function scienceCitationHttpPath(method, path) {
+  return (
+    method === 'POST' &&
+    /^\/api\/v1\/d-entry\/employees\/[^/]+\/science\/bundles\/[^/]+\/recheck$/u.test(
+      path,
+    )
+  );
+}
+
 function accountHttpPath(request) {
   try {
     const url = new URL(request.url, 'http://localhost');
@@ -57,6 +66,7 @@ function accountHttpPath(request) {
     if (
       path === '/chatflow/4.0/account' ||
       path.startsWith('/api/v1/d-entry/account/') ||
+      scienceCitationHttpPath(request.method, path) ||
       (request.method === 'PATCH' &&
         /^\/api\/v1\/sessions\/[^/]+$/u.test(path) &&
         url.searchParams.get('entry') === '4.0' &&
@@ -95,6 +105,9 @@ export function handleDEntryBrowserHttp(
   if (!path) return handle();
   const statusRead =
     request.method === 'POST' && path === '/api/v1/d-entry/account/status';
+  const accountRenewal =
+    request.method === 'POST' && path === '/api/v1/d-entry/account/renew';
+  const citationRecheck = scienceCitationHttpPath(request.method, path);
   const openingAccount = [
     '/chatflow/4.0/account',
     '/api/v1/d-entry/account/prepare',
@@ -150,13 +163,14 @@ export function handleDEntryBrowserHttp(
           accountAttachmentRequestIdHeader,
           attachmentRequestId,
         );
-      let status = 403;
+      let status = accountRenewal ? 503 : 403;
       if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked)
           status =
-            !statusRead &&
-            !openingAccount &&
-            (scope.owner || scope.navigation || scope.renewedAccountId)
+            accountRenewal ||
+            (!statusRead &&
+              !openingAccount &&
+              (scope.owner || scope.navigation || scope.renewedAccountId))
               ? 410
               : 403;
         else if (
@@ -203,7 +217,12 @@ export function handleDEntryBrowserHttp(
       const scope = current();
       pending = pending
         .then(async () => {
-          if (!scope || !token) throw Error('D_ENTRY_PUBLICATION_SCOPE');
+          if (
+            !scope ||
+            !token ||
+            citationRecheck !== Boolean(scope.scienceCitation)
+          )
+            throw Error('D_ENTRY_PUBLICATION_SCOPE');
           if (response.writableNeedDrain)
             await once(response, 'drain', { signal: stop.signal });
           const navigation = scope.navigation

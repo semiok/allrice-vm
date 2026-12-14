@@ -110,6 +110,7 @@ export {
 export const ScienceCitationItemSchema = z
   .object({
     doi: z.string().min(1).max(256),
+    entryIndex: z.int().nonnegative().optional(),
     title: z.string().min(1).max(400).optional(),
     verdict: z.enum([
       'verified',
@@ -692,7 +693,7 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
     ScienceCitationSummaryViewSchema.shape.warningIds.safeParse(obj.warningIds);
   const items: ScienceCitationItem[] = [];
   let legacyArchiveWarnings = 0;
-  for (const entry of rawItems) {
+  for (const [entryIndex, entry] of rawItems.entries()) {
     if (!isRecord(entry)) continue;
     if (
       typeof entry.id === 'string' &&
@@ -738,6 +739,7 @@ function parseCitationSummary(raw: unknown): ScienceCitationSummaryView {
       typeof entry.title === 'string' ? citationTitleText(entry.title) : '';
     const parsed = ScienceCitationItemSchema.safeParse({
       doi: rawDoi.slice(0, 256),
+      entryIndex,
       ...(title ? { title } : {}),
       verdict,
       source:

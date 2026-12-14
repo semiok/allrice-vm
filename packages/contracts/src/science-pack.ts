@@ -1166,12 +1166,29 @@ export type UpdateIndustryPackEmployeesResponse = z.infer<
   typeof UpdateIndustryPackEmployeesResponseSchema
 >;
 
+export const ScienceCitationRecheckEntrySchema = z.strictObject({
+  entryIndex: z.int().nonnegative(),
+  doi: z.string().min(1).max(256),
+});
+export type ScienceCitationRecheckEntry = z.infer<
+  typeof ScienceCitationRecheckEntrySchema
+>;
+
 export const ScienceCitationRecheckInputSchema = z.strictObject({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,
   seriesId: UuidSchema,
   versionId: UuidSchema,
-  dois: z.array(z.string().min(1).max(256)).min(1).max(200),
+  receiptId: UuidSchema,
+  entries: z
+    .array(ScienceCitationRecheckEntrySchema)
+    .min(1)
+    .max(200)
+    .refine(
+      (entries) =>
+        new Set(entries.map(({ entryIndex }) => entryIndex)).size ===
+        entries.length,
+    ),
 });
 
 export const ScienceCitationRecheckResultSchema = z.strictObject({
@@ -1181,10 +1198,10 @@ export const ScienceCitationRecheckResultSchema = z.strictObject({
   employeeInstanceId: UuidSchema,
   seriesId: UuidSchema,
   versionId: UuidSchema,
+  receiptId: UuidSchema,
   items: z
     .array(
-      z.strictObject({
-        doi: z.string().min(1).max(256),
+      ScienceCitationRecheckEntrySchema.extend({
         verdict: z.enum([
           'verified',
           'warn_unverified',

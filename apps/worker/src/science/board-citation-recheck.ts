@@ -26,6 +26,7 @@ type ResultItem = z.infer<
   typeof ScienceCitationRecheckResultSchema
 >['items'][number];
 type RecheckCitation = {
+  entryIndex: number;
   doi: string;
   previous: ResultItem['verdict'];
   declaration?: { title?: string; firstAuthor?: string; year?: number };
@@ -42,25 +43,32 @@ export function createScienceCitationRecheckHttp(
     authorityKey: string,
     citations: readonly RecheckCitation[],
   ) {
+    const keyFor = ({ entryIndex }: RecheckCitation) =>
+      authorityKey + ':' + entryIndex;
+    const checkId = ({ entryIndex }: RecheckCitation) => 'entry-' + entryIndex;
     const missing = citations.filter(
-      ({ doi }) => !pending.has(authorityKey + ':' + doi),
+      (citation) => !pending.has(keyFor(citation)),
     );
     if (missing.length) {
       // Every DOI came from the authorized original receipt. Keep these
       // finite upstream reads shared even if one browser closes its panel.
       verifier ??= createVerifier();
       const reading = verifier.verifyBatch(
-        missing.map(({ doi, declaration }) => ({ doi, ...declaration })),
+        missing.map((citation) => ({
+          id: checkId(citation),
+          doi: citation.doi,
+          ...citation.declaration,
+        })),
         AbortSignal.any([lifetime, AbortSignal.timeout(30_000)]),
       );
       for (const citation of missing) {
-        const key = authorityKey + ':' + citation.doi;
+        const key = keyFor(citation);
         const entry = reading
           .then(({ summary }) => {
-            const normalized = normalizeDoi(citation.doi);
-            const row = normalized.valid
-              ? summary.entries.find(({ doi }) => doi === normalized.doi)
-              : undefined;
+            const row = summary.entries.find(
+              ({ id }) => id === checkId(citation),
+            );
+            const { entryIndex, doi } = citation;
             const verdict = row?.status ?? 'warn_unverified';
             // Earlier receipts have provider metadata only. A successful DOI
             // lookup cannot verify an absent original title, author or year.
@@ -70,12 +78,14 @@ export function createScienceCitationRecheckHttp(
                 citation.previous.startsWith('blocked_'))
             )
               return {
-                doi: citation.doi,
+                entryIndex,
+                doi,
                 verdict: citation.previous,
                 detail: 'citation_declaration_unavailable',
               } satisfies ResultItem;
             return {
-              doi: citation.doi,
+              entryIndex,
+              doi,
               verdict,
               ...(row?.reasons.length && {
                 detail: row.reasons.join(' · ').slice(0, 400),
@@ -89,7 +99,7 @@ export function createScienceCitationRecheckHttp(
       }
     }
     return Promise.all(
-      citations.map(({ doi }) => pending.get(authorityKey + ':' + doi)!),
+      citations.map((citation) => pending.get(keyFor(citation))!),
     );
   }
 
@@ -127,7 +137,8 @@ export function createScienceCitationRecheckHttp(
         employeeInstanceId,
         seriesId,
         versionId,
-        dois,
+        receiptId,
+        entries,
       } = inputSchema.parse(
         JSON.parse(Buffer.concat(bytes, size).toString('utf8')),
       );
@@ -147,15 +158,15 @@ export function createScienceCitationRecheckHttp(
       const original = series.versions.find(
         (version) => version.versionId === versionId,
       )?.receipt;
-      if (!original) throw new DataAccessError('not_found');
-      const wanted = new Set(dois);
+      if (original?.id !== receiptId) throw new DataAccessError('not_found');
       const authorized = new Map(
-        original.citationSummary.items
-          .filter(({ doi }) => wanted.has(doi))
-          .map((item) => [item.doi, item]),
+        original.citationSummary.items.map((item) => [item.entryIndex, item]),
       );
-      if (authorized.size !== wanted.size)
-        throw new DataAccessError('not_found');
+      const selected = entries.map(({ entryIndex, doi }) => {
+        const item = authorized.get(entryIndex);
+        if (item?.doi !== doi) throw new DataAccessError('not_found');
+        return { entryIndex, doi, previous: item.verdict };
+      });
       const receipt = await getScienceDeliveryReceipt(context, {
         workspaceId,
         employeeInstanceId,
@@ -172,12 +183,6 @@ export function createScienceCitationRecheckHttp(
         receipt.override?.publishedVersionId !== versionId
       )
         throw new DataAccessError('not_found');
-      const claims = new Map(
-        receipt?.citationSummary.entries.map(({ doi, declaration }) => [
-          doi,
-          declaration,
-        ]),
-      );
       signal.throwIfAborted();
       const items = await recheck(
         JSON.stringify([
@@ -186,12 +191,18 @@ export function createScienceCitationRecheckHttp(
           workspaceId,
           employeeInstanceId,
           versionId,
+          receiptId,
         ]),
-        [...authorized.values()].map(({ doi, verdict }) => ({
-          doi,
-          previous: verdict,
-          declaration: claims.get(doi),
-        })),
+        selected.map((citation) => {
+          const originalEntry =
+            receipt?.citationSummary.entries[citation.entryIndex];
+          const normalized = normalizeDoi(citation.doi);
+          const declaration =
+            normalized.valid && originalEntry?.doi === normalized.doi
+              ? originalEntry.declaration
+              : undefined;
+          return { ...citation, declaration };
+        }),
       );
       signal.throwIfAborted();
       await reauthorizeScienceBoard(
@@ -211,6 +222,7 @@ export function createScienceCitationRecheckHttp(
         viewerId: context.actor.id,
         seriesId,
         versionId,
+        receiptId,
         items,
       });
       response.writeHead(200, {

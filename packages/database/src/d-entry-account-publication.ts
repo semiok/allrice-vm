@@ -42,6 +42,7 @@ import {
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
+import { readEmployeeMaterialsSciencePackState } from './science-citation-gate.ts';
 import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
@@ -124,8 +125,24 @@ export const DEntryAccountPublicationSchema = z.strictObject({
     .optional(),
 });
 
+// This receipt stays within the Web request and is never parsed from a
+// Worker header or native socket frame.
+const DEntryAccountHttpPublicationSchema =
+  DEntryAccountPublicationSchema.extend({
+    scienceCitation: z
+      .strictObject({
+        employeeInstanceId: UuidSchema,
+        versionId: UuidSchema,
+        receiptId: UuidSchema,
+      })
+      .optional(),
+  });
+
 export type DEntryAccountPublication = Readonly<
   z.infer<typeof DEntryAccountPublicationSchema>
+>;
+type DEntryAccountHttpPublication = Readonly<
+  z.infer<typeof DEntryAccountHttpPublicationSchema>
 >;
 export type DEntryAccountPublicationSource = Readonly<
   z.infer<typeof sourceSchema>
@@ -259,6 +276,7 @@ async function lockBrowser(
   >,
   token: string,
   workspaceIds = [scope.workspaceId],
+  requireWritableMembership = true,
 ) {
   const started = performance.now();
   const { organizationId, workspaceId, personId, loginSessionId } = scope;
@@ -285,7 +303,8 @@ async function lockBrowser(
     ), member as materialized (
       select m.workspace_id from login cross join allrice_memberships m
       where m.organization_id=${organizationId} and m.user_id=${personId} and m.active
-        and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
+        and (${!requireWritableMembership} or m.role in ('admin','member'))
+        and (m.workspace_id is null or m.workspace_id=any(${workspaceIds}::uuid[]))
       order by m.id ${workspaceIds.length === 1 ? tx`limit 1` : tx``} for share of m
     )
     select (1000 * extract(epoch from (login.expires_at - clock_timestamp())))::float8 as remaining,
@@ -883,7 +902,7 @@ async function lockSources(
 /** The callback enqueues bytes synchronously. Waiting for a socket or a
  * downstream caller belongs outside this transaction. */
 export async function publishDEntryAccountOutput(
-  input: DEntryAccountPublication,
+  input: DEntryAccountHttpPublication,
   token: string,
   signal: AbortSignal,
   enqueue: () => void,
@@ -891,12 +910,25 @@ export async function publishDEntryAccountOutput(
   budget?: DEntryAccountReadBudget,
   streamTerminal?: true,
 ) {
-  const scope = DEntryAccountPublicationSchema.parse(input);
+  const scope = DEntryAccountHttpPublicationSchema.parse(input);
   const portal = monotonicPortalDeadline(scope.portalExpiresAt);
   const portalExpired = () =>
     scope.portalExpiresAt !== undefined && Date.now() >= scope.portalExpiresAt;
   const { organizationId, workspaceId, personId, owner, brandMedia } = scope;
   const { delegation, delegationTeam, sources } = scope;
+  const citation = scope.scienceCitation;
+  if (
+    citation &&
+    (owner ||
+      sources.length ||
+      delegation ||
+      delegationTeam ||
+      brandMedia ||
+      scope.navigation ||
+      scope.renewedAccountId ||
+      streamTerminal)
+  )
+    return deny();
   if (
     streamTerminal &&
     (!owner ||
@@ -978,7 +1010,9 @@ export async function publishDEntryAccountOutput(
           if (!streamTerminal || !(error instanceof DEntryAccountHostLeaseBusy))
             throw error;
         });
-      } else await assertDEntryCutoverAdmission(tx, 'account', active);
+      } else if (!citation) {
+        await assertDEntryCutoverAdmission(tx, 'account', active);
+      }
       let targets = sources;
       if (teamDelegation && owner) {
         const selected = sources[0]!;
@@ -1103,11 +1137,33 @@ export async function publishDEntryAccountOutput(
           ),
         ]),
       ].sort();
-      const login = await lockBrowser(tx, scope, token, workspaceIds);
+      // DOI rechecks publish an existing Board read. They do not admit a
+      // native account carrier or require write eligibility.
+      const login = await lockBrowser(
+        tx,
+        scope,
+        token,
+        workspaceIds,
+        !citation,
+      );
       confirmedLoginExpiry = Math.min(
         confirmedLoginExpiry,
         login.confirmedExpiredAt,
       );
+      if (citation) {
+        const pack = await readEmployeeMaterialsSciencePackState(
+          {
+            organizationId,
+            workspaceId,
+            ownerId: personId,
+            employeeInstanceId: citation.employeeInstanceId,
+          },
+          tx,
+          true,
+          active,
+        );
+        if (!pack.enabled) throw new DEntryAccountPublicationSourceDenied();
+      }
       await lockBrowserRelease(tx, scope, active);
       if (
         portalExpired() ||
@@ -1115,6 +1171,42 @@ export async function publishDEntryAccountOutput(
           Math.min(portal.confirmedExpiredAt, confirmedLoginExpiry)
       )
         throw new DataAccessError('authentication_required');
+      if (citation) {
+        // Catalog NOWAIT locks serialize assignment and deployment changes
+        // without waiting on a writer while the pack and instance are pinned.
+        await lockSources(tx, {
+          ...scope,
+          sources: [{ employeeInstanceId: citation.employeeInstanceId }],
+        }).catch((error: unknown) => {
+          if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
+          throw error;
+        });
+        // Keep the immutable receipt and live session/object pinned while
+        // the HTTP server synchronously hands off the authorized bytes.
+        const [receipt] = await tx<
+          { thread_id: string; candidate_digest: string }[]
+        >`
+          select thread_id, candidate_digest from allrice_science_delivery_receipts
+          where id=${citation.receiptId} and deliverable_version_id=${citation.versionId}
+            and organization_id=${organizationId} and workspace_id=${workspaceId}
+            and owner_id=${personId} for share`;
+        if (!receipt) throw new DEntryAccountPublicationSourceDenied();
+        const [source] = await tx`
+          select v.id from allrice_deliverable_versions v
+          join allrice_chat_sessions c on c.id=v.session_id and c.organization_id=v.organization_id
+            and c.workspace_id=v.workspace_id and c.owner_id=v.owner_id
+          join allrice_storage_objects o on o.id=v.object_id and o.organization_id=v.organization_id
+            and o.workspace_id=v.workspace_id and o.owner_id=v.owner_id
+          where v.id=${citation.versionId} and v.organization_id=${organizationId}
+            and v.workspace_id=${workspaceId} and v.owner_id=${personId}
+            and c.id=${receipt.thread_id} and c.execution_generation='4.0'
+            and c.archived_at is null
+            and coalesce(c.employee_instance_id,c.employee_assignment_id)=${citation.employeeInstanceId}
+            and o.checksum=${receipt.candidate_digest} and o.state='ready' and o.deleted_at is null
+            and (o.retention_until is null or o.retention_until>clock_timestamp())
+          for share of c,o,v`;
+        if (!source) throw new DEntryAccountPublicationSourceDenied();
+      }
       const checkFreeze =
         delegation === 'status' ||
         Boolean(delegationTeam?.targetThreadId) ||
@@ -1286,7 +1378,7 @@ export async function publishDEntryAccountSocketOutput(
   }
 }
 
-type HttpPublication = { scope?: DEntryAccountPublication };
+type HttpPublication = { scope?: DEntryAccountHttpPublication };
 const webScopeKey = Symbol.for('allrice.account-http-publication');
 const processScope = globalThis as typeof globalThis & {
   [webScopeKey]?: AsyncLocalStorage<HttpPublication>;
@@ -1299,15 +1391,16 @@ export function hasDEntryAccountHttpPublication() {
 }
 
 export function withDEntryAccountHttpPublication<T>(
-  run: (current: () => DEntryAccountPublication | undefined) => T,
+  run: (current: () => DEntryAccountHttpPublication | undefined) => T,
 ): T {
   const custody: HttpPublication = {};
   return webScope.run(custody, () => run(() => custody.scope));
 }
 
 export function bindDEntryAccountHttpPublication(
-  scope: DEntryAccountPublication,
+  scope: DEntryAccountHttpPublication,
 ) {
   const custody = webScope.getStore();
-  if (custody) custody.scope = DEntryAccountPublicationSchema.parse(scope);
+  if (!custody && scope.scienceCitation) return deny();
+  if (custody) custody.scope = DEntryAccountHttpPublicationSchema.parse(scope);
 }

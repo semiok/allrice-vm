@@ -16,6 +16,7 @@ import {
   accountPublicationPeerHeader,
   bindDEntryAccountHttpPublication,
   DataAccessError,
+  DEntryAccountBrowserRevoked,
   DEntryAccountHostLeaseBusy,
   DEntryAccountPublicationSourceDenied,
 } from '@allrice/database';
@@ -98,6 +99,49 @@ async function fixture(connect, installPublisher = true) {
     },
   };
 }
+
+it.each([
+  ['stale directory source', new DEntryAccountPublicationSourceDenied(), 503],
+  ['database unavailable', new Error('database unavailable'), 503],
+  ['confirmed access withdrawal', new DEntryAccountBrowserRevoked(), 410],
+  ['expired login', new DataAccessError('authentication_required'), 401],
+])(
+  'classifies %s at the renewal HTTP handoff',
+  async (_reason, error, status) => {
+    const f = await fixture();
+    const { organizationId, workspaceId, personId } = f.worker.identity;
+    f.server.on('request', (request, response) => {
+      void handleDEntryBrowserHttp(
+        request,
+        response,
+        () => {
+          bindDEntryAccountHttpPublication({
+            organizationId,
+            workspaceId,
+            personId,
+            loginSessionId: randomUUID(),
+            renewedAccountId: randomUUID(),
+            sources: [],
+          });
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{"directory":"private"}');
+        },
+        async () => {
+          throw error;
+        },
+      );
+    });
+    const reply = await globalThis.fetch(
+      f.origin + '/api/v1/d-entry/account/renew',
+      {
+        method: 'POST',
+        headers: { cookie: 'allrice_session=original_browser_session_token' },
+      },
+    );
+    expect(reply.status).toBe(status);
+    expect(await reply.text()).toBe('');
+  },
+);
 
 it('uses the Guest-measured work once and retires only the expired or denied follow stream', async () => {
   const f = await fixture();
