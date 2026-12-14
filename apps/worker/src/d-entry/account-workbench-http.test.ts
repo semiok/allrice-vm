@@ -24,6 +24,7 @@ import {
 } from '@allrice/database';
 import * as database from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
+import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { WebSocket } from 'ws';
 import { accountRpcFailures } from '../native-web/account-presentation-rpc.js';
@@ -2804,11 +2805,18 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   );
   onTestFinished(() => ws.terminate());
   const received: string[] = [];
+  const offers: string[] = [];
+  const released: string[] = [];
   ws.on('message', (data) => {
     const raw = String(data);
     const parsed = JSON.parse(raw) as { type?: string; id?: string };
     if (parsed.type === 'follow-publication-offer' && parsed.id) {
+      offers.push(parsed.id);
       ws.ping(database.accountPublicationClaimPrefix + parsed.id);
+      return;
+    }
+    if (parsed.type === 'follow-publication-release' && parsed.id) {
+      released.push(parsed.id);
       return;
     }
     received.push(raw);
@@ -2817,6 +2825,7 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   await vi.waitFor(() =>
     expect(capturedSocket?.sendPinnedDelegation).toBeDefined(),
   );
+  await vi.waitFor(() => expect(received).toHaveLength(1));
   publishSpy.mockClear();
   const baseCount = received.length;
 
@@ -2871,16 +2880,20 @@ it('binds follow pins to their streams and isolates source denial, failed claims
       'team-follow',
     ),
   ).rejects.toBeInstanceOf(DEntryA2WriteFrozenError);
+  const guestDenied = new RemoteError('remote-access/denied', 'Guest denied', {
+    action: 'session/follow',
+    reason: 'method-unavailable',
+  });
   await expect(
     capturedSocket!.sendPinned!(
       [leadSource],
       new AbortController().signal,
       async () => {
-        throw Error('Guest claim ended');
+        throw guestDenied;
       },
       'failed-claim',
     ),
-  ).rejects.toMatchObject({ graphRule: 'follow-guest-claim' });
+  ).rejects.toBe(guestDenied);
   await expect(
     capturedSocket!.sendPinned!(
       [leadSource],
@@ -2893,7 +2906,7 @@ it('binds follow pins to their streams and isolates source denial, failed claims
       }),
       'expired-claim',
     ),
-  ).rejects.toMatchObject({ graphRule: 'follow-pin-expired' });
+  ).rejects.toMatchObject({ stage: 'follow-pin-expired' });
   await capturedSocket!.sendPinned!(
     [leadSource],
     new AbortController().signal,
@@ -2910,8 +2923,22 @@ it('binds follow pins to their streams and isolates source denial, failed claims
     pin: { streamId: 'unrelated' },
   });
   expect(received.join()).not.toContain('expired-claim');
+  expect(offers).toHaveLength(5);
+  expect(released).toEqual(offers.slice(1, 4));
   expect(ws.readyState).toBe(WebSocket.OPEN);
-  ws.close();
+  const unknown = Error('Unexpected Guest claim failure');
+  const closed = once(ws, 'close');
+  await expect(
+    capturedSocket!.sendPinned!(
+      [leadSource],
+      new AbortController().signal,
+      async () => {
+        throw unknown;
+      },
+      'unknown-claim',
+    ),
+  ).rejects.toBe(unknown);
+  expect((await closed)[0]).toBe(1011);
 });
 
 it('reports hasDEntryAccountPublicationCapture false when capture.owner is unset and true only after owner capture', async () => {

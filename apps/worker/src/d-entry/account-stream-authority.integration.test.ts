@@ -3,8 +3,12 @@ import {
   authenticateSession,
   closeDEntryAuthorityFeeds,
   createEmployeeInstance,
+  createDEntryCutoverGateStore,
   createSession,
   dEntryReleasePolicyKey,
+  DEntryAccountHostLeaseBusy,
+  publishDEntryAccountOutput,
+  publishDEntryAccountSocketOutput,
   revokeSession,
   requireEmployeePanelsAccess,
 } from '@allrice/database';
@@ -249,4 +253,112 @@ suite('account stream authority on committed PostgreSQL changes', () => {
       }
     },
   );
+
+  it('bounds a busy Host downlink and never retries a frame after enqueue', async () => {
+    const { db } = fixture;
+    const f = await createRunAuthorityFixture(db, { configure: false });
+    const login = await createSession(f.user);
+    const cutover = createDEntryCutoverGateStore(db);
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    await cutover.freeze(plan);
+    await cutover.openOnce(plan, 'b'.repeat(64), async () => 'b'.repeat(64));
+    await db`insert into allrice_settings(scope_type,key,value)
+      values ('system',${dEntryReleasePolicyKey},${db.json({
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [{ organizationId: f.org, personId: f.user }],
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    const owner = {
+      accountId: randomUUID(),
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      generation: randomUUID(),
+      leaseEpoch: 1,
+      jobId: randomUUID(),
+    };
+    await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,
+       lease_epoch,lease_owner,lease_expires_at,egress_receipt,verified_web_slot_capacity)
+      values (${f.user},${owner.vmId},${f.org},'running','warm',true,${owner.instanceId},
+       1,${randomUUID()},clock_timestamp()+interval '1 minute','{}',20)`;
+    await db`insert into allrice_d_entry_account_hosts
+      (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+      values (${f.user},${f.org},${owner.vmId},${owner.instanceId},1,${owner.generation},
+       'running',${owner.jobId},clock_timestamp())`;
+    const proof = {
+      organizationId: f.org,
+      personId: f.user,
+      workspaceId: f.workspace,
+      loginSessionId: login.id,
+      owner,
+      sources: [],
+    };
+    const publish = vi.fn<typeof publishDEntryAccountOutput>(
+      (input, token, signal, enqueue, _sql, budget, streamTerminal) =>
+        publishDEntryAccountOutput(
+          input,
+          token,
+          signal,
+          enqueue,
+          db,
+          budget,
+          streamTerminal,
+        ),
+    );
+    const signal = new AbortController().signal;
+    const enqueue = vi.fn();
+    await expect(
+      publishDEntryAccountSocketOutput(
+        publish,
+        proof,
+        login.token,
+        signal,
+        enqueue,
+      ),
+    ).rejects.toBeInstanceOf(DEntryAccountHostLeaseBusy);
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(publish.mock.calls[0]?.[2]).toBe(publish.mock.calls[1]?.[2]);
+    await publishDEntryAccountSocketOutput(
+      publish,
+      proof,
+      login.token,
+      signal,
+      enqueue,
+      true,
+    );
+    expect(enqueue).toHaveBeenCalledOnce();
+    await db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+      where person_id=${f.user}`;
+    const busy = new DEntryAccountHostLeaseBusy();
+    publish.mockImplementationOnce(
+      async (input, token, active, write, _sql, budget) => {
+        await publishDEntryAccountOutput(
+          input,
+          token,
+          active,
+          write,
+          db,
+          budget,
+        );
+        throw busy;
+      },
+    );
+    await expect(
+      publishDEntryAccountSocketOutput(
+        publish,
+        proof,
+        login.token,
+        signal,
+        enqueue,
+      ),
+    ).rejects.toBe(busy);
+    expect(publish).toHaveBeenCalledTimes(4);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+  });
 });

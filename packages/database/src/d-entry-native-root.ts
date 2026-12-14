@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import {
-  createLinkedAbortSignal,
   type PersonVmBinding,
   type PersonVmWebRoster,
 } from '@allrice/person-vm';
@@ -20,6 +19,7 @@ import {
 } from '@allrice/contracts';
 import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import type { subscribeDEntryScopedChanges } from './d-entry-authority.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
 import {
   requireDEntryNativeIdentity,
@@ -27,15 +27,14 @@ import {
 } from './d-entry.ts';
 import { readDEntryOrganizationRelease } from './d-entry-release-policy.ts';
 import {
+  EmployeeInstanceError,
   getEmployeeInstance,
+  readCurrentEmployeeBindingTargets,
   resolveEmployeeSessionInstance,
 } from './employees/employee-instances.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
-import {
-  joinCallerSave,
-  withDedicatedCallerTransaction,
-} from './business-runtime/caller-transaction.ts';
+import { withDedicatedCallerTransaction } from './business-runtime/caller-transaction.ts';
 import {
   EmployeeAccessBusyError,
   employeeAccessTransaction,
@@ -44,7 +43,10 @@ import {
   createAssignedChatSession,
   type SessionAuthorityRead,
 } from './workspace/service.ts';
-import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  assertDEntryAccountHostReader,
+  assertDEntryAccountHostWriter,
+} from './d-entry-account-host.ts';
 
 const hostSchema = z
   .object({
@@ -414,8 +416,26 @@ export async function requireDEntryAccountSessionChangeRoot(
   });
 }
 
-/** The account generation, current employee authority and session row stay
- * locked through the native metadata acknowledgement and its projection. */
+export class DEntryAccountMetadataConflict extends Error {
+  constructor() {
+    super('D_ENTRY_ACCOUNT_METADATA_CONFLICT');
+  }
+}
+
+const accountMetadataWrites = new Map<string, Promise<void>>();
+
+export type DEntryAccountMetadataAdmission = (() => Promise<void>) & {
+  readonly loginExpiresAt?: number;
+};
+export type DEntryAccountMetadataResult = (
+  { title: string } | { archived: boolean }
+) & {
+  acknowledge?: () => Promise<void>;
+  prior?: true;
+};
+
+/** Serialize this root's native writes and projection reads on its Worker.
+ * PostgreSQL fences the authority snapshots and the final projection only. */
 export async function writeDEntryAccountSessionMetadata(
   context: RequestContext,
   selection: z.infer<typeof DEntrySelectionInputSchema> & { threadId: string },
@@ -425,56 +445,90 @@ export async function writeDEntryAccountSessionMetadata(
   invoke: (
     nativeSessionId: string,
     signal: AbortSignal,
-    beforeNativeWrite: () => Promise<void>,
+    beforeNativeWrite: DEntryAccountMetadataAdmission,
   ) => Promise<
-    | { title: string }
-    | { archived: boolean }
+    | DEntryAccountMetadataResult
     | { activity: z.infer<typeof DEntrySessionActivitySchema>[] }
   >,
+  jobId?: string,
 ) {
-  const identity = await requireDEntryNativeIdentity(context, {
+  const target = DEntrySelectionInputSchema.parse({
     workspaceId: selection.workspaceId,
     employeeInstanceId: selection.employeeInstanceId,
+    threadId: selection.threadId,
   });
-  const scope = { ...context, workspaceId: identity.workspaceId };
-  // Own and join the Guest call even if the SQL connection closes before it
-  // returns. A lost commit or projection must fail this request without replay.
-  const transactionEnded = new AbortController();
-  using link = createLinkedAbortSignal([signal, transactionEnded.signal]);
-  const active = link.signal;
-  async function mutate(tx: TransactionSql) {
-    active.throwIfAborted();
+  const threadId = UuidSchema.parse(target.threadId);
+  if (
+    context.workspaceId !== null &&
+    context.workspaceId !== target.workspaceId
+  )
+    return deny();
+  const scope = { ...context, workspaceId: target.workspaceId };
+  async function authorize(tx: TransactionSql, writing: boolean) {
+    signal.throwIfAborted();
     await tx`set local lock_timeout = '500ms'`;
     await tx`set local statement_timeout = '1500ms'`;
-    await assertDEntryAccountHostWriter(tx, host, true);
-    const employee = await getEmployeeInstance(
-      scope,
-      selection.employeeInstanceId,
-      tx,
-    );
-    const locked = await resolveEmployeeSessionInstance(
-      scope,
-      employee.assignmentId,
-      employee.id,
-      tx,
-    );
-    if (
-      locked.revision !== identity.employeeRevision ||
-      locked.source.employeeVersionId !== identity.employeeVersionId
-    )
+    await tx`set local transaction_timeout = '1500ms'`;
+    if (jobId) await assertDEntryAccountHostReader(tx, host, jobId, signal);
+    else await assertDEntryAccountHostWriter(tx, host, true);
+    const principal = await readContentPrincipal(scope, tx, true);
+    if (!principal?.writable || principal.userId !== host.personId)
       return deny();
+    const [employee] = await readCurrentEmployeeBindingTargets(
+      scope,
+      [
+        {
+          instanceId: target.employeeInstanceId,
+          workspaceId: target.workspaceId,
+        },
+      ],
+      tx,
+      true,
+    ).catch(async (error: unknown) => {
+      if (
+        'archived' in change &&
+        error instanceof DataAccessError &&
+        error.code === 'not_found'
+      ) {
+        const [archived] = await tx`select id from allrice_employee_instances
+          where id=${target.employeeInstanceId} and organization_id=${scope.organizationId}
+          and workspace_id=${target.workspaceId} and owner_id=${principal.userId}
+          and archived_at is not null`;
+        if (archived) throw new EmployeeInstanceError('instance_archived');
+      }
+      throw error;
+    });
+    if (!employee) return deny();
+    const identity: DEntryIdentity = {
+      organizationId: scope.organizationId,
+      personId: principal.userId,
+      workspaceId: target.workspaceId,
+      employeeInstanceId: employee.id,
+      employeeRevision: employee.revision,
+      employeeVersionId: employee.source.employeeVersionId,
+      threadId,
+    };
     const { released } = await readDEntryOrganizationRelease(
       identity,
       tx,
       true,
     );
     if (!released) return deny();
-    const [session] = await tx<{ archived_at: Date | null; title: string }[]>`
-    select archived_at, title from allrice_chat_sessions
+    const [session] = await tx<
+      {
+        archived_at: Date | null;
+        title: string;
+        login_expires_at: Date | null;
+      }[]
+    >`
+    select archived_at, title, (
+      select expires_at from allrice_sessions where id=${scope.sessionId ?? null}
+        and user_id=${identity.personId}
+    ) login_expires_at from allrice_chat_sessions
     where id=${selection.threadId} and organization_id=${identity.organizationId}
       and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
       and employee_instance_id=${identity.employeeInstanceId} and execution_generation='4.0' and visibility='private'
-    for no key update`;
+    ${writing ? tx`for no key update` : tx`for share`}`;
     if (!session || ('title' in change && session.archived_at !== null))
       return deny();
     const root = await readAccountSessionChangePin(
@@ -482,42 +536,107 @@ export async function writeDEntryAccountSessionMetadata(
       { ...identity, threadId: selection.threadId },
       host,
     );
-    active.throwIfAborted();
-    const result = await invoke(root.rootNativeSessionId, active, async () => {
+    signal.throwIfAborted();
+    return { root, session };
+  }
+  async function run() {
+    const sql = getDatabase();
+    const original = await sql.begin((tx) => authorize(tx, false));
+    const assertSame = (current: typeof original) => {
+      if (
+        !sameDEntryIdentity(current.root.identity, original.root.identity) ||
+        current.root.rootOriginDigest !== original.root.rootOriginDigest ||
+        current.session.title !== original.session.title ||
+        current.session.archived_at?.getTime() !==
+          original.session.archived_at?.getTime()
+      )
+        throw new DEntryAccountMetadataConflict();
+    };
+    signal.throwIfAborted();
+    const changed = new AbortController();
+    const active = AbortSignal.any([signal, changed.signal]);
+    const loginExpiresAt = original.session.login_expires_at?.getTime();
+    const expiry =
+      loginExpiresAt === undefined
+        ? undefined
+        : setTimeout(
+            () => changed.abort(new DataAccessError('authentication_required')),
+            Math.max(0, Math.min(loginExpiresAt - Date.now(), 2_147_483_647)),
+          ).unref();
+    let feed:
+      Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
+    async function beforeNativeWrite() {
+      if (jobId && context.sessionId && !feed) {
+        const authority = await import('./d-entry-authority.ts');
+        feed = await authority.subscribeDEntryScopedChanges(
+          original.root.identity,
+          context.sessionId,
+          active,
+          () => changed.abort(new DataAccessError('authorization_denied')),
+          (error) => changed.abort(error),
+          target.threadId,
+        );
+      }
+      assertSame(await sql.begin((tx) => authorize(tx, false)));
+      await feed?.throughCommit(active);
+      if (loginExpiresAt !== undefined && Date.now() >= loginExpiresAt)
+        throw new DataAccessError('authentication_required');
       active.throwIfAborted();
-      // Recheck the connection that owns the locks after any native read.
-      await tx`select 1`;
-      active.throwIfAborted();
+    }
+    const result = await invoke(
+      original.root.rootNativeSessionId,
+      active,
+      Object.assign(beforeNativeWrite, { loginExpiresAt }),
+    ).finally(async () => {
+      clearTimeout(expiry);
+      await feed?.close();
     });
     active.throwIfAborted();
+    signal.throwIfAborted();
     if ('activity' in result) return result;
-    const update =
-      'title' in change && 'title' in result
-        ? tx`title=${ChatSessionSchema.shape.title.parse(result.title)}`
-        : 'archived' in change && 'archived' in result
-          ? tx`archived_at=case when ${result.archived} then coalesce(archived_at, clock_timestamp()) else null end,
+    await sql.begin(async (tx) => {
+      const current = await authorize(tx, true);
+      assertSame(current);
+      const { identity } = current.root;
+      const update =
+        (result.prior || 'title' in change) && 'title' in result
+          ? tx`title=${ChatSessionSchema.shape.title.parse(result.title)}`
+          : (result.prior || 'archived' in change) && 'archived' in result
+            ? tx`archived_at=case when ${result.archived} then coalesce(archived_at, clock_timestamp()) else null end,
            pinned_at=case when ${result.archived} then null else pinned_at end`
-          : deny();
-    await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
-    if ('title' in result && result.title !== session.title) {
-      // The directory re-reads on commit. Authority observers only receive
-      // the original identity/archive trigger, because a title grants no access.
-      await tx`select pg_notify(${dEntrySessionTitleChannel}, jsonb_build_object(
+            : deny();
+      await tx`update allrice_chat_sessions set ${update} where id=${selection.threadId}`;
+      if ('title' in result && result.title !== current.session.title) {
+        // The directory re-reads on commit. Authority observers only receive
+        // the original identity/archive trigger, because a title grants no access.
+        await tx`select pg_notify(${dEntrySessionTitleChannel}, jsonb_build_object(
         'schema', current_schema(), 'table', 'allrice_chat_sessions',
         'id', ${selection.threadId}::uuid, 'organizationId', ${identity.organizationId}::uuid,
         'workspaceId', ${identity.workspaceId}::uuid, 'personId', ${identity.personId}::uuid
       )::text)`;
-    }
+      }
+      signal.throwIfAborted();
+      return null;
+    });
+    // The native root stays fenced against a different operation until the
+    // Guest observes acknowledgement of this committed business projection.
+    await result.acknowledge?.().catch(() => {});
+    if (result.prior) throw new DEntryAccountMetadataConflict();
     return null;
   }
-  let joined: ReturnType<typeof mutate> | undefined;
-  const transaction = getDatabase()
-    .begin((tx) => (joined = mutate(tx)))
-    .catch((error: unknown) => {
-      transactionEnded.abort(error);
-      throw error;
-    });
-  return await joinCallerSave(transaction, () => joined);
+  const key = host.vmId + ':' + selection.threadId;
+  const previous = accountMetadataWrites.get(key);
+  const operation = previous ? previous.then(run) : run();
+  const settled = operation.then(
+    () => {},
+    () => {},
+  );
+  accountMetadataWrites.set(key, settled);
+  void settled.then(() => {
+    if (accountMetadataWrites.get(key) === settled)
+      accountMetadataWrites.delete(key);
+  });
+  return operation;
 }
 
 async function lockRunningVm(

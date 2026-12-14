@@ -34,7 +34,7 @@ vi.mock('@allrice/database', async (original) => ({
   authorizeSessionHistoryOwner: vi.fn(),
   createDEntryFirstEmployee: vi.fn(),
   findExistingDEntryAccountThread: vi.fn(),
-  openDEntryAccountThread: vi.fn(),
+  prepareDEntryAccountThread: vi.fn(),
   isDEntryFirstEmployee: vi.fn(),
   publishDEntryBrandMediaBootstrap: vi.fn(),
   requireDEntryNativeIdentity: vi.fn(),
@@ -95,10 +95,10 @@ async function fixture(
     authenticatedAt: new Date().toISOString(),
     memberships: [],
   };
-  vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(root);
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce(
+  vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+    chosen: root,
     identity,
-  );
+  });
   const directory = {
     roots: [root],
     workspace: {
@@ -228,13 +228,21 @@ it('sends the native archive shortcut through the same owned session writer', as
   const history = {
     readArchived: vi.fn(async () => archived),
     archive: vi.fn(
-      async (_id: string, next: boolean, stopActivity: boolean) => {
+      async (
+        _id: string,
+        next: boolean,
+        stopActivity: boolean,
+        _signal: AbortSignal,
+        assertAuthority: () => Promise<void>,
+      ) => {
+        await assertAuthority();
         if (!stopActivity)
           throw Object.assign(Error('Turn running'), {
             code: 'workspace/session-active',
             details: { activity },
           });
         archived = next;
+        return { archived };
       },
     ),
   };
@@ -319,6 +327,7 @@ it('sends the native archive shortcut through the same owned session writer', as
       true,
       true,
       expect.any(AbortSignal),
+      beforeNativeWrite,
     );
     expect(write).toHaveBeenCalledTimes(2);
     expect(beforeNativeWrite).toHaveBeenCalledTimes(2);
@@ -789,11 +798,9 @@ it('does not give a delayed selection snapshot a newer revision than a later dir
     await fixture();
   const started = deferred<void>();
   const release = deferred<void>();
-  vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(root);
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce({
-    ...root,
-    employeeRevision: 1,
-    employeeVersionId: randomUUID(),
+  vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+    chosen: root,
+    identity: { ...root, employeeRevision: 1, employeeVersionId: randomUUID() },
   });
   vi.mocked(database.readDEntryAccountDirectory)
     .mockImplementationOnce(async () => {
@@ -836,10 +843,9 @@ it('updates the carrier for a committed selection and a current status directory
     );
   const publish = vi.fn<NonNullable<Parameters<typeof f.document.select>[3]>>();
   function prepare() {
-    vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(selected);
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce({
-      ...f.identity,
-      threadId: selected.threadId,
+    vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+      chosen: selected,
+      identity: { ...f.identity, threadId: selected.threadId },
     });
     f.openWorkbenchRoot.mockResolvedValueOnce(selected);
     vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce(
@@ -938,12 +944,10 @@ async function brandMediaFixture() {
       ...selection,
       employeeVersionId: randomUUID(),
     };
-    vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(
-      selection,
-    );
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce(
+    vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+      chosen: selection,
       identity,
-    );
+    });
     f.openWorkbenchRoot.mockResolvedValueOnce(root);
     identities.set(threadId, identity);
     return { root, identity, selection };
@@ -964,11 +968,12 @@ async function brandMediaFixture() {
 it('bootstraps an already focused BrandMedia employee once without opening a root or selecting again', async () => {
   const f = await brandMediaFixture();
   try {
-    const opens = vi.mocked(database.openDEntryAccountThread).mock.calls.length;
+    const opens = vi.mocked(database.prepareDEntryAccountThread).mock.calls
+      .length;
     const directories = vi.mocked(database.readDEntryAccountDirectory).mock
       .calls.length;
     await f.bootstrap();
-    expect(database.openDEntryAccountThread).toHaveBeenCalledTimes(opens);
+    expect(database.prepareDEntryAccountThread).toHaveBeenCalledTimes(opens);
     expect(database.readDEntryAccountDirectory).toHaveBeenCalledTimes(
       directories,
     );
@@ -1039,7 +1044,7 @@ it('resolves an existing thread before preparing a different BrandMedia employee
       selection,
       expect.any(AbortSignal),
     );
-    expect(database.openDEntryAccountThread).toHaveBeenLastCalledWith(
+    expect(database.prepareDEntryAccountThread).toHaveBeenLastCalledWith(
       f.context,
       next.selection,
       undefined,
@@ -1058,6 +1063,10 @@ it('checks the physical navigation guard before committing a prepared ordinary s
   const f = await brandMediaFixture();
   try {
     const next = f.anotherEmployee();
+    vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce({
+      ...f.directory,
+      roots: [f.root, next.root],
+    });
     const displaced = new database.DataAccessError('authorization_denied');
     await expect(
       f.document.select(
@@ -1082,6 +1091,10 @@ it('does not commit a prepared select that lost navigation while authorizing its
   const started = deferred<void>();
   const resume = deferred<void>();
   const next = f.anotherEmployee();
+  vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce({
+    ...f.directory,
+    roots: [f.root, next.root],
+  });
   const selecting = f.document.select(
     f.context,
     { accountId: f.accountId, selection: next.selection },
@@ -1093,7 +1106,7 @@ it('does not commit a prepared select that lost navigation while authorizing its
     },
   );
   try {
-    await started.promise;
+    await Promise.race([started.promise, selecting]);
     expect(f.setSelection).not.toHaveBeenCalled();
     const revokedTarget = f.anotherEmployee();
     const withdrawn = new database.EmployeeModuleError('module_unavailable');
@@ -1896,10 +1909,10 @@ it('clears armed detach and expired timers cleanly on owner shutdown', async () 
   });
   try {
     // Bootstrap a second document on the same owner.
-    vi.mocked(database.openDEntryAccountThread).mockResolvedValueOnce(f.root);
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValueOnce(
-      f.identity,
-    );
+    vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+      chosen: f.root,
+      identity: f.identity,
+    });
     vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce(
       f.directory,
     );

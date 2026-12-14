@@ -1,5 +1,6 @@
 /* global Response */
 import { Buffer } from 'node:buffer';
+import console from 'node:console';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { URLSearchParams } from 'node:url';
@@ -237,6 +238,28 @@ it('uses the Guest-measured work once and retires only the expired or denied fol
         streamId: 'unrelated',
       }),
     );
+    const terminal = { type: 'end', streamId: 'unrelated' };
+    f.publishAccount.mockImplementationOnce(
+      async (subject, _token, active, write, _sql, _budget, streamTerminal) => {
+        if (!streamTerminal) throw new DEntryAccountHostLeaseBusy();
+        expect(subject.sources).toEqual([]);
+        active.throwIfAborted();
+        write();
+      },
+    );
+    peer.send(
+      JSON.stringify({
+        type: 'follow-publication-terminal',
+        peer: publicationPeer,
+        proof: { ...proof, sources: [] },
+        frame: JSON.stringify(terminal),
+      }),
+    );
+    await vi.waitFor(() => expect(messages[4]).toEqual(terminal));
+    expect(cancels).not.toContainEqual({
+      type: 'cancel',
+      streamId: 'unrelated',
+    });
     expect(browser.readyState).toBe(WebSocket.OPEN);
     const closed = once(browser, 'close');
     f.publishAccount.mockRejectedValueOnce(
@@ -244,7 +267,7 @@ it('uses the Guest-measured work once and retires only the expired or denied fol
     );
     await pinned('account-revoked', 0);
     expect((await closed)[0]).toBe(4403);
-    expect(messages).toHaveLength(4);
+    expect(messages).toHaveLength(5);
   } finally {
     clock.mockRestore();
   }
@@ -452,6 +475,14 @@ it.for([
     publicationFailure: Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN'),
   },
   {
+    closeCode: 1011,
+    backpressured: false,
+    publicationFailure: Object.assign(Error('fixture after enqueue'), {
+      code: '40001',
+    }),
+    browserReconnect: true,
+  },
+  {
     closeCode: 4401,
     backpressured: false,
     publicationFailure: new DataAccessError('authentication_required'),
@@ -466,6 +497,7 @@ it.for([
     workerError,
     publicationFailure,
     leaseBusy,
+    browserReconnect,
   }) => {
     let upstream;
     const f = await fixture((url, options) => {
@@ -558,13 +590,51 @@ it.for([
     browser.send('native prompt frame');
     expect((await incoming)[0].toString()).toBe('native prompt frame');
     if (publicationFailure) {
-      f.publishAccount.mockRejectedValueOnce(publicationFailure);
+      const logs = vi.spyOn(console, 'info').mockImplementation(() => {});
+      cleanups.push(() => logs.mockRestore());
+      if (browserReconnect) {
+        const close = WebSocket.prototype.close;
+        const requestClose = vi
+          .spyOn(WebSocket.prototype, 'close')
+          .mockImplementation(function (code, reason) {
+            if (
+              code === closeCode &&
+              this !== browser &&
+              this !== peer &&
+              this !== upstream
+            )
+              return browser.close(4000, 'reconnect requested');
+            return close.call(this, code, reason);
+          });
+        cleanups.push(() => requestClose.mockRestore());
+        f.publishAccount.mockImplementationOnce(
+          async (_proof, _token, _active, write) => {
+            write();
+            throw publicationFailure;
+          },
+        );
+      } else f.publishAccount.mockRejectedValueOnce(publicationFailure);
       const received = vi.fn();
       browser.on('message', received);
       const closed = once(browser, 'close');
       peer.send(wrap(request, 'private frame'));
-      expect((await closed)[0]).toBe(closeCode);
-      expect(received).not.toHaveBeenCalled();
+      expect((await closed)[0]).toBe(browserReconnect ? 4000 : closeCode);
+      expect(received).toHaveBeenCalledTimes(browserReconnect ? 1 : 0);
+      await vi.waitFor(() =>
+        expect(logs).toHaveBeenCalledWith(
+          '[d-entry] account mux closed',
+          expect.objectContaining({
+            browserCloseCode: browserReconnect ? 4000 : closeCode,
+            requestedCloseCode: closeCode,
+            firstDownlinkFailure: expect.objectContaining({
+              phase: 'publication',
+              singleStream: false,
+              enqueued: Boolean(browserReconnect),
+              ...(browserReconnect && { sqlState: '40001' }),
+            }),
+          }),
+        ),
+      );
       expect(f.publishAccount).toHaveBeenCalledTimes(2);
       return;
     }

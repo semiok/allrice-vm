@@ -62,7 +62,7 @@ vi.mock('@allrice/database', async (original) => ({
   })),
   hasUnfinishedDEntryA2Writes: vi.fn(async () => false),
   hasUnfinishedDEntryHostToolOperations: vi.fn(async () => false),
-  openDEntryAccountThread: vi.fn(),
+  prepareDEntryAccountThread: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
   requireDEntryNativeIdentity: vi.fn(),
   subscribeDEntryEmployeeArchive: vi.fn(async () => async () => {}),
@@ -181,7 +181,10 @@ async function createReconnectHarness(idleMs: number) {
     employeeInstanceId: root.employeeInstanceId,
     threadId: root.threadId,
   };
-  vi.mocked(database.openDEntryAccountThread).mockResolvedValue(selection);
+  vi.mocked(database.prepareDEntryAccountThread).mockResolvedValue({
+    chosen: selection,
+    identity,
+  });
   vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(identity);
   vi.mocked(database.readDEntryAccountDirectory).mockResolvedValue(directory);
   runtimeFixture.resolve.mockResolvedValue(host);
@@ -365,7 +368,10 @@ async function createReconnectHarness(idleMs: number) {
       token,
     );
 
-  const writeAppearance = (accountId: string) =>
+  const writePresentation = (
+    accountId: string,
+    endpoint: 'settings/mutate' | 'session/rename',
+  ) =>
     postJson(
       port,
       '/internal/d-entry/account/rpc',
@@ -373,16 +379,24 @@ async function createReconnectHarness(idleMs: number) {
         organizationId: root.organizationId,
         workspaceId: root.workspaceId,
         accountId,
-        endpoint: 'settings/mutate',
+        endpoint,
         envelope: JSON.stringify({
           type: 'client-request',
-          method: 'settings/mutate',
+          method: endpoint,
           rpcId: randomUUID(),
           payload: {
-            args: {
-              ns: 'ui-theme',
-              ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
-            },
+            args:
+              endpoint === 'session/rename'
+                ? {
+                    request: {
+                      sessionId: root.nativeSessionId,
+                      title: 'Renamed',
+                    },
+                  }
+                : {
+                    ns: 'ui-theme',
+                    ops: [{ op: 'set', path: ['preference'], value: 'dark' }],
+                  },
           },
         }),
       },
@@ -432,7 +446,7 @@ async function createReconnectHarness(idleMs: number) {
     bootstrap,
     prepare: () => openAccount('prepare'),
     status,
-    writeAppearance,
+    writePresentation,
     retire,
     connectMux,
     joinMux: () => mux,
@@ -570,50 +584,60 @@ describe('production account workbench reconnect grace alignment', () => {
     }
   });
 
-  it('keeps an admitted appearance write from overlapping physical stop dispatch', async () => {
-    const h = await createReconnectHarness(1_200_000);
-    const admitted = deferred<void>();
-    const dispatch = deferred<void>();
-    const guestWrite = vi.fn();
-    let writing: ReturnType<typeof h.writeAppearance> | undefined;
-    try {
-      const accountId = await h.bootstrap();
-      const socket = await h.connectMux(accountId);
-      h.carrierRpc.mockImplementationOnce(async () => {
-        admitted.resolve();
-        await dispatch.promise;
-        guestWrite();
-        return Response.json({ ok: true });
-      });
-      writing = h.writeAppearance(accountId);
-      await admitted.promise;
-      h.setUpgradeInProgress(true);
-      const stop = vi.fn(async () => {});
-      await expect(
-        h.mounted.withUpgradeBrowserFence(h.host, stop),
-      ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
-      expect(stop).not.toHaveBeenCalled();
-      expect(guestWrite).not.toHaveBeenCalled();
-      expect(socket.readyState).toBe(WebSocket.OPEN);
-      expect((await h.writeAppearance(accountId)).status).toBe(503);
+  it.each(['settings/mutate', 'session/rename'] as const)(
+    'joins an admitted %s write before physical stop dispatch',
+    async (endpoint) => {
+      const h = await createReconnectHarness(1_200_000);
+      const admitted = deferred<void>();
+      const dispatch = deferred<void>();
+      const guestWrite = vi.fn();
+      let writing: ReturnType<typeof h.writePresentation> | undefined;
+      try {
+        const accountId = await h.bootstrap();
+        const socket = await h.connectMux(accountId);
+        h.carrierRpc.mockImplementationOnce(async () => {
+          admitted.resolve();
+          await dispatch.promise;
+          guestWrite();
+          return Response.json({ ok: true });
+        });
+        writing = h.writePresentation(accountId, endpoint);
+        await admitted.promise;
+        h.setUpgradeInProgress(true);
+        const stop = vi.fn(async () => {});
+        await expect(
+          h.mounted.withUpgradeBrowserFence(h.host, stop),
+        ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+        expect(stop).not.toHaveBeenCalled();
+        expect(guestWrite).not.toHaveBeenCalled();
+        expect(socket.readyState).toBe(WebSocket.OPEN);
+        expect((await h.writePresentation(accountId, endpoint)).status).toBe(
+          503,
+        );
 
-      dispatch.resolve();
-      expect((await writing).status).toBe(200);
-      expect(guestWrite).toHaveBeenCalledOnce();
-      h.setUpgradeInProgress(false);
-      const closed = once(socket, 'close');
-      await h.mounted.withUpgradeBrowserFence(h.host, async (closeBrowsers) => {
-        closeBrowsers();
-        expect((await closed)[0]).toBe(1012);
-        expect((await h.writeAppearance(accountId)).status).toBe(503);
-      });
-      expect(h.carrierRpc).toHaveBeenCalledOnce();
-    } finally {
-      dispatch.resolve();
-      await writing?.catch(() => {});
-      await h.close();
-    }
-  });
+        dispatch.resolve();
+        expect((await writing).status).toBe(200);
+        expect(guestWrite).toHaveBeenCalledOnce();
+        h.setUpgradeInProgress(false);
+        const closed = once(socket, 'close');
+        await h.mounted.withUpgradeBrowserFence(
+          h.host,
+          async (closeBrowsers) => {
+            closeBrowsers();
+            expect((await closed)[0]).toBe(1012);
+            expect(
+              (await h.writePresentation(accountId, endpoint)).status,
+            ).toBe(503);
+          },
+        );
+        expect(h.carrierRpc).toHaveBeenCalledOnce();
+      } finally {
+        dispatch.resolve();
+        await writing?.catch(() => {});
+        await h.close();
+      }
+    },
+  );
 
   it('retries both the first mux directory and its refresh after temporary VM lease conflicts', async () => {
     const h = await createReconnectHarness(1_200_000);

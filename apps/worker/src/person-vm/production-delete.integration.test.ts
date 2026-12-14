@@ -41,6 +41,7 @@ import {
   ensureBootstrapPortalPrincipal,
   findExistingDEntryAccountThread,
   hasUnfinishedDEntryA2Writes,
+  openDEntryAccountThread,
   preparePersonNativeWebRoster,
   publishDEntryAccountOutput,
   readDEntryAccountDirectory,
@@ -2449,26 +2450,27 @@ suite(
             },
           })
         : null;
-      const thread = employee
-        ? await createChatSession(
-            owner,
-            {
-              workspaceId: owner.workspaceId,
-              employeeInstanceId: employee.id,
-              title: 'Account recreate thread',
-            },
-            { executionGeneration: '4.0' },
-          )
-        : null;
       const login = await createSession(personId);
-      const selection =
-        employee && thread
-          ? {
-              workspaceId: owner.workspaceId,
-              employeeInstanceId: employee.id,
-              threadId: thread.id,
-            }
-          : null;
+      async function createThread(
+        auth = {
+          token: login.token,
+          organizationId: owner.organizationId,
+        },
+      ) {
+        if (!employee) throw Error('Expected Workbench employee');
+        const context = await authenticateSession(auth.token, {
+          organizationId: auth.organizationId,
+          workspaceId: owner.workspaceId,
+        });
+        if (!context) throw Error('Expected Workbench login');
+        return openDEntryAccountThread(
+          context,
+          { workspaceId: owner.workspaceId, employeeInstanceId: employee.id },
+          randomUUID(),
+          stopped.signal,
+        );
+      }
+      const selection = employee ? await createThread() : null;
       const identity = selection
         ? await requireDEntryNativeIdentity(owner, selection)
         : null;
@@ -2981,8 +2983,12 @@ suite(
         };
       }
 
-      async function prepareOnce(retry = false, overrideToken?: string) {
-        if (!selection) throw Error('Expected employee selection');
+      async function prepareOnce(
+        retry = false,
+        overrideToken?: string,
+        targetSelection = selection,
+      ) {
+        if (!targetSelection) throw Error('Expected employee selection');
         const response = await fetch(
           `${accountOrigin}/internal/d-entry/account/prepare`,
           {
@@ -2993,7 +2999,7 @@ suite(
             },
             body: JSON.stringify({
               organizationId: owner.organizationId,
-              selection,
+              selection: targetSelection,
               ...(retry && { retry: true }),
             }),
           },
@@ -3007,11 +3013,16 @@ suite(
         expected: 'ready' | 'failed',
         retry = false,
         overrideToken?: string,
+        targetSelection = selection,
       ) {
         let first = true;
         const deadline = Date.now() + 10_000;
         for (;;) {
-          const result = await prepareOnce(first && retry, overrideToken);
+          const result = await prepareOnce(
+            first && retry,
+            overrideToken,
+            targetSelection,
+          );
           first = false;
           expect(result.status).toBe(200);
           if (result.json.state === expected) return result.json;
@@ -3289,6 +3300,7 @@ suite(
         },
         prepareOnce,
         waitForPrepare,
+        createThread,
         bootstrap,
         openMux,
         select,
@@ -3300,7 +3312,7 @@ suite(
       };
     }
 
-    it('reopens an already-bootstrapped thread after both retain-disk (reusing root) and purge-disk (new VM root, preserving prior origins)', async () => {
+    it('reopens the original root after retain-disk and requires an explicit new thread after purge-disk', async () => {
       const f = await accountWorkbenchDeletionTarget();
       try {
         await f.waitForPrepare('ready');
@@ -3354,8 +3366,7 @@ suite(
           )?.nativeSessionId,
         ).toBe(originalRootId);
 
-        // 2. purge-disk -> reopen: fresh vmId, binds a new native root for the same thread,
-        //    and preserves V1's immutable root claim and employee session rows untouched.
+        // 2. purge-disk preserves the original origin and requires a new thread.
         nativeStates.set(initial!.vmId, 'stopped');
         await f.purge(initial!.vmId);
         const purged = await f.accountVmStore.read(f.personId);
@@ -3371,7 +3382,13 @@ suite(
           phase: 'stopped',
         });
 
-        await f.waitForPrepare('ready');
+        expect(await f.prepareOnce()).toMatchObject({
+          status: 404,
+          json: { error: { code: 'RESOURCE_NOT_FOUND' } },
+        });
+        const replacement = await f.createThread();
+        expect(replacement.threadId).not.toBe(f.selection!.threadId);
+        await f.waitForPrepare('ready', false, undefined, replacement);
         const recreated = await f.accountVmStore.read(f.personId);
         expect(recreated).toMatchObject({
           phase: 'running',
@@ -3382,27 +3399,48 @@ suite(
         });
         expect(recreated!.vmId).not.toBe(initial!.vmId);
         const purgedDoc = await f.bootstrap();
-        expect(purgedDoc.status, JSON.stringify(purgedDoc.json)).toBe(200);
-        expect(purgedDoc.json.vmId).toBe(recreated!.vmId);
-        expect(purgedDoc.json.initial?.threadId).toBe(f.selection!.threadId);
-        const replacementRootId = purgedDoc.json.directory?.roots.find(
-          (r) => r.threadId === f.selection!.threadId,
+        expect(purgedDoc.status).toBe(404);
+        expect(purgedDoc.json).toMatchObject({
+          error: { code: 'RESOURCE_NOT_FOUND' },
+        });
+        expect(purgedDoc.json.directory).toBeUndefined();
+        const freshDoc = await f.bootstrap(replacement);
+        expect(freshDoc.status, JSON.stringify(freshDoc.json)).toBe(200);
+        expect(freshDoc.json.vmId).toBe(recreated!.vmId);
+        expect(freshDoc.json.initial?.threadId).toBe(replacement.threadId);
+        const replacementRootId = freshDoc.json.directory?.roots.find(
+          (r) => r.threadId === replacement.threadId,
         )?.nativeSessionId;
         expect(replacementRootId).toBeTruthy();
         expect(replacementRootId).not.toBe(originalRootId);
 
-        // Both V1's immutable origin and V2's new root exist cleanly in PG.
+        // V1's original thread stays unarchived and V2 has a separate origin.
         const roots = await fixture.db<
-          { vm_id: string; native_session_id: string }[]
-        >`select vm_id, native_session_id from allrice_d_entry_employee_sessions
-          where thread_id=${f.selection!.threadId} and parent_native_session_id is null
+          {
+            vm_id: string;
+            native_session_id: string;
+            thread_id: string;
+            archived_at: Date | null;
+          }[]
+        >`select vm_id, native_session_id, thread_id, archived_at
+          from allrice_d_entry_employee_sessions
+          join allrice_chat_sessions on id=thread_id
+          where thread_id in (${f.selection!.threadId},${replacement.threadId})
+          and parent_native_session_id is null
           order by vm_id`;
         expect(roots).toEqual(
           [
-            { vm_id: initial!.vmId, native_session_id: originalRootId! },
+            {
+              vm_id: initial!.vmId,
+              native_session_id: originalRootId!,
+              thread_id: f.selection!.threadId,
+              archived_at: null,
+            },
             {
               vm_id: recreated!.vmId,
               native_session_id: replacementRootId!,
+              thread_id: replacement.threadId,
+              archived_at: null,
             },
           ].sort((a, b) => a.vm_id.localeCompare(b.vm_id)),
         );
@@ -3729,9 +3767,10 @@ suite(
           control: {} as StageAAccountGuestControl,
         });
 
-        // Reopen must settle old Host, retire old local controller (so command() succeeds!),
-        // replace VM identity, and bootstrap the thread on V2.
-        await f.waitForPrepare('ready');
+        // A new conversation must settle the old Host, retire its local
+        // controller, and bootstrap on the replacement VM.
+        const replacement = await f.createThread();
+        await f.waitForPrepare('ready', false, undefined, replacement);
         expect(staleRevoked.signal.aborted).toBe(true);
         const recreated = await f.accountVmStore.read(f.personId);
         expect(recreated).toMatchObject({
@@ -3748,7 +3787,8 @@ suite(
             leaseEpoch: 2,
           }),
         });
-        const doc2 = await f.bootstrap();
+        expect((await f.bootstrap()).status).toBe(404);
+        const doc2 = await f.bootstrap(replacement);
         expect(doc2.status).toBe(200);
         expect(doc2.json.vmId).toBe(recreated!.vmId);
 
@@ -3824,7 +3864,12 @@ suite(
           false,
         );
 
-        await f.waitForPrepare('ready');
+        await f.waitForPrepare(
+          'ready',
+          false,
+          undefined,
+          await f.createThread(),
+        );
         const third = await f.accountVmStore.read(f.personId);
         expect(third).toMatchObject({
           phase: 'running',
@@ -3954,6 +3999,7 @@ suite(
           await f.waitForPrepare('ready', true, freshLogin.token);
           const recreated = await f.accountVmStore.read(f.personId);
           expect(recreated!.vmId).not.toBe(initial!.vmId);
+          const replacement = await f.createThread(freshAuth);
 
           // 2a. Pre-final-send Web delivery revocation on V2: revoke freshLogin INSIDE carrier
           //     assertCurrent (after root opened on V2, before HTTP response bytes are published!).
@@ -3964,8 +4010,12 @@ suite(
               await revokeSession(freshLogin.token);
             }
           };
-          const revokedBeforeSendResp = await f.bootstrap(undefined, freshAuth);
+          const revokedBeforeSendResp = await f.bootstrap(
+            replacement,
+            freshAuth,
+          );
           hookBeforeCarrierAssert = undefined;
+          expect(revokedBeforeSend).toBe(true);
           expect([401, 404]).toContain(revokedBeforeSendResp.status);
           expect(revokedBeforeSendResp.json.initial).toBeUndefined();
           expect(revokedBeforeSendResp.json.directory).toBeUndefined();
@@ -3976,7 +4026,7 @@ suite(
             token: ownerLogin3.token,
             organizationId: f.owner.organizationId,
           };
-          const okDoc = await f.bootstrap(undefined, ownerAuth3);
+          const okDoc = await f.bootstrap(replacement, ownerAuth3);
           expect(okDoc.status, JSON.stringify(okDoc.json)).toBe(200);
           expect(okDoc.json.vmId).toBe(recreated!.vmId);
 
@@ -3989,13 +4039,13 @@ suite(
             token: sameTenantPeerLogin.token,
             organizationId: sameTenantPeer.organizationId,
           };
-          const sameTenantBoot = await f.bootstrap(f.selection!, peerAuth);
+          const sameTenantBoot = await f.bootstrap(replacement, peerAuth);
           expect(sameTenantBoot.status).toBe(404);
           expect(sameTenantBoot.json.initial).toBeUndefined();
           expect(sameTenantBoot.json.directory).toBeUndefined();
           const sameTenantSelect = await f.select(
             okDoc.json.accountId!,
-            f.selection!,
+            replacement,
             peerAuth,
           );
           expect(sameTenantSelect.status).toBe(404);
@@ -4016,12 +4066,12 @@ suite(
             token: otherTenantLogin.token,
             organizationId: otherTenant.organizationId,
           };
-          const crossTenantBoot = await f.bootstrap(f.selection!, otherAuth);
+          const crossTenantBoot = await f.bootstrap(replacement, otherAuth);
           expect(crossTenantBoot.status).toBe(404);
           expect(crossTenantBoot.json.initial).toBeUndefined();
           const crossTenantSelect = await f.select(
             okDoc.json.accountId!,
-            f.selection!,
+            replacement,
             otherAuth,
           );
           expect(crossTenantSelect.status).toBe(404);
@@ -4928,28 +4978,32 @@ suite(
         expect(await hasUnfinishedDEntryA2Writes(oldHost.key, fixture.db)).toBe(
           true,
         );
+        const replacement = await f.createThread();
         // Mark VM deleted without purge-disk/delete-disk physical stop audit (no proof!).
         await fixture.db`update person_virtual_machines
           set phase='deleted', disk_retained=false, native_created=false,
             instance_id=null, egress_receipt=null, stopped_at=clock_timestamp()
           where person_id=${f.personId}`;
-        // Attempt to recreate MUST fail closed (CLEANUP_INCOMPLETE) and preserve the old Host generation!
-        await f.waitForPrepare('failed', true);
-        const preserved = (await f.accountStore.read(f.personId))!;
-        expect(preserved.key).toEqual(oldHost.key);
-        expect(preserved.phase).toBe('stopped');
-        expect(await hasUnfinishedDEntryA2Writes(oldHost.key, fixture.db)).toBe(
-          true,
-        );
-        // Restore disk_retained=true so fixture teardown detaches & purges the synthetic APFS volume cleanly.
-        await fixture.db`update person_virtual_machines
-          set disk_retained=true where person_id=${f.personId}`;
+        try {
+          // Even an explicit new thread cannot recreate before physical cleanup.
+          await f.waitForPrepare('failed', true, undefined, replacement);
+          const preserved = (await f.accountStore.read(f.personId))!;
+          expect(preserved.key).toEqual(oldHost.key);
+          expect(preserved.phase).toBe('stopped');
+          expect(
+            await hasUnfinishedDEntryA2Writes(oldHost.key, fixture.db),
+          ).toBe(true);
+        } finally {
+          // Restore the retained flag for the synthetic APFS teardown.
+          await fixture.db`update person_virtual_machines
+            set disk_retained=true where person_id=${f.personId}`;
+        }
       } finally {
         await f.close();
       }
     }, 30_000);
 
-    it('P2-3: exercises real Web no-threadId entry, /mux, /select, reload persistence, and pre-Web-send revocation delivering 0 protected bytes and 0 events after purge-disk', async () => {
+    it('P2-3: opens an explicit new Web conversation after purge-disk, persists its roots and fences revoked HTTP and WS delivery', async () => {
       const f = await accountWorkbenchDeletionTarget({
         useProductionRoster: true,
       });
@@ -4980,6 +5034,9 @@ suite(
         { AllRiceHttpServer, handleDEntryBrowserHttp },
         { createDEntryNativeGateway },
         { controlAccountWorkbench, renderAccountWorkbenchDocument },
+        { POST: createConversation },
+        { default: employeeEntryPage },
+        { accountSelectionCookie },
       ] = await Promise.all([
         vi.importActual<{
           AllRiceHttpServer: new (
@@ -5013,6 +5070,20 @@ suite(
           ): Promise<Response>;
           renderAccountWorkbenchDocument(request: Request): Promise<Response>;
         }>('../../../web/lib/d-entry/account-workbench-http.ts'),
+        vi.importActual<{
+          POST(request: Request): Promise<Response>;
+        }>('../../../web/app/api/v1/sessions/route.ts'),
+        vi.importActual<{
+          default(input: {
+            searchParams: Promise<Record<string, string>>;
+          }): Promise<{ props: { href?: string; selection?: unknown } }>;
+        }>('../../../web/app/chatflow/4.0/page.tsx'),
+        vi.importActual<{
+          accountSelectionCookie(
+            organizationId: string,
+            personId: string,
+          ): string;
+        }>('../../../web/lib/d-entry/account-selection.ts'),
       ]);
 
       const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
@@ -5042,9 +5113,22 @@ suite(
               () =>
                 workUnitAsyncStorage.run(
                   createRequestStoreForAPI(request, url),
-                  () => {
+                  async () => {
+                    if (url.pathname === '/chatflow/4.0') {
+                      const { props } = await employeeEntryPage({
+                        searchParams: Promise.resolve(
+                          Object.fromEntries(url.searchParams),
+                        ),
+                      });
+                      return Response.json({
+                        href: props.href,
+                        selection: props.selection,
+                      });
+                    }
                     if (url.pathname === '/api/v1/d-entry/account/document')
                       return renderAccountWorkbenchDocument(webReq);
+                    if (url.pathname === '/api/v1/sessions')
+                      return createConversation(webReq);
                     const op = url.pathname.split('/').at(-1) ?? '';
                     return controlAccountWorkbench(webReq, op);
                   },
@@ -5142,21 +5226,25 @@ suite(
       try {
         // Create a second business thread on the same employee before V1 is purged.
         const secondTitle = 'Secret Second Pre-Purge Thread Title';
-        const secondThread = await createChatSession(
-          f.owner,
-          {
-            workspaceId: f.owner.workspaceId,
-            employeeInstanceId: f.employee!.id,
-            title: secondTitle,
-          },
-          { executionGeneration: '4.0' },
-        );
         const sel1 = f.selection!;
-        const sel2 = {
+        const sel2 = await f.createThread();
+        await fixture.db`update allrice_chat_sessions set title=${secondTitle}
+          where id=${sel2.threadId}`;
+        const employeeSelection = {
           workspaceId: f.owner.workspaceId,
           employeeInstanceId: f.employee!.id,
-          threadId: secondThread.id,
         };
+        const savedSelection =
+          accountSelectionCookie(f.owner.organizationId, f.personId) +
+          '=' +
+          encodeURIComponent(JSON.stringify(sel1));
+        const defaultEntry = () =>
+          fetch(`${webOrigin}/chatflow/4.0`, {
+            headers: {
+              ...webHeaders,
+              cookie: webHeaders.cookie + '; ' + savedSelection,
+            },
+          });
 
         // Open BOTH threads on V1 through real Web + Worker path.
         await f.waitForPrepare('ready');
@@ -5185,19 +5273,19 @@ suite(
           expect(v1Root2).toBeTruthy();
           mux1.close();
 
+          const priorEntry = await defaultEntry();
+          expect(priorEntry.status).toBe(200);
+          expect(await priorEntry.json()).toMatchObject({ selection: sel1 });
+
           // Purge V1!
           nativeStates.set(initial.vmId, 'stopped');
           await f.purge(initial.vmId);
 
-          // 1) Real Web no-threadId entry: /api/v1/d-entry/account/document without threadId
-          // redirects to /chatflow/4.0, which discovers existing prior-VM thread via
-          // findExistingDEntryAccountThread and prepares V2 via real Web POST /prepare!
+          // 1) No-threadId Web entry leads to explicit conversation creation
+          // when both existing threads belong to the erased disk.
           const noThreadEntry = await fetch(
             `${webOrigin}/api/v1/d-entry/account/document?` +
-              new URLSearchParams({
-                workspaceId: f.owner.workspaceId,
-                employeeInstanceId: f.employee!.id,
-              }),
+              new URLSearchParams(employeeSelection),
             {
               headers: {
                 cookie: 'allrice_session=' + f.login.token,
@@ -5210,24 +5298,34 @@ suite(
           expect(noThreadEntry.headers.get('location')).toContain(
             '/chatflow/4.0?',
           );
-          const discoveredThreadId = await findExistingDEntryAccountThread(
-            f.owner,
+          await expect(
+            findExistingDEntryAccountThread(f.owner, employeeSelection),
+          ).resolves.toBeNull();
+          const recoveredEntry = await defaultEntry();
+          expect(recoveredEntry.status).toBe(200);
+          expect(await recoveredEntry.json()).toEqual({
+            selection: employeeSelection,
+          });
+          const operationId = randomUUID();
+          const created = await fetch(
+            `${webOrigin}/api/v1/sessions?entry=4.1`,
             {
-              workspaceId: f.owner.workspaceId,
-              employeeInstanceId: f.employee!.id,
+              method: 'POST',
+              headers: webHeaders,
+              body: JSON.stringify({
+                selection: employeeSelection,
+                operationId,
+              }),
             },
           );
-          expect([sel1.threadId, sel2.threadId]).toContain(discoveredThreadId);
-          // Poll real Web POST /api/v1/d-entry/account/prepare until ready.
+          expect(created.status).toBe(200);
+          const replacement = { ...employeeSelection, threadId: operationId };
+          expect(await created.json()).toEqual(replacement);
           let preparedState = '';
           const prepDeadline = Date.now() + 10_000;
           while (preparedState !== 'ready' && Date.now() < prepDeadline) {
             const prepRes = await webPost('prepare', {
-              selection: {
-                workspaceId: f.owner.workspaceId,
-                employeeInstanceId: f.employee!.id,
-                threadId: discoveredThreadId!,
-              },
+              selection: replacement,
             });
             expect(prepRes.status).toBe(200);
             preparedState = ((await prepRes.json()) as { state: string }).state;
@@ -5237,19 +5335,14 @@ suite(
           const recreated = (await f.accountVmStore.read(f.personId))!;
           expect(recreated.vmId).not.toBe(initial.vmId);
 
-          // 2) Bootstrap V2 with discovered thread, open real Web /mux, select second prior-VM
-          // thread via real Web POST /select, and verify reload via real Web POST /status!
-          const boot2 = await f.bootstrap({
-            workspaceId: f.owner.workspaceId,
-            employeeInstanceId: f.employee!.id,
-            threadId: discoveredThreadId!,
-          });
+          // 2) The explicit thread anchors V2. Old links remain unavailable
+          // and Web /select can add another independent root.
+          const lost = await f.bootstrap(sel1);
+          expect(lost.status).toBe(404);
+          expect(lost.json.directory).toBeUndefined();
+          const boot2 = await f.bootstrap(replacement);
           expect(boot2.status).toBe(200);
-          const autoOpenedThreadId = boot2.json.initial!.threadId;
-          const otherThreadId =
-            autoOpenedThreadId === sel1.threadId
-              ? sel2.threadId
-              : sel1.threadId;
+          expect(boot2.json.initial!.threadId).toBe(operationId);
           expect(
             boot2.json.directory!.workspace.sessions.map((s) => s.id),
           ).toEqual(expect.arrayContaining([sel1.threadId, sel2.threadId]));
@@ -5258,13 +5351,20 @@ suite(
 
           const mux2 = await openWebMux(boot2.json.accountId!);
           try {
+            const lostSelect = await webPost('select', {
+              accountId: boot2.json.accountId!,
+              selection: sel2,
+              navigation: mux2.nextNavigation(),
+            });
+            expect(lostSelect.status).toBe(404);
+            expect(await lostSelect.json()).toMatchObject({
+              error: { code: 'RESOURCE_NOT_FOUND' },
+            });
+            const otherThreadId = randomUUID();
             const select2Res = await webPost('select', {
               accountId: boot2.json.accountId!,
-              selection: {
-                workspaceId: f.owner.workspaceId,
-                employeeInstanceId: f.employee!.id,
-                threadId: otherThreadId,
-              },
+              selection: employeeSelection,
+              operationId: otherThreadId,
               navigation: mux2.nextNavigation(),
             });
             expect(select2Res.status).toBe(200);
@@ -5289,11 +5389,11 @@ suite(
               expect.arrayContaining([
                 expect.objectContaining({
                   vmId: recreated.vmId,
-                  threadId: sel1.threadId,
+                  threadId: operationId,
                 }),
                 expect.objectContaining({
                   vmId: recreated.vmId,
-                  threadId: sel2.threadId,
+                  threadId: otherThreadId,
                 }),
               ]),
             );

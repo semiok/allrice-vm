@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   createServer,
   type IncomingMessage,
@@ -9,6 +10,7 @@ import {
   sameDEntryAccountHost,
   type DEntryAccountHostKey,
   type DEntryAccountWorkbenchRoot,
+  type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
 import {
@@ -22,13 +24,19 @@ import {
   dEntryReleasePolicyKey,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
+  readDEntryEmployeeSessionOrigin,
   readDEntryAccountDirectory,
+  readContentPrincipal,
   requireDEntryNativeIdentity,
+  withDatabaseShortRead,
+  withContentPrincipalReadSnapshot,
 } from '@allrice/database';
+import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import { expect, it, vi } from 'vitest';
 import type { DEntryPageNativeCall } from '@allrice/d-entry-principal/types';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
+import { WebSocket } from 'ws';
 import * as database from '../../../packages/database/src/core/client.ts';
 import * as authority from '../../../packages/database/src/d-entry-authority.ts';
 import { createRuntimeFixtureDatabase } from '../../../packages/database/src/runtime.fixture.ts';
@@ -44,6 +52,7 @@ import { createDEntryAccountWorkbenchHandlers } from '../src/d-entry/account-wor
 import { createStageAAccountWorkbenchOwner } from '../src/d-entry/account-workbench-owner.js';
 import type { BusinessTransaction } from '../src/person-vm/production-dentry-business.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import { createDEntryNativeGateway } from '../../web/server/d-entry-native.mjs';
 
 async function accountResource(
   db: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>['db'],
@@ -101,6 +110,7 @@ async function accountResource(
         ${host.generation},'running',${jobId},clock_timestamp())`;
   async function createRoot(
     name?: string,
+    prepared?: DEntryIdentity,
   ): Promise<DEntryAccountWorkbenchRoot> {
     const target = name
       ? await createEmployeeInstance(context, {
@@ -111,19 +121,24 @@ async function accountResource(
         })
       : employee;
     const selection = { workspaceId, employeeInstanceId: target.id };
-    const identity = await requireDEntryNativeIdentity(context, selection);
-    const session = await createChatSession(
-      context,
-      { ...selection, title: '新建对话' },
-      { executionGeneration: '4.0' },
-    );
+    const identity =
+      prepared ?? (await requireDEntryNativeIdentity(context, selection));
+    const threadId =
+      prepared?.threadId ??
+      (
+        await createChatSession(
+          context,
+          { ...selection, title: '新建对话' },
+          { executionGeneration: '4.0' },
+        )
+      ).id;
     const root = {
       ...selection,
       organizationId,
       personId,
       vmId: host.vmId,
       nativeWorkspaceId,
-      threadId: session.id,
+      threadId,
       nativeSessionId: randomUUID(),
       cwd: '/work/employees/' + target.id,
     };
@@ -151,6 +166,40 @@ async function accountResource(
   }
   return { context, login, host, jobId, createRoot };
 }
+
+it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'shares workbench content authority within one exact login snapshot',
+  { timeout: 30_000 },
+  async () => {
+    const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    const { db } = fixture;
+    vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    try {
+      const { context } = await accountResource(db);
+      await db.begin('isolation level repeatable read read only', (tx) =>
+        withContentPrincipalReadSnapshot(tx, context, async () => {
+          const principal = await readContentPrincipal(context, tx);
+          expect(principal?.writable).toBe(true);
+          await expect(readContentPrincipal({ ...context }, tx)).resolves.toBe(
+            principal,
+          );
+          await expect(
+            readContentPrincipal(
+              {
+                ...context,
+                sessionId: randomUUID(),
+              },
+              tx,
+            ),
+          ).resolves.toBeNull();
+        }),
+      );
+    } finally {
+      vi.restoreAllMocks();
+      await fixture.close();
+    }
+  },
+);
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'publishes account stop and archive receipts only for the admitted root and live login',
@@ -245,13 +294,43 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       } as unknown as Awaited<ReturnType<OpenNative>>;
       let guestArchived = false;
-      const archive = vi.fn(async (id: string, next: boolean) => {
-        expect(id).toBe(initial.nativeSessionId);
-        guestArchived = next;
-      });
+      const archive = vi.fn(
+        async (
+          id: string,
+          next: boolean,
+          _stop: boolean,
+          _signal: AbortSignal,
+          beforeWrite: () => Promise<void>,
+        ) => {
+          await beforeWrite();
+          expect(id).toBe(initial.nativeSessionId);
+          guestArchived = next;
+          return { archived: guestArchived };
+        },
+      );
       type Runtime = Parameters<
         typeof createStageAAccountWorkbenchOwner
       >[0]['runtime'];
+      const guest = {
+        host,
+        jobId,
+        history: { archive, readArchived: async () => guestArchived },
+      } as unknown as Awaited<ReturnType<Runtime['runningControl']>>;
+      const readRoute = vi.fn<NonNullable<Runtime['checkWorkbenchRoute']>>(
+        async (_route, _binding, signal, check, _observe, verifyBinding) => {
+          await withDatabaseShortRead(
+            signal,
+            (tx, active) =>
+              withContentPrincipalReadSnapshot(tx, context, async () => {
+                await verifyBinding?.(tx, active);
+              }),
+            db,
+            { repeatableRead: true },
+          );
+          await check(guest, signal);
+        },
+      );
+      const roots = [initial, sibling, member];
       const owner = createStageAAccountWorkbenchOwner({
         lifetime: active,
         openCarrier: createProductionAccountCarrier(async () => native),
@@ -259,20 +338,23 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           service: {
             resolve: async () => host,
             assertCurrentBinding: async () => {},
+            assertCurrentBindingInTransaction: async () => () => {},
           },
           openWorkbenchRoot: async (
             _context: unknown,
             _binding: unknown,
-            identity: { threadId: string },
-          ) =>
-            [initial, sibling, member].find(
+            identity: DEntryIdentity,
+          ) => {
+            const existing = roots.find(
               (root) => root.threadId === identity.threadId,
-            ),
-          runningControl: async () => ({
-            host,
-            jobId,
-            history: { archive, readArchived: async () => guestArchived },
-          }),
+            );
+            if (existing) return existing;
+            const created = await createRoot(undefined, identity);
+            roots.push(created);
+            return created;
+          },
+          runningControl: async () => guest,
+          checkWorkbenchRoute: readRoute,
         } as unknown as Runtime,
       });
       cleanup.push(() => owner.close());
@@ -308,6 +390,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         input: string | Record<string, unknown>,
         organizationId = host.organizationId,
         rpcId = randomUUID(),
+        teamThreadId?: string,
       ) =>
         fetch(origin + '/internal/d-entry/account/rpc', {
           method: 'POST',
@@ -320,6 +403,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             accountId,
             organizationId,
             endpoint,
+            ...(teamThreadId && { teamThreadId }),
             envelope: JSON.stringify({
               type: 'client-request',
               rpcId,
@@ -436,6 +520,40 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
           active,
         );
+      const operationId = randomUUID();
+      const newSession = await document.select(
+        context,
+        {
+          accountId,
+          selection: {
+            workspaceId: initial.workspaceId,
+            employeeInstanceId: initial.employeeInstanceId,
+          },
+          operationId,
+        },
+        active,
+      );
+      expect(newSession.threadId).toBe(operationId);
+      expect(newSession.directory.roots).toContainEqual(
+        expect.objectContaining({
+          threadId: operationId,
+          nativeSessionId: roots.at(-1)?.nativeSessionId,
+        }),
+      );
+      const switched = await select(initial);
+      expect(switched.directory.revision).toBeGreaterThan(
+        newSession.directory.revision,
+      );
+      expect(switched.directory.roots).toContainEqual(
+        expect.objectContaining({
+          threadId: initial.threadId,
+          employeeInstanceId: initial.employeeInstanceId,
+          vmId: initial.vmId,
+          nativeSessionId: initial.nativeSessionId,
+          nativeWorkspaceId: initial.nativeWorkspaceId,
+        }),
+      );
+      expect(readRoute).toHaveBeenCalled();
       const opening = deferred<void>();
       const releaseOpening = deferred<void>();
       beforeOpen = async () => {
@@ -679,6 +797,111 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       await select(initial);
 
+      // The team contract admits exactly the member named by the verified
+      // board and the current delegated occurrence, with the lead still focused.
+      const leadIdentity = await requireDEntryNativeIdentity(context, {
+        workspaceId: initial.workspaceId,
+        employeeInstanceId: initial.employeeInstanceId,
+      });
+      const installedTeam = await changeTeamTaskPlugin(
+        context,
+        leadIdentity,
+        {
+          operation: 'install',
+          revision: 0,
+          employeeIds: [initial.employeeInstanceId],
+        },
+        active,
+        db,
+      );
+      await document.delegationTeam!(context, initial.threadId, active);
+      const teamRequest = (root = member, teamThreadId = initial.threadId) =>
+        post(
+          'session/cancel',
+          root.nativeSessionId,
+          host.organizationId,
+          randomUUID(),
+          teamThreadId,
+        );
+      const beforeTeam = invokePage.mock.calls.length;
+      expect(await (await teamRequest()).json()).toMatchObject({
+        result: { ok: false, error: { code: 'session/not-found' } },
+      });
+      expect(await (await teamRequest(sibling)).json()).toMatchObject({
+        result: { ok: false },
+      });
+      expect(
+        await (await teamRequest(member, sibling.threadId)).json(),
+      ).toMatchObject({ result: { ok: false } });
+      expect(invokePage).toHaveBeenCalledTimes(beforeTeam);
+      await db`update allrice_d_entry_task_queue set state='succeeded',
+        claim_id=null,claim_generation=null,claim_instance_id=null,claim_epoch=null
+        where id=${successor}`;
+      await accept(3, memberMessage);
+      guestOccurrence = memberMessage;
+      guestTurnStart = 21;
+      browserTurnStart = 20;
+      expect(await (await teamRequest()).json()).toMatchObject({
+        result: { ok: false, error: { code: 'session/not-found' } },
+      });
+      browserTurnStart = 21;
+      expect(
+        JSON.parse((await sendThroughWeb(await teamRequest())).bytes),
+      ).toMatchObject({
+        result: { ok: true, value: { accepted: true } },
+      });
+      expect(invokePage).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          endpoint: 'session/cancel',
+          args: {
+            request: { sessionId: member.nativeSessionId },
+            allriceOccurrence: memberMessage,
+            allriceTurnStart: 21,
+          },
+        }),
+        expect.any(AbortSignal),
+      );
+      const teamMutation = await post(
+        'settings/mutate',
+        {
+          ns: 'ui-chat',
+          ops: [{ op: 'set', path: ['performanceUsage'], value: 'detailed' }],
+        },
+        host.organizationId,
+        randomUUID(),
+        initial.threadId,
+      );
+      expect(teamMutation.status).toBe(400);
+      await teamMutation.arrayBuffer();
+      await select(member);
+      const stoppedByLead = invokePage.mock.calls.length;
+      expect(
+        await (await teamRequest(member, member.threadId)).json(),
+      ).toMatchObject({
+        result: { ok: false },
+      });
+      expect(invokePage).toHaveBeenCalledTimes(stoppedByLead);
+      await select(initial);
+      await document.delegationTeam!(context, initial.threadId, active);
+      beforeRecheck = async () => {
+        beforeRecheck = undefined;
+        await changeTeamTaskPlugin(
+          context,
+          leadIdentity,
+          { operation: 'uninstall', revision: installedTeam.revision },
+          active,
+          db,
+        );
+      };
+      const teamRevoked = await teamRequest();
+      const revokedBody = await teamRevoked.json();
+      expect(teamRevoked.status, JSON.stringify(revokedBody)).toBe(404);
+      expect(revokedBody).toMatchObject({
+        error: { code: 'RESOURCE_NOT_FOUND' },
+      });
+      expect(beforeRecheck).toBeUndefined();
+      expect(invokePage).toHaveBeenCalledTimes(stoppedByLead);
+
       const archived = await post(
         'workspace/archiveSession',
         initial.nativeSessionId,
@@ -699,7 +922,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect((await afterArchive.text()).includes('"accepted":true')).toBe(
         false,
       );
-      expect(invokePage).toHaveBeenCalledTimes(5);
+      expect(invokePage).toHaveBeenCalledTimes(beforeTeam + 2);
       expect(await sendThroughWeb(stopped)).toMatchObject({ bytes: '' });
       const deniedArchive = await sendThroughWeb(archived, () =>
         changeAssignment(true),
@@ -1184,6 +1407,611 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
       } finally {
         vi.restoreAllMocks();
+        await fixture.close();
+      }
+    }
+  },
+);
+
+it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'keeps other employees live through a follow claim timeout and publishes current direct-child activity through Web',
+  { timeout: 30_000 },
+  async () => {
+    const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    const { db } = fixture;
+    vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
+    vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
+      directory: 'test-profile',
+    } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);
+    vi.spyOn(profile, 'holdReleasedProfile').mockResolvedValue({
+      injections: [],
+    } as unknown as Awaited<ReturnType<typeof profile.holdReleasedProfile>>);
+    const stopping = new AbortController();
+    const signal = stopping.signal;
+    const cleanup: (() => Promise<unknown> | void)[] = [];
+    const showActivity = deferred<void>();
+    const updateUsage = deferred<void>();
+    const afterFollowFailure = deferred<void>();
+    const publishWithdrawnChild = deferred<void>();
+    const webReachedChild = deferred<void>();
+    const releaseWeb = deferred<void>();
+    const claimStarted = deferred<void>();
+    try {
+      const { context, login, host, jobId, createRoot } =
+        await accountResource(db);
+      const initial = await createRoot();
+      const other = await createRoot('另一位员工');
+      const { binding } = (await readDEntryEmployeeSessionOrigin(initial, db))!;
+      const leaf: string = randomUUID();
+      const branch: string = randomUUID();
+      const grandchild = randomUUID();
+      const foreign = randomUUID();
+      await db.begin(async (tx) => {
+        for (const [id, parent] of [
+          [leaf, initial.nativeSessionId],
+          [branch, initial.nativeSessionId],
+          [grandchild, branch],
+        ])
+          await pinDEntryEmployeeSession(tx, {
+            ...binding,
+            nativeSessionId: id!,
+            parentNativeSessionId: parent!,
+          });
+      });
+      const tokenUsage = {
+        uncachedInputTokens: 100,
+        outputTokens: 20,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      };
+      const subagentTiming = {
+        settledMs: 1000,
+        lastTurnCompleted: false,
+        active: { since: 1000, through: 1300 },
+      };
+      let sequence = 4;
+      const row = (id: string, parent: string) => ({
+        ...summary(id, parent),
+        running: true,
+        agentAvailable: true,
+        projections: {
+          kind: 'sequenced',
+          asOfSeq: sequence,
+          values: {
+            tokenUsage: {
+              ...tokenUsage,
+              outputTokens: sequence === 4 ? 20 : 32,
+            },
+            subagentTiming,
+            subagentCatalog:
+              id === branch
+                ? [{ id: grandchild, mode: 'one-shot', createdAt: 1 }]
+                : [],
+          },
+        },
+      });
+      const status = (id: string) => ({
+        type: 'emit',
+        event: 'api-session/status',
+        args: [id, true],
+      });
+      const claims = new Map<
+        string,
+        {
+          target: string;
+          sequence: number;
+          timeout: boolean;
+          withdraw?: () => void;
+        }
+      >();
+      let initialHistory = 0;
+      let withdrawal: 'page-error' | 'follow-revoked' | undefined;
+      let protectWithdrawnChild = false;
+      const invokePage = vi.fn(
+        async (call: DEntryPageNativeCall, caller: AbortSignal) => {
+          switch (call.endpoint) {
+            case 'allrice/follow-publication': {
+              const offered = claims.get(String(call.args.frameId))!;
+              expect(claims.delete(String(call.args.frameId))).toBe(true);
+              if (offered.withdraw) {
+                offered.withdraw();
+                caller.throwIfAborted();
+              }
+              if (offered.timeout) {
+                claimStarted.resolve();
+                if (!caller.aborted) await once(caller, 'abort');
+                throw caller.reason;
+              }
+              return {
+                endpoint: call.endpoint,
+                attachments: [],
+                value: {
+                  validForMs: 750,
+                  observedMs: 0,
+                  value: { target: offered.target, sequence: offered.sequence },
+                },
+              };
+            }
+            case 'allrice/subagent-publication': {
+              const targets = call.args.targets as [string, string][];
+              expect(
+                targets.every(
+                  ([id, parent]) =>
+                    [leaf, branch].includes(id) &&
+                    parent === initial.nativeSessionId,
+                ),
+              ).toBe(true);
+              return {
+                endpoint: call.endpoint,
+                attachments: [],
+                value: {
+                  validForMs: 750,
+                  observedMs: 0,
+                  removed: [],
+                  list: {
+                    items: targets.map(([id, parent]) => row(id, parent)),
+                  },
+                },
+              };
+            }
+            case 'session/list':
+              return {
+                endpoint: call.endpoint,
+                attachments: [],
+                value: {
+                  items: [
+                    summary(initial.nativeSessionId),
+                    summary(other.nativeSessionId),
+                    row(leaf, initial.nativeSessionId),
+                    row(branch, initial.nativeSessionId),
+                    row(foreign, 'foreign-parent'),
+                    row(grandchild, branch),
+                  ],
+                },
+              };
+            default:
+              throw Error('Unexpected Guest RPC ' + call.endpoint);
+          }
+        },
+      );
+      type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
+      const native = {
+        host,
+        jobId,
+        revoked: signal,
+        async assertCurrent(_context: unknown, active: AbortSignal) {
+          active.throwIfAborted();
+        },
+        owner: {
+          acquirePrincipal: ({
+            scopeId,
+            root,
+          }: {
+            scopeId: string;
+            root: { nativeSessionId: string };
+          }) => ({
+            async run() {
+              const target = root.nativeSessionId;
+              function offer(
+                sequence: number,
+                timeout = false,
+                withdraw?: () => void,
+              ) {
+                const id = randomUUID();
+                claims.set(id, { target, sequence, timeout, withdraw });
+                return { scopeId, value: { allriceFollowFrame: id } };
+              }
+              return {
+                opened: { followWithdrawals: true },
+                revoked: signal,
+                invokePage,
+                async *stream() {
+                  yield {
+                    scopeId,
+                    value: {
+                      type: 'ready',
+                      clientId: 'fixture',
+                      host: { home: '/work' },
+                    },
+                  };
+                  await showActivity.promise;
+                  yield { scopeId, value: status(leaf) }; // missed native added
+                  yield { scopeId, value: status(branch) };
+                  yield { scopeId, value: status(foreign) };
+                  yield { scopeId, value: status(grandchild) };
+                  await publishWithdrawnChild.promise;
+                  yield { scopeId, value: status(leaf) };
+                },
+                streamPage(call: DEntryPageNativeCall) {
+                  const failed = new AbortController();
+                  const loss = withdrawal;
+                  async function* frames() {
+                    if (call.endpoint === 'session/control') {
+                      yield {
+                        scopeId,
+                        value: { type: 'baseline', value: { projections: {} } },
+                      };
+                      await updateUsage.promise;
+                      yield {
+                        scopeId,
+                        value: {
+                          type: 'projection',
+                          sessionId: leaf,
+                          key: 'tokenUsage',
+                          value: tokenUsage,
+                          seq: sequence,
+                        },
+                      };
+                      return;
+                    }
+                    expect(call.endpoint).toBe('session/follow');
+                    expect(call.args.allriceFollowPublication).toBe(true);
+                    yield offer(
+                      1,
+                      target === initial.nativeSessionId &&
+                        ++initialHistory === 1,
+                      loss &&
+                        (() => {
+                          const error = {
+                            code: 'remote-access/denied' as const,
+                            message: 'Native session follow unavailable',
+                            details: {
+                              action: 'session/follow',
+                              reason: 'session-changed' as const,
+                            },
+                          };
+                          failed.abort(
+                            loss === 'page-error'
+                              ? error
+                              : new RemoteError(
+                                  error.code,
+                                  error.message,
+                                  error.details,
+                                ),
+                          );
+                        }),
+                    );
+                    if (target === other.nativeSessionId) {
+                      await afterFollowFailure.promise;
+                      yield offer(2);
+                    }
+                  }
+                  return Object.assign(frames(), { failed: failed.signal });
+                },
+              };
+            },
+            async close() {},
+          }),
+        },
+      } as unknown as Awaited<ReturnType<OpenNative>>;
+      const owner = createStageAAccountWorkbenchOwner({
+        lifetime: signal,
+        openCarrier: createProductionAccountCarrier(async () => native),
+        runtime: {
+          service: {
+            resolve: async () => host,
+            assertCurrentBinding: async () => {},
+          },
+          openWorkbenchRoot: async () => initial,
+          runningControl: async () => ({ host, jobId }),
+        } as unknown as Parameters<
+          typeof createStageAAccountWorkbenchOwner
+        >[0]['runtime'],
+      });
+      cleanup.push(() => owner.close());
+      const { accountId } = await owner.bootstrap(
+        context,
+        {
+          workspaceId: initial.workspaceId,
+          employeeInstanceId: initial.employeeInstanceId,
+          threadId: initial.threadId,
+        },
+        signal,
+      );
+      const handlers = createDEntryAccountWorkbenchHandlers(signal, {
+        owner: () => owner,
+        authenticate: authenticateSession,
+        assertOpen: async () => {},
+      });
+      cleanup.push(() => handlers.close());
+      const worker = createServer((request, response) => {
+        void handlers.handle(request, response).then(
+          (handled) => {
+            if (!handled) response.writeHead(404).end();
+          },
+          (error: unknown) => response.destroy(error as Error),
+        );
+      });
+      worker.on('upgrade', (request, socket, head) => {
+        void handlers.upgrade(request, socket, head);
+      });
+      const workerOrigin = await listen(worker);
+      vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', workerOrigin);
+      cleanup.push(() => closeServer(worker));
+
+      const web = createServer();
+      const webOrigin = await listen(web);
+      const port = Number(new URL(webOrigin).port);
+      const gateway = createDEntryNativeGateway({
+        port,
+        probe: async () => new Response(null, { status: 204 }),
+        publishAccount: async (
+          proof: Parameters<typeof publishDEntryAccountOutput>[0],
+          token: string,
+          active: AbortSignal,
+          write: () => void,
+          sql?: typeof db,
+          budget?: Parameters<typeof publishDEntryAccountOutput>[5],
+          streamTerminal?: true,
+        ) => {
+          if (
+            protectWithdrawnChild &&
+            proof.sources.some(({ directSubagentIds }) =>
+              directSubagentIds?.includes(leaf),
+            )
+          ) {
+            webReachedChild.resolve();
+            await releaseWeb.promise;
+          }
+          await publishDEntryAccountOutput(
+            proof,
+            token,
+            active,
+            write,
+            sql ?? db,
+            budget,
+            streamTerminal,
+          );
+        },
+      });
+      web.on('upgrade', (request, socket, head) => {
+        void gateway.upgrade(request, socket, head);
+      });
+      cleanup.push(async () => {
+        await gateway.close();
+        await closeServer(web);
+      });
+      const browser = new WebSocket(
+        webOrigin.replace('http:', 'ws:') +
+          '/api/v1/d-entry/account-mux?' +
+          new URLSearchParams({
+            accountId,
+            organizationId: host.organizationId,
+            workspaceId: initial.workspaceId,
+          }),
+        {
+          headers: {
+            origin: webOrigin,
+            cookie: 'allrice_session=' + login.token,
+          },
+        },
+      );
+      cleanup.push(() => browser.terminate());
+      const frames: unknown[] = [];
+      browser.on('message', (data) => {
+        const raw = String(data);
+        if (!raw.startsWith('allrice-account-v1 '))
+          frames.push(JSON.parse(raw));
+      });
+      await once(browser, 'open');
+      const open = (streamId: string, endpoint: string, args = {}) =>
+        browser.send(
+          JSON.stringify({
+            type: 'open',
+            streamId,
+            endpoint,
+            payload: { args },
+          }),
+        );
+      const follow = (sessionId: string) => ({
+        request: { address: { kind: 'session', sessionId } },
+      });
+      open('events', '$events');
+      open('control', 'session/control');
+      await expect
+        .poll(() => frames)
+        .toContainEqual(
+          expect.objectContaining({
+            type: 'item',
+            streamId: 'events',
+            value: expect.objectContaining({ type: 'ready' }),
+          }),
+        );
+      const coldList = await fetch(
+        workerOrigin + '/internal/d-entry/account/rpc',
+        {
+          method: 'POST',
+          signal,
+          headers: {
+            authorization: `Bearer ${login.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            accountId,
+            organizationId: host.organizationId,
+            endpoint: 'session/list',
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId: randomUUID(),
+              method: 'session/list',
+              payload: { args: { _request: {} } },
+            }),
+          }),
+        },
+      );
+      expect(coldList.status).toBe(200);
+      expect(await coldList.json()).toMatchObject({ result: { ok: true } });
+      open('history', 'session/follow', follow(initial.nativeSessionId));
+      open('other', 'session/follow', follow(other.nativeSessionId));
+      await claimStarted.promise;
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'other',
+          value: { target: other.nativeSessionId, sequence: 1 },
+        });
+      await expect
+        .poll(() => frames)
+        .toContainEqual(
+          expect.objectContaining({
+            type: 'item',
+            streamId: 'events',
+            value: {
+              type: 'emit',
+              event: 'api-session/added',
+              args: [
+                expect.objectContaining({
+                  sessionId: leaf,
+                  parentSessionId: initial.nativeSessionId,
+                  running: true,
+                  agentAvailable: true,
+                  projections: {
+                    kind: 'sequenced',
+                    asOfSeq: 4,
+                    values: { tokenUsage, subagentTiming, subagentCatalog: [] },
+                  },
+                }),
+              ],
+            },
+          }),
+        );
+      expect(frames).not.toContainEqual({
+        type: 'item',
+        streamId: 'events',
+        value: status(leaf),
+      });
+      showActivity.resolve();
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'events',
+          value: status(leaf),
+        });
+      await expect
+        .poll(() => frames)
+        .toContainEqual(
+          expect.objectContaining({
+            streamId: 'events',
+            value: {
+              type: 'emit',
+              event: 'api-session/added',
+              args: [
+                expect.objectContaining({
+                  sessionId: branch,
+                  projections: {
+                    kind: 'sequenced',
+                    asOfSeq: 4,
+                    values: { tokenUsage, subagentTiming },
+                  },
+                }),
+              ],
+            },
+          }),
+        );
+      sequence = 19;
+      updateUsage.resolve();
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'control',
+          value: {
+            type: 'projection',
+            sessionId: leaf,
+            key: 'tokenUsage',
+            seq: 19,
+            value: { ...tokenUsage, outputTokens: 32 },
+          },
+        });
+      await expect
+        .poll(() => frames, { timeout: 4000 })
+        .toContainEqual({
+          type: 'error',
+          streamId: 'history',
+          error: {
+            code: 'gateway/unavailable',
+            message: 'ENTRY_ACTION_UNAVAILABLE',
+            details: { stage: 'follow-claim-timeout' },
+          },
+        });
+      expect(browser.readyState).toBe(WebSocket.OPEN);
+      const replayedHistory = frames.filter(
+        (frame) => (frame as { streamId: string }).streamId === 'history',
+      );
+      expect(replayedHistory).toHaveLength(1);
+      expect(
+        invokePage.mock.calls.filter(
+          ([call]) => call.endpoint === 'allrice/follow-publication',
+        ),
+      ).toHaveLength(2);
+      open(
+        'reopened-history',
+        'session/follow',
+        follow(initial.nativeSessionId),
+      );
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'reopened-history',
+          value: { target: initial.nativeSessionId, sequence: 1 },
+        });
+      for (const first of ['page-error', 'follow-revoked'] as const) {
+        withdrawal = first;
+        open(first, 'session/follow', follow(initial.nativeSessionId));
+        await expect
+          .poll(() => frames)
+          .toContainEqual(
+            expect.objectContaining({
+              type: 'error',
+              streamId: first,
+              error: expect.objectContaining({ code: 'remote-access/denied' }),
+            }),
+          );
+        expect(browser.readyState).toBe(WebSocket.OPEN);
+      }
+      withdrawal = undefined;
+      const previousEvents = frames.filter(
+        (frame) => (frame as { streamId: string }).streamId === 'events',
+      );
+      protectWithdrawnChild = true;
+      publishWithdrawnChild.resolve();
+      await webReachedChild.promise;
+      await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${initial.threadId}`;
+      releaseWeb.resolve();
+      afterFollowFailure.resolve();
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'other',
+          value: { target: other.nativeSessionId, sequence: 2 },
+        });
+      expect(
+        frames.filter(
+          (frame) =>
+            (frame as { streamId: string; type: string }).streamId ===
+              'events' && (frame as { type: string }).type !== 'end',
+        ),
+      ).toEqual(previousEvents);
+      expect(JSON.stringify(frames)).not.toContain(foreign);
+      expect(JSON.stringify(frames)).not.toContain(grandchild);
+      expect(browser.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      stopping.abort();
+      showActivity.resolve();
+      updateUsage.resolve();
+      publishWithdrawnChild.resolve();
+      releaseWeb.resolve();
+      afterFollowFailure.resolve();
+      try {
+        for (const close of cleanup.reverse()) await close();
+      } finally {
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
         await fixture.close();
       }
     }

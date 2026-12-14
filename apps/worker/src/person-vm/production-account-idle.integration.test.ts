@@ -306,6 +306,14 @@ suite('production account idle ownership', () => {
           expect(envelope).toMatchObject({
             generation: host.generation,
           });
+          if (envelope.command === 'ant-busy') {
+            expect(envelope.args).toEqual({});
+            await assertCurrent(active);
+            await assertCurrent(active);
+            return {
+              value: { busy: false, revision: 1, metadataPending: true },
+            };
+          }
           expect([
             'read-title',
             'read-inbox',
@@ -1966,11 +1974,12 @@ suite('production account idle ownership', () => {
         await expect(readTakeover(signal)).resolves.toMatchObject({
           binding,
           activeSubtasks: 1,
+          activeJobs: 1,
         });
         const activityNewTcp = opened - beforeDedicated;
-        // One pair for lookup, one for control.get(), and two for the
-        // authenticated native activity read before and after the wire.
-        expect(activityNewTcp).toBe(4);
+        // Lookup and control attachment each use one dedicated read. Both
+        // authenticated Guest samples verify their binding before and after I/O.
+        expect(activityNewTcp).toBe(6);
         await PostgresPersonVmStore.withProofReadSignal(
           host.personId,
           signal,
@@ -1983,7 +1992,7 @@ suite('production account idle ownership', () => {
         );
         const frozenNewTcp = opened - beforeDedicated - activityNewTcp;
         expect(frozenNewTcp).toBe(1);
-        await vi.waitFor(() => expect(closed - beforeClose).toBe(5));
+        await vi.waitFor(() => expect(closed - beforeClose).toBe(7));
         const beforeLease = opened;
         const beforeLeaseClose = closed;
         await vmStore.withLease(

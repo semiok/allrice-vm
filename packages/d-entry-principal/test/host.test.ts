@@ -53,7 +53,12 @@ async function close(
 it('holds an ordinary native follow frame across a queued archive writer', async () => {
   const fixture = await setup(issue(), false);
   const root = SessionId('root');
-  fixture.catalog.items = [summary(root)];
+  const child = SessionId('direct-child');
+  fixture.catalog.items = [
+    summary(root),
+    summary(child, root),
+    summary('nested', child),
+  ];
   const worker = createRequire(
     new URL('../../../apps/worker/package.json', import.meta.url),
   );
@@ -104,6 +109,38 @@ it('holds an ordinary native follow frame across a queued archive writer', async
   const controlFrames = control[Symbol.asyncIterator]();
   expect(await controlFrames.next()).toMatchObject({
     value: { type: 'opened' },
+  });
+  const activity = (targets: string[][]) =>
+    TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
+      fixture.node.remote,
+      {
+        call: {
+          kind: 'page',
+          scopeId: fixture.selected.scopeId,
+          endpoint: 'allrice/subagent-publication',
+          args: { targets },
+        },
+      },
+    );
+  expect(
+    await activity([
+      [child, root],
+      ['nested', root],
+      ['nested', child],
+      [child, 'wrong-parent'],
+    ]),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      value: {
+        validForMs: expect.any(Number),
+        list: { items: [summary(child, root)] },
+      },
+    },
+  });
+  expect(await activity([['nested', root]])).toMatchObject({
+    ok: true,
+    value: { value: null },
   });
 
   const followId = randomUUID();
@@ -1588,10 +1625,13 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     const store = vi.fn(async (next: typeof state) => {
       state = next;
     });
+    const workspaceGlobal = { get: () => state, set: store };
     fixture.host.provide('storageDomain', {
+      get: (name: string) =>
+        name === 'workspace' ? { global: workspaceGlobal } : undefined,
       open: async () => ({
         table: () => new Map(),
-        global: { get: () => state, set: store },
+        global: workspaceGlobal,
         close: async () => {},
       }),
     });
@@ -1694,6 +1734,34 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
         value: { validForMs: expect.any(Number), value: { type: 'snapshot' } },
       },
     });
+    const revoked = new AbortController();
+    const superseded = fixture.host.allricePrincipal.withArchiveAuthority(
+      child,
+      revoked.signal,
+      undefined,
+      () =>
+        fixture.host.workspaceRegistry.archiveSession(child, {
+          stopActivity: true,
+        }),
+    );
+    await nextTurn();
+    expect(store).not.toHaveBeenCalled();
+    revoked.abort(Error('Archive login withdrawn while holding publication'));
+    await expect(superseded).rejects.toThrow(/aborted|login withdrawn/i);
+    expect(store).not.toHaveBeenCalled();
+    const stillConnected = new AbortController();
+    const expired = fixture.host.allricePrincipal.withArchiveAuthority(
+      child,
+      stillConnected.signal,
+      Date.now() + 30,
+      () =>
+        fixture.host.workspaceRegistry.archiveSession(child, {
+          stopActivity: true,
+        }),
+    );
+    const expiry = expect(expired).rejects.toMatchObject({
+      name: 'TimeoutError',
+    });
     // Archiving the child while pinned must wait for the hold window to expire.
     const childArchive = fixture.host.workspaceRegistry.archiveSession(child, {
       stopActivity: true,
@@ -1701,10 +1769,50 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     await nextTurn();
     expect(store).not.toHaveBeenCalled();
     await close(direct, directFrames);
+    await expiry;
+    expect(stillConnected.signal.aborted).toBe(false);
     await childArchive;
     expect(store).toHaveBeenCalledOnce();
     await fixture.host.workspaceRegistry.unarchiveSession(child);
     store.mockClear();
+
+    const checkingActivity = deferred();
+    const permitActivity = deferred();
+    const removeActivity = fixture.host.on(
+      'workspace/session-activity',
+      async (
+        { sessionId }: { sessionId: SessionId },
+        next: () => Promise<[]>,
+      ) => {
+        if (sessionId === other) {
+          checkingActivity.resolve();
+          await permitActivity.promise;
+        }
+        return next();
+      },
+      { global: true, prepend: true },
+    );
+    const lost = new AbortController();
+    const interrupted = fixture.host.allricePrincipal.withArchiveAuthority(
+      other,
+      lost.signal,
+      undefined,
+      () => fixture.host.workspaceRegistry.archiveSession(other),
+    );
+    try {
+      await Promise.race([checkingActivity.promise, interrupted]);
+      lost.abort(Error('Authority withdrawn during the native activity check'));
+      permitActivity.resolve();
+      await expect(interrupted).rejects.toThrow('Authority withdrawn');
+      expect(store).not.toHaveBeenCalled();
+      expect(fixture.host.workspaceRegistry.archivedSessionIds).not.toContain(
+        other,
+      );
+    } finally {
+      permitActivity.resolve();
+      await interrupted.catch(() => {});
+      removeActivity();
+    }
 
     // 2. Multi-hop grandchild subagent succeeds and denies claim if an ancestor is archived.
     const deepFollowId = randomUUID();

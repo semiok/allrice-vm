@@ -77,6 +77,7 @@ export async function readStageAAccountGuestFiles(
     'account-attachment-store.js',
     'attachment-diagnostics.js',
     'account-guest-runtime.js',
+    'account-metadata.js',
     'account-terminal-provider.js',
     'account-pending-recovery.js',
     'employee-session-native.js',

@@ -6,7 +6,7 @@ import * as database from '@allrice/database';
 import * as subagents from '@allrice/database/subagent-plugin';
 import * as teams from '@allrice/database/team-task-plugin';
 import { accountRootModelRoutingProof } from '@allrice/model-gateway';
-import { PostgresPersonVmStore } from '@allrice/person-vm';
+import { PersonVmError, PostgresPersonVmStore } from '@allrice/person-vm';
 import { deferred } from '../../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
@@ -65,6 +65,116 @@ function entry(previous?: DEntryAccountHostKey): Entry {
     },
   };
 }
+
+it('reports a Guest metadata receipt awaiting projection as active work', async () => {
+  const current = entry();
+  const signal = current.stop.signal;
+  const entries = new Map([[current.host.personId, current]]);
+  const input = {} as AccountHostInput;
+  const native = createAccountHostNative(input, entries);
+  const pending = vi.spyOn(native, 'antActivity');
+  const owner = {
+    revoked: signal,
+    readNativeActivity: vi.fn(async () => ({
+      complete: true,
+      work: new Set(),
+    })),
+  } as unknown as NativeWebOwner;
+  current.owner = owner;
+  const guest = createAccountHostInbox(input, entries, native).guestControl(
+    current,
+    current.job!,
+    owner,
+  );
+  pending.mockResolvedValueOnce({
+    busy: false,
+    revision: 0,
+    metadataPending: true,
+  });
+  await expect(guest.activity(signal)).resolves.toMatchObject({
+    state: 'known',
+    activeJobs: 1,
+  });
+  pending.mockResolvedValueOnce({
+    busy: false,
+    revision: 0,
+    metadataPending: false,
+  });
+  await expect(guest.activity(signal)).resolves.toMatchObject({
+    state: 'known',
+    activeJobs: 0,
+  });
+});
+
+it.each([true, false])(
+  'reads only the original metadata receipt after a post-dispatch 503 (confirmed = %s)',
+  async (confirmed) => {
+    const current = entry();
+    const signal = current.stop.signal;
+    const entries = new Map([[current.host.personId, current]]);
+    const input = {} as AccountHostInput;
+    const native = createAccountHostNative(input, entries);
+    const inbox = createAccountHostInbox(input, entries, native);
+    const commands: {
+      command: string;
+      args: { id: string; operationId: string };
+    }[] = [];
+    const checkWrite = vi.fn(async () => {});
+    const lost = new PersonVmError('PROVIDER_FAILED', {
+      cause: Object.assign(Error('unavailable after dispatch'), {
+        name: 'NativeAccountControlHttpError',
+        status: 503,
+      }),
+    });
+    const readAccountControl: NativeWebOwner['readAccountControl'] = async (
+      _secret,
+      body,
+      check,
+      active,
+      beforeSend,
+    ) => {
+      await check(active);
+      beforeSend?.();
+      const request = JSON.parse(body);
+      commands.push(request);
+      if (request.command === 'metadata-write') throw lost;
+      if (request.command === 'metadata-ack') return { value: null };
+      expect(request.command).toBe('metadata-receipt');
+      expect(request.args).toEqual({
+        id: 'root',
+        operationId: commands[0]?.args.operationId,
+      });
+      await check(active);
+      return {
+        value: confirmed
+          ? { state: 'written', value: { archived: true } }
+          : { state: 'missing' },
+      };
+    };
+    const owner = { revoked: signal, readAccountControl } as NativeWebOwner;
+    current.owner = owner;
+    const { history } = inbox.guestControl(current, current.job!, owner);
+    const write = history!.archive('root', true, false, signal, checkWrite);
+    if (confirmed)
+      await expect(write).resolves.toMatchObject({
+        archived: true,
+        acknowledge: expect.any(Function),
+      });
+    else await expect(write).rejects.toBe(lost);
+    expect(commands.map(({ command }) => command)).toEqual([
+      'metadata-write',
+      'metadata-receipt',
+    ]);
+    expect(checkWrite).toHaveBeenCalledOnce();
+    if (confirmed) {
+      await (await write).acknowledge?.();
+      expect(commands.at(-1)).toMatchObject({
+        command: 'metadata-ack',
+        args: commands[1]?.args,
+      });
+    }
+  },
+);
 
 it('keeps a canceled lease read in its root slot until the pool operation settles', async () => {
   const host = entry();

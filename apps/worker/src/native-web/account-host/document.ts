@@ -336,6 +336,7 @@ export function createAccountHostDocument(
       adapter: entry.adapter,
       revoked: guest.revoked,
       sessions: guest.sessions,
+      ...(guest.history && { history: guest.history }),
       employeeWorkspace: guest.employeeWorkspace,
       async antCollab(
         context: RequestContext,

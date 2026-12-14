@@ -3741,7 +3741,9 @@ export function applyNativeWebOwner(
                   ?.brandMediaSearchGrant?.(agent, input),
             );
           }
-          const terminalAttestations = createNativeRunTerminalAttestations();
+          const terminalAttestations = createNativeRunTerminalAttestations(
+            (session) => scope.sessions.flush(session),
+          );
           const currentSession = (sessionId) =>
             original(scope.sessions.get(sessionId));
           if (account) {

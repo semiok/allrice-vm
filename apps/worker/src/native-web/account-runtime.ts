@@ -16,6 +16,7 @@ import {
   getDatabase,
   isDEntryFirstEmployee,
   readCurrentPersonVmWakeRoster,
+  withContentPrincipalReadSnapshot,
   withDatabaseShortRead,
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
@@ -55,6 +56,10 @@ import {
 } from './account-host-supervisor.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import type { accountGuestHistory } from './account-guest-runtime.js';
+import type {
+  DEntryAccountMetadataAdmission,
+  DEntryAccountMetadataResult,
+} from '@allrice/database';
 import type { AccountHostInput } from './account-host/state.js';
 import { AccountAuthorityLeaseBusy } from '../d-entry/account-stream-authority.js';
 import {
@@ -85,7 +90,26 @@ export type StageAAccountGuestControl = Readonly<{
     ): Promise<void>;
   }>;
   sessions: DEntryEmployeeSessionNativePort;
-  history?: ReturnType<typeof accountGuestHistory>;
+  history?: Pick<
+    ReturnType<typeof accountGuestHistory>,
+    'readTitle' | 'readArchived'
+  > & {
+    rename(
+      id: string,
+      title: string,
+      signal: AbortSignal,
+      beforeWrite: DEntryAccountMetadataAdmission,
+    ): Promise<
+      DEntryAccountMetadataResult & ({ seq: number } | { archived: boolean })
+    >;
+    archive(
+      id: string,
+      archived: boolean,
+      stopActivity: boolean,
+      signal: AbortSignal,
+      beforeWrite: DEntryAccountMetadataAdmission,
+    ): Promise<DEntryAccountMetadataResult>;
+  };
   employeeWorkspace(
     employeeId: string,
     signal: AbortSignal,
@@ -1267,9 +1291,22 @@ export function createStageAAccountRuntime(input: {
                 checking,
                 (tx) => prove(tx, checking),
               )
-            : await withDatabaseShortRead(checking, prove, sql, {
-                repeatableRead: true,
-              });
+            : await withDatabaseShortRead(
+                checking,
+                (tx, live) =>
+                  withContentPrincipalReadSnapshot(
+                    tx,
+                    {
+                      actor: { type: 'user', id: host.personId },
+                      organizationId: host.organizationId,
+                      workspaceId: root.workspaceId,
+                      sessionId: address.loginId,
+                    },
+                    () => prove(tx, live),
+                  ),
+                sql,
+                { repeatableRead: true },
+              );
           assertWorkbenchLoginDeadline(deadline);
           checking.throwIfAborted();
           bindingChecked = true;
@@ -1654,6 +1691,7 @@ export function createStageAAccountRuntime(input: {
       identity: DEntryIdentity,
       signal: AbortSignal,
       observe?: true,
+      mode?: 'workbench',
     ) {
       const {
         organizationId,
@@ -1695,6 +1733,9 @@ export function createStageAAccountRuntime(input: {
           cwd: '/work/employees/' + employeeInstanceId,
         },
         signal,
+        undefined,
+        undefined,
+        mode,
       );
       const current = await runningControl(binding, signal, undefined, observe);
       if (

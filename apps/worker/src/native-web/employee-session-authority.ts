@@ -20,6 +20,7 @@ import {
   getDatabase,
   pinDEntryEmployeeSession,
   readCurrentWorkspaceWriteContext,
+  readDEntryAccountRootBirth,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readLockedPersonVmEmployeeInstructions,
@@ -38,6 +39,7 @@ import {
   type PersonVmBinding,
 } from '@allrice/person-vm';
 import { renderEmployeeInstructions } from './employee-instructions.js';
+import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 
 function deny(): never {
   throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
@@ -175,6 +177,7 @@ export function createEmployeeSessionAuthority(
       signal: AbortSignal,
       reuseNativeSessionId?: string,
       delegatedOperationId?: string,
+      mode?: 'workbench',
     ) {
       if (
         target.cwd !== '/work/employees/' + target.employeeInstanceId ||
@@ -203,6 +206,13 @@ export function createEmployeeSessionAuthority(
             return { kind: 'existing', existing } as const;
           }
           if (reuseNativeSessionId !== undefined) return deny();
+          if (mode === 'workbench') {
+            const birth = await readDEntryAccountRootBirth(tx, target);
+            if (!birth || birth.prior) throw new DataAccessError('not_found');
+            if (birth.pending)
+              throw Error('D_ENTRY_ACCOUNT_ROOT_CREATION_UNCONFIRMED');
+            if (!birth.explicit) throw new DataAccessError('not_found');
+          }
           const profile = await readLockedPersonVmEmployeeInstructions(tx, {
             ...target,
             ...current,
@@ -245,11 +255,21 @@ export function createEmployeeSessionAuthority(
 
       if (plan.kind === 'existing') {
         const { binding, preset } = plan.existing;
-        await prepare(context, host, target, binding, preset, signal);
         using presetLink = createLinkedAbortSignal([signal], {
           timeoutMs: nativePromptPreparationMs,
         });
-        await gate.assertPreset(binding, presetLink.signal);
+        await prepare(
+          context,
+          host,
+          target,
+          binding,
+          preset,
+          presetLink.signal,
+        ).catch((error: unknown) => {
+          if (mode === 'workbench' && error instanceof ApiSessionNotFound)
+            throw new DataAccessError('not_found');
+          throw error;
+        });
         return withAuthority(
           context,
           host,

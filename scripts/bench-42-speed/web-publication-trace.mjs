@@ -8,19 +8,19 @@ const symbol = Symbol.for('allrice.bench-42.web-publication');
 const use = "globalThis[Symbol.for('allrice.bench-42.web-publication')]";
 
 export function webPublicationSource(source) {
-  const publish = 'await publish(proof, token, publicationSignal, enqueue);';
+  const publish = 'await publish(proof, token, pinned, enqueue).catch(';
   const claim = 'followClaims.set(id, now);';
-  const join =
-    /else await publishSocket\(proof, enqueue\);\s+await sent;/u.exec(
-      source,
-    )?.[0];
+  const enqueue = 'sent = Promise.all(values.map(send));';
+  const join = /frameLog\.phase = 'browser-send';\s+await sent;/u.exec(
+    source,
+  )?.[0];
   if (!join) throw Error('BENCH_TRACE_ANCHOR_CHANGED web-publication-join');
   for (const [anchor, replacement, phase] of [
     [claim, claim + use + '("claim-sent", id);', 'claim'],
     [publish, use + '("pg-start", delivered.pin?.id);' + publish, 'pg-start'],
     [
-      'sent = send(delivered.frame);',
-      'sent = send(delivered.frame);' +
+      enqueue,
+      enqueue +
         use +
         '("pg-handoff", delivered.pin?.id);' +
         'void sent.then(() => ' +

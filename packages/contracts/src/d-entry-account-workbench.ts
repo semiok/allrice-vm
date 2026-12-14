@@ -206,7 +206,8 @@ export const accountRpcSchema = z
     ({ endpoint, teamThreadId }) =>
       teamThreadId === undefined ||
       endpoint === 'session/page' ||
-      endpoint === 'session/attachment',
+      endpoint === 'session/attachment' ||
+      endpoint === 'session/cancel',
   )
   .refine(({ endpoint, envelope }) => {
     const utf8 = new TextEncoder();

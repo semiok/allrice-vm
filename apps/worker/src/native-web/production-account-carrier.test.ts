@@ -801,6 +801,7 @@ describe('account browser directory', () => {
       parentSessionId: colleague.nativeSessionId,
     };
     const lateWithdrawalId = 'child-withdrawn-at-delivery';
+    const stoppedChild = { ...projectedChild, running: false };
     const ownedStatus = {
       type: 'emit',
       event: 'api-session/status',
@@ -830,6 +831,7 @@ describe('account browser directory', () => {
       finish = resolve;
     });
     let childRegistered = false;
+    let eventSnapshot: object | undefined;
     const attached = new Set<string>();
     async function* events(scopeId: string) {
       yield {
@@ -839,7 +841,9 @@ describe('account browser directory', () => {
       yield { scopeId, value: staleAdded };
       expect(roots).toEqual([root]);
       roots = [root, colleague];
+      eventSnapshot = { ...withdrawnChild, sessionId: lateWithdrawalId };
       yield { scopeId, value: lateStatus };
+      eventSnapshot = undefined;
       expect(roots).toEqual([root]);
       roots = [root, colleague];
       yield { scopeId, value: added };
@@ -851,8 +855,12 @@ describe('account browser directory', () => {
         added,
         settledStatus,
         reminderChanged,
-      ])
+      ]) {
+        eventSnapshot =
+          value === settledStatus ? stoppedChild : childWithPrivatePath;
         yield { scopeId, value };
+      }
+      eventSnapshot = undefined;
       attached.add('$events');
       await finished;
     }
@@ -886,7 +894,10 @@ describe('account browser directory', () => {
               async invokePage() {
                 return {
                   value: {
-                    items: [session, { ...idleChild, cwd: '/private' }],
+                    items: [
+                      session,
+                      eventSnapshot ?? { ...idleChild, cwd: '/private' },
+                    ],
                   },
                   attachments: [],
                 };
@@ -1074,9 +1085,10 @@ describe('account browser directory', () => {
       expect(
         received.filter((frame) => JSON.stringify(frame).includes(childId)),
       ).toEqual([
-        eventItem({ ...added, args: [{ ...child, updatedAt: 0 }] }),
+        eventItem({ ...added, args: [projectedChild] }),
         eventItem(ownedStatus),
         eventItem({ ...added, args: [projectedChild] }),
+        eventItem({ ...added, args: [stoppedChild] }),
         eventItem(settledStatus),
       ]);
       expect(received).toContainEqual(eventItem(background));

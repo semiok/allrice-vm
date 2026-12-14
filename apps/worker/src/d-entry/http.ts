@@ -21,6 +21,7 @@ import {
 import {
   authenticateSession,
   DataAccessError,
+  DEntryAccountMetadataConflict,
   requireDEntryNativeIdentity,
   getDEntryNativeRootPin,
   runDEntryAdmittedActivity,
@@ -87,6 +88,18 @@ export const dEntryHttpDefaults: DEntryHttpDependencies = {
   writeLegacySessionChange: (signal, operation) =>
     runDEntryCutoverWrite('legacy', signal, operation),
 };
+
+export class FollowPublicationUnavailable extends Error {
+  constructor(
+    readonly stage:
+      | 'follow-claim-capacity'
+      | 'follow-claim-timeout'
+      | 'follow-pin-expired'
+      | 'follow-host-busy',
+  ) {
+    super('ENTRY_ACTION_UNAVAILABLE');
+  }
+}
 export function dEntryBearer(request: IncomingMessage) {
   const value = request.headers.authorization;
   // Same opaque session-token grammar as the existing diagnostics listener.
@@ -161,6 +174,10 @@ function classifyDEntryDomainError(
   nodes: readonly object[],
 ): DEntryHttpProblem | undefined {
   for (const current of nodes) {
+    if (current instanceof FollowPublicationUnavailable)
+      return { status: 503, code: 'DEPENDENCY_UNAVAILABLE', retryable: true };
+    if (current instanceof DEntryAccountMetadataConflict)
+      return { status: 409, code: 'CONFLICT', retryable: false };
     if (current instanceof AccountAttachmentFailure) {
       switch (current.status) {
         case 400:

@@ -24,7 +24,7 @@ import {
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
   observeAccountRead,
-  openDEntryAccountThread,
+  prepareDEntryAccountThread,
   publishDEntryBrandMediaBootstrap,
   readDEntryAccountDirectory,
   readDEntryDelegationTeam,
@@ -822,19 +822,20 @@ export function createStageAAccountWorkbenchOwner(input: {
       using callerLink = createLinkedAbortSignal([signal, lifetime]);
       const caller = callerLink.signal;
       caller.throwIfAborted();
-      const initial = await openDEntryAccountThread(
+      const { chosen: initial, identity } = await prepareDEntryAccountThread(
         context,
         selection,
         undefined,
         caller,
       );
-      const identity = await requireDEntryNativeIdentity(context, initial);
       const { binding, control } = await readyHost(context, caller);
       const root = await runtime.openWorkbenchRoot(
         context,
         binding,
         identity,
         caller,
+        undefined,
+        'workbench',
       );
       const carrier = await input.openCarrier({
         initial: root,
@@ -875,6 +876,12 @@ export function createStageAAccountWorkbenchOwner(input: {
         const settled = () => writes.delete(operation);
         void operation.then(settled, settled);
         return operation;
+      }
+      function trackPresentationWrite<T>(write: () => Promise<T>) {
+        const tracked = () => trackWrite(write());
+        return input.withPresentationWrite
+          ? input.withPresentationWrite(control.host, tracked)
+          : tracked();
       }
       function dispose() {
         documentLifetime.dispose();
@@ -1119,15 +1126,11 @@ export function createStageAAccountWorkbenchOwner(input: {
           target = { ...selection, threadId };
         }
         const readThread = () =>
-          openDEntryAccountThread(next, target, operationId, signal);
-        const chosen =
-          observer === 'brand-media' && !operationId
+          prepareDEntryAccountThread(next, target, operationId, signal);
+        const { chosen, identity } =
+          observer && !operationId
             ? await observeAccountRead(signal, readThread)
             : await readThread();
-        const readIdentity = () => requireDEntryNativeIdentity(next, chosen);
-        const identity = observer
-          ? await observeAccountRead(signal, readIdentity)
-          : await readIdentity();
         signal.throwIfAborted();
         const root = await runtime.openWorkbenchRoot(
           next,
@@ -1135,6 +1138,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           identity,
           signal,
           observer ? true : undefined,
+          'workbench',
         );
         return { chosen, root };
       }
@@ -1292,16 +1296,44 @@ export function createStageAAccountWorkbenchOwner(input: {
               signal,
               navigation ? 'navigation' : undefined,
             );
-            await assertCurrent(next, signal, observe);
             // Reserve before reading so a newer directory publication wins.
             const mark = ++revision;
-            const snapshot = await readDEntryAccountDirectory(
-              next,
-              prepared.chosen,
-              binding.vmId,
-              signal,
-            );
-            await assertCurrent(next, signal, observe);
+            const read = (
+              active: AbortSignal,
+              transaction?: BusinessTransaction,
+            ) =>
+              readDEntryAccountDirectory(
+                next,
+                prepared.chosen,
+                binding.vmId,
+                active,
+                {
+                  transaction,
+                  ...(transaction && { allowArchivedAnchor: true }),
+                },
+              );
+            let snapshot: Awaited<ReturnType<typeof read>> | undefined;
+            if (runtime.checkWorkbenchRoute) {
+              await assertCurrent(next, signal, observe, async (tx, active) => {
+                snapshot = await read(active, tx);
+              });
+              if (!snapshot) throw denied();
+            } else {
+              snapshot = await read(signal);
+              await assertCurrent(next, signal, observe);
+            }
+            if (
+              !snapshot.roots.some(
+                (root) =>
+                  root.threadId === prepared.root.threadId &&
+                  root.employeeInstanceId ===
+                    prepared.root.employeeInstanceId &&
+                  root.vmId === prepared.root.vmId &&
+                  root.nativeSessionId === prepared.root.nativeSessionId &&
+                  root.nativeWorkspaceId === prepared.root.nativeWorkspaceId,
+              )
+            )
+              throw new DataAccessError('not_found');
             const receipt = {
               threadId: prepared.chosen.threadId,
               directory: { revision: mark, ...snapshot },
@@ -1405,58 +1437,54 @@ export function createStageAAccountWorkbenchOwner(input: {
           },
           changeSession(next, { selection, change }, signal) {
             if (retiring) throw denied();
-            const operation = (async (): ReturnType<
-              NonNullable<DEntryAccountDocument['changeSession']>
-            > => {
-              await assertCurrent(next, signal);
-              const current = await runtime.runningControl(binding, signal);
-              if (
-                !current.history ||
-                !sameDEntryAccountHost(control.host, current.host) ||
-                control.jobId !== current.jobId
-              )
-                throw new DEntryNativeUnavailable();
-              const history = current.history;
-              const session = () =>
-                authorizeSessionHistoryOwner(
-                  next,
-                  selection.workspaceId,
-                  selection.threadId,
-                );
-              const before = await session();
-              if (
-                before.employeeInstanceId !== selection.employeeInstanceId ||
-                before.visibility !== 'private'
-              )
-                throw denied();
-              let result;
-              try {
-                result = await writeDEntryAccountSessionMetadata(
-                  next,
-                  selection,
-                  control.host,
-                  change,
+            return trackPresentationWrite(
+              async (): ReturnType<
+                NonNullable<DEntryAccountDocument['changeSession']>
+              > => {
+                await assertCurrent(next, signal);
+                const current = await runtime.runningControl(binding, signal);
+                if (
+                  !current.history ||
+                  !sameDEntryAccountHost(control.host, current.host) ||
+                  control.jobId !== current.jobId
+                )
+                  throw new DEntryNativeUnavailable();
+                const history = current.history;
+                const session = () =>
+                  authorizeSessionHistoryOwner(
+                    next,
+                    selection.workspaceId,
+                    selection.threadId,
+                  );
+                using operationLink = createLinkedAbortSignal([
                   signal,
-                  (id, active, beforeNativeWrite) =>
-                    PostgresPersonVmStore.withDedicatedReads(async () => {
+                  revoked,
+                ]);
+                let result;
+                try {
+                  result = await writeDEntryAccountSessionMetadata(
+                    next,
+                    selection,
+                    control.host,
+                    change,
+                    operationLink.signal,
+                    async (id, active, beforeNativeWrite) => {
                       if ('title' in change) {
                         // An explicit rename pins even an identical automatic title.
-                        await beforeNativeWrite();
-                        await history.rename(id, change.title, active);
-                        const title = await history.readTitle(id, active);
-                        if (title === undefined)
-                          throw new DEntryNativeUnavailable();
-                        return { title };
+                        return history.rename(
+                          id,
+                          change.title,
+                          active,
+                          beforeNativeWrite,
+                        );
                       }
-                      const archived = await history.readArchived(id, active);
-                      if (archived === change.archived) return { archived };
-                      await beforeNativeWrite();
                       try {
-                        await history.archive(
+                        return await history.archive(
                           id,
                           change.archived,
                           'stopActivity' in change && !!change.stopActivity,
                           active,
+                          beforeNativeWrite,
                         );
                       } catch (error) {
                         const fault =
@@ -1469,26 +1497,24 @@ export function createStageAAccountWorkbenchOwner(input: {
                           return { activity: fault.data.details.activity };
                         throw error;
                       }
-                      return {
-                        archived: await history.readArchived(id, active),
-                      };
-                    }),
-                );
-              } catch (error) {
-                if (
-                  'archived' in change &&
-                  error instanceof EmployeeInstanceError &&
-                  error.code === 'instance_archived'
-                )
-                  return { state: 'employee_archived' };
-                throw error;
-              }
-              await assertCurrent(next, signal);
-              return result
-                ? { state: 'active', activity: result.activity }
-                : { state: 'changed', session: await session() };
-            })();
-            return trackWrite(operation);
+                    },
+                    current.jobId,
+                  );
+                } catch (error) {
+                  if (
+                    'archived' in change &&
+                    error instanceof EmployeeInstanceError &&
+                    error.code === 'instance_archived'
+                  )
+                    return { state: 'employee_archived' };
+                  throw error;
+                }
+                await assertCurrent(next, signal);
+                return result
+                  ? { state: 'active', activity: result.activity }
+                  : { state: 'changed', session: await session() };
+              },
+            );
           },
           rpc(next, request, signal) {
             if (request.endpoint === 'workspace/archiveSession')
@@ -1503,13 +1529,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             if (!joinsAccountPresentationWrite(request))
               return rpc(next, request, signal);
             if (retiring) throw denied();
-            const write = () => trackWrite(rpc(next, request, signal));
-            // Rename and archive already hold the database writer. Settings
-            // use the native presentation RPC without that physical fence.
-            return request.endpoint === 'settings/mutate' &&
-              input.withPresentationWrite
-              ? input.withPresentationWrite(control.host, write)
-              : write();
+            return trackPresentationWrite(() => rpc(next, request, signal));
           },
           ...(carrier.task.steerQueued && {
             steerQueued(next, input, signal) {

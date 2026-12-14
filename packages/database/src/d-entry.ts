@@ -29,7 +29,10 @@ import {
   readDEntryReleasePolicy,
 } from './d-entry-release-policy.ts';
 import { getDatabase } from './core/client.ts';
-import { readContentPrincipal } from './content-maintenance.ts';
+import {
+  readContentPrincipal,
+  usesContentPrincipalReadSnapshot,
+} from './content-maintenance.ts';
 import { readDEntryCutoverState } from './d-entry-account-cutover.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import {
@@ -37,7 +40,29 @@ import {
   accountDelegationPublished,
 } from './d-entry-delegation.ts';
 import { personalInstanceNameSql } from './employees/employee-instance-policy.ts';
-import { readChatExecutionGeneration } from './conversation/execution-generation.ts';
+
+type EntryReader = ReturnType<typeof getDatabase> | TransactionSql;
+
+/** Correlate a business thread (s) with its immutable account root evidence. */
+export function accountThreadRootRecorded(
+  sql: EntryReader,
+  currentDisk?: true,
+) {
+  return sql`exists (
+    select 1 from allrice_d_entry_employee_root_claims c where c.thread_id=s.id
+      ${currentDisk ? sql`and c.vm_id=v.vm_id` : sql``}
+    union all
+    select 1 from allrice_d_entry_employee_sessions b
+      where b.thread_id=s.id and b.parent_native_session_id is null
+      ${currentDisk ? sql`and b.vm_id=v.vm_id` : sql``}
+  )`;
+}
+
+/** The current physical VM row (v) can retain a root across a stopped lease. */
+export function accountThreadRootOnDisk(sql: EntryReader) {
+  return sql`(not (v.phase='deleted' and not v.disk_retained)
+    and ${accountThreadRootRecorded(sql, true)})`;
+}
 
 function activeDirectoryAssignments(sql: TransactionSql) {
   return sql`
@@ -333,19 +358,27 @@ export async function requireDEntryNativeIdentity(
     ...proofArgs,
   );
   const sql = proof?.tx ?? getDatabase();
-  if (
-    !(await readDEntryOrganizationRelease(identity, sql)).released ||
-    (identity.threadId &&
-      // resolveDEntryIdentity has already authorized this exact owner and
-      // thread. The birth generation is immutable for that business row.
-      (await readChatExecutionGeneration(sql, {
-        organizationId: identity.organizationId,
-        workspaceId: identity.workspaceId,
-        ownerId: identity.personId,
-        sessionId: identity.threadId,
-      })) !== '4.0')
-  )
+  if (!(await readDEntryOrganizationRelease(identity, sql)).released)
     throw new DataAccessError('authorization_denied');
+  if (identity.threadId) {
+    // The same read that checks execution generation also rejects a known
+    // prior-disk origin. This includes a saved Workbench selection before it
+    // can bypass the no-thread discovery path.
+    const [thread] = await sql<
+      { execution_generation: string; disk_unavailable: boolean }[]
+    >`select s.execution_generation,
+        case when v.vm_id is null or ${accountThreadRootOnDisk(sql)} then false
+             else ${accountThreadRootRecorded(sql)} end as disk_unavailable
+      from allrice_chat_sessions s
+      left join person_virtual_machines v
+        on v.person_id=s.owner_id and v.organization_id=s.organization_id
+      where s.id=${identity.threadId} and s.organization_id=${identity.organizationId}
+        and s.workspace_id=${identity.workspaceId} and s.owner_id=${identity.personId}`;
+    if (!thread) throw new DataAccessError('not_found');
+    if (thread.execution_generation !== '4.0')
+      throw new DataAccessError('authorization_denied');
+    if (thread.disk_unavailable) throw new DataAccessError('not_found');
+  }
   return identity;
 }
 
@@ -879,25 +912,33 @@ export async function readDEntryEmployeeDirectoryProjection(
       roots: account?.roots ?? [],
       nextCursor: account?.nextCursor ?? null,
       revision: policy.revision,
+      principal,
     };
   };
   const result = await (options.transaction
     ? read(options.transaction)
     : getDatabase().begin('isolation level repeatable read read only', read));
-  const currentPrincipal =
-    !employee || options.accountVmId
-      ? await readContentPrincipal(scope, options.transaction)
-      : undefined;
-  const current = employee
-    ? sameDEntryIdentity(
-        await requireDEntryNativeIdentity(context, selection),
-        employee,
-      )
-    : Boolean(currentPrincipal);
-  const currentPolicy = await readDEntryReleasePolicy(options.transaction);
+  // The transaction branch uses one repeatable-read snapshot supplied by
+  // account admission. The outer publisher still verifies live authority.
+  let currentPrincipal: Awaited<ReturnType<typeof readContentPrincipal>> =
+    result.principal;
+  if (
+    !options.transaction ||
+    !usesContentPrincipalReadSnapshot(scope, options.transaction)
+  ) {
+    if (!employee || options.accountVmId)
+      currentPrincipal = await readContentPrincipal(scope, options.transaction);
+    const current = employee
+      ? sameDEntryIdentity(
+          await requireDEntryNativeIdentity(context, selection),
+          employee,
+        )
+      : Boolean(currentPrincipal);
+    const currentPolicy = await readDEntryReleasePolicy(options.transaction);
+    if (!current || currentPolicy.revision !== result.revision)
+      throw new DataAccessError('authorization_denied');
+  }
   signal.throwIfAborted();
-  if (!current || currentPolicy.revision !== result.revision)
-    throw new DataAccessError('authorization_denied');
   return {
     workspace: {
       organizationId: identity.organizationId,

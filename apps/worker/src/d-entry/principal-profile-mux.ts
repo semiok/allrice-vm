@@ -35,7 +35,11 @@ import {
 } from '@allrice/d-entry-principal/types';
 import { DataAccessError, EmployeeInstanceError } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
-import { dEntryBearer, dEntryHttpProblem } from './http.js';
+import {
+  dEntryBearer,
+  dEntryHttpProblem,
+  FollowPublicationUnavailable,
+} from './http.js';
 import { controlTitleTargets, snapshotTitleTarget } from './native-title.js';
 import { subscribeScheduleChanges } from './schedule-changes.js';
 import {
@@ -83,6 +87,12 @@ function followedSessionId(frame: Frame) {
 export function pageRemoteFailure(error: unknown) {
   if (error instanceof DEntryPageAuthorityDenied)
     return pageRemoteFailure(error.reason);
+  if (error instanceof FollowPublicationUnavailable)
+    return {
+      code: 'gateway/unavailable',
+      message: error.message,
+      details: { stage: error.stage },
+    };
   if (error instanceof DEntryNativeRootRejected)
     return {
       code: 'gateway/unavailable',
@@ -103,9 +113,20 @@ export function pageRemoteFailure(error: unknown) {
   )
     return { code: error.code, message: error.message, details: error.details };
   const status = dEntryHttpProblem(error).status;
-  if (status === 400 || status === 404)
+  if (status === 409)
     return {
-      code: 'gateway/forbidden',
+      code: 'gateway/unavailable',
+      message: 'ENTRY_ACTION_UNAVAILABLE',
+      details: { status },
+    };
+  if (status === 401 || status === 403 || status === 404 || status === 400)
+    return {
+      code:
+        status === 401
+          ? 'gateway/unauthorized'
+          : status === 400
+            ? 'gateway/protocol'
+            : 'gateway/forbidden',
       message: 'ENTRY_ACTION_UNAVAILABLE',
       details: {},
     };
