@@ -357,7 +357,10 @@ export async function assertDEntryTeamReturnDisclosures(
 }
 
 export function createIntakeMethods(
-  transaction: QueueTransactions['transaction'],
+  {
+    transaction,
+    readSnapshot,
+  }: Pick<QueueTransactions, 'transaction' | 'readSnapshot'>,
   options: { requireCutover?: boolean },
 ) {
   async function enqueue(
@@ -746,11 +749,15 @@ export function createIntakeMethods(
         const { assertDEntryAccountHostWriter } =
           await import('../d-entry-account-host.ts');
         await assertDEntryAccountHostWriter(tx, host, false, true);
-        const [dismissed] = await tx`update allrice_d_entry_task_queue
-          set input=jsonb_set(input,'{teamReturnDismissed}','true'::jsonb)
+        const [dismissed] = await tx`with candidate as (
+          select id from allrice_d_entry_task_queue
           where id=${runId} and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId} and source='prompt' and state in ('succeeded','failed')
-            and input->>'teamReturnDismissed' is distinct from 'true' returning id`;
+            and input->>'teamReturnDismissed' is distinct from 'true'
+          for update nowait
+        ) update allrice_d_entry_task_queue q
+          set input=jsonb_set(q.input,'{teamReturnDismissed}','true'::jsonb)
+          from candidate where q.id=candidate.id returning q.id`;
         if (dismissed)
           await stageDEntryTaskWake(tx, {
             personId: host.personId,
@@ -768,6 +775,7 @@ export function createIntakeMethods(
       address: DEntryEmployeeSessionAddress,
       id: string | undefined,
       requestId?: string,
+      signal?: AbortSignal,
     ) {
       if (
         (!id && !requestId) ||
@@ -778,7 +786,7 @@ export function createIntakeMethods(
       )
         return deny();
       const taskId = id === undefined ? undefined : UuidSchema.parse(id);
-      return transaction(async (tx) => {
+      const receipt = async (tx: TransactionSql) => {
         await tx`set local lock_timeout = '500ms'`;
         await tx`set local statement_timeout = '1500ms'`;
         if (options.requireCutover) {
@@ -817,7 +825,7 @@ export function createIntakeMethods(
             await readContentPrincipal(
               { ...context, workspaceId: row.workspace_id },
               tx,
-              true,
+              !signal,
             )
           )?.writable
         )
@@ -827,7 +835,8 @@ export function createIntakeMethods(
           state: row.state,
           nativeAccepted: row.native_accepted,
         };
-      });
+      };
+      return signal ? readSnapshot(signal, receipt) : transaction(receipt);
     },
 
     /** One bounded account read for all pending HTTP waits after a lost

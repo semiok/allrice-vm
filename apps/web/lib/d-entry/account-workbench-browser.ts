@@ -2602,7 +2602,10 @@ export function createAccountWorkbenchBrowser(
                 caller,
               );
             async function requestPromptReceipt() {
-              if (!prompt.requestId) return new Response(null, { status: 403 });
+              if (!prompt.requestId)
+                return runMutatingWrite(() =>
+                  requestRpc(submittedEnvelope, active),
+                );
               const originalRequestId = prompt.requestId;
               let taskId: string | undefined;
               function readPending(reply: Response) {

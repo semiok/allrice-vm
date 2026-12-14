@@ -1314,7 +1314,8 @@ export function createAccountHostTaskRuntime(
                   );
                   if (!offered) throw unavailable();
                 } catch (error) {
-                  if (!offered) throw rejectedBeforeSend?.error ?? error;
+                  if (!offered)
+                    throw rejectedBeforeSend?.error ?? wire.error ?? error;
                   rejected =
                     !!error &&
                     typeof error === 'object' &&

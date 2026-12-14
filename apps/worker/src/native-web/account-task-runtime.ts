@@ -892,7 +892,13 @@ export function createAccountTaskRuntime(input: {
           checking.throwIfAborted();
           const revision = wake.snapshot();
           const receipt = await waitForPromptFact(
-            queue.readPromptAcceptance(context, target, taskId, requestId),
+            queue.readPromptAcceptance(
+              context,
+              target,
+              taskId,
+              requestId,
+              checking,
+            ),
             checking,
           );
           checking.throwIfAborted();

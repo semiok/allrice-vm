@@ -9,6 +9,7 @@ import {
   DEntryAccountHostFenceError,
   createDEntryAccountReadBudget,
   getDatabase,
+  withAccountHostSnapshot,
   withDatabaseShortRead,
   waitForDEntryAccountRead,
   type DEntryAccountReadBudget,
@@ -441,31 +442,36 @@ export function createAccountHostReverseService(
                     }),
                 );
               }
-              const read = () =>
-                withDatabaseShortRead(
-                  checking,
-                  async (transaction, active) => {
-                    lookupStage = 'exact-host';
-                    await assertExact(entry, active, true, job.jobId, {
+              const source = getDatabase();
+              const project: Parameters<
+                typeof withAccountHostSnapshot<
+                  Awaited<ReturnType<typeof currentOrigin>>
+                >
+              >[2] = async (transaction, active) => {
+                lookupStage = 'exact-host';
+                await assertExact(entry, active, true, job.jobId, {
+                  transaction,
+                });
+                if (batchSessionRead) {
+                  lookupStage = 'projection';
+                  batchSessions =
+                    await readCurrentAccountGuestDelegationSessions(
+                      entry.host,
+                      body.args.ids,
+                      active,
                       transaction,
+                    );
+                  return null;
+                }
+                lookupStage = 'root-origin';
+                return currentOrigin(entry, id, active, { transaction });
+              };
+              const read = () =>
+                PostgresPersonVmStore.usesDedicatedReads()
+                  ? withAccountHostSnapshot(source, checking, project)
+                  : withDatabaseShortRead(checking, project, source, {
+                      repeatableRead: true,
                     });
-                    if (batchSessionRead) {
-                      lookupStage = 'projection';
-                      batchSessions =
-                        await readCurrentAccountGuestDelegationSessions(
-                          entry.host,
-                          body.args.ids,
-                          active,
-                          transaction,
-                        );
-                      return null;
-                    }
-                    lookupStage = 'root-origin';
-                    return currentOrigin(entry, id, active, { transaction });
-                  },
-                  getDatabase(),
-                  { repeatableRead: true },
-                );
               return watchesToolGrants
                 ? readAccountToolLease(entry, id, checking, read)
                 : read();

@@ -596,7 +596,7 @@ it.each([
   { command: 'read-ant-collab-grant', pinsJob: true },
   { command: 'read-subagent-grant', pinsJob: true },
   { command: 'watch-tool-grants', pinsJob: true },
-  { command: 'read-model', pinsJob: false },
+  { command: 'read-model', pinsJob: true },
 ])(
   'opts $command into a bounded physical VM proof',
   async ({ command, pinsJob }) => {
@@ -632,18 +632,15 @@ it.each([
     await expect(service.resolve(request, current.host, signal)).rejects.toBe(
       rejected,
     );
-    const sharedShortRead =
-      command === 'watch-tool-grants' ||
-      command === 'read-session' ||
-      command === 'read-sessions';
+
     expect(assertExact).toHaveBeenCalledExactlyOnceWith(
       current,
       expect.any(AbortSignal),
       true,
       pinsJob ? current.job!.jobId : undefined,
-      sharedShortRead ? { transaction } : { shortRead: true },
+      { transaction },
     );
-    expect(snapshot).toHaveBeenCalledTimes(sharedShortRead ? 1 : 0);
+    expect(snapshot).toHaveBeenCalledOnce();
     expect(dispatch).not.toHaveBeenCalled();
   },
 );
@@ -742,6 +739,15 @@ it('keeps a reverse grant proof off the short-read queue during its Team prefere
   const writes = (current.teamPreferenceWrites = new Set([marker]));
   const rejected = Error('stop after selecting the proof reader');
   const dedicated: boolean[] = [];
+  const transaction = {} as BusinessTransaction;
+  const source = {} as ReturnType<typeof database.getDatabase>;
+  vi.spyOn(database, 'getDatabase').mockReturnValue(source);
+  const normalProof = vi
+    .spyOn(database, 'withDatabaseShortRead')
+    .mockImplementation((active, read) => read(transaction, active));
+  const reservedProof = vi
+    .spyOn(database, 'withAccountHostSnapshot')
+    .mockImplementation((_source, active, read) => read(transaction, active));
   const assertExact = vi.fn(async () => {
     dedicated.push(PostgresPersonVmStore.usesDedicatedReads() === true);
     throw rejected;
@@ -777,11 +783,21 @@ it('keeps a reverse grant proof off the short-read queue during its Team prefere
   writes.delete(marker);
   await grant(marker.rootId);
   expect(dedicated).toEqual([true, false, false, false]);
+  expect(reservedProof).toHaveBeenCalledExactlyOnceWith(
+    source,
+    expect.any(AbortSignal),
+    expect.any(Function),
+  );
+  expect(normalProof).toHaveBeenCalledTimes(3);
 });
 
 it('rejects a pooled model proof when the Host is revoked while the read is pending', async () => {
   const current = entry();
   const proofStarted = deferred<AbortSignal>();
+  const transaction = {} as BusinessTransaction;
+  vi.spyOn(database, 'withDatabaseShortRead').mockImplementation(
+    (active, read) => read(transaction, active),
+  );
   const proofFinished = deferred<void>();
   const assertExact = async (_entry: Entry, checking: AbortSignal) => {
     proofStarted.resolve(checking);

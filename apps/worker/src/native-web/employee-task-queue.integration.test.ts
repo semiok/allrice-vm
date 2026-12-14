@@ -3205,14 +3205,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           Object.assign(Error('fixture response lost'), { code: 'ECONNRESET' });
         const lost = () =>
           new PersonVmError('PROVIDER_FAILED', { cause: reset() });
-        const socketFault = new AsyncLocalStorage<'before' | 'after'>();
+        const socketFault = new AsyncLocalStorage<
+          'before' | 'after' | 'unknown'
+        >();
         const httpRequests = channel('http.client.request.created');
         const injectSocketFault = (event: unknown) => {
           const fault = socketFault.getStore();
           const request = (event as { request: ClientRequest }).request;
           if (request.path !== '/api/allricePrincipal/invokeScoped') return;
-          if (fault === 'before')
-            request.once('socket', (socket) => socket.destroy());
+          if (fault === 'before' || fault === 'unknown') {
+            const end = request.end;
+            // Fail at the real transport boundary, after the local handoff
+            // has become possible but before sending fixture bytes.
+            request.end = function (...args: unknown[]) {
+              request.destroy(reset());
+              return Reflect.apply(end, this, args);
+            } as typeof request.end;
+          }
           if (fault === 'after')
             request.prependOnceListener(
               'response',
@@ -3243,7 +3252,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     const plan = plansById.get(call.args.request.requestId);
                     if (!plan) throw Error('Unexpected fixture prompt');
                     plan.attempts.push(call.scopeId);
-                    if (plan.fault === 'unknown') throw lost();
+                    if (plan.fault === 'unknown')
+                      return socketFault.run('unknown', () =>
+                        scope.invoke(call, checking),
+                      );
                     if (
                       plan.fault === 'after' ||
                       (plan.fault === 'before' && plan.attempts.length === 1)
@@ -4099,7 +4111,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
   it('records only a positive exact lost Inbox ACK before recovering a joined Host', async () => {
     const f = await setup({ productionFence: true });
-    const enqueued = await f.prompt(f.a);
+    const requestId = randomUUID();
+    const enqueued = await f.prompt(f.a, requestId);
     const reserved = (await f.queue.reserve(f.initial))!;
     const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
     const ack = acceptance(armed);
@@ -4138,12 +4151,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       cursor: ack.cursor,
     });
     await expect(
-      f.queue.readPromptAcceptance(
-        f.context,
-        f.a,
-        undefined,
-        enqueued.requestId,
-      ),
+      f.queue.readPromptAcceptance(f.context, f.a, undefined, requestId),
     ).resolves.toEqual({
       taskId: enqueued.id,
       state: 'running',
@@ -6678,11 +6686,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           tx`select id from allrice_chat_sessions where id=${c.root.threadId} for update`,
         () => returnToLead(grant),
       );
-      await expectHostUnlocked(
-        async (tx) =>
-          tx`select id from allrice_d_entry_task_queue where id=${lead.id} for update`,
-        () => queue.dismissTeamReturn(host, lead.id, signal),
-      );
+      await db.begin(async (tx) => {
+        await tx`select id from allrice_d_entry_task_queue where id=${lead.id} for update`;
+        await expect(
+          waitForPromptFact(
+            queue.dismissTeamReturn(host, lead.id, signal),
+            AbortSignal.timeout(450),
+          ),
+        ).rejects.toMatchObject({ code: '55P03' });
+        await db.begin(async (pty) => {
+          const [unlocked] =
+            await pty`select generation from allrice_d_entry_account_hosts
+            where person_id=${host.personId} for update nowait`;
+          expect(unlocked?.generation).toBe(host.generation);
+        });
+      });
     }
     await expect(returnToLead(randomUUID())).rejects.toMatchObject({
       code: 'authorization_denied',

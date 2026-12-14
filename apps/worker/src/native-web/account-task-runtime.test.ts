@@ -108,6 +108,7 @@ it('returns a committed pending ticket in five seconds and polls it without anot
       expect.objectContaining({ nativeSessionId }),
       undefined,
       requestId,
+      expect.any(AbortSignal),
     );
     const receipt = await runtime.prompt(
       context,
@@ -125,6 +126,7 @@ it('returns a committed pending ticket in five seconds and polls it without anot
       expect.objectContaining({ nativeSessionId }),
       taskId,
       requestId,
+      expect.any(AbortSignal),
     );
     expect(enqueuePrompt).toHaveBeenCalledOnce();
   } finally {
