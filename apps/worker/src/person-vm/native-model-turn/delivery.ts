@@ -140,6 +140,7 @@ export function createTurnDelivery(dependencies: {
         Boolean(entry.dispatched);
       return {
         signal: entry.delivery,
+        ...(account.withSkillDelivery && { coalescePayload: true as const }),
         canDispatch() {
           if (calls.get(call.native.callId) !== entry) return reject();
           return entry.canDispatchDelivery?.() ?? false;

@@ -741,11 +741,12 @@ export function installPrincipalSkillProvider(
       completedLoads.delete(exec);
       return loaded;
     },
-    observedModelRevision(name: string) {
+    observedSkillRevision(name: string, modelInvocable = true) {
       const catalog = current.getStore()?.catalog;
       return catalog && !catalog.changed.aborted
         ? catalog.entries.find(
-            (skill) => skill.name === name && skill.modelInvocable,
+            (skill) =>
+              skill.name === name && skill.modelInvocable === modelInvocable,
           )?.revision
         : undefined;
     },

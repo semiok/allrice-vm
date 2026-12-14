@@ -900,7 +900,9 @@ export async function executeVocationalCall(input: {
       );
     })
     .catch(report('delivery'));
+  const rejected = result instanceof DEntryVocationalInputError;
   const resourceSource =
+    !rejected &&
     tool.ref === 'workspace.skill.read' &&
     result &&
     typeof result === 'object' &&
@@ -919,7 +921,7 @@ export async function executeVocationalCall(input: {
     throw unavailable();
   }
   signal.throwIfAborted();
-  if (result instanceof DEntryVocationalInputError)
+  if (rejected)
     return skillResourceRejection(
       result,
       pinned,

@@ -18,7 +18,7 @@ import { z } from 'zod';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import { readLiveEmployeePanelIdentity } from '../employee-panels-access.ts';
-import { readOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
+import { readSealedOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
 import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import { skillBytesChecksum } from '../skill-bundles.ts';
 import type { ContentTx } from './employee-content-model.ts';
@@ -64,53 +64,13 @@ function increasedVersion(current: string, next: string) {
   return first !== -1 && updated[first]! > old[first]!;
 }
 
-let cachedOfficialSkillNames: Promise<ReadonlySet<string>> | null = null;
-
-function waitForAbort<T>(
-  promise: Promise<T>,
-  signal?: AbortSignal,
-): Promise<T> {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener('abort', onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
-/**
- * Load the static official vocational skill names once per process so
- * advisory-locked transactions never perform disk JSON reads while holding locks.
- */
-export function loadOfficialAuthoredSkillNames(
+/** Read the immutable release namespace validated at process startup. */
+export async function loadOfficialAuthoredSkillNames(
   signal?: AbortSignal,
 ): Promise<ReadonlySet<string>> {
   signal?.throwIfAborted();
-  if (!cachedOfficialSkillNames) {
-    const load = readOfficialSkillSources(
-      undefined,
-      vocationalManagedTools,
-    ).then(
-      ({ skills }) =>
-        new Set(skills.map((skill) => skill.name)) as ReadonlySet<string>,
-      (error) => {
-        if (cachedOfficialSkillNames === load) cachedOfficialSkillNames = null;
-        throw error;
-      },
-    );
-    cachedOfficialSkillNames = load;
-  }
-  return waitForAbort(cachedOfficialSkillNames, signal);
+  const { skills } = readSealedOfficialSkillSources(vocationalManagedTools);
+  return new Set(skills.map(({ name }) => name));
 }
 
 async function findAuthorizedExistingDraft(

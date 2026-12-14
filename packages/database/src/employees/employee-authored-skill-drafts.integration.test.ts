@@ -3,7 +3,6 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   employeeSkillAuthorRef,
   personalSkillLimits,
-  vocationalManagedTools,
 } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../core/client.ts';
@@ -697,44 +696,31 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
-    it('never performs disk readOfficialSkillSources while holding the authored-skill-drafts advisory lock', async () => {
+    it('stages the first draft from the boot-verified names with the Run locked', async () => {
       const scenario = await seedScenario();
       const { db, context, session, runId, insertWitness, buildInput } =
         scenario;
-      const lockKey = `authored-skill-drafts:${session.organizationId}:${session.personId}`;
-      let lockHeldDuringRead = false;
-      const originalRead = vocationalSources.readOfficialSkillSources;
       const readSpy = vi
         .spyOn(vocationalSources, 'readOfficialSkillSources')
-        .mockImplementation(async (...args) => {
-          // The probe must use a different connection from staging, and its
-          // lock must leave with that transaction even when the pool is warm.
-          const [probe] = await db.begin(
-            (probeTx) =>
-              probeTx<{ locked: boolean }[]>`
-              select pg_try_advisory_xact_lock(hashtextextended(${lockKey}, 0)) as locked`,
-          );
-          if (!probe?.locked) lockHeldDuringRead = true;
-          return originalRead(...args);
-        });
-
+        .mockRejectedValue(
+          new Error('release catalog must already be verified'),
+        );
       const callId1 = `call-${randomUUID()}`;
       const witness1 = await insertWitness(callId1);
-      const id1 = await db.begin((tx) =>
-        stageEmployeeAuthoredSkill(
+      const id1 = await db.begin(async (tx) => {
+        await tx`select id from allrice_runs where id=${runId} for no key update`;
+        return stageEmployeeAuthoredSkill(
           tx,
           context,
           session,
           { runId, witnessId: witness1, callId: callId1 },
           buildInput(`custom-skill-${randomUUID().slice(0, 6)}`),
-          new AbortController().signal,
-        ),
-      );
+          AbortSignal.timeout(3_000),
+        );
+      });
       expect(id1).toBeTruthy();
-      expect(lockHeldDuringRead).toBe(false);
+      expect(readSpy).not.toHaveBeenCalled();
 
-      // Subsequent staging calls hit the in-memory immutable catalog set: 0 disk reads inside tx.
-      const callsAfterFirst = readSpy.mock.calls.length;
       const callId2 = `call-${randomUUID()}`;
       const witness2 = await insertWitness(callId2);
       const id2 = await db.begin((tx) =>
@@ -748,14 +734,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ),
       );
       expect(id2).toBeTruthy();
-      expect(readSpy.mock.calls.length).toBe(callsAfterFirst);
+      expect(readSpy).not.toHaveBeenCalled();
 
       // Explicit preloading outside tx also guarantees zero disk reads inside tx.
       const preloaded = await loadOfficialAuthoredSkillNames();
       expect(preloaded.size).toBeGreaterThan(0);
-      const officialName = (
-        await originalRead(undefined, vocationalManagedTools)
-      ).skills[0]!.name;
+      const [officialName] = preloaded;
+      if (!officialName) throw Error('Missing official Skill fixture');
       const callId3 = `call-${randomUUID()}`;
       const witness3 = await insertWitness(callId3);
       await expect(

@@ -131,14 +131,25 @@ export async function send(
   assertObserved?: () => void,
   settledUsage?: Extract<StreamChunk, { type: 'usage' }>,
 ): Promise<void> {
+  // Keep usage and terminal frames in the same guarded write.
+  const frame =
+    (settledUsage ? encodeModelFrame(settledUsage) : '') +
+    encodeModelFrame(chunk);
+  return sendModelFrames(response, frame, signal, assertObserved);
+}
+
+export function encodeModelFrame(chunk: StreamChunk) {
+  return JSON.stringify(chunk) + '\n';
+}
+
+export async function sendModelFrames(
+  response: ServerResponse,
+  frame: string,
+  signal: AbortSignal,
+  assertObserved?: () => void,
+) {
   signal.throwIfAborted();
   if (response.destroyed) throw new ModelGatewayError('ADMISSION_CLOSED');
-  // Keep the two NDJSON frames in one guarded write. In particular, a Team
-  // disclosure grant cannot be carried across an await between the frames.
-  const frame =
-    (settledUsage ? JSON.stringify(settledUsage) + '\n' : '') +
-    JSON.stringify(chunk) +
-    '\n';
   assertObserved?.();
   if (response.write(frame)) return;
   await new Promise<void>((resolve, reject) => {

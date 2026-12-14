@@ -140,6 +140,8 @@ export interface ModelGatewayAuthority {
   ):
     | {
         readonly signal: AbortSignal;
+        /** Share one final authority check across frames already ready to write. */
+        readonly coalescePayload?: true;
         /** False holds the first wire body until a fresh delivery proof. */
         canDispatch?(): boolean;
         /** A budget bounds the retry wait before the first body write. */

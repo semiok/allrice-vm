@@ -9731,6 +9731,131 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       return selected.withSkillDelivery;
     };
     const firstOptOut = await prepareDelivery();
+    const burstSize = 65;
+    const upstream = createServer((req, reply) => {
+      req.resume();
+      req.once('end', () => {
+        reply.writeHead(200, { 'content-type': 'text/event-stream' });
+        reply.end(
+          'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+        );
+      });
+    });
+    const upstreamUrl = await listen(upstream);
+    const transport = createOwnedModelTransport('protected-delivery-fixture');
+    const previousDebug = db.options.debug;
+    const samples = [];
+    try {
+      for (const coalesced of [false, true]) {
+        const times: number[] = [];
+        const backends = new Set<number>();
+        let recording = false;
+        let sql = 0;
+        let lockStatements = 0;
+        const locksPerWrite: number[] = [];
+        db.options.debug = (id, statement) => {
+          if (recording) {
+            sql++;
+            backends.add(id);
+            if (/for share|pg_try_advisory_xact_lock_shared/i.test(statement))
+              lockStatements++;
+          }
+        };
+        const fixture = await gatewayFixture({
+          authority: {
+            async assertCall(_binding, active) {
+              active.throwIfAborted();
+            },
+            async authorizeUsage() {
+              throw Error('Unexpected fixture usage request');
+            },
+            async confirmOwnerStopped() {
+              throw Error('Unexpected fixture reconciliation');
+            },
+            openDelivery: () => ({
+              signal,
+              ...(coalesced && { coalescePayload: true }),
+              async close() {},
+              async deliver(active, write) {
+                const started = performance.now();
+                recording = true;
+                lockStatements = 0;
+                try {
+                  await firstOptOut(active, (current) =>
+                    write(() => current.throwIfAborted(), current),
+                  );
+                } finally {
+                  recording = false;
+                  locksPerWrite.push(lockStatements);
+                  times.push(performance.now() - started);
+                }
+              },
+            }),
+          },
+          provider: {
+            classify: () => ({
+              kind: 'model',
+              protocol: 'openai-chat-completions',
+            }),
+            fetchOwned: transport.fetchOwned,
+            requireTransportProof: true,
+            async *stream(call, _input, active) {
+              const response = await fetch(upstreamUrl, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ model: call.model }),
+                signal: active,
+              });
+              await response.text();
+              for (let index = 0; index < burstSize; index++)
+                yield { type: 'text-delta', index: 0, text: `chunk-${index}` };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            },
+          },
+        });
+        try {
+          const started = performance.now();
+          let firstResult = 0;
+          const frames: string[] = [];
+          for await (const frame of fixture.adapter.stream(
+            fixture.input(signal),
+          )) {
+            if (frame.type !== 'text-delta') continue;
+            if (!frames.length) firstResult = performance.now() - started;
+            frames.push(frame.text);
+          }
+          expect(frames).toEqual(
+            Array.from({ length: burstSize }, (_, index) => `chunk-${index}`),
+          );
+          times.sort((a, b) => a - b);
+          samples.push({
+            coalesced,
+            writes: times.length,
+            sql,
+            physicalConnections: backends.size,
+            maxLockStatementsPerWrite: Math.max(...locksPerWrite),
+            firstResultMs: firstResult,
+            authorizationAndWriteP50Ms:
+              times[Math.ceil(times.length * 0.5) - 1],
+            authorizationAndWriteP95Ms:
+              times[Math.ceil(times.length * 0.95) - 1],
+          });
+        } finally {
+          await fixture.close();
+        }
+      }
+      expect(samples[0]?.writes).toBe(burstSize);
+      expect(samples[1]?.writes).toBe(3);
+      expect(samples[1]!.sql).toBeLessThan(samples[0]!.sql / 8);
+      console.info(
+        'Protected skill response SQL and latency samples',
+        JSON.stringify(samples),
+      );
+    } finally {
+      db.options.debug = previousDebug;
+      await transport.close();
+      await closeServer(upstream);
+    }
     const entered = deferred();
     const finishDrain = deferred();
     const write = vi.fn(async () => {

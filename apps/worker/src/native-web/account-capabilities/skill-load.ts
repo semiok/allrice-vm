@@ -490,7 +490,7 @@ export function installSkillLoadGuard(
             winner?.invocation.modelInvocable &&
             (prior.managed
               ? isPrincipalSkill(winner) &&
-                principal?.observedModelRevision(name)
+                principal?.observedSkillRevision(name)
               : !isPrincipalSkill(winner) &&
                 (await localRevision(name, lookup)));
           signal.throwIfAborted();
@@ -525,8 +525,24 @@ export function installSkillLoadGuard(
           );
           // A complete current catalog can prove a missing or non-invocable
           // name. Load/transport failures for a still-available skill cannot.
-          if (winner?.invocation.modelInvocable) return result;
-          confirmRevision(winner ? 'non-invocable' : 'missing');
+          if (winner?.invocation.modelInvocable) {
+            if (lane.failed.size) confirmRevision('invocable');
+            return result;
+          }
+          if (winner) {
+            const revision = isPrincipalSkill(winner)
+              ? principal?.observedSkillRevision(name, false)
+              : await localRevision(name, lookup, undefined, false);
+            if (
+              !revision ||
+              !sameContext() ||
+              principal?.skillDiscoveryChanged()
+            )
+              return result;
+            confirmRevision('non-invocable:' + revision);
+          } else {
+            confirmRevision('missing');
+          }
           lane.failed.set(call, result);
           if (lane.failed.size < 2) return result;
           agent.cancel(
@@ -542,7 +558,7 @@ export function installSkillLoadGuard(
           // The final result listener pairs the principal provider's receipt
           // with this call. The guard needs no second body read.
           current.pending.set(exec.callId, { name });
-          const revision = principal?.observedModelRevision(name);
+          const revision = principal?.observedSkillRevision(name);
           if (revision) {
             confirmRevision(revision);
             if (assistantId)
@@ -575,11 +591,12 @@ export function installSkillLoadGuard(
           name: string,
           lookup: SkillLookup,
           content?: ContentBlock[],
+          modelInvocable = true,
         ) {
           try {
             const definition = await skills!.get(name, lookup);
             if (
-              !definition?.invocation.modelInvocable ||
+              definition?.invocation.modelInvocable !== modelInvocable ||
               isPrincipalSkill(definition)
             )
               return;
