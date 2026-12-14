@@ -10,6 +10,7 @@ import {
   IconChevronRightOutlineRegular,
   IconClockOutlineRegular,
   IconPlusOutlineRegular,
+  StateDot,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { useSessionArchive } from './use-session-archive';
@@ -32,6 +33,26 @@ import {
   employeeChoiceProfile,
   sessionEmployeeKey,
 } from './employee-instances';
+
+const terminalStatus = {
+  failed: { label: '失败', state: 'error' },
+  cancelled: { label: '已取消', state: 'idle' },
+  unknown: { label: '结束结果未知', state: 'idle' },
+} as const;
+
+function TerminalStatus({
+  outcome,
+}: {
+  outcome?: Session['completionOutcome'];
+}) {
+  if (!outcome || outcome === 'succeeded') return null;
+  const { label, state } = terminalStatus[outcome];
+  return (
+    <span title={label} aria-label={label} data-session-outcome={outcome}>
+      <StateDot state={state} />
+    </span>
+  );
+}
 
 export function EmployeeSidebarView({
   workspace,
@@ -78,6 +99,9 @@ export function EmployeeSidebarView({
   const root = useRef<HTMLDivElement>(null);
   const visibleIds = useRef<string[]>([]);
   const activeSession = sessions.find((session) => session.id === activeId);
+  const outcomes = new Map(
+    sessions.map(({ id, completionOutcome }) => [id, completionOutcome]),
+  );
   const reads = nativeReads;
   const [expansion, setExpansion] = useState(() => readEmployeeExpansion(key));
   const [all, setAll] = useState<Record<string, boolean>>({});
@@ -442,7 +466,12 @@ export function EmployeeSidebarView({
                     <SessionNodeItem
                       node={node}
                       leading={
-                        renderSessionLeading?.(node.id) ??
+                        (outcomes.get(node.id) &&
+                        outcomes.get(node.id) !== 'succeeded' ? (
+                          <TerminalStatus outcome={outcomes.get(node.id)} />
+                        ) : (
+                          renderSessionLeading?.(node.id)
+                        )) ??
                         (scheduledSessions?.has(node.id) ? (
                           <span
                             title="有启用中的自动化任务"

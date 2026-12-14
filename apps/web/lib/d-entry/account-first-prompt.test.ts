@@ -1,0 +1,106 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { createAccountFirstPromptTracker } from './account-first-prompt';
+import type { AccountWorkbenchRoot } from './account-workbench';
+
+function fixture() {
+  const grant = new AbortController();
+  const login = new AbortController();
+  const root: AccountWorkbenchRoot = {
+    signal: grant.signal,
+    target: {
+      organizationId: 'org',
+      personId: 'viewer',
+      workspaceId: 'workspace',
+      employeeInstanceId: 'employee',
+      nativeWorkspaceId: 'native-workspace',
+      nativeSessionId: 'native-session',
+      vmId: 'vm',
+      threadId: 'thread',
+    },
+  };
+  const tracker = createAccountFirstPromptTracker(
+    'current-login',
+    login.signal,
+  );
+  return { tracker, root, grant, login };
+}
+afterEach(() => vi.unstubAllGlobals());
+
+it('returns a definitively rejected first question to the draft and permits another attempt', async () => {
+  const { tracker, root } = fixture();
+  tracker.begin(root, 'original', '第一次提问');
+  await tracker.dispatch(
+    root,
+    'original',
+    'rpc',
+    async () => new Response(null, { status: 413 }),
+  );
+  expect(tracker.finish(root, 'original')).toBe(false);
+  expect(tracker.read(root)).toMatchObject({
+    phase: 'rejected',
+    text: '第一次提问',
+  });
+  expect(tracker.begin(root, 'another', '修改后提问')).toBe(true);
+});
+
+it('preserves an unresolved first question and checks its exact receipt without sending again', async () => {
+  const { tracker, root, grant } = fixture();
+  const send = vi.fn(async () => {
+    throw new TypeError('response lost');
+  });
+  tracker.begin(root, 'original', '保存这条问题');
+  await expect(tracker.dispatch(root, 'original', 'rpc', send)).rejects.toThrow(
+    'response lost',
+  );
+  expect(tracker.finish(root, 'original')).toBe(true);
+  expect(tracker.begin(root, 'different', '不可重发')).toBe(false);
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ receipt: null }))
+    .mockResolvedValueOnce(
+      Response.json({
+        receipt: {
+          requestId: 'original',
+          state: 'failed',
+          nativeAccepted: true,
+        },
+      }),
+    );
+  vi.stubGlobal('fetch', fetch);
+  await tracker.reconcile(root, new AbortController().signal);
+  expect(tracker.read(root)).toMatchObject({
+    phase: 'checking',
+    text: '保存这条问题',
+  });
+  await tracker.reconcile(root, new AbortController().signal);
+  expect(fetch).toHaveBeenLastCalledWith(
+    '/api/v1/me/native-task-queue?threadId=thread&requestId=original',
+    expect.objectContaining({
+      headers: expect.objectContaining({
+        'x-allrice-expected-session-id': 'current-login',
+        'x-allrice-expected-viewer-id': 'viewer',
+      }),
+    }),
+  );
+  expect(tracker.read(root)).toMatchObject({
+    phase: 'failed',
+    requestId: 'original',
+    text: '保存这条问题',
+  });
+  expect(send).toHaveBeenCalledOnce();
+  grant.abort();
+  expect(tracker.read(root)).toBeUndefined();
+});
+
+it('does not restore a duplicate draft when the native message beats a lost send response', async () => {
+  const { tracker, root } = fixture();
+  tracker.begin(root, 'original', '已记入历史');
+  await expect(
+    tracker.dispatch(root, 'original', 'rpc', async () => {
+      tracker.observed(root, 'original');
+      throw Error('disconnected');
+    }),
+  ).rejects.toThrow('disconnected');
+  expect(tracker.finish(root, 'original')).toBe(true);
+  expect(tracker.read(root)).toBeUndefined();
+});

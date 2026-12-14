@@ -1,173 +1,193 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
+import type {
+  SessionBinding,
+  SessionReference,
+} from '@deepseek-ai/dsh-api-session-controller/client';
+import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
 import {
   findAccountWorkbenchRoot,
   type AccountWorkbenchRoot,
 } from '../../../apps/web/lib/d-entry/account-workbench';
-import { sameAccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench-directory';
 import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench';
 
-export const DEFAULT_SESSION_KEEPALIVE_CAPACITY = 8;
-// The account mux has 64 stream seats. Leave at least 48 for its native
-// consumers and for streams still joining their cancellation.
-const MAX_SESSION_KEEPALIVE_CAPACITY = 16;
-
-declare module '@deepseek-ai/dsh-api-session-controller/client' {
-  interface SessionReferenceSourceMap {
-    allriceSessionKeepalive: unknown;
-  }
-}
+export const DEFAULT_SESSION_KEEPALIVE_CAPACITY = 13;
+const MAX_CAPACITY = 16;
+const SNAPSHOT_BUDGET = 64 * 1024;
+const DOCUMENT_BUDGET = 1024 * 1024;
+const MESSAGE_LIMIT = 12;
+const EVENT_LIMIT = 512;
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
     allriceEmployeeSessionKeepalive: {
       setCapacity(nextCapacity: number): void;
+      hasSnapshot(root: AccountWorkbenchRoot): boolean;
     };
   }
 }
 
 type SessionId = SessionReference['sessionId'];
-type KeptSession = {
-  root: AccountWorkbenchRoot;
+export type SessionDisplaySnapshot = Readonly<{
+  messages: readonly {
+    seq: number;
+    role: 'user' | 'assistant';
+    text: string;
+  }[];
+  cursor: number;
+  scrollFromEnd: number;
+}>;
+type CachedSession = {
+  key: string;
+  bytes: number;
+  display: SessionDisplaySnapshot;
   current(): boolean;
-  release(): void;
+  evict(): void;
 };
+
+type SnapshotPort = Pick<
+  EmployeeAccountWorkbenchPort,
+  | 'principal'
+  | 'getDirectory'
+  | 'subscribeDirectory'
+  | 'queryReadAuthority'
+  | 'sessionDisplayAuthority'
+  | 'sessionKeepaliveCapacity'
+>;
 
 function normalizeCapacity(value: number) {
   return Number.isFinite(value)
-    ? Math.min(MAX_SESSION_KEEPALIVE_CAPACITY, Math.max(0, Math.trunc(value)))
+    ? Math.min(MAX_CAPACITY, Math.max(0, Math.trunc(value)))
     : 0;
 }
 
+function captureDisplay(binding: SessionBinding, scrollFromEnd: number) {
+  const messages: Array<SessionDisplaySnapshot['messages'][number]> = [];
+  const { entries } = binding.eventSource.getSnapshot();
+  let cursor = 0;
+  let remaining = SNAPSHOT_BUDGET - 1024;
+  let scanned = 0;
+  for (
+    let i = entries.length - 1;
+    i >= 0 && scanned < EVENT_LIMIT;
+    i--, scanned++
+  ) {
+    const entry = entries[i]!;
+    if (entry.type !== 'event') continue;
+    const { event } = entry;
+    cursor ||= event.seq;
+    const role = event.type === 'user/message' ? 'user' : 'assistant';
+    const message =
+      event.type === 'user/message'
+        ? event.data
+        : event.type === 'assistant/message'
+          ? event.data.message
+          : undefined;
+    if (!message || (role === 'user' && message.source.kind !== 'user'))
+      continue;
+    let text = '';
+    for (const block of message.content) {
+      if (block.type !== 'text') continue;
+      text += block.text.slice(0, 2048 - text.length);
+      if (text.length >= 2048) break;
+    }
+    if (!text.trim()) continue;
+    // Account for UTF-8, record overhead, spacing and the retained map key.
+    const cost = text.length * 3 + 96;
+    if (cost > remaining) break;
+    remaining -= cost;
+    messages.push({ role, seq: event.seq, text });
+    if (messages.length === MESSAGE_LIMIT) break;
+  }
+  if (messages.length)
+    return {
+      display: { messages: messages.reverse(), cursor, scrollFromEnd },
+      bytes: SNAPSHOT_BUDGET - remaining,
+    };
+}
+
+/** Keep a bounded presentation tail. Native bindings own all cursors,
+ * subscriptions, replay and interactive state. The cache holds no reference. */
 export function bindEmployeeSessionKeepalive(
-  ctx: Pick<Context, 'sessions' | 'workspaces'>,
-  port: Pick<
-    EmployeeAccountWorkbenchPort,
-    | 'principal'
-    | 'getDirectory'
-    | 'subscribeDirectory'
-    | 'queryReadAuthority'
-    | 'sessionKeepaliveCapacity'
-  >,
+  { sessions, workspaces }: Pick<Context, 'sessions' | 'workspaces'>,
+  port: SnapshotPort,
   lifetime: AbortSignal,
 ) {
-  const { sessions, workspaces } = ctx;
   let capacity = normalizeCapacity(
     port.sessionKeepaliveCapacity ?? DEFAULT_SESSION_KEEPALIVE_CAPACITY,
   );
-  let withdrawal = 0;
-  // Only offscreen roots are held here. The native main view owns one seat.
-  const kept = new Map<SessionId, KeptSession>();
-  const offscreenLimit = () => Math.max(0, capacity - 1);
-
-  function trim(limit: number, opening?: SessionId) {
-    for (const [id, entry] of kept) {
-      if (kept.size <= limit) break;
-      if (id !== opening) entry.release();
+  const entries = new Map<string, CachedSession>();
+  const grants = new WeakMap<AbortSignal, number>();
+  const listeners = new Set<() => void>();
+  let nextGrant = 0;
+  let bytes = 0;
+  const publish = () => listeners.forEach((listener) => listener());
+  function trim() {
+    for (const entry of entries.values()) {
+      if (entries.size <= capacity && bytes <= DOCUMENT_BUDGET) break;
+      entry.evict();
     }
   }
-
   function prune() {
-    for (const entry of kept.values()) if (!entry.current()) entry.release();
+    for (const entry of entries.values()) if (!entry.current()) entry.evict();
   }
-
   function clear() {
-    withdrawal++;
-    trim(0);
+    for (const entry of entries.values()) entry.evict();
   }
 
-  function hasWorkspaceSession(root: AccountWorkbenchRoot, id: SessionId) {
-    return workspaces.list
-      .getSnapshot()
-      .items.some(
-        (row) =>
-          row.workspaceId === root.target.nativeWorkspaceId &&
-          row.sessionIds.includes(id),
-      );
-  }
-
-  function park(root: AccountWorkbenchRoot, next: SessionId, version: number) {
-    const { target } = root;
-    const id = sessions.list
-      .getSnapshot()
-      .ids.find((candidate) => candidate === target.nativeSessionId);
+  function scope(root: AccountWorkbenchRoot) {
+    const read = port.queryReadAuthority?.();
+    const owner = port.sessionDisplayAuthority?.();
     if (
-      !id ||
-      id === next ||
-      kept.has(id) ||
-      !offscreenLimit() ||
-      !hasWorkspaceSession(root, id)
+      lifetime.aborted ||
+      root.signal.aborted ||
+      read?.aborted ||
+      !owner ||
+      owner.signal.aborted
     )
       return;
-    const binding = sessions.binding(id);
-    if (!binding || !sessions.retainInfo(id).getSnapshot().retainedBy.mainView)
+    const directory = port.getDirectory();
+    const target = root.target;
+    if (
+      !directory ||
+      findAccountWorkbenchRoot(port.principal, directory, target)?.signal !==
+        root.signal
+    )
       return;
-    const read = port.queryReadAuthority?.();
-    const authority = AbortSignal.any([
-      lifetime,
-      root.signal,
-      ...(read ? [read] : []),
-    ]);
-    const current = () => {
-      const list = sessions.list.getSnapshot();
-      const candidate = findAccountWorkbenchRoot(
-        port.principal,
-        port.getDirectory(),
-        target,
-      );
-      if (
-        version !== withdrawal ||
-        authority.aborted ||
-        sessions.binding(id) !== binding ||
-        binding.session.getSnapshot().openState !== 'open' ||
-        (list.phase !== 'pending' && !list.ids.includes(id)) ||
-        !candidate ||
-        !sameAccountWorkbenchRoot(candidate.target, target)
-      )
-        return false;
-      const catalog = workspaces.list.getSnapshot();
-      return (
-        !catalog.archivedSessionIds.includes(id) &&
-        (catalog.state === 'loading' || hasWorkspaceSession(root, id))
-      );
+    const employeeVersion = employeeChoice(
+      directory.workspace,
+      target.employeeInstanceId,
+    )?.currentVersion.id;
+    const session = directory.workspace.sessions.find(
+      ({ id }) => id === target.threadId,
+    );
+    const catalog = sessions.list.getSnapshot();
+    if (
+      !employeeVersion ||
+      !session ||
+      (catalog.phase === 'ready' &&
+        !catalog.ids.some((id) => id === target.nativeSessionId)) ||
+      workspaces.list
+        .getSnapshot()
+        .archivedSessionIds.some((id) => id === target.nativeSessionId)
+    )
+      return;
+    if (!grants.has(root.signal)) grants.set(root.signal, ++nextGrant);
+    return {
+      key: JSON.stringify([
+        owner.login,
+        target.organizationId,
+        target.workspaceId,
+        target.personId,
+        target.employeeInstanceId,
+        employeeVersion,
+        session.employeeVersionId,
+        target.threadId,
+        target.nativeSessionId,
+        owner.hostGeneration,
+        grants.get(root.signal),
+      ]),
+      signals: [root.signal, owner.signal, ...(read ? [read] : [])],
     };
-    if (!current()) return;
-
-    // A warm target will give up its offscreen seat once the native main view
-    // owns it. On a miss free a seat before extending the outgoing lifetime.
-    if (!kept.has(next)) trim(offscreenLimit() - 1);
-    if (!current() || !offscreenLimit()) return;
-    let reference: SessionReference;
-    try {
-      reference = sessions.retain(id, {
-        source: 'allriceSessionKeepalive',
-        signal: authority,
-      });
-    } catch {
-      // The Controller can retire between publication and this optional hold.
-      return;
-    }
-    if (!current() || !offscreenLimit()) {
-      reference.release();
-      return;
-    }
-    const entry: KeptSession = {
-      root,
-      current,
-      release() {
-        if (kept.get(id) !== entry) return;
-        kept.delete(id);
-        authority.removeEventListener('abort', entry.release);
-        offState();
-        reference.release();
-      },
-    };
-    const offState = binding.session.subscribe(() => {
-      if (!current()) entry.release();
-    });
-    kept.set(id, entry);
-    authority.addEventListener('abort', entry.release, { once: true });
-    return entry;
   }
 
   const stop = [
@@ -175,50 +195,72 @@ export function bindEmployeeSessionKeepalive(
     sessions.list.subscribe(prune),
     workspaces.list.subscribe(prune),
   ];
-  const dispose = () => {
-    for (const off of stop) off();
+  function dispose() {
+    stop.forEach((off) => off());
     clear();
-  };
+    listeners.clear();
+  }
   lifetime.addEventListener('abort', dispose, { once: true });
   if (lifetime.aborted) dispose();
 
+  function read(root: AccountWorkbenchRoot) {
+    const key = scope(root)?.key;
+    return key ? entries.get(key) : undefined;
+  }
+
   return {
-    warmSession(root: AccountWorkbenchRoot): SessionId | undefined {
-      const id = root.target.nativeSessionId as SessionId;
-      const entry = kept.get(id);
-      if (
-        entry &&
-        !root.signal.aborted &&
-        sameAccountWorkbenchRoot(entry.root.target, root.target) &&
-        entry.current()
-      )
-        return id;
+    capture(root: AccountWorkbenchRoot, scrollFromEnd = 0) {
+      const authority = scope(root);
+      if (!authority || !capacity) return;
+      const binding = sessions.binding(
+        root.target.nativeSessionId as SessionId,
+      );
+      const state = binding?.session.getSnapshot();
+      if (!binding || state?.openState !== 'open' || state.removed) return;
+      const data = captureDisplay(binding, scrollFromEnd);
+      if (!data) return;
+      const { key, signals } = authority;
+      entries.get(key)?.evict();
+      const signal = AbortSignal.any(signals);
+      const entry: CachedSession = {
+        ...data,
+        key,
+        current: () => !signal.aborted && scope(root)?.key === key,
+        evict() {
+          if (entries.get(key) !== entry) return;
+          signal.removeEventListener('abort', entry.evict);
+          entries.delete(key);
+          bytes -= entry.bytes;
+          publish();
+        },
+      };
+      if (!entry.current()) return;
+      entries.set(key, entry);
+      bytes += entry.bytes;
+      signal.addEventListener('abort', entry.evict, { once: true });
+      trim();
+      publish();
+    },
+    get(root: AccountWorkbenchRoot) {
+      return read(root)?.display;
+    },
+    touch(root: AccountWorkbenchRoot) {
+      const entry = read(root);
+      if (entry) {
+        entries.delete(entry.key);
+        entries.set(entry.key, entry);
+      }
+    },
+    forget(root: AccountWorkbenchRoot) {
+      read(root)?.evict();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
     },
     setCapacity(nextCapacity: number) {
       capacity = normalizeCapacity(nextCapacity);
-      trim(offscreenLimit());
-    },
-    open(
-      previous: AccountWorkbenchRoot | undefined,
-      id: SessionId,
-      open: () => void,
-    ) {
-      const version = withdrawal;
-      const parked = previous && park(previous, id, version);
-      try {
-        // A native retention notification may synchronously withdraw the workbench.
-        lifetime.throwIfAborted();
-        if (version !== withdrawal)
-          throw new DOMException('Session unavailable', 'AbortError');
-        open();
-      } catch (error) {
-        parked?.release();
-        throw error;
-      }
-      if (sessions.retainInfo(id).getSnapshot().retainedBy.mainView)
-        kept.get(id)?.release();
-      // Keep the incoming window if mounting its main view is deferred.
-      trim(offscreenLimit(), id);
+      trim();
     },
     clear,
   };

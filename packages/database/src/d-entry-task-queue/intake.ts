@@ -1021,10 +1021,47 @@ export function createIntakeMethods(
             continuationIdle = settlement?.idle === true;
           }
         }
+        const [firstPrompt] =
+          thread && context.workspaceId && cursor === undefined && !skip
+            ? await tx<
+                {
+                  requestId: string;
+                  state: DEntryTaskQueueState;
+                  nativeAccepted: boolean;
+                  text: string;
+                }[]
+              >`
+            select first.request_id as "requestId", first.state,
+              first.native_accepted as "nativeAccepted",
+              left(coalesce((select string_agg(part->>'text', E'\\n' order by ord)
+                from jsonb_array_elements(case
+                  when jsonb_typeof(first.content)='array' then first.content
+                  else '[]'::jsonb end) with ordinality parts(part, ord)
+                where part->>'type'='text' and jsonb_typeof(part->'text')='string'), ''), 131072) as text
+            from (
+              select q.request_id, q.state, ${nativePromptAccepted(tx)} as native_accepted,
+                q.input->'request'->'content' as content
+              from allrice_d_entry_task_queue q
+              where q.thread_id=${thread} and q.source='prompt'
+                and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
+                and exists (
+                  select 1 from allrice_sessions login
+                  join allrice_users person on person.id=login.user_id and person.status='active'
+                  join allrice_organizations org on org.id=q.organization_id and org.archived_at is null
+                  where login.id=${context.sessionId} and login.user_id=q.person_id
+                    and login.revoked_at is null and login.expires_at>clock_timestamp()
+                )
+              order by q.position limit 1
+            ) first
+            where first.state in ('failed', 'uncertain')
+              or (first.state not in ('succeeded', 'cancelled') and not first.native_accepted)
+          `
+            : [];
         const page = tasks.slice(0, 100);
         const view = DEntryTaskQueueViewSchema.parse({
           activeLimit: quota?.active_limit ?? D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
           ...(continuationIdle !== undefined && { continuationIdle }),
+          ...(firstPrompt && { firstPrompt }),
           tasks: page.map((row) => {
             const editableText =
               thread !== null

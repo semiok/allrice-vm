@@ -214,7 +214,11 @@ export function apply(
               agentPreset: 'standard',
             });
             employeeBySession.set(sessionId, employee);
-            await ctx.sessionController.rename({ sessionId, title });
+            await ctx.sessionController.rename({
+              sessionId,
+              title:
+                index === 15 ? 'abcdefab-1234-4123-a123-abcdefabcdef' : title,
+            });
             const receipt = await ctx.sessionController.prompt(
               {
                 sessionId,

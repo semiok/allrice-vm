@@ -34,6 +34,7 @@ import type { ScienceGuideEntry } from './employee-vocational-industry';
 import {
   canUseGuidePlugin,
   canShowNewSessionGuide,
+  createGuideCatalogCache,
   newSessionGuidePages,
   watchGuideBrandMedia,
   watchGuidePluginInstallation,
@@ -41,7 +42,6 @@ import {
   type NewSessionGuidePage,
   type NewSessionGuideSources,
 } from './employee-new-session-guide-catalog';
-import { employeePluginGrantChanged } from './employee-plugin-carrier-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
 import {
   subagentPluginClient,
@@ -119,11 +119,10 @@ type Example = {
 );
 type GuideSources = NewSessionGuideSources & {
   readonly teamTasks?: Pick<EmployeeTeamTaskDock, 'getSnapshot' | 'subscribe'>;
+  catalogScope(
+    root: EmployeeAccountActiveRoot,
+  ): { key: string; signal: AbortSignal } | undefined;
 };
-type KnownPluginInstallations = Map<
-  string,
-  { brand?: boolean; team?: boolean; subagent?: boolean }
->;
 const noTeam = () => null;
 const subscribeNoTeam = () => () => {};
 
@@ -153,8 +152,32 @@ export function bindEmployeeNewSessionGuide(
   employeeName: (employeeId: string) => string | undefined,
   sources: GuideSources,
 ) {
-  // Owned by this signed-in workbench. Only generic card IDs are retained.
-  const knownPlugins: KnownPluginInstallations = new Map();
+  const cache = createGuideCatalogCache((scope, signal, update) => {
+    const pluginScope = { ...scope, loginSessionId: sources.loginSessionId };
+    watchGuideBrandMedia(
+      scope,
+      sources.loginSessionId,
+      sources.brandEmployees,
+      signal,
+      (brandInstalled) => update({ brandInstalled }),
+      (brandMedia) => update({ brandMedia }),
+    );
+    if (!sources.teamTasks)
+      watchGuidePluginInstallation(
+        teamTaskPluginClient,
+        pluginScope,
+        signal,
+        (teamInstalled) => update({ teamInstalled }),
+      );
+    watchGuidePluginInstallation(
+      subagentPluginClient,
+      pluginScope,
+      signal,
+      (subagentInstalled, subagentAllowed) =>
+        update({ subagentInstalled, subagentAllowed }),
+    );
+    sources.watchIndustry(scope, signal, (industry) => update({ industry }));
+  });
   const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let lastOwnerKey = 0;
   const hero = 'conversation.hero.brand.mark';
@@ -195,7 +218,7 @@ export function bindEmployeeNewSessionGuide(
             selection={selection}
             employeeName={employeeName}
             sources={sources}
-            knownPlugins={knownPlugins}
+            cache={cache}
             {...props}
           />
         );
@@ -205,6 +228,7 @@ export function bindEmployeeNewSessionGuide(
   return () => {
     removeGuide();
     removeMark();
+    cache.dispose();
   };
 }
 
@@ -214,7 +238,7 @@ function NewSessionGuide({
   selection,
   employeeName,
   sources,
-  knownPlugins,
+  cache,
   sessionId,
   inputActions,
 }: InputDock & {
@@ -223,17 +247,28 @@ function NewSessionGuide({
   selection: EmployeeAccountSelection;
   employeeName: (employeeId: string) => string | undefined;
   sources: GuideSources;
-  knownPlugins: KnownPluginInstallations;
+  cache: ReturnType<typeof createGuideCatalogCache>;
 }) {
   const name = useSyncExternalStore(selection.subscribe, () =>
     employeeName(root.root.target.employeeInstanceId),
   );
-  const [industry, setIndustry] = useState<readonly IndustryPackGuide[]>([]);
-  const [brandMedia, setBrandMedia] = useState(false);
-  const [brandInstalled, setBrandInstalled] = useState<boolean>();
-  const [teamInstalled, setTeamInstalled] = useState<boolean>();
-  const [subagentInstalled, setSubagentInstalled] = useState<boolean>();
-  const [subagentAllowed, setSubagentAllowed] = useState(false);
+  const catalogScope = sources.catalogScope(root);
+  const catalogKey = catalogScope?.key;
+  const catalogAuthority = catalogScope?.signal;
+  const {
+    industry,
+    brandInstalled,
+    brandMedia,
+    teamInstalled,
+    subagentInstalled,
+    subagentAllowed,
+  } = useSyncExternalStore(cache.subscribe, () =>
+    cache.get(catalogKey, catalogAuthority),
+  );
+  useEffect(() => {
+    if (catalogKey && catalogAuthority)
+      cache.watch(catalogKey, catalogAuthority, root.root.target);
+  }, [cache, catalogKey, catalogAuthority, root]);
   const team = useSyncExternalStore(
     sources.teamTasks?.subscribe ?? subscribeNoTeam,
     sources.teamTasks?.getSnapshot ?? noTeam,
@@ -279,59 +314,15 @@ function NewSessionGuide({
       document.removeEventListener('focusout', captureLeavingInput, true);
   }, [ctx, inputActions, root, selection, sessionId]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    const signal = AbortSignal.any([root.signal, controller.signal]);
-    const scope = root.root.target;
-    const pluginScope = { ...scope, loginSessionId: sources.loginSessionId };
-    watchGuideBrandMedia(
-      scope,
-      sources.loginSessionId,
-      sources.brandEmployees,
-      signal,
-      setBrandInstalled,
-      setBrandMedia,
-    );
-    if (!sources.teamTasks)
-      watchGuidePluginInstallation(
-        teamTaskPluginClient,
-        pluginScope,
-        signal,
-        setTeamInstalled,
-      );
-    watchGuidePluginInstallation(
-      subagentPluginClient,
-      pluginScope,
-      signal,
-      (installed, allowed) => {
-        setSubagentInstalled(installed);
-        setSubagentAllowed(allowed);
-      },
-    );
-    sources.watchIndustry(scope, signal, (packs) => {
-      if (!signal.aborted) setIndustry(packs);
-    });
-    return () => controller.abort();
-  }, [root, sources]);
-
-  const layoutKey = employeePluginGrantChanged(root.root.target);
-  const knownTeamInstallation = sources.teamTasks
-    ? team?.root === root && (!team.busy || team.installed)
-      ? team.installed
-      : undefined
+  const teamInstallation = sources.teamTasks
+    ? team?.root === root && team.installed
     : teamInstalled;
-  const previous = knownPlugins.get(layoutKey);
-  const brand = brandMedia ? true : (brandInstalled ?? previous?.brand);
-  const teamInstallation = knownTeamInstallation ?? previous?.team;
-  const subagent = subagentInstalled ?? previous?.subagent;
+  const brand = brandMedia || brandInstalled;
+  const subagent = subagentInstalled;
   const pages = newSessionGuidePages(
     industry,
     Boolean(brand || teamInstallation || subagent),
   );
-  useLayoutEffect(() => {
-    if (!root.signal.aborted)
-      knownPlugins.set(layoutKey, { brand, team: teamInstallation, subagent });
-  }, [brand, teamInstallation, subagent, layoutKey, knownPlugins, root]);
   const shownPage = page && pages.includes(page) ? page : undefined;
   const shownDetail =
     shownPage &&

@@ -348,6 +348,14 @@ suite('A4 replay of rows persisted before the queue split', () => {
     expect(
       await live.readPromptReceipt(context, binding.threadId, randomUUID()),
     ).toBeNull();
+    expect(
+      (await live.read(context, undefined, binding.threadId)).firstPrompt,
+    ).toEqual({
+      requestId,
+      state: 'queued',
+      nativeAccepted: false,
+      text: '',
+    });
     const accepted = await live.arm(
       host,
       (await live.reserve(host))!,
@@ -377,11 +385,20 @@ suite('A4 replay of rows persisted before the queue split', () => {
     expect(
       await live.terminal(host, resume, 'succeeded', 'resume-terminal', exact),
     ).toBe(true);
+    const otherLogin = randomUUID();
+    await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+      values (${otherLogin},${personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+    const freshContext = { ...context, sessionId: otherLogin };
     const failedRequestId = randomUUID();
     const failedTicket = await live.enqueuePrompt(
-      context,
+      freshContext,
       binding,
-      { requestId: failedRequestId, input: {} },
+      {
+        requestId: failedRequestId,
+        input: {
+          request: { content: [{ type: 'text', text: '留存的首轮提问' }] },
+        },
+      },
       AbortSignal.timeout(5_000),
     );
     const failed = await live.arm(
@@ -407,15 +424,27 @@ suite('A4 replay of rows persisted before the queue split', () => {
       ),
     ).toBe(true);
     expect(
-      await live.readPromptReceipt(context, binding.threadId, failedRequestId),
+      await live.readPromptReceipt(
+        freshContext,
+        binding.threadId,
+        failedRequestId,
+      ),
     ).toEqual({
       requestId: failedRequestId,
       state: 'failed',
       nativeAccepted: true,
     });
-    const otherLogin = randomUUID();
-    await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
-      values (${otherLogin},${personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+    expect(
+      (await live.read(freshContext, undefined, binding.threadId)).firstPrompt,
+    ).toEqual({
+      requestId: failedRequestId,
+      state: 'failed',
+      nativeAccepted: true,
+      text: '留存的首轮提问',
+    });
+    expect(
+      (await live.read(context, undefined, binding.threadId)).firstPrompt,
+    ).toBeUndefined();
     expect(
       await live.readPromptReceipt(
         { ...context, sessionId: otherLogin },

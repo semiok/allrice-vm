@@ -3394,6 +3394,9 @@ export function createDEntryAccountWorkbenchHandlers(
             type: 'directory',
             directory,
             ...(brandMediaConnectionId && { brandMediaConnectionId }),
+            ...(captured.owner && {
+              hostGeneration: captured.owner.host.generation,
+            }),
           });
         if (publicationPeer)
           await publishFrame(

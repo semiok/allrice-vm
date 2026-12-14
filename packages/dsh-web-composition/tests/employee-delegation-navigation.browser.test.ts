@@ -793,7 +793,8 @@ async function assertTeamRestored(
   const fallback = page.getByRole('tab', { name: '协作会话' });
   const reply = pane.getByText('A6-b-start A6-b-complete', { exact: true });
   const message = pane.getByText('请核对报告里的数字。', { exact: true });
-  const unavailable = '暂时无法查看这段会话。';
+  const unavailable = '这段会话已失去访问权限。';
+  const transient = '暂时无法查看这段会话。';
   const output =
     process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
       ? await createBrowserArtifacts()
@@ -1129,14 +1130,12 @@ async function assertTeamRestored(
   await emptyTab.waitFor();
   expect(reads.sources.slice(beforeReload)).toEqual([first.threadId]);
 
-  // A menu read can recover an open tab from a transient roster read failure.
+  // Restore the same tab automatically after a transient roster read failure.
   await away();
   reads.failNext = true;
   await back();
-  await status(unavailable);
-  await trigger.click();
-  await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
-  await closeMenu();
+  await pane.getByText(transient, { exact: true }).waitFor();
+  await pane.getByRole('button', { name: '重试', exact: true }).waitFor();
   await reply.waitFor();
 
   // A write within the same grant must keep already-open history visible.

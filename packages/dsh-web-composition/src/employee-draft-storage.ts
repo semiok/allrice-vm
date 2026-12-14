@@ -7,6 +7,13 @@ import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench'
 const conversationPrefix = 'dsh.conversation.';
 const widthKey = conversationPrefix + 'contentWidth';
 const managedPrefix = 'allrice:d-entry:conversation:v1:';
+const sidebarPrefix = 'dsh.sidebar-right.v1.';
+const tabViewKey = (key: string) =>
+  key === 'dsh.sessions.current' ||
+  key === 'dsh.workspace.view.v5' ||
+  key === widthKey;
+const accountTabKey = (key: string) =>
+  tabViewKey(key) || conversationKey(key) || key.startsWith(sidebarPrefix);
 let installed = false;
 
 const conversationKey = (key: string) =>
@@ -59,6 +66,7 @@ function guardStorageMethods(
   local: Storage | undefined,
   session: Storage | undefined,
   mapKey: (key: string) => string | undefined,
+  tabStorage?: (key: string) => boolean,
 ) {
   const prototype = window.Storage.prototype;
   const { getItem, setItem, removeItem, key, clear } = prototype;
@@ -111,9 +119,12 @@ function guardStorageMethods(
     if (!state || typeof name !== 'string') return getItem.apply(this, args);
     const target = this === local ? mapKey(name) : name;
     if (target === undefined) return null;
-    if (state.changes.has(target) || state.cleared)
-      return state.changes.get(target) ?? null;
-    return nativeRead(() => getItem.call(this, target), null);
+    const area = this === local && tabStorage?.(name) ? session : this;
+    const changes = area && active.get(area);
+    if (!area || !changes) return null;
+    if (changes.changes.has(target) || changes.cleared)
+      return changes.changes.get(target) ?? null;
+    return nativeRead(() => getItem.call(area, target), null);
   }
   function scopedSet(this: Storage, ...args: Parameters<Storage['setItem']>) {
     const [name, value] = args;
@@ -122,8 +133,11 @@ function guardStorageMethods(
       return setItem.apply(this, args);
     const target = this === local ? mapKey(name) : name;
     if (target === undefined) return;
-    changesAfterWrite(state, target, String(value), () =>
-      setItem.call(this, target, value),
+    const area = this === local && tabStorage?.(name) ? session : this;
+    const changes = area && active.get(area);
+    if (!area || !changes) return;
+    changesAfterWrite(changes, target, String(value), () =>
+      setItem.call(area, target, value),
     );
   }
   function scopedRemove(
@@ -135,7 +149,12 @@ function guardStorageMethods(
     if (!state || typeof name !== 'string') return removeItem.apply(this, args);
     const target = this === local ? mapKey(name) : name;
     if (target === undefined) return;
-    changesAfterWrite(state, target, null, () => removeItem.call(this, target));
+    const area = this === local && tabStorage?.(name) ? session : this;
+    const changes = area && active.get(area);
+    if (area && changes)
+      changesAfterWrite(changes, target, null, () =>
+        removeItem.call(area, target),
+      );
   }
   Object.defineProperties(prototype, {
     getItem: { value: scopedGet },
@@ -290,16 +309,25 @@ export function installEmployeeDraftStorage({
 export function installAccountWorkbenchDraftStorage(
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    'signal' | 'principal' | 'getDirectory'
+    'signal' | 'principal' | 'getDirectory' | 'loginSessionId'
   >,
 ) {
   if (installed || window !== window.top)
     throw Error('Account draft storage is unavailable');
+  const loginPrefix =
+    managedPrefix + (port.loginSessionId ?? crypto.randomUUID()) + '/';
   const mapKey = (key: string) => {
-    if (!conversationKey(key)) return key;
+    if (!accountTabKey(key)) return key;
     if (port.signal.aborted) return;
     const directory = port.getDirectory();
-    const nativeId = key.slice(conversationPrefix.length);
+    if (!directory) return;
+    if (tabViewKey(key))
+      return loginPrefix + directory.workspace.workspaceId + '/' + key;
+    const nativeId = key.slice(
+      key.startsWith(sidebarPrefix)
+        ? sidebarPrefix.length
+        : conversationPrefix.length,
+    );
     const selection = directory?.roots.find(
       ({ target }) => target.nativeSessionId === nativeId,
     )?.target;
@@ -315,7 +343,7 @@ export function installAccountWorkbenchDraftStorage(
       threadId,
     } = root.target;
     return (
-      managedPrefix +
+      loginPrefix +
       [organizationId, personId, workspaceId, employeeInstanceId, threadId]
         .map((id) => id.toLowerCase())
         .join('/') +
@@ -323,9 +351,22 @@ export function installAccountWorkbenchDraftStorage(
       key
     );
   };
+  const session =
+    browserStorage('sessionStorage', managedPrefix) ?? window.sessionStorage;
   const local = browserStorage('localStorage', managedPrefix, mapKey);
-  const session = browserStorage('sessionStorage', managedPrefix);
-  if (local || session) guardStorageMethods(local, session, mapKey);
+  if (local) guardStorageMethods(local, session, mapKey, accountTabKey);
+  port.signal.addEventListener(
+    'abort',
+    () => {
+      if (port.signal.reason !== 'sign-in' && port.signal.reason !== 'denied')
+        return;
+      for (let index = session.length - 1; index >= 0; index--) {
+        const key = session.key(index);
+        if (key?.startsWith(loginPrefix)) session.removeItem(key);
+      }
+    },
+    { once: true },
+  );
   window.addEventListener(
     'storage',
     (event) => {
@@ -337,7 +378,7 @@ export function installAccountWorkbenchDraftStorage(
       )
         return;
       if (
-        conversationKey(key) ||
+        accountTabKey(key) ||
         (key.startsWith(managedPrefix) &&
           mapKey(key.slice(key.lastIndexOf('/') + 1)) !== key)
       )

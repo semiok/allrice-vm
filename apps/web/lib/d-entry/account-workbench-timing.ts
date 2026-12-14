@@ -544,3 +544,21 @@ export function createAccountWorkbenchTiming(
     },
   };
 }
+
+let viewTimingSequence = 0;
+
+export function beginAccountViewTiming(
+  action: 'switch' | 'create' | 'initial' | 'sidebar',
+) {
+  const start = safeNow();
+  const viewSequence = ++viewTimingSequence;
+  return (
+    checkpoint: 'preview' | 'native-open' | 'editable' | 'failed' | 'cancelled',
+  ) =>
+    emitWorkbenchClientTiming('selection', {
+      action,
+      checkpoint,
+      viewSequence,
+      elapsedMs: roundMs(safeNow() - start),
+    });
+}

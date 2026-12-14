@@ -34,6 +34,10 @@ export const DEntryPromptReceiptSchema = z.strictObject({
   state: DEntryTaskQueueStateSchema,
   nativeAccepted: z.boolean(),
 });
+export const DEntryFirstPromptSchema = DEntryPromptReceiptSchema.extend({
+  state: DEntryTaskQueueStateSchema.exclude(['succeeded', 'cancelled']),
+  text: z.string().max(256 * 1024),
+});
 
 export const DEntryTaskSourceSchema = z.enum([
   'prompt',
@@ -249,6 +253,7 @@ export type DEntryTaskQueueAttachmentSummary = z.infer<
 export const DEntryTaskQueueViewSchema = z.strictObject({
   activeLimit: DEntryTaskActiveLimitSchema,
   continuationIdle: z.boolean().optional(),
+  firstPrompt: DEntryFirstPromptSchema.optional(),
   tasks: z.array(
     z.strictObject({
       id: UuidSchema,

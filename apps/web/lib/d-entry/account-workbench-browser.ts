@@ -53,13 +53,13 @@ import {
   sealedProfileBundleFetch,
 } from './profile-download';
 import { z } from 'zod';
+import { createAccountFirstPromptTracker } from './account-first-prompt';
 import {
   publishScheduleDirectory,
   scheduleManagerSignal,
 } from './schedule-directory';
 import statusCss from './account-workbench-status.module.css';
 import { createAccountWaitOverlay } from './account-workbench-loading';
-import { saveAccountSelection } from './account-selection';
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
 import {
   broadcastAuthEpoch,
@@ -280,6 +280,7 @@ function createNavigationPeer() {
     ready,
     admit,
     connectionId: undefined as string | undefined,
+    hostGeneration: undefined as string | undefined,
     sequence: 0,
   };
 }
@@ -340,6 +341,10 @@ export function createAccountWorkbenchBrowser(
   let focusCheck: AbortController | undefined;
   const authSourceId = createAuthAuthoritySourceId();
   const businessReads = new AbortController();
+  const firstPrompt = createAccountFirstPromptTracker(
+    loginSessionId,
+    AbortSignal.any([signal, businessReads.signal]),
+  );
   let navigationPeer = createNavigationPeer();
   let brandReads: AbortSignal | undefined;
   let currentNavigation = new AbortController();
@@ -838,7 +843,6 @@ export function createAccountWorkbenchBrowser(
     if (expectedHref !== undefined && location.href !== expectedHref) return;
     const { workspaceId, employeeInstanceId, threadId } = root.target;
     const selection = { workspaceId, employeeInstanceId, threadId };
-    saveAccountSelection(organizationId, viewerId, selection);
     const url = new URL(location.href);
     url.search = new URLSearchParams(selection).toString();
     if (location.href === url.href) return;
@@ -2042,6 +2046,7 @@ export function createAccountWorkbenchBrowser(
     signal,
     initial: bootstrap.initial,
     loginSessionId,
+    firstPrompt,
     get accountId() {
       return accountId;
     },
@@ -2058,6 +2063,19 @@ export function createAccountWorkbenchBrowser(
       };
     },
     queryReadAuthority: () => businessReads.signal,
+    sessionDisplayAuthority() {
+      const { controller, hostGeneration } = navigationPeer;
+      if (
+        hostGeneration &&
+        !controller.signal.aborted &&
+        !businessReads.signal.aborted
+      )
+        return {
+          login: loginSessionId,
+          hostGeneration,
+          signal: controller.signal,
+        };
+    },
     brandMediaReadAuthority() {
       // Both replaceable sources abort before handoff. Keep one authority
       // identity across the carrier's hover, grant observation and open.
@@ -2580,12 +2598,39 @@ export function createAccountWorkbenchBrowser(
             const envelope = dEntryNativeRequestEnvelope.parse(
               JSON.parse(init.body),
             );
-            const request = z
-              .object({ sessionId: z.string() })
+            const prompt = z
+              .object({
+                sessionId: z.string(),
+                requestId: z.string().optional(),
+              })
               .parse(envelope.payload.args.request);
-            if (request.sessionId !== root.target.nativeSessionId) {
+            if (prompt.sessionId !== root.target.nativeSessionId) {
               finishRpcTiming('local-error');
               return Promise.resolve(new Response(null, { status: 409 }));
+            }
+            const tracked = firstPrompt.read(root);
+            const { requestId } = prompt;
+            if (
+              tracked &&
+              ['sending', 'checking'].includes(tracked.phase) &&
+              tracked.requestId !== requestId
+            ) {
+              finishRpcTiming('local-error');
+              return Promise.resolve(new Response(null, { status: 409 }));
+            }
+            if (requestId && tracked?.requestId === requestId) {
+              const body = init.body;
+              return trackRpc(
+                runMutatingWrite(() =>
+                  firstPrompt.dispatch(root, requestId, envelope.rpcId, () =>
+                    request(
+                      'rpc',
+                      { endpoint: endpoint.data, envelope: body },
+                      init.signal,
+                    ),
+                  ),
+                ),
+              );
             }
           } catch {
             finishRpcTiming('local-error');
@@ -2740,6 +2785,12 @@ export function createAccountWorkbenchBrowser(
             const ticket = frame.brandMediaConnectionId;
             if (!ticket || (peer.connectionId && peer.connectionId !== ticket))
               throw Error('Account connection unavailable');
+            if (
+              peer.connectionId &&
+              frame.hostGeneration !== peer.hostGeneration
+            )
+              throw Error('Account Host generation changed');
+            peer.hostGeneration = frame.hostGeneration;
             // The directory can trail a newer HTTP projection. Its validated
             // scope still attests to the ticket for this exact physical mux.
             publishDirectory(frame.directory);
@@ -2860,6 +2911,7 @@ export function createAccountWorkbenchBrowser(
       await closed;
     },
   };
+
   function retire() {
     cancel();
     void fetch(controls + 'retire', {

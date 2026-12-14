@@ -1,5 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client';
+import type {
+  SessionBinding,
+  SessionListState,
+} from '@deepseek-ai/dsh-api-session-controller/client';
 import type { Session } from '../../../apps/web/app/chatflow/chatflow-types';
 import {
   employeeChoices,
@@ -11,6 +14,7 @@ import type {
   AccountWorkbenchPrincipal,
   AccountWorkbenchRoot,
 } from '../../../apps/web/lib/d-entry/account-workbench';
+import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 
 export type SidebarNativeSessionId = SessionListState['ids'][number];
 
@@ -123,10 +127,18 @@ export function createEmployeeSidebarStatus(
   },
   principal: AccountWorkbenchPrincipal,
   getDirectory: () => AccountWorkbenchDirectory | null,
+  prompt?: AccountFirstPromptTracker['read'],
 ) {
   let directory: AccountWorkbenchDirectory | null = null;
   let rows: Session[] = [];
   let roots = new Map<string, AccountWorkbenchRoot>();
+  const outcomes = new WeakMap<
+    AbortSignal,
+    {
+      outcome: Session['completionOutcome'];
+      activityAt: number | undefined;
+    }
+  >();
   let snapshot = {
     sessions: rows,
     nativeSessionIds: new Map<string, SidebarNativeSessionId>(),
@@ -174,7 +186,20 @@ export function createEmployeeSidebarStatus(
         pendingKind(live?.pendingInteraction?.kind) ??
         projectedQuestionKind(projections, nativeRow?.projectionValues) ??
         (live ? undefined : thread.pendingInteraction);
-      const completed = live?.completionUnread === true;
+      const outcome = root && id && outcomes.get(root.signal);
+      if (root && outcome && outcome.activityAt !== nativeRow?.updatedAt)
+        outcomes.delete(root.signal);
+      const completionOutcome =
+        running || pendingInteraction
+          ? undefined
+          : (id && root && outcomes.get(root.signal)?.outcome) ||
+            (id &&
+            root &&
+            ['failed', 'rejected'].includes(prompt?.(root)?.phase ?? '')
+              ? 'failed'
+              : undefined) ||
+            (live?.completionUnread ? 'unknown' : undefined);
+      const completed = completionOutcome === 'succeeded';
       const children =
         projections?.subagentCatalog ??
         nativeRow?.projectionValues?.subagentCatalog;
@@ -189,6 +214,7 @@ export function createEmployeeSidebarStatus(
         previous.running === running &&
         previous.pendingInteraction === pendingInteraction &&
         previous.completed === completed &&
+        previous.completionOutcome === completionOutcome &&
         previous.runningSubagentCount === runningSubagentCount &&
         snapshot.nativeSessionIds.get(thread.id) === id
       )
@@ -199,6 +225,7 @@ export function createEmployeeSidebarStatus(
         running,
         pendingInteraction,
         completed,
+        completionOutcome,
         runningSubagentCount,
       };
     });
@@ -208,6 +235,42 @@ export function createEmployeeSidebarStatus(
 
   return {
     getSnapshot,
+    observeOutcome(
+      root: AccountWorkbenchRoot,
+      binding: SessionBinding,
+      signal: AbortSignal,
+      notify: () => void,
+    ) {
+      const update = () => {
+        if (signal.aborted || root.signal.aborted) return;
+        const { entries } = binding.eventSource.getSnapshot();
+        const boundary = entries.findLast(
+          ({ type, event }) =>
+            type === 'event' &&
+            (event.type === 'turn/end' || event.type === 'turn/start'),
+        )?.event;
+        if (boundary?.type !== 'turn/end') return;
+        const reason = boundary.data.reason.kind;
+        const outcome =
+          reason === 'completed'
+            ? 'succeeded'
+            : reason === 'aborted'
+              ? 'cancelled'
+              : reason === 'error'
+                ? 'failed'
+                : 'unknown';
+        const previous = outcomes.get(root.signal);
+        const activityAt =
+          native.list.getSnapshot().byId[binding.sessionId]?.updatedAt;
+        if (outcome === previous?.outcome && activityAt === previous.activityAt)
+          return;
+        outcomes.set(root.signal, { outcome, activityAt });
+        notify();
+      };
+      const off = binding.eventSource.subscribe(update);
+      signal.addEventListener('abort', off, { once: true });
+      update();
+    },
     refreshOnDirectoryChange(
       refresh: () => Promise<void>,
       signal: AbortSignal,

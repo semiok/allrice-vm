@@ -49,6 +49,9 @@ import type {
   BrandMediaOpeningSeed,
 } from './employee-brand-media-reads';
 import { bindEmployeeSessionKeepalive } from './employee-session-keepalive';
+import { bindEmployeeSessionDisplay } from './employee-session-display';
+import { beginAccountViewTiming } from '../../../apps/web/lib/d-entry/account-workbench-timing';
+import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { bindEmployeeBrandMedia } from './employee-brand-media';
 import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
@@ -64,7 +67,10 @@ import { watchGuideIndustry } from './employee-new-session-guide-catalog';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
 import { bindEmployeeMemoryToolViews } from './employee-memory-tool-view';
-import { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
+import {
+  bindEmployeeChildHistory,
+  bindEmployeeDelegationSidebar,
+} from './employee-delegation-sidebar';
 import { bindEmployeeDelegationTeam } from './employee-delegation-team';
 import {
   bindEmployeeVocationalSkills,
@@ -131,6 +137,7 @@ export interface EmployeeAccountWorkbenchPort {
   readonly initial: DEntrySelectionInput;
   readonly sessionKeepaliveCapacity?: number;
   readonly loginSessionId?: string;
+  readonly firstPrompt?: AccountFirstPromptTracker;
   readonly accountId?: string;
   /** Retire this document on a successful logout of its exact login session. */
   confirmLogout?(expectedSessionId: string): boolean;
@@ -139,6 +146,13 @@ export interface EmployeeAccountWorkbenchPort {
   ): () => void;
   /** Read generation of the currently admitted account document. */
   queryReadAuthority?(): AbortSignal;
+  sessionDisplayAuthority?():
+    | {
+        login: string;
+        hostGeneration: string;
+        signal: AbortSignal;
+      }
+    | undefined;
   subscribeQueryReadAuthority?(listener: () => void): () => void;
   brandMediaReadAuthority?(): AbortSignal;
   readonly sidebar: Pick<
@@ -282,6 +296,7 @@ export function bindEmployeeAccountWorkbench(
       const keepalive = bindEmployeeSessionKeepalive(native, port, active);
       native.provide('allriceEmployeeSessionKeepalive', {
         setCapacity: keepalive.setCapacity,
+        hasSnapshot: (root) => !!keepalive.get(root),
       });
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
@@ -295,6 +310,8 @@ export function bindEmployeeAccountWorkbench(
             preview?: DEntrySelectionInput;
             creating?: DEntrySelectionInput;
             creationReceipt?: Promise<string | undefined>;
+            draft: string;
+            measure: ReturnType<typeof beginAccountViewTiming>;
           }
         | undefined;
       let error: string | undefined;
@@ -304,6 +321,10 @@ export function bindEmployeeAccountWorkbench(
       let clearSelected: (() => void) | undefined;
       let committingSelection = false;
       let selectionOrder = 0;
+      let displayState: {
+        measure?: ReturnType<typeof beginAccountViewTiming>;
+        scrollFromEnd: number;
+      } = { scrollFromEnd: 0 };
       let pluginPreflight:
         | {
             employeeInstanceId: string;
@@ -324,6 +345,7 @@ export function bindEmployeeAccountWorkbench(
         },
         port.principal,
         port.getDirectory,
+        port.firstPrompt?.read,
       );
       function activeRoot() {
         if (!selected || selected.signal.aborted) return null;
@@ -353,6 +375,7 @@ export function bindEmployeeAccountWorkbench(
           controller: AbortController;
           workspaceSignal: AbortSignal;
           signal: AbortSignal;
+          version?: string;
         }
       >();
       const activeEmployeeScopes = new Map<string, WorkbenchQueryScope>();
@@ -416,6 +439,10 @@ export function bindEmployeeAccountWorkbench(
       ) {
         const key = employeeControllerKey(workspaceId, employeeInstanceId);
         const wsSignal = workspaceLifetimeSignal(workspaceId);
+        const workspace = port.getDirectory()?.workspace;
+        const version =
+          workspace &&
+          employeeChoice(workspace, employeeInstanceId)?.currentVersion.id;
         let entry = employeeControllers.get(key);
         if (
           !entry ||
@@ -427,6 +454,7 @@ export function bindEmployeeAccountWorkbench(
             controller,
             workspaceSignal: wsSignal,
             signal: AbortSignal.any([wsSignal, controller.signal]),
+            version,
           };
           employeeControllers.set(key, entry);
         }
@@ -449,9 +477,15 @@ export function bindEmployeeAccountWorkbench(
             controller.abort();
           }
         }
-        const liveEmployees = new Set(
+        const liveEmployees = new Map(
           validWorkspace
-            ? employeeChoices(validWorkspace).map(employeeChoiceId)
+            ? employeeChoices(validWorkspace).map(
+                (employee) =>
+                  [
+                    employeeChoiceId(employee),
+                    employee.currentVersion.id,
+                  ] as const,
+              )
             : [],
         );
         for (const [key, entry] of [...employeeControllers]) {
@@ -459,7 +493,8 @@ export function bindEmployeeAccountWorkbench(
           if (
             !validWorkspace ||
             validWorkspace.workspaceId !== wsId ||
-            !liveEmployees.has(empId)
+            !liveEmployees.has(empId) ||
+            entry.version !== liveEmployees.get(empId)
           ) {
             employeeControllers.delete(key);
             entry.controller.abort();
@@ -747,7 +782,20 @@ export function bindEmployeeAccountWorkbench(
       };
       function PendingWelcomePanel() {
         const name = useSyncExternalStore(subscribe, pendingName);
-        return createElement(PendingNewSession, { name });
+        const pending = useSyncExternalStore(subscribe, () => request);
+        return (
+          pending?.creating &&
+          createElement(PendingNewSession, {
+            key: selectionOrder,
+            name,
+            onEditable: () => pending.measure('editable'),
+            onDraft: (draft) => {
+              if (request === pending && !pending.signal.aborted)
+                pending.draft = draft;
+            },
+            draft: pending.draft,
+          })
+        );
       }
       function SavedConversationPanel() {
         const target = useSyncExternalStore(subscribe, () => expired);
@@ -832,6 +880,75 @@ export function bindEmployeeAccountWorkbench(
           port.onSelectionRetained?.(target, address, previousAuthority);
       }
 
+      function observeNativeOpen(
+        root: AccountWorkbenchRoot,
+        signal: AbortSignal,
+      ) {
+        const id = root.target.nativeSessionId as Parameters<
+          typeof native.sessions.binding
+        >[0];
+        const state = displayState;
+        const binding = native.sessions.binding(id);
+        if (!binding) return;
+        sidebarStatus.observeOutcome(root, binding, signal, publish);
+        let retried = false;
+        let ready = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const update = () => {
+          if (
+            signal.aborted ||
+            getSelected()?.root !== root ||
+            binding !== native.sessions.binding(id)
+          )
+            return;
+          const current = binding.session.getSnapshot();
+          if (
+            current.removed ||
+            [
+              'remote-access/denied',
+              'gateway/forbidden',
+              'session/not-found',
+            ].includes(current.openError?.code ?? '')
+          ) {
+            keepalive.forget(root);
+            withdrawCurrent();
+            return;
+          }
+          if (current.openState === 'open' && !ready) {
+            ready = true;
+            state.measure?.('native-open');
+          }
+          if (current.openState !== 'error' || retried) return;
+          retried = true;
+          timer = setTimeout(() => {
+            if (
+              getSelected()?.signal !== signal ||
+              request?.signal.aborted === false ||
+              binding.session.getSnapshot().openState !== 'error' ||
+              port.isHostSelectionCurrent?.(root.target) === false ||
+              native.layout.panelInfo.getSnapshot().activePanelId !== null
+            )
+              return;
+            try {
+              native.uiWorkspace.openSession(id);
+            } catch {
+              // A later explicit selection can obtain a fresh generation.
+            }
+          }, 400);
+        };
+        const off = binding.session.subscribe(update);
+        signal.addEventListener(
+          'abort',
+          () => {
+            off();
+            clearTimeout(timer);
+            if (!ready) state.measure?.('cancelled');
+          },
+          { once: true },
+        );
+        queueMicrotask(update);
+      }
+
       function commit(
         root: AccountWorkbenchRoot,
         source: 'initial' | 'history' | 'user' | 'plugin' | 'restore',
@@ -848,28 +965,13 @@ export function bindEmployeeAccountWorkbench(
           port.isHostSelectionCurrent?.(root.target) === false
         )
           return 'unavailable';
-        const { nativeSessionId, nativeWorkspaceId } = root.target;
+        const { nativeSessionId } = root.target;
         const workspaces = native.workspaces.list.getSnapshot();
         if (workspaces.archivedSessionIds.some((id) => id === nativeSessionId))
           return 'unavailable';
-        const warm =
-          source === 'user' || source === 'history'
-            ? keepalive.warmSession(root)
-            : undefined;
-        if (
-          !warm &&
-          !workspaces.items.some(
-            (row) =>
-              row.workspaceId === nativeWorkspaceId &&
-              row.sessionIds.some((id) => id === nativeSessionId),
-          )
-        )
-          return workspaces.state === 'error' ? 'unavailable' : 'pending';
-        const id =
-          warm ??
-          native.sessions.list
-            .getSnapshot()
-            .ids.find((id) => id === nativeSessionId);
+        const id = native.sessions.list
+          .getSnapshot()
+          .ids.find((id) => id === nativeSessionId);
         if (!id) return 'pending';
         if (authorized && !authorized()) return 'recheck';
         const confirmSelection = (
@@ -928,12 +1030,19 @@ export function bindEmployeeAccountWorkbench(
           nativeSelection.selected() === id
         ) {
           if (continuation) confirmSelection(selected.signal, true);
-          reveal(() => native.layout.selectPanel(null));
+          const binding = native.sessions.binding(id);
+          reveal(() => {
+            if (!binding || binding.session.getSnapshot().openState === 'error')
+              native.uiWorkspace.openSession(id);
+            else native.layout.selectPanel(null);
+          });
           // A cancelled navigation may already have changed the Host selection.
           if (!continuation) confirmSelection(selected.signal, true);
           return 'committed';
         }
         const previous = { selected, clearSelected, withdrawn };
+        const previousDisplay = displayState;
+        const draft = request?.creating && request.draft;
         const controller = new AbortController();
         const signal = AbortSignal.any([
           active,
@@ -951,6 +1060,7 @@ export function bindEmployeeAccountWorkbench(
         };
         clearSelected = clearNext;
         selected = { root, signal };
+        displayState = { measure: request?.measure, scrollFromEnd: 0 };
         withdrawn = false;
         // Native retain and mount can notify synchronously inside openSession.
         // Publish only after browser navigation knows the same root.
@@ -958,7 +1068,13 @@ export function bindEmployeeAccountWorkbench(
         try {
           try {
             if (source === 'initial') native.layout.beginNavigation();
-            keepalive.open(previous.selected?.root, id, () => {
+            if (previous.selected && previousId !== id)
+              keepalive.capture(
+                previous.selected.root,
+                previousDisplay.scrollFromEnd,
+              );
+            keepalive.touch(root);
+            {
               // Release the previous team's retain before rc.2 reuses this
               // Session for the primary workspace.
               if (previous.selected)
@@ -970,16 +1086,22 @@ export function bindEmployeeAccountWorkbench(
                 continuation?.navigation.throwIfAborted();
                 if (!current() || activeRoot() !== root)
                   throw new DOMException('Session unavailable', 'AbortError');
-                if (warm && keepalive.warmSession(root) !== warm)
-                  throw new DOMException('Session unavailable', 'AbortError');
                 native.uiWorkspace.openSession(id);
+                const binding = native.sessions.binding(id);
+                if (draft && binding && current() && activeRoot() === root)
+                  native.conversation.input.requestDraftInitialization(
+                    binding,
+                    { prompt: draft },
+                  );
               });
-            });
+            }
           } catch (reason) {
             clearNext();
-            if (selected?.signal === signal)
+            if (selected?.signal === signal) {
               ({ selected, clearSelected, withdrawn } = previous);
-            else if (selected !== previous.selected) previous.clearSelected?.();
+              displayState = previousDisplay;
+            } else if (selected !== previous.selected)
+              previous.clearSelected?.();
             throw reason;
           }
           try {
@@ -991,6 +1113,7 @@ export function bindEmployeeAccountWorkbench(
           committingSelection = false;
         }
         publish();
+        observeNativeOpen(root, signal);
         return 'committed';
       }
 
@@ -1011,6 +1134,23 @@ export function bindEmployeeAccountWorkbench(
         } = {},
       ) {
         if (active.aborted || caller?.aborted) return;
+        if (create && source === 'user') {
+          const reusable = port.getDirectory()?.roots.find((root) => {
+            const { target } = root;
+            return (
+              target.workspaceId === selection.workspaceId &&
+              target.employeeInstanceId === selection.employeeInstanceId &&
+              rootFor(target) === root &&
+              port.firstPrompt?.read(root)?.phase === 'rejected' &&
+              native.sessions.list.getSnapshot().byId[
+                target.nativeSessionId as Parameters<
+                  typeof native.sessions.binding
+                >[0]
+              ]?.blank === true
+            );
+          });
+          if (reusable) return select(reusable.target, false, source, caller);
+        }
         const { admission, expectedRoot, restoreAddress, brandMedia } = options;
         const initial = source === 'initial';
         // Repeating the same explicit New before native selection commits
@@ -1060,6 +1200,10 @@ export function bindEmployeeAccountWorkbench(
         request = {
           controller: current,
           signal,
+          draft: '',
+          measure: beginAccountViewTiming(
+            create ? 'create' : initial ? 'initial' : 'switch',
+          ),
           ...(source === 'user' &&
             !create &&
             selection.threadId && {
@@ -1252,6 +1396,7 @@ export function bindEmployeeAccountWorkbench(
             return;
           }
           error = '暂时无法打开会话。';
+          request?.measure('failed');
           const retained =
             (source === 'history' || (source === 'user' && dispatched)) &&
             currentIntent() &&
@@ -1640,6 +1785,7 @@ export function bindEmployeeAccountWorkbench(
         else publish();
       });
       const offStatus = sidebarStatus.subscribe(publish);
+      const offPrompt = port.firstPrompt?.subscribe(publish);
       const offMounted = nativeSelection.subscribe(notify);
       const offFailedFocus = port.subscribeFocusFailure?.((root) => {
         if (activeRoot() === root) withdrawCurrent(true);
@@ -1706,6 +1852,17 @@ export function bindEmployeeAccountWorkbench(
       bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
+      bindEmployeeSessionDisplay(
+        native,
+        port,
+        selection,
+        keepalive,
+        () => displayState,
+        (root) => {
+          if (getSelected()?.root === root) void select(root.target, false);
+        },
+      );
+      bindEmployeeChildHistory(native, selection);
       native.provide('allriceWorkbenchQueries', queryHub);
       function openDelegation({
         workspaceId,
@@ -1849,6 +2006,33 @@ export function bindEmployeeAccountWorkbench(
             bindEmployeeNewSessionGuide(ctx, selection, employeeName, {
               teamTasks: teamDock,
               loginSessionId,
+              catalogScope(view) {
+                const {
+                  workspaceId,
+                  employeeInstanceId,
+                  organizationId,
+                  personId,
+                } = view.root.target;
+                const version =
+                  employeeFor(employeeInstanceId)?.currentVersion.id;
+                const authority = effectiveReadAuthority();
+                if (!version || view.signal.aborted || authority.aborted)
+                  return;
+                return {
+                  key: JSON.stringify([
+                    loginSessionId,
+                    organizationId,
+                    personId,
+                    workspaceId,
+                    employeeInstanceId,
+                    version,
+                  ]),
+                  signal: combinedLifetimeAuthority(
+                    employeeLifetimeSignal(workspaceId, employeeInstanceId),
+                    authority,
+                  ),
+                };
+              },
               brandEmployees: {
                 getIds(scope) {
                   const workspace = port.getDirectory()?.workspace;
@@ -1906,6 +2090,7 @@ export function bindEmployeeAccountWorkbench(
           port.loginSessionId,
           selection,
           () => port.accountId,
+          port.firstPrompt,
         );
         bindEmployeeScienceMention(native, port, selection);
         bindEmployeeScienceReviewBoard(native, port, selection);
@@ -1976,6 +2161,7 @@ export function bindEmployeeAccountWorkbench(
         activeEmployeeScopes.clear();
         activeWorkspaceScopes.clear();
         clearSelected?.();
+        offPrompt?.();
         selected = null;
         publish();
         listeners.clear();

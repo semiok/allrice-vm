@@ -308,8 +308,8 @@ export function watchGuideIndustry(
           },
         })),
       );
-    } catch {
-      if (!attempt.aborted) publish([]);
+    } catch (error) {
+      if (!attempt.aborted && panelReadDenied(error)) publish([]);
     }
   }
   subscribeIndustryPackChanges(() => {
@@ -326,4 +326,83 @@ export function watchGuideIndustry(
     { signal },
   );
   void refresh();
+}
+
+export type GuideCatalog = Readonly<{
+  industry: readonly IndustryPackGuide[];
+  brandInstalled?: boolean;
+  brandMedia: boolean;
+  teamInstalled?: boolean;
+  subagentInstalled?: boolean;
+  subagentAllowed: boolean;
+}>;
+
+export const emptyGuideCatalog: GuideCatalog = {
+  industry: [],
+  brandMedia: false,
+  subagentAllowed: false,
+};
+
+/** Owned by the signed-in document. Watch each occupied employee scope once,
+ * publishing warm data across blank views and revalidating on existing grant,
+ * roster, and visibility signals. */
+export function createGuideCatalogCache(
+  watch: (
+    scope: EmployeePluginScope,
+    signal: AbortSignal,
+    update: (patch: Partial<GuideCatalog>) => void,
+  ) => void,
+) {
+  type Entry = {
+    authority: AbortSignal;
+    stop: AbortController;
+    catalog: GuideCatalog;
+  };
+  const entries = new Map<string, Entry>();
+  const listeners = new Set<() => void>();
+  const notify = () => listeners.forEach((listener) => listener());
+  return {
+    get(key: string | undefined, authority: AbortSignal | undefined) {
+      const entry = key && entries.get(key);
+      return entry && entry.authority === authority && !entry.authority.aborted
+        ? entry.catalog
+        : emptyGuideCatalog;
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    watch(key: string, authority: AbortSignal, scope: EmployeePluginScope) {
+      if (authority.aborted) return;
+      const existing = entries.get(key);
+      if (existing?.authority === authority) {
+        entries.delete(key);
+        entries.set(key, existing);
+        return;
+      }
+      existing?.stop.abort();
+      if (entries.size >= 8) entries.values().next().value?.stop.abort();
+      const stop = new AbortController();
+      const signal = AbortSignal.any([authority, stop.signal]);
+      const entry = { authority, stop, catalog: emptyGuideCatalog };
+      entries.set(key, entry);
+      signal.addEventListener(
+        'abort',
+        () => {
+          if (entries.get(key) === entry) entries.delete(key);
+          notify();
+        },
+        { once: true },
+      );
+      watch(scope, signal, (patch) => {
+        if (signal.aborted) return;
+        entry.catalog = { ...entry.catalog, ...patch };
+        notify();
+      });
+    },
+    dispose() {
+      for (const entry of entries.values()) entry.stop.abort();
+      listeners.clear();
+    },
+  };
 }
