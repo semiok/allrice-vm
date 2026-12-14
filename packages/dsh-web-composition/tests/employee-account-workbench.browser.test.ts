@@ -6504,6 +6504,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             apiDispatch,
           );
           expect(apiDispatch).toHaveBeenCalledOnce();
+          const savedApiRoute = await readDEntryAccountModelSelection(
+            directory.roots[0]!,
+          );
 
           offerOfficialApi = false;
           const refreshedCatalog = await requestModel(
@@ -6531,10 +6534,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               provider: 'openai-codex',
               model: 'gpt-6.2-sol',
             }),
-          ).resolves.toMatchObject({
-            connectionId,
-            selected: { provider: 'openai-codex', model: 'gpt-6.2-sol' },
-          });
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await expect(
+            readDEntryAccountModelSelection(directory.roots[0]!),
+          ).resolves.toEqual(savedApiRoute);
           // A same-model turn may report status without a changed native
           // modelSelection projection. Keep this browser on the same root.
           emitNativeStatus!(roots[0]!.nativeSessionId, true);
@@ -6563,6 +6566,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .count(),
           ).toBe(0);
           offerOfficialApi = true;
+          await expect(
+            resolveAccountModelRoute(directory.roots[0]!, modelSelection, {
+              provider: 'openai-codex',
+              model: 'gpt-6.2-sol',
+            }),
+          ).resolves.toMatchObject({
+            connectionId: ACCOUNT_OPENAI_SOL_HIGH.connectionId,
+            pickerRevision: savedApiRoute?.revision,
+            selected: { provider: 'openai', reasoningEffort: 'high' },
+          });
           await expect(
             resolveAccountModelRoute(
               directory.roots[0]!,
@@ -6681,8 +6694,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
           expect(await savedEmployeeChoices()).toEqual([highChoice]);
 
-          // Existing choices are still readable. Ordinary prompts resolve
-          // to Sol High. Maintenance can still use the authorized old model.
+          // Ordinary prompts keep the picker pinned. Maintenance can
+          // still use its authorized historical model.
           await db`update allrice_d_entry_account_model_selections set model='gpt-6.1-sol' where employee_instance_id=${employeeInstanceId}`;
           const historical = {
             provider: 'openai-codex',
@@ -6695,13 +6708,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               modelSelection,
               historical,
             ),
-          ).resolves.toMatchObject({
-            selected: {
-              provider: 'openai-codex',
-              model: 'gpt-6.2-sol',
-              reasoningEffort: 'high',
-            },
-          });
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
           await expect(
             resolveAccountModelRoute(
               directory.roots[0]!,
