@@ -1059,7 +1059,10 @@ describe('account workbench browser focus', () => {
     pending[0]!.acknowledge();
     await Promise.all([committed, focused]);
     expect(history.pushState).toHaveBeenCalledOnce();
-    expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+    expect(
+      vi.mocked(history.pushState).mock.calls[0]?.[2]?.toString(),
+    ).toContain('threadId=' + next.threadId);
+    expect(document.cookie).toBe('');
   });
 
   it.each(['accepted', 'denied'] as const)(
@@ -1107,7 +1110,10 @@ describe('account workbench browser focus', () => {
       pending[1]!.acknowledge();
       await expect(models).resolves.toMatchObject({ status: 200 });
       expect(history.pushState).toHaveBeenCalledOnce();
-      expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+      expect(
+        vi.mocked(history.pushState).mock.calls[0]?.[2]?.toString(),
+      ).toContain('threadId=' + next.threadId);
+      expect(document.cookie).toBe('');
       expect(denied).not.toHaveBeenCalled();
       off?.();
     },

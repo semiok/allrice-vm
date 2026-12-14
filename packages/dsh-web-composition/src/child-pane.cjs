@@ -45,9 +45,10 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
           parent: address.parentSessionId,
           mode: address.mode,
         });
-        const kind = window.__ALLRICE_ACCOUNT_WORKBENCH__
-          ? 'allrice-subagent-history'
-          : 'subagentchat';
+        const kind =
+          typeof window !== 'undefined' && window.__ALLRICE_ACCOUNT_WORKBENCH__
+            ? 'allrice-subagent-history'
+            : 'subagentchat';
         ctx.sidebarRight.openResource(
           `dsh-resource://${kind}/session/${encodeURIComponent(address.childSessionId)}?${query}`,
           { kind, preferNewPane: false },

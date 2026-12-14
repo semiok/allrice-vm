@@ -709,6 +709,31 @@ export function bindEmployeeDelegationSidebar(
     return history.reference;
   }
 
+  async function waitForMember(
+    id: SessionReference['sessionId'],
+    signal: AbortSignal,
+  ) {
+    const known = () => ctx.sessions.list.getSnapshot().ids.includes(id);
+    if (known()) return;
+    await new Promise<void>((resolve, reject) => {
+      const ready = () => {
+        if (known()) finish();
+      };
+      const abort = () => finish(signal.reason);
+      const off = ctx.sessions.list.subscribe(ready);
+      function finish(reason?: unknown) {
+        off();
+        signal.removeEventListener('abort', abort);
+        if (reason) reject(reason);
+        else resolve();
+      }
+      signal.addEventListener('abort', abort, { once: true });
+      if (signal.aborted) abort();
+      else if (known()) finish();
+      else void ctx.sessions.refresh().catch(finish);
+    });
+  }
+
   async function reopenMember(
     target: ConversationTab,
     signal: AbortSignal,
@@ -737,6 +762,8 @@ export function bindEmployeeDelegationSidebar(
       throw new DOMException('Team history withdrawn', 'NotAllowedError');
     if (ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id))
       throw new DOMException('Team history archived', 'NotAllowedError');
+    await waitForMember(id, signal);
+    signal.throwIfAborted();
     return holdHistory(target, id, signal);
   }
 
@@ -1038,10 +1065,14 @@ export function bindEmployeeChildHistory(
         throw new DOMException('Child history withdrawn', 'NotAllowedError');
       next = ancestor.parentSessionId;
     }
-    return ctx.sessions.retain(address, {
+    const reference = ctx.sessions.retain(address, {
       source: 'allriceChildHistory',
       signal,
     });
+    const release = () => reference.release();
+    if (signal.aborted) release();
+    else signal.addEventListener('abort', release, { once: true });
+    return reference;
   }
   ctx.slots.inject('sidebar.right.pane.tab', () =>
     ctx.slots.register(

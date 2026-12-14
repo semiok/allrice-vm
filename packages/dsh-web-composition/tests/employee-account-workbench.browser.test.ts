@@ -6547,7 +6547,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async function reopenFirstEmployee() {
             await waitForThreadAddress(threadId);
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-            await editor(roots[1]!).waitFor();
+            await editor(roots[1]!)
+              .waitFor()
+              .catch(async (cause: unknown) => {
+                throw Error(
+                  JSON.stringify({
+                    workbench: await page.evaluate(() =>
+                      window.__a6Observed?.inspect(),
+                    ),
+                    url: page.url(),
+                    errors: errors.slice(-5),
+                    panel: (await page.locator('body').innerText()).slice(
+                      0,
+                      1500,
+                    ),
+                  }),
+                  { cause },
+                );
+              });
             // The composer can mount before the Host confirms the history entry.
             await waitForThreadAddress(pendingB.threadId);
             await page.evaluate(() => history.back());

@@ -1343,6 +1343,7 @@ export function bindEmployeeAccountWorkbench(
         if (signal.aborted) cancel();
         else signal.addEventListener('abort', cancel, { once: true });
         let prepare: AccountWorkbenchRoot | undefined;
+        let resumeOpen: (() => void) | undefined;
         async function openBeforeMount(
           root: AccountWorkbenchRoot,
           id: SessionReference['sessionId'],
@@ -1375,6 +1376,11 @@ export function bindEmployeeAccountWorkbench(
                 source: 'allriceAccountOpening',
                 signal: AbortSignal.any([opening, deadline.signal]),
               });
+              const release = () => {
+                opening.removeEventListener('abort', release);
+                reference.release();
+              };
+              opening.addEventListener('abort', release, { once: true });
               let handoff = false;
               try {
                 const binding = await reference.ready;
@@ -1387,8 +1393,9 @@ export function bindEmployeeAccountWorkbench(
                   rootFor(root.target) === root
                 ) {
                   handoff = true;
+                  prepare = undefined;
                   refreshed = false;
-                  open(root);
+                  resumeOpen?.();
                   return;
                 }
               } catch (error) {
@@ -1397,7 +1404,7 @@ export function bindEmployeeAccountWorkbench(
                   break;
               } finally {
                 clearTimeout(timeout);
-                if (!handoff) reference.release();
+                if (!handoff) release();
               }
             }
           } catch {
@@ -1593,6 +1600,7 @@ export function bindEmployeeAccountWorkbench(
               failed();
             }
           };
+          resumeOpen = tryOpen;
           const off = [
             native.workspaces.list.subscribe(tryOpen),
             native.sessions.list.subscribe(tryOpen),

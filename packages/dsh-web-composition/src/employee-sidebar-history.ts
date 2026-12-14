@@ -68,6 +68,10 @@ export function useSidebarHistory<T>(
       const stop = new AbortController();
       attemptStop = stop;
       const joined = AbortSignal.any([signal, stop.signal]);
+      const timeout = setTimeout(() => {
+        if (!joined.aborted)
+          failed(new DOMException('History read timed out', 'TimeoutError'));
+      }, 6000);
       try {
         const reference = await open(
           target!,
@@ -91,6 +95,8 @@ export function useSidebarHistory<T>(
         measure('native-open');
       } catch (error) {
         if (!joined.aborted) failed(error);
+      } finally {
+        clearTimeout(timeout);
       }
     }
     void read();
