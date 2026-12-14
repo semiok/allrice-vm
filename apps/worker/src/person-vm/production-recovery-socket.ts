@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { RequestContext } from '@allrice/contracts';
 import type { authenticateSession } from '@allrice/database';
-import { PersonVmError } from '@allrice/person-vm';
+import { PersonVmError, PersonVmUpgradeBlocked } from '@allrice/person-vm';
 import { ProductionAccountDiskPoolPauseFailed } from './production-disk-preprovision.js';
 
 export type ProductionShutdownStatus = Readonly<{
@@ -158,11 +158,15 @@ export async function openProductionRecoverySocket(input: {
             error,
             'DRAIN_UNCONFIRMED',
           );
-          console.warn('[MET-273] upgrade drain declined', {
+          const outcome = {
             requestId: context.requestId,
             code,
-          });
-          writeStatus(409, { requestId: context.requestId, code });
+            ...(error instanceof PersonVmUpgradeBlocked && {
+              phase: error.phase,
+            }),
+          };
+          console.warn('[MET-273] upgrade drain declined', outcome);
+          writeStatus(409, outcome);
         }
       } else if (shutdown) {
         await shutdown.authorize(context);

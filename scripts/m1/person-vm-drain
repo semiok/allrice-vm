@@ -145,6 +145,12 @@ def main():
                     code = failure.get('code')
                     if isinstance(code, str) and re.fullmatch(r'[A-Z_]{1,64}', code):
                         status += ' ' + code
+                    phase = failure.get('phase')
+                    if phase in ('PREDECESSOR_CONTROL_UNCONFIRMED',
+                                 'PREDECESSOR_ACTIVITY_UNCONFIRMED',
+                                 'CURRENT_ACTIVITY_UNCONFIRMED', 'PENDING_DELIVERY',
+                                 'PREDECESSOR_ACTIVE', 'CURRENT_ACTIVE'):
+                        status += ' phase=' + phase
                     request_id = failure.get('requestId')
                     if isinstance(request_id, str):
                         status += ' request=' + str(UUID(request_id))

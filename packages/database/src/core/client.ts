@@ -186,12 +186,7 @@ let diagnostics: ReturnType<typeof postgres> | undefined;
 let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
 const injectedReaders = new WeakMap<Database, ShortRead>();
-const unfinishedStartups: Record<ReaderKind, readonly PostgresStartupFence[]> =
-  {
-    shortRead: [],
-    'admission-binding': [],
-    'account-dedicated': [],
-  };
+let unfinishedGeneralStartups: readonly PostgresStartupFence[] = [];
 const proofArrayTypes = [
   [pgTypes.builtins.INT4, 1007],
   [pgTypes.builtins.TEXT, 1009],
@@ -243,12 +238,23 @@ function serializeProofArray(
 
 function createShortReadPool(
   source: Database,
-  retain = true,
-  startupFences?: readonly PostgresStartupFence[],
-  purpose?: AccountReader,
-  max = retain ? 4 : Math.min(4, source.options.max),
-  owner?: string,
-  readerStartup?: PostgresReaderStartup,
+  {
+    retain = true,
+    startupFences,
+    purpose,
+    max = retain ? 4 : Math.min(4, source.options.max),
+    owner,
+    readerStartup,
+    recoverBackend,
+  }: {
+    retain?: boolean;
+    startupFences?: readonly PostgresStartupFence[];
+    purpose?: AccountReader;
+    max?: number;
+    owner?: string;
+    readerStartup?: PostgresReaderStartup;
+    recoverBackend?: PostgresReaderStartup['recover'];
+  } = {},
 ) {
   const options = source.options;
   const parsers = { ...options.parsers };
@@ -287,6 +293,7 @@ function createShortReadPool(
       startupFences,
       purpose,
       readerStartup,
+      recoverBackend,
     },
   );
 }
@@ -374,25 +381,49 @@ function getProcessDatabase() {
                 .sort()
                 .join(','),
             },
+            async (signal, verify) => {
+              signal.throwIfAborted();
+              // A cold, single observer works even when every short-read
+              // slot is fenced. Keep its backend alive across both samples.
+              const sql = createDedicatedDatabase(database, {
+                max: 1,
+                lockTimeoutMs: 500,
+                statementTimeoutMs: 1_500,
+              });
+              const close = () => sql.end({ timeout: 0 });
+              using abort = addAbortListener(
+                signal,
+                () => void close().catch(() => {}),
+              );
+              try {
+                return await verify(async (active, query) => {
+                  active.throwIfAborted();
+                  return query(sql);
+                });
+              } finally {
+                await close();
+              }
+            },
           )
         : undefined;
-    const fences = (kind: ReaderKind) =>
-      unfinishedStartups[kind].filter((fence) => endpoints.has(fence));
     const pools: ReaderPools = {
-      shortRead: createShortReadPool(database, true, fences('shortRead')),
+      shortRead: createShortReadPool(database, {
+        startupFences: unfinishedGeneralStartups.filter((fence) =>
+          endpoints.has(fence),
+        ),
+        recoverBackend: custody?.recover,
+      }),
     };
     for (const purpose of ['admission-binding', 'account-dedicated'] as const) {
       const slots = budget[purpose];
       if (slots)
-        pools[purpose] = createShortReadPool(
-          database,
-          true,
-          fences(purpose),
+        // Named predecessors are accounted for by durable custody.
+        pools[purpose] = createShortReadPool(database, {
           purpose,
-          slots,
+          max: slots,
           owner,
-          custody,
-        );
+          readerStartup: custody,
+        });
     }
     shortReads = {
       binding,
@@ -422,6 +453,23 @@ function getProcessDatabase() {
   }
 
   return client;
+}
+
+export function databaseShortReadCapacity() {
+  const pools = shortReads?.pools;
+  return pools
+    ? readerKinds.flatMap((kind) => {
+        const pool = pools[kind];
+        return pool ? [pool.capacity()] : [];
+      })
+    : [];
+}
+
+export async function initializeAccountPgReaders(signal: AbortSignal) {
+  getProcessDatabase();
+  const readers = shortReads;
+  if (readers?.custody)
+    await readers.custody.ready(signal, readers.pools.shortRead.project);
 }
 
 async function requireAccountPgReader(
@@ -508,7 +556,7 @@ export async function withDatabaseShortRead<T>(
   if (!reader) {
     // A foreign pool cannot cancel exactly its queued BEGIN or close exactly
     // the stalled socket. Own the read-only connections and join their close.
-    const pool = createShortReadPool(source, false);
+    const pool = createShortReadPool(source, { retain: false });
     reader = (active, use, request) =>
       pool.read(active, use, undefined, request);
     injectedReaders.set(source, reader);
@@ -635,6 +683,29 @@ export function getDiagnosticsDatabase() {
   return diagnostics;
 }
 
+let observingVmLock = false;
+export async function observePersonVmAdmissionLock(waitingPid: number) {
+  // Drop overlapping observations instead of queuing a surge of diagnostics.
+  if (observingVmLock) return;
+  observingVmLock = true;
+  try {
+    const [wait] = await getDiagnosticsDatabase()<
+      { blocking_pids: number[]; transaction_age_ms: number }[]
+    >`select pg_blocking_pids(pid) as blocking_pids,
+        (extract(epoch from clock_timestamp() - xact_start) * 1000)::int as transaction_age_ms
+      from pg_stat_activity where pid=${waitingPid} and datname=current_database()
+        and usename=session_user and state='active' and wait_event_type='Lock'
+        and query='select * from person_virtual_machines where person_id=$1 for update'`;
+    if (wait)
+      return {
+        blockingPids: wait.blocking_pids,
+        transactionAgeMs: wait.transaction_age_ms,
+      };
+  } finally {
+    observingVmLock = false;
+  }
+}
+
 export function closeDatabase() {
   if (!closingDatabase) {
     closingDatabase = Promise.resolve()
@@ -686,13 +757,16 @@ async function closeDatabaseOwners() {
         (result.status === 'rejected' || fences.length)
       )
         accountReadersRetired = false;
-      unfinishedStartups[kind] = [
-        ...unfinishedStartups[kind].filter(
-          (fence) => !current.endpoints.has(fence),
-        ),
-        ...fences,
-      ];
+      if (kind === 'shortRead')
+        unfinishedGeneralStartups = [
+          ...unfinishedGeneralStartups.filter(
+            (fence) => !current.endpoints.has(fence),
+          ),
+          ...fences,
+        ];
     }
+    if (!accountReadersRetired)
+      errors.push(Error('ACCOUNT_PG_READER_STARTUP_UNCONFIRMED'));
     try {
       await current.custody?.close(accountReadersRetired);
     } catch (error) {
@@ -709,11 +783,6 @@ async function closeDatabaseOwners() {
   } catch (error) {
     errors.push(error);
   }
-  if (
-    unfinishedStartups['admission-binding'].length ||
-    unfinishedStartups['account-dedicated'].length
-  )
-    errors.push(Error('ACCOUNT_PG_READER_STARTUP_UNCONFIRMED'));
   if (errors.length === 1) throw errors[0];
   if (errors.length) throw new AggregateError(errors, 'Database close failed');
 }

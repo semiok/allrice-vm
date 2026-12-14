@@ -1,7 +1,14 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getEventListeners, once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { createConnection, createServer, Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +37,8 @@ import {
   closeDatabase,
   createDedicatedDatabase,
   getDatabase,
+  initializeAccountPgReaders,
+  databaseShortReadCapacity,
   openDatabaseNotifications,
   pingDatabase,
   projectPersonVmAdmissionBinding,
@@ -118,6 +127,8 @@ async function pauseStatement(
     hideParameterStatus = false,
     keepClient = false,
     keepIdleUpstream = false,
+    startupApplication,
+    holdStartup,
   }: {
     keepUpstream?: boolean;
     forwardStatement?: boolean;
@@ -126,6 +137,8 @@ async function pauseStatement(
     hideParameterStatus?: boolean;
     keepClient?: boolean;
     keepIdleUpstream?: boolean;
+    startupApplication?: string;
+    holdStartup?: 'tcp' | 'parameters';
   } = {},
 ) {
   const first = deferred<string>();
@@ -137,9 +150,11 @@ async function pauseStatement(
   const muteUpstreamReplies = new Set<() => void>();
   let matched = false;
   let firstUpstream: Socket | undefined;
+  let selectedUpstream: Socket | undefined;
   const server = createServer((client) => {
     accepted();
     let paused = false;
+    let selected = startupApplication === undefined;
     const upstream = createConnection({
       host: url.hostname,
       port: Number(url.port),
@@ -180,18 +195,28 @@ async function pauseStatement(
       client.once('close', () => released.resolve());
       first.resolve(statement);
     };
-    if (hideParameterStatus && !matched) {
+    if ((hideParameterStatus || holdStartup === 'parameters') && !matched) {
       let replies = Buffer.alloc(0);
       upstream.on('data', (data) => {
-        if (paused) return;
+        if (paused && holdStartup !== 'parameters') return;
         replies = Buffer.concat([replies, data]);
+        if (paused) return;
         while (replies.length >= 5) {
           const end = 1 + replies.readUInt32BE(1);
           if (replies.length < end) return;
           const frame = replies.subarray(0, end);
           replies = replies.subarray(end);
-          if (!matched && frame[0] === 0x53) {
+          if (selected && !matched && frame[0] === 0x53) {
+            selectedUpstream = upstream;
             pause('ParameterStatus');
+            if (holdStartup === 'parameters') {
+              replies = Buffer.concat([frame, replies]);
+              void resume.promise.then(() => {
+                paused = false;
+                if (!client.destroyed) client.write(replies);
+                replies = Buffer.alloc(0);
+              });
+            }
             return;
           }
           client.write(frame);
@@ -214,6 +239,22 @@ async function pauseStatement(
         const frame = frames.subarray(0, end);
         frames = frames.subarray(end);
         const kind = startup ? 0 : frame[0];
+        if (startup && startupApplication) {
+          selected = frame.includes(
+            Buffer.from(`application_name\0${startupApplication}\0`),
+          );
+          if (selected) selectedUpstream = upstream;
+        }
+        if (startup && holdStartup === 'tcp' && selected && !matched) {
+          pause('TCP connected');
+          void resume.promise.then(() => {
+            paused = false;
+            upstream.pipe(client);
+            if (!upstream.destroyed) upstream.write(frame);
+          });
+          startup = false;
+          return;
+        }
         startup = false;
         if (kind === 0x51 || kind === 0x50) {
           const start = kind === 0x51 ? 5 : frame.indexOf(0, 5) + 1;
@@ -251,7 +292,7 @@ async function pauseStatement(
     released: released.promise,
     forwardHeldStatement: () => resume.resolve(),
     retireFirstUpstream() {
-      firstUpstream?.destroy();
+      (selectedUpstream ?? firstUpstream)?.destroy();
     },
     disconnectClients() {
       for (const close of closeClientHops) close();
@@ -2484,7 +2525,9 @@ suite('short reads on real PostgreSQL', () => {
               ).rejects.toMatchObject({ code: 'DEPTH_ZERO_SELF_SIGNED_CERT' });
               await expect(
                 named.read(AbortSignal.timeout(100), read),
-              ).rejects.toMatchObject({ name: 'TimeoutError' });
+              ).rejects.toMatchObject({
+                code: 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
+              });
               expect(read).not.toHaveBeenCalled();
               expect(first.accepted).toHaveBeenCalledTimes(2);
               expect(named.unfinishedStartupFences()).toHaveLength(1);
@@ -2745,8 +2788,7 @@ suite('short reads on real PostgreSQL', () => {
           ).resolves.toBe(cancelled);
         } else {
           await expect(outcome).resolves.toMatchObject({
-            code: 'CONNECT_TIMEOUT',
-            message: 'DATABASE_SHORT_READ_DEADLINE',
+            code: 'DATABASE_SHORT_READ_DEADLINE',
           });
         }
         await proxy.released;
@@ -2906,8 +2948,7 @@ suite('short reads on real PostgreSQL', () => {
           );
         if (source)
           await expect(checkReplacement()).rejects.toMatchObject({
-            code: 'CONNECT_TIMEOUT',
-            message: 'DATABASE_SHORT_READ_DEADLINE',
+            code: 'DATABASE_SHORT_READ_WAIT_TIMEOUT',
           });
         await expect(checkReplacement()).resolves.toEqual({
           ready: 1,
@@ -3356,8 +3397,7 @@ suite('short reads on real PostgreSQL', () => {
           await expect(outcome).resolves.toBe(cancelled);
         } else if (reason === 'endpoint timeout')
           await expect(outcome).resolves.toMatchObject({
-            code: 'CONNECT_TIMEOUT',
-            message: 'DATABASE_SHORT_READ_ENDPOINT_TIMEOUT',
+            code: 'DATABASE_SHORT_READ_STARTUP_TIMEOUT',
           });
         else await expect(outcome).resolves.toEqual({ ready: 1, mode: 'on' });
         await proxy.released;
@@ -3371,8 +3411,7 @@ suite('short reads on real PostgreSQL', () => {
         const blocked =
           reason === 'endpoint timeout'
             ? expect(replace()).rejects.toMatchObject({
-                code: 'CONNECT_TIMEOUT',
-                message: 'DATABASE_SHORT_READ_DEADLINE',
+                code: 'DATABASE_SHORT_READ_WAIT_TIMEOUT',
               })
             : undefined;
         await vi.waitFor(
@@ -3468,8 +3507,9 @@ suite('short reads on real PostgreSQL', () => {
           });
         }
         await expect(firstTry).resolves.toMatchObject({
-          code: 'CONNECT_TIMEOUT',
-          message: 'DATABASE_SHORT_READ_DEADLINE',
+          code: late
+            ? 'DATABASE_SHORT_READ_WAIT_TIMEOUT'
+            : 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE',
         });
         expect(proxy.accepted).toHaveBeenCalledOnce();
         if (late)
@@ -4275,6 +4315,305 @@ suite('short reads on real PostgreSQL', () => {
     );
   });
 
+  it.each([
+    'before TCP',
+    'TCP connected',
+    'parameters returned',
+    'before receipt',
+  ] as const)(
+    'returns a cancelled borrower and keeps the pool-owned startup at %s',
+    async (stage) => {
+      const name = 'met308-admission-binding';
+      const proxy = await pauseStatement(fixtureUrl(), () => false, {
+        startupApplication: name,
+        holdStartup:
+          stage === 'TCP connected'
+            ? 'tcp'
+            : stage === 'parameters returned'
+              ? 'parameters'
+              : undefined,
+      });
+      const blocked = deferred();
+      const resume = deferred();
+      const cancelled = Error('borrower cancelled');
+      const signal = new AbortController();
+      const source = postgres(proxy.endpoint.href, {
+        connection: { application_name: 'met308' },
+        ...(stage === 'before TCP' && {
+          async socket() {
+            blocked.resolve();
+            await resume.promise;
+            return createConnection(Number(proxy.endpoint.port), '127.0.0.1');
+          },
+        }),
+      });
+      const written = vi.fn();
+      const opening = vi.fn(() => written);
+      const pool = createPostgresShortReadPool(source.options, {
+        max: 1,
+        retain: true,
+        purpose: 'admission-binding',
+        readerStartup: {
+          opening,
+          async server(sql) {
+            const [server] = await sql<
+              { pid: number }[]
+            >`select pg_backend_pid() as pid`;
+            if (stage === 'before receipt') {
+              blocked.resolve();
+              await resume.promise;
+            }
+            return String(server!.pid);
+          },
+        },
+      });
+      const callerQuery = vi.fn((sql: postgres.ISql) => sql`select 1`);
+      const cancelledRead = pool.project(signal.signal, callerQuery);
+      void cancelledRead.catch(() => {});
+      try {
+        await (stage === 'TCP connected' || stage === 'parameters returned'
+          ? proxy.statement
+          : blocked.promise);
+        expect(pool.capacity()).toMatchObject({ starting: 1, unconfirmed: 0 });
+        signal.abort(cancelled);
+        await expect(cancelledRead).rejects.toBe(cancelled);
+        expect(callerQuery).not.toHaveBeenCalled();
+        expect(written).not.toHaveBeenCalled();
+        const live = pool.project(
+          AbortSignal.timeout(3_000),
+          (sql) => sql`select pg_backend_pid() as pid`,
+        );
+        resume.resolve();
+        proxy.forwardHeldStatement();
+        const [row] = await live;
+        expect(written).toHaveBeenCalledExactlyOnceWith(String(row!.pid));
+        expect(opening).toHaveBeenCalledOnce();
+        expect(proxy.accepted).toHaveBeenCalledOnce();
+        expect(pool.capacity()).toMatchObject({
+          confirmed: 1,
+          starting: 0,
+          unconfirmed: 0,
+        });
+      } finally {
+        signal.abort(cancelled);
+        resume.resolve();
+        proxy.forwardHeldStatement();
+        await Promise.all([pool.close(), source.end(), proxy.close()]);
+      }
+    },
+    9_000,
+  );
+
+  it.runIf(process.platform === 'darwin').each([1, 2, 4])(
+    'archives a v1 opening=%s receipt only after the exact M1 predecessor and startup queue exit',
+    { tags: ['platform:macos'], timeout: 22_000 },
+    async (opening) => {
+      const url = fixtureUrl();
+      const owner = randomUUID();
+      const storage = await mkdtemp(join(tmpdir(), 'account-reader-v1-'));
+      const directory = join(storage, '.account-pg-readers');
+      const path = join(directory, `${owner}.json`);
+      const inspector = postgres(url.href, { max: 1 });
+      const [server] = await inspector<{ server: string }[]>`
+        select json_build_array(inet_server_addr()::text, current_setting('port'),
+          extract(epoch from pg_postmaster_start_time()))::text as server
+      `;
+      const scope = createHash('sha256')
+        .update(
+          JSON.stringify({
+            endpoints: [JSON.stringify([url.hostname, Number(url.port)])],
+            database: url.pathname.slice(1),
+            user: url.username,
+            roster: owner,
+          }),
+        )
+        .digest('hex');
+      const original = JSON.stringify({
+        version: 1,
+        scope,
+        opening,
+        servers: [server!.server],
+      });
+      await mkdir(directory);
+      await writeFile(path, original);
+      const env = {
+        ...process.env,
+        DATABASE_URL: url.href,
+        ALLRICE_SERVICE_ROLE: 'worker',
+        ALLRICE_STORAGE_ROOT: storage,
+        ALLRICE_ACCOUNT_PG_READER_OWNER: owner,
+        ALLRICE_ACCOUNT_PG_READER_WORKERS: owner,
+      };
+      const child = (source: string) =>
+        spawn(
+          process.execPath,
+          [
+            '--import',
+            'tsx',
+            '--input-type=module',
+            '-e',
+            source,
+            new URL('./client.ts', import.meta.url).href,
+          ],
+          { env, stdio: ['ignore', 'ignore', 'inherit', 'ipc'] },
+        );
+      const former = child(
+        'process.on("message", () => {}); process.send("ready");',
+      );
+      const formerExit = once(former, 'exit');
+      const current = child(`
+        const { initializeAccountPgReaders, closeDatabase } = await import(process.argv[1]);
+        process.on('message', async (op) => {
+          try {
+            if (op === 'close') await closeDatabase();
+            else await initializeAccountPgReaders(AbortSignal.timeout(7000));
+            process.send('ok');
+          } catch (error) {
+            process.send(error.code ?? error.message);
+          }
+        });
+        process.send('ready');
+      `);
+      const currentExit = once(current, 'exit');
+      async function check(op = 'check') {
+        const replied = once(current, 'message');
+        current.send(op);
+        return (await replied)[0];
+      }
+      const pending = new Socket();
+      try {
+        await Promise.all([once(former, 'message'), once(current, 'message')]);
+        expect(await check()).toBe('ACCOUNT_PG_READER_PREDECESSOR_ACTIVE');
+        expect(await readFile(path, 'utf8')).toBe(original);
+        former.kill('SIGKILL');
+        await formerExit;
+        pending.connect(Number(url.port), url.hostname);
+        await once(pending, 'connect');
+        // No StartupMessage yet. The postmaster child is invisible in
+        // pg_stat_activity, although it can still establish a named backend.
+        expect(await check()).toBe('ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED');
+        expect(await readFile(path, 'utf8')).toBe(original);
+        const closed = once(pending, 'close');
+        pending.destroy();
+        await closed;
+        await writeFile(
+          path,
+          JSON.stringify({
+            version: 1,
+            scope,
+            opening,
+            servers: ['wrong-postmaster'],
+          }),
+        );
+        expect(await check()).toBe('ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED');
+        await writeFile(path, original);
+        await expect.poll(() => check(), { timeout: 5_000 }).toBe('ok');
+        expect(JSON.parse(await readFile(path, 'utf8'))).toMatchObject({
+          version: 2,
+          opening: 0,
+        });
+        const archives = (await readdir(directory)).filter((file) =>
+          file.includes('.retired-'),
+        );
+        expect(archives).toHaveLength(1);
+        expect(await readFile(join(directory, archives[0]!), 'utf8')).toBe(
+          original,
+        );
+        expect(await check('close')).toBe('ok');
+      } finally {
+        pending.destroy();
+        former.kill('SIGKILL');
+        current.kill('SIGKILL');
+        await Promise.allSettled([formerExit, currentExit, inspector.end()]);
+        await rm(storage, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform === 'darwin')(
+    'reclaims a lost direct startup in the same process after its backend is absent',
+    { tags: ['platform:macos'], timeout: 18_000 },
+    async () => {
+      const url = fixtureUrl();
+      const owner = randomUUID();
+      const storage = await mkdtemp(join(tmpdir(), 'account-reader-runtime-'));
+      vi.stubEnv('DATABASE_URL', url.href);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+      vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_OWNER', owner);
+      vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_WORKERS', owner);
+      vi.stubEnv('ALLRICE_STORAGE_ROOT', storage);
+      const inspector = postgres(url.href, { max: 1 });
+      const socketData = deferred();
+      const signal = AbortSignal.timeout(2_000);
+      const project = vi.fn(readOnlyProbe);
+      try {
+        await initializeAccountPgReaders(signal);
+        const connection = Socket.prototype.connect;
+        const hideStartup = vi
+          .spyOn(Socket.prototype, 'connect')
+          .mockImplementationOnce(function (this: Socket, ...args) {
+            const emit = this.emit;
+            this.emit = function (event: string | symbol, ...data: unknown[]) {
+              if (event === 'data') {
+                socketData.resolve();
+                return true;
+              }
+              return Reflect.apply(emit, this, [event, ...data]) as boolean;
+            };
+            return Reflect.apply(connection, this, args) as Socket;
+          });
+        const db = getDatabase();
+        const read = withDedicatedAccountRead(
+          db,
+          AbortSignal.timeout(6_000),
+          project,
+        );
+        void read.catch(() => {});
+        await socketData.promise;
+        hideStartup.mockRestore();
+        const name = `allrice-${owner}-account-dedicated`;
+        const [old] = await inspector<
+          { pid: number }[]
+        >`select pid from pg_stat_activity where application_name=${name}`;
+        expect(old?.pid).toBeGreaterThan(0);
+        const receipt = join(storage, '.account-pg-readers', owner + '.json');
+        expect(JSON.parse(await readFile(receipt, 'utf8')).opening).toBe(1);
+        await expect(read).rejects.toMatchObject({
+          code: 'CONNECTION_CLOSED',
+        });
+        expect(project).not.toHaveBeenCalled();
+        await expect
+          .poll(
+            async () => JSON.parse(await readFile(receipt, 'utf8')).opening,
+            { timeout: 7_000 },
+          )
+          .toBe(0);
+        expect(databaseShortReadCapacity()).toContainEqual(
+          expect.objectContaining({
+            purpose: 'account-dedicated',
+            unconfirmed: 0,
+            total: 1,
+          }),
+        );
+        await expect(
+          inspector`select pid from pg_stat_activity where pid=${old!.pid}`,
+        ).resolves.toEqual([]);
+        await expect(
+          withDedicatedAccountRead(db, AbortSignal.timeout(2_000), project),
+        ).resolves.toEqual({ ready: 1, mode: 'on' });
+        expect(project).toHaveBeenCalledOnce();
+      } finally {
+        vi.restoreAllMocks();
+        try {
+          await closeDatabase();
+        } finally {
+          await inspector.end();
+          await rm(storage, { recursive: true, force: true });
+        }
+      }
+    },
+  );
+
   it('keeps a named reader slot charged when its authenticated startup receipt fails', async () => {
     const url = fixtureUrl();
     url.searchParams.set('idle_session_timeout', '1500');
@@ -4291,14 +4630,15 @@ suite('short reads on real PostgreSQL', () => {
       },
     );
     let backendPid: number | undefined;
+    const writeReceipt = vi.fn().mockImplementationOnce(() => {
+      throw failure;
+    });
     const pool = createPostgresShortReadPool(source.options, {
       max: 1,
       retain: true,
       purpose: 'account-dedicated',
       readerStartup: {
-        opening: () => () => {
-          throw failure;
-        },
+        opening: () => writeReceipt,
         async server(sql) {
           const [row] = await sql<
             { pid: number }[]
@@ -4324,6 +4664,17 @@ suite('short reads on real PostgreSQL', () => {
       });
       expect(proxy.accepted).toHaveBeenCalledOnce();
       expect(read).not.toHaveBeenCalled();
+      const retired = backendPid;
+      await expect
+        .poll(() => pool.capacity().retiring, { timeout: 8_500 })
+        .toBe(0);
+      await expect(
+        inspector`select pid from pg_stat_activity where pid = ${retired!}`,
+      ).resolves.toEqual([]);
+      await expect(
+        pool.read(AbortSignal.timeout(1_500), read),
+      ).resolves.toEqual({ ready: 1, mode: 'on' });
+      expect(proxy.accepted).toHaveBeenCalledTimes(2);
     } finally {
       await proxy.close();
       await Promise.all([pool.close(), source.end(), inspector.end()]);
@@ -4443,11 +4794,13 @@ suite('short reads on real PostgreSQL', () => {
     async (unconfirmed) => {
       const url = fixtureUrl();
       const owner = randomUUID();
+      const name = `allrice-${owner}-admission-binding`;
       const storage = await mkdtemp(join(tmpdir(), 'account-reader-custody-'));
       const proxy = await pauseStatement(url, () => false, {
         keepUpstream: true,
         keepIdleUpstream: true,
         hideParameterStatus: unconfirmed,
+        startupApplication: name,
       });
       const inspector = postgres(url.href, { max: 1 });
       const env = {
@@ -4491,7 +4844,6 @@ suite('short reads on real PostgreSQL', () => {
             throw Error('Predecessor exited before the startup fixture');
           }),
         ]);
-        const name = `allrice-${owner}-admission-binding`;
         const [backend] = await inspector<{ pid: number }[]>`
           select pid from pg_stat_activity where application_name = ${name}
         `;
@@ -4509,16 +4861,11 @@ suite('short reads on real PostgreSQL', () => {
         const count = proxy.accepted.mock.calls.length;
         await expect(
           projectPersonVmAdmissionBinding(successor, signal, project),
-        ).rejects.toThrow(
-          unconfirmed
-            ? 'ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED'
-            : 'ACCOUNT_PG_READER_PREDECESSOR_ACTIVE',
-        );
+        ).rejects.toMatchObject({
+          code: 'ACCOUNT_PG_READER_PREDECESSOR_ACTIVE',
+        });
         expect(project).not.toHaveBeenCalled();
-        expect(proxy.accepted.mock.calls.length - count).toBe(
-          unconfirmed ? 0 : 1,
-        );
-        if (unconfirmed) return;
+        expect(proxy.accepted.mock.calls.length - count).toBe(1);
 
         proxy.retireFirstUpstream();
         await vi.waitFor(
@@ -4529,6 +4876,15 @@ suite('short reads on real PostgreSQL', () => {
           },
           { timeout: 5_000 },
         );
+        if (unconfirmed) {
+          await expect(
+            projectPersonVmAdmissionBinding(successor, signal, project),
+          ).rejects.toMatchObject({
+            code: 'ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED',
+          });
+          expect(project).not.toHaveBeenCalled();
+          return;
+        }
         const [current] = await projectPersonVmAdmissionBinding(
           successor,
           signal,

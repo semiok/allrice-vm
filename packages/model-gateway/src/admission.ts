@@ -226,6 +226,8 @@ async function ownGatewayPermit<T>(
       outcome = { ok: false, error: workLifetime.signal.reason };
     // c041d94c finish still cancels/joins its own resources after an entered
     // callback rejects. Its sticky unsafe proof retains the durable permit.
+    // The host can retry the first lock of an exact joined release here.
+    // This scope never calls the provider or settles usage a second time.
     try {
       await boundary.finish(permit);
     } catch (cleanupError) {

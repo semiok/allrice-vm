@@ -37,6 +37,7 @@ import {
 import {
   createLinkedAbortSignal,
   PersonVmError,
+  postgresShortReadErrorCode,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
 import { ZodError } from 'zod';
@@ -47,6 +48,7 @@ import { AccountTeamReturnRevoked } from './account-team-return-authority.js';
 export function accountTaskDatabaseUnavailable(error: unknown) {
   const code = databaseErrorCode(error);
   return (
+    Boolean(postgresShortReadErrorCode(error)) ||
     code?.startsWith('08') ||
     code?.startsWith('CONNECTION_') ||
     [

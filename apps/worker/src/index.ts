@@ -65,6 +65,7 @@ import {
   processFolderTriggerEvents,
   claimNextJob,
   closeDatabase,
+  initializeAccountPgReaders,
   maintainQueue,
   listenForReadyJobs,
   probeReadyJobs,
@@ -84,6 +85,7 @@ import {
   recordNativeJournalContract,
   type DevProducerContext,
 } from '@allrice/database';
+import { accountControlDiagnostic } from './native-web/startup-diagnostic.js';
 
 import {
   CodexAuthorizationBroker,
@@ -285,6 +287,15 @@ const stopPressureLog = startExecutionPressureLog(
 );
 const readiness = createWorkerDatabaseReadiness(
   async (signal) => {
+    try {
+      await initializeAccountPgReaders(signal);
+    } catch (error) {
+      const diagnostic = accountControlDiagnostic(error, signal);
+      console.warn('[worker] account PG reader readiness failed', diagnostic);
+      throw Error(
+        diagnostic.errorCode ?? 'ACCOUNT_PG_READER_READINESS_UNAVAILABLE',
+      );
+    }
     for (const control of nativeScheduleControls)
       if (control.enabled) await control.admissionOpen(signal);
     await queueSummary(signal);

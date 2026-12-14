@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { request } from 'node:http';
 import { dirname } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
-import { PersonVmError } from '@allrice/person-vm';
+import { PersonVmError, PersonVmUpgradeBlocked } from '@allrice/person-vm';
 import { expect, it, vi } from 'vitest';
 import {
   deferred,
@@ -296,6 +296,21 @@ it('only drains through the private socket for the authenticated and exact Worke
     expect(
       (await post('operator-session', 'worker-upgrade-boot', expiresAt)).status,
     ).toBe(409);
+    drain.mockRejectedValueOnce(
+      new PersonVmUpgradeBlocked(
+        'ACTIVITY_UNKNOWN',
+        'PREDECESSOR_CONTROL_UNCONFIRMED',
+        { cause: Error('private mount path') },
+      ),
+    );
+    expect(await post('operator-session', 'worker-upgrade-boot')).toEqual({
+      status: 409,
+      body: JSON.stringify({
+        requestId: context.requestId,
+        code: 'ACTIVITY_UNKNOWN',
+        phase: 'PREDECESSOR_CONTROL_UNCONFIRMED',
+      }),
+    });
     expect(await post('operator-session', 'worker-upgrade-boot')).toEqual({
       status: 200,
       body: JSON.stringify({
@@ -304,7 +319,7 @@ it('only drains through the private socket for the authenticated and exact Worke
         bootId: 'worker-upgrade-boot',
       }),
     });
-    expect(drain).toHaveBeenCalledTimes(2);
+    expect(drain).toHaveBeenCalledTimes(3);
     expect(drain).toHaveBeenLastCalledWith(context, expect.any(AbortSignal));
     expect(
       (await post('operator-session', 'worker-upgrade-boot', 'invalid')).status,

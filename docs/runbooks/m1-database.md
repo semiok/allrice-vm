@@ -177,9 +177,11 @@ grep -E "out of shared memory|too many clients" ~/allrice40-dev/.local/postgres/
 
 同一主库、数据库角色和端点共用 `ALLRICE_ACCOUNT_PG_READER_WORKERS`。它是最多四个唯一读连接所有者 UUID 的逗号分隔名单。每个 Worker 用 `ALLRICE_ACCOUNT_PG_READER_OWNER` 标识自己的独占部署槽位。程序将主库读写池的四个名额分给名单内的槽位，把专用只读池的一个名额交给排序第一的槽位。名单内没有专用只读份额的 Worker 通过既有通用短读池取得账户 Host 的只读 SQL 快照，适用于正常挂接与普通库存。冻结采样使用既有独占读取。
 
-M1 发布脚本和单 Worker Compose 配置分配整份预算。多 Worker 部署由发布控制面使用同一名单，每个槽位同一时间仅一个实例。保留该槽位在 `ALLRICE_STORAGE_ROOT/.account-pg-readers/` 的退役凭据。正常关闭在查询确认结束、退役时限届满后清除凭据。进程异常退出后，继任实例用同一 PostgreSQL 服务端的 `pg_stat_activity` 验证前任。只有前任两个应用名 `allrice-<所有者 UUID>-admission-binding` 和 `allrice-<所有者 UUID>-account-dedicated` 已退出，继任才能接管。
+M1 发布脚本和单 Worker Compose 配置分配整份预算。多 Worker 部署使用同一名单，每个 owner 的继任实例使用同一存储目录。Worker 持内核文件锁独占该 owner，并在 `ALLRICE_STORAGE_ROOT/.account-pg-readers/` 保留启动和退役凭据。短读调用者取消时立即离开尚在建连的等待，由读池继续确认启动或退役。正常关闭在查询确认结束、退役时限届满后清除本进程的退役凭据。
 
-前任存在未证实的启动、数据库端点变更或原服务端身份无法核对时，槽位保持隔离。变更名单、迁移 Worker 存储或人工解除隔离前，先按发布排空流程停止原 Worker 并证明原端点（含代理上游）的旧 backend 已退出。将退出证据与原凭据归档，再启用继任槽位。
+异常退出后，继任 Worker 核对原数据库、角色和 PostgreSQL 服务端，并检查 `allrice-<所有者 UUID>-admission-binding` 与 `allrice-<所有者 UUID>-account-dedicated` 均已退出。M1 上未确认的启动还须通过同一 `127.0.0.1` 直连端口的接收队列与认证进程核验。满足全部条件后，程序以 `.retired-*` 名称保留原回执并原子启用新回执。
+
+`ACCOUNT_PG_READER_PREDECESSOR_ACTIVE` 表示前任仍持有 owner 或旧 backend 仍在。`ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED` 表示原身份、前任退出或上游退役仍缺证据。存在代理、非本机上游、原身份变更或延迟建连无法排除时，保留回执与容量隔离。变更名单、迁移存储或人工解除隔离前，沿发布排空流程核实原 Worker 与原端点（含代理上游）的退出证据，再归档。
 
 ## 每日备份
 

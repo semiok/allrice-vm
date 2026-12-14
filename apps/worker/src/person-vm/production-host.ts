@@ -17,6 +17,7 @@ import {
   createDEntryAuthorityFeed,
   createPostgresPersonVmScheduledWakeStore,
   getDatabase,
+  observePersonVmAdmissionLock,
   openDatabaseNotifications,
   projectPersonVmAdmissionBinding,
   readApplicationBuiltinModules,
@@ -1355,6 +1356,7 @@ export function createProductionPersonVmHost(input: {
       };
       const admission = vm.createAdmissionHost({
         openSql,
+        observeLock: observePersonVmAdmissionLock,
         ...(input.account && {
           projectBinding: (signal, select) =>
             isAccountUpgradeStop() || PostgresPersonVmStore.usesDedicatedReads()

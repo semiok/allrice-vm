@@ -16,6 +16,7 @@ import {
 } from '@allrice/database';
 import {
   PersonVmError,
+  PersonVmUpgradeBlocked,
   type PersonVmBinding,
   type PersonVmNativeActivityPort,
   type PersonVmService,
@@ -57,8 +58,9 @@ async function readActivity(
         hasUnfinishedDEntryHostToolOperations(host, sql),
       ] as const);
       if (!tasks || tasks.uncertain) throw unknown();
-      if (tasks.active || tasks.queued || unfinished || tools)
-        throw new PersonVmError('VM_ACTIVE');
+      if (unfinished || tools)
+        throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'PENDING_DELIVERY');
+      if (tasks.active || tasks.queued) throw new PersonVmError('VM_ACTIVE');
     },
     3,
   );
@@ -224,7 +226,20 @@ export function stopAccountForUpgrade(input: {
                 beforeStop: closeBrowsers,
                 async dispatch(physical, stop) {
                   const checking = AbortSignal.any([physical, signal]);
-                  await input.assertNoCommittedWake(checking);
+                  await input
+                    .assertNoCommittedWake(checking)
+                    .catch((error: unknown) => {
+                      if (
+                        error instanceof PersonVmError &&
+                        error.code === 'ACTIVITY_UNKNOWN'
+                      )
+                        throw new PersonVmUpgradeBlocked(
+                          'ACTIVITY_UNKNOWN',
+                          'PENDING_DELIVERY',
+                          { cause: error },
+                        );
+                      throw error;
+                    });
                   await request.assertStopCurrent(checking);
                   await input.withDispatchAuthority(
                     checking,
