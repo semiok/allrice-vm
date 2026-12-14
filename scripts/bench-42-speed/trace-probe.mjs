@@ -2108,10 +2108,13 @@ function postgresSource(source, connection) {
 }
 
 export function shortReadSource(source, probe = 'heavy') {
-  const read =
-    /withShortReadDeadline\(\[signal, stopped.signal\], \(active\) => run\(active, (?:read, config, request|operation, config)\)\)/u.exec(
-      source,
-    )?.[0];
+  const ownedRead = 'run(active, operation, config, phase)';
+  // Scope the work the pool owns, including startup that outlives a borrower.
+  const read = source.includes(`const owned = ${ownedRead};`)
+    ? ownedRead
+    : /withShortReadDeadline\(\[signal, stopped.signal\], \(active\) => run\(active, (?:read, config, request|operation, config)\)\)/u.exec(
+        source,
+      )?.[0];
   if (!read) throw Error('BENCH_TRACE_ANCHOR_CHANGED short-read-read-scope');
   const transaction =
     /connection\.sql\.begin\(mode, (async )?\(tx\) => \{/u.exec(source);

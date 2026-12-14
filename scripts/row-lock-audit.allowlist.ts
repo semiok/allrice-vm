@@ -225,6 +225,11 @@ export const reviewedUnresolvedCalls: readonly {
       'createLinkedAbortSignal supplies either a no-op or a callback that clears its local timer and removes its Node abort listeners. Neither callback runs SQL. Re-review if the callbacks change.',
   },
   {
+    target: 'packages/person-vm/src/postgres-short-read.ts preserve',
+    reason:
+      'Only named Worker pools supply this callback. The custody implementation persists an already authenticated backend identity with local file writes during close. Re-review changes to the producer or callback.',
+  },
+  {
     target: 'packages/person-vm/src/postgres-short-read.ts project',
     reason:
       'Manual review traced the current projection producers, PostgresPersonVmStore.read and createDEntryAccountHostStore.read, to plain SELECTs by person_id. Re-review changes to either producer. The audit still checks SQL it reaches.',

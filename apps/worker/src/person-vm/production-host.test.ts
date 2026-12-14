@@ -780,6 +780,7 @@ it('constructs the real store/service/admission/startup with one SQL factory and
   expect(admission).toHaveBeenCalledExactlyOnceWith({
     openSql: expect.any(Function),
     watchEntry: watchPersonVmEntryAdmission,
+    observeLock: Database.observePersonVmAdmissionLock,
     idleMs: platform.idleMs,
     nativeActivity: expect.any(Object),
   });
