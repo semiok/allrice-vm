@@ -2482,14 +2482,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send.mock.lastCall![0].id).toBe(a2.id);
   }, 30_000);
 
-  it('claims other roots during slow preset preparation and leaves the Host, login and physical VM rows free during the native ACK', async (test) => {
+  it('overlaps 13 primary Runs and leaves the Host, login and physical VM rows free during a slow native ACK', async (test) => {
     const { db } = isolated;
     const f = await setup({ productionFence: true });
     await openModelGate(test);
-    await f.queue.configureAccount(f.initial.personId, 2);
+    await f.queue.configureAccount(f.initial.personId, 13);
     const first = await f.prompt(f.a, randomUUID(), '每天早上九点提醒我');
     const next = await f.prompt(f.a);
-    const peer = await f.prompt(f.b);
+    const roots = [f.b];
+    for (let index = 0; index < 11; index++) roots.push(await f.employeeA());
+    const peers = await Promise.all(roots.map((root) => f.prompt(root)));
+    const peerIds = peers.map(({ id }) => id);
     const preparing = deferred();
     const releasePreparation = deferred();
     const awaitingAck = deferred();
@@ -2553,6 +2556,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       vi.waitFor(async () => expect(await f.state(id)).toBe(expected), {
         timeout: 5_000,
       });
+    const activeCount = (ids: readonly string[]) =>
+      vi.waitFor(
+        async () => {
+          const [row] = await db<{ count: number }[]>`
+          select count(*)::integer as count from allrice_d_entry_task_queue
+          where id=any(${ids}::uuid[]) and state='running'`;
+          expect(row?.count).toBe(ids.length);
+        },
+        { timeout: 8_000 },
+      );
     async function finish(id: string) {
       const task = f.send.mock.calls.find(([offered]) => offered.id === id)![0];
       await expect(
@@ -2564,12 +2577,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).resolves.toBe(true);
     }
     try {
-      const active = AbortSignal.timeout(8_000);
+      const active = AbortSignal.timeout(15_000);
       await waitForPromptFact(preparing.promise, active);
-      await state(peer.id, 'running');
+      await activeCount(peerIds);
       expect(await f.state(first.id)).toBe('dispatching');
       expect(await f.state(next.id)).toBe('queued');
-      await finish(peer.id);
       releasePreparation.resolve();
       await waitForPromptFact(awaitingAck.promise, active);
       // Queue scans can briefly lock the Host row. This probe must acquire it
@@ -2591,13 +2603,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).toHaveLength(1);
       });
       releaseAck.resolve();
-      await state(first.id, 'running');
+      await activeCount([first.id, ...peerIds]);
       expect(await f.state(next.id)).toBe('queued');
-      await finish(first.id);
+      for (const id of [first.id, ...peerIds]) await finish(id);
       await state(next.id, 'running');
       await finish(next.id);
       expect(f.send.mock.calls.map(([task]) => task.id).sort()).toEqual(
-        [first.id, next.id, peer.id].sort(),
+        [first.id, next.id, ...peerIds].sort(),
       );
     } finally {
       releasePreparation.resolve();

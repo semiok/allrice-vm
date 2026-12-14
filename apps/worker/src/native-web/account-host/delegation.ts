@@ -56,7 +56,6 @@ import {
   createEmployeeSessionAuthority,
   type EmployeeInboxTransaction,
 } from '../employee-session-authority.js';
-import type { NativeWebOwner } from '../owner.js';
 import type { AccountHostInbox } from './inbox.js';
 import type { AccountHostNative } from './native.js';
 import { denied, unavailable, type Entry } from './state.js';
@@ -684,10 +683,12 @@ export async function resolveAccountTeamReturn(
       ? [
           {
             memberId: member.id,
-            id: member.nativeSessionId,
-            messageId: member.messageId,
-            requestId: member.requestId,
-            forTeamReturn: true as const,
+            request: {
+              id: member.nativeSessionId,
+              messageId: member.messageId,
+              requestId: member.requestId,
+              forTeamReturn: true as const,
+            },
           },
         ]
       : [],
@@ -701,7 +702,7 @@ export async function resolveAccountTeamReturn(
     signal.throwIfAborted();
     const chunk = succeeded.slice(offset, offset + accountDelegationBatchLimit);
     const value = await readResults(
-      { items: chunk.map(({ memberId: _, ...item }) => item) },
+      { items: chunk.map(({ request }) => request) },
       signal,
     );
     const { results } = batchDelegationResultsSchema(

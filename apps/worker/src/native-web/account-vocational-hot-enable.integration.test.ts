@@ -2277,24 +2277,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           assertBuiltinModule: unexpected,
           assertScheduleAdmission: unexpected,
         },
-        resolveTeamReturn: (delivery, active) =>
-          resolveAccountTeamReturn(
-            host,
-            delivery,
-            active,
-            (request, checking) =>
-              fixtureControl('read-delegation-results', request, checking),
-            (checking) =>
-              nativeTeamControl(
-                'read-ant-collab-preference',
-                {
-                  id: delivery.nativeSessionId,
-                  grantEpoch: delivery.authorization.grantEpoch,
-                  storedOnly: true,
-                },
-                checking,
-              ),
-          ),
+        async resolveTeamReturn(delivery, active) {
+          try {
+            return await resolveAccountTeamReturn(
+              host,
+              delivery,
+              active,
+              (request, checking) =>
+                fixtureControl('read-delegation-results', request, checking),
+              (checking) =>
+                nativeTeamControl(
+                  'read-ant-collab-preference',
+                  {
+                    id: delivery.nativeSessionId,
+                    grantEpoch: delivery.authorization.grantEpoch,
+                    storedOnly: true,
+                  },
+                  checking,
+                ),
+            );
+          } catch (error) {
+            firstError.reject(error);
+            throw error;
+          }
+        },
         ports: {
           sessionNative: nativePort,
           sessionAuthority: createEmployeeSessionAuthority(nativePort),
