@@ -14,6 +14,7 @@ import {
   StorageObjectSchema,
   UuidSchema,
   makeObjectKey,
+  sidebarBrowserEnabled,
   type ExecutionContext,
   type ExecutionTarget,
   type ManagedBrowserEvidence,
@@ -29,6 +30,8 @@ import { DataAccessError } from '../data.ts';
 import { getDatabase } from '../core/client.ts';
 import { lockWorkspaceStorageQuota } from '../core/storage-quota.ts';
 import { resolveWorkspaceId } from '../workspace/service.ts';
+import { hasBrowserAccountSlot } from '../browser-capacity.ts';
+import { stageDEntryTaskWake } from '../d-entry-task-queue/wakeups.ts';
 
 type TargetRow = {
   id: string;
@@ -704,6 +707,22 @@ export async function startManagedBrowserTask(input: {
       return { kind: 'busy' as const };
     }
 
+    if (sidebarBrowserEnabled()) {
+      const [employee] = await transaction<
+        { employee_instance_id: string | null }[]
+      >`
+        select s.employee_instance_id from allrice_employee_runs er
+        join allrice_chat_sessions s on s.id=er.session_id where er.run_id=${current.run_id}`;
+      if (
+        !(await hasBrowserAccountSlot(
+          transaction,
+          input.context.policySnapshot.subjectId,
+          taskId,
+          employee?.employee_instance_id ?? null,
+        ))
+      )
+        return { kind: 'busy' as const };
+    }
     const started = await transaction<BrowserTaskRow[]>`
       update allrice_managed_browser_tasks
       set status = 'running', started_at = coalesce(started_at, now())
@@ -1175,6 +1194,11 @@ export async function completeManagedBrowserTask(input: {
     `;
     const row = updated[0];
     if (!row) throw new DataAccessError('not_found');
+    if (sidebarBrowserEnabled())
+      await stageDEntryTaskWake(transaction, {
+        personId: input.context.policySnapshot.subjectId,
+        kind: 'settled',
+      });
     return mapBrowserTask({ ...row, evidence_artifacts: artifacts });
   });
 }

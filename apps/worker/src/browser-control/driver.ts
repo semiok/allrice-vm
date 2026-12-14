@@ -23,6 +23,7 @@ export type BrowserDriverOptions = Omit<RendererOptions, 'authorizeUrl'> & {
   idleTimeoutMs?: number;
   /** The native stream requires the Chromium revision bundled with Playwright. */
   live?: true;
+  loginCookies?: Awaited<ReturnType<BrowserContext['cookies']>>;
 };
 
 let nodeBrowsers = 0;
@@ -91,6 +92,8 @@ export async function startBrowserControlDriver(
       serviceWorkers: 'block',
       viewport: { width: 1280, height: 720 },
     });
+    if (options.live && options.loginCookies?.length)
+      await context.addCookies(options.loginCookies);
     const renderer = await attachControlledContext(
       context,
       browser,
@@ -132,6 +135,7 @@ export async function startBrowserControlDriver(
       observe: (fence) => run(() => renderer.observe(fence)),
       observeText: (fence) => run(() => renderer.observeText(fence)),
       perform: (...args) => run(() => renderer.perform(...args)),
+      input: (event) => run(() => renderer.input(event)),
       close,
     };
   } catch {

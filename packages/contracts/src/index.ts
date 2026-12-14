@@ -120,6 +120,7 @@ export * from './tenant-quotas.ts';
 export * from './tenant-validation.ts';
 export * from './tenant-environments.ts';
 export * from './runtime-feature-flags.ts';
+export * from './sidebar-browser.ts';
 
 export * from './office-quality.ts';
 
