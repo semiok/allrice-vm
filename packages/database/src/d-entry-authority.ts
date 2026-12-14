@@ -563,9 +563,10 @@ export async function subscribeDEntryEmployeeArchive(
           if (stopped()) return;
           if (
             affectsRoster(change, scope) ||
-            (change.table === 'allrice_chat_sessions' &&
-              change.organizationId === scope.organizationId &&
-              change.personId === scope.personId)
+            (change.organizationId === scope.organizationId &&
+              (change.table === 'allrice_organization_industry_packs' ||
+                (change.table === 'allrice_chat_sessions' &&
+                  change.personId === scope.personId)))
           )
             notify(rosterChanged);
           if (

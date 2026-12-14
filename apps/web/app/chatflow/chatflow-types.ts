@@ -96,6 +96,7 @@ export interface Workspace {
   loginSessionId?: string | null;
   preferences?: UserPreferences;
   employeeOrderRevision?: number;
+  materialsScienceEnabled?: boolean;
   writable?: boolean;
   organizationId: string;
   workspaceId: string;

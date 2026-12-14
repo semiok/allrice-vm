@@ -483,6 +483,18 @@
   --ar-workbench-dialog-size: 640px;
 }
 
+.dialog[data-size='detail'] {
+  --ar-workbench-dialog-size: 656px;
+  --ar-workbench-dialog-gutter: 16px;
+}
+
+@media (max-width: 767px) {
+  .dialog[data-size='detail'] {
+    --ar-workbench-dialog-top: calc(14px + env(safe-area-inset-top, 0px));
+    --ar-workbench-dialog-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
 .dialog:is([data-starting-style], [data-ending-style]) {
   opacity: 0;
 }
@@ -868,4 +880,9 @@
   :is(.switchTrack, .switchThumb, .dialog, .backdrop, .popup) {
     transition: none;
   }
+}
+
+.badge[data-tone='success'] {
+  background: var(--ar-success-soft);
+  color: var(--ar-success-text);
 }

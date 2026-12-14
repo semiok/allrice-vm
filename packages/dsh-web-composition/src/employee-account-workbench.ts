@@ -1828,6 +1828,7 @@ export function bindEmployeeAccountWorkbench(
         subscribe,
         ...(port.loginSessionId && {
           vocationalSkillsPanel,
+          employeeMarket: true,
           prefetchVocationalSkills: () => prefetchVocationalSkillsRef?.(),
           EmployeePlugins: bindEmployeeDetailPlugins(
             native,

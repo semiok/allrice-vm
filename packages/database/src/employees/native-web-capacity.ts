@@ -101,6 +101,7 @@ async function assertCapacities(
   tx: Tx,
   items: readonly { owner: Owner; after: number }[],
   enrolling: boolean,
+  preparedDefaultSlots?: number,
 ) {
   if (!items.length) return;
   const personIds = items.map(({ owner }) => owner.personId.toLowerCase());
@@ -126,7 +127,7 @@ async function assertCapacities(
       for (const [id, row] of await readVms(tx, missing)) vms.set(id, row);
     }
   }
-  let defaultSlots: number | undefined;
+  let defaultSlots = preparedDefaultSlots;
   const readDefaultSlots = async () =>
     (defaultSlots ??= await readServicePersonVmEmployeePortSlots());
   for (const { owner, after } of items) {
@@ -139,15 +140,6 @@ async function assertCapacities(
     );
     if (refusal) refuseRoster(refusal);
   }
-}
-
-async function assertCapacity(
-  tx: Tx,
-  owner: Owner,
-  after: number,
-  enrolling: boolean,
-) {
-  await assertCapacities(tx, [{ owner, after }], enrolling);
 }
 
 async function nativeWebCapacityRefusal(
@@ -193,13 +185,20 @@ export async function hasNativeWebEmployeeRestoreCapacity(
 export async function assertNativeWebEmployeeCapacity(
   context: RequestContext,
   tx: Tx,
+  additions = 1,
+  defaultSlots?: number,
 ) {
   const owner = {
     personId: context.actor.id.toLowerCase(),
     organizationId: context.organizationId.toLowerCase(),
   };
-  const roster = await readNativeWebEmployeeIds(tx, owner, true);
-  await assertCapacity(tx, owner, roster.size + 1, true);
+  const rosters = await readNativeWebEmployeeIdsBatch(tx, [owner], true);
+  await assertCapacities(
+    tx,
+    [{ owner, after: rosters.get(rosterOwnerKey(owner))!.size + additions }],
+    true,
+    defaultSlots,
+  );
 }
 
 type ChangeScope =

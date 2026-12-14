@@ -66,6 +66,7 @@ export * from './chatflow.ts';
 export * from './common.ts';
 export * from './employees.ts';
 export * from './employee-sidebar-order.ts';
+export * from './employee-market.ts';
 export * from './task-suggestions.ts';
 export * from './employee-colors.ts';
 export * from './memory-source.ts';

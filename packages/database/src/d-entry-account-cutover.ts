@@ -35,10 +35,18 @@ function deny(): never {
   throw new DataAccessError('authorization_denied');
 }
 
-async function read(tx: Sql | TransactionSql) {
-  const [row] = await tx<{ value: unknown }[]>`
+export function dEntryCutoverSettingQuery(tx: Sql | TransactionSql) {
+  return tx<{ value: unknown }[]>`
     select value from allrice_settings where scope_type='system' and key=${key}`;
-  return row ? durable.parse(row.value) : null;
+}
+
+export function parseDEntryCutoverSetting(value: unknown) {
+  return durable.parse(value);
+}
+
+async function read(tx: Sql | TransactionSql) {
+  const [row] = await dEntryCutoverSettingQuery(tx);
+  return row ? parseDEntryCutoverSetting(row.value) : null;
 }
 
 export async function readDEntryCutoverState(tx: Sql | TransactionSql) {

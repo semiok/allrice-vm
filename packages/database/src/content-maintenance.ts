@@ -116,7 +116,25 @@ async function projectContentPrincipal(
     await sql`select id from allrice_memberships where organization_id=${context.organizationId} and user_id=${context.actor.id} and active and (workspace_id is null or workspace_id=${context.workspaceId}) order by id for share`;
     await sql`select user_id from allrice_organization_people where organization_id=${context.organizationId} and user_id=${context.actor.id} for share`;
   }
-  const [row] = await sql<
+  const [row] = await contentPrincipalQuery(context, sql);
+  return row
+    ? {
+        userId: context.actor.id,
+        organizationId: context.organizationId,
+        departmentId: row.department_id,
+        maintenanceLevel: ContentMaintenanceLevelSchema.parse(
+          row.maintenance_level,
+        ),
+        writable: row.writable,
+      }
+    : null;
+}
+
+/** Compose current member and login authority with a resource read in one SQL snapshot. */
+export function contentPrincipalQuery(context: ContentIdentity, sql: Sql) {
+  if (context.actor.type !== 'user')
+    throw new DataAccessError('authorization_denied');
+  return sql<
     {
       department_id: string | null;
       maintenance_level: string;
@@ -131,17 +149,6 @@ async function projectContentPrincipal(
       and exists(select 1 from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id and m.active and (m.workspace_id is null or m.workspace_id=${context.workspaceId}))
       and (${context.workspaceId}::uuid is null or exists(select 1 from allrice_workspaces w where w.id=${context.workspaceId} and w.organization_id=o.id and w.archived_at is null))
       and (${context.sessionId ?? null}::uuid is null or exists(select 1 from allrice_sessions s where s.id=${context.sessionId ?? null} and s.user_id=u.id and s.revoked_at is null and s.expires_at>clock_timestamp()))`;
-  return row
-    ? {
-        userId: context.actor.id,
-        organizationId: context.organizationId,
-        departmentId: row.department_id,
-        maintenanceLevel: ContentMaintenanceLevelSchema.parse(
-          row.maintenance_level,
-        ),
-        writable: row.writable,
-      }
-    : null;
 }
 
 /** The caller resolved this identity in the same read snapshot. Only the

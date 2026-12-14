@@ -129,7 +129,10 @@ export function Badge({
   tone = 'neutral',
   className,
   ...props
-}: ComponentPropsWithRef<'span'> & { tone?: Tone; variant?: 'outline' }) {
+}: ComponentPropsWithRef<'span'> & {
+  tone?: Tone | 'success';
+  variant?: 'outline';
+}) {
   return (
     <span
       {...props}

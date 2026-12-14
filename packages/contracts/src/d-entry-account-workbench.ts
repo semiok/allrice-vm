@@ -60,6 +60,7 @@ export const accountDirectorySchema = z.strictObject({
     workspaceId: UuidSchema,
     viewerId: UuidSchema,
     writable: z.boolean().optional(),
+    materialsScienceEnabled: z.boolean().optional(),
     employeeOrderRevision: z.int().nonnegative().optional(),
     employees: z.array(
       z.object({
