@@ -841,8 +841,8 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       expect(ack).toHaveLength(2);
       const afterAck = ack[1]?.trimStart().split('\n', 2);
       expect(afterAck?.map((line) => line.trim())).toEqual([
-        'acknowledge();',
-        "}, 'exact-job');",
+        'markInboxAccepted();',
+        '})();',
       ]);
       expect(inbox).toContain('.a4InboxOffer("invoke"');
       expect(launch).toContain("{ id: 'session-title-llm', disabled: true },");

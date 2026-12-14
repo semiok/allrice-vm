@@ -11503,23 +11503,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               attributeFilter: ['style', 'inert'],
             });
           }, retirementPrefix);
-          const observedRetirement = page.waitForEvent(
-            'console',
-            (message) =>
+          const deniedLocation = (url: URL) =>
+            url.searchParams.get('openError') === 'denied';
+          const allowDeniedNavigation = Promise.withResolvers<void>();
+          await page.route(
+            deniedLocation,
+            async (route) => {
+              await whileFixtureOpen(allowDeniedNavigation.promise);
+              await route.continue();
+            },
+            { times: 1 },
+          );
+          const observedRetirement = page.waitForEvent('console', {
+            predicate: (message) =>
               message.type() === 'info' &&
               message.text().startsWith(retirementPrefix),
-          );
-          revoked.abort(new DEntryAccountBrowserRevoked());
-          const [retirement] = await Promise.all([
-            observedRetirement,
-            page.waitForURL(
-              (url) => url.searchParams.get('openError') === 'denied',
-            ),
-          ]);
+            timeout: 15_000,
+          });
+          try {
+            revoked.abort(new DEntryAccountBrowserRevoked());
+            const retirement = await observedRetirement;
+            expect(
+              JSON.parse(retirement.text().slice(retirementPrefix.length)),
+            ).toEqual({ app: true, portal: true });
+          } finally {
+            allowDeniedNavigation.resolve();
+          }
+          await page.waitForURL(deniedLocation, { timeout: 15_000 });
           await createdEditor.waitFor({ state: 'hidden' });
-          expect(
-            JSON.parse(retirement.text().slice(retirementPrefix.length)),
-          ).toEqual({ app: true, portal: true });
           expect(
             calls.filter(({ phase }) => phase !== 'team-retired-read'),
           ).not.toContainEqual(

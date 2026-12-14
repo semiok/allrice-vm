@@ -1514,27 +1514,35 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
           where person_id=${host.personId} and stop_id=${idleStopId}`;
         const readHost = store.read.bind(store);
         let hostReads = 0;
+        let sawIdleStopDuringPublication = false;
         const idle = vi
           .spyOn(store, 'read')
-          .mockImplementation(async (personId) => {
-            if (++hostReads === 4) await restoreHost();
-            const current = await readHost(personId);
-            if (hostReads === 3) {
-              // The outer reader has sampled a running Host. The shared reader
-              // sees the exact same job during an abandoned idle stop.
-              await db`update allrice_d_entry_account_hosts
-              set phase='stopping', stop_reason='idle',
-                stop_id=${idleStopId}, stop_freeze_owner=${idleStopId}
-              where person_id=${personId}`;
+          .mockImplementation(async (personId, tx) => {
+            hostReads++;
+            const current = await readHost(personId, tx);
+            if (
+              current?.phase === 'stopping' &&
+              current.stopReason === 'idle'
+            ) {
+              sawIdleStopDuringPublication = true;
+              await restoreHost();
             }
             return current;
           });
+        afterReverseIngress = async () => {
+          expect(hostReads).toBe(1);
+          await db`update allrice_d_entry_account_hosts
+            set phase='stopping', stop_reason='idle',
+              stop_id=${idleStopId}, stop_freeze_owner=${idleStopId}
+            where person_id=${host.personId}`;
+        };
         try {
           const resumed = await readGrant(f.a.address.nativeSessionId);
           expect(resumed.status).toBe(200);
           await expect(resumed.json()).resolves.toEqual({ epoch: null });
-          expect(hostReads).toBeGreaterThanOrEqual(4);
+          expect(sawIdleStopDuringPublication).toBe(true);
         } finally {
+          afterReverseIngress = undefined;
           idle.mockRestore();
           await restoreHost();
         }
@@ -1566,13 +1574,12 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         );
         let archiveChecks = 0;
         const archived = vi
-          .spyOn(store, 'read')
-          .mockImplementation(async (personId) => {
-            const current = await readHost(personId);
+          .spyOn(vmStore, 'read')
+          .mockImplementation(async (personId, signal, tx) => {
             if (++archiveChecks === 3)
               await db`update allrice_chat_sessions set archived_at=clock_timestamp()
               where id=${f.a.address.threadId}`;
-            return current;
+            return readVm(personId, signal, tx);
           });
         try {
           const deniedBinding = await readGrant(
