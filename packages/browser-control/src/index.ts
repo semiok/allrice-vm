@@ -3,6 +3,7 @@ export { verifyStaticBrowser } from './static-verification.ts';
 import type {
   Browser,
   BrowserContext,
+  CDPSession,
   ElementHandle,
   Request,
 } from 'playwright-core';
@@ -18,6 +19,7 @@ import {
   type BrowserAction,
   type BrowserObservation,
   type BrowserProfile,
+  type SidebarBrowserInput,
 } from '@allrice/contracts';
 const hash = (value: string | Buffer) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
@@ -55,6 +57,9 @@ export type BrowserDriverOptions = {
   /** Trusted, authenticated immutable artifact adapter. This context has no
    * network, cookies, uploads/downloads, live service or user filesystem. */
   staticDocument?: StaticBrowserDocument;
+  /** Trusted live owner. Returns only while the exact human fence is current. */
+  assertHuman?: () => Promise<void>;
+  onAgentPoint?: (point: { x: number; y: number }) => void;
   /** P23 trusted process adapter only. Reserved origins NEVER fall back to
    * normal network/DNS, and this hook runs after the same current-authority
    * and exact write-request approval gates as ordinary browser traffic. */
@@ -96,6 +101,13 @@ export type LiveBrowserDriver = BrowserDriver & {
     onFrame: (frame: BrowserScreencastFrame) => void,
   ) => Promise<void>;
   stopScreencast: () => Promise<void>;
+  needsLogin: () => Promise<boolean>;
+  input: (event: SidebarBrowserInput) => Promise<void>;
+  clearInput: () => Promise<void>;
+  address: () => string;
+  loginCookies: (
+    origin: string,
+  ) => Promise<Awaited<ReturnType<BrowserContext['cookies']>>>;
 };
 
 /** Pure renderer: no DB, no browser attachment, no network-policy defaults. */
@@ -135,6 +147,10 @@ export async function createControlledBrowserRenderer(
   let closing: Promise<void> | undefined;
   let stream: symbol | undefined;
   let streamTransition = Promise.resolve();
+  let cdp: CDPSession | undefined;
+  let imeActive = false;
+  let loginSubmission: { url: string; expires: number } | undefined;
+  let submissionRequest: Request | undefined;
   const transientRedactions: string[] = [];
   const redact = (s: string) =>
     transientRedactions.reduce(
@@ -149,11 +165,13 @@ export async function createControlledBrowserRenderer(
   >();
   const completedRequests = new WeakSet<Request>();
   context.on('requestfinished', (request) => {
+    if (submissionRequest === request) submissionRequest = undefined;
     completedRequests.add(request);
     void networkSettlers.get(request)?.(true);
     networkSettlers.delete(request);
   });
   context.on('requestfailed', (request) => {
+    if (submissionRequest === request) submissionRequest = undefined;
     completedRequests.add(request);
     void networkSettlers.get(request)?.(false);
     networkSettlers.delete(request);
@@ -219,6 +237,25 @@ export async function createControlledBrowserRenderer(
           authorized.has(request)
         )
           throw Error();
+        if (
+          options.assertHuman &&
+          options.profile.allowHumanCredentials &&
+          loginSubmission &&
+          loginSubmission.url === request.url() &&
+          loginSubmission.expires > Date.now() &&
+          request.method() === 'POST' &&
+          (request.postDataBuffer()?.byteLength ?? 0) <= 65536 &&
+          request.frame() === page.mainFrame()
+        ) {
+          // Only the exact HTTPS destination selected by the user's form
+          // submission is eligible. No credential body enters this adapter.
+          loginSubmission = undefined;
+          submissionRequest = request;
+          await options.assertHuman();
+          if (closed || completedRequests.has(request)) throw Error();
+          await route.fallback();
+          return;
+        }
         const declared = request.headers()['content-length'];
         if (
           declared !== undefined &&
@@ -445,7 +482,7 @@ export async function createControlledBrowserRenderer(
         title: redact(rawSummary.title),
         text: redact(rawSummary.text),
       },
-      url = safeUrl(page.url());
+      url = redact(safeUrl(page.url()));
     observedDomDigest = await domDigest();
     const capturedAt = new Date(),
       expiresAt = new Date(capturedAt.getTime() + browserObservationLifetimeMs);
@@ -550,7 +587,7 @@ export async function createControlledBrowserRenderer(
     if (
       hash(
         JSON.stringify({
-          url: safeUrl(page.url()),
+          url: redact(safeUrl(page.url())),
           ...summary,
           elements: descriptions,
         }),
@@ -652,12 +689,172 @@ export async function createControlledBrowserRenderer(
       }
     }
     if (expected.inputType === 'file') throw Error('BROWSER_UPLOAD_REQUIRED');
+    if (options.onAgentPoint) {
+      const viewport = page.viewportSize();
+      const rect = await h.boundingBox();
+      if (viewport && rect) {
+        options.onAgentPoint({
+          x: (rect.x + rect.width / 2) / viewport.width,
+          y: (rect.y + rect.height / 2) / viewport.height,
+        });
+      }
+    }
+    await options.assertCurrent();
     // Retain the browser's causal navigation barrier. Returning after only the
     // mouse event can precede its intercepted form POST and incorrectly hand
     // control back to observation. Approval may outlive the normal 5s element
     // timeout, but never this cap or the controller's earlier lease/close.
     await h.click({ noWaitAfter: false, timeout: 120000 });
     return {};
+  }
+  const secretFields =
+    'input[type="password"],input[autocomplete="one-time-code"]';
+  async function needsLogin() {
+    return page.evaluate(
+      (selector) =>
+        Array.from(
+          document.querySelectorAll(
+            `${selector},img[alt*="扫码"],img[alt*="QR code" i],[role="img"][aria-label*="扫码"]`,
+          ),
+        ).some(
+          (el) =>
+            el.getClientRects().length > 0 &&
+            getComputedStyle(el).visibility === 'visible',
+        ),
+      secretFields,
+    );
+  }
+  async function rememberPrivateInput() {
+    const value = await page.evaluate(() => {
+      const element = document.activeElement;
+      return element instanceof HTMLInputElement ||
+        element instanceof HTMLTextAreaElement
+        ? element.value.slice(0, 4096)
+        : element instanceof HTMLElement && element.isContentEditable
+          ? element.innerText.slice(0, 4096)
+          : '';
+    });
+    if (value && !transientRedactions.includes(value)) {
+      if (transientRedactions.length >= 128)
+        throw Error('BROWSER_PRIVATE_INPUT_LIMIT');
+      transientRedactions.push(value);
+      transientRedactions.sort((a, b) => b.length - a.length);
+    }
+  }
+  async function armLoginSubmission(point?: { x: number; y: number }) {
+    if (!options.profile.allowHumanCredentials) return;
+    const target = await page.evaluate(
+      ({ point, selector }) => {
+        const active = point
+          ? document.elementFromPoint(point.x, point.y)
+          : document.activeElement;
+        const submit = active?.closest('button,input');
+        if (
+          point &&
+          (!(
+            submit instanceof HTMLButtonElement ||
+            submit instanceof HTMLInputElement
+          ) ||
+            submit.type !== 'submit')
+        )
+          return null;
+        const form = active?.closest('form');
+        if (
+          !form ||
+          !Array.from(form.querySelectorAll(selector)).some(
+            (el) => el.getClientRects().length > 0,
+          )
+        )
+          return null;
+        const override = submit?.getAttribute('formaction');
+        const url = new URL(override ?? form.action, location.href);
+        return url.protocol === 'https:' && url.origin === location.origin
+          ? url.href
+          : null;
+      },
+      { point, selector: secretFields },
+    );
+    if (target) loginSubmission = { url: target, expires: Date.now() + 2000 };
+  }
+  async function clearInput() {
+    loginSubmission = undefined;
+    if (imeActive) {
+      imeActive = false;
+      await cdp?.send('Input.imeSetComposition', {
+        text: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+      });
+    }
+  }
+  async function input(event: SidebarBrowserInput) {
+    if (!options.assertHuman || staticDocument || closed)
+      throw Error('BROWSER_INPUT_DENIED');
+    await options.assertHuman();
+    const viewport = page.viewportSize();
+    currentObservation = null;
+    if (
+      event.type === 'move' ||
+      event.type === 'click' ||
+      event.type === 'wheel'
+    ) {
+      if (!viewport) throw Error('BROWSER_INPUT_DENIED');
+      const point = {
+        x: event.x * (viewport.width - 1),
+        y: event.y * (viewport.height - 1),
+      };
+      if (event.type === 'click') {
+        await armLoginSubmission(point);
+        await options.assertHuman();
+        await page.mouse.click(point.x, point.y);
+      } else {
+        await page.mouse.move(point.x, point.y);
+        if (event.type === 'wheel') await page.mouse.wheel(event.dx, event.dy);
+      }
+      return;
+    }
+    if (event.type === 'key') {
+      if (event.key === 'Enter') await armLoginSubmission();
+      await options.assertHuman();
+      await page.keyboard.press(event.key);
+      return;
+    }
+    if (event.type === 'blur') {
+      await clearInput();
+      return;
+    }
+    if (event.type === 'refresh') {
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      return;
+    }
+    cdp ??= await context.newCDPSession(page);
+    await options.assertHuman();
+    if (event.type === 'zoom') {
+      await cdp.send('Emulation.setPageScaleFactor', {
+        pageScaleFactor: event.scale,
+      });
+      return;
+    }
+    if (!options.profile.allowHumanCredentials && (await needsLogin()))
+      throw Error('BROWSER_INPUT_DENIED');
+    if (event.type === 'composition') {
+      imeActive = Boolean(event.text);
+      await cdp.send('Input.imeSetComposition', {
+        text: event.text,
+        selectionStart: event.text.length,
+        selectionEnd: event.text.length,
+      });
+      return;
+    }
+    imeActive = false;
+    if (event.text) await cdp.send('Input.insertText', { text: event.text });
+    else
+      await cdp.send('Input.imeSetComposition', {
+        text: '',
+        selectionStart: 0,
+        selectionEnd: 0,
+      });
+    await rememberPrivateInput();
   }
   function stopScreencast() {
     if (!stream) return streamTransition;
@@ -700,8 +897,17 @@ export async function createControlledBrowserRenderer(
       );
       return { observation, screenshot: snapshot };
     },
-    observeText: async (fence) =>
-      (await captureObservation(fence, async () => undefined)).observation,
+    observeText: async (fence) => {
+      const failOnLogin = async () => {
+        if (options.assertHuman && (submissionRequest || (await needsLogin())))
+          throw Error('BROWSER_LOGIN_REQUIRED');
+      };
+      await failOnLogin();
+      const { observation } = await captureObservation(fence, failOnLogin);
+      await failOnLogin();
+      await options.assertCurrent();
+      return observation;
+    },
     startScreencast(onFrame) {
       if (closed || staticDocument || stream)
         return Promise.reject(Error('BROWSER_SCREENCAST_UNAVAILABLE'));
@@ -726,6 +932,26 @@ export async function createControlledBrowserRenderer(
       return streamTransition;
     },
     stopScreencast,
+    needsLogin,
+    input,
+    clearInput,
+    address: () => redact(safeUrl(page.url())),
+    async loginCookies(origin) {
+      if (
+        !options.assertHuman ||
+        !options.profile.allowHumanCredentials ||
+        new URL(page.url()).origin !== origin
+      )
+        throw Error('BROWSER_LOGIN_STATE_UNAVAILABLE');
+      const host = new URL(origin).hostname;
+      return (await context.cookies()).filter(
+        (cookie) =>
+          cookie.secure &&
+          cookie.httpOnly &&
+          cookie.domain === host &&
+          !cookie.partitionKey,
+      );
+    },
     perform,
     close: () => {
       closed = true;
