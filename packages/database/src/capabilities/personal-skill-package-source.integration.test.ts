@@ -21,7 +21,11 @@ import { createEmployeeInstance } from '../employees/employee-instances.ts';
 import { freezePersonalSkills } from '../employees/personal-skills.ts';
 import { packageVersionChecksum } from '../employees/personal-skill-model.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
-import { createPostgresPersonalSkillPackageSource } from './personal-skill-package-source.ts';
+import {
+  createPostgresPersonalSkillPackageSource,
+  readCurrentPersonalSkillCatalog,
+  type PersonalSkillCatalogVerification,
+} from './personal-skill-package-source.ts';
 
 const client = vi.hoisted(() => ({ db: undefined as Sql | undefined }));
 vi.mock('../core/client.ts', async (original) => ({
@@ -105,7 +109,7 @@ suite(
         vi.unstubAllEnvs();
       }
     });
-    async function install(packaged = false) {
+    async function seed(packaged: boolean, corrupt?: 'body' | 'name') {
       const installationId = randomUUID(),
         versionId = randomUUID();
       const content = '# 周报\n精确保留 UTF-8 正文。\n';
@@ -147,23 +151,38 @@ suite(
         originalChecksum: hash(content),
         byteLength: Buffer.byteLength(content),
       };
+      const storedDefinition =
+        corrupt === 'body'
+          ? {
+              ...definition,
+              content: 'Body differs from the immutable declared checksum',
+            }
+          : definition;
+      const storedName =
+        corrupt === 'name' ? definition.name + '-conflict' : definition.name;
       await f.db.begin(async (tx) => {
         await tx`insert into allrice_personal_skill_installations(id,organization_id,owner_id,name,state,current_version_id)
-        values(${installationId},${host.context.organizationId},${host.context.actor.id},${definition.name},'installed',${versionId})`;
+        values(${installationId},${host.context.organizationId},${host.context.actor.id},${storedName},'installed',${versionId})`;
         await tx`insert into allrice_personal_skill_versions(id,organization_id,owner_id,installation_id,version,source,original_text,definition,definition_checksum,resource_manifest,package_checksum)
-        values(${versionId},${host.context.organizationId},${host.context.actor.id},${installationId},1,${tx.json(source)},${content},${tx.json(definition)},${checksum},${manifest ? tx.json(manifest) : null},${packageChecksum})`;
+        values(${versionId},${host.context.organizationId},${host.context.actor.id},${installationId},1,${tx.json(source)},${content},${tx.json(storedDefinition)},${checksum},${manifest ? tx.json(manifest) : null},${packageChecksum})`;
         await tx`insert into allrice_personal_skill_bindings(organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
         values(${host.context.organizationId},${host.scope.workspaceId},${host.context.actor.id},${host.scope.instanceId},${installationId},true)`;
       });
+      return { versionId, definition, source, manifest };
+    }
+
+    async function install(packaged = false) {
+      const { versionId, definition, source, manifest } = await seed(packaged);
       // Obtain an actual business pin with the existing helper, without a Run.
       const frozen = await freezePersonalSkills(
         host.context,
         { id: host.scope.instanceId },
         { nativeSkills: [] },
       );
-      const pin = frozen.personalSkills!.skills.find(
+      const pin = frozen.personalSkills?.skills.find(
         (item) => item.versionId === versionId,
-      )!;
+      );
+      if (!pin) throw Error('Missing fixture package pin');
       const read = () =>
         createPostgresPersonalSkillPackageSource(f.db, host).readPackage(
           pin,
@@ -197,6 +216,54 @@ suite(
         expect(result).not.toHaveProperty('resourceBytes');
       }
     });
+
+    function readCatalog(
+      verified: PersonalSkillCatalogVerification,
+      name?: string,
+    ) {
+      return f.db.begin((tx) =>
+        readCurrentPersonalSkillCatalog(
+          tx,
+          {
+            organizationId: host.context.organizationId,
+            workspaceId: host.scope.workspaceId,
+            personId: host.context.actor.id,
+            employeeInstanceId: host.scope.instanceId,
+          },
+          AbortSignal.timeout(2_000),
+          name,
+          verified,
+        ),
+      );
+    }
+
+    it('reuses verified immutable metadata while exact named reads still verify the full body', async () => {
+      const { definition } = await install();
+      const verified: PersonalSkillCatalogVerification = new Map();
+      const first = await readCatalog(verified);
+      expect(first).toHaveLength(1);
+      expect(first[0]?.content).toBeUndefined();
+      expect(verified.size).toBe(1);
+      expect(await readCatalog(verified)).toEqual(first);
+      expect(await readCatalog(verified, definition.name)).toMatchObject([
+        { content: definition.content },
+      ]);
+    });
+
+    it.each([
+      [false, 'body'],
+      [true, 'body'],
+      [false, 'name'],
+      [true, 'name'],
+    ] as const)(
+      'rejects a corrupt immutable directory entry (manifest %s, %s)',
+      async (packaged, field) => {
+        await seed(packaged, field);
+        const verified: PersonalSkillCatalogVerification = new Map();
+        await expect(readCatalog(verified)).rejects.toThrow();
+        expect(verified.size).toBe(0);
+      },
+    );
 
     it('rechecks current for an empty real catalog and preserves its rejection', async () => {
       const source = createPostgresPersonalSkillPackageSource(f.db, host);

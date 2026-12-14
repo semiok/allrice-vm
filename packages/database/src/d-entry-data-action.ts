@@ -37,10 +37,7 @@ export async function withDEntryDataAction<T>(
   tool: DEntryDataTool,
   execute: (
     task: ReturnType<typeof RuntimeTaskRefSchema.parse>,
-    source: Pick<
-      CurrentNativeToolCall,
-      'skills' | 'readSkillAsset' | 'officeInstructions'
-    >,
+    source: Pick<CurrentNativeToolCall, 'skills' | 'readSkillAsset'>,
   ) => Promise<T>,
   runLock: boolean | 'read' = false,
 ) {
@@ -78,16 +75,10 @@ export async function withDEntryDataAction<T>(
   return authorize(
     task,
     input.requestId,
-    async ({
-      signal: authority,
-      skills,
-      readSkillAsset,
-      officeInstructions,
-    }) => {
+    async ({ signal: authority, skills, readSkillAsset }) => {
       const result = await execute(task, {
         skills,
         readSkillAsset,
-        officeInstructions,
       });
       authority.throwIfAborted();
       signal.throwIfAborted();

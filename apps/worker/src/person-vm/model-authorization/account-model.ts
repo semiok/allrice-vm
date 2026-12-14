@@ -1386,27 +1386,28 @@ export function createProductionAccountModel(
 
             async function authorize(tx: BusinessTransaction) {
               await boundBusinessFirstWrite(tx);
-              if (
-                !(await readPersonVmWakeRoster(
-                  tx,
-                  binding,
-                  [identity],
-                  'dispatch',
-                ))
-              )
-                return denied();
-              // Team returns keep their existing Guest preference and
-              // attribution proofs. Ordinary skill delivery only needs
-              // the current Task and skill rows on this transaction.
-              const assertCurrent = teamReturnTask
-                ? await lockAdmission(
-                    active,
+              // Team return has separate Guest preference and attribution
+              // pins. Ordinary frames reuse the live stream authority checked
+              // by the gateway at enqueue, then pin the exact disclosure rows.
+              let assertCurrent: (() => void) | undefined;
+              if (teamReturnTask) {
+                if (
+                  !(await readPersonVmWakeRoster(
                     tx,
-                    undefined,
-                    allowSucceeded,
-                    'delivery',
-                  )
-                : (await lockTaskAdmission(active, tx), undefined);
+                    binding,
+                    [identity],
+                    'dispatch',
+                  ))
+                )
+                  return denied();
+                assertCurrent = await lockAdmission(
+                  active,
+                  tx,
+                  undefined,
+                  allowSucceeded,
+                  'delivery',
+                );
+              }
               const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
               and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
@@ -1965,8 +1966,11 @@ export function createProductionAccountModel(
         wanted.skillHistoryFence
           ? lockPluginModelDispatch
           : undefined,
-      withTeamReturnDelivery:
-        teamReturnTask || wanted.skillHistoryFence
+      withTeamReturnDelivery: teamReturnTask
+        ? withProtectedDelivery
+        : undefined,
+      withSkillDelivery:
+        wanted.skillHistoryFence && !teamReturnTask
           ? withProtectedDelivery
           : undefined,
       withPreparedScheduleWrite: messages

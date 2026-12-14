@@ -1710,21 +1710,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ({ runId }) => runId === armed.id,
         );
         if (!candidate) throw Error('Missing production Run journal candidate');
-        const terminal = await fixture.owner.readPersistedRunTerminalFor(
-          dEntryNativeRunJournalSelection(candidate),
-          async (active) => {
-            if (
-              !(await isDEntryNativeRunJournalCurrent(
-                candidate,
-                journalOwner,
-                active,
-              ))
-            )
-              throw Error('Run journal owner changed');
+        const terminal = await vi.waitFor(
+          async () => {
+            const persisted = await fixture.owner.readPersistedRunTerminalFor(
+              dEntryNativeRunJournalSelection(candidate),
+              async (active) => {
+                if (
+                  !(await isDEntryNativeRunJournalCurrent(
+                    candidate,
+                    journalOwner,
+                    active,
+                  ))
+                )
+                  throw Error('Run journal owner changed');
+              },
+              signal,
+            );
+            if (!persisted) throw Error('Missing native turn terminal');
+            return persisted;
           },
-          signal,
+          { timeout: 2_000 },
         );
-        if (!terminal) throw Error('Missing native turn terminal');
         expect(
           await publishDEntryNativeRunTerminal(candidate, terminal, signal, {
             owner: journalOwner,
@@ -1754,6 +1760,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           prompt?: string;
           reply?: Turn['reply'];
           stopSkillLoop?: true;
+          queuedTicketId?: string;
+          afterClaim?: () => Promise<void>;
         },
       ) {
         const root = options?.receiver ?? session;
@@ -1775,13 +1783,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ],
           },
         };
-        const ticket = await queue.enqueuePrompt(
-          context,
-          root,
-          { requestId, input },
-          signal,
-        );
-        const armed = await claim(ticket.id);
+        const ticketId =
+          options?.queuedTicketId ??
+          (
+            await queue.enqueuePrompt(
+              context,
+              root,
+              { requestId, input },
+              signal,
+            )
+          ).id;
+        const armed = await claim(ticketId);
+        await options?.afterClaim?.();
         const active = await beginTurn(
           armed,
           root,
@@ -2915,9 +2928,33 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         name: 'skill',
         args: { name: 'missing-hf1-skill' },
       };
+      let queuedAfterFailure: string | undefined;
       const stopped = await prompt(false, false, missingSkill, {
         moreCalls: [missingSkill, missingSkill],
         stopSkillLoop: true,
+        async afterClaim() {
+          const requestId = randomUUID();
+          const ticket = await queue.enqueuePrompt(
+            context,
+            session,
+            {
+              requestId,
+              input: {
+                request: {
+                  sessionId: session.nativeSessionId,
+                  requestId,
+                  mode: 'queue',
+                  content: [
+                    { type: 'text', text: '请按已授权的技能核对周报。' },
+                  ],
+                },
+              },
+            },
+            signal,
+          );
+          queuedAfterFailure = ticket.id;
+          expect(await queue.reserve(host)).toBeNull();
+        },
       });
       expect(stopped.results).toEqual([
         {
@@ -2926,9 +2963,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       ]);
       expect(stopped.terminal.reason).toBe('aborted');
+      if (!queuedAfterFailure)
+        throw Error('Expected a second A4 task before skill cancellation');
       reads.length = 0;
       const loadSkill = { name: 'skill', args: { name } };
       const load = await prompt(false, false, loadSkill, {
+        queuedTicketId: queuedAfterFailure,
         moreCalls: [loadSkill, loadSkill, loadSkill],
         reply(messages) {
           expectSkillRepeatReminder(messages);

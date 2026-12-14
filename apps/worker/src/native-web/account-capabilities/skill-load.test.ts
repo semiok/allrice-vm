@@ -20,6 +20,11 @@ const missing: ToolExecutionResult = {
 
 it('retains distinct failed load attempts across compaction and stops only the current Agent', async () => {
   const ctx = new Context();
+  const snapshot = vi.fn(async () => ({ complete: true, skills: [] }));
+  ctx.provide('skills', { snapshot } as unknown as typeof ctx.skills);
+  ctx.provide('workingDirectory', {
+    ensure: vi.fn(async () => '/work/employee'),
+  } as unknown as typeof ctx.workingDirectory);
   const guard = installSkillLoadGuard(ctx, () => '');
   const agent = (id: string) =>
     ({
@@ -56,6 +61,10 @@ it('retains distinct failed load attempts across compaction and stops only the c
 
   event(owner, 'turn/start');
   event(other, 'turn/start');
+  snapshot.mockResolvedValueOnce({ complete: false, skills: [] });
+  await expect(load(owner, 'temporarily-unavailable')).resolves.toEqual(
+    missing,
+  );
   await expect(load(owner, 'first')).resolves.toEqual(missing);
   await expect(load(owner, 'first')).resolves.toEqual(missing);
   expect(owner.cancel).not.toHaveBeenCalled();
@@ -83,4 +92,68 @@ it('retains distinct failed load attempts across compaction and stops only the c
   event(owner, 'turn/start');
   await expect(load(owner, 'new-turn')).resolves.toEqual(missing);
   expect(owner.cancel).toHaveBeenCalledOnce();
+});
+
+it('proves a successful new revision before counting another missing body', async () => {
+  const ctx = new Context();
+  const signal = new AbortController().signal;
+  ctx.provide('skills', {
+    snapshot: async () => ({ complete: true, skills: [] }),
+  } as unknown as typeof ctx.skills);
+  ctx.provide('workingDirectory', {
+    ensure: async () => '/work/employee',
+  } as unknown as typeof ctx.workingDirectory);
+  ctx.provide('allricePrincipal', {
+    skills: {
+      observedModelRevision: () => 'new-revision',
+      skillDiscoveryChanged: () => false,
+    },
+  } as unknown as typeof ctx.allricePrincipal);
+  const guard = installSkillLoadGuard(ctx, () => '');
+  const agent = {
+    id: 'owner',
+    session: {},
+    cancel: vi.fn(),
+  } as unknown as Agent;
+  const binding = {
+    organizationId: 'tenant',
+    personId: 'owner',
+    employeeInstanceId: 'employee',
+  } as DEntryEmployeeSessionBinding;
+  ctx.emit('session/event', agent.session, {
+    type: 'turn/start',
+  } as SessionEvent);
+  const load = (id: string, result: ToolExecutionResult) =>
+    guard.execute(
+      {
+        agent,
+        arguments: { name: 'campaign-plan' },
+        signal,
+        callId: id,
+        token: Symbol(),
+      } as unknown as ToolDispatchExecution,
+      signal,
+      binding,
+      id,
+      async () => result,
+    );
+  const success: ToolExecutionResult = {
+    isError: false,
+    content: [],
+    value: {
+      provider: 'allrice-capabilities',
+      resourceBase: {
+        kind: 'opaque',
+        description: 'AllRice instruction-only Skill',
+      },
+    },
+  };
+  await expect(load('first-missing', missing)).resolves.toEqual(missing);
+  await expect(load('new-revision', success)).resolves.toEqual(success);
+  await expect(load('first-new-missing', missing)).resolves.toEqual(missing);
+  expect(agent.cancel).not.toHaveBeenCalled();
+  await expect(load('second-new-missing', missing)).resolves.toMatchObject({
+    error: { info: { code: 'SKILL_LOAD_LIMIT' } },
+  });
+  expect(agent.cancel).toHaveBeenCalledOnce();
 });

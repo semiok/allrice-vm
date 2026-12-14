@@ -77,7 +77,7 @@ import {
 } from './d-entry-tool-operation-claim.ts';
 import { lockDEntryToolHost } from './d-entry-tool-operation.ts';
 import { prepareDEntryCloudProject } from './d-entry-cloud-project.ts';
-import { readOfficialSkillSources } from './platform-content/vocational-skill-sources.ts';
+import { readSealedOfficialSkillSources } from './platform-content/vocational-skill-sources.ts';
 import {
   cloudExecutionEnabled,
   checkCloudBindingAuthority,
@@ -397,7 +397,7 @@ export async function createDEntryCloudOperation(
       },
     });
     const names = await assertDEntryToolClaimWitness(tx, { task }, claim);
-    const { skills } = await readOfficialSkillSources(signal, names);
+    const { skills } = readSealedOfficialSkillSources(names);
     const key = `d-entry-cloud:${runId}:${claim.callKey}`;
     const operationId = cloudStableId(key);
     const [previous] = await tx<
@@ -438,7 +438,7 @@ export async function createDEntryCloudOperation(
           }),
         );
       }
-      const args = await resolveDEntryCloudCommandArguments({
+      const args = resolveDEntryCloudCommandArguments({
         tool: claim.tool,
         arguments: input.arguments,
         defaults: previous

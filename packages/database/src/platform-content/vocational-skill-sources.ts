@@ -4,6 +4,7 @@ import {
   PersonalSkillDefinitionSchema,
   employeeToolCatalog,
   personalSkillLimits,
+  vocationalManagedTools,
   type OfficialSkillSource,
 } from '@allrice/contracts';
 import { z } from 'zod';
@@ -74,6 +75,31 @@ export async function readOfficialSkillSources(
     throw Error('invalid_official_skill_catalog');
   return {
     skills: all.filter(({ requiredToolRefs }) =>
+      requiredToolRefs.every((name) => registeredTools?.has(name)),
+    ),
+    read,
+  };
+}
+
+// The running process uses a single verified release manifest, including callers
+// inside existing transactions. Keep a failed boot read consistent across them.
+const officialRelease = await readOfficialSkillSources(
+  undefined,
+  vocationalManagedTools,
+).then(
+  (value) => ({ value }),
+  (cause: unknown) => ({
+    error: new Error('official_skill_release_unavailable', { cause }),
+  }),
+);
+
+export function readSealedOfficialSkillSources(
+  registeredTools?: ReadonlySet<string>,
+) {
+  if ('error' in officialRelease) throw officialRelease.error;
+  const { skills, read } = officialRelease.value;
+  return {
+    skills: skills.filter(({ requiredToolRefs }) =>
       requiredToolRefs.every((name) => registeredTools?.has(name)),
     ),
     read,

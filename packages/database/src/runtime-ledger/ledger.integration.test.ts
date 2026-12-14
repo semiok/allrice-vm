@@ -826,10 +826,16 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
             skillId,
             requestId: randomUUID(),
           },
-          async ({ claim }) =>
-            dEntryToolOperationClaim
-              .parse(claim)
-              .skillPins.some(({ id }) => id === kept),
+          async (sources) =>
+            new Set(
+              sources
+                .filter(({ claim }) =>
+                  dEntryToolOperationClaim
+                    .parse(claim)
+                    .skillPins.some(({ id }) => id === kept),
+                )
+                .map(({ id }) => id),
+            ),
         );
       });
     let unlock!: () => void;

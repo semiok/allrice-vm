@@ -176,7 +176,7 @@ it('keeps complete native Skill catalogs inside the exact authenticated discover
   );
   const scope = {
     issue: { scopeId, identity, access: 'page' as const },
-    active: true,
+    current: <T>(read: () => Promise<T>) => read(),
     abort,
     skills,
   };

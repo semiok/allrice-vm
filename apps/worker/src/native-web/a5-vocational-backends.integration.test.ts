@@ -1593,6 +1593,45 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             ).rejects.toThrow('d_entry_tool_authority_unavailable');
             if (!('saved' in stored) || !stored.saved)
               throw Error('Missing project source');
+            if (outcome === 'completed') {
+              const project = stored.project;
+              const list = await witness({ action: 'list', project });
+              const read = await witness({
+                action: 'read',
+                project,
+                path: 'src/main.mjs',
+              });
+              const search = await witness({
+                action: 'search',
+                project,
+                query: 'ready',
+              });
+              await db.begin(async (tx) => {
+                await tx`select id from allrice_runs where id=${runId} for share`;
+                const reads = await Promise.all(
+                  [list, read, search].map((current) =>
+                    executeDEntryProjectWorkspace(current, storage, db),
+                  ),
+                );
+                expect(reads).toMatchObject([
+                  {
+                    files: expect.arrayContaining([
+                      expect.objectContaining({ path: 'src/main.mjs' }),
+                    ]),
+                  },
+                  { text: 'export const ready = true;\n' },
+                  {
+                    matches: [
+                      {
+                        path: 'src/main.mjs',
+                        line: 1,
+                        text: 'export const ready = true;',
+                      },
+                    ],
+                  },
+                ]);
+              });
+            }
             const executeArgs = {
               ...(outcome === 'preview'
                 ? {

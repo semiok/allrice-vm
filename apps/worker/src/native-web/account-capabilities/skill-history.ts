@@ -60,7 +60,7 @@ type Load = {
   revision: string;
   digest: string;
 };
-type Resource = Omit<Load, 'phase'> & { phase: 'resource' };
+type Resource = Omit<Load, 'phase'> & { phase: 'resource'; rejected?: true };
 type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
   phase: 'catalog';
   replaySession?: Session['id'];
@@ -519,11 +519,14 @@ export function readSkillHistory(
         const resource =
           resourceCalls.delete(message.toolCallId) &&
           !isSkillResourceStatus(message.content);
+        const resourceProof =
+          resource &&
+          load?.phase === 'resource' &&
+          Boolean(load.rejected) === Boolean(message.isError)
+            ? load
+            : undefined;
         const name =
-          !message.isError &&
-          (resource && load?.phase === 'resource'
-            ? load.name
-            : readManagedName(message));
+          resourceProof?.name || (!message.isError && readManagedName(message));
         const revision =
           name &&
           load?.name === name &&

@@ -9726,9 +9726,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         'assistant',
         signal,
       );
-      if (!selected.withTeamReturnDelivery)
+      if (!selected.withSkillDelivery)
         throw Error('Missing protected delivery fence');
-      return selected.withTeamReturnDelivery;
+      return selected.withSkillDelivery;
     };
     const firstOptOut = await prepareDelivery();
     const entered = deferred();
@@ -15353,6 +15353,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(sqlFor1).toBeLessThanOrEqual(4);
     expect(sqlFor8).toBe(sqlFor2);
     expect(sqlFor8).toBeLessThanOrEqual(5);
+
+    // In partial mode, validate both real recipients and oversized sets
+    // containing inaccessible IDs with the same SQL budget.
+    const partialCounts = new Map<number, number>();
+    for (const size of [0, 1, 8, 50]) {
+      const ids = unsorted8.slice(0, size);
+      while (ids.length < size) ids.push(randomUUID());
+      await db.begin(async (tx) => {
+        const probe = countSqlProxy(tx);
+        const result = await lockCurrentTeamEmployees(
+          probe.tx,
+          host,
+          ids,
+          active,
+          true,
+        );
+        expect([...result.keys()].sort()).toEqual(
+          unsorted8.slice(0, size).sort(),
+        );
+        partialCounts.set(size, probe.count());
+      });
+    }
+    expect(partialCounts.get(0)).toBe(0);
+    for (const size of [1, 8, 50])
+      expect(partialCounts.get(size)).toBe(sqlFor1);
 
     // Partial redaction retains the 7 active colleagues when 1 is archived.
     const deactivatedId = extraEmployeeIds[4]!;

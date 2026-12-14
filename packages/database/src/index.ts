@@ -545,6 +545,7 @@ export {
 export {
   createPostgresPersonalSkillPackageSource,
   readCurrentPersonalSkillCatalog,
+  type PersonalSkillCatalogVerification,
   type PersonalSkillPackageRead,
 } from './capabilities/personal-skill-package-source.ts';
 export { loadPlatformContentCatalog } from './platform-content/catalog.ts';

@@ -1599,7 +1599,11 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       compactionId: CompactionId(randomUUID()),
       turn: 1,
     });
-    expect((await load()).result).toMatchObject({ isError: false });
+    expect((await load()).result).toMatchObject({
+      isError: true,
+      error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+    });
+    expect((await load([])).result).toMatchObject({ isError: false });
     session.append(
       'user/message',
       createUserMessage({

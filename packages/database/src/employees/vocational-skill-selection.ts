@@ -5,7 +5,7 @@ import {
 } from '@allrice/contracts';
 import type { ContentIdentity } from '../content-maintenance.ts';
 import { readDEntryCutoverState } from '../d-entry-account-cutover.ts';
-import { readOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
+import { readSealedOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
 import type { ContentSql } from './employee-content-model.ts';
 import { owner } from './personal-skill-model.ts';
 
@@ -72,10 +72,7 @@ export async function activeOfficialSkillNames(
   instanceId: string,
 ) {
   if ((await readDEntryCutoverState(tx)) !== 'new-open') return [];
-  const { skills } = await readOfficialSkillSources(
-    undefined,
-    vocationalManagedTools,
-  );
+  const { skills } = readSealedOfficialSkillSources(vocationalManagedTools);
   const states = await readSelections(tx, context);
   return skills
     .filter((source) => active(source, current(source, states), instanceId))

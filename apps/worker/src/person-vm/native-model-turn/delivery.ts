@@ -118,17 +118,23 @@ export function createTurnDelivery(dependencies: {
         guard: (paired?: true) => void,
         write: (guard: () => void, authority?: AbortSignal) => Promise<void>,
         allowSucceededTerminal = false,
-      ) =>
-        account.withTeamReturnDelivery
-          ? account.withTeamReturnDelivery(
+      ) => {
+        if (account.withTeamReturnDelivery) {
+          return account.withTeamReturnDelivery(
+            active,
+            // Team's freshly locked disclosures pair with its Host proof.
+            (authority) => write(() => guard(true), authority),
+            allowSucceededTerminal,
+          );
+        }
+        return account.withSkillDelivery
+          ? account.withSkillDelivery(
               active,
-              (authority) =>
-                // The freshly locked disclosures pair with the current
-                // Host proof. Fixed-time renewal alone may advance it.
-                write(() => guard(true), authority),
+              (authority) => write(() => guard(), authority),
               allowSucceededTerminal,
             )
           : write(guard);
+      };
       const allowSessionTitleTerminal = () =>
         call.native.attemptKind === 'session-title' &&
         Boolean(entry.dispatched);

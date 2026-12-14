@@ -30,7 +30,11 @@ vi.mock('./handlers/delivery.js', async (importOriginal) => {
   };
 });
 
-import { prepareDEntryVocationalBackend } from './d-entry-vocational-backends.js';
+import {
+  DEntryVocationalInputError,
+  prepareDEntryVocationalBackend,
+  skillResourceRejection,
+} from './d-entry-vocational-backends.js';
 import { exportDEntryReconciliation } from './handlers/reconciliation.js';
 
 const id = (n: number) =>
@@ -44,6 +48,62 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+});
+
+it('builds a correction from the pins that survive delivery', () => {
+  const source = (name: string, revision: string, path: string) => ({
+    revision,
+    source: {
+      name,
+      tier: 'market' as const,
+      resources: [{ path, bytes: 10, checksum: 'sha256:' + '1'.repeat(64) }],
+    },
+  });
+  const revoked = source('revoked', 'old', 'references/revoked.txt');
+  const current = source('current', 'current', 'references/current.txt');
+  const unknown = new DEntryVocationalInputError(
+    '当前无法读取该技能。',
+    'TOOL_SKILL_NOT_AVAILABLE',
+    'wrong',
+  );
+  expect(
+    skillResourceRejection(unknown, [revoked, current], undefined),
+  ).toMatchObject({
+    skillSource: { name: 'revoked', revision: 'old' },
+  });
+  const result = skillResourceRejection(unknown, [current], undefined);
+  expect(result.text).toContain('references/current.txt');
+  expect(result.text).not.toContain('revoked');
+  expect(result).toMatchObject({
+    skillSource: { name: 'current', revision: 'current' },
+  });
+  const missing = new DEntryVocationalInputError(
+    '当前技能没有该资源路径。',
+    'TOOL_SKILL_RESOURCE_NOT_FOUND',
+    'revoked',
+  );
+  expect(skillResourceRejection(missing, [current], undefined)).toEqual({
+    outcome: 'rejected',
+    code: missing.code,
+    text: missing.message,
+  });
+  const office = {
+    revision: current.revision,
+    source: {
+      ...source('office', 'current', 'references/docx.md').source,
+      tier: 'builtin' as const,
+    },
+  };
+  expect(
+    skillResourceRejection(
+      new DEntryVocationalInputError(unknown.message, unknown.code, 'docx'),
+      [current],
+      office,
+    ),
+  ).toMatchObject({
+    text: expect.stringContaining('office，正文附有 references/docx.md'),
+    skillSource: { name: 'office', revision: 'current' },
+  });
 });
 
 it('classifies skill resource errors before reading any bytes and retains the checksum guard', async () => {
@@ -64,7 +124,6 @@ it('classifies skill resource errors before reading any bytes and retains the ch
       {
         skills: [{ source, revision: 'current' }],
         readSkillAsset,
-        officeInstructions: true,
       },
     ),
   );
@@ -92,13 +151,13 @@ it('classifies skill resource errors before reading any bytes and retains the ch
   };
   await expect(read('unavailable', 'small.txt')).rejects.toMatchObject({
     code: 'TOOL_SKILL_NOT_AVAILABLE',
-    skill: undefined,
-    message: expect.stringContaining('office，正文附有 references/docx.md'),
+    skill: 'unavailable',
+    message: '当前无法读取该技能。',
   });
   await expect(read(source.name, 'missing.txt')).rejects.toMatchObject({
     code: 'TOOL_SKILL_RESOURCE_NOT_FOUND',
     skill: source.name,
-    message: expect.stringContaining('small.txt'),
+    message: '当前技能没有该资源路径。',
   });
   await expect(read(source.name, 'large.txt')).rejects.toMatchObject({
     code: 'TOOL_SKILL_RESOURCE_TOO_LARGE',

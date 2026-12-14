@@ -132,10 +132,17 @@ function decodePackage(
   };
 }
 
-const catalogDefinition = PersonalSkillDefinitionSchema.omit({ content: true });
+export type PersonalSkillCatalogVerification = Map<
+  string,
+  {
+    rowRevision: string;
+    definition: Omit<PersonalSkillDefinition, 'content'>;
+    manifest: PersonalSkillPackage | null;
+  }
+>;
 
-/** Selection in the caller's already-authorized employee catalog snapshot.
- * Only a named body read selects the immutable instructions. */
+/** Select only current scoped bindings. Verify each immutable version once
+ * before offering it, and re-verify the complete bytes on named body reads. */
 export function readCurrentPersonalSkillCatalog(
   tx: TransactionSql,
   scope: {
@@ -146,17 +153,29 @@ export function readCurrentPersonalSkillCatalog(
   },
   signal: AbortSignal,
   name?: string,
+  verified?: PersonalSkillCatalogVerification,
 ) {
   return joined(signal, async (query) => {
+    const cached = new Map(verified);
+    const known = [...cached].map(([id, entry]) => ({
+      id,
+      revision: entry.rowRevision,
+    }));
     const rows = await query(tx<
       (PackageVersionRow & {
         binding_id: string;
         installation_id: string;
         epoch: number;
         version_id: string;
+        row_revision: string;
+        installation_name: string;
       })[]
     >`select b.id binding_id,b.installation_id,b.epoch,v.id version_id,v.version,
-        ${name === undefined ? tx`v.definition - 'content'` : tx`v.definition`} as definition,
+        v.xmin::text row_revision,i.name installation_name,
+        case when ${name === undefined} and exists (
+          select 1 from jsonb_to_recordset(${tx.json(known)}::jsonb) as verified(id uuid,revision text)
+          where verified.id=v.id and verified.revision=v.xmin::text
+        ) then null else v.definition end as definition,
         v.definition_checksum,v.resource_manifest,v.package_checksum,v.source->>'kind' source_kind
       from allrice_personal_skill_bindings b
       join allrice_personal_skill_installations i on i.id=b.installation_id and i.state='installed'
@@ -169,7 +188,8 @@ export function readCurrentPersonalSkillCatalog(
       order by b.id limit ${personalSkillLimits.enabledPerInstance + 1}`);
     if (rows.length > personalSkillLimits.enabledPerInstance)
       return unavailable();
-    return rows.map((row) => {
+    const observations: PersonalSkillCatalogVerification = new Map();
+    const entries = rows.map((row) => {
       const pin = PersonalSkillPinSchema.parse({
         organizationId: scope.organizationId,
         ownerId: scope.personId,
@@ -183,21 +203,39 @@ export function readCurrentPersonalSkillCatalog(
           packageChecksum: row.package_checksum,
         }),
       });
-      const decoded = name === undefined ? undefined : decodePackage(pin, row);
+      let observation = cached.get(row.version_id);
+      let content: string | undefined;
+      if (row.definition !== null) {
+        const decoded = decodePackage(pin, row);
+        const { content: body, ...definition } = decoded.definition;
+        if (name !== undefined) content = body;
+        observation = {
+          definition,
+          rowRevision: row.row_revision,
+          manifest: decoded.manifest,
+        };
+      }
+      if (
+        !observation ||
+        observation.rowRevision !== row.row_revision ||
+        observation.definition.name !== row.installation_name
+      )
+        return unavailable();
+      observations.set(row.version_id, observation);
       return {
         pin,
-        definition:
-          decoded?.definition ?? catalogDefinition.parse(row.definition),
-        manifest:
-          validPackage(
-            row.resource_manifest,
-            row.package_checksum,
-            row.definition_checksum,
-          ) ?? null,
+        definition: observation.definition,
+        manifest: observation.manifest,
         employeeAuthored: row.source_kind === 'employee_authored',
-        content: decoded?.definition.content,
+        content,
       };
     });
+    if (verified && name === undefined) {
+      verified.clear();
+      for (const [id, observation] of observations)
+        verified.set(id, observation);
+    }
+    return entries;
   });
 }
 

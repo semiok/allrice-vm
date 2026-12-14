@@ -2,6 +2,7 @@ import { sameDEntryIdentity, type RequestContext } from '@allrice/contracts';
 import {
   loadPlatformContentCatalog,
   readCurrentPersonalSkillCatalog,
+  type PersonalSkillCatalogVerification,
   getDatabase,
   readActiveOfficialToolSkills,
   readEmployeeMaterialsSciencePackState,
@@ -72,6 +73,7 @@ export function nativeWebSkillSource(
     employeeInstanceId: identity.employeeInstanceId,
     ...(identity.threadId && { threadId: identity.threadId }),
   };
+  const verifiedPersonal: PersonalSkillCatalogVerification = new Map();
   function readPlatformRows(tx: BusinessTransaction, name?: string) {
     return tx<
       {
@@ -226,6 +228,7 @@ export function nativeWebSkillSource(
           identity,
           signal,
           name,
+          verifiedPersonal,
         );
         signal.throwIfAborted();
         return { fence, pack, official, platform, personal };

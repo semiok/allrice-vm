@@ -1,3 +1,4 @@
+import type { OfficialSkillSource } from '@allrice/contracts';
 import {
   createDEntryBrowserRun,
   createDEntryBrowserAction,
@@ -165,6 +166,68 @@ export class DEntryVocationalInputError extends HandlerError {
   }
 }
 
+type SkillHintSource = {
+  source: Pick<OfficialSkillSource, 'name' | 'tier' | 'resources'>;
+  revision: string;
+};
+
+/** Build the correction from the pins that survived the final SQL read. */
+export function skillResourceRejection(
+  error: DEntryVocationalInputError,
+  pinned: readonly SkillHintSource[],
+  office: SkillHintSource | undefined,
+) {
+  const rejection = {
+    outcome: 'rejected' as const,
+    code: error.code,
+    text: error.message,
+  };
+  if (
+    error.code !== 'TOOL_SKILL_NOT_AVAILABLE' &&
+    error.code !== 'TOOL_SKILL_RESOURCE_NOT_FOUND'
+  )
+    return rejection;
+  if (!pinned.length) return rejection;
+  const skillSource = ({ source, revision }: SkillHintSource) => ({
+    name: source.name,
+    revision,
+  });
+  const exact = pinned.find(({ source }) => source.name === error.skill);
+  if (
+    !exact &&
+    ['word', 'docx', 'office'].includes(error.skill ?? '') &&
+    office?.source.name === 'office' &&
+    office.source.tier === 'builtin' &&
+    office.source.resources.some(({ path }) => path === 'references/docx.md')
+  ) {
+    return {
+      ...rejection,
+      text:
+        rejection.text +
+        ' Word 指南请用原生 skill 加载 office，正文附有 references/docx.md。',
+      skillSource: skillSource(office),
+    };
+  }
+  const hint =
+    exact ??
+    (error.code === 'TOOL_SKILL_NOT_AVAILABLE' ? pinned[0] : undefined);
+  const paths = hint?.source.resources
+    .filter(({ bytes }) => bytes <= 64_000)
+    .map(({ path }) => path);
+  if (!hint || !paths?.length) return rejection;
+  return {
+    ...rejection,
+    text:
+      rejection.text +
+      ' 可用的技能 ID 是 ' +
+      hint.source.name +
+      '，资源路径为 ' +
+      paths.join('、') +
+      '。',
+    skillSource: skillSource(hint),
+  };
+}
+
 const researchInputMessages = new Set([
   'query 不能为空',
   'url 不能为空',
@@ -327,37 +390,22 @@ export async function prepareDEntryVocationalBackend(
           tx,
           input,
           'workspace.skill.read',
-          async (_task, { skills, readSkillAsset, officeInstructions }) => {
-            const office = officeInstructions
-              ? ' Word 指南请用原生 skill 加载 office，正文附有 references/docx.md。'
-              : '';
+          async (_task, { skills, readSkillAsset }) => {
             const skill = skills.find(
               ({ source }) => source.name === args.skill,
             );
-            if (!skill) {
-              const allowed = skills.map(
-                ({ source }) =>
-                  source.name +
-                  ': ' +
-                  source.resources.map(({ path }) => path).join(', '),
-              );
+            if (!skill)
               throw new DEntryVocationalInputError(
-                '当前无法读取该技能。可用的技能 ID 与资源路径：' +
-                  allowed.join('；') +
-                  office,
+                '当前无法读取该技能。',
                 'TOOL_SKILL_NOT_AVAILABLE',
+                args.skill,
               );
-            }
             const resource = skill.source.resources.find(
               ({ path }) => path === args.path,
             );
             if (!resource)
               throw new DEntryVocationalInputError(
-                '技能 ' +
-                  skill.source.name +
-                  ' 的可用资源路径：' +
-                  skill.source.resources.map(({ path }) => path).join(', ') +
-                  office,
+                '当前技能没有该资源路径。',
                 'TOOL_SKILL_RESOURCE_NOT_FOUND',
                 skill.source.name,
               );

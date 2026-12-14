@@ -1001,7 +1001,7 @@ export async function readCurrentEmployeeBindingTargets(
   context: ContentIdentity,
   targets: readonly { instanceId: string; workspaceId: string }[],
   sql: Sql,
-  lock = false,
+  lock: boolean | 'partial' = false,
 ) {
   if (!targets.length) return [];
   const personId = actorId(context);
@@ -1020,7 +1020,7 @@ export async function readCurrentEmployeeBindingTargets(
     select i.assignment_id from allrice_employee_instances i
     where i.id=any(${ids}::uuid[]) and i.organization_id=${context.organizationId}
       and i.workspace_id=any(${workspaceIds}::uuid[]) and i.owner_id=${personId}`;
-  if (lock) {
+  if (lock === true) {
     await sql`select id from allrice_employee_assignments
       where id in (${assignmentIds}) order by id for share nowait`;
     await sql`select id from allrice_employee_instances where id=any(${ids}::uuid[])
@@ -1038,6 +1038,17 @@ export async function readCurrentEmployeeBindingTargets(
       and i.archived_at is null and ${activeAssignmentPredicate(sql)}
     order by i.id`;
   const workspaces = new Map(rows.map((row) => [row.id, row.workspace_id]));
+  if (lock === 'partial') {
+    const requested = new Set(
+      keys
+        .filter(([id, workspace]) => workspaces.get(id) === workspace)
+        .map(([id]) => id),
+    );
+    return mapInstances(
+      rows.filter(({ id }) => requested.has(id)),
+      sql,
+    );
+  }
   if (keys.some(([id, workspace]) => workspaces.get(id) !== workspace))
     throw new DataAccessError('not_found');
   return mapInstances(rows, sql);

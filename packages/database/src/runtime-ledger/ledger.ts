@@ -380,12 +380,15 @@ export async function cancelDEntryToolOperationsForSkill(
     skillId: string;
     requestId: string;
   }>,
-  stillPermitted: (source: {
-    workspaceId: string;
-    instanceId: string;
-    claim: unknown;
-    binding: RuntimeActionBinding;
-  }) => Promise<boolean>,
+  readPermitted: (
+    sources: readonly {
+      id: string;
+      workspaceId: string;
+      instanceId: string;
+      claim: unknown;
+      binding: RuntimeActionBinding;
+    }[],
+  ) => Promise<ReadonlySet<string>>,
 ) {
   const candidates = await tx<
     {
@@ -422,16 +425,18 @@ export async function cancelDEntryToolOperationsForSkill(
           : tx``
       }
     order by o.root_run_id,o.id`;
+  if (!candidates.length) return;
+  const permitted = await readPermitted(
+    candidates.map((candidate) => ({
+      id: candidate.id,
+      workspaceId: candidate.workspace_id,
+      instanceId: candidate.instance_id,
+      claim: candidate.claim,
+      binding: candidate.snapshot.binding,
+    })),
+  );
   for (const candidate of candidates) {
-    if (
-      await stillPermitted({
-        workspaceId: candidate.workspace_id,
-        instanceId: candidate.instance_id,
-        claim: candidate.claim,
-        binding: candidate.snapshot.binding,
-      })
-    )
-      continue;
+    if (permitted.has(candidate.id)) continue;
     const { row } = await lockOperation(
       tx,
       candidate.scope,

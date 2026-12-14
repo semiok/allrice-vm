@@ -780,6 +780,10 @@ Run `9620a5c1` 的本地五分钟等待截止只能证明没有新的归一化�
 
 复用公开 `FileSystemSkillProvider` 解析独立附件、现有 AllRice frozen Provider 和 DSH `skill`/slash 加载；不增加 DSH 核心补丁。原始来源与解析正文各自固定，个人版本不进入平台审核目录。`allrice-jsonrpc-lifecycle-v1` 内部窄 RPC 在返回个人正文前核对精确绑定，继续由 `allrice-employee-content-authorization-v1` 的 generation/llm-stream 检查守住重试、压缩与历史撤权。普通执行权限在个人 Skill 装配之前计算，现有 catalog 摘要覆盖组合后全部正文。详见 [个人技能](../features/personal-skills.md)。
 
+### HF-1 技能目录和无效加载终止
+
+DSH rc.2 继续负责当前 Agent 的技能发现、优先级、`skill` 正文解析和原生回合终态。AllRice 门卫使用接收方原生输入绑定的技能目录与精确版本，并在模型首次发送和受保护响应入队时复核。相同 Agent 当前回合第二次确定的同名加载失败调用公开 `Agent.cancel({ kind: 'hook', reason: 'SKILL_LOAD_LIMIT' }, { keepInbox: true })`，由 DSH 保留待处理输入和已有结果。失败去重随当前回合结束释放，压缩保留计数。依据为 2026-12-14 HF-1 请求及审计 C1。MET-225 更新当前技能授权差异行。
+
 ## MET192 public SDK / approved new roots (0.2.1-rc.2)
 
 `allrice-jsonrpc-lifecycle-v1` now composes the public SDK through `allrice-sdk-root.mjs`. One process Host owns one business root; only the SDK owns and releases its AgentHandles. Existing MET193 bounded drain governs recovery/close failures. No private SDK session map or creation methods are accessed.
@@ -1011,7 +1015,3 @@ Web 门卫沿用交付版本解析、预览末端授权和当前 filesScope，�
 团队指标以获准任务的既有 Gateway 账本批量聚合。记忆删除沿用原 CAS 和幂等键，面板关闭时已派发的请求继续结算。
 
 新版浏览器请求显式声明需要交付预览元数据和团队指标。已打开的旧版工作台仍收到原响应形状，可继续使用其严格解码器。
-
-### HF-1 技能目录和无效加载终止
-
-DSH rc.2 继续负责当前 Agent 的技能发现、优先级、`skill` 正文解析和原生回合终态。AllRice 门卫使用接收方原生输入绑定的技能目录与精确版本，并在模型首次发送和受保护响应入队时复核。相同 Agent 当前回合第二次确定的同名加载失败调用公开 `Agent.cancel({ kind: 'hook', reason: 'SKILL_LOAD_LIMIT' }, { keepInbox: true })`，由 DSH 保留待处理输入和已有结果。失败去重随当前回合结束释放，压缩保留计数。依据为 2026-12-14 HF-1 请求及审计 C1。MET-225 更新当前技能授权差异行。

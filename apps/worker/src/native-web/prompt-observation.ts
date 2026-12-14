@@ -116,6 +116,7 @@ export type NativeToolInputRejection = Readonly<{
   outcome: 'rejected';
   code: string;
   text: string;
+  skillSource?: { name: string; revision: string };
 }>;
 export type NativeMemoryToolResult =
   | Readonly<{

@@ -34,20 +34,19 @@ type CommittedLoad = {
   content: string;
   messageId: string;
 };
+type SkillAttempts = {
+  settled: Promise<void>;
+  failed: Map<string | symbol, ToolExecutionFailure>;
+  revision?: string;
+  loaded?: { assistantId: string; managed: boolean; revision: string };
+};
 type TurnContext = {
   pending: Map<
     string,
     { name: string; proof?: Omit<CommittedLoad, 'messageId'> }
   >;
   committed: Map<string, CommittedLoad>;
-  attempts: Map<
-    string,
-    {
-      settled: Promise<void>;
-      failed: Map<string | symbol, ToolExecutionFailure>;
-      revision?: string;
-    }
-  >;
+  attempts: Map<string, SkillAttempts>;
 };
 type SkillLookup = { cwd: string; signal: AbortSignal; scope: Agent };
 const newTurnContext = (): TurnContext => ({
@@ -164,7 +163,7 @@ export function installSkillLoadGuard(
             ['user', 'user-question-reply'].includes(event.data.source.kind)))
       ) {
         current.pending.clear();
-        current.committed.clear();
+        if (event.type === 'user/message') current.committed.clear();
       } else if (current && event.type === 'tool/result') {
         const { message } = event.data;
         const pending = current.pending.get(message.toolCallId);
@@ -305,6 +304,7 @@ export function installSkillLoadGuard(
       callId: string,
       source: { name: string; revision: string },
       content: unknown,
+      rejected?: true,
     ) {
       appendHistory?.(session, {
         version: 1,
@@ -312,6 +312,7 @@ export function installSkillLoadGuard(
         callId,
         ...source,
         digest: digest(content),
+        ...(rejected && { rejected }),
       });
     },
     observeContext(request: GenerateOptions, signal?: AbortSignal) {
@@ -416,10 +417,9 @@ export function installSkillLoadGuard(
         agent.id,
         name.trim().toLowerCase(),
       ]);
-      const lane = current.attempts.get(key) ?? {
+      const lane: SkillAttempts = current.attempts.get(key) ?? {
         settled: Promise.resolve(),
         failed: new Map<string | symbol, ToolExecutionFailure>(),
-        revision: undefined,
       };
       current.attempts.set(key, lane);
       const previous = lane.settled;
@@ -449,6 +449,14 @@ export function installSkillLoadGuard(
       ): Promise<ToolExecutionResult> {
         const skills = ctx.get('skills');
         const workingDirectory = ctx.get('workingDirectory');
+        const principal = ctx.get('allricePrincipal')?.skills;
+        const confirmRevision = (revision: string) => {
+          if (lane.revision !== revision) {
+            lane.failed.clear();
+            lane.loaded = undefined;
+            lane.revision = revision;
+          }
+        };
         const original =
           request?.sessionId === agent.id && !exec.parent
             ? current.committed.get(name)
@@ -460,13 +468,15 @@ export function installSkillLoadGuard(
               message.role === 'tool' && message.id === original.messageId,
           );
         let lookup: SkillLookup | undefined;
-        if (
-          skills &&
-          workingDirectory &&
-          original &&
-          visible &&
-          digest(visible.content) === original.content
-        ) {
+        const parallel =
+          assistantId && lane.loaded?.assistantId === assistantId
+            ? lane.loaded
+            : undefined;
+        const prior =
+          original && visible && digest(visible.content) === original.content
+            ? original
+            : parallel;
+        if (skills && workingDirectory && prior) {
           lookup = {
             cwd: await workingDirectory.ensure(agent, signal),
             signal,
@@ -478,27 +488,45 @@ export function installSkillLoadGuard(
             : undefined;
           const revision =
             winner?.invocation.modelInvocable &&
-            (original.managed
+            (prior.managed
               ? isPrincipalSkill(winner) &&
-                ctx.get('allricePrincipal')?.skills.observedModelRevision(name)
+                principal?.observedModelRevision(name)
               : !isPrincipalSkill(winner) &&
                 (await localRevision(name, lookup)));
           signal.throwIfAborted();
-          if (sameContext() && revision === original.revision)
+          if (sameContext() && revision === prior.revision)
             return loadFailure(repeatMessage, 'SKILL_ALREADY_LOADED');
           current.committed.delete(name);
         }
         const result = await next();
         if (!sameContext() || signal.aborted) return result;
         if (result.isError) {
-          const revision = ctx
-            .get('allricePrincipal')
-            ?.skills.observedSkillAvailability(name);
-          if (revision !== undefined) {
-            if (lane.revision !== undefined && lane.revision !== revision)
-              lane.failed.clear();
-            lane.revision = revision;
-          }
+          if (
+            !skills ||
+            !workingDirectory ||
+            principal?.skillDiscoveryChanged()
+          )
+            return result;
+          lookup ??= {
+            cwd: await workingDirectory.ensure(agent, signal),
+            signal,
+            scope: agent,
+          };
+          const catalog = await skills.snapshot(lookup);
+          if (
+            signal.aborted ||
+            !sameContext() ||
+            !catalog.complete ||
+            principal?.skillDiscoveryChanged()
+          )
+            return result;
+          const winner = catalog.skills.find(
+            (candidate) => candidate.name === name,
+          );
+          // A complete current catalog can prove a missing or non-invocable
+          // name. Load/transport failures for a still-available skill cannot.
+          if (winner?.invocation.modelInvocable) return result;
+          confirmRevision(winner ? 'non-invocable' : 'missing');
           lane.failed.set(call, result);
           if (lane.failed.size < 2) return result;
           agent.cancel(
@@ -514,6 +542,12 @@ export function installSkillLoadGuard(
           // The final result listener pairs the principal provider's receipt
           // with this call. The guard needs no second body read.
           current.pending.set(exec.callId, { name });
+          const revision = principal?.observedModelRevision(name);
+          if (revision) {
+            confirmRevision(revision);
+            if (assistantId)
+              lane.loaded = { assistantId, managed: true, revision };
+          }
         } else if (skills && workingDirectory) {
           lookup ??= {
             cwd: await workingDirectory.ensure(agent, signal),
@@ -521,7 +555,10 @@ export function installSkillLoadGuard(
             scope: agent,
           };
           const revision = await localRevision(name, lookup, result.content);
-          if (revision && sameContext())
+          if (revision && sameContext()) {
+            confirmRevision(revision);
+            if (assistantId)
+              lane.loaded = { assistantId, managed: false, revision };
             current.pending.set(exec.callId, {
               name,
               proof: {
@@ -530,6 +567,7 @@ export function installSkillLoadGuard(
                 content: digest(result.content),
               },
             });
+          }
         }
         return result;
 

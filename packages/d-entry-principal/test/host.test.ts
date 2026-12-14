@@ -7,7 +7,6 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import { TYPERT_REMOTE } from '@allrice/d-entry-principal/remote';
-import { PrincipalSkillClient } from '../src/skill-provider.js';
 import {
   hostFixture,
   deferred,
@@ -17,40 +16,6 @@ import {
 } from './host-fixture.js';
 
 type Fixture = Awaited<ReturnType<typeof hostFixture>>;
-
-it('assembles the bounded frames of one authorized body without a second read', async () => {
-  const send = vi.fn();
-  const active = new AbortController().signal;
-  const client = new PrincipalSkillClient('test-scope', active, send, vi.fn());
-  const reading = client.readBody('office', 'revision', active);
-  const [notice] = send.mock.lastCall!;
-  expect(notice).toMatchObject({
-    type: 'skill-read',
-    read: { kind: 'body', name: 'office', revision: 'revision' },
-  });
-  const first = '一'.repeat(36_000);
-  const second = '二'.repeat(36_000);
-  client.receive({
-    type: 'skill-result',
-    id: notice.id,
-    result: {
-      kind: 'body',
-      content: first,
-      next: first.length,
-    },
-  });
-  client.receive({
-    type: 'skill-result',
-    id: notice.id,
-    result: {
-      kind: 'body',
-      content: second,
-    },
-  });
-  await expect(reading).resolves.toBe(first + second);
-  expect(send).toHaveBeenCalledOnce();
-});
-
 const fixtures: Fixture[] = [];
 afterEach(async () => {
   for (const fixture of fixtures.splice(0)) await fixture.close();

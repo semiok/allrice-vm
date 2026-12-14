@@ -50,6 +50,7 @@ import {
   dEntryProjectArguments,
   dEntryBrowserWorkspaceArguments,
   prepareDEntryVocationalBackend,
+  skillResourceRejection,
   vocationalOperationStatus,
 } from '../tool-broker/d-entry-vocational-backends.js';
 import { riceToolDefinitions } from '../tool-broker/definitions.js';
@@ -907,20 +908,25 @@ export async function executeVocationalCall(input: {
     typeof result.skill === 'string'
       ? result.skill
       : undefined;
-  const publishedSkill = skills.find(
-    ({ source, revision }) =>
-      (!resourceSource || source.name === resourceSource) &&
-      skillPins.some(
-        (pin) => pin.id === source.id && pin.revision === revision,
-      ),
+  const pinned = skills.filter(({ source, revision }) =>
+    skillPins.some((pin) => pin.id === source.id && pin.revision === revision),
   );
+  const publishedSkill = resourceSource
+    ? pinned.find(({ source }) => source.name === resourceSource)
+    : pinned[0];
   if (!publishedSkill) {
     logVocationalToolFailure(fact.name, 'delivery', signal, 'SKILL_REVOKED');
     throw unavailable();
   }
   signal.throwIfAborted();
   if (result instanceof DEntryVocationalInputError)
-    return { outcome: 'rejected', code: result.code, text: result.message };
+    return skillResourceRejection(
+      result,
+      pinned,
+      skills.find(
+        ({ source }) => source.name === 'office' && source.tier === 'builtin',
+      ),
+    );
   const text = typeof result === 'string' ? result : JSON.stringify(result);
   if (typeof text !== 'string' || Buffer.byteLength(text) > 128_000)
     return {

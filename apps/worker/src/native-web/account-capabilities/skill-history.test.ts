@@ -749,6 +749,63 @@ it('checks catalog disclosures and standalone resources without discarding nativ
   }
 });
 
+it('projects a resource correction only while its exact skill revision remains available', () => {
+  const session = Session.create(SessionId('resource-correction'));
+  const model = { provider: 'fixture', model: 'local' };
+  const name = 'current-skill';
+  const revision = 'sha256:' + '4'.repeat(64);
+  const callId = ToolCallId('resource-correction');
+  const call = createAssistantMessage({
+    source: model,
+    content: [
+      {
+        type: 'tool-call',
+        id: callId,
+        name: 'mcp__allrice__vocational_workspace_skill_read',
+        arguments: JSON.stringify({ skill: 'typo', path: 'guide.txt' }),
+      },
+    ],
+  });
+  const result = createToolResultMessage({
+    callId,
+    isError: true,
+    content: [
+      { type: 'text', text: 'Error: current-skill has references/guide.txt' },
+    ],
+  });
+  session.append('turn/start', { turn: 1 });
+  session.append(
+    'assistant/message',
+    { turn: 1, step: 1, message: call, stream: [] },
+    { surfaceOp: 'append' },
+  );
+  appendPluginRecord(session, skillHistoryRecord, {
+    version: 1,
+    phase: 'resource',
+    callId,
+    name,
+    revision,
+    rejected: true,
+    digest: skillContentDigest(result.content),
+  });
+  session.append(
+    'tool/result',
+    { turn: 1, step: 1, message: result },
+    { surfaceOp: 'append' },
+  );
+  const history = readSkillHistory(session.snapshotEvents());
+  const request: GenerateOptions = { ...model, messages: [call, result] };
+  const pin = skillHistorySource(name, revision, 'model');
+  expect(
+    projectSkillHistory(request, history, new Set([pin]), undefined).request
+      .messages,
+  ).toEqual([call, result]);
+  expect(
+    projectSkillHistory(request, history, new Set(), undefined).request
+      .messages,
+  ).toEqual([]);
+});
+
 it('keeps an admitted reminder and a live Skill separately authorized through mixed-turn compaction', () => {
   const session = Session.create(SessionId('mixed-reminder-compaction'));
   const model = { provider: 'fixture', model: 'local' };
@@ -969,7 +1026,17 @@ it('keeps the live source for an admitted steer and fails closed when its origin
     ctx.provide('tools', {} as Context['tools']);
     const principal = installPrincipalSkillProvider(
       ctx,
-      new Map([[scopeId, { issue, active: true, abort, skills }]]),
+      new Map([
+        [
+          scopeId,
+          {
+            issue,
+            current: <T>(read: () => Promise<T>) => read(),
+            abort,
+            skills,
+          },
+        ],
+      ]),
     );
     await ctx.inject(['skills', 'agents', 'tools'], () => {});
     const preStep = (
@@ -1134,7 +1201,17 @@ it('aborts the request if the native digest reuses a visible catalog and a later
     await ctx.plugin(NativeSkillTool, {});
     const principal = installPrincipalSkillProvider(
       ctx,
-      new Map([[scopeId, { issue, active: true, abort, skills }]]),
+      new Map([
+        [
+          scopeId,
+          {
+            issue,
+            current: <T>(read: () => Promise<T>) => read(),
+            abort,
+            skills,
+          },
+        ],
+      ]),
     );
     invalidate = principal.invalidate;
     await ctx.inject(['skills', 'agents', 'tools'], () => {});

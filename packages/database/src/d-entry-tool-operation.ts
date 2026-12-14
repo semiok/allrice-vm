@@ -39,7 +39,6 @@ export type CurrentNativeToolCall<
   readSkillAsset: Awaited<
     ReturnType<typeof readActiveOfficialToolSkills>
   >['read'];
-  officeInstructions: boolean;
   signal: AbortSignal;
 };
 
@@ -305,12 +304,6 @@ async function withDEntryNativeToolCallAuthority<
         expiresAt,
         skills: pinned,
         readSkillAsset: read,
-        officeInstructions:
-          proof.tool === 'workspace.skill.read' &&
-          skills.some(
-            ({ source }) =>
-              source.name === 'office' && source.tier === 'builtin',
-          ),
         signal: active,
       });
       const [valid] = await transaction`select 1
