@@ -98,13 +98,14 @@ export async function qualifiedResidentRows(
   sql: Query,
   scope: EmployeeMemoryScope,
   candidates: Awaited<ReturnType<typeof residentCandidates>>,
-  qualify: SourceQualifier,
   {
+    qualify,
     lock,
     lockedPrincipal,
     keepFileForStrictPinCheck = false,
-  }: {
-    lock: boolean;
+  }: (
+    { lock: false; qualify?: never } | { lock: true; qualify: SourceQualifier }
+  ) & {
     lockedPrincipal?: Parameters<
       typeof qualifyMemoryOrigins
     >[3]['lockedPrincipal'];

@@ -140,18 +140,14 @@ function registryRequest(request: ReferenceRequest, ordinal: number) {
 async function readRegistrySources(
   input: Pick<
     ResolveInput,
-    | 'context'
-    | 'sql'
-    | 'lock'
-    | 'employeeId'
-    | 'instanceId'
-    | 'frozenPublication'
+    'context' | 'sql' | 'employeeId' | 'instanceId' | 'frozenPublication'
   >,
   knowledge: boolean,
   requests: ReturnType<typeof registryRequest>[],
+  lock: boolean,
 ) {
   if (!requests.length) return [];
-  const { context, sql, lock } = input;
+  const { context, sql } = input;
   const sourceTable = knowledge
     ? 'allrice_knowledge_sources'
     : 'allrice_workflows';
@@ -216,13 +212,14 @@ async function readRegistrySources(
 }
 
 async function readMemorySources(
-  input: Pick<ResolveInput, 'context' | 'employeeId' | 'sql' | 'lock'>,
+  input: Pick<ResolveInput, 'context' | 'employeeId' | 'sql'>,
   instanceId: string,
   workspaceId: string,
   refs: readonly EmployeeContentReference[],
+  lock: boolean,
 ) {
   if (!refs.length) return [];
-  const { sql, lock, context } = input;
+  const { sql, context } = input;
   return sql<
     {
       id: string;
@@ -415,13 +412,13 @@ export async function readDetailSourceSnapshot(
       requests.map((request) => [registryKey(request), request]),
     ).values(),
   ];
-  const base = { context, sql, lock: false, ...target };
+  const base = { context, sql, ...target };
   const knowledge = unique.filter(({ ref }) => ref.sourceKind === 'knowledge');
   const workflows = unique.filter(({ ref }) => ref.sourceKind === 'workflow');
   const [knowledgeRows, workflowRows, references, memoryRows] =
     await Promise.all([
-      readRegistrySources(base, true, knowledge.map(registryRequest)),
-      readRegistrySources(base, false, workflows.map(registryRequest)),
+      readRegistrySources(base, true, knowledge.map(registryRequest), false),
+      readRegistrySources(base, false, workflows.map(registryRequest), false),
       readEmployeeReferenceSelections(sql, context, principal, [
         ...new Set(knowledge.map(({ ref }) => ref.revisionId)),
       ]),
@@ -434,6 +431,7 @@ export async function readDetailSourceSnapshot(
             ? [ref]
             : [],
         ),
+        false,
       ),
     ]);
   const registry = new Map<string, (typeof knowledgeRows)[number]>();
@@ -622,9 +620,12 @@ export async function resolveEmployeeContentSource(
     const row = input.snapshot
       ? input.snapshot.registry.get(registryKey(input))
       : (
-          await readRegistrySources(input, knowledge, [
-            registryRequest(input, 0),
-          ])
+          await readRegistrySources(
+            input,
+            knowledge,
+            [registryRequest(input, 0)],
+            input.lock,
+          )
         )[0];
     if (!row) return unavailable(ref);
     if (row.checksum !== ref.digest) return unavailable(ref, 'source_changed');
@@ -713,7 +714,7 @@ export async function resolveEmployeeContentSource(
   if (input.sharedReader || !instanceId || !workspaceId)
     return unavailable(ref, 'source_scope_mismatch');
   const readMemory = () =>
-    readMemorySources(input, instanceId, workspaceId, [ref]);
+    readMemorySources(input, instanceId, workspaceId, [ref], input.lock);
   const memory = input.snapshot
     ? input.snapshot.memories.get(sourceRevisionKey(ref))
     : (input.callerSources

@@ -16,6 +16,7 @@ import {
 } from './memory-native-source.ts';
 import { DataAccessError } from './data.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
+import { residentNativeSourceQualifier } from './memory-runtime-workflow.ts';
 type Tx = Sql | TransactionSql;
 export type Origin = {
   id: string;
@@ -77,13 +78,17 @@ export async function qualifyMemoryOrigins(
     lock?: boolean;
   },
 ) {
+  // Management reads from its authorized snapshot. Writers can additionally
+  // supply the native execution's already-bound principal and source reader.
+  const readResidentProof = !lock && sourceMode === 'resident';
+  const checkNative = sourceMode === 'resident' || qualify !== undefined;
   // Resolve aliases first: multiple messages, checkpoints, the caller and a
   // native root may refer to the same session. Only the ordered set takes locks.
   const keys = new Map<string, { kind: string; id: string }>();
   const archivedThreads = new Set<string>();
   for (const row of rows) {
     if (row.native_source) {
-      if (qualify) {
+      if (checkNative) {
         const id = nativeMemorySource(row.metadata, true)?.threadId;
         if (id) {
           keys.set('native:' + id, { kind: 'native', id });
@@ -174,9 +179,12 @@ export async function qualifyMemoryOrigins(
   }
   if (caller && !allowed.has('caller:' + caller.messageId))
     throw new DataAccessError('authorization_denied');
-  // The native reader consumes the locked roots and then locks Runs; files last.
-  const qualified =
-    qualify && rows.length ? await qualify(rows, roots) : undefined;
+  // Writers lock the roots before the Runs, and files last.
+  const qualified = rows.length
+    ? readResidentProof
+      ? await residentNativeSourceQualifier(tx, s, false)(rows, roots)
+      : await qualify?.(rows, roots)
+    : undefined;
   const files = [
     ...new Set(
       rows.flatMap((r) =>
@@ -235,7 +243,7 @@ export async function qualifyMemoryOrigins(
   return {
     archive,
     permitted(row: Origin) {
-      if (row.native_source && qualify)
+      if (row.native_source && checkNative)
         return (
           qualified?.allowed.has(row.id) === true &&
           (sourceMode === 'resident' ||

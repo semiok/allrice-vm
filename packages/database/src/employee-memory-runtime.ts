@@ -427,8 +427,11 @@ async function draft(
     bound.tx,
     bound.scope,
     candidates,
-    qualifier(bound, signal),
-    { lock: true, keepFileForStrictPinCheck: true },
+    {
+      lock: true,
+      qualify: qualifier(bound, signal),
+      keepFileForStrictPinCheck: true,
+    },
   );
   signal.throwIfAborted();
   const pairs = ordinary.map((row) => {

@@ -15,7 +15,6 @@ import {
   qualifiedResidentRows,
   residentCandidates,
 } from './workspace/employee-memory-read.ts';
-import { residentNativeSourceQualifier } from './memory-runtime-workflow.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
@@ -172,7 +171,6 @@ async function readManaged(
     tx,
     scope,
     await residentCandidates(tx, scope),
-    residentNativeSourceQualifier(tx, scope, false),
     { lock: false },
   );
   const selected = new Set(resident.map((row) => row.id));

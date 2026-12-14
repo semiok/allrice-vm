@@ -776,13 +776,11 @@ export async function readDEntryBusinessMemory(
 ) {
   const s = scope.memoryScope;
   const candidates = await residentCandidates(tx, s, memoryId);
-  const selected = await qualifiedResidentRows(
-    tx,
-    s,
-    candidates,
-    residentNativeSourceQualifier(tx, s, true),
-    { lock: true, lockedPrincipal: scope.memoryPrincipal },
-  );
+  const selected = await qualifiedResidentRows(tx, s, candidates, {
+    lock: true,
+    qualify: residentNativeSourceQualifier(tx, s, true),
+    lockedPrincipal: scope.memoryPrincipal,
+  });
   await lockEmployeeMemoryOrder(tx, s);
   if (!isDeepStrictEqual(candidates, await residentCandidates(tx, s, memoryId)))
     return retryMemorySource();
