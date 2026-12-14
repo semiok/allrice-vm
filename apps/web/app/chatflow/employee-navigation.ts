@@ -200,7 +200,7 @@ export function employeeGroups(
       session.id,
       {
         running: session.running ?? false,
-        completionUnread: session.completed === true,
+        completionUnread: session.completionOutcome === 'succeeded',
         ...(session.pendingInteraction
           ? { pendingInteraction: { kind: session.pendingInteraction } }
           : {}),

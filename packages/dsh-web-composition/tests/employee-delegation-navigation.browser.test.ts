@@ -41,6 +41,7 @@ type Trace = {
   captureSidebarSession(): void;
   replacedSidebarSession(): boolean;
   refreshDirectory(): void;
+  refreshNativeCatalog(): Promise<void>;
   setTeamGrant(enabled: boolean): void;
   rotateTeamGrant(): void;
   inspect(): {
@@ -636,8 +637,9 @@ async function assertTeamSidebar(
   await pane.getByText(settledReceiptText, { exact: true }).waitFor();
   await tab('数据分析').waitFor();
   await tab('实验助理').waitFor();
-  expect(await retained(colleague.nativeSessionId)).toBeGreaterThan(0);
+  await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
   await tab('数据分析').click();
+  await pane.getByText('A6-b-start', { exact: true }).waitFor();
   await page.evaluate(() =>
     window.__delegationNavigation.duplicateColleagueTab(),
   );
@@ -690,6 +692,30 @@ async function assertTeamSidebar(
     await transfer.dispose();
   }
   await expect.poll(() => uploadedTo).toEqual([first.nativeSessionId]);
+
+  // A confirmed native catalog removal clears the content even while the
+  // authorized business roster still has the old row.
+  await page.route(
+    '**/api/session/list',
+    async (route) => {
+      const response = await route.fetch();
+      const json = await response.json();
+      json.result.value.items = json.result.value.items.filter(
+        ({ sessionId }: { sessionId: string }) =>
+          sessionId !== colleague.nativeSessionId,
+      );
+      await route.fulfill({ response, json });
+    },
+    { times: 1 },
+  );
+  await page.evaluate(() =>
+    window.__delegationNavigation.refreshNativeCatalog(),
+  );
+  await expect.poll(() => retained(colleague.nativeSessionId)).toBe(0);
+  await tab('协作会话').waitFor();
+  expect(
+    await pane.getByText('A6-b-start A6-b-complete', { exact: true }).count(),
+  ).toBe(0);
 
   // A cold native catalog still follows by the directory's exact A1 address.
   // An authenticated directory revocation ends the retain and removes content.
@@ -793,7 +819,8 @@ async function assertTeamRestored(
   const fallback = page.getByRole('tab', { name: '协作会话' });
   const reply = pane.getByText('A6-b-start A6-b-complete', { exact: true });
   const message = pane.getByText('请核对报告里的数字。', { exact: true });
-  const unavailable = '暂时无法查看这段会话。';
+  const unavailable = '这段会话已失去访问权限。';
+  const transient = '暂时无法查看这段会话。';
   const output =
     process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
       ? await createBrowserArtifacts()
@@ -1029,6 +1056,9 @@ async function assertTeamRestored(
       // A simultaneous menu open must join the same authorized roster read.
       await trigger.click();
       await menu.getByText('正在加载团队…', { exact: true }).waitFor();
+      await expect
+        .poll(() => menu.evaluate((node) => node === document.activeElement))
+        .toBe(true);
       // Async composer focus moving away from the trigger while the dialog is
       // open emits Base UI's non-guard focus-out; it must not dismiss the menu.
       await trigger.focus();
@@ -1129,14 +1159,12 @@ async function assertTeamRestored(
   await emptyTab.waitFor();
   expect(reads.sources.slice(beforeReload)).toEqual([first.threadId]);
 
-  // A menu read can recover an open tab from a transient roster read failure.
+  // Restore the same tab automatically after a transient roster read failure.
   await away();
   reads.failNext = true;
   await back();
-  await status(unavailable);
-  await trigger.click();
-  await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
-  await closeMenu();
+  await pane.getByText(transient, { exact: true }).waitFor();
+  await pane.getByRole('button', { name: '重试', exact: true }).waitFor();
   await reply.waitFor();
 
   // A write within the same grant must keep already-open history visible.
@@ -1435,6 +1463,7 @@ suite(
                       organizationId: workspace.organizationId,
                       workspaceId: workspace.workspaceId,
                       brandMedia: '1',
+                      displaySnapshots: '1',
                     });
                     const peer = { connectionId: randomUUID(), sequence: 0 };
                     accountPeer = peer;

@@ -542,6 +542,7 @@ export function createExecutionMethods(
           {
             resetAttempt: retry ? true : undefined,
             postpone: retry ? true : undefined,
+            promptNotAccepted: retry ? undefined : true,
             notAcceptedReceiptId,
           },
         ),

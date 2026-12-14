@@ -1,4 +1,4 @@
-/* global exports, URL, URLSearchParams, queueMicrotask, MutationObserver, setTimeout, clearTimeout */
+/* global exports, window, URL, URLSearchParams, queueMicrotask, MutationObserver, setTimeout, clearTimeout */
 /**
  * MET-278: native child catalog/body; only navigation, read-only presentation and
  * live title change. The authenticated Host must enforce MET-271 separately.
@@ -45,9 +45,13 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
           parent: address.parentSessionId,
           mode: address.mode,
         });
+        const kind =
+          typeof window !== 'undefined' && window.__ALLRICE_ACCOUNT_WORKBENCH__
+            ? 'allrice-subagent-history'
+            : 'subagentchat';
         ctx.sidebarRight.openResource(
-          `dsh-resource://subagentchat/session/${encodeURIComponent(address.childSessionId)}?${query}`,
-          { kind: 'subagentchat', preferNewPane: false },
+          `dsh-resource://${kind}/session/${encodeURIComponent(address.childSessionId)}?${query}`,
+          { kind, preferNewPane: false },
         );
       };
       const Catalog =
@@ -199,7 +203,10 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
 exports.childTaskTitle = function childTaskTitle(address, snapshot) {
   try {
     const url = new URL(address);
-    if (url.protocol !== 'dsh-resource:' || url.hostname !== 'subagentchat')
+    if (
+      url.protocol !== 'dsh-resource:' ||
+      !['subagentchat', 'allrice-subagent-history'].includes(url.hostname)
+    )
       return '子智能体';
     const childId =
       /** @type {import('@deepseek-ai/dsh-subagent/client').SubagentAddress['childSessionId']} */ (

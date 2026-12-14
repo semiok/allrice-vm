@@ -1150,6 +1150,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         signal,
       );
       const freshTarget = { ...v2Target, threadId: chosen.threadId };
+      const inspectNewRoot = vi.spyOn(n.port, 'inspect');
       const ordinary = await n.authority.open(
         context,
         v2Host,
@@ -1159,6 +1160,9 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         undefined,
         'workbench',
       );
+      expect(inspectNewRoot).toHaveBeenCalledOnce();
+      expect(inspectNewRoot.mock.calls[0]?.[0]).toBe(ordinary.nativeSessionId);
+      inspectNewRoot.mockRestore();
       const temporaryPort = createEmployeeSessionAuthority({
         ...n.port,
         inspect: async () => {

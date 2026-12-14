@@ -2079,61 +2079,72 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const openFollow = () =>
           page!.evaluate(
             ({ socketUrl, nativeSessionId }) =>
-              new Promise<{ frames: unknown[]; code: number }>(
-                (resolve, reject) => {
-                  const client = new globalThis.WebSocket(socketUrl);
-                  const frames: unknown[] = [];
-                  const limit = globalThis.setTimeout(() => {
-                    client.close();
-                    reject(Error('native follow did not finish'));
-                  }, 6_000);
-                  client.onmessage = ({ data }) => {
-                    if (String(data).startsWith('allrice-account-v1 ')) {
-                      if (
-                        JSON.parse(
-                          String(data).slice('allrice-account-v1 '.length),
-                        ).type === 'directory'
-                      )
-                        client.send(
-                          JSON.stringify({
-                            type: 'open',
-                            streamId: 'ordinary-follow',
-                            endpoint: 'session/follow',
-                            payload: {
-                              args: {
-                                request: {
-                                  address: {
-                                    kind: 'session',
-                                    sessionId: nativeSessionId,
-                                  },
+              new Promise<{
+                frames: unknown[];
+                code: number;
+                directory: unknown;
+              }>((resolve, reject) => {
+                const client = new globalThis.WebSocket(socketUrl);
+                const frames: unknown[] = [];
+                let directory: unknown;
+                const limit = globalThis.setTimeout(() => {
+                  client.close();
+                  reject(Error('native follow did not finish'));
+                }, 6_000);
+                client.onmessage = ({ data }) => {
+                  if (String(data).startsWith('allrice-account-v1 ')) {
+                    const frame = JSON.parse(
+                      String(data).slice('allrice-account-v1 '.length),
+                    );
+                    if (frame.type === 'directory') {
+                      directory = frame;
+                      client.send(
+                        JSON.stringify({
+                          type: 'open',
+                          streamId: 'ordinary-follow',
+                          endpoint: 'session/follow',
+                          payload: {
+                            args: {
+                              request: {
+                                address: {
+                                  kind: 'session',
+                                  sessionId: nativeSessionId,
                                 },
                               },
                             },
-                          }),
-                        );
-                      return;
+                          },
+                        }),
+                      );
                     }
-                    const frame = JSON.parse(String(data));
-                    frames.push(frame);
-                    if (frame.type === 'end' || frame.type === 'error')
-                      client.close(1000);
-                  };
-                  client.onclose = ({ code }) => {
-                    globalThis.clearTimeout(limit);
-                    resolve({ frames, code });
-                  };
-                },
-              ),
+                    return;
+                  }
+                  const frame = JSON.parse(String(data));
+                  frames.push(frame);
+                  if (frame.type === 'end' || frame.type === 'error')
+                    client.close(1000);
+                };
+                client.onclose = ({ code }) => {
+                  globalThis.clearTimeout(limit);
+                  resolve({ frames, code, directory });
+                };
+              }),
             {
               socketUrl:
                 origin.replace('http:', 'ws:') +
                 '/api/v1/d-entry/account-mux?' +
-                new URLSearchParams(scope),
+                new URLSearchParams({ ...scope, displaySnapshots: '1' }),
               nativeSessionId,
             },
           );
         trial = queueTrial('ws-mux', followLogin, false);
-        expect((await openFollow()).frames).toMatchObject([
+        const openedFollow = await openFollow();
+        const snapshotDirectory = {
+          type: 'directory',
+          directory,
+          hostGeneration: host.generation,
+        };
+        expect(openedFollow.directory).toEqual(snapshotDirectory);
+        expect(openedFollow.frames).toMatchObject([
           {
             type: 'item',
             streamId: 'ordinary-follow',
@@ -2162,6 +2173,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         heldNative.resume!.resolve();
         await expect(withdrawing).resolves.toEqual({
           code: 1000,
+          directory: snapshotDirectory,
           frames: [
             {
               type: 'error',
@@ -2169,7 +2181,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               error: {
                 code: 'gateway/unavailable',
                 message: 'ENTRY_ACTION_UNAVAILABLE',
-                details: {},
+                // Archive waits for the native publication pin to expire.
+                details: { stage: 'follow-pin-expired' },
               },
             },
           ],

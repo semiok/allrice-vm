@@ -91,6 +91,12 @@ export const dEntryHttpDefaults: DEntryHttpDependencies = {
     runDEntryCutoverWrite('legacy', signal, operation),
 };
 
+type FollowClaimTiming = {
+  offerSendMs?: number;
+  webWaitMs: number;
+  guestWaitMs?: number;
+};
+
 export class FollowPublicationUnavailable extends Error {
   constructor(
     readonly stage:
@@ -98,6 +104,7 @@ export class FollowPublicationUnavailable extends Error {
       | 'follow-claim-timeout'
       | 'follow-pin-expired'
       | 'follow-host-busy',
+    readonly claimTiming?: FollowClaimTiming,
   ) {
     super('ENTRY_ACTION_UNAVAILABLE');
   }

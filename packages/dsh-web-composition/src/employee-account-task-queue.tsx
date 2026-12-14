@@ -15,9 +15,14 @@ import {
 import { NativeTaskQueueStatus } from '../../../apps/web/app/chatflow/4.0/native-task-queue-status';
 import { useNativeTaskQueue } from '../../../apps/web/lib/d-entry/use-native-task-queue';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
+import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
+import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
+import { Button } from '@allrice/ui/workbench';
+import css from './employee-session-display.module.css';
 import { bindEmployeeTurnContinuation } from './employee-turn-continuation';
 
 const dock = 'conversation.input.dock';
+const noSubscribe = () => () => {};
 const CANCELLED_TASK_PROMPT_CODE = 'gateway/cancelled';
 const CANCELLED_TASK_PROMPT_MESSAGE = 'ENTRY_TASK_CANCELLED';
 const QUEUE_TEXT_FACTS = {
@@ -55,6 +60,7 @@ type PromptSessionLike = {
   beginSubmission(input: unknown): SubmissionHandleLike;
   prompt(...args: unknown[]): Promise<unknown>;
   getSnapshot?: () => {
+    readonly blank?: boolean;
     readonly running?: boolean;
     readonly pendingSubmissions?: readonly {
       readonly requestId: string;
@@ -97,6 +103,11 @@ export type SessionTaskQueueRefreshHandle = Readonly<{
 export function bindCancelledQueuedPromptConvergence(
   ctx: Context,
   refreshers?: Map<string, SessionTaskQueueRefreshHandle>,
+  first?: {
+    tracker: AccountFirstPromptTracker;
+    selection: EmployeeAccountSelection;
+    queueReady?: WeakSet<AccountWorkbenchRoot>;
+  },
 ) {
   ctx.inject(['conversation', 'remote.session'], (scope) => {
     const conversation = scope.get('conversation') as
@@ -169,6 +180,24 @@ export function bindCancelledQueuedPromptConvergence(
     ) {
       const sessionId =
         typeof session.sessionId === 'string' ? session.sessionId : undefined;
+      const view = first?.selection.getSnapshot();
+      const root =
+        view && view.root.target.nativeSessionId === sessionId
+          ? view.root
+          : undefined;
+      const previous = root && first?.tracker.read(root);
+      if (previous?.phase === 'sending' || previous?.phase === 'checking')
+        return { kind: 'error', text: '正在核对首条消息，请稍候。' };
+      const track =
+        root &&
+        session.getSnapshot?.().blank &&
+        (!previous || previous.phase === 'rejected')
+          ? first?.tracker
+          : undefined;
+      if (root && first?.tracker.readAuthority(root).aborted)
+        return { kind: 'error', text: '当前会话的发送权限已变化。' };
+      if (track && root && first?.queueReady && !first.queueReady.has(root))
+        return { kind: 'error', text: '正在核对首条消息，请稍候。' };
       let submissionHandle: SubmissionHandleLike | undefined;
       let burstRequestId: string | undefined;
       let shouldBurst = true;
@@ -178,6 +207,10 @@ export function bindCancelledQueuedPromptConvergence(
             return (input: unknown) => {
               const handle = target.beginSubmission(input);
               submissionHandle = handle;
+              if (track && root && !track.begin(root, handle.requestId, text)) {
+                handle.abandon();
+                throw Error('正在核对首条消息，请稍候。');
+              }
               activeSendRequests.add(handle.requestId);
               const snapshot =
                 typeof target.getSnapshot === 'function'
@@ -234,7 +267,7 @@ export function bindCancelledQueuedPromptConvergence(
       });
 
       try {
-        return await originalSendSession.call(
+        const result = await originalSendSession.call(
           this,
           trackedSession,
           text,
@@ -242,6 +275,14 @@ export function bindCancelledQueuedPromptConvergence(
           mode,
           signal,
         );
+        if (
+          track &&
+          root &&
+          submissionHandle &&
+          track.finish(root, submissionHandle.requestId)
+        )
+          return { kind: 'success' };
+        return result;
       } catch (error) {
         if (error instanceof CancelledQueuedPromptError) {
           if (
@@ -255,6 +296,13 @@ export function bindCancelledQueuedPromptConvergence(
           }
           return { kind: 'success' };
         }
+        if (
+          track &&
+          root &&
+          submissionHandle &&
+          track.finish(root, submissionHandle.requestId)
+        )
+          return { kind: 'success' };
         throw error;
       } finally {
         if (submissionHandle)
@@ -320,9 +368,15 @@ export function bindEmployeeAccountTaskQueue(
   loginSessionId: string,
   selection: EmployeeAccountSelection,
   readAccountId?: () => string | undefined,
+  firstPrompt?: AccountFirstPromptTracker,
 ) {
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
-  bindCancelledQueuedPromptConvergence(ctx, refreshers);
+  const queueReady = new WeakSet<AccountWorkbenchRoot>();
+  bindCancelledQueuedPromptConvergence(
+    ctx,
+    refreshers,
+    firstPrompt && { tracker: firstPrompt, selection, queueReady },
+  );
   const publishIdleQueue = bindEmployeeTurnContinuation(ctx, selection, (id) =>
     refreshers.get(id)?.refreshNow(),
   );
@@ -343,7 +397,11 @@ export function bindEmployeeAccountTaskQueue(
       view.root.target.nativeSessionId === sessionId
         ? view
         : null;
-    const target = active?.root.target;
+    const root = active?.root;
+    const target = root?.target;
+    const onAccessLost = useCallback(() => {
+      if (root && firstPrompt) firstPrompt.withdraw(root);
+    }, [root, firstPrompt]);
     const accountId = readAccountId?.();
     const pendingSubmissions = useSession((s) => s.pendingSubmissions);
     const running = useSession((s) => s.running);
@@ -363,11 +421,121 @@ export function bindEmployeeAccountTaskQueue(
       active?.signal,
       {
         accountId,
+        accessSignal:
+          active && firstPrompt
+            ? firstPrompt.readAuthority(active.root)
+            : undefined,
+        onAccessLost,
         onNotify: notify,
       },
     );
 
     const { refreshNow, scheduleEnqueueBurst, cancelEnqueueBurst } = queue;
+    const localPrompt = useSyncExternalStore(
+      firstPrompt?.subscribe ?? noSubscribe,
+      () => active && firstPrompt?.read(active.root),
+    );
+    const durablePrompt =
+      queue.error?.kind === 'permission' ||
+      (active && firstPrompt?.readAuthority(active.root).aborted)
+        ? undefined
+        : queue.view?.firstPrompt;
+    useLayoutEffect(() => {
+      if (
+        !active ||
+        !queue.view ||
+        firstPrompt?.readAuthority(active.root).aborted
+      )
+        return;
+      if (durablePrompt) firstPrompt?.restore(active.root, durablePrompt);
+      queueReady.add(active.root);
+    }, [active, firstPrompt, durablePrompt, queue.view]);
+    const requestId = localPrompt?.requestId ?? durablePrompt?.requestId;
+    const eventSource = active && ctx.sessions.binding(sessionId)?.eventSource;
+    const received = useSyncExternalStore(
+      eventSource ? (listener) => eventSource.subscribe(listener) : noSubscribe,
+      () =>
+        Boolean(
+          requestId &&
+          eventSource &&
+          eventSource
+            .getSnapshot()
+            .entries.some(
+              ({ event }) =>
+                event.type === 'user/message' &&
+                'rpcId' in event.data.source &&
+                event.data.source.rpcId === requestId,
+            ),
+        ),
+    );
+    const phase =
+      durablePrompt?.requestId === requestId &&
+      durablePrompt?.state === 'failed'
+        ? durablePrompt.nativeNotAccepted
+          ? 'rejected'
+          : 'failed'
+        : (localPrompt?.phase ?? (durablePrompt ? 'checking' : undefined));
+    useEffect(() => {
+      if (!active || !firstPrompt || !localPrompt || !received) return;
+      if (localPrompt.phase !== 'failed')
+        firstPrompt.observed(active.root, localPrompt.requestId);
+    }, [firstPrompt, active, localPrompt, received]);
+    useEffect(() => {
+      if (!active || !firstPrompt || localPrompt?.phase !== 'checking') return;
+      const stop = new AbortController();
+      const signal = AbortSignal.any([active.signal, stop.signal]);
+      let attempts = 0;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      async function checkReceipt() {
+        await firstPrompt!.reconcile(active!.root, signal);
+        if (!signal.aborted && ++attempts < 4)
+          timer = setTimeout(() => void checkReceipt(), attempts * 1000);
+      }
+      void checkReceipt();
+      return () => {
+        stop.abort();
+        clearTimeout(timer);
+      };
+    }, [active, firstPrompt, localPrompt]);
+    const restored = useRef<string | undefined>(undefined);
+    const rejectedText = localPrompt?.text ?? durablePrompt?.text;
+    useEffect(() => {
+      if (
+        !active ||
+        phase !== 'rejected' ||
+        !rejectedText ||
+        restored.current === requestId
+      )
+        return;
+      const binding = ctx.sessions.binding(sessionId);
+      if (!binding) return;
+      const input = ctx.conversation.input;
+      let closed = false;
+      const apply = () => {
+        if (
+          closed ||
+          restored.current === requestId ||
+          active.signal.aborted ||
+          firstPrompt?.readAuthority(active.root).aborted ||
+          ctx.sessions.binding(sessionId) !== binding
+        )
+          return;
+        if (
+          input.requestDraftInitialization(binding, {
+            prompt: rejectedText,
+          }) !== 'blocked'
+        )
+          restored.current = requestId;
+      };
+      const off = input.for(binding.ctx).state.subscribe(() => {
+        if (restored.current !== requestId) queueMicrotask(apply);
+      });
+      apply();
+      return () => {
+        closed = true;
+        off();
+      };
+    }, [active, ctx, firstPrompt, phase, rejectedText, requestId, sessionId]);
     useLayoutEffect(() => {
       if (
         active &&
@@ -437,16 +605,57 @@ export function bindEmployeeAccountTaskQueue(
     );
 
     return target ? (
-      <NativeTaskQueueStatus
-        queue={queue}
-        threadId={target.threadId}
-        pendingSubmissions={pendingSubmissions}
-        running={running}
-        queueMutable={queueMutable}
-        canSteer={Boolean(accountId)}
-        hasExternalNotify={Boolean(notify)}
-        renderUserText={renderUserText}
-      />
+      <>
+        {phase === 'rejected' && (
+          <div role="status" className={css.snapshot}>
+            首条消息未接收。若原消息带有附件，请重新添加后发送。
+          </div>
+        )}
+        {(phase === 'failed' ||
+          phase === 'checking' ||
+          (phase === 'accepted' && !received)) && (
+          <div data-allrice-first-prompt={phase} className={css.snapshot}>
+            {!received &&
+              !pendingSubmissions.some(
+                (row) => row.requestId === requestId,
+              ) && (
+                <p data-role="user">
+                  {localPrompt?.text || durablePrompt?.text || '含附件的消息'}
+                </p>
+              )}
+            <div role="status">
+              {phase === 'failed'
+                ? '首条消息处理失败。'
+                : phase === 'checking'
+                  ? '正在核对首条消息…'
+                  : '消息已接收。'}
+              {phase === 'checking' && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    if (active && firstPrompt)
+                      void firstPrompt.reconcile(active.root, active.signal);
+                    void refreshNow();
+                  }}
+                >
+                  核对状态
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+        <NativeTaskQueueStatus
+          queue={queue}
+          threadId={target.threadId}
+          pendingSubmissions={pendingSubmissions}
+          running={running}
+          queueMutable={queueMutable}
+          canSteer={Boolean(accountId)}
+          hasExternalNotify={Boolean(notify)}
+          renderUserText={renderUserText}
+        />
+      </>
     ) : null;
   }
 

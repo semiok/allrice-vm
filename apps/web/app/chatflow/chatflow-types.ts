@@ -44,6 +44,7 @@ export interface Session {
   activeRunIds?: string[];
   pendingInteraction?: 'approval' | 'plan-review' | 'question';
   completed?: boolean;
+  completionOutcome?: 'succeeded' | 'failed' | 'cancelled' | 'unknown';
   runningSubagentCount?: number;
 }
 export type SessionActivity = Pick<

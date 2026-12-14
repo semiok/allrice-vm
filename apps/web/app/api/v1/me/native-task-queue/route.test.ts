@@ -7,6 +7,7 @@ import { DELETE, GET, PATCH, POST } from './route';
 const ports = vi.hoisted(() => ({
   authenticate: vi.fn(),
   read: vi.fn(),
+  readPromptReceipt: vi.fn(),
   cancel: vi.fn(),
   editQueued: vi.fn(),
   skip: vi.fn(),
@@ -19,6 +20,7 @@ vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof database>()),
   createDEntryTaskQueue: () => ({
     read: ports.read,
+    readPromptReceipt: ports.readPromptReceipt,
     cancel: ports.cancel,
     editQueued: ports.editQueued,
     skipUncertain: ports.skip,
@@ -107,6 +109,38 @@ describe('current account queue HTTP adapter', () => {
     expect((await GET(request())).status).toBe(401);
     expect(ports.read).not.toHaveBeenCalled();
     expect(ports.cancel).not.toHaveBeenCalled();
+  });
+
+  it('looks up an original prompt only under the current login and exact thread', async () => {
+    const threadId = randomUUID();
+    const requestId = 'original-prompt';
+    const query = '?' + new URLSearchParams({ threadId, requestId });
+    expect((await GET(request('?requestId=' + requestId))).status).toBe(400);
+    expect((await GET(request(query + '&after=3'))).status).toBe(400);
+    expect(
+      (
+        await GET(
+          request(query, 'GET', {
+            'x-allrice-expected-session-id': randomUUID(),
+          }),
+        )
+      ).status,
+    ).toBe(409);
+    expect(ports.readPromptReceipt).not.toHaveBeenCalled();
+    const receipt = { requestId, state: 'failed', nativeAccepted: true };
+    ports.readPromptReceipt
+      .mockResolvedValueOnce(receipt)
+      .mockResolvedValueOnce(null);
+    const reply = await GET(request(query));
+    expect(reply.headers.get('cache-control')).toBe('private, no-store');
+    expect(await reply.json()).toEqual({ receipt });
+    expect(ports.readPromptReceipt).toHaveBeenCalledExactlyOnceWith(
+      context,
+      threadId,
+      requestId,
+    );
+    expect(await (await GET(request(query))).json()).toEqual({ receipt: null });
+    expect(ports.read).not.toHaveBeenCalled();
   });
 
   it('reports a lost cancel race without pretending the task was removed', async () => {

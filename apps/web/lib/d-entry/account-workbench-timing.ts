@@ -1,5 +1,8 @@
 type WorkbenchClientTimingPhase =
-  'workbench-init' | 'ws-admitted' | 'composer-editable';
+  'workbench-init' | 'ws-admitted' | 'composer-editable' | 'selection';
+
+type SelectionCheckpoint = 'navigation' | 'receipt' | 'directory';
+type SelectionOutcome = 'committed' | 'failed' | 'cancelled';
 
 type RpcEndpointTiming = {
   count: number;
@@ -221,7 +224,10 @@ export type AccountWorkbenchTimingTracker = {
   onWsOpen(): void;
   onWsAdmit(): void;
   onRpcStart(endpoint: string): (outcome: WorkbenchRpcTimingOutcome) => void;
-  onSelectStart(): () => void;
+  onSelectStart(kind: 'switch' | 'new'): {
+    mark(phase: SelectionCheckpoint): void;
+    finish(outcome: SelectionOutcome): void;
+  };
 };
 
 /** Zero-PII post-navigation sub-phase instrumentation for /chatflow/4.0/account.
@@ -506,18 +512,53 @@ export function createAccountWorkbenchTiming(
         }
       };
     },
-    onSelectStart() {
-      if (editableRecorded) return () => {};
-      const startMs = roundMs(safeNow());
-      selectCount++;
-      if (firstSelectStartMs === undefined) firstSelectStartMs = startMs;
+    onSelectStart(kind) {
+      const started = safeNow();
+      const startup = !editableRecorded;
+      if (startup) {
+        selectCount++;
+        firstSelectStartMs ??= roundMs(started);
+      }
+      const checkpoints: Partial<Record<SelectionCheckpoint, number>> = {};
       let finished = false;
-      return () => {
-        if (finished || editableRecorded) return;
-        finished = true;
-        if (firstSelectEndMs === undefined)
-          firstSelectEndMs = roundMs(safeNow());
+      return {
+        mark(phase) {
+          if (!finished) checkpoints[phase] ??= roundMs(safeNow() - started);
+        },
+        finish(outcome) {
+          if (finished) return;
+          finished = true;
+          const ended = safeNow();
+          if (startup && !editableRecorded) firstSelectEndMs ??= roundMs(ended);
+          emitWorkbenchClientTiming('selection', {
+            kind,
+            outcome,
+            startup,
+            durationMs: roundMs(ended - started),
+            navigationReadyMs: checkpoints.navigation,
+            hostReceiptMs: checkpoints.receipt,
+            directoryPublishedMs: checkpoints.directory,
+          });
+        },
       };
     },
   };
+}
+
+let viewTimingSequence = 0;
+
+export function beginAccountViewTiming(
+  action: 'switch' | 'create' | 'initial' | 'sidebar',
+) {
+  const start = safeNow();
+  const viewSequence = ++viewTimingSequence;
+  return (
+    checkpoint: 'preview' | 'native-open' | 'editable' | 'failed' | 'cancelled',
+  ) =>
+    emitWorkbenchClientTiming('selection', {
+      action,
+      checkpoint,
+      viewSequence,
+      elapsedMs: roundMs(safeNow() - start),
+    });
 }

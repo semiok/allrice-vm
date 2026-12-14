@@ -152,6 +152,7 @@ window.__ModuleLoader__.load({
           const current = ctx.sessions.binding(target.nativeSessionId)?.session;
           return !!current && current !== sidebarSession;
         },
+        refreshNativeCatalog: () => ctx.sessions.refresh(),
         refreshDirectory() {
           workbench.sidebar.management.onSessionChanged();
         },

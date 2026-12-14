@@ -275,6 +275,7 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
     type: z.literal('directory'),
     directory: accountDirectorySchema,
     brandMediaConnectionId: UuidSchema.optional(),
+    hostGeneration: UuidSchema.optional(),
   }),
   z.strictObject({ type: z.literal('revoked') }),
 ]);

@@ -84,7 +84,14 @@ it('returns a committed pending ticket in five seconds and polls it without anot
     void submitted.then(settled, settled);
     await vi.advanceTimersByTimeAsync(4_999);
     expect(settled).not.toHaveBeenCalled();
-    expect(enqueuePrompt).toHaveBeenCalledOnce();
+    expect(enqueuePrompt).toHaveBeenCalledExactlyOnceWith(
+      context,
+      expect.objectContaining({ nativeSessionId }),
+      expect.objectContaining({ requestId }),
+      expect.any(AbortSignal),
+      undefined,
+      { guardFirstPrompt: true },
+    );
     await vi.advanceTimersByTimeAsync(1);
     const pending = await submitted;
     expect(pending.status).toBe(202);
@@ -188,6 +195,19 @@ describe('promptAcceptanceRpcResult', () => {
     expect(
       promptAcceptanceRpcResult({ nativeAccepted: false, state: 'running' }),
     ).toBeUndefined();
+  });
+
+  it('reports a definite pre-inbox refusal for first-prompt draft recovery', () => {
+    expect(
+      promptAcceptanceRpcResult({
+        nativeAccepted: false,
+        nativeNotAccepted: true,
+        state: 'failed',
+      }),
+    ).toMatchObject({
+      ok: false,
+      error: { message: 'ENTRY_PROMPT_NOT_ACCEPTED' },
+    });
   });
 
   it('keeps an unknown native offer tied to its original task and request', () => {

@@ -2893,12 +2893,14 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   const received: string[] = [];
   const offers: string[] = [];
   const released: string[] = [];
+  let suppressNextAck = false;
   ws.on('message', (data) => {
     const raw = String(data);
     const parsed = JSON.parse(raw) as { type?: string; id?: string };
     if (parsed.type === 'follow-publication-offer' && parsed.id) {
       offers.push(parsed.id);
-      ws.ping(database.accountPublicationClaimPrefix + parsed.id);
+      if (suppressNextAck) suppressNextAck = false;
+      else ws.ping(database.accountPublicationClaimPrefix + parsed.id);
       return;
     }
     if (parsed.type === 'follow-publication-release' && parsed.id) {
@@ -3021,6 +3023,46 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   expect(offers).toHaveLength(5);
   expect(released).toEqual(offers.slice(1, 4));
   expect(ws.readyState).toBe(WebSocket.OPEN);
+
+  const neverClaimed = vi.fn(async () => undefined);
+  suppressNextAck = true;
+  const noWebAck = capturedSocket!.sendPinned!(
+    [leadSource],
+    new AbortController().signal,
+    neverClaimed,
+    'web-claim-timeout',
+  );
+  const webTimeout = expect(noWebAck).rejects.toMatchObject({
+    stage: 'follow-claim-timeout',
+    claimTiming: {
+      offerSendMs: expect.any(Number),
+      webWaitMs: expect.any(Number),
+    },
+  });
+  await vi.waitFor(() => expect(offers).toHaveLength(6));
+  const guestTimeout = expect(
+    capturedSocket!.sendPinned!(
+      [leadSource],
+      new AbortController().signal,
+      (signal) =>
+        new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+          });
+        }),
+      'guest-claim-timeout',
+    ),
+  ).rejects.toMatchObject({
+    stage: 'follow-claim-timeout',
+    claimTiming: {
+      webWaitMs: expect.any(Number),
+      guestWaitMs: expect.any(Number),
+    },
+  });
+  await Promise.all([webTimeout, guestTimeout]);
+  expect(neverClaimed).not.toHaveBeenCalled();
+  expect(ws.readyState).toBe(WebSocket.OPEN);
+
   const unknown = Error('Unexpected Guest claim failure');
   const closed = once(ws, 'close');
   await expect(

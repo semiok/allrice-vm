@@ -1,0 +1,26 @@
+/* Leave the native transcript mounted so its store and cursor keep advancing. */
+.snapshotScroll > :global([data-slot='conversation.session']) {
+  display: none;
+}
+
+.snapshot {
+  order: -1;
+  width: min(100%, var(--ar-content-max, 760px));
+  margin-inline: auto;
+  padding: var(--ar-space-4, 16px);
+}
+
+.snapshot p {
+  margin-block: var(--ar-space-4, 16px);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.snapshot p[data-role='user'] {
+  width: fit-content;
+  max-width: 85%;
+  margin-inline-start: auto;
+  background: var(--ar-surface-raised);
+  border-radius: var(--dsw-radius-lg);
+  padding: var(--ar-space-3, 12px);
+}

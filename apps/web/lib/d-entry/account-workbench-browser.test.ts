@@ -645,12 +645,23 @@ describe('account workbench browser focus', () => {
     unsubscribe.forEach((off) => off());
   });
 
-  it.each(['accepted-pending', 'response-lost', 'proxy-timeout'] as const)(
+  it.each([
+    'accepted-pending',
+    'response-lost',
+    'proxy-timeout',
+    'tracked-first-prompt',
+  ] as const)(
     'recovers a %s prompt receipt by requestId without posting the input again',
     async (result) => {
-      const { first, transport } = fixture();
+      const { first, transport, workbench } = fixture();
       const taskId = crypto.randomUUID();
       const requestId = crypto.randomUUID();
+      const root = workbench.getDirectory()!.roots[0]!;
+      const tracked = result === 'tracked-first-prompt';
+      if (tracked)
+        expect(workbench.firstPrompt!.begin(root, requestId, '原始请求')).toBe(
+          true,
+        );
       const request = {
         sessionId: first.nativeSessionId,
         requestId,
@@ -662,11 +673,11 @@ describe('account workbench browser focus', () => {
           if (result === 'response-lost')
             throw new TypeError('fixture response lost');
           if (result === 'proxy-timeout')
-            return new Response(null, { status: 504 });
+            return new Response(null, { status: 524 });
           return Response.json({ taskId, requestId }, { status: 202 });
         }
         expect(body.promptReceipt.taskId).toBe(
-          result === 'accepted-pending' ? taskId : undefined,
+          result === 'accepted-pending' || tracked ? taskId : undefined,
         );
         expect(JSON.parse(body.envelope).payload.args).toEqual({
           request: { requestId, sessionId: request.sessionId },
@@ -691,6 +702,11 @@ describe('account workbench browser focus', () => {
       expect(await response.json()).toMatchObject({
         result: { value: { accepted: true } },
       });
+      if (tracked)
+        expect(workbench.firstPrompt!.read(root)).toMatchObject({
+          requestId,
+          phase: 'accepted',
+        });
       expect(send).toHaveBeenCalledTimes(2);
       expect(
         JSON.parse(JSON.parse(String(send.mock.calls[0]![1].body)).envelope)
@@ -1113,7 +1129,10 @@ describe('account workbench browser focus', () => {
     pending[0]!.acknowledge();
     await Promise.all([committed, focused]);
     expect(history.pushState).toHaveBeenCalledOnce();
-    expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+    expect(
+      vi.mocked(history.pushState).mock.calls[0]?.[2]?.toString(),
+    ).toContain('threadId=' + next.threadId);
+    expect(document.cookie).toBe('');
   });
 
   it.each(['accepted', 'denied'] as const)(
@@ -1161,7 +1180,10 @@ describe('account workbench browser focus', () => {
       pending[1]!.acknowledge();
       await expect(models).resolves.toMatchObject({ status: 200 });
       expect(history.pushState).toHaveBeenCalledOnce();
-      expect(decodeURIComponent(document.cookie)).toContain(next.threadId);
+      expect(
+        vi.mocked(history.pushState).mock.calls[0]?.[2]?.toString(),
+      ).toContain('threadId=' + next.threadId);
+      expect(document.cookie).toBe('');
       expect(denied).not.toHaveBeenCalled();
       off?.();
     },
@@ -2912,6 +2934,36 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         'Sensitive User Title',
       ]) {
         expect(serialized).not.toContain(forbidden);
+      }
+
+      const observed = new AbortController();
+      const postBoot = createAccountWorkbenchTiming(observed.signal);
+      try {
+        for (const kind of ['switch', 'new'] as const) {
+          const attempt = postBoot.onSelectStart(kind);
+          attempt.mark('navigation');
+          attempt.mark('receipt');
+          attempt.mark('directory');
+          attempt.finish('committed');
+          attempt.finish('cancelled');
+        }
+        expect(
+          timingEvents.filter(({ phase }) => phase === 'selection'),
+        ).toEqual(
+          ['switch', 'new'].map((kind) =>
+            expect.objectContaining({
+              kind,
+              outcome: 'committed',
+              startup: false,
+              durationMs: expect.any(Number),
+              navigationReadyMs: expect.any(Number),
+              hostReceiptMs: expect.any(Number),
+              directoryPublishedMs: expect.any(Number),
+            }),
+          ),
+        );
+      } finally {
+        observed.abort();
       }
 
       // Clean cancel() disconnects observer when composer never mounts.

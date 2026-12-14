@@ -499,7 +499,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     await other.queue.configureAccount(other.host.personId, 7);
     const migration = await readFile(
       new URL(
-        '../../migrations/0286_d_entry_task_quota_default.sql',
+        '../../migrations/0287_d_entry_task_quota_default.sql',
         import.meta.url,
       ),
       'utf8',
