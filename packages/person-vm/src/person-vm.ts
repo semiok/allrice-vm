@@ -3379,7 +3379,7 @@ export class PersonVmService
     if (!recoverPredecessor) await assertNoPermits();
     signal.throwIfAborted();
     const authorize = (active: AbortSignal) =>
-      assertAuthority && lease.withTransaction
+      assertAuthority && !dispatchUpgradeStop && lease.withTransaction
         ? lease.withTransaction((tx) => assertAuthority(active, tx))
         : assertAuthority?.(active);
     const stop = async () => {
@@ -3431,6 +3431,7 @@ export class PersonVmService
           throw unknownControl(error);
         });
       if (state === 'running' && !dispatchUpgradeStop) {
+        if (recoverPredecessor) await assertNoPermits();
         const inspect = this.options.upgradeActivity?.observeJoinedPredecessor;
         const attachedMount = mount;
         const owner = lease.ownerToken;
@@ -3442,7 +3443,6 @@ export class PersonVmService
           !owner
         )
           throw unknownControl();
-        await assertNoPermits();
         const guard = await this.prepareUpgradeIdleStop(
           lease,
           binding,
