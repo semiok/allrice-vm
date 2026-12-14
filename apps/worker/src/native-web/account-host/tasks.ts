@@ -943,19 +943,20 @@ export function createAccountHostTaskRuntime(
                   Boolean(proof.route) !== Boolean(preparation.modelRoute)
                 )
                   throw denied();
-                if (proof.route && preparation.modelRoute)
+                if (proof.route && preparation.modelRoute) {
                   const stagedRoute = {
                     ...proof.route,
                     selected: DEntryAccountModelChoiceSchema.parse(
                       preparation.modelRoute,
                     ),
                   };
-                if (
-                  preparedRoute &&
-                  !isDeepStrictEqual(preparedRoute, stagedRoute)
-                )
-                  throw denied();
-                preparedRoute = stagedRoute;
+                  if (
+                    preparedRoute &&
+                    !isDeepStrictEqual(preparedRoute, stagedRoute)
+                  )
+                    throw denied();
+                  preparedRoute = stagedRoute;
+                }
               }
               const checkDispatch = async (
                 active: AbortSignal,

@@ -619,11 +619,8 @@ export function createEmployeeTaskDispatcher(input: {
                 checkpoint.checkpointId,
                 active,
                 markOffered,
-                ...(authorizeSend
-                  ? ([undefined, authorizeSend] as const)
-                  : tx
-                    ? ([tx] as const)
-                    : []),
+                tx,
+                authorizeSend,
               )
             : nativeInbox.send(armed, active, authority));
           assertWitness(armed, result);
