@@ -1,0 +1,16 @@
+<svg viewBox="0 0 128 128" width="128" height="128" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="活力橙 · 初露 2D">
+ <style>
+   @keyframes floatSeed {0%,100%{transform:translate(0,6px) rotate(7deg) scale(.92)}50%{transform:translate(0,-7px) rotate(-9deg) scale(.92)}}
+   @keyframes turn {to{transform:rotate(360deg)}}
+   .seed,.arc{transform-origin:64px 64px}
+   .seed{animation:floatSeed 2.4s ease-in-out infinite;animation-delay:-1.2s}
+   .arc{animation:turn 2.4s linear infinite;animation-delay:-1.2s}
+   @media(prefers-reduced-motion:reduce){.seed,.arc{animation:none}.arc{display:none}}
+  </style>
+ <circle cx="64" cy="64" r="64" fill="#FBE1CA"/>
+ <g class="seed">
+   <path d="M31 84 C27 68 37 52 53 44 Q65 38 78 34 L75 43 Q88 34 96 26 C93 45 87 62 75 75 C65 87 44 94 31 84Z" fill="#5F3523"/>
+   <path d="M34 90 C65 94 83 72 94 47 C94 66 88 87 73 96 C60 104 43 102 34 90Z" fill="#F7A269"/>
+ </g>
+ <g class="arc"><path d="M9 64 A55 55 0 0 1 64 9" stroke="#5F3523" stroke-width="7" fill="none" stroke-linecap="round"/><circle cx="80" cy="11.5" r="4" fill="#F7A269"/></g>
+</svg>

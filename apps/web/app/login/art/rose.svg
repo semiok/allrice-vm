@@ -1,0 +1,9 @@
+<svg viewBox="0 0 128 128" width="128" height="128" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="玫瑰粉 · 初露 2D">
+
+ <circle cx="64" cy="64" r="64" fill="#F5DCEA"/>
+ <g class="seed">
+   <path d="M31 84 C27 68 37 52 53 44 Q65 38 78 34 L75 43 Q88 34 96 26 C93 45 87 62 75 75 C65 87 44 94 31 84Z" fill="#5A2A44"/>
+   <path d="M34 90 C65 94 83 72 94 47 C94 66 88 87 73 96 C60 104 43 102 34 90Z" fill="#ED90B6"/>
+ </g>
+
+</svg>

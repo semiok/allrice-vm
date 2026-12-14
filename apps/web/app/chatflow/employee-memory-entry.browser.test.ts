@@ -133,9 +133,9 @@ suite('U1 employee details personal-memory entry', () => {
     }
   }, 30_000);
 
-  async function fixture(width: number, mode = '') {
+  async function fixture(width: number, mode = '', height = 844) {
     const page = await browser.newPage({
-      viewport: { width, height: 844 },
+      viewport: { width, height },
       hasTouch: width < 600,
       isMobile: width < 600,
     });
@@ -254,6 +254,23 @@ suite('U1 employee details personal-memory entry', () => {
       const target = url.searchParams.get('instanceId')!;
       reads.push(target);
       if (deny) return route.fulfill(json({}, deny));
+      if (mode.startsWith('paged')) {
+        const list = memoryPage(target, 30, 0);
+        const cursor = url.searchParams.get('activeCursor');
+        const nextCursor = `${now.replace('Z', '000Z')}/${list.active[17]!.id}`;
+        if (cursor) {
+          expect(cursor).toBe(nextCursor);
+          expect(url.searchParams.get('pageVersion')).toBe(list.pageVersion);
+        }
+        list.active = url.searchParams.has('search')
+          ? []
+          : cursor
+            ? list.active.slice(18)
+            : list.active.slice(0, 18);
+        list.nextActiveCursor =
+          cursor || url.searchParams.has('search') ? null : nextCursor;
+        return route.fulfill(json(list));
+      }
       const list = memoryPage(target, 1, 0);
       list.active[0]!.summary = target === id(7) ? '周报偏好' : '另一员工';
       if (clearApplied && target === id(7))
@@ -308,6 +325,101 @@ suite('U1 employee details personal-memory entry', () => {
       },
     };
   }
+
+  it.each([
+    { width: 1440, height: 900, theme: 'light' },
+    { width: 390, height: 844, theme: 'dark' },
+    { width: 320, height: 440, theme: 'light' },
+  ])(
+    'pins the title, search, add and clear controls while a paged list scrolls at $width × $height',
+    async ({ width, height, theme }) => {
+      const { page, button } = await fixture(
+        width,
+        `paged&theme=${theme}`,
+        height,
+      );
+      try {
+        await button('员工记忆').click();
+        const dialog = page.getByRole('dialog', { name: '员工记忆' });
+        const list = dialog.getByRole('region', {
+          name: '记忆条目',
+          exact: true,
+        });
+        const rows = list.getByRole('article');
+        const search = dialog.getByRole('textbox', { name: '搜索记忆' });
+        const clear = button('清空员工记忆');
+        await expect.poll(() => rows.count()).toBe(18);
+        const controls = [
+          dialog,
+          dialog.getByRole('heading', { name: '员工记忆', exact: true }),
+          dialog.getByText(/会记住你的工作偏好/),
+          search,
+          button('添加'),
+          clear,
+        ];
+        const positions = () =>
+          Promise.all(controls.map((control) => control.boundingBox()));
+        const initial = await positions();
+        const [popup] = initial;
+        expect(popup!.height).toBeCloseTo(Math.min(680, height * 0.85), 0);
+        for (const bounds of initial) {
+          expect(bounds).not.toBeNull();
+          expect(bounds!.y).toBeGreaterThanOrEqual(popup!.y);
+          expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(
+            Math.min(height, popup!.y + popup!.height),
+          );
+          expect(bounds!.x).toBeGreaterThanOrEqual(0);
+          expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+        }
+        const offset = () => list.evaluate((element) => element.scrollTop);
+        expect(await offset()).toBe(0);
+        expect(
+          await list.evaluate(
+            (element) => element.scrollHeight - element.clientHeight,
+          ),
+        ).toBeGreaterThan(0);
+        await list.hover();
+        await page.mouse.wheel(0, 2000);
+        await expect.poll(offset).toBeGreaterThan(0);
+        expect(await positions()).toEqual(initial);
+        await button('加载更多').click();
+        await expect.poll(() => rows.count()).toBe(30);
+        expect(await positions()).toEqual(initial);
+        await list.hover();
+        await page.mouse.wheel(0, 2000);
+        await expect
+          .poll(() =>
+            list.evaluate((element) =>
+              Math.abs(
+                element.scrollHeight - element.clientHeight - element.scrollTop,
+              ),
+            ),
+          )
+          .toBeLessThanOrEqual(1);
+        expect(await positions()).toEqual(initial);
+        await page.screenshot({
+          path: resolve(
+            evidence,
+            `paged-${width}x${height}-${theme}-bottom.png`,
+          ),
+        });
+        await page.mouse.wheel(0, -3000);
+        await expect.poll(offset).toBe(0);
+        expect(await positions()).toEqual(initial);
+        await page.screenshot({
+          path: resolve(evidence, `paged-${width}x${height}-${theme}-top.png`),
+        });
+        await search.fill('未命中');
+        await list.getByText('没有找到相关记忆').waitFor();
+        expect(await positions()).toEqual(initial);
+        await clear.click();
+        await dialog.getByRole('button', { name: '确认清空' }).waitFor();
+      } finally {
+        await page.close();
+      }
+    },
+    30_000,
+  );
 
   it('checks the original native reference from the unknown tool result card', async () => {
     const { page, button, deleteChecks, deletions } = await fixture(

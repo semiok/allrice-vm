@@ -7,12 +7,19 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
 import { buildLoginFallbackScript } from './login-fallback-script';
 import { LoginForm } from './login-form';
+import { LoginWorkspace } from './login-workspace';
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
 const password = 'synthetic-test-password';
+const assetLoaders = {
+  '.svg': 'dataurl',
+  '.woff2': 'dataurl',
+  '.woff': 'dataurl',
+  '.ttf': 'dataurl',
+};
 
 suite('auth submission before and after hydration', () => {
   let server: Server, browser: Browser, origin: string;
@@ -44,7 +51,7 @@ suite('auth submission before and after hydration', () => {
       bundle: true,
       write: false,
       outdir: '/auth-css',
-      loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
+      loader: assetLoaders,
     });
     const cssFile = cssBuilt.outputFiles.find((file: { path: string }) =>
       file.path.endsWith('.css'),
@@ -83,9 +90,20 @@ suite('auth submission before and after hydration', () => {
       const extraScript = parsed.searchParams.get('extraScript');
       const form = createElement(LoginForm);
       const fallbackScript = buildLoginFallbackScript();
+      const workspace = createElement(LoginWorkspace, {
+        title: '登录工作台',
+        subtitle: '欢迎回来，使用你的账号继续。',
+        children: [
+          createElement('div', { id: 'root', key: 'form' }, form),
+          createElement('script', {
+            key: 'fallback',
+            dangerouslySetInnerHTML: { __html: fallbackScript },
+          }),
+        ],
+      });
       response.writeHead(200, { 'content-type': 'text/html' });
       response.end(
-        `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/app.css"></head><body${themeAttr}><main class="auth-shell auth-workspace"><section class="auth-form-panel"><div class="auth-panel"><div id="root">${renderToString(form)}</div><script>${fallbackScript}</script></div></section></main>${extraScript ? `<script src="${extraScript}" defer></script>` : ''}<script src="${scriptSrc}" defer></script></body></html>`,
+        `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/app.css"></head><body${themeAttr}>${renderToString(workspace)}${extraScript ? `<script src="${extraScript}" defer></script>` : ''}<script src="${scriptSrc}" defer></script></body></html>`,
       );
     });
     await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -677,7 +695,50 @@ suite('auth submission before and after hydration', () => {
 type Page = Awaited<ReturnType<Browser['newPage']>>;
 type Route = Parameters<Parameters<Page['route']>[1]>[0];
 
-suite('login failures in plain words', () => {
+const desktopViewports = [
+  { width: 1440, height: 900 },
+  { width: 1280, height: 800 },
+];
+const mobileViewport = { width: 390, height: 844 };
+
+async function expectLoginFits(page: Page) {
+  const { width, height } = page.viewportSize()!;
+  expect(
+    await page.evaluate(() => {
+      const root = document.documentElement;
+      const body = document.body;
+      return [
+        Math.max(root.scrollWidth, body.scrollWidth) - root.clientWidth,
+        Math.max(root.scrollHeight, body.scrollHeight) - root.clientHeight,
+        window.scrollX,
+        window.scrollY,
+      ];
+    }),
+  ).toEqual([0, 0, 0, 0]);
+  const panel = page.getByRole('region', { name: '登录工作台' });
+  const controls = [
+    page.getByText('Do it right. Make it nice.', { exact: true }),
+    panel.getByRole('heading'),
+    panel.getByText('欢迎回来，使用你的账号继续。', { exact: true }),
+    panel.getByRole('textbox', { name: '账号', exact: true }),
+    panel.locator('[name="password"]'),
+    panel.getByRole('button', { name: /^(显示|隐藏)密码$/ }),
+    panel.getByRole('button', { name: '登录', exact: true }),
+    panel.getByText('还没有账号？请联系你的团队。', { exact: true }),
+  ];
+  const alert = panel.getByRole('alert');
+  if (await alert.isVisible()) controls.push(alert);
+  for (const control of controls) {
+    const bounds = await control.boundingBox();
+    expect(bounds).not.toBeNull();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.y).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(width);
+    expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(height);
+  }
+}
+
+suite('login V1 layout, teams and failures in plain words', () => {
   let server: Server, browser: Browser, origin: string;
   beforeAll(async () => {
     const require = createRequire(import.meta.url);
@@ -690,7 +751,7 @@ suite('login failures in plain words', () => {
       write: false,
       outdir: '/fixture',
       jsx: 'automatic',
-      loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
+      loader: { ...assetLoaders, '.svg': 'file' },
       define: { 'process.env.NODE_ENV': '"development"' },
     });
     const assets = new Map<string, Uint8Array>(
@@ -705,14 +766,18 @@ suite('login failures in plain words', () => {
       if (asset) {
         response.setHeader(
           'content-type',
-          path.endsWith('.css') ? 'text/css' : 'text/javascript',
+          path.endsWith('.css')
+            ? 'text/css'
+            : path.endsWith('.svg')
+              ? 'image/svg+xml'
+              : 'text/javascript',
         );
         response.end(asset);
         return;
       }
       response.setHeader('content-type', 'text/html');
       response.end(
-        '<meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/login-page.css"><div id="root"></div><script type="module" src="/login-page.js"></script>',
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/login-page.css"><div id="root"></div><script type="module" src="/login-page.js"></script></html>',
       );
     });
     await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -792,11 +857,12 @@ suite('login failures in plain words', () => {
     return (x! + 0.05) / (y! + 0.05);
   };
 
-  for (const width of [1440, 390])
+  for (const viewport of [...desktopViewports, mobileViewport])
     for (const theme of ['light', 'dark'] as const)
-      it(`explains each failure and re-enables login at ${width}px in the ${theme} theme`, async () => {
+      it(`fits the real form and all failure messages at ${viewport.width} × ${viewport.height} in ${theme}`, async () => {
         const page = await browser.newPage({
-          viewport: { width, height: 900 },
+          viewport,
+          reducedMotion: 'reduce',
         });
         try {
           let reply = failures[0]![1];
@@ -810,6 +876,11 @@ suite('login failures in plain words', () => {
           const submit = form.locator('[type="submit"]');
           await expect.poll(() => submit.isEnabled()).toBe(true);
           const account = form.locator('[name="username"]');
+          if (viewport.width === mobileViewport.width)
+            expect(
+              await page.getByRole('tablist', { name: '选择团队' }).count(),
+            ).toBe(0);
+          await expectLoginFits(page);
           const focusLook = () =>
             account.evaluate((node) => {
               const style = getComputedStyle(node);
@@ -845,8 +916,27 @@ suite('login failures in plain words', () => {
           await account.press('Tab');
           await page.keyboard.press('Shift+Tab');
           expect(await focusLook()).toEqual({ ...pointer, keyboard: true });
+          await submit.click();
+          expect(
+            await account.evaluate(
+              (node: HTMLInputElement) => node.validity.valueMissing,
+            ),
+          ).toBe(true);
+          expect(answered).toBe(0);
           await account.fill('synthetic-user');
-          await form.locator('[name="password"]').fill(password);
+          const passwordField = form.locator('[name="password"]');
+          await submit.click();
+          expect(
+            await passwordField.evaluate(
+              (node: HTMLInputElement) => node.validity.valueMissing,
+            ),
+          ).toBe(true);
+          expect(answered).toBe(0);
+          await passwordField.fill(password);
+          await form.getByRole('button', { name: '显示密码' }).click();
+          expect(await passwordField.getAttribute('type')).toBe('text');
+          await form.getByRole('button', { name: '隐藏密码' }).click();
+          expect(await passwordField.getAttribute('type')).toBe('password');
           for (const [index, [name, handler, text]] of failures.entries()) {
             reply = handler;
             await submit.click();
@@ -895,16 +985,156 @@ suite('login failures in plain words', () => {
               4.5,
             );
             expect(look.inside).toBe(true);
-            expect(
-              await page.evaluate(
-                () =>
-                  document.documentElement.scrollWidth >
-                  document.documentElement.clientWidth,
-              ),
-            ).toBe(false);
+            await expectLoginFits(page);
           }
         } finally {
           await page.close();
         }
       });
+
+  it.each(desktopViewports)(
+    'shows the 2.4 second relay and opens each team sample at $width × $height',
+    async (viewport) => {
+      const page = await browser.newPage({ viewport });
+      try {
+        await page.clock.install();
+        await page.goto(origin);
+        const tabs = page.getByRole('tablist', { name: '选择团队' });
+        const relay = page.getByRole('tabpanel');
+        const activeTab = () =>
+          tabs.getByRole('tab', { selected: true }).innerText();
+        await relay.waitFor();
+        await expect.poll(() => relay.getAttribute('data-paused')).toBeNull();
+        await relay.getByText('正在调研全网热点', { exact: true }).waitFor();
+        const duration = (step: number) =>
+          relay.locator(`[data-carrier="${step}"]`).evaluate((node) => {
+            const css = getComputedStyle(node);
+            return [css.animationDuration, css.animationTimingFunction];
+          });
+        expect(await duration(0)).toEqual(['2.4s', 'ease-in-out']);
+        await page.clock.runFor(2400);
+        await relay.getByText('正在制作品牌提案', { exact: true }).waitFor();
+        expect(await duration(1)).toEqual(['2.4s', 'ease-in-out']);
+        await page.clock.runFor(2400);
+        await relay.getByText('已交付', { exact: true }).waitFor();
+        await page.getByRole('textbox', { name: '账号', exact: true }).focus();
+        await expect.poll(() => relay.getAttribute('data-paused')).toBe('');
+        await page.clock.runFor(5000);
+        expect(
+          await relay.getByText('已交付', { exact: true }).isVisible(),
+        ).toBe(true);
+
+        const artwork = relay.locator('.auth-team-avatar, .auth-team-cover');
+        const teams = [
+          ['市场团队', '春季品牌提案', '让通勤，轻一点'],
+          ['科研团队', '固态电解质研究报告', '固态电解质离子传输特性'],
+          ['产品团队', '共享空间需求文档', '团队共享空间'],
+          ['研发团队', '研发验收报告', '共享空间 · 版本验收'],
+        ] as const;
+        expect(await tabs.getByRole('tab').allTextContents()).toEqual(
+          teams.map(([label]) => label),
+        );
+        for (const [index, [label, title, sample]] of teams.entries()) {
+          if (index === 1)
+            await tabs
+              .getByRole('tab', { name: '市场团队' })
+              .press('ArrowRight');
+          else
+            await tabs.getByRole('tab', { name: label, exact: true }).click();
+          await expect.poll(activeTab).toBe(label);
+          const result = relay.getByRole('button', {
+            name: '预览' + title,
+            exact: true,
+          });
+          await result.waitFor();
+          expect(await artwork.count()).toBe(3);
+          expect(
+            await artwork.evaluateAll((nodes) =>
+              Promise.all(
+                nodes.map(async (node) => {
+                  const urls = [
+                    ...getComputedStyle(node).backgroundImage.matchAll(
+                      /url\("([^"]+)"\)/g,
+                    ),
+                  ];
+                  return (
+                    urls.length > 0 &&
+                    (
+                      await Promise.all(
+                        urls.map(async ([, url]) => {
+                          const image = new Image();
+                          image.src = url!;
+                          return image.decode().then(
+                            () => true,
+                            () => false,
+                          );
+                        }),
+                      )
+                    ).every(Boolean)
+                  );
+                }),
+              ),
+            ),
+          ).toEqual([true, true, true]);
+          const relayBounds = await relay.boundingBox();
+          await result.click();
+          const preview = page.getByRole('dialog', {
+            name: title,
+            exact: true,
+          });
+          await preview.getByText(sample, { exact: true }).waitFor();
+          expect(await page.locator('#auth-team-relay').boundingBox()).toEqual(
+            relayBounds,
+          );
+          await page.keyboard.press('Escape');
+          await preview.waitFor({ state: 'hidden' });
+          await expect
+            .poll(() =>
+              result.evaluate((node) => document.activeElement === node),
+            )
+            .toBe(true);
+          await expectLoginFits(page);
+        }
+        await tabs.getByRole('tab', { name: '研发团队' }).press('Home');
+        await expect.poll(activeTab).toBe('市场团队');
+      } finally {
+        await page.close();
+      }
+    },
+    30_000,
+  );
+
+  it('keeps all team samples usable with reduced motion', async () => {
+    const page = await browser.newPage({
+      viewport: desktopViewports[0],
+      reducedMotion: 'reduce',
+    });
+    try {
+      await page.goto(origin);
+      const relay = page.getByRole('tabpanel');
+      await relay.getByText('已交付', { exact: true }).waitFor();
+      await page.getByRole('tab', { name: '科研团队' }).click();
+      expect(await relay.getByText('已交付', { exact: true }).isVisible()).toBe(
+        true,
+      );
+      expect(
+        await relay
+          .locator('[data-carrier]')
+          .evaluateAll((paths) =>
+            paths.map((path) => getComputedStyle(path).animationName),
+          ),
+      ).toEqual(['none', 'none']);
+      await relay
+        .getByRole('button', { name: '预览固态电解质研究报告' })
+        .click();
+      await page
+        .getByRole('dialog')
+        .getByRole('img', { name: '阻抗拟合与温度变化示意图' })
+        .waitFor();
+      await page.getByRole('button', { name: '关闭成品预览' }).click();
+      await page.getByRole('dialog').waitFor({ state: 'hidden' });
+    } finally {
+      await page.close();
+    }
+  });
 });

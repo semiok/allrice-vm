@@ -412,6 +412,7 @@ function EmployeeMemoryManager(
   }
   const count = page ? page.counts.active + page.counts.pending : 0;
   const locked = saving || !!clear || !!deleting;
+  const showingList = !draft && !expanded;
   const cancel = (
     <Button size="field" variant="outline" disabled={saving} onClick={onBack}>
       取消
@@ -419,6 +420,7 @@ function EmployeeMemoryManager(
   );
   return (
     <EmployeeDetailsSubview
+      layout={showingList ? 'fixed-list' : undefined}
       title={
         draft
           ? draft.row
@@ -443,7 +445,10 @@ function EmployeeMemoryManager(
       opener={props.opener}
       onBack={draft?.row && !discard ? returnToDetail : onBack}
     >
-      <section className={css.page} aria-label={props.name + '的员工记忆'}>
+      <section
+        className={showingList ? `${css.page} ${css.fixedList}` : css.page}
+        aria-label={props.name + '的员工记忆'}
+      >
         {notice && (
           <StatusNotice tone="danger">
             {notice}{' '}
@@ -638,64 +643,71 @@ function EmployeeMemoryManager(
                 添加
               </Button>
             </div>
-            {page && (
-              <div>
-                {[...page.active, ...page.pending].map((row) => (
-                  <article key={row.id} className={css.item}>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      className={css.summary}
-                      aria-label={
-                        row.summary + '，' + statusLabels[memoryStatus(row)]
-                      }
-                      disabled={locked}
-                      onClick={() => void inspect(row)}
-                    >
-                      <i
-                        className={css.itemDot}
-                        aria-hidden="true"
-                        data-state={memoryStatus(row)}
-                      />
-                      <span>
-                        {row.summary}
-                        <small>
-                          {row.sourceLabel}
-                          {row.state === 'active' && row.resident === false
-                            ? ' · 已归档'
-                            : ''}{' '}
-                          · {memoryDate(row.updatedAt)}
-                        </small>
-                      </span>
-                      <IconChevronRightOutlineRegular size={16} />
-                    </Button>
-                  </article>
-                ))}
-              </div>
-            )}
-            {loading ? (
-              <StatusNotice>正在读取记忆…</StatusNotice>
-            ) : (
-              page &&
-              page.active.length + page.pending.length === 0 && (
-                <p className={css.empty}>
-                  {search ? '没有找到相关记忆' : '还没有员工记忆'}
-                </p>
-              )
-            )}
-            {page && (page.nextActiveCursor || page.nextPendingCursor) && (
-              <Button
-                size="field"
-                variant="outline"
-                disabled={locked || loading}
-                onClick={() => {
-                  setError('');
-                  setMore(page);
-                }}
-              >
-                加载更多
-              </Button>
-            )}
+            <div
+              className={css.list}
+              role="region"
+              aria-label="记忆条目"
+              tabIndex={0}
+            >
+              {page && (
+                <div>
+                  {[...page.active, ...page.pending].map((row) => (
+                    <article key={row.id} className={css.item}>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        className={css.summary}
+                        aria-label={
+                          row.summary + '，' + statusLabels[memoryStatus(row)]
+                        }
+                        disabled={locked}
+                        onClick={() => void inspect(row)}
+                      >
+                        <i
+                          className={css.itemDot}
+                          aria-hidden="true"
+                          data-state={memoryStatus(row)}
+                        />
+                        <span>
+                          {row.summary}
+                          <small>
+                            {row.sourceLabel}
+                            {row.state === 'active' && row.resident === false
+                              ? ' · 已归档'
+                              : ''}{' '}
+                            · {memoryDate(row.updatedAt)}
+                          </small>
+                        </span>
+                        <IconChevronRightOutlineRegular size={16} />
+                      </Button>
+                    </article>
+                  ))}
+                </div>
+              )}
+              {loading ? (
+                <StatusNotice>正在读取记忆…</StatusNotice>
+              ) : (
+                page &&
+                page.active.length + page.pending.length === 0 && (
+                  <p className={css.empty}>
+                    {search ? '没有找到相关记忆' : '还没有员工记忆'}
+                  </p>
+                )
+              )}
+              {page && (page.nextActiveCursor || page.nextPendingCursor) && (
+                <Button
+                  size="field"
+                  variant="outline"
+                  disabled={locked || loading}
+                  onClick={() => {
+                    setError('');
+                    setMore(page);
+                  }}
+                >
+                  加载更多
+                </Button>
+              )}
+            </div>
             {clear ? (
               <div role="alert" className={css.footer}>
                 <strong>

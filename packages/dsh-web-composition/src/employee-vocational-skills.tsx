@@ -79,6 +79,7 @@ import {
   groupVocationalEntries,
   VocationalCatalogGroups,
   VocationalCategorySidebar,
+  vocationalDirectoryFacets,
 } from './employee-vocational-category-sidebar';
 import {
   type EmployeeBindingChange,
@@ -1487,29 +1488,16 @@ function VocationalView({
     render: (item: T) => ReactNode,
     mine?: readonly T[],
   ) {
-    const all = key === 'skills' ? '全部' : '全部插件';
-    const quick = [
-      { id: 'all', label: all, entries },
-      {
-        id: 'installed',
-        label: '已安装',
-        entries: entries.filter(isInstalled),
-      },
-      ...(mine ? [{ id: 'mine', label: '我的添加', entries: mine }] : []),
-    ];
+    const facets = vocationalDirectoryFacets(
+      entries,
+      key === 'skills' ? '全部' : '全部插件',
+      isInstalled,
+      category,
+      mine,
+    );
     const pendingInstallStatus =
       key === 'plugins' &&
       plugins.some(({ installed }) => installed === undefined);
-    const groups = groupVocationalEntries(entries, category);
-    const facets = [
-      ...quick,
-      ...groups.map(({ title, entries }, index) => ({
-        id: `category:${title}`,
-        label: title,
-        entries,
-        startsGroup: index === 0,
-      })),
-    ];
     return (
       <VocationalCategorySidebar
         label={label}

@@ -27,11 +27,20 @@ export const DialogContent = forwardRef<
   HTMLDivElement,
   ComponentPropsWithoutRef<typeof BaseDialog.Popup> & {
     size?: 'compact' | 'default' | 'confirm' | 'wide';
+    layout?: 'fixed-list';
     container?: PortalContainer;
     backdrop?: 'soft';
   }
 >(function DialogContent(
-  { size = 'default', container, backdrop, className, children, ...props },
+  {
+    size = 'default',
+    layout,
+    container,
+    backdrop,
+    className,
+    children,
+    ...props
+  },
   ref,
 ) {
   const inherited = useContext(PortalContext);
@@ -48,6 +57,7 @@ export const DialogContent = forwardRef<
         ref={ref}
         data-slot="workbench-dialog-content"
         data-size={size}
+        data-layout={layout}
         className={classes(styles.dialog, className)}
       >
         <PortalContext.Provider value={target}>

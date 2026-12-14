@@ -1,0 +1,9 @@
+<svg viewBox="0 0 108 72" xmlns="http://www.w3.org/2000/svg" font-family="system-ui, sans-serif" role="img" aria-label="产品需求文档预览">
+  <rect width="108" height="72" fill="#f9f8fd"/>
+  <text x="10" y="15" font-size="6" font-weight="600" fill="#39345b">共享空间 · 产品需求</text>
+  <rect x="10" y="22" width="88" height="40" rx="4" fill="#fff" stroke="#d1d0de"/>
+  <path d="M11 30H97M32 22V62" stroke="#d1d0de" fill="none"/>
+  <path d="M16 37H26M16 42H28M16 47H24" stroke="#b7b0d7" stroke-width="1.6" fill="none"/>
+  <rect x="39" y="36" width="20" height="18" rx="2" fill="#e0dafa"/><rect x="63" y="36" width="26" height="5" rx="2" fill="#d6dbe4"/>
+  <path d="M63 46H87M63 51H80" stroke="#d1d5dc" stroke-width="1.5" fill="none"/>
+ </svg>

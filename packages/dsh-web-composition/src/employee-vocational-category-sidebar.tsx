@@ -128,6 +128,25 @@ export function groupVocationalEntries<T>(
   return Array.from(groups, ([title, entries]) => ({ title, entries }));
 }
 
+export function vocationalDirectoryFacets<T>(
+  entries: readonly T[],
+  allLabel: string,
+  isInstalled: (item: T) => boolean,
+  category: (item: T) => string,
+  mine?: readonly T[],
+) {
+  return [
+    { id: 'installed', label: '已安装', entries: entries.filter(isInstalled) },
+    ...(mine ? [{ id: 'mine', label: '我的添加', entries: mine }] : []),
+    { id: 'all', label: allLabel, entries, startsGroup: true },
+    ...groupVocationalEntries(entries, category).map(({ title, entries }) => ({
+      id: `category:${title}`,
+      label: title,
+      entries,
+    })),
+  ];
+}
+
 export function VocationalCatalogGroups<T>({
   groups,
   render,
