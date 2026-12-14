@@ -35,6 +35,7 @@ import {
   pinDEntryEmployeeSession,
 } from './d-entry-employee-session.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
+import { archiveUnavailableDEntryAccountSession } from './d-entry-native-root.ts';
 import { createEmployeeInstance } from './employees/employee-instances.ts';
 import { authenticateSession, createSession } from './identity.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
@@ -1316,4 +1317,94 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       }
     }
   }, 45_000);
+
+  it('archives only the exact saved session after confirming its assigned native root is gone', async () => {
+    const { db, context, host, jobId, employeeSession } = await setup();
+    const { binding } = await employeeSession('Unavailable native root');
+    const cutover = createDEntryCutoverGateStore(db);
+    if (!(await cutover.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        fence: randomUUID(),
+        generation: '41',
+        plan: '1'.repeat(64),
+      };
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, '2'.repeat(64), async () => '2'.repeat(64));
+    }
+    const { threadId, workspaceId, employeeInstanceId } = binding;
+    const selection = { threadId, workspaceId, employeeInstanceId };
+    const signal = new AbortController().signal;
+    const archived = async () => {
+      const [row] = await db<{ archived_at: Date | null }[]>`
+        select archived_at from allrice_chat_sessions where id=${threadId}`;
+      return row!.archived_at;
+    };
+    const availableRoot = vi.fn(async () => false);
+    await expect(
+      archiveUnavailableDEntryAccountSession(
+        context,
+        selection,
+        host,
+        'stale-job',
+        signal,
+        availableRoot,
+      ),
+    ).rejects.toThrow();
+    expect(availableRoot).not.toHaveBeenCalled();
+    await expect(
+      archiveUnavailableDEntryAccountSession(
+        context,
+        selection,
+        host,
+        jobId,
+        signal,
+        availableRoot,
+      ),
+    ).rejects.toMatchObject(denied);
+    expect(availableRoot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        rootNativeSessionId: binding.nativeSessionId,
+        nativeWorkspaceId: binding.nativeWorkspaceId,
+      }),
+    );
+    expect(await archived()).toBeNull();
+
+    await expect(
+      archiveUnavailableDEntryAccountSession(
+        context,
+        selection,
+        host,
+        jobId,
+        signal,
+        async () => {
+          await db`update allrice_chat_sessions set title='Changed during probe' where id=${threadId}`;
+          return true;
+        },
+      ),
+    ).rejects.toMatchObject(denied);
+    expect(await archived()).toBeNull();
+
+    const missingRoot = vi.fn(async () => true);
+    await archiveUnavailableDEntryAccountSession(
+      context,
+      selection,
+      host,
+      jobId,
+      signal,
+      missingRoot,
+    );
+    const firstArchive = await archived();
+    expect(firstArchive).toBeInstanceOf(Date);
+    await archiveUnavailableDEntryAccountSession(
+      context,
+      selection,
+      host,
+      jobId,
+      signal,
+      missingRoot,
+    );
+    expect(await archived()).toEqual(firstArchive);
+    expect(missingRoot).toHaveBeenCalledTimes(1);
+  });
 });

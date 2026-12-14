@@ -278,7 +278,19 @@
   flex-direction: column;
   block-size: 100%;
   min-block-size: 0;
-  overflow: auto;
+  min-inline-size: 0;
+  overflow: hidden;
+}
+
+.stopToolbar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--ar-space-2);
+  padding: var(--ar-space-1) var(--ar-space-3);
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
 }
 
 .conversationStatus {

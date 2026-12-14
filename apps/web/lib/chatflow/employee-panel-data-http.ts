@@ -6,6 +6,8 @@ import {
   DeliverableFavoriteResultProjectionSchema,
   DeliverableUploadResultProjectionSchema,
   NativeDeliveryResolutionSchema,
+  NativeDeliveryBatchCoordinatesSchema,
+  NativeDeliveryBatchResolutionSchema,
   MaterialsActionResultProjectionSchema,
   PanelWriteReceiptQuerySchema,
   PanelWriteReceiptSchema,
@@ -507,6 +509,7 @@ export function createEmployeePanelsHttpClient(
         occurrence:
           input.occurrence && z.hash('sha256').parse(input.occurrence),
         previewMetadata: '1',
+        fileSize: '1',
       };
       try {
         return NativeDeliveryResolutionSchema.parse(
@@ -525,6 +528,23 @@ export function createEmployeePanelsHttpClient(
         await call('/deliverables/native', signal, input, {
           query,
           method: 'POST',
+        }),
+      );
+    },
+    async resolveNativeDeliveryBatch(
+      input: {
+        workspaceId: string;
+        coordinates: z.infer<typeof NativeDeliveryBatchCoordinatesSchema>;
+      },
+      signal: AbortSignal,
+    ) {
+      return NativeDeliveryBatchResolutionSchema.parse(
+        await call('/deliverables/native', signal, input, {
+          query: {
+            batch: JSON.stringify(
+              NativeDeliveryBatchCoordinatesSchema.parse(input.coordinates),
+            ),
+          },
         }),
       );
     },

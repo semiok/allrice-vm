@@ -1,4 +1,5 @@
 .reader {
+  --document-side-inset: var(--ar-space-5);
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -32,12 +33,8 @@
 .identity > svg {
   flex: none;
 }
-.deliveryToolbar,
-.backBar {
-  --document-side-inset: var(--ar-space-5);
-}
 .deliveryToolbar {
-  padding: 8px var(--document-side-inset);
+  padding: var(--ar-space-2) var(--document-side-inset, var(--ar-space-5));
   border-bottom: 0;
 }
 .deliveryToolbar .identity {
@@ -56,6 +53,7 @@
   font: var(--ar-font-heading);
 }
 .deliveryToolbar .controls {
+  min-height: 28px;
   margin-left: 0;
   justify-content: flex-start;
 }
@@ -85,7 +83,8 @@
   gap: var(--ar-space-2);
   padding-block: 2px 1px;
   padding-inline: calc(
-    var(--document-back-inset, var(--document-side-inset)) - var(--ar-space-2)
+    var(--document-back-inset, var(--document-side-inset, var(--ar-space-5))) -
+      var(--ar-space-2)
   );
   border-bottom: 1px solid var(--dsw-alias-border-l2);
   background: var(--dsw-alias-bg-base);
@@ -181,6 +180,9 @@
   overflow-wrap: anywhere;
   font: var(--ar-font-body);
 }
+.reader[data-delivery-layout] .text[data-document-text='source'] {
+  padding-block-start: var(--ar-space-2);
+}
 .content.officeContent {
   display: flex;
   flex-direction: column;
@@ -214,12 +216,13 @@
   font: var(--ar-font-caption);
 }
 @media (max-width: 600px) {
-  .deliveryToolbar,
-  .backBar {
-    --document-side-inset: var(--ar-space-2);
+  .reader {
+    --document-side-inset: var(--ar-space-3);
   }
   .toolbar {
     gap: 4px;
+  }
+  .toolbar:not(.deliveryToolbar) {
     padding: 7px 8px;
   }
   .content {
@@ -253,13 +256,7 @@
   overflow-anchor: none;
 }
 .pdfWithFooter [data-pdf-preview] {
-  padding: 6px;
-  padding-top: 12px;
-}
-@media (max-width: 600px) {
-  .pdfWithFooter [data-pdf-preview] {
-    padding-top: 8px;
-  }
+  padding: var(--ar-space-2) var(--document-side-inset, var(--ar-space-5));
 }
 .pdfRenderer {
   height: 100%;
@@ -276,6 +273,22 @@
 }
 .pdfPages {
   min-height: 100%;
+}
+.pdfWithFooter:has(
+    [data-document-zoom-mode='fit-width']
+      [data-pdf-preview]
+      > [data-pdf-page]:only-child
+      [data-document-zoom-surface]:not([hidden])
+  )
+  :is(
+    .pdfRenderer,
+    [data-document-zoom-frame],
+    [data-document-zoom-scrollport],
+    [data-pdf-preview],
+    .pdfPages
+  ) {
+  height: auto;
+  min-height: 0;
 }
 .pdfHeading {
   display: flow-root;

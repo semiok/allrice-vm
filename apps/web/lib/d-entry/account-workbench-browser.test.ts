@@ -11,6 +11,7 @@ import { createEmployeeBrandMediaClient } from '../../../../packages/dsh-web-com
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { createAccountWorkbenchBrowser } from './account-workbench-browser';
+import { AccountThreadDataUnavailable } from './account-workbench';
 import {
   AUTH_AUTHORITY_CHANNEL,
   AUTH_AUTHORITY_STORAGE_KEY,
@@ -368,6 +369,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
 
   return {
     workbench,
+    bootstrap,
     cancel: profileTransport.cancel,
     first,
     next,
@@ -1084,8 +1086,8 @@ describe('account workbench browser focus', () => {
       expect(reads.aborted).toBe(false);
       const replacement = mux();
       publishMux(replacement, crypto.randomUUID());
-      expect(reads.aborted).toBe(true);
-      expect(workbench.queryReadAuthority?.().aborted).toBe(false);
+      expect(reads.aborted).toBe(false);
+      expect(workbench.queryReadAuthority?.()).toBe(reads);
       const models = modelCatalog();
       await vi.waitFor(() => expect(pending).toHaveLength(2));
       const denied = vi.fn();
@@ -1349,7 +1351,7 @@ it.each([
   },
 );
 
-it('keeps an independent HTTP read alive and updates the read generation only for a new admitted mux', async () => {
+it('keeps the existing business read generation and pending HTTP reads on an admitted replacement mux', async () => {
   const f = fixture();
   const original = fetch;
   let reply!: (response: Response) => void;
@@ -1363,8 +1365,6 @@ it('keeps an independent HTTP read alive and updates the read generation only fo
     return oldRead;
   });
   const before = f.workbench.queryReadAuthority!();
-  const updated = vi.fn();
-  const off = f.workbench.subscribeQueryReadAuthority!(updated);
   const read = f.transport.fetch('api/session/page', {
     method: 'POST',
     body: JSON.stringify({
@@ -1381,15 +1381,13 @@ it('keeps an independent HTTP read alive and updates the read generation only fo
   );
   const mux = f.mux();
   f.publishMux(retired);
-  expect(updated).not.toHaveBeenCalled();
   expect(f.workbench.queryReadAuthority!()).toBe(before);
   expect(active?.aborted).toBe(false);
   const ticket = crypto.randomUUID();
   f.publishMux(mux, ticket);
   f.publishMux(mux, ticket);
-  expect(updated).toHaveBeenCalledOnce();
-  expect(before.aborted).toBe(true);
-  expect(f.workbench.queryReadAuthority!().aborted).toBe(false);
+  expect(before.aborted).toBe(false);
+  expect(f.workbench.queryReadAuthority!()).toBe(before);
   expect(active?.aborted).toBe(false);
   reply(
     Response.json({
@@ -1401,13 +1399,11 @@ it('keeps an independent HTTP read alive and updates the read generation only fo
   await expect((await read).json()).resolves.toMatchObject({
     result: { value: { current: true } },
   });
-  off();
 });
 
 it.each([
   [4401, 'sign-in'],
   [4403, 'denied'],
-  [1012, 'renew'],
 ] as const)(
   'permanently fences the old document on close %s',
   (code, reason) => {
@@ -1420,6 +1416,105 @@ it.each([
     expect(f.mux).toThrow();
   },
 );
+
+it('renews an authenticated carrier with its own directory revision and preserves the exact root', async () => {
+  const f = fixture();
+  const original = fetch;
+  const next = {
+    ...f.bootstrap,
+    accountId: crypto.randomUUID(),
+    directory: { ...f.bootstrap.directory, revision: 0 },
+  };
+  const before = f.workbench.queryReadAuthority!();
+  const originalRoot = f.workbench.getDirectory()!.roots[0];
+  const renew = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(
+    async () => Response.json(next),
+  );
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+    path.endsWith('/renew') ? renew(path, init) : original(path, init),
+  );
+
+  const oldSocket = f.socket();
+  oldSocket.close(1012);
+  expect(f.mux).toThrow('Account carrier is renewing');
+  await vi.waitFor(() => expect(f.workbench.accountId).toBe(next.accountId));
+  expect(renew).toHaveBeenCalledOnce();
+  const [, init] = renew.mock.calls[0]!;
+  expect(new Headers(init.headers).get('x-allrice-expected-session-id')).toBe(
+    f.workbench.loginSessionId,
+  );
+  expect(JSON.parse(String(init.body)).selection).toEqual(f.bootstrap.initial);
+  const newSocket = f.mux();
+  f.publishMux(newSocket, crypto.randomUUID(), next.directory);
+  expect(f.workbench.getDirectory()!.roots[0]).toBe(originalRoot);
+  expect(f.workbench.isHostSelectionCurrent?.(f.first)).toBe(true);
+  expect(f.workbench.signal.aborted).toBe(false);
+  expect(f.workbench.queryReadAuthority!()).toBe(before);
+  expect(before.aborted).toBe(false);
+  expect(history.pushState).not.toHaveBeenCalled();
+});
+
+it('identifies missing data only on an exact known saved selection', async () => {
+  const f = fixture(true, false);
+  const original = fetch;
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+    path.endsWith('/select')
+      ? Promise.resolve(
+          Response.json({ error: { code: 'NOT_FOUND' } }, { status: 404 }),
+        )
+      : original(path, init),
+  );
+  const signal = new AbortController().signal;
+  const target = { ...f.bootstrap.initial, threadId: f.next.threadId };
+  await expect(
+    f.workbench.openThread(target, { create: false, signal }),
+  ).rejects.toBeInstanceOf(AccountThreadDataUnavailable);
+  await expect(
+    f.workbench.openThread(
+      { ...target, threadId: crypto.randomUUID() },
+      { create: false, signal },
+    ),
+  ).rejects.not.toBeInstanceOf(AccountThreadDataUnavailable);
+});
+
+it('binds a read-only team stop to the retained member and exact running turn', async () => {
+  const f = fixture();
+  const member = new AbortController();
+  const target = 'native-team-member';
+  f.workbench.retainTeamHistory!(f.first, target, member.signal);
+  f.workbench.bindStopBoundary!((id) =>
+    id === target && !member.signal.aborted ? 54 : undefined,
+  );
+  const request = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(
+    async () => Response.json({ result: { ok: true } }),
+  );
+  vi.stubGlobal('fetch', request);
+  const stop = () =>
+    f.transport.fetch('api/session/cancel', {
+      method: 'POST',
+      body: JSON.stringify({
+        type: 'client-request',
+        method: 'session/cancel',
+        rpcId: 'fixture-team-stop',
+        payload: { args: { request: { sessionId: target } } },
+      }),
+    });
+  await stop();
+  const first = JSON.parse(String(request.mock.calls[0]![1].body));
+  expect(first.teamThreadId).toBe(f.first.threadId);
+  expect(JSON.parse(first.envelope).payload.args).toEqual({
+    request: { sessionId: target },
+    allriceTurnStart: 54,
+  });
+
+  member.abort();
+  await stop();
+  const retired = JSON.parse(String(request.mock.calls[1]![1].body));
+  expect(retired).not.toHaveProperty('teamThreadId');
+  expect(JSON.parse(retired.envelope).payload.args).not.toHaveProperty(
+    'allriceTurnStart',
+  );
+});
 
 it('honors account denial while a replacement socket is still awaiting its ticket', async () => {
   const f = fixture();
@@ -1887,6 +1982,7 @@ describe('BrandMedia account navigation', () => {
     const f = fixture();
     const result = f.brand();
     const reads = f.workbench.queryReadAuthority!();
+    const peerReads = f.workbench.brandMediaReadAuthority!();
     const stale = expect(result).rejects.toMatchObject({ name: 'AbortError' });
     f.socket().close();
     await vi.waitFor(() => {
@@ -1902,7 +1998,8 @@ describe('BrandMedia account navigation', () => {
     expect(f.workbench.queryReadAuthority?.()).toBe(reads);
     const connectionId = crypto.randomUUID();
     f.publishMux(replacement, connectionId);
-    expect(reads.aborted).toBe(true);
+    expect(peerReads.aborted).toBe(true);
+    expect(reads.aborted).toBe(false);
     const next = f.brand();
     await vi.waitFor(() => expect(f.openings).toHaveLength(2));
     expect(f.requests.at(-1)?.body.navigation).toEqual({
@@ -1947,7 +2044,10 @@ describe('BrandMedia account navigation', () => {
       }),
     );
     await expect(opened).rejects.toBeDefined();
-    expect(f.workbench.signal.reason).toBe('renew');
+    expect(
+      f.requests.filter(({ path }) => path.endsWith('/renew')),
+    ).toHaveLength(1);
+    expect(f.workbench.signal.aborted).toBe(false);
   });
 });
 

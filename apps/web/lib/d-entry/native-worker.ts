@@ -115,6 +115,28 @@ export async function requestDEntryWorker(
   return response;
 }
 
+export function requestScienceCitationRecheck(
+  input: AccountWorkerRequest,
+  fields: Record<string, unknown>,
+) {
+  return requestWorker(
+    input.signal,
+    new URL('/internal/d-entry/science-citations/recheck', workerBase()),
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${input.token}`,
+      },
+      body: JSON.stringify({
+        ...fields,
+        organizationId: input.context.organizationId,
+      }),
+    },
+    { timeoutMs: 32_000 },
+  );
+}
+
 export function requestDEntryPrewarmStatus(
   input: WorkerRequest,
   operationId: string,

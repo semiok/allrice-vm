@@ -427,10 +427,13 @@ export const DEntryNativeRpcRequestSchema = z
   .strict();
 export const DEntrySessionChangeSchema = z.union([
   z.strictObject({ title: ChatSessionSchema.shape.title.trim().min(1) }),
-  z.strictObject({
-    archived: z.literal(true),
-    stopActivity: z.literal(true).optional(),
-  }),
+  z
+    .strictObject({
+      archived: z.literal(true),
+      stopActivity: z.literal(true).optional(),
+      unavailable: z.literal(true).optional(),
+    })
+    .refine((change) => !change.unavailable || !change.stopActivity),
   z.strictObject({ archived: z.literal(false) }),
 ]);
 export const DEntrySessionChangeRequestSchema =

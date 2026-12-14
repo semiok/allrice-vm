@@ -208,7 +208,7 @@ suite(
           releaseMissing = resolve;
         });
         const denied = page.getByText('无权访问', { exact: true });
-        const unarchived = page.getByText('文件尚未归档到交付成果。', {
+        const unarchived = page.getByText('未找到这次交付对应的已归档版本。', {
           exact: true,
         });
         try {
@@ -354,6 +354,66 @@ suite(
         await page.close();
       }
     });
+
+    it.each([1440, 390])(
+      'explains disabled enterprise material quote controls at %ipx',
+      async (width) => {
+        const page = await browser.newPage({
+          viewport: { width, height: 900 },
+        });
+        page.setDefaultTimeout(6_000);
+        const panel = root(page);
+        const examples = [
+          [firstFile, '当前格式暂不支持全文检索，暂不可引用到对话。'],
+          ['客户周报模板.docx', '资料正在处理中，完成后可引用。'],
+          ['销售复盘与行动清单.md', '资料处理失败，重新处理成功后可引用。'],
+        ] as const;
+        try {
+          await page.goto(origin + '/?quoteProcessingReasons');
+          await control(page, 'list', 'materials');
+          for (const [name, reason] of examples) {
+            const open = panel.getByRole('button', { name, exact: true });
+            const inRow = open.locator('..').getByRole('button', {
+              name: '引用到对话',
+              exact: true,
+            });
+            await inRow.waitFor();
+            expect(await inRow.isDisabled()).toBe(true);
+            expect(await inRow.getAttribute('aria-description')).toBe(reason);
+            await inRow.locator('..').hover();
+            const tooltip = page
+              .getByRole('tooltip')
+              .filter({ hasText: reason });
+            await tooltip.waitFor();
+
+            await open.click();
+            await tooltip.waitFor({ state: 'hidden' });
+            const inDetail = panel
+              .locator('header[aria-label="文件操作"]')
+              .getByRole('button', { name: '引用到对话', exact: true });
+            await inDetail.waitFor();
+            expect(await inDetail.isDisabled()).toBe(true);
+            expect(await inDetail.getAttribute('aria-description')).toBe(
+              reason,
+            );
+            await page.keyboard.press('Tab');
+            await inDetail.focus();
+            expect(
+              await inDetail.evaluate(
+                (node) => node === document.activeElement,
+              ),
+            ).toBe(true);
+            await tooltip.waitFor();
+            await panel
+              .getByRole('button', { name: '‹ 企业资料', exact: true })
+              .click();
+          }
+          expect((await evidence(page)).used).toEqual([]);
+        } finally {
+          await page.close();
+        }
+      },
+    );
 
     it.each(environments)(
       '$width/$theme: shares native detail controls and centers a held preview',

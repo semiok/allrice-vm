@@ -319,7 +319,7 @@ export function bindEmployeeAccountTaskQueue(
   ctx: Context,
   loginSessionId: string,
   selection: EmployeeAccountSelection,
-  accountId?: string,
+  readAccountId?: () => string | undefined,
 ) {
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
   bindCancelledQueuedPromptConvergence(ctx, refreshers);
@@ -344,6 +344,7 @@ export function bindEmployeeAccountTaskQueue(
         ? view
         : null;
     const target = active?.root.target;
+    const accountId = readAccountId?.();
     const pendingSubmissions = useSession((s) => s.pendingSubmissions);
     const running = useSession((s) => s.running);
     const queueMutable = useSession(

@@ -309,6 +309,7 @@ export const DocumentText = memo(function DocumentText(props: {
   return (
     <section
       className={styles.text}
+      data-document-text={rendered ? 'rendered' : 'source'}
       aria-label={props.source ? '源文本' : '文件正文'}
     >
       {paginated && (

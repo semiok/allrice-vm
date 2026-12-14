@@ -65,16 +65,16 @@
   position: relative;
 }
 
-.deliveryReviewAction {
+.deliveryReviewAction.deliveryReviewAction {
   flex: none;
   white-space: nowrap;
-  background: var(--dsw-static-neutral-bluish-750);
-  color: var(--dsw-static-neutral-bluish-00);
-  border: 1px solid var(--dsw-alias-border-l3);
+  background: var(--ar-success-soft);
+  color: var(--ar-success-text);
+  border-color: var(--ar-success);
 }
 
-.deliveryReviewAction:hover:not(:disabled) {
-  background: var(--dsw-static-neutral-bluish-800);
+.deliveryReviewAction.deliveryReviewAction:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--ar-success-soft), var(--ar-success) 10%);
 }
 
 .publicationNotice {
@@ -87,47 +87,30 @@
 }
 
 .deliveryGroups {
-  display: grid;
+  container-name: allrice-deliverables;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.deliveryActions {
+  display: flex;
+  flex-wrap: wrap;
   gap: var(--ar-space-1);
 }
 
-.groupedDelivery {
-  display: flex;
-  align-items: center;
-  gap: var(--ar-space-2);
-  min-block-size: 40px;
-  padding-inline: var(--ar-space-3);
-  border-radius: var(--dsw-radius-md);
-}
+@container allrice-deliverables (width <= 410px) {
+  .deliveryGroups :global([data-presented-file]) {
+    height: auto;
+    min-height: 60px;
+  }
 
-.groupedDelivery[data-primary] {
-  min-block-size: 60px;
-  padding-block: var(--ar-space-2);
-  border: 1px solid var(--dsw-alias-border-l2);
-  background: var(--dsw-alias-bg-layer-2);
-}
+  .deliveryGroups :global([data-presented-file]) > div:has(.deliveryActions) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--ar-space-1);
+  }
 
-.groupedDelivery > svg {
-  flex: none;
-}
-
-.groupedDeliveryText {
-  flex: 1;
-  min-inline-size: 0;
-}
-
-.groupedDeliveryText > * {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.groupedDeliveryText small {
-  color: var(--dsw-alias-label-tertiary);
-  font: var(--ar-font-caption);
-}
-
-.groupedDeliveryToggle {
-  justify-self: start;
+  .deliveryActions {
+    justify-content: flex-end;
+  }
 }

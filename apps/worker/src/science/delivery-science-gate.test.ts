@@ -29,7 +29,7 @@ const RUN_ID = '55555555-5555-4555-8555-555555555555';
 function makeFile(
   path: string,
   content: Buffer | Uint8Array,
-  format: 'zip' | 'markdown' | 'json' | 'png',
+  format: 'zip' | 'markdown' | 'json' | 'png' | 'docx',
 ) {
   const bytes = Buffer.from(content);
   const checksum = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
@@ -49,6 +49,7 @@ function makeFile(
         markdown: 'text/markdown',
         png: 'image/png',
         json: 'application/json',
+        docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       }[format],
       checksum,
       sizeBytes: bytes.length,
@@ -220,6 +221,28 @@ describe('delivery-science-gate', () => {
         expect.objectContaining({ doi: 'invalid-doi' }),
       ]),
     });
+    const word = makeFile(
+      '/work/research-record/report.docx',
+      Buffer.from('Word payload'),
+      'docx',
+    );
+    const reportFigure = makeFile(
+      '/work/research-record/figure.png',
+      png,
+      'png',
+    );
+    expect(
+      await extractScienceDeliveryArtifacts(
+        [word, reportFigure, references],
+        signal,
+      ),
+    ).toMatchObject({ visualFiles: [{ objectId: reportFigure.object.id }] });
+    expect(
+      await extractScienceDeliveryArtifacts(
+        [word, reportFigure, otherImage, references],
+        signal,
+      ),
+    ).toMatchObject({ visualFiles: [] });
     const reportNotes = makeFile(
       '/work/report.md',
       Buffer.from(

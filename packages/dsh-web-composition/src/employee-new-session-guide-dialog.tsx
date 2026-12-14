@@ -22,7 +22,8 @@ export function NewSessionGuideDialog({
   opening,
   onClose,
   onInsert,
-  onOpenBrandMedia,
+  action,
+  insertLabel = '用这个示例',
   returnFocus,
   children,
 }: {
@@ -30,7 +31,8 @@ export function NewSessionGuideDialog({
   opening: boolean;
   onClose(): void;
   onInsert(): void;
-  onOpenBrandMedia?(launcher: HTMLElement): void;
+  action?: { label: string; run(launcher: HTMLElement): void };
+  insertLabel?: string;
   returnFocus(): HTMLElement | undefined;
   children: ReactNode;
 }) {
@@ -68,18 +70,18 @@ export function NewSessionGuideDialog({
           </DialogHeader>
           <DialogBody>{children}</DialogBody>
           <DialogFooter>
-            {onOpenBrandMedia && (
+            {action && (
               <Button
                 variant="outline"
                 disabled={opening}
                 focusableWhenDisabled
-                onClick={(event) => onOpenBrandMedia(event.currentTarget)}
+                onClick={(event) => action.run(event.currentTarget)}
               >
-                打开品牌自媒体
+                {action.label}
               </Button>
             )}
             <Button disabled={opening} onClick={onInsert}>
-              用这个示例
+              {insertLabel}
             </Button>
           </DialogFooter>
         </DialogContent>

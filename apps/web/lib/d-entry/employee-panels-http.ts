@@ -7,6 +7,7 @@ import {
   ReferencePublishInputSchema,
   REFERENCE_UPLOAD_MAX_BYTES,
   UuidSchema,
+  NativeDeliveryBatchCoordinatesSchema,
   WorkbenchDeliverablesFilterSchema,
   WorkbenchFileFavoriteSchema,
   WorkbenchFileUploadSchema,
@@ -14,6 +15,7 @@ import {
 import {
   DataAccessError,
   resolveDEntryNativeDelivery,
+  readDEntryNativeDeliveryBatch,
   restoreScienceWarningDelivery,
   ScienceCitationGateError,
   ScienceReviewBoardError,
@@ -255,6 +257,24 @@ export function createEmployeePanelsHandlers(
   const nativeDelivery = (restore: boolean) =>
     route(restore, async (scope, _params, request) => {
       const query = new URL(request.url).searchParams;
+      if (!restore && query.has('batch')) {
+        if (
+          query.getAll('batch').length !== 1 ||
+          query.has('coordinate') ||
+          query.has('occurrence') ||
+          !scope.selection.threadId
+        )
+          throw new DataAccessError('not_found');
+        const coordinates = NativeDeliveryBatchCoordinatesSchema.parse(
+          JSON.parse(query.get('batch')!),
+        );
+        await scope.requireDeliverables(request.signal);
+        return readDEntryNativeDeliveryBatch(
+          scope.context,
+          scope.selection,
+          coordinates,
+        );
+      }
       if (
         query.getAll('coordinate').length !== 1 ||
         query.getAll('occurrence').length > 1
@@ -303,6 +323,9 @@ export function createEmployeePanelsHandlers(
         previewFile: {
           fileName: resource.fileName,
           mediaType: resource.mediaType,
+          ...(query.get('fileSize') === '1' && {
+            sizeBytes: resource.sizeBytes,
+          }),
         },
       };
     });

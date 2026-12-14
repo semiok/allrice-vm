@@ -77,3 +77,8 @@ export function findAccountWorkbenchRoot(
     return;
   return root;
 }
+export class AccountThreadDataUnavailable extends Error {
+  constructor(readonly threadId: string) {
+    super('The saved conversation data is unavailable');
+  }
+}

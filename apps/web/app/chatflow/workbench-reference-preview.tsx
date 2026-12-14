@@ -295,6 +295,7 @@ export function ReferenceSnapshotPreview(props: {
   return (
     <div
       className={`${css.reader} ${props.material ? detail.deliveryDetail : ''}`}
+      data-delivery-layout={!!props.material || undefined}
     >
       {props.material ? (
         <div className={detail.deliveryReadingArea}>

@@ -230,6 +230,7 @@ export async function startInstalledProfile(
   fixtureClient = new URL('./fixtures/client.js', import.meta.url),
   options: {
     mobileHistory?: boolean;
+    managedDeliveryPaths?: boolean;
     fixtureGlobals?: Record<string, unknown>;
     referenceOnly?: boolean;
     stockLayout?: boolean;
@@ -354,6 +355,7 @@ export async function startInstalledProfile(
       hostRequire,
       root,
       options.mobileHistory,
+      options.managedDeliveryPaths,
     );
     const fixture = join(root, 'fixture-plugin');
     await mkdir(fixture);

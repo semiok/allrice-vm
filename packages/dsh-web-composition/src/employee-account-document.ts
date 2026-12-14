@@ -32,16 +32,10 @@ export function startAccountDocument(
   );
   const entry = start(mount, workbench, profileTransport);
   let recovering = false;
-  async function recover(reason: 'sign-in' | 'denied' | 'failed' | 'renew') {
+  async function recover(reason: 'sign-in' | 'denied' | 'failed') {
     if (recovering) return;
     recovering = true;
     await entry.close();
-    if (reason === 'renew') {
-      // The complete document bootstrap must authenticate again. A lost or
-      // expired carrier grants no authority to the new document.
-      location.reload();
-      return;
-    }
     const query = new URLSearchParams(location.search);
     if (reason === 'sign-in') {
       const next = '/chatflow/4.0?' + query.toString();
@@ -55,8 +49,7 @@ export function startAccountDocument(
     'abort',
     () => {
       const reason: unknown = workbench.signal.reason;
-      if (reason === 'sign-in' || reason === 'denied' || reason === 'renew')
-        void recover(reason);
+      if (reason === 'sign-in' || reason === 'denied') void recover(reason);
     },
     { once: true },
   );

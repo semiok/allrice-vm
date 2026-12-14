@@ -49,6 +49,7 @@ export {
   type PublishCapturedDEntryDeliveryResult,
   findDEntryNativeDelivery,
   resolveDEntryNativeDelivery,
+  readDEntryNativeDeliveryBatch,
 } from './d-entry-native-delivery.ts';
 export {
   DEntryNativeTurnEndSchema,

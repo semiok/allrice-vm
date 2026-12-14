@@ -14,6 +14,7 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountBrowserRelease,
+  archiveUnavailableDEntryAccountSession,
   assertDEntryAccountHostReader,
   assertDEntryBrandMediaCutoverAdmission,
   authorizeSessionHistoryOwner,
@@ -45,6 +46,7 @@ import {
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
 import { TYPERT_REMOTE as Workspace } from '@deepseek-ai/dsh-api-workspace-controller/remote';
+import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
@@ -1460,14 +1462,46 @@ export function createStageAAccountWorkbenchOwner(input: {
                   signal,
                   revoked,
                 ]);
+                const active = operationLink.signal;
                 let result;
                 try {
+                  if ('unavailable' in change) {
+                    const before = await session();
+                    if (
+                      before.employeeInstanceId !==
+                        selection.employeeInstanceId ||
+                      before.visibility !== 'private'
+                    )
+                      throw denied();
+                    await archiveUnavailableDEntryAccountSession(
+                      next,
+                      selection,
+                      control.host,
+                      current.jobId,
+                      active,
+                      async ({ rootNativeSessionId, nativeWorkspaceId }) => {
+                        try {
+                          await current.sessions.inspect(
+                            rootNativeSessionId,
+                            nativeWorkspaceId,
+                            active,
+                          );
+                          return false;
+                        } catch (error) {
+                          if (error instanceof ApiSessionNotFound) return true;
+                          throw error;
+                        }
+                      },
+                    );
+                    await assertCurrent(next, active);
+                    return { state: 'changed', session: await session() };
+                  }
                   result = await writeDEntryAccountSessionMetadata(
                     next,
                     selection,
                     control.host,
                     change,
-                    operationLink.signal,
+                    active,
                     async (id, active, beforeNativeWrite) => {
                       if ('title' in change) {
                         // An explicit rename pins even an identical automatic title.

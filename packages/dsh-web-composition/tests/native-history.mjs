@@ -12,7 +12,12 @@ export async function importFromHost(hostRequire, name) {
 }
 
 /** Replay static history through native persistence; no event execution layer. */
-export async function prepareNativeHistory(hostRequire, root, mobile = false) {
+export async function prepareNativeHistory(
+  hostRequire,
+  root,
+  mobile = false,
+  managedDeliveryPaths = false,
+) {
   const { Context } = await importFromHost(hostRequire, '@deepseek-ai/cordis');
   const persistence = await importFromHost(
     hostRequire,
@@ -34,8 +39,18 @@ export async function prepareNativeHistory(hostRequire, root, mobile = false) {
         new URL(`./fixtures/${name}.json`, import.meta.url),
         'utf8',
       );
+      const history =
+        managedDeliveryPaths && name === 'question-document'
+          ? raw.replaceAll(
+              `__WORKSPACE__/${deliveryName}`,
+              `/work/${deliveryName}`,
+            )
+          : raw;
       const [physical, ...events] = JSON.parse(
-        raw.replaceAll('__WORKSPACE__', JSON.stringify(workspace).slice(1, -1)),
+        history.replaceAll(
+          '__WORKSPACE__',
+          JSON.stringify(workspace).slice(1, -1),
+        ),
       );
       if (mobile && name === 'question-document') {
         const delivery = events.find(

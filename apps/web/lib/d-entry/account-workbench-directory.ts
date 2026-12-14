@@ -41,7 +41,11 @@ export function createAccountDirectory(
   let revision = -1;
 
   let nextCursor: string | null | undefined;
-  function publish(directory: AccountDirectory, cursor?: string) {
+  function publish(
+    directory: AccountDirectory,
+    cursor?: string,
+    renewed = false,
+  ) {
     signal.throwIfAborted();
     if (
       directory.workspace.organizationId !== organizationId ||
@@ -83,7 +87,7 @@ export function createAccountDirectory(
       for (const root of directory.roots) combined.set(root.threadId, root);
       workspace.sessions = [...sessions.values()];
       targets = [...combined.values()];
-    } else {
+    } else if (!renewed) {
       if (directory.revision < revision) return false;
       if (directory.revision === revision) return true;
     }

@@ -1,5 +1,6 @@
 import {
   MATERIALS_SCIENCE_PACK_ID,
+  ScienceCitationRecheckResultSchema,
   ScienceAnnotationAnchorSchema,
   ScienceCitationVerdictSchema,
   ScienceManifestTypeSchema,
@@ -21,6 +22,9 @@ export type ScienceReviewBoardScope = Readonly<{
 
 export type ScienceReviewBoardScopeKey =
   `${string}:${string}:${string}:${string}:${string}`;
+export type ScienceCitationRecheckItem = z.infer<
+  typeof ScienceCitationRecheckResultSchema
+>['items'][number];
 
 const SCIENCE_BUNDLE_RESOURCE_PREFIX = 'dsh-resource://allrice-science-bundle/';
 
@@ -906,6 +910,51 @@ export function createScienceReviewBoardCache() {
           );
           assertScopeMatches(scope, parsed);
           return parsed;
+        },
+      );
+    },
+
+    recheckCitations(
+      scope: ScienceReviewBoardScope,
+      seriesId: string,
+      versionId: string,
+      dois: readonly string[],
+      signal: AbortSignal,
+    ) {
+      const sorted = [...new Set(dois)].sort();
+      return runScopedRead(
+        scope,
+        JSON.stringify(['citation-recheck', seriesId, versionId, sorted]),
+        undefined,
+        signal,
+        undefined,
+        (active) =>
+          fetch(
+            `/api/v1/d-entry/employees/${encodeURIComponent(scope.employeeInstanceId)}/science/bundles/${encodeURIComponent(seriesId)}/recheck`,
+            {
+              method: 'POST',
+              cache: 'no-store',
+              credentials: 'same-origin',
+              headers: {
+                ...scienceReviewBoardHeaders(scope),
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({
+                workspaceId: scope.workspaceId,
+                versionId,
+                dois: sorted,
+              }),
+              signal: active,
+            },
+          ),
+        async (response) => {
+          const value = ScienceCitationRecheckResultSchema.parse(
+            await response.json(),
+          );
+          assertScopeMatches(scope, value);
+          if (value.seriesId !== seriesId || value.versionId !== versionId)
+            throw new Error('Citation recheck version changed');
+          return value.items;
         },
       );
     },

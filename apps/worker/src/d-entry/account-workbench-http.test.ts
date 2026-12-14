@@ -2825,7 +2825,15 @@ it('binds follow pins to their streams and isolates source denial, failed claims
   await vi.waitFor(() =>
     expect(capturedSocket?.sendPinnedDelegation).toBeDefined(),
   );
-  await vi.waitFor(() => expect(received).toHaveLength(1));
+  await vi.waitFor(() =>
+    expect(
+      received.some((raw) =>
+        JSON.parse(raw).frame?.startsWith(
+          'allrice-account-v1 {"type":"directory"',
+        ),
+      ),
+    ).toBe(true),
+  );
   publishSpy.mockClear();
   const baseCount = received.length;
 

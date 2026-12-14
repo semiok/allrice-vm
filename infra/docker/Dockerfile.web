@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 FROM node@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5 AS office-fonts
 RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-noto-cjk=1:20220127+repack1-1 fonts-dejavu-core=2.37-6 \
@@ -28,6 +29,10 @@ RUN pnpm --filter @allrice/web... build
 FROM node:22-alpine AS runtime
 WORKDIR /app
 ENV NODE_ENV=production
+ENV ALLRICE_OFFICE_PREVIEW_FONT_DIRECTORY=/opt/allrice/office-fonts
+ADD --checksum=sha256:2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf /opt/allrice/office-fonts/NotoSansCJKsc-Regular.otf
+ADD --checksum=sha256:6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2 https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80c58a35753646f5c3608a78/LICENSE /opt/allrice/office-fonts/LICENSE
+RUN chmod 0444 /opt/allrice/office-fonts/*
 COPY --from=office-fonts /usr/share/fonts/ /usr/share/fonts/
 COPY --from=office-fonts /usr/share/doc/fonts-noto-cjk/copyright /usr/share/licenses/allrice-fonts/noto-cjk
 COPY --from=office-fonts /usr/share/doc/fonts-dejavu-core/copyright /usr/share/licenses/allrice-fonts/dejavu

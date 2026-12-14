@@ -28,6 +28,9 @@ import {
 } from './employee-new-session-guide-art';
 import { NewSessionGuideDetailArt } from './employee-new-session-guide-detail-art';
 import { NewSessionGuideDialog } from './employee-new-session-guide-dialog';
+import { ScienceGuidePanel } from './employee-new-session-science-guide';
+import { NewSessionGreeting } from './employee-account-navigation-panels';
+import type { ScienceGuideEntry } from './employee-vocational-industry';
 import {
   canUseGuidePlugin,
   canShowNewSessionGuide,
@@ -39,6 +42,7 @@ import {
   type NewSessionGuideSources,
 } from './employee-new-session-guide-catalog';
 import { employeePluginGrantChanged } from './employee-plugin-carrier-http';
+import { exampleInsertion } from './employee-plugin-example-insertion';
 import {
   subagentPluginClient,
   teamTaskPluginClient,
@@ -53,8 +57,8 @@ import css from './employee-new-session-guide.module.css';
 
 const cards = {
   industry: {
-    title: '行业技能包',
-    description: '查看当前员工可用的行业技能包。',
+    title: '科研专用能力',
+    description: '浏览并引用当前员工可用的科研资源、技能和示例。',
     Art: IndustryArt,
   },
   apps: {
@@ -109,8 +113,10 @@ type Example = {
   title: string;
   description: string;
   example: string;
-  kind: GuideItem['id'] | PluginExample;
-};
+} & (
+  | { kind: GuideItem['id'] | PluginExample }
+  | { kind: 'science'; pack: IndustryPackGuide; entry: ScienceGuideEntry }
+);
 type GuideSources = NewSessionGuideSources & {
   readonly teamTasks?: Pick<EmployeeTeamTaskDock, 'getSnapshot' | 'subscribe'>;
 };
@@ -241,9 +247,7 @@ function NewSessionGuide({
   const returnTo = useRef<{ page: NewSessionGuidePage; top: number }>(
     undefined,
   );
-  const returnToGuideItem = useRef<{ item: GuideItem['id']; top: number }>(
-    undefined,
-  );
+  const detailLauncher = useRef<HTMLButtonElement>(null);
   const buttons = useRef(new Map<GuideButton, HTMLButtonElement>());
   const backButton = useRef<HTMLButtonElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
@@ -333,21 +337,18 @@ function NewSessionGuide({
     shownPage &&
     (detail?.kind !== 'brand' || brandMedia) &&
     (detail?.kind !== 'team' || teamTasks) &&
-    (detail?.kind !== 'subagent' || subagentAllowed)
+    (detail?.kind !== 'subagent' || subagentAllowed) &&
+    (detail?.kind !== 'science' ||
+      industry.some(
+        (pack) =>
+          pack.id === detail.pack.id &&
+          pack.releaseRevision === detail.pack.releaseRevision,
+      ))
       ? detail
       : undefined;
-  const inlineDetail = shownPage === 'guide' ? shownDetail : undefined;
-  const dialogDetail = inlineDetail ? undefined : shownDetail;
 
   useLayoutEffect(() => {
     const body = scroll.current;
-    const previous = returnToGuideItem.current;
-    if (shownPage === 'guide' && !inlineDetail && body && previous) {
-      body.scrollTop = previous.top;
-      buttons.current.get(previous.item)?.focus({ preventScroll: true });
-      returnToGuideItem.current = undefined;
-      return;
-    }
     const home = returnTo.current;
     if (body) body.scrollTop = shownPage ? 0 : (home?.top ?? 0);
     if (shownPage) backButton.current?.focus({ preventScroll: true });
@@ -360,7 +361,7 @@ function NewSessionGuide({
           },
         );
     }
-  }, [inlineDetail, shownPage]);
+  }, [shownPage]);
 
   useLayoutEffect(() => {
     if (detail && !shownDetail && shownPage) backButton.current?.focus();
@@ -418,21 +419,12 @@ function NewSessionGuide({
     setPage(next);
   }
 
-  function showExample(example: Example) {
+  function showExample(example: Example, launcher: HTMLButtonElement) {
     if (!current()) return;
     const span = inputActions.captureInsertion();
     if (!draftSpan.current || draftSpan.current.draftRev !== span.draftRev)
       draftSpan.current = span;
-    if (
-      shownPage === 'guide' &&
-      example.kind !== 'brand' &&
-      example.kind !== 'team' &&
-      example.kind !== 'subagent'
-    )
-      returnToGuideItem.current = {
-        item: example.kind,
-        top: scroll.current?.scrollTop ?? 0,
-      };
+    detailLauncher.current = launcher;
     setNotice('');
     setDetail(example);
   }
@@ -446,7 +438,27 @@ function NewSessionGuide({
     if (detailRequest.current) return;
     const binding = current();
     const span = draftSpan.current;
-    if (
+    let prompt = example.example;
+    if (binding && span && example.kind === 'science') {
+      const operation = new AbortController();
+      detailRequest.current = operation;
+      setOpening(true);
+      try {
+        const value = await example.pack.confirmEntry(
+          example.entry.id,
+          operation.signal,
+        );
+        if (operation.signal.aborted || current() !== binding) return;
+        if (!value) {
+          setDetail(undefined);
+          setNotice('此科研条目暂时无法带入对话。');
+          return;
+        }
+        prompt = value;
+      } finally {
+        finishDetailRequest(operation);
+      }
+    } else if (
       binding &&
       span &&
       (example.kind === 'team' || example.kind === 'subagent')
@@ -490,10 +502,15 @@ function NewSessionGuide({
         finishDetailRequest(operation);
       }
     }
+    const insertion =
+      span &&
+      (example.kind === 'science'
+        ? exampleInsertion(span, prompt)
+        : { text: prompt, span: { ...span, start: span.end } });
     if (
       !binding ||
-      !span ||
-      !inputActions.insertText(example.example, { ...span, start: span.end })
+      !insertion ||
+      !inputActions.insertText(insertion.text, insertion.span)
     ) {
       setNotice('草稿已变化或对话已切换，请重新打开示例。');
       draftSpan.current = undefined;
@@ -502,6 +519,7 @@ function NewSessionGuide({
     }
     draftSpan.current = undefined;
     setDetail(undefined);
+    if (example.kind === 'science') setPage(undefined);
     requestAnimationFrame(() => {
       if (current() === binding)
         ctx.conversation.input.for(binding.ctx).focus();
@@ -511,6 +529,7 @@ function NewSessionGuide({
   function openGuideItem(id: GuideItem['id']) {
     if (!current()) return;
     if (id === 'skills' || id === 'schedules') {
+      setDetail(undefined);
       ctx.layout.selectPanel(
         id === 'skills' ? vocationalSkillsPanel : ('schedules' as MainPanelId),
       );
@@ -566,15 +585,6 @@ function NewSessionGuide({
       <blockquote>{shownDetail.example}</blockquote>
     </div>
   );
-  const insertButton = shownDetail && (
-    <Button
-      variant="primary"
-      disabled={opening}
-      onClick={() => void insertExample(shownDetail)}
-    >
-      用这个示例
-    </Button>
-  );
   return (
     <section
       className={css.shell}
@@ -584,14 +594,13 @@ function NewSessionGuide({
           event.key !== 'Escape' ||
           event.defaultPrevented ||
           event.nativeEvent.isComposing ||
-          (shownDetail && !inlineDetail) ||
+          shownDetail ||
           !shownPage
         )
           return;
         event.preventDefault();
         event.stopPropagation();
-        if (inlineDetail) closeDetail();
-        else setPage(undefined);
+        setPage(undefined);
       }}
     >
       {(shownPage || notice) && (
@@ -603,9 +612,9 @@ function NewSessionGuide({
                 size="sm"
                 variant="ghost"
                 icon={<IconChevronLeftOutlineRegular />}
-                onClick={inlineDetail ? closeDetail : () => setPage(undefined)}
+                onClick={() => setPage(undefined)}
               >
-                {inlineDetail ? '返回使用指南' : '返回新会话'}
+                返回新会话
               </Button>
             )}
             {notice && (
@@ -618,24 +627,7 @@ function NewSessionGuide({
       )}
       <div className={css.scroll} ref={scroll} data-allrice-guide-scroll>
         <div className={shownPage ? css.column : `${css.column} ${css.home}`}>
-          {inlineDetail && actionItem ? (
-            <section
-              className={css.guideExample}
-              aria-label={inlineDetail.title}
-            >
-              <h2>{inlineDetail.title}</h2>
-              {exampleCopy}
-              <div className={css.exampleActions}>
-                <Button
-                  variant="outline"
-                  onClick={() => openGuideItem(actionItem.id)}
-                >
-                  {actionItem.action}
-                </Button>
-                {insertButton}
-              </div>
-            </section>
-          ) : shownPage ? (
+          {shownPage ? (
             <div className={css.details} data-guide-detail={shownPage}>
               <h2>{cards[shownPage].title}</h2>
               {shownPage === 'guide' && (
@@ -651,8 +643,11 @@ function NewSessionGuide({
                       ref={(node) => rememberButton(id, node)}
                       className={css.row}
                       variant="outline"
-                      onClick={() =>
-                        showExample({ kind: id, title, description, example })
+                      onClick={(event) =>
+                        showExample(
+                          { kind: id, title, description, example },
+                          event.currentTarget,
+                        )
                       }
                     >
                       <NewSessionGuideDetailArt kind={id} />
@@ -699,7 +694,9 @@ function NewSessionGuide({
                             ref={(node) => rememberButton(key, node)}
                             className={css.row}
                             variant="outline"
-                            onClick={() => showExample(example)}
+                            onClick={(event) =>
+                              showExample(example, event.currentTarget)
+                            }
                           >
                             <NewSessionGuideDetailArt kind={key} />
                             <span className={css.rowCopy}>
@@ -719,36 +716,31 @@ function NewSessionGuide({
                 </>
               )}
               {shownPage === 'industry' && (
-                <div className={css.list}>
-                  {industry?.map((pack) => (
-                    <Button
-                      key={pack.id}
-                      className={css.row}
-                      variant="outline"
-                      onClick={() => {
-                        if (current()) pack.open(root.signal);
-                      }}
-                    >
-                      <span className={css.rowCopy}>
-                        <strong>{pack.title}</strong>
-                        <span>{pack.description}</span>
-                      </span>
-                      <IconChevronRightOutlineRegular size={16} />
-                    </Button>
-                  ))}
-                </div>
+                <ScienceGuidePanel
+                  packs={industry}
+                  open={(pack, entry, launcher) =>
+                    showExample(
+                      {
+                        kind: 'science',
+                        pack,
+                        entry,
+                        title: entry.title,
+                        description: entry.description,
+                        example: entry.prompt,
+                      },
+                      launcher,
+                    )
+                  }
+                />
               )}
             </div>
           ) : (
             <>
-              <header className={css.welcome}>
-                <h1>{name ? `你好，我是${name}` : '你好'}</h1>
-                <p>
-                  {pages.length === 1
-                    ? '可以直接写下任务，或先了解工作台的入口。'
-                    : '看一个接近手头工作的例子，或直接写下任务。'}
-                </p>
-              </header>
+              <NewSessionGreeting name={name}>
+                {pages.length === 1
+                  ? '可以直接写下任务，或先了解工作台的入口。'
+                  : '看一个接近手头工作的例子，或直接写下任务。'}
+              </NewSessionGreeting>
               <div className={css.grid} data-guide-pages={pages.length}>
                 {pages.map((item) => {
                   const { title, description, Art } = cards[item];
@@ -781,17 +773,32 @@ function NewSessionGuide({
         </div>
       </div>
       <NewSessionGuideDialog
-        title={dialogDetail?.title}
+        title={shownDetail?.title}
         opening={opening}
         onClose={closeDetail}
         onInsert={() => {
-          if (dialogDetail) void insertExample(dialogDetail);
+          if (shownDetail) void insertExample(shownDetail);
         }}
-        onOpenBrandMedia={
-          dialogDetail?.kind === 'brand' ? openBrandMedia : undefined
+        action={
+          shownDetail?.kind === 'brand'
+            ? { label: '打开品牌自媒体', run: openBrandMedia }
+            : actionItem
+              ? {
+                  label: actionItem.action,
+                  run: () => openGuideItem(actionItem.id),
+                }
+              : undefined
+        }
+        insertLabel={
+          shownDetail?.kind === 'science' &&
+          ['datasets', 'models'].includes(shownDetail.entry.kind)
+            ? '引用到对话'
+            : undefined
         }
         returnFocus={() =>
-          dialogDetail && buttons.current.get(dialogDetail.kind)
+          detailLauncher.current?.isConnected
+            ? detailLauncher.current
+            : undefined
         }
       >
         {exampleCopy}

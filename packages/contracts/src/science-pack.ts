@@ -1165,3 +1165,34 @@ export const UpdateIndustryPackEmployeesResponseSchema = z
 export type UpdateIndustryPackEmployeesResponse = z.infer<
   typeof UpdateIndustryPackEmployeesResponseSchema
 >;
+
+export const ScienceCitationRecheckInputSchema = z.strictObject({
+  workspaceId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  seriesId: UuidSchema,
+  versionId: UuidSchema,
+  dois: z.array(z.string().min(1).max(256)).min(1).max(200),
+});
+
+export const ScienceCitationRecheckResultSchema = z.strictObject({
+  organizationId: UuidSchema,
+  workspaceId: UuidSchema,
+  viewerId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  seriesId: UuidSchema,
+  versionId: UuidSchema,
+  items: z
+    .array(
+      z.strictObject({
+        doi: z.string().min(1).max(256),
+        verdict: z.enum([
+          'verified',
+          'warn_unverified',
+          'blocked_retracted',
+          'blocked_fabricated',
+        ]),
+        detail: z.string().max(400).optional(),
+      }),
+    )
+    .max(200),
+});

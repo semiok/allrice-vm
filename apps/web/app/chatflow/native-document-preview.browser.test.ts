@@ -58,18 +58,19 @@ function deferred() {
   return { promise, resolve };
 }
 
-function pdf(pageCount = 1) {
-  const text = 'BT /F1 16 Tf 30 350 Td (Native PDF selectable text) Tj ET';
+function pdf(pageCount = 1, landscape = false) {
+  const text = `BT /F1 16 Tf 30 ${landscape ? 180 : 350} Td (Native PDF selectable text) Tj ET`;
+  const mediaBox = landscape ? '480 210' : '300 400';
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     `<< /Type /Pages /Kids [${Array.from({ length: pageCount }, (_, page) => `${page ? 4 + page * 2 : 3} 0 R`).join(' ')}] /Count ${pageCount} >>`,
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${mediaBox}] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>`,
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
     `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
   ];
   for (let page = 1; page < pageCount; page++)
     objects.push(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << /Font << /F1 4 0 R >> >> /Contents ${5 + page * 2} 0 R >>`,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${mediaBox}] /Resources << /Font << /F1 4 0 R >> >> /Contents ${5 + page * 2} 0 R >>`,
       `<< /Length ${text.length} >>\nstream\n${text}\nendstream`,
     );
   let result = '%PDF-1.4\n';
@@ -912,6 +913,146 @@ suite('DSH native document previews', () => {
     };
   }
 
+  it('fits a single landscape PDF to its content and places metadata immediately after the page', async () => {
+    const { page, errors } = await mountDelivery(
+      '单页横向报告.pdf',
+      800,
+      'application/pdf',
+      async () => pdf(1, true),
+    );
+    try {
+      const paper = page.locator(
+        '[data-pdf-preview] [data-document-zoom-surface]:visible',
+      );
+      await page
+        .getByText('Native PDF selectable text', { exact: true })
+        .waitFor();
+      expect(await paper.count()).toBe(1);
+      const gap = async () => {
+        const surface = (await paper.boundingBox())!;
+        const footer = (await page.locator('footer').boundingBox())!;
+        return footer.y - surface.y - surface.height;
+      };
+      await expect.poll(gap).toBeLessThanOrEqual(32);
+      expect(await gap()).toBeGreaterThanOrEqual(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it.each([1440, 390])(
+    'aligns the delivery header and first content across seven document formats at %ipx',
+    async (width) => {
+      const text = (mediaType: string, text: string) => ({
+        kind: 'text',
+        mediaType,
+        text,
+      });
+      const docx = deliveryFormats[1];
+      const plainPdf = deliveryFormats[3];
+      const xlsx = deliveryFormats[4];
+      const files = [
+        {
+          extension: docx[0],
+          mediaType: docx[1],
+          preview: () => ({ ...pdf(), converted: true }),
+          expected: '[data-pdf-preview]',
+        },
+        {
+          extension: plainPdf[0],
+          mediaType: plainPdf[1],
+          preview: () => pdf(),
+          expected: '[data-pdf-preview]',
+        },
+        {
+          extension: 'py',
+          mediaType: 'text/x-python',
+          preview: () => text('text/x-python', 'print("sample")'),
+          expected: '[data-document-text="source"]',
+        },
+        {
+          extension: 'json',
+          mediaType: 'application/json',
+          preview: () => text('application/json', '{"value": 1}'),
+          expected: '[data-document-text="source"]',
+        },
+        {
+          extension: 'txt',
+          mediaType: 'text/plain',
+          preview: () => text('text/plain', '第一行\n第二行'),
+          expected: '[data-document-text="source"]',
+        },
+        {
+          extension: 'csv',
+          mediaType: 'text/csv',
+          preview: () => ({
+            kind: 'spreadsheet',
+            format: 'csv',
+            base64: encode('Name,Count\nApple,1\n'),
+          }),
+          expected: '[data-excel-preview]',
+        },
+        {
+          extension: xlsx[0],
+          mediaType: xlsx[1],
+          preview: (page: Page) => readingPreview('xlsx', page),
+          expected: '[data-excel-preview]',
+        },
+      ];
+      const results = [];
+      for (const { extension, mediaType, preview, expected } of files) {
+        const name = `清单.${extension}`;
+        const { page, errors } = await mountDelivery(
+          name,
+          width,
+          mediaType,
+          async (page) => preview(page),
+        );
+        try {
+          const detail = page.getByRole('region', { name, exact: true });
+          await detail.locator(expected).waitFor();
+          const metrics = await detail.evaluate((region, contentSelector) => {
+            const header = region.querySelector(
+              'header[aria-label="文件操作"]',
+            )!;
+            const name = header.querySelector('[data-path-label]')!;
+            const icon = name.parentElement!.querySelector('svg')!;
+            const titleBox = name.getBoundingClientRect();
+            const iconBox = icon.getBoundingClientRect();
+            const toolbar = header.getBoundingClientRect();
+            const content = region.querySelector(contentSelector)!;
+            const canvas = content.matches('[data-excel-preview]')
+              ? content.parentElement!
+              : content;
+            const body = canvas.getBoundingClientRect();
+            return {
+              left: iconBox.x - region.getBoundingClientRect().x,
+              titleLeft: titleBox.x - iconBox.x,
+              titleTop: titleBox.y - toolbar.y,
+              toolbarHeight: toolbar.height,
+              firstContentInset:
+                body.y -
+                toolbar.bottom +
+                parseFloat(getComputedStyle(canvas).paddingTop),
+            };
+          }, expected);
+          results.push({ extension, metrics });
+          expect(errors).toEqual([]);
+        } finally {
+          await page.close();
+        }
+      }
+      const reference = results[0]!.metrics;
+      expect(reference.left).toBe(width === 390 ? 12 : 20);
+      expect(reference.firstContentInset).toBe(8);
+      for (const { extension, metrics } of results.slice(1)) {
+        expect(metrics, extension).toEqual(pixelGeometry(reference));
+      }
+    },
+    60_000,
+  );
+
   for (const width of [1440, 390])
     for (const theme of ['light', 'dark'] as const)
       it.each(deliveryFormats)(
@@ -981,7 +1122,8 @@ suite('DSH native document previews', () => {
                 ),
               ).toBe('rgb(255, 255, 255)');
             const topInset = width === 390 ? 8 : 12;
-            const inset = pdfKind ? 6 : topInset;
+            const uniformCanvas = pdfKind || kind === 'xlsx';
+            const inset = image ? topInset : width === 390 ? 12 : 20;
             const geometry = await paper.evaluate((node, image) => {
               const host = image
                 ? node.closest('[data-image-preview]')!
@@ -1015,7 +1157,11 @@ suite('DSH native document previews', () => {
               };
             }, image);
             expect(geometry.padding).toEqual(
-              image ? [inset, 8, inset, 8] : [topInset, inset, inset, inset],
+              image
+                ? [inset, 8, inset, 8]
+                : uniformCanvas
+                  ? [8, inset, 8, inset]
+                  : [topInset, inset, topInset, inset],
             );
             expect(geometry).toMatchObject(
               pixelGeometry({ left: 0, right: 0, top: 0 }),

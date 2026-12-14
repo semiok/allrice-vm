@@ -2202,7 +2202,13 @@ export function createDEntryAccountWorkbenchHandlers(
             if (
               !source ||
               Boolean(source.employeeArchived) !== archived ||
-              (!archived && !source.nativeSessionId)
+              (!archived &&
+                !source.nativeSessionId &&
+                !(
+                  'unavailable' in input.change &&
+                  result.state === 'changed' &&
+                  result.session.archivedAt
+                ))
             )
               throw denied();
             await publishJson(login, accountId, active, result, {

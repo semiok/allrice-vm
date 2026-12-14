@@ -395,6 +395,66 @@ export async function controlAccountWorkbench(
       throw new DataAccessError('authorization_denied');
     const input = await currentAccountRequest(request);
     switch (operation) {
+      case 'renew': {
+        if (
+          request.headers.get('x-allrice-expected-session-id') !==
+          input.context.sessionId
+        )
+          throw new DataAccessError('authentication_required');
+        const { selection, vmId, manifestSha256 } = z
+          .strictObject({
+            selection: accountBootstrapSchema.shape.initial,
+            vmId: UuidSchema,
+            manifestSha256:
+              accountBootstrapSchema.shape.profile.shape.manifestSha256,
+          })
+          .parse(await request.json());
+        if (
+          input.context.workspaceId &&
+          input.context.workspaceId !== selection.workspaceId
+        )
+          throw new DataAccessError('authorization_denied');
+        const upstream = await requestAccountWorkbench(input, 'bootstrap', {
+          selection,
+        });
+        if (upstream.status === 202) {
+          const preparation = await readDEntryWorkerJson(
+            upstream,
+            accountPreparationResult.parse,
+          );
+          if (
+            !bindBrowserReply(request, upstream, input, {
+              workspaceId: selection.workspaceId,
+            })
+          )
+            throw new DataAccessError('authorization_denied');
+          return reply(Response.json(preparation, { status: 202 }));
+        }
+        const renewed = await readDEntryWorkerJson(
+          upstream,
+          accountBootstrapSchema.parse,
+        );
+        assertInitialScope(input, selection, renewed);
+        if (
+          renewed.vmId !== vmId ||
+          renewed.profile.manifestSha256 !== manifestSha256
+        )
+          throw new DEntryDependencyUnavailable('native-route');
+        if (
+          !bindBrowserReply(
+            request,
+            upstream,
+            input,
+            {
+              workspaceId: selection.workspaceId,
+              accountId: renewed.accountId,
+            },
+            renewed.directory,
+          )
+        )
+          throw new DataAccessError('authorization_denied');
+        return reply(Response.json(renewed));
+      }
       case 'first-entry': {
         const fields = accountFirstEntryRequest.parse(await request.json());
         if (

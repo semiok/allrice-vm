@@ -131,6 +131,7 @@ import {
   collectGuidePaints,
   composerBottom,
   exerciseGuideDraft,
+  exerciseScienceGuide,
   installGuideBrandMedia,
   recordComposerFrames,
   recordGuidePaints,
@@ -675,6 +676,16 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             };
           });
           await newConversation.click();
+          const pendingWelcome = page.getByRole('region', {
+            name: '新会话',
+            exact: true,
+          });
+          await pendingWelcome
+            .getByText('正在打开新会话…', { exact: true })
+            .waitFor();
+          await page
+            .getByRole('treeitem', { name: /^新会话/, selected: true })
+            .waitFor();
           await newConversation.click();
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(1);
           await page.evaluate(async () => {
@@ -683,6 +694,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             await creation.receipt.promise;
             creation.receipt = Promise.withResolvers<string>();
           });
+          await pendingWelcome.waitFor({ state: 'hidden' });
           await newConversation.click();
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(2);
           await page.evaluate(() => {
@@ -701,10 +713,8 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           const pendingComposer = page.locator(
             `[data-conversation-session="${a.nativeSessionId}"] [data-composer-input]`,
           );
-          await pendingComposer.waitFor();
-          expect(await pendingComposer.getAttribute('aria-disabled')).toBe(
-            'true',
-          );
+          await pendingWelcome.waitFor();
+          expect(await pendingComposer.isVisible()).toBe(false);
           expect(await editor(a.referenceNativeSessionId).isVisible()).toBe(
             false,
           );
@@ -4982,6 +4992,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await guide
             .getByRole('button', { name: '返回新会话', exact: true })
             .click();
+          await exerciseScienceGuide(page, editor(roots[0]!), {
+            organizationId,
+            workspaceId,
+            viewerId,
+            employeeInstanceId,
+          });
+          expect(
+            calls.filter(({ method }) => method === 'session/prompt'),
+          ).toEqual([]);
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
@@ -9220,7 +9239,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '@ 带入', exact: true })
                 .click();
               await alphaDetails
-                .getByText('为当前员工启用后，可带入对话。', { exact: true })
+                .getByText('当前会话的员工尚未启用此技能，启用后可带入。', {
+                  exact: true,
+                })
                 .waitFor();
               const configure = alphaDetails.getByRole('switch', {
                 name: '数据分析',
@@ -9233,6 +9254,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await expect
                 .poll(() => configure.getAttribute('aria-checked'))
                 .toBe('true');
+              await alphaDetails
+                .getByRole('button', { name: '@ 带入', exact: true })
+                .click();
+              await alphaDetails
+                .getByText('当前对话输入框已有内容或附件，请先清空后再带入。', {
+                  exact: true,
+                })
+                .waitFor();
 
               // DSH does not submit examples. Return to the open chat, clear the
               // existing draft, then verify the example restores it verbatim.
@@ -9827,8 +9856,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const reconnectNotice = page.locator(
             '[data-allrice-account-reconnect-status="notice"]',
           );
-          await reconnectNotice.waitFor();
-          expect(await reconnectNotice.innerText()).toContain('正在重新连接');
+          const nativeReconnect = page.getByRole('button', {
+            name: '连接中断，正在重试，点击立即重连',
+          });
+          await nativeReconnect.waitFor();
+          expect(await nativeReconnect.innerText()).toContain('重新连接中');
+          expect(await reconnectNotice.count()).toBe(0);
           expect(await reconnectEditor.isVisible()).toBe(true);
           expect(
             await reconnectEditor.evaluate(
@@ -9842,11 +9875,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(wire?.readyState).toBe(1);
           });
           await reconnectEditor.waitFor();
-          await reconnectNotice.waitFor({ state: 'hidden' });
+          await nativeReconnect.waitFor({ state: 'hidden' });
           await page.waitForFunction((prior) => {
             const current = window.__a6Observed?.generation();
             return current != null && current !== prior;
           }, initialGeneration);
+          expect(await reconnectNotice.count()).toBe(0);
           expect(sockets).toHaveLength(2);
           expect(browserEventFrames).toHaveLength(2);
           expect(browserEventFrames).toEqual(nativeEventFrames);
@@ -10842,18 +10876,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ),
             ).toBe(200);
             expect(page.url()).toBe(previousUrl);
-            const pendingComposer = composer(pendingB);
-            await pendingComposer.waitFor();
-            expect(await pendingComposer.getAttribute('aria-disabled')).toBe(
-              'true',
-            );
-            expect(await editor(created).count()).toBe(0);
-            expect(
-              await page.evaluate(() => window.__a6Observed?.inspect()),
-            ).toMatchObject({
-              active: pendingB.nativeSessionId,
-              account: pendingB.threadId,
+            const welcome = page.getByRole('region', {
+              name: '新会话',
+              exact: true,
             });
+            await welcome
+              .getByText('正在打开新会话…', { exact: true })
+              .waitFor();
+            expect(await composer(pendingB).isVisible()).toBe(false);
+            expect(await editor(created).count()).toBe(0);
+            const presented = await page.evaluate(() =>
+              window.__a6Observed?.inspect(),
+            );
+            expect(presented?.active).toBeFalsy();
+            expect(presented?.account).toBe(pendingB.threadId);
             releaseRecheck.resolve();
             await page.waitForURL(
               (url) => url.searchParams.get('threadId') === created.threadId,
@@ -11064,8 +11100,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await expect.poll(() => chip.innerText()).toContain('产品策划');
           await guide.getByRole('button', { name: /^使用指南/ }).click();
           await guide.getByRole('button', { name: /^企业资料/ }).click();
-          await guide
-            .getByRole('region', { name: '企业资料', exact: true })
+          await page
+            .getByRole('dialog', { name: '企业资料', exact: true })
             .getByRole('button', { name: '用这个示例' })
             .click();
           await expect

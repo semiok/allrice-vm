@@ -25,12 +25,14 @@ import {
   sameAccountWorkbenchRoot,
 } from './account-workbench-directory';
 import {
+  AccountThreadDataUnavailable,
   findAccountWorkbenchRoot,
   type AccountWorkbenchRoot,
 } from './account-workbench';
 import {
   accountFramePrefix,
   accountFrameSchema,
+  accountBootstrapSchema,
   accountDirectorySchema,
   accountSelectReceiptSchema,
   type AccountBootstrap,
@@ -65,6 +67,9 @@ import {
 } from './auth-authority-broadcast';
 
 const controls = '/api/v1/d-entry/account/';
+const missingThreadReply = z.object({
+  error: z.object({ code: z.literal('NOT_FOUND') }),
+});
 
 type DedupedStartupEndpoint =
   'schedule/catalog' | 'session/modelCatalog' | 'settings/describe';
@@ -305,7 +310,8 @@ export function createAccountWorkbenchBrowser(
   const { signal } = owner;
   const timing = createAccountWorkbenchTiming(signal);
   const directory = createAccountDirectory(bootstrap, signal);
-  const { accountId, profile } = bootstrap;
+  let { accountId } = bootstrap;
+  const { profile } = bootstrap;
   const { organizationId, viewerId, workspaceId } =
     bootstrap.directory.workspace;
   const headers = {
@@ -313,21 +319,23 @@ export function createAccountWorkbenchBrowser(
     'x-allrice-organization-id': organizationId,
     'x-allrice-workspace-id': workspaceId,
     'x-allrice-expected-viewer-id': viewerId,
+    'x-allrice-expected-session-id': loginSessionId,
   };
   let socket: WebSocket | undefined;
   let closed: Promise<void> | undefined;
   let scheduleRead = 0;
   let initialRestoration = true;
-  let reconnectNotice: HTMLElement | undefined;
-  const readAuthorityListeners = new Set<() => void>();
   let reconnectCheck: AbortController | undefined;
+  let needsRenewal = false;
+  let renewal: Promise<void> | undefined;
   let focusCheck: AbortController | undefined;
   const authSourceId = createAuthAuthoritySourceId();
-  let businessReads = new AbortController();
+  const businessReads = new AbortController();
   let navigationPeer = createNavigationPeer();
   let brandReads: AbortSignal | undefined;
   let currentNavigation = new AbortController();
   let directoryRevision = bootstrap.directory.revision;
+  let accountDirectoryFloor = directoryRevision;
   let hostRoot = knownRoot(bootstrap.initial);
   let catalogSelection: DEntrySelectionInput = bootstrap.initial;
   let pendingAddress:
@@ -785,12 +793,19 @@ export function createAccountWorkbenchBrowser(
     return !!root && hostRoot === root;
   }
 
-  function publishDirectory(snapshot: AccountDirectory, cursor?: string) {
+  function publishDirectory(
+    snapshot: AccountDirectory,
+    cursor?: string,
+    renewed = false,
+  ) {
     const previous = directoryRevision;
     const before = directory.getDirectory();
-    if (!cursor) directoryRevision = Math.max(previous, snapshot.revision);
+    if (!cursor)
+      directoryRevision = renewed
+        ? snapshot.revision
+        : Math.max(previous, snapshot.revision);
     try {
-      const published = directory.publish(snapshot, cursor);
+      const published = directory.publish(snapshot, cursor, renewed);
       if (
         published &&
         (directoryMateriallyChanged(before, snapshot) ||
@@ -822,11 +837,9 @@ export function createAccountWorkbenchBrowser(
     else history.pushState(history.state, '', url);
   }
 
-  function cancel(reason?: 'sign-in' | 'denied' | 'renew') {
+  function cancel(reason?: 'sign-in' | 'denied') {
     if (signal.aborted) return;
     try {
-      reconnectNotice?.remove();
-      reconnectNotice = undefined;
       if (reason) hideRetiredDocument();
     } finally {
       focusCheck?.abort();
@@ -834,7 +847,6 @@ export function createAccountWorkbenchBrowser(
       invalidateStartupReadRpcs();
       owner.abort(reason);
       businessReads.abort();
-      readAuthorityListeners.clear();
       publishScheduleDirectory(null);
       socket?.close();
     }
@@ -907,6 +919,7 @@ export function createAccountWorkbenchBrowser(
   ) {
     const active = caller ? AbortSignal.any([signal, caller]) : signal;
     active.throwIfAborted();
+    const dispatchedAccount = accountId;
     const reply = await fetch(controls + path, {
       method: 'POST',
       credentials: 'same-origin',
@@ -914,7 +927,7 @@ export function createAccountWorkbenchBrowser(
       redirect: 'error',
       headers,
       signal: active,
-      body: JSON.stringify({ accountId, ...fields }),
+      body: JSON.stringify({ accountId: dispatchedAccount, ...fields }),
     }).catch((error: unknown) => {
       if (path === 'select' && error instanceof TypeError && !active.aborted)
         throw new TemporarySelectionFailure('Session unavailable', {
@@ -923,6 +936,8 @@ export function createAccountWorkbenchBrowser(
       throw error;
     });
     active.throwIfAborted();
+    if (dispatchedAccount !== accountId)
+      throw new DOMException('Superseded account carrier', 'AbortError');
     return acceptAccountReply(reply, active);
   }
 
@@ -936,22 +951,24 @@ export function createAccountWorkbenchBrowser(
       reply.status === 409 &&
       reply.headers.get('x-allrice-account-renew') === '1'
     )
-      cancel('renew');
+      void renewAccount();
     active.throwIfAborted();
     return reply;
   }
 
   async function readDirectory(caller?: AbortSignal, cursor?: string) {
     const before = directory.getDirectory();
+    const requestedAccount = accountId;
     const reply = await request('status', { workspaceId, cursor }, caller);
     signal.throwIfAborted();
     caller?.throwIfAborted();
     if (reply.status === 403) return cancel('denied');
-    if (reply.status === 404) return cancel('renew');
+    if (reply.status === 404) return renewAccount();
     if (!reply.ok) return;
     const current = accountDirectorySchema.parse(await reply.json());
     signal.throwIfAborted();
     caller?.throwIfAborted();
+    if (requestedAccount !== accountId) return false;
     if (
       current.workspace.viewerId !== viewerId ||
       current.workspace.organizationId !== organizationId
@@ -977,13 +994,13 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
-  function showReconnectStatus(mode: 'notice' | 'shield') {
+  function showRetiredStatus() {
     const status = createAccountWaitOverlay(document, {
       title: '正在重新连接…',
       description: '准备好后会自动继续。',
-      reconnect: mode,
+      reconnect: 'shield',
       classes: {
-        surface: mode === 'shield' ? statusCss.reconnectSurface : undefined,
+        surface: statusCss.reconnectSurface,
         card: statusCss.waitCard,
         indicator: statusCss.waitIndicator,
         spinner: statusCss.spinner,
@@ -999,7 +1016,7 @@ export function createAccountWorkbenchBrowser(
 
   function hideRetiredDocument() {
     if (typeof document === 'undefined' || !document.body) return;
-    const shield = showReconnectStatus('shield');
+    const shield = showRetiredStatus();
     const hide = () => {
       for (const child of document.body.children) {
         if (!(child instanceof HTMLElement) || child === shield) continue;
@@ -1028,18 +1045,83 @@ export function createAccountWorkbenchBrowser(
       });
   }
 
-  async function revalidate() {
+  function renewAccount() {
+    if (signal.aborted) return;
+    needsRenewal = true;
+    if (renewal) return renewal;
+    const selection = catalogSelection;
+    if (!selection.threadId || !knownRoot(selection)) return;
+    const previousAccount = accountId;
+    const selectionSignal = currentNavigation.signal;
+    const renewing = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    renewal = (async () => {
+      const reply = acceptAccountReply(
+        await fetch(controls + 'renew', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          redirect: 'error',
+          headers,
+          signal: renewing,
+          body: JSON.stringify({
+            selection,
+            vmId: bootstrap.vmId,
+            manifestSha256: profile.manifestSha256,
+          }),
+        }),
+        renewing,
+      );
+      if (reply.status !== 200) return;
+      const next = accountBootstrapSchema.parse(await reply.json());
+      renewing.throwIfAborted();
+      if (
+        previousAccount !== accountId ||
+        selectionSignal !== currentNavigation.signal ||
+        !sameSelection(selection, catalogSelection) ||
+        !sameSelection(selection, next.initial)
+      )
+        return;
+      if (
+        next.vmId !== bootstrap.vmId ||
+        next.profile.manifestSha256 !== profile.manifestSha256
+      )
+        return;
+      const newCarrier = next.accountId !== accountId;
+      accountId = next.accountId;
+      needsRenewal = false;
+      if (newCarrier) {
+        accountDirectoryFloor = next.directory.revision;
+        navigationPeer.controller.abort();
+        socket?.close();
+        invalidateStartupReadRpcs();
+        catalogFocus?.stop.abort();
+        catalogFocus = undefined;
+      }
+      try {
+        publishDirectory(next.directory, undefined, newCarrier);
+        hostRoot = knownRoot(next.initial);
+      } catch {
+        cancel('denied');
+      }
+    })()
+      .catch(() => {
+        // Native transport owns the next reconnect attempt.
+      })
+      .finally(() => {
+        renewal = undefined;
+      });
+    return renewal;
+  }
+
+  async function revalidate(replaced = false) {
     if (signal.aborted) return;
     reconnectCheck?.abort();
     const check = new AbortController();
     reconnectCheck = check;
     invalidateStartupReadRpcs();
-    invalidateDelegationReads();
-    reconnectNotice ??= showReconnectStatus('notice');
     try {
-      // A status check can retire the document. Only a directory frame with
-      // the replacement peer's ticket can complete reconnection.
-      await readDirectory(check.signal);
+      if (replaced) await renewAccount();
+      else await readDirectory(check.signal);
     } catch {
       // The native transport owns reconnection and backoff.
     } finally {
@@ -1050,18 +1132,11 @@ export function createAccountWorkbenchBrowser(
   function finishReconnect() {
     reconnectCheck?.abort();
     reconnectCheck = undefined;
-    reconnectNotice?.remove();
-    reconnectNotice = undefined;
     if (catalogFocus) {
       catalogFocus.stop.abort();
       catalogFocus = undefined;
       hostRoot = undefined;
     }
-    const previous = businessReads;
-    businessReads = new AbortController();
-    previous.abort();
-    readAuthorityListeners.forEach((listener) => listener());
-    invalidateDelegationReads();
     recheckRetainedAddress();
   }
 
@@ -1205,6 +1280,22 @@ export function createAccountWorkbenchBrowser(
       );
       if (reply.status >= 500)
         throw new TemporarySelectionFailure('Session unavailable');
+      if (reply.status === 404 && !createId && target.threadId) {
+        const problem = await reply.json().catch(() => undefined);
+        active.throwIfAborted();
+        if (
+          missingThreadReply.safeParse(problem).success &&
+          directory
+            .getDirectory()
+            ?.workspace.sessions.some(
+              (row) =>
+                row.id === target.threadId &&
+                !row.archivedAt &&
+                sessionEmployeeKey(row) === target.employeeInstanceId,
+            )
+        )
+          throw new AccountThreadDataUnavailable(target.threadId);
+      }
       if (!reply.ok) throw Error('Session unavailable');
       const body = await reply.json().catch((error: unknown) => {
         if (error instanceof TypeError && !active.aborted)
@@ -1228,7 +1319,7 @@ export function createAccountWorkbenchBrowser(
         workspace.organizationId !== organizationId ||
         workspace.viewerId !== viewerId ||
         workspace.workspaceId !== workspaceId ||
-        receipt.directory.revision < bootstrap.directory.revision ||
+        receipt.directory.revision < accountDirectoryFloor ||
         confirmed.organizationId !== organizationId ||
         confirmed.personId !== viewerId ||
         confirmed.vmId !== bootstrap.vmId ||
@@ -1913,7 +2004,9 @@ export function createAccountWorkbenchBrowser(
   function teamHttpThread(endpoint: string, envelope: string) {
     if (
       !teamSessions.size ||
-      (endpoint !== 'session/page' && endpoint !== 'session/attachment')
+      (endpoint !== 'session/page' &&
+        endpoint !== 'session/attachment' &&
+        endpoint !== 'session/cancel')
     )
       return;
     try {
@@ -1936,7 +2029,9 @@ export function createAccountWorkbenchBrowser(
     signal,
     initial: bootstrap.initial,
     loginSessionId,
-    accountId,
+    get accountId() {
+      return accountId;
+    },
     confirmLogout(expectedSessionId) {
       if (signal.aborted || expectedSessionId !== loginSessionId) return false;
       broadcastAuthEpoch('logout', authSourceId);
@@ -1950,10 +2045,6 @@ export function createAccountWorkbenchBrowser(
       };
     },
     queryReadAuthority: () => businessReads.signal,
-    subscribeQueryReadAuthority(listener) {
-      readAuthorityListeners.add(listener);
-      return () => readAuthorityListeners.delete(listener);
-    },
     brandMediaReadAuthority() {
       // Both replaceable sources abort before handoff. Keep one authority
       // identity across the carrier's hover, grant observation and open.
@@ -1982,7 +2073,9 @@ export function createAccountWorkbenchBrowser(
         },
       },
       management: {
-        scopeId: accountId,
+        get scopeId() {
+          return accountId;
+        },
         directoryPages: {
           hasMore: () => Boolean(directory.getCursor()),
           loadMore: () =>
@@ -1990,10 +2083,8 @@ export function createAccountWorkbenchBrowser(
               // A transient failure leaves the current page and retry cursor intact.
             }),
         },
-        headers: {
-          ...headers,
-          'x-allrice-account-id': accountId,
-          'x-allrice-expected-session-id': loginSessionId,
+        get headers() {
+          return { ...headers, 'x-allrice-account-id': accountId };
         },
         lifetime: signal,
         acceptSessionChangeReply: (reply) => acceptAccountReply(reply, signal),
@@ -2009,6 +2100,40 @@ export function createAccountWorkbenchBrowser(
       openEmployeeSettings() {},
     },
     openThread,
+    async archiveUnavailableThread(selection, caller) {
+      if (selection.workspaceId !== workspaceId)
+        throw Error('Session unavailable');
+      const active = AbortSignal.any([signal, caller]);
+      const dispatchedAccount = accountId;
+      const query = new URLSearchParams({
+        entry: '4.0',
+        workspaceId,
+        employeeInstanceId: selection.employeeInstanceId,
+      });
+      const reply = await fetch(
+        `/api/v1/sessions/${encodeURIComponent(selection.threadId)}?${query}`,
+        {
+          method: 'PATCH',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          redirect: 'error',
+          headers: { ...headers, 'x-allrice-account-id': dispatchedAccount },
+          signal: active,
+          body: JSON.stringify({ archived: true, unavailable: true }),
+        },
+      );
+      active.throwIfAborted();
+      if (dispatchedAccount !== accountId)
+        throw new DOMException('Superseded account carrier', 'AbortError');
+      if (!acceptAccountReply(reply, active).ok)
+        throw Error('Session unavailable');
+      const { session } = (await reply.json()) as {
+        session?: { id?: string; archivedAt?: string };
+      };
+      if (session?.id !== selection.threadId || !session.archivedAt)
+        throw Error('Session unavailable');
+      void refreshDirectory();
+    },
     openBrandMedia,
     retainTeamHistory(root, nativeSessionId, caller) {
       const scoped = AbortSignal.any([signal, caller]);
@@ -2528,10 +2653,15 @@ export function createAccountWorkbenchBrowser(
           (socket && socket.readyState !== WebSocket.CLOSED)
         )
           throw Error('Account connection unavailable');
+        if (needsRenewal) {
+          void renewAccount();
+          throw Error('Account carrier is renewing');
+        }
+        const connectingAccount = accountId;
         const url = new URL('/api/v1/d-entry/account-mux', location.origin);
         url.protocol = expected.protocol;
         url.search = new URLSearchParams({
-          accountId,
+          accountId: connectingAccount,
           organizationId,
           workspaceId,
           brandMedia: '1',
@@ -2622,10 +2752,11 @@ export function createAccountWorkbenchBrowser(
             (event) => {
               if (socket === connecting) {
                 peer.controller.abort();
-                if (event.code === 4401) cancel('sign-in');
-                else if (event.code === 4403) cancel('denied');
-                else if (event.code === 1012) cancel('renew');
-                else void revalidate();
+                if (connectingAccount === accountId) {
+                  if (event.code === 4401) cancel('sign-in');
+                  else if (event.code === 4403) cancel('denied');
+                  else void revalidate(event.code === 1012);
+                }
               }
               resolve();
             },

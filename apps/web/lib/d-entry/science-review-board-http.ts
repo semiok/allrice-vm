@@ -1,5 +1,7 @@
 import {
   ScienceManifestTypeSchema,
+  ScienceCitationRecheckInputSchema,
+  ScienceCitationRecheckResultSchema,
   UuidSchema,
   type RequestContext,
   type StoragePort,
@@ -25,7 +27,8 @@ import {
 import { apiProblem, isRequestValidationError } from '../api-error-response';
 import { extractPgConcurrencyError } from '../execution/responses';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
-import { getRequestContext } from '../identity/session';
+import { cookies } from 'next/headers';
+import { getRequestContext, sessionCookieName } from '../identity/session';
 import { boundedRaster } from '../runtime/raster-preview';
 import { getStorageAdapter } from '../storage/runtime';
 import { workbenchFileHeaders } from '../workbench-files';
@@ -34,6 +37,12 @@ import {
   withEmployeePanelAccessLoss,
 } from './employee-panels-context';
 import { readPanelResourceBytes } from './employee-panels-download';
+import {
+  DEntryWorkerProblem,
+  DEntryWorkerTransportUnavailable,
+  readDEntryWorkerJson,
+  requestScienceCitationRecheck,
+} from './native-worker';
 
 export interface ScienceReviewBoardHttpDependencies {
   memberContext(request: Request): Promise<RequestContext | null>;
@@ -683,6 +692,87 @@ export function createScienceReviewBoardHandlers(
         );
         return applyHeaders(Response.json({ ...result, canWrite }));
       } catch (error) {
+        return mapScienceReviewBoardError(error);
+      }
+    },
+
+    async recheckCitations(
+      request: Request,
+      route: {
+        params: Promise<{ panelEmployeeInstanceId: string; bundleId: string }>;
+      },
+    ): Promise<Response> {
+      try {
+        if (!sameOriginBrowserWrite(request))
+          throw new DataAccessError('authorization_denied');
+        const context = await getRequestContext(request);
+        const token = (await cookies()).get(sessionCookieName)?.value;
+        if (!token || !context?.sessionId || context.actor.type !== 'user')
+          throw new DataAccessError('authentication_required');
+        assertExpectedLoginAndOrgHeaders(request, context);
+        const { panelEmployeeInstanceId, bundleId } = await route.params;
+        const body = ScienceCitationRecheckInputSchema.omit({
+          employeeInstanceId: true,
+          seriesId: true,
+        }).parse(await readBoundedJson(request, 65_536));
+        const employeeInstanceId = UuidSchema.parse(
+          panelEmployeeInstanceId,
+        ).toLowerCase();
+        assertExpectedIdentityHeaders(request, context, body.workspaceId);
+        assertWorkspaceAuthorized(context, body.workspaceId);
+        const seriesId = UuidSchema.parse(bundleId).toLowerCase();
+        const value = await readDEntryWorkerJson(
+          await requestScienceCitationRecheck(
+            { token, context, signal: request.signal },
+            {
+              ...body,
+              employeeInstanceId,
+              seriesId,
+            },
+          ),
+          ScienceCitationRecheckResultSchema.parse,
+        );
+        const checked = new Set(value.items.map(({ doi }) => doi));
+        if (
+          value.organizationId !== context.organizationId ||
+          value.viewerId !== context.actor.id ||
+          value.workspaceId !== body.workspaceId ||
+          value.employeeInstanceId !== employeeInstanceId ||
+          value.seriesId !== seriesId ||
+          value.versionId !== body.versionId ||
+          checked.size !== value.items.length ||
+          checked.size !== new Set(body.dois).size ||
+          !body.dois.every((doi) => checked.has(doi))
+        )
+          throw new DataAccessError('authorization_denied');
+        return applyHeaders(Response.json(value));
+      } catch (error) {
+        if (
+          error instanceof DEntryWorkerTransportUnavailable ||
+          (error instanceof DEntryWorkerProblem && error.status >= 500)
+        )
+          return applyHeaders(
+            apiProblem({
+              status: 503,
+              code: 'DEPENDENCY_UNAVAILABLE',
+              message: 'DOI 核验服务暂时不可用，请稍后重试。',
+              retryable: true,
+            }),
+          );
+        if (error instanceof DEntryWorkerProblem) {
+          if (error.status === 401)
+            return mapScienceReviewBoardError(
+              new DataAccessError('authentication_required'),
+            );
+          if (error.status === 403)
+            return mapScienceReviewBoardError(
+              new DataAccessError('authorization_denied'),
+            );
+          if (error.status === 404)
+            return mapScienceReviewBoardError(
+              new ScienceReviewBoardError('bundle_not_found'),
+            );
+        }
         return mapScienceReviewBoardError(error);
       }
     },
