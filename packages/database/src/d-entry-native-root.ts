@@ -100,7 +100,16 @@ const deny = (): never => {
 };
 type Sql = ReturnType<typeof getDatabase>;
 
-export function projectPin(raw: unknown, identity: DEntryIdentity) {
+export function projectPin<
+  T extends Pick<
+    DEntryIdentity,
+    | 'organizationId'
+    | 'workspaceId'
+    | 'personId'
+    | 'employeeInstanceId'
+    | 'threadId'
+  >,
+>(raw: unknown, identity: T) {
   const pin = pinSchema.parse(raw);
   const birth = pin.identity;
   // Revision/version/release/instance/epoch at birth remain provenance. Current
@@ -735,8 +744,17 @@ export async function archiveUnavailableDEntryAccountSession(
       current.root?.rootOriginDigest !== original.root?.rootOriginDigest
     )
       return deny();
-    await tx`update allrice_chat_sessions set archived_at=clock_timestamp(), pinned_at=null
-      where id=${selection.threadId}`;
+    // The directory uses the same archive timestamp for both operations.
+    // Keep the root-loss reason in the existing audit ledger, atomically.
+    await tx`with retired as (
+      update allrice_chat_sessions set archived_at=clock_timestamp(), pinned_at=null
+      where id=${selection.threadId} returning archived_at
+    )
+    insert into allrice_audit_events
+      (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at)
+    select ${identity.organizationId},${identity.workspaceId},${identity.personId},
+      'session.retire_native_root','chat_session',${selection.threadId},'recorded','native_root_unavailable',archived_at
+    from retired`;
     signal.throwIfAborted();
   });
 }

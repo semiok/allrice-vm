@@ -3584,7 +3584,7 @@ export async function deleteManagedEmployeeMemory(
         const current = await lockPersonalMemory(tx, scope, memoryId);
         assertMemoryPairRevision(current, expected);
         const [row] = await tx<MemoryRow[]>`update allrice_memories
-        set archived_at=now(),updated_at=now(),revision=revision+1 where id=${memoryId} returning *`;
+        set archived_at=statement_timestamp(),updated_at=statement_timestamp(),revision=revision+1 where id=${memoryId} returning *`;
         if (!row) throw new Error('memory archival failed');
         await insertMemoryRevision(tx, context, row, 'archived by owner');
         await audit(

@@ -25,6 +25,9 @@ import {
   type EmployeeContentValidation,
   type EmployeeContentReceipt,
   type EmployeeInstance,
+  type ContentAccessDecision,
+  type ContentPrincipal,
+  type EmployeeRuntimeContent,
   type PlatformEmployeeDefinition,
 } from '@allrice/contracts';
 import type { OrganizationSharedReader } from '../organization-shared-reader.ts';
@@ -34,6 +37,8 @@ import { DataAccessError } from '../data.ts';
 import {
   getContentAccess,
   readContentPrincipal,
+  readContentOwnershipAccess,
+  withContentPrincipalReadSnapshot,
   requireContentMaintenance,
   type ContentIdentity,
 } from '../content-maintenance.ts';
@@ -44,6 +49,7 @@ import {
 } from './employee-instances.ts';
 import {
   resolveEmployeeContentSource,
+  readDetailSourceSnapshot,
   parseContentText,
   type ResolvedContentSource,
 } from './employee-content-sources.ts';
@@ -84,6 +90,28 @@ type ResolvedTarget = {
   employeeId: string;
   versionId: string;
   instanceId: string | null;
+};
+type DetailsVersion = {
+  manifest: unknown;
+  name: string;
+  description: string;
+  workspace_id: string;
+  config_checksum: string;
+};
+type DetailsVersionFacts = {
+  version: DetailsVersion;
+  publication:
+    Awaited<ReturnType<typeof readEmployeeVersionPublication>> | undefined;
+};
+type DetailsContentSnapshot = {
+  version: DetailsVersionFacts;
+  layers: {
+    row: ContentSetRow;
+    active: ContentRevisionRow;
+    candidate: ContentRevisionRow | null;
+    access: ContentAccessDecision;
+  }[];
+  sources: Awaited<ReturnType<typeof readDetailSourceSnapshot>>;
 };
 const emptyManifest: EmployeeContentManifest = {
   schemaVersion: 1,
@@ -136,6 +164,15 @@ async function setDto(
   const candidate = access.canMaintain
     ? await readRevision(sql, row.candidate_revision_id)
     : null;
+  return formatSet(row, access, active, candidate);
+}
+
+function formatSet(
+  row: ContentSetRow,
+  access: ContentAccessDecision,
+  active: ContentRevisionRow | null,
+  candidate: ContentRevisionRow | null,
+) {
   return EmployeeContentSetSchema.parse({
     id: row.id,
     workspaceId: row.workspace_id,
@@ -154,11 +191,13 @@ async function resolveTarget(
   target: ContentTarget,
   sql: ContentSql,
   lock: boolean,
+  qualifiedInstance?: EmployeeInstance,
 ): Promise<ResolvedTarget> {
   let versionId: string;
   const instance =
     target.kind === 'instance'
-      ? await getEmployeeInstance(context, target.instanceId, sql)
+      ? (qualifiedInstance ??
+        (await getEmployeeInstance(context, target.instanceId, sql)))
       : null;
   const [initial] = instance
     ? await sql<{ employee_id: string }[]>`
@@ -181,10 +220,11 @@ async function resolveTarget(
       where id=${instance!.assignmentId} and employee_id=${employeeId} and active ${lock ? sql`for share` : sql``}`;
     if (!assignment) throw new DataAccessError('authorization_denied');
     versionId = assignment.employee_version_id;
-    if (lock)
+    if (lock) {
       await sql`select id from allrice_employee_instances where id=${target.instanceId} for share`;
-    // Publication/revocation may have committed while waiting for the row.
-    await getEmployeeInstance(context, target.instanceId, sql);
+      // Publication/revocation may have committed while waiting for the row.
+      await getEmployeeInstance(context, target.instanceId, sql);
+    }
   } else {
     const [deployment] = await sql<
       { active: boolean; tenant_employee_version_id: string }[]
@@ -225,16 +265,19 @@ async function platformContent(
   context: ContentIdentity,
   target: ResolvedTarget,
   sql: ContentSql,
+  facts?: DetailsVersionFacts,
 ) {
-  const source = await readEmployeeVersionPublication(
-    {
-      organizationId: context.organizationId,
-      workspaceId: context.workspaceId!,
-      employeeId: target.employeeId,
-      versionId: target.versionId,
-    },
-    sql,
-  );
+  const source = facts
+    ? facts.publication
+    : await readEmployeeVersionPublication(
+        {
+          organizationId: context.organizationId,
+          workspaceId: context.workspaceId!,
+          employeeId: target.employeeId,
+          versionId: target.versionId,
+        },
+        sql,
+      );
   if (source) {
     const definition = PlatformEmployeeDefinitionSchema.parse(
       source.definition,
@@ -248,9 +291,11 @@ async function platformContent(
       ],
     };
   }
-  const [legacy] = await sql<
-    { config_checksum: string }[]
-  >`select config_checksum from allrice_employee_versions
+  const [legacy] = facts
+    ? [facts.version]
+    : await sql<
+        { config_checksum: string }[]
+      >`select config_checksum from allrice_employee_versions
     where id=${target.versionId} and employee_id=${target.employeeId}`;
   if (!legacy) throw new DataAccessError('not_found');
   return { revisionId: null, digest: legacy.config_checksum, requirements: [] };
@@ -261,8 +306,10 @@ async function inheritedRows(
   target: ResolvedTarget,
   scope: ContentScope,
   sql: ContentSql,
+  qualifiedPrincipal?: ContentPrincipal,
 ) {
-  const principal = await readContentPrincipal(context, sql);
+  const principal =
+    qualifiedPrincipal ?? (await readContentPrincipal(context, sql));
   if (!principal) throw new DataAccessError('authorization_denied');
   const departmentId =
     scope.scope === 'department' ? scope.departmentId : principal.departmentId;
@@ -288,17 +335,25 @@ async function assemble(
   requireAllLayers = false,
   sharedReader?: OrganizationSharedReader,
   callerSources?: ReturnType<typeof bindCallerSourceQueries>,
+  snapshot?: DetailsContentSnapshot,
 ) {
   if (sharedReader && (candidate || lock || ownership.scope === 'personal'))
     throw new DataAccessError('authorization_denied');
-  const platform = await platformContent(context, target, sql);
-  const rows = sharedReader
-    ? await sql<ContentSetRow[]>`select * from allrice_employee_content_sets
+  const platform = await platformContent(
+    context,
+    target,
+    sql,
+    snapshot?.version,
+  );
+  const rows = snapshot
+    ? snapshot.layers.map(({ row }) => row)
+    : sharedReader
+      ? await sql<ContentSetRow[]>`select * from allrice_employee_content_sets
         where organization_id=${context.organizationId} and workspace_id=${context.workspaceId}
           and employee_id=${target.employeeId} and active_revision_id is not null
           and instance_id is null and (scope='company' or (scope='department' and department_id=${sharedReader.departmentId}))
         order by case scope when 'company' then 0 else 1 end,id`
-    : await inheritedRows(context, target, ownership, sql);
+      : await inheritedRows(context, target, ownership, sql);
   if (candidate) {
     const existing = rows.findIndex((r) => r.id === candidate.row.id);
     if (existing >= 0) rows[existing] = candidate.row;
@@ -322,18 +377,22 @@ async function assemble(
   ) => {
     if (!list.some((old) => exactKey(old) === exactKey(ref))) list.push(ref);
   };
-  for (const row of rows) {
-    const access = sharedReader
-      ? sharedReader.access(contentOwnership(row))
-      : await getContentAccess(context, contentOwnership(row), sql, lock);
+  for (const [index, row] of rows.entries()) {
+    const selected = snapshot?.layers[index];
+    const access =
+      selected?.access ??
+      (sharedReader
+        ? sharedReader.access(contentOwnership(row))
+        : await getContentAccess(context, contentOwnership(row), sql, lock));
     if (!access.canRead) {
       if (requireAllLayers) throw new DataAccessError('authorization_denied');
       continue;
     }
     const rev =
-      row.id === candidate?.row.id
+      selected?.active ??
+      (row.id === candidate?.row.id
         ? candidate.revision
-        : await readRevision(sql, row.active_revision_id);
+        : await readRevision(sql, row.active_revision_id));
     if (!rev) continue;
     dependencies.push({ id: row.id, revisionId: rev.id, digest: rev.digest });
     if (rev.manifest.declaredConflicts.length)
@@ -377,6 +436,7 @@ async function assemble(
         allowDraft: row.id === candidate?.row.id,
         sharedReader,
         callerSources,
+        snapshot: snapshot?.sources,
       });
       if (resolved.issue) issues.push(resolved.issue);
       // Validate the complete candidate, including exact procedure revisions
@@ -1252,6 +1312,7 @@ async function readEffectiveContent(
   instanceId: string,
   tx: ContentTx,
   sharedReader?: OrganizationSharedReader,
+  snapshot?: DetailsContentSnapshot,
 ) {
   const result = await assemble(
     context,
@@ -1268,9 +1329,15 @@ async function readEffectiveContent(
     false,
     false,
     sharedReader,
+    undefined,
+    snapshot,
   );
-  const layers = [];
-  for (const row of result.rows) {
+  const layers = snapshot
+    ? snapshot.layers.map(({ row, access, active, candidate }) =>
+        formatSet(row, access, active, candidate),
+      )
+    : [];
+  for (const row of snapshot ? [] : result.rows) {
     if (sharedReader) {
       const access = sharedReader.access(contentOwnership(row));
       if (!access.canRead) continue;
@@ -1304,6 +1371,119 @@ async function readEffectiveContent(
   });
 }
 
+async function readDetailsVersion(
+  context: EmployeeContentContext,
+  target: ResolvedTarget,
+  tx: ContentTx,
+) {
+  const [version] = await tx<DetailsVersion[]>`
+    select manifest,name,description,workspace_id,config_checksum from allrice_employee_versions
+    where id=${target.versionId} and employee_id=${target.employeeId}
+      and organization_id=${context.organizationId} and workspace_id=${context.workspaceId}`;
+  if (!version) throw new DataAccessError('not_found');
+  return version;
+}
+
+async function readDetailsContentSnapshot(
+  context: EmployeeContentContext,
+  target: ResolvedTarget,
+  instance: EmployeeInstance,
+  principal: ContentPrincipal,
+  tx: ContentTx,
+): Promise<DetailsContentSnapshot> {
+  const owner: ContentScope = {
+    scope: 'personal',
+    organizationId: context.organizationId,
+    ownerId: context.actor.id,
+  };
+  const version = await readDetailsVersion(context, target, tx);
+  const publication = await readEmployeeVersionPublication(
+    {
+      organizationId: context.organizationId,
+      workspaceId: version.workspace_id,
+      employeeId: target.employeeId,
+      versionId: target.versionId,
+    },
+    tx,
+  );
+  const rows = await inheritedRows(context, target, owner, tx, principal);
+  const ownerships = rows.map(contentOwnership);
+  const accessByOwner = await readContentOwnershipAccess(
+    tx,
+    principal,
+    ownerships,
+  );
+  const accessible = rows.flatMap((row, index) => {
+    const access = accessByOwner.get(ownerships[index]!)!;
+    return access.canRead ? [{ row, access }] : [];
+  });
+  const ids = accessible.flatMap(({ row, access }) =>
+    [
+      row.active_revision_id,
+      access.canMaintain ? row.candidate_revision_id : null,
+    ].filter((id): id is string => id !== null),
+  );
+  const revisions = new Map(
+    ids.length
+      ? (
+          await tx<ContentRevisionRow[]>`
+    select * from allrice_employee_content_revisions where id=any(${ids}::uuid[])
+      and set_id=any(${accessible.map(({ row }) => row.id)}::uuid[])`
+        ).map((row) => [
+          row.id,
+          {
+            ...row,
+            manifest: EmployeeContentManifestSchema.parse(row.manifest),
+          },
+        ])
+      : [],
+  );
+  function revision(row: ContentSetRow, id: string) {
+    const value = revisions.get(id);
+    if (!value || value.set_id !== row.id)
+      throw new DataAccessError('not_found');
+    return value;
+  }
+  const layers = accessible.map(({ row, access }) => ({
+    row,
+    access,
+    active: revision(row, row.active_revision_id!),
+    candidate:
+      access.canMaintain && row.candidate_revision_id
+        ? revision(row, row.candidate_revision_id)
+        : null,
+  }));
+  const runtimeLayers: EmployeeRuntimeContent['layers'] = layers.map(
+    ({ row, active }) => ({
+      setId: row.id,
+      revisionId: active.id,
+      digest: active.digest,
+      ownership: contentOwnership(row),
+      common: active.manifest.common,
+      scenes: active.manifest.scenes,
+    }),
+  );
+  const sources = await readDetailSourceSnapshot(
+    tx,
+    context,
+    principal,
+    {
+      employeeId: target.employeeId,
+      instanceId: instance.id,
+      assignmentId: instance.assignmentId,
+      custom: instance.kind === 'custom',
+    },
+    layers.flatMap(({ row, active }) =>
+      scopedRefs(active.manifest).map((entry) => ({
+        ...entry,
+        ownership: contentOwnership(row),
+      })),
+    ),
+    { layers: runtimeLayers },
+  );
+  return { version: { version, publication }, layers, sources };
+}
+
 async function readDetailsProfile(
   context: EmployeeContentContext,
   target: ResolvedTarget,
@@ -1314,20 +1494,11 @@ async function readDetailsProfile(
   tx: ContentTx,
   canMaintainPersonal: boolean,
   ownerView = true,
+  facts?: DetailsVersionFacts,
+  ownerInstance?: EmployeeInstance,
 ) {
   const instanceId = instance.id;
-  const [row] = await tx<
-    {
-      manifest: unknown;
-      name: string;
-      description: string;
-      workspace_id: string;
-    }[]
-  >`
-      select manifest,name,description,workspace_id from allrice_employee_versions
-      where id=${target.versionId} and employee_id=${target.employeeId}
-        and organization_id=${context.organizationId} and workspace_id=${context.workspaceId}`;
-  if (!row) throw new DataAccessError('not_found');
+  const row = facts?.version ?? (await readDetailsVersion(context, target, tx));
   const parsed = EmployeeManifestSchema.safeParse(row.manifest);
   const manifest = parsed.success ? parsed.data : null;
   // Current detail authority was checked above. A missing/unverified platform
@@ -1344,15 +1515,17 @@ async function readDetailsProfile(
     instance.source.kind === 'platform' &&
     instance.source.employeeVersionId === target.versionId
   ) {
-    const publication = await readEmployeeVersionPublication(
-      {
-        organizationId: context.organizationId,
-        workspaceId: row.workspace_id,
-        employeeId: target.employeeId,
-        versionId: target.versionId,
-      },
-      tx,
-    );
+    const publication = facts
+      ? facts.publication
+      : await readEmployeeVersionPublication(
+          {
+            organizationId: context.organizationId,
+            workspaceId: row.workspace_id,
+            employeeId: target.employeeId,
+            versionId: target.versionId,
+          },
+          tx,
+        );
     const definition = PlatformEmployeeDefinitionSchema.safeParse(
       publication?.definition,
     );
@@ -1409,7 +1582,7 @@ async function readDetailsProfile(
     ownerView &&
     instance.kind === 'general' &&
     (await isBaseRiceInstance(
-      await getEmployeeInstance(context, instance.id, tx),
+      ownerInstance ?? (await getEmployeeInstance(context, instance.id, tx)),
       tx,
     ));
   const custom = instance.kind === 'custom' || rice ? personal : {};
@@ -1512,28 +1685,49 @@ export async function getEmployeeDetails(
   db = getDatabase(),
 ) {
   const instanceId = UuidSchema.parse(instanceIdInput);
-  return db.begin('isolation level repeatable read read only', async (tx) => {
-    const target = await resolveTarget(
-      context,
-      { kind: 'instance', instanceId },
-      tx,
-      false,
-    );
-    const instance = await getEmployeeInstance(context, instanceId, tx);
-    const principal = await readContentPrincipal(context, tx);
-    return EmployeeDetailsSchema.parse({
-      profile: {
-        canManageMemory:
-          principal?.writable === true && builtinModules['employee-memory'],
-        ...(await readDetailsProfile(
+  return db.begin('isolation level repeatable read read only', (tx) =>
+    withContentPrincipalReadSnapshot(tx, context, async () => {
+      const instance = await getEmployeeInstance(context, instanceId, tx);
+      const target = await resolveTarget(
+        context,
+        { kind: 'instance', instanceId },
+        tx,
+        false,
+        instance,
+      );
+      const principal = await readContentPrincipal(context, tx);
+      if (!principal) throw new DataAccessError('authorization_denied');
+      const snapshot = await readDetailsContentSnapshot(
+        context,
+        target,
+        instance,
+        principal,
+        tx,
+      );
+      return EmployeeDetailsSchema.parse({
+        profile: {
+          canManageMemory:
+            principal.writable && builtinModules['employee-memory'],
+          ...(await readDetailsProfile(
+            context,
+            target,
+            instance,
+            tx,
+            principal.writable,
+            true,
+            snapshot.version,
+            instance,
+          )),
+        },
+        content: await readEffectiveContent(
           context,
           target,
-          instance,
+          instanceId,
           tx,
-          principal?.writable === true,
-        )),
-      },
-      content: await readEffectiveContent(context, target, instanceId, tx),
-    });
-  });
+          undefined,
+          snapshot,
+        ),
+      });
+    }),
+  );
 }

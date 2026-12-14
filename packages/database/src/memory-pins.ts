@@ -39,7 +39,8 @@ type Caller = { messageId: string; sessionId?: string };
 export type SourceQualifier = (
   rows: Origin[],
   roots: ReadonlyMap<string, unknown>,
-) => Promise<LockedPrincipal | void>;
+) => Promise<{ allowed: ReadonlySet<string>; principal?: LockedPrincipal }>;
+type SourceMode = 'resident' | ReadonlyMap<string, string>;
 
 export async function lockOrigins(
   tx: Tx,
@@ -49,14 +50,46 @@ export async function lockOrigins(
   caller?: Caller,
   lockedPrincipal?: LockedPrincipal,
 ) {
+  return (
+    await qualifyMemoryOrigins(tx, s, rows, {
+      qualify,
+      caller,
+      lockedPrincipal,
+    })
+  ).permitted;
+}
+
+export async function qualifyMemoryOrigins(
+  tx: Tx,
+  s: EmployeeMemoryScope,
+  rows: Origin[],
+  {
+    qualify,
+    caller,
+    lockedPrincipal,
+    sourceMode,
+    lock = true,
+  }: {
+    qualify?: SourceQualifier;
+    caller?: Caller;
+    lockedPrincipal?: LockedPrincipal;
+    sourceMode?: SourceMode;
+    lock?: boolean;
+  },
+) {
   // Resolve aliases first: multiple messages, checkpoints, the caller and a
   // native root may refer to the same session. Only the ordered set takes locks.
   const keys = new Map<string, { kind: string; id: string }>();
+  const archivedThreads = new Set<string>();
   for (const row of rows) {
     if (row.native_source) {
       if (qualify) {
-        const id = nativeMemorySource(row.metadata)?.threadId;
-        if (id) keys.set('native:' + id, { kind: 'native', id });
+        const id = nativeMemorySource(row.metadata, true)?.threadId;
+        if (id) {
+          keys.set('native:' + id, { kind: 'native', id });
+          if (sourceMode === 'resident' || sourceMode?.has(row.id))
+            archivedThreads.add(id);
+        }
       }
     } else if (
       row.source_id &&
@@ -72,9 +105,16 @@ export async function lockOrigins(
   const origins = [...keys.values()];
   const allowed = new Set<string>();
   const roots = new Map<string, unknown>();
+  const archiveByThread = new Map<string, string>();
   if (origins.length) {
     const found = await tx<
-      { kind: string; id: string; session_id: string; root: unknown }[]
+      {
+        kind: string;
+        id: string;
+        session_id: string;
+        root: unknown;
+        archive: string | null;
+      }[]
     >`
  with sources as materialized (
  select k.kind,k.id,case when k.kind='native' then k.id else coalesce(msg.session_id,cp.session_id) end session_id
@@ -82,21 +122,43 @@ export async function lockOrigins(
  left join allrice_messages msg on (k.kind='message' or (k.kind='caller' and msg.role='user')) and msg.id=k.id and msg.organization_id=${s.organizationId} and msg.workspace_id=${s.workspaceId} and msg.owner_id=${s.ownerId}
  left join allrice_context_checkpoints cp on k.kind='checkpoint' and cp.id=k.id and cp.organization_id=${s.organizationId} and cp.workspace_id=${s.workspaceId} and cp.owner_id=${s.ownerId}
  ), locked as materialized (
- select s.id,s.execution_generation,s.d_entry_native_root from allrice_chat_sessions s
+ select s.id,s.execution_generation,s.d_entry_native_root,s.archived_at,s.visibility
+ from allrice_chat_sessions s
  where s.id in (select session_id from sources) and s.organization_id=${s.organizationId} and s.workspace_id=${s.workspaceId} and s.owner_id=${s.ownerId}
- and coalesce(s.employee_instance_id,s.employee_assignment_id)=${s.instanceId} and s.archived_at is null
- order by s.id for share of s)
- select k.kind,k.id,s.id session_id,case when k.kind='native' then s.d_entry_native_root end root
- from sources k join locked s on k.session_id=s.id where k.kind<>'native' or s.execution_generation='4.0'`;
+ and coalesce(s.employee_instance_id,s.employee_assignment_id)=${s.instanceId}
+ and (s.archived_at is null ${
+   archivedThreads.size
+     ? tx`or s.id=any(${[...archivedThreads]}::uuid[])`
+     : tx``
+ })
+ order by s.id ${lock ? tx`for share of s` : tx``})
+ select k.kind,k.id,s.id session_id,case when k.kind='native' then s.d_entry_native_root end root,
+   to_char(s.archived_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') archive
+ from sources k join locked s on k.session_id=s.id
+ where (k.kind<>'native' and s.archived_at is null)
+   or (k.kind='native' and s.execution_generation='4.0' and s.visibility='private')`;
     for (const row of found) {
-      if (row.kind === 'native') roots.set(row.session_id, row.root);
-      else if (
+      if (row.kind === 'native') {
+        roots.set(row.session_id, row.root);
+        if (row.archive) archiveByThread.set(row.session_id, row.archive);
+      } else if (
         row.kind !== 'caller' ||
         !caller?.sessionId ||
         caller.sessionId === row.session_id
       )
         allowed.add(row.kind + ':' + row.id);
     }
+  }
+  if (archiveByThread.size) {
+    // Retirement may commit while the session SHARE above waits. Read the
+    // audit row in the next statement, with the archive timestamp locked.
+    const retired = await tx<{ id: string }[]>`
+      select s.id from allrice_chat_sessions s join allrice_audit_events e
+        on e.organization_id=s.organization_id and e.occurred_at=s.archived_at
+        and e.workspace_id=s.workspace_id and e.actor_id=s.owner_id and e.resource_id=s.id
+      where s.id=any(${[...archiveByThread.keys()]}::uuid[])
+        and e.resource_type='chat_session' and e.action='session.retire_native_root'`;
+    for (const { id } of retired) roots.delete(id);
   }
   if (caller && !allowed.has('caller:' + caller.messageId))
     throw new DataAccessError('authorization_denied');
@@ -113,7 +175,7 @@ export async function lockOrigins(
   if (files.length) {
     // The native caller and Broker lock the owner before the instance and
     // source sessions. Reuse that transaction's principal for file policies.
-    const held = lockedPrincipal ?? qualified;
+    const held = lockedPrincipal ?? qualified?.principal;
     if (held && held.workspaceId !== s.workspaceId)
       throw new DataAccessError('authorization_denied');
     const principal =
@@ -125,7 +187,7 @@ export async function lockOrigins(
           actor: { type: 'user', id: s.ownerId },
         },
         tx,
-        true,
+        lock,
       ));
     if (
       principal?.organizationId === s.organizationId &&
@@ -135,7 +197,7 @@ export async function lockOrigins(
         tx,
         principal,
         files,
-        true,
+        lock,
       );
       const science = await scienceReceiptSchemaReady(tx);
       // Ordinary files exclude knowledge, company and brand-media retained copies.
@@ -151,15 +213,29 @@ export async function lockOrigins(
  and not exists(select 1 from allrice_company_asset_materials a where a.object_id=o.id)
  and not exists(select 1 from allrice_company_run_assets a where a.material_object_id=o.id)
  ${science ? tx`and not exists(select 1 from allrice_science_delivery_receipts r where r.organization_id=o.organization_id and r.workspace_id=o.workspace_id and r.draft_object_id=o.id and r.deliverable_version_id is null)` : tx``}
- order by o.id for share of o,w`;
+ order by o.id ${lock ? tx`for share of o,w` : tx``}`;
       for (const { id } of found)
         if (policy.get(id)?.canRead !== false) allowed.add('file:' + id);
     }
   }
-  return (r: Origin) =>
-    !['message', 'checkpoint', 'file'].includes(r.source_type) ||
-    r.native_source ||
-    allowed.has(r.source_type + ':' + r.source_id);
+  const archive = (row: Origin) =>
+    archiveByThread.get(nativeMemorySource(row.metadata, true)?.threadId ?? '');
+  return {
+    archive,
+    permitted(row: Origin) {
+      if (row.native_source && qualify)
+        return (
+          qualified?.allowed.has(row.id) === true &&
+          (sourceMode === 'resident' ||
+            archive(row) === sourceMode?.get(row.id))
+        );
+      return (
+        !['message', 'checkpoint', 'file'].includes(row.source_type) ||
+        row.native_source ||
+        allowed.has(row.source_type + ':' + row.source_id)
+      );
+    },
+  };
 }
 export type SourceCheck = (r: Origin) => boolean;
 export function retryMemorySource(): never {
@@ -173,6 +249,7 @@ export async function prepareMemoryOrigins(
   operationKey?: string,
   caller?: Caller,
   lockedPrincipal?: LockedPrincipal,
+  pins?: readonly MemoryIndexPin[],
 ) {
   // Locate both the result and the predecessor before the scope order lock.
   // Never use the creator's metadata as proof of the modifying invocation.
@@ -187,14 +264,17 @@ export async function prepareMemoryOrigins(
         >`select m.id,m.source_type,m.source_id,m.metadata,m.metadata ? ${nativeMemoryMetadataKey} native_source
  from allrice_memories m where (m.id=any(${ids}::uuid[]) ${prior}) and ${ordinaryMemoryPredicate(tx, s)}`
       : [];
-  const permitted = await lockOrigins(
-    tx,
-    s,
-    before,
+  const sourceMode = new Map(
+    pins?.flatMap((pin) =>
+      pin.sourceArchive ? [[pin.id, pin.sourceArchive] as const] : [],
+    ) ?? [],
+  );
+  const { permitted } = await qualifyMemoryOrigins(tx, s, before, {
     qualify,
     caller,
     lockedPrincipal,
-  );
+    sourceMode,
+  });
   const checked = new Map(before.map((row) => [row.id, identity(row)]));
   return (row: Origin) => {
     if (checked.get(row.id) !== identity(row)) retryMemorySource();
@@ -219,7 +299,18 @@ export async function loadMemoryPins(
   const fields = tx`m.id,m.source_type,m.source_id,m.metadata,m.metadata ? ${nativeMemoryMetadataKey} native_source`;
   const where = tx`${ordinaryMemoryPredicate(tx, s)} and ${activeMemory(tx)} and (m.expires_at is null or m.expires_at>clock_timestamp())`;
   const ids = pins.map((p) => p.id);
-  const permitted = check ?? (await prepareMemoryOrigins(tx, s, ids, qualify));
+  const permitted =
+    check ??
+    (await prepareMemoryOrigins(
+      tx,
+      s,
+      ids,
+      qualify,
+      undefined,
+      undefined,
+      undefined,
+      pins,
+    ));
   const rows = await tx<
     Row[]
   >`select ${fields},m.archived_at,m.revision current_revision,m.summary current_summary,m.details current_details,r.summary,r.details

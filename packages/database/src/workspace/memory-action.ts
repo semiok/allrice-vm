@@ -216,6 +216,7 @@ type ActionSource = {
   metadata: Record<string, JSONValue>;
   sourceDigest: string;
   factSource: string;
+  reauthorizedBy?: string;
 };
 type Snapshot = {
   rootContextRef: string;
@@ -284,8 +285,21 @@ export async function applyMemoryAction(
  ((m.archived_at is null and ${activeMemory(tx)} and (m.expires_at is null or m.expires_at>clock_timestamp())
  and (m.id=any(${ids}::uuid[]) ${pair ? tx`or m.summary=${pair.summary}` : tx``})) ${
    pair
-     ? tx`or (m.archived_at is not null and m.lifecycle_state='durable' and m.summary=${pair.summary}
- and m.metadata->>'factSource'=${source.factSource} and m.details is not distinct from ${pair.details}::text)`
+     ? tx`or (m.archived_at is not null
+ and ((m.summary=${pair.summary} and (m.details is null or m.details is not distinct from ${pair.details}::text))
+   or (m.details is not null and m.details=${pair.details}::text)
+   or exists (
+     select 1 from allrice_memory_revisions old
+     where old.memory_id=m.id and old.organization_id=m.organization_id and old.workspace_id=m.workspace_id
+       and ((old.summary=${pair.summary} and (old.details is null or old.details is not distinct from ${pair.details}::text))
+         or (old.details is not null and old.details=${pair.details}::text))
+   ))
+ and (m.metadata->>'factSource' is not distinct from ${source.factSource}
+   or not exists (
+     select 1 from allrice_runs r where r.id=${source.reauthorizedBy ?? null}::uuid
+       and r.organization_id=m.organization_id and r.workspace_id=m.workspace_id
+       and r.owner_id=m.owner_id and r.created_at>m.archived_at
+   )))`
      : tx``
  })
  order by m.id for update of m`;

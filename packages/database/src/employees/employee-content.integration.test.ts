@@ -26,7 +26,10 @@ import {
 } from '../reference-runtime.ts';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { WorkflowDefinitionSchema } from '@allrice/contracts';
+import {
+  EmployeeDetailsSchema,
+  WorkflowDefinitionSchema,
+} from '@allrice/contracts';
 import type {
   EmployeeContentMutation,
   EmployeeContentReference,
@@ -82,6 +85,7 @@ import {
   mutateCompanyAsset,
 } from '../company-assets.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
+import { traceMemory } from '../memory-performance.fixture.ts';
 import { sceneSkillFixture } from './employee-scene-skills.fixture.ts';
 import { seedHistoricalEmployeeContent } from './employee-method-history.fixture.ts';
 import {
@@ -5118,6 +5122,139 @@ suite(
         )[0]?.revision,
       ).toBe(saved.revision);
     });
+    it('MET-308 bounds actual detail SQL for 0, 1, 8 and 50 references across the three authorized layers', async () => {
+      const s = await setup();
+      const sources = Array.from({ length: 50 }, (_, i) =>
+        text(`Detail fact ${i}`),
+      );
+      const partitions = [
+        {
+          setId: randomUUID(),
+          ownership: {
+            scope: 'company' as const,
+            organizationId: s.company.organizationId,
+          },
+          target: { kind: 'employee' as const, employeeId: s.employeeId },
+          start: 0,
+          end: 16,
+        },
+        {
+          setId: randomUUID(),
+          ownership: {
+            scope: 'department' as const,
+            organizationId: s.company.organizationId,
+            departmentId: s.dept.id,
+          },
+          target: { kind: 'employee' as const, employeeId: s.employeeId },
+          start: 16,
+          end: 32,
+        },
+        {
+          setId: s.base.setId,
+          ownership: s.base.ownership,
+          target: s.base.target,
+          start: 32,
+          end: 50,
+        },
+      ];
+      const allRefs = sources.map(
+        ({ contentId, revisionId, kind, title, body }) => ({
+          contentId,
+          revisionId,
+          sourceKind: kind,
+          digest: runtimePolicyDigest({ kind, title, body }),
+        }),
+      );
+      for (const layer of partitions) {
+        const { start, end, ...target } = layer;
+        for (let offset = start; offset < end; offset += 16) {
+          const textEdits = sources.slice(offset, Math.min(end, offset + 16));
+          await seedHistoricalEmployeeContent(
+            f.db,
+            s.a,
+            s.draft({
+              ...target,
+              textEdits,
+              manifest: {
+                schemaVersion: 1,
+                common: textEdits.map(({ contentId }) => ({
+                  sourceKind: 'draft_text',
+                  contentId,
+                })),
+                scenes: [],
+                declaredConflicts: [],
+              },
+            }),
+            { active: true },
+          );
+        }
+      }
+      const counts: number[] = [];
+      const endpoint =
+        '../../../../apps/web/app/api/v1/employee-instances/[id]/content/route.ts';
+      const { GET } = (await import(endpoint)) as {
+        GET(
+          request: Request,
+          args: { params: Promise<{ id: string }> },
+        ): Promise<Response>;
+      };
+      browser.context = s.a;
+      for (const total of [0, 1, 8, 50]) {
+        for (const { start, end, ...target } of partitions) {
+          const common = allRefs.slice(
+            start,
+            Math.max(start, Math.min(end, total)),
+          );
+          await seedHistoricalEmployeeContent(
+            f.db,
+            s.a,
+            s.draft({
+              ...target,
+              manifest: {
+                schemaVersion: 1,
+                common,
+                scenes: [],
+                declaredConflicts: [],
+              },
+            }),
+            { active: true },
+          );
+        }
+        const scalar = await getEffectiveEmployeeContent(s.a, s.instance.id);
+        const trace = await traceMemory(f.db);
+        try {
+          const response = await trace.measure('employee-detail', total, () =>
+            GET(
+              new Request(
+                `http://localhost/api/v1/employee-instances/${s.instance.id}/content`,
+              ),
+              { params: Promise.resolve({ id: s.instance.id }) },
+            ),
+          );
+          expect(response.status).toBe(200);
+          expect(response.headers.get('cache-control')).toBe(
+            'private, no-store',
+          );
+          expect(response.headers.has('x-allrice-request-id')).toBe(true);
+          const details = EmployeeDetailsSchema.parse(await response.json());
+          counts.push(trace.queries().length);
+          expect(details.content).toEqual(scalar);
+          expect(details.content.layers).toHaveLength(3);
+          expect(details.content.sources).toHaveLength(total);
+          expect(
+            details.content.sources.every((source) => source.available),
+          ).toBe(true);
+        } finally {
+          await trace.close();
+        }
+      }
+      expect(counts[0]).toBeLessThanOrEqual(counts[1]!);
+      expect(counts[1]).toBe(counts[2]);
+      // The 50-reference sample also includes department-owned assets.
+      expect(counts[3]! - counts[1]!).toBeLessThanOrEqual(1);
+      expect(Math.max(...counts)).toBeLessThanOrEqual(20);
+    });
+
     it('MET182 current details bind persona, general preferences and effective content to one authorized instance', async () => {
       const s = await setup();
       const rule = text('DETAILS_ACTIVE_RULE');

@@ -1,5 +1,6 @@
 import {
-  residentRows,
+  qualifiedResidentRows,
+  residentCandidates,
   touchRecalled,
 } from './workspace/employee-memory-read.ts';
 /** Memory-owned native operations. Workflow's original dedicated caller owns
@@ -18,6 +19,9 @@ import {
   PersonalMemoryPairSchema,
   RememberPersonalMemoryInputSchema,
   MemoryClassSchema,
+  NativeMemoryFactProofSchema,
+  nativeMemoryActionFields,
+  nativeMemoryRememberVersion,
   type MemoryIndexPin,
   RunMemoryContextV2StateSchema,
   StoredHumanSourceSelectorProjectionSchema,
@@ -154,6 +158,7 @@ const ExecutionFactSchema = z
     parentSessionRef: z.string().min(1).nullable(),
     moduleConfigRevisionRef: z.string().min(1),
     moduleOrigin: MemoryRuntimeModuleOriginSchema,
+    memoryFact: NativeMemoryFactProofSchema.optional(),
   })
   .strict();
 
@@ -289,6 +294,7 @@ type BoundMemory = {
   current: CurrentEmployeeBusinessProjection;
 };
 type MemoryOrigin = {
+  id: string;
   source_type: string;
   source_id: string | null;
   metadata: unknown;
@@ -380,10 +386,11 @@ async function caller<T>(
 function qualifier(bound: BoundMemory, signal: AbortSignal) {
   return async (rows: MemoryOrigin[], roots: ReadonlyMap<string, unknown>) => {
     const stored = rows.flatMap((row) => {
-      const x = nativeMemorySource(row.metadata);
+      const x = nativeMemorySource(row.metadata, true);
       return x ? [x] : [];
     });
-    if (!stored.length) return bound.principal;
+    const allowed = new Set<string>();
+    if (!stored.length) return { allowed, principal: bound.principal };
     const keys = new Map(
       stored.map((x) => [
         x.nativeCall.callRef,
@@ -392,18 +399,33 @@ function qualifier(bound: BoundMemory, signal: AbortSignal) {
     );
     const current = await bound.reads.storedSources([...keys.values()], roots);
     const byRef = new Map(current.map((x) => [x.nativeCall.callRef, x]));
-    for (const row of rows)
-      await requireStoredNativeMemorySource(
-        {
-          async storedSource(s) {
-            return byRef.get(s.nativeCall.callRef) ?? denied();
-          },
-        },
-        bound.scope,
-        row,
-        signal,
-      );
-    return bound.principal;
+    for (const row of rows) {
+      try {
+        if (
+          await requireStoredNativeMemorySource(
+            {
+              async storedSource(s) {
+                return byRef.get(s.nativeCall.callRef) ?? denied();
+              },
+            },
+            bound.scope,
+            row,
+            signal,
+          )
+        )
+          allowed.add(row.id);
+      } catch (error) {
+        if (
+          !(error instanceof z.ZodError) &&
+          !(
+            error instanceof DataAccessError &&
+            error.code === 'authorization_denied'
+          )
+        )
+          throw error;
+      }
+    }
+    return { allowed, principal: bound.principal };
   };
 }
 async function executionFor(
@@ -468,7 +490,14 @@ async function draft(
   execution: MemoryRuntimeExecution,
   signal: AbortSignal,
 ): Promise<MemoryContextStorageDraft> {
-  const { rows: ordinary } = await residentRows(bound.tx, bound.scope, true);
+  const candidates = await residentCandidates(bound.tx, bound.scope);
+  const ordinary = await qualifiedResidentRows(
+    bound.tx,
+    bound.scope,
+    candidates,
+    qualifier(bound, signal),
+    { lock: true, keepFileForStrictPinCheck: true },
+  );
   signal.throwIfAborted();
   const pairs = ordinary.map((row) => {
     const pair = PersonalMemoryPairSchema.parse({
@@ -485,12 +514,14 @@ async function draft(
     revision: row.revision,
     pairDigest: memoryPairDigest(pairs[i]!),
     hasDetails: row.details !== null,
+    ...(row.sourceArchive && { sourceArchive: row.sourceArchive }),
   }));
   const document = renderNativeMemoryIndexV2(pairs, pins);
   const bytes = Buffer.byteLength(document, 'utf8');
   if (bound.current.module.kind !== 'builtin') return denied();
   return {
     origin: contextOrigin(execution),
+    candidates: candidates.map(({ id, revision }) => ({ id, revision })),
     document,
     state: RunMemoryContextV2StateSchema.parse({
       schemaVersion: 2,
@@ -686,6 +717,14 @@ export async function rememberNativeEmployeeMemory(
     async (bound) => {
       const execution = await executionFor(bound, target, signal);
       const selector = callSelector(execution);
+      const hasFactProof =
+        execution.memoryFact?.actionDigest ===
+        runtimePolicyDigest(nativeMemoryActionFields(pair));
+      if (
+        selector.nativeCall.toolVersion === nativeMemoryRememberVersion &&
+        !hasFactProof
+      )
+        return denied();
       const source = requireSource(
         selector,
         await bound.reads.adopted(selector),
@@ -717,6 +756,9 @@ export async function rememberNativeEmployeeMemory(
           metadata: { [nativeMemoryMetadataKey]: metadata },
           sourceDigest: runtimePolicyDigest(metadata),
           factSource: runtimePolicyDigest([source.threadId, source.sourceRef]),
+          ...(hasFactProof &&
+            pair.action !== 'forget' &&
+            pair.rememberInstruction && { reauthorizedBy: source.b }),
         },
         check,
         async () => {

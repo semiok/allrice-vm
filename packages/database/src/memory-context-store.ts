@@ -31,7 +31,10 @@ import {
 import { MemoryContextError } from './run-memory-context.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
 import { MemoryRuntimeModuleOriginSchema } from './memory-runtime-binding.ts';
-import { residentPrefix } from './workspace/employee-memory-read.ts';
+import {
+  residentCandidates,
+  residentPrefix,
+} from './workspace/employee-memory-read.ts';
 import { memoryPairDigest } from './workspace/employee-memory-primitives.ts';
 
 type MemorySql = Sql | TransactionSql;
@@ -74,6 +77,7 @@ export type MemoryContextStorageDraft = {
   origin: z.infer<typeof MemoryContextStorageOriginSchema>;
   document: string;
   state: RunMemoryContextV2State;
+  candidates?: ReadonlyArray<Pick<MemoryIndexPin, 'id' | 'revision'>>;
 };
 type StoredRow = {
   id: string;
@@ -133,6 +137,9 @@ export async function prepareMemoryContext(
     pins.map((p) => p.id),
     qualify,
     operationKey,
+    undefined,
+    undefined,
+    pins,
   );
   return { check, draft };
 }
@@ -294,13 +301,15 @@ export async function issueMemoryContextStorage(
   }
   if (!draft) return unavailable();
   if (typeof draftInput === 'function') {
-    const { prefix } = await residentPrefix(tx, key);
+    const prefix = draft.candidates
+      ? await residentCandidates(tx, key)
+      : (await residentPrefix(tx, key)).prefix;
+    const expected = draft.candidates ?? draft.state.pins;
     if (
-      prefix.length !== draft.state.pins.length ||
+      prefix.length !== expected.length ||
       prefix.some(
         (row, i) =>
-          row.id !== draft.state.pins[i]?.id ||
-          row.revision !== draft.state.pins[i]?.revision,
+          row.id !== expected[i]?.id || row.revision !== expected[i]?.revision,
       )
     )
       throw Object.assign(Error('resident selection changed'), {

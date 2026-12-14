@@ -1732,6 +1732,8 @@ suite(
           code: 'MEMORY_CONTEXT_UNAVAILABLE',
         });
         expect(await f.state()).toEqual(before);
+        await f.change({ first_allowed: true });
+        expect(await newIndex(f)).not.toContain('Pinned legacy source');
       },
     );
 

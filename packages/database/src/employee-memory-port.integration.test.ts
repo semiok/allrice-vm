@@ -184,7 +184,11 @@ suite('memory public management port: real transactions without a Run', () => {
         requests.push(body);
         let response: Response;
         try {
-          if (url.pathname === '/api/v1/memories') {
+          if (url.pathname === '/api/v1/memories/check') {
+            response = Response.json(
+              await port.checkReceipt(f.context, body, requestSignal()),
+            );
+          } else if (url.pathname === '/api/v1/memories') {
             response = Response.json(
               await port.create(
                 f.context,
@@ -745,7 +749,7 @@ suite('memory public management port: real transactions without a Run', () => {
     expect(await snapshot(saved.memory.id)).toEqual(before);
   });
 
-  it.each(['create', 'edit', 'draft edit', 'withdraw'] as const)(
+  it.each(['create', 'edit', 'draft edit'] as const)(
     'retains the real client %s key and CAS through post-commit revocation, a later denial and recovery',
     async (action) => {
       const f = await setup(),
@@ -785,10 +789,7 @@ suite('memory public management port: real transactions without a Run', () => {
         summary: '周报先给风险与下一步',
         details: '限定为当前员工工作周报',
       };
-      const invoke = () =>
-        action === 'withdraw'
-          ? consumer.client.remove(row!)
-          : consumer.client.save(pair, row);
+      const invoke = () => consumer.client.save(pair, row);
       await expect(invoke()).rejects.toMatchObject({ definitive: false });
       expect(consumer.requests).toHaveLength(1); // No automatic retry.
       expect(consumer.writes.size).toBe(1);
@@ -833,11 +834,72 @@ suite('memory public management port: real transactions without a Run', () => {
           expect(body).toMatchObject(originalCas);
       expect(await snapshot(receipt!.memory_id)).toEqual(committed);
       expect(consumer.writes.size).toBe(0);
-      expect(consumer.replies[2]!.status).toBe(
-        action === 'create' ? 201 : action === 'withdraw' ? 204 : 200,
-      );
+      expect(consumer.replies[2]!.status).toBe(action === 'create' ? 201 : 200);
     },
   );
+
+  it('checks an owner DELETE after commit-time delivery loss through the original archive receipt', async () => {
+    const f = await setup(),
+      { port: owner } = permitted();
+    const { memory } = await owner.create(f.context, createInput(f), signal());
+    const commandBody = command(f, memory).body;
+    const check = { ...query(f), memoryId: memory.id, ...commandBody };
+    expect(await owner.checkReceipt(f.context, check, signal())).toEqual({
+      status: 'unknown',
+    });
+    let denied = false;
+    let checks = 0;
+    const port = createEmployeeMemoryPort({
+      qualification: {
+        async requireCurrentAccess() {
+          if (++checks === 2) denied = true;
+          if (denied) throw new DataAccessError('authorization_denied');
+        },
+      },
+    });
+    const consumer = httpConsumer(f, port);
+    await expect(consumer.client.remove(memory)).rejects.toMatchObject({
+      definitive: false,
+    });
+    expect(consumer.client.hasPendingDelete(memory.id)).toBe(true);
+    expect(consumer.replies.map(({ status }) => status)).toEqual([500]);
+    const key = consumer.requests[0]!.idempotencyKey;
+    const committed = await snapshot(memory.id);
+    await expect(consumer.client.remove(memory)).rejects.toMatchObject({
+      definitive: true,
+    });
+    expect(consumer.client.hasPendingDelete(memory.id)).toBe(true);
+    denied = false;
+    await consumer.client.checkDelete(memory.id);
+    expect(consumer.client.hasPendingDelete(memory.id)).toBe(false);
+    await consumer.client.checkDelete(memory.id);
+    expect(consumer.requests).toEqual([
+      { ...commandBody, idempotencyKey: key },
+      { ...check, idempotencyKey: key },
+      { ...check, idempotencyKey: key },
+    ]);
+    expect(consumer.replies.map(({ status }) => status)).toEqual([
+      500, 403, 200,
+    ]);
+    expect(await snapshot(memory.id)).toEqual(committed);
+    expect((await owner.list(f.context, query(f), signal())).active).toEqual(
+      [],
+    );
+    const foreign = await setup();
+    await expect(
+      owner.checkReceipt(
+        foreign.context,
+        {
+          ...query(foreign),
+          memoryId: memory.id,
+          idempotencyKey: key,
+          expectedRevision: memory.revision,
+          pairDigest: memory.pairDigest,
+        },
+        signal(),
+      ),
+    ).resolves.toEqual({ status: 'unknown' });
+  });
 
   it('keeps a pre-admission denial definitive for the real client and performs zero writes', async () => {
     const f = await setup();

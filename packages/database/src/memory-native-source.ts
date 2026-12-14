@@ -41,6 +41,7 @@ export type NativeMemorySource = z.infer<typeof NativeMemorySourceSchema>;
 
 export function nativeMemorySource(
   metadata: unknown,
+  tolerateInvalid = false,
 ): NativeMemorySource | null {
   if (
     !metadata ||
@@ -48,9 +49,12 @@ export function nativeMemorySource(
     !(nativeMemoryMetadataKey in metadata)
   )
     return null;
-  return NativeMemorySourceSchema.parse(
+  const parsed = NativeMemorySourceSchema.safeParse(
     Reflect.get(metadata, nativeMemoryMetadataKey),
   );
+  if (parsed.success) return parsed.data;
+  if (tolerateInvalid) return null;
+  throw parsed.error;
 }
 
 export function memoryBusinessScope(scope: EmployeeMemoryScope) {

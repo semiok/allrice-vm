@@ -425,8 +425,12 @@ export function createTurnMemoryContext(dependencies: {
         if ((call.provider === 'openai-codex') !== !!codex) return reject();
         await entry.business.withConfirmedMemory(
           active,
-          async (document, tx, transactionSignal) => {
-            if (document !== entry.confirmedMemoryDocument) return reject();
+          async (document, tx, transactionSignal, proof) => {
+            if (
+              document !== entry.confirmedMemoryDocument ||
+              proof !== entry.confirmedMemoryProof
+            )
+              return reject();
             await dispatch.start(
               document,
               tx as unknown as ReturnType<typeof getDatabase>,
@@ -440,8 +444,9 @@ export function createTurnMemoryContext(dependencies: {
       if (phase !== 'seal') return reject();
       return await entry.business.withConfirmedMemory(
         active,
-        async (document) => {
+        async (document, _tx, _active, proof) => {
           entry.confirmedMemoryDocument = document;
+          entry.confirmedMemoryProof = proof;
           // An empty index is still the document sealed for this attempt.
           return document;
         },

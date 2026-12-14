@@ -339,6 +339,7 @@ it.each(['changed index', 'lost transaction'] as const)(
           document,
           {} as BusinessTransaction,
           AbortSignal.any([active, disconnected.signal]),
+          'sealed-memory-proof',
         );
       };
     f.entry.business = { withConfirmedMemory } as NativeModelBusinessAdmission;

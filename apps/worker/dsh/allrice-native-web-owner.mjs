@@ -676,9 +676,11 @@ const scheduleMutationTools = new Set([
 ]);
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
+const unknownMemoryText =
+  'Memory outcome is unknown. Do not retry. Check current entries in 员工记忆';
 const unknownMemoryCandidate = Object.freeze({
   outcome: 'unknown',
-  text: 'Memory outcome is unknown. Do not retry. Check current entries in 员工记忆.',
+  text: unknownMemoryText + '.',
 });
 const isUnknownMemoryResult = (result) =>
   result?.outcome !== 'result' && result?.outcome !== 'rejected';
@@ -932,7 +934,93 @@ function adoptedInput(message) {
     createHash('sha256')
       .update(JSON.stringify(textOnly ? parts.map(([, text]) => text) : parts))
       .digest('hex');
-  return { digest, textOnly, files };
+  return {
+    digest,
+    textOnly,
+    files,
+    text: textOnly ? parts.map(([, text]) => text) : [],
+  };
+}
+
+const quotedMemoryVersion = 'allrice-native-employee-memory-v4';
+const digestMemoryFields = (fields) =>
+  createHash('sha256').update(JSON.stringify(fields)).digest('hex');
+
+// Match the Host's native occurrence reference, even when its reply is lost.
+export function nativeMemoryCallReference(fact) {
+  const { occurrence } = fact.human;
+  const h = digestMemoryFields([
+    'native-memory-call-v4',
+    occurrence.scopeId,
+    occurrence.sessionId,
+    occurrence.requestId,
+    occurrence.messageId,
+    fact.attemptId,
+    fact.sequence,
+    fact.callId,
+  ]);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
+}
+
+export function proveNativeMemoryFact(args, adoptedText) {
+  if (!args || typeof args !== 'object') return null;
+  const { action, number, memoryClass, reason, keepNumber } = args;
+  if (action === 'forget')
+    return {
+      actionDigest:
+        'sha256:' +
+        digestMemoryFields([
+          action,
+          number ?? null,
+          reason ?? null,
+          keepNumber ?? null,
+        ]),
+    };
+  if (
+    !['remember', 'update'].includes(action) ||
+    typeof args.summary !== 'string' ||
+    (args.details != null && typeof args.details !== 'string') ||
+    (args.rememberInstruction !== undefined &&
+      typeof args.rememberInstruction !== 'string')
+  )
+    return null;
+
+  const oneLine = (text) => text.replace(/[\r\n\u2028\u2029]/gu, ' ');
+  const summary = oneLine(args.summary).trim();
+  const details = args.details?.trim() ? args.details : null;
+  const instruction = args.rememberInstruction?.trim() ?? null;
+  // A fact needs an extractive summary. When present, its full details must
+  // be one verbatim span containing that summary, including any exceptions.
+  const sources = details === null ? adoptedText.map(oneLine) : adoptedText;
+  const quote = details ?? summary;
+  if (!summary || !oneLine(quote).includes(summary)) return null;
+  const hasQuote = sources.some((text, index) => {
+    const start = text.indexOf(quote);
+    if (start < 0 || instruction === null) return start >= 0;
+    // The declared explicit instruction must be independently quoted from
+    // this same adopted message. The model judges its meaning.
+    return (
+      instruction.length > 0 &&
+      (text.slice(0, start).includes(instruction) ||
+        text.slice(start + quote.length).includes(instruction) ||
+        adoptedText.some(
+          (block, i) => i !== index && block.includes(instruction),
+        ))
+    );
+  });
+  if (!hasQuote) return null;
+  return {
+    actionDigest:
+      'sha256:' +
+      digestMemoryFields([
+        action,
+        action === 'update' ? number : null,
+        summary,
+        details,
+        memoryClass ?? 'work_note',
+        instruction,
+      ]),
+  };
 }
 
 export function observeOriginalRequest(observed, cursor, turn, origin) {
@@ -981,29 +1069,6 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
         group = [];
       }
     }
-    if (event.type === 'tool/result') {
-      // rc.2 links each model-visible result to its physical call event.
-      // Unknown or replaced results cannot attest to memory-only context.
-      const [sequence] = event.sourceEventSeqs ?? [];
-      const call = events[sequence];
-      if (
-        event.sourceEventSeqs?.length !== 1 ||
-        !call ||
-        call.seq !== sequence ||
-        sequence <= start.seq ||
-        sequence >= event.seq ||
-        call.type !== 'tool/call' ||
-        typeof call.data.callId !== 'string' ||
-        call.data.callId !== event.data.message?.toolCallId ||
-        call.data.turn !== event.data.turn ||
-        call.data.step !== event.data.step ||
-        ![
-          'mcp__allrice__memory_read',
-          'mcp__allrice__memory_remember',
-        ].includes(call.data.name)
-      )
-        cleanMemoryTurn = false;
-    }
     if (
       event.type === 'user/message' &&
       ((event.data.source?.kind !== 'user' &&
@@ -1030,6 +1095,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
             proof: { occurrence, sequence: event.seq, digest: input.digest },
             textOnly: input.textOnly,
             files: input.files,
+            text: input.text,
           }
         : null,
     );
@@ -1047,8 +1113,8 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   return {
     ...empty,
     human: latest?.proof ?? null,
-    memoryWriteEligible:
-      cleanMemoryTurn && !!latest?.textOnly && !!originalHuman,
+    memoryWriteText:
+      cleanMemoryTurn && latest?.textOnly && originalHuman ? latest.text : null,
     vocationalFiles,
     originalHuman: latest?.textOnly === false ? null : originalHuman,
     firstMemoryAttempt:
@@ -1523,7 +1589,7 @@ export function observeNativePrompts(
           // batch for the same-step schedule write before any result exists.
           if (
             toolId === 'memory_remember' &&
-            (!attempt.memoryWriteEligible ||
+            (!attempt.memoryWriteText ||
               !isNativeOrdinaryRoot(session.header) ||
               attempt.assistant.data.message.content.some(
                 (block) =>
@@ -1544,6 +1610,10 @@ export function observeNativePrompts(
             return false;
           if (remember && observer.rememberOutcomeUnknown)
             return observer.rememberOutcomeUnknown;
+          const memoryFact =
+            remember && version === quotedMemoryVersion
+              ? proveNativeMemoryFact(args, attempt.memoryWriteText)
+              : null;
           return observer
             .publishMemoryCall(
               {
@@ -1559,6 +1629,7 @@ export function observeNativePrompts(
                     ? session.header.parentSession
                     : null,
                 dispatch: { kind: 'sealed-handler', version },
+                ...(memoryFact && { memoryFact }),
               },
               exec.signal,
               inHost ? { value: args } : undefined,
@@ -1573,7 +1644,9 @@ export function observeNativePrompts(
                 currentMemoryTools(attempt.memoryToolWitness)
               ) {
                 if (remember && isUnknownMemoryResult(ref))
-                  return unknownMemoryReply(ref);
+                  return (
+                    observer.rememberOutcomeUnknown ?? unknownMemoryReply(ref)
+                  );
                 return inHost ? acceptReply(ref) : ref;
               }
               return null;
@@ -1680,14 +1753,7 @@ export function observeNativePrompts(
       return result;
     });
   }
-  function attest(
-    session,
-    id,
-    cursor,
-    turn,
-    human,
-    memoryWriteEligible = false,
-  ) {
+  function attest(session, id, cursor, turn, human, memoryWriteText = null) {
     if (!human) return { human: null, proofState: 'no-unique-text' };
     const attempt = attempts.get(original(session));
     if (
@@ -1722,7 +1788,7 @@ export function observeNativePrompts(
       return { human: null, proofState: 'no-matching-claim' };
     attempt.human = { ...human, kind: claims[0].humanKind };
     attempt.observer = claims[0];
-    attempt.memoryWriteEligible = memoryWriteEligible;
+    attempt.memoryWriteText = memoryWriteText;
     return { human: attempt.human, proofState: 'adopted' };
   }
   const read = (value, request) => {
@@ -1858,8 +1924,16 @@ export function observeNativePrompts(
                 active.removeEventListener('abort', cancel);
                 // Tool registration changes can suppress a reply within the
                 // same turn. Record the dispatched write's status here.
-                if (remember && isUnknownMemoryResult(ref))
-                  observer.rememberOutcomeUnknown ??= unknownMemoryReply(ref);
+                if (remember && isUnknownMemoryResult(ref)) {
+                  observer.rememberOutcomeUnknown ??=
+                    fact.dispatch.version === quotedMemoryVersion &&
+                    ref?.outcome !== 'unknown'
+                      ? {
+                          outcome: 'unknown',
+                          text: `${unknownMemoryText}. Keep the original operation with reference ${nativeMemoryCallReference(fact)}.`,
+                        }
+                      : unknownMemoryReply(ref);
+                }
                 resolve(ref);
                 return true;
               };
@@ -4160,7 +4234,7 @@ export function applyNativeWebOwner(
                         value.cursor,
                         value.turn,
                         origin.request.human,
-                        origin.request.memoryWriteEligible,
+                        origin.request.memoryWriteText,
                       ),
                       firstMemoryAttempt:
                         origin.request.firstMemoryAttempt === true,

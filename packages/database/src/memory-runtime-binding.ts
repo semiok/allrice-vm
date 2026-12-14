@@ -47,6 +47,7 @@ export interface MemoryRuntimeExecution {
   parentSessionRef: string | null;
   moduleConfigRevisionRef: string;
   moduleOrigin: z.infer<typeof MemoryRuntimeModuleOriginSchema>;
+  memoryFact?: { actionDigest: string };
 }
 export interface MemoryRuntimeOwnerReads {
   /** Current authority locks precede memory-order. */

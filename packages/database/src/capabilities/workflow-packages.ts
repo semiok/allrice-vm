@@ -10,6 +10,8 @@ import {
   type StoragePort,
   type WorkflowPackageManifest,
   type WorkflowPackageSelection,
+  type EmployeeRuntimeContent,
+  type EmployeeContentReference,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
@@ -305,19 +307,124 @@ async function readPackage(
   sql: ContentSql,
   lock: boolean,
 ) {
-  const [row] = await sql<
+  const [row] = await readPackageRows(
+    sql,
+    scope.context,
+    {
+      assignmentId: scope.instance.assignmentId,
+      instanceId: scope.instance.id,
+      employeeId: scope.employeeId,
+    },
+    [revisionId],
+    scope.sceneId,
+    lock,
+  );
+  if (!row) throw new WorkflowPackageError('not_found');
+  return { row, package: mapPackage(row) };
+}
+
+function readPackageRows(
+  sql: ContentSql,
+  context: ContentIdentity,
+  target: { assignmentId: string; employeeId: string; instanceId: string },
+  revisions: string[],
+  sceneId?: string | null,
+  lock = false,
+) {
+  return sql<
     PackageRow[]
   >`select p.*,r.workflow_id,w.slug,r.name,r.description,r.revision,
       r.status,r.checksum as workflow_checksum,r.definition,r.published_at,w.status as workflow_status
     from allrice_workflow_packages p join allrice_workflow_revisions r on r.id=p.workflow_revision_id
     join allrice_workflows w on w.id=r.workflow_id
-    where p.workflow_revision_id=${revisionId} and p.organization_id=${scope.context.organizationId}
-      and p.workspace_id=${scope.context.workspaceId} and p.owner_id=${scope.context.actor.id}
-      and p.assignment_id=${scope.instance.assignmentId} and p.employee_id=${scope.employeeId}
-      and p.instance_id=${scope.instance.id} and (p.scene_id is null or p.scene_id=${scope.sceneId})
+    where p.workflow_revision_id=any(${revisions}::uuid[]) and p.organization_id=${context.organizationId}
+      and p.workspace_id=${context.workspaceId} and p.owner_id=${context.actor.id}
+      and p.assignment_id=${target.assignmentId} and p.employee_id=${target.employeeId}
+      and p.instance_id=${target.instanceId}
+      ${sceneId !== undefined ? sql`and (p.scene_id is null or p.scene_id=${sceneId})` : sql``}
     ${lock ? sql`for share of p,r,w` : sql``}`;
-  if (!row) throw new WorkflowPackageError('not_found');
-  return { row, package: mapPackage(row) };
+}
+
+/** The content details snapshot has already resolved the current instance and
+ * its layers. Load exactly the referenced packages and owned objects once. */
+export async function readEmployeeDetailWorkflowPackages(
+  sql: ContentSql,
+  context: ContentIdentity,
+  target: {
+    assignmentId: string;
+    employeeId: string;
+    instanceId: string;
+    custom: boolean;
+  },
+  revisions: string[],
+  layers: Pick<EmployeeRuntimeContent, 'layers'>,
+) {
+  if (!target.custom) throw new DataAccessError('authorization_denied');
+  const packages = new Map(
+    (await readPackageRows(sql, context, target, revisions)).map((row) => [
+      row.workflow_revision_id,
+      { row, package: mapPackage(row) },
+    ]),
+  );
+  const refs = (manifest: WorkflowPackageManifest) => [
+    ...(manifest.source ? [manifest.source] : []),
+    ...manifest.assets,
+  ];
+  const ids = [
+    ...new Set(
+      [...packages.values()].flatMap(({ package: value }) =>
+        refs(value.manifest).map(({ objectId }) => objectId),
+      ),
+    ),
+  ];
+  const objects = new Map(
+    ids.length
+      ? (
+          await sql<{ id: string; checksum: string }[]>`
+    select id,checksum from allrice_storage_objects where id=any(${ids}::uuid[])
+      and organization_id=${context.organizationId} and workspace_id=${context.workspaceId}
+      and owner_id=${context.actor.id} and state='ready' and immutable and deleted_at is null
+      and (retention_until is null or retention_until>clock_timestamp())`
+        ).map(({ id, checksum }) => [id, checksum])
+      : [],
+  );
+  const byScene = new Map<string | null, EmployeeContentReference[]>();
+  return {
+    methods: [...packages.values()].map(
+      ({ package: value }) => value.manifest.method,
+    ),
+    resolve(
+      sceneId: string | null,
+      revisionId: string,
+      methodAvailable: (ref: EmployeeContentReference) => boolean,
+    ) {
+      const value = packages.get(revisionId);
+      if (
+        !value ||
+        (value.package.sceneId !== null && value.package.sceneId !== sceneId)
+      )
+        throw new WorkflowPackageError('not_found');
+      let references = byScene.get(sceneId);
+      if (!references) {
+        references = workflowPackageSelectedReferences(layers, sceneId);
+        byScene.set(sceneId, references);
+      }
+      const { manifest } = value.package;
+      return {
+        package: value.package,
+        syncStatus: workflowPackageMethodSync(
+          manifest,
+          references,
+          value.row.workflow_status === 'active' &&
+            value.package.workflow.status === 'published' &&
+            methodAvailable(manifest.method) &&
+            refs(manifest).every(
+              ({ objectId, checksum }) => objects.get(objectId) === checksum,
+            ),
+        ),
+      };
+    },
+  };
 }
 
 async function resolution(

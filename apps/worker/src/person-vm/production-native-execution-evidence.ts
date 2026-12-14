@@ -1,4 +1,8 @@
-import type { ApplicationBuiltinModulesProjection } from '@allrice/contracts';
+import { createHash } from 'node:crypto';
+import {
+  nativeMemoryRememberVersion,
+  type ApplicationBuiltinModulesProjection,
+} from '@allrice/contracts';
 import { getDatabase } from '@allrice/database';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import type {
@@ -168,14 +172,36 @@ async function append(
   tx: TransactionSql,
   run: Run,
   fact: NativeExecutionEvidence,
+  id?: string,
 ) {
   const [row] = await tx<
     { id: string }[]
-  >`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
-    select ${run.organizationId},${run.workspaceId},${run.runId},coalesce(max(sequence)+1,0),
+  >`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+    select coalesce(${id ?? null}::uuid,gen_random_uuid()),${run.organizationId},${run.workspaceId},${run.runId},coalesce(max(sequence)+1,0),
       'harness.native',${tx.json(fact)}
     from allrice_run_events where run_id=${run.runId} returning id`;
   return row!.id;
+}
+
+// Same immutable occurrence as Guest's nativeMemoryCallReference. Guest
+// can give the user the exact check reference before it has a Host reply.
+export function nativeMemoryCallReference(fact: NativeMemoryToolObservation) {
+  const { occurrence } = fact.human;
+  const h = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'native-memory-call-v4',
+        occurrence.scopeId,
+        occurrence.sessionId,
+        occurrence.requestId,
+        occurrence.messageId,
+        fact.attemptId,
+        fact.sequence,
+        fact.callId,
+      ]),
+    )
+    .digest('hex');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
 async function lockNativeMemoryRun(tx: TransactionSql, run: Run) {
@@ -384,10 +410,11 @@ export async function recordNativeMemoryToolCall(
   tool: NativeMemoryToolObservation,
   signal: AbortSignal,
 ) {
+  const { dispatch } = tool;
   if (
     !origin.moduleConfigRevisionRef ||
     !matchNativeToolObservation(request, tool) ||
-    tool.dispatch.kind !== 'sealed-handler' ||
+    dispatch.kind !== 'sealed-handler' ||
     !['mcp__allrice__memory_read', 'mcp__allrice__memory_remember'].includes(
       tool.name,
     )
@@ -453,7 +480,15 @@ export async function recordNativeMemoryToolCall(
       return existing.length === 1 && existing[0]!.exact
         ? existing[0]!.id
         : null;
-    const id = await append(tx, run, fact);
+    const id = await append(
+      tx,
+      run,
+      fact,
+      tool.name === 'mcp__allrice__memory_remember' &&
+        dispatch.version === nativeMemoryRememberVersion
+        ? nativeMemoryCallReference(tool)
+        : undefined,
+    );
     signal.throwIfAborted();
     return id;
   });

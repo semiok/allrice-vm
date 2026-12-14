@@ -11,6 +11,7 @@ import type { Sql, TransactionSql } from 'postgres';
 import {
   ApplicationBuiltinModulesProjectionSchema,
   DEntryIdentitySchema,
+  NativeMemoryFactProofSchema,
   UuidSchema,
   type DEntryIdentity,
   type RequestContext,
@@ -117,6 +118,7 @@ const toolSchema = z
           .object({ kind: z.literal('sealed-handler'), version: text })
           .strict(),
         human: adopted,
+        memoryFact: NativeMemoryFactProofSchema.optional(),
       })
       .strict(),
   })
@@ -448,10 +450,18 @@ export async function readLockedNativeMemoryExecutionEvidence(
 // by their persisted keys. Never fetch chat text or replay an execution.
 export async function readStoredMemoryEvidenceBatch(
   tx: Sql | TransactionSql,
-  identity: DEntryIdentity,
+  identity: Pick<
+    DEntryIdentity,
+    'organizationId' | 'workspaceId' | 'personId' | 'employeeInstanceId'
+  >,
   selectors: { threadId: string; b: string; nativeCall: { callRef: string } }[],
   roots: ReadonlyMap<string, unknown>,
+  lock = true,
 ) {
+  selectors = selectors.filter(
+    ({ threadId, nativeCall }) =>
+      roots.has(threadId) && UuidSchema.safeParse(nativeCall.callRef).success,
+  );
   if (!selectors.length) return [];
   const { organizationId, workspaceId, personId, employeeInstanceId } =
     identity;
@@ -466,7 +476,7 @@ export async function readStoredMemoryEvidenceBatch(
       } | null;
       binding: Parameters<typeof parseOriginRow>[0] | null;
       tool: unknown;
-      events: MemoryEvent[];
+      events: MemoryEvent[] | null;
     }[]
   >`
  select c.id ref,r.id run_id,r.execution_spec spec,b.origin business,c.payload tool,
@@ -475,111 +485,129 @@ export async function readStoredMemoryEvidenceBatch(
  where e.run_id=r.id and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
  and ((e.event_type='harness.native' and e.payload->>'source'=${source} and
  (e.payload->>'kind' in ('origin','memory-root') or (e.payload->>'kind'='request' and e.payload->>'executionId' in (c.payload->>'executionId',o.payload->>'originalExecutionId'))))
- or (e.event_type='step.started' and e.id in ((c.payload->>'executionId')::uuid,(o.payload->>'originalExecutionId')::uuid)))) events
+ or (e.event_type='step.started' and e.id in (
+   case when pg_input_is_valid(c.payload->>'executionId','uuid') then (c.payload->>'executionId')::uuid end,
+   case when pg_input_is_valid(o.payload->>'originalExecutionId','uuid') then (o.payload->>'originalExecutionId')::uuid end
+ )))) events
  from allrice_run_events c join allrice_runs r on r.id=c.run_id and c.organization_id=r.organization_id and c.workspace_id=r.workspace_id
  join allrice_run_events o on o.run_id=r.id and o.event_type='harness.native' and o.payload @> ${tx.json({ source, kind: 'origin' })}
  left join allrice_d_entry_business_run_origins b on b.run_id=r.id
- left join allrice_d_entry_employee_sessions d on d.vm_id=(b.origin#>>'{employee,session,vmId}')::uuid and d.native_session_id=b.origin#>>'{employee,rootNativeSessionId}' and d.person_id=r.owner_id and d.organization_id=r.organization_id and d.workspace_id=r.workspace_id and d.employee_instance_id=${employeeInstanceId}
+ left join allrice_d_entry_employee_sessions d on d.vm_id=(
+   case when pg_input_is_valid(b.origin#>>'{employee,session,vmId}','uuid')
+     then (b.origin#>>'{employee,session,vmId}')::uuid end
+ ) and d.native_session_id=b.origin#>>'{employee,rootNativeSessionId}' and d.person_id=r.owner_id and d.organization_id=r.organization_id and d.workspace_id=r.workspace_id and d.employee_instance_id=${employeeInstanceId}
  left join allrice_d_entry_employee_presets p on p.id=d.preset_id
- where c.id=any(${selectors.map((x) => UuidSchema.parse(x.nativeCall.callRef))}::uuid[]) and c.event_type='harness.native'
+ where c.id=any(${selectors.map((x) => x.nativeCall.callRef)}::uuid[]) and c.event_type='harness.native'
  and r.organization_id=${organizationId} and r.workspace_id=${workspaceId} and r.owner_id=${personId} and r.visibility='private'
- order by r.id for share of r`;
+ order by r.id ${lock ? tx`for share of r` : tx``}`;
   const byCall = new Map(rows.map((row) => [row.ref, row]));
-  return selectors.map(({ threadId, b, nativeCall }) => {
+  return selectors.flatMap(({ threadId, b, nativeCall }) => {
     const row = byCall.get(nativeCall.callRef);
-    if (!row || row.run_id !== b || !roots.has(threadId)) return deny();
-    const { business, events, spec } = row;
-    const original = originSchema.parse(
-      requireOne(events.filter((e) => e.payload.kind === 'origin')).payload,
-    );
-    const call = toolSchema.parse(row.tool);
-    const account =
-      business && row.binding && parseOriginRow(row.binding).binding;
-    if (
-      business &&
-      (!account ||
-        business.source.kind !== 'human' ||
-        account.threadId !== threadId ||
-        account.nativeSessionId !== business.employee.rootNativeSessionId ||
-        !isDeepStrictEqual(account, business.employee.session))
-    )
-      return deny();
-    const pin = account
-      ? {
-          vmId: account.vmId,
-          rootNativeSessionId: account.nativeSessionId,
-          rootOriginDigest: dEntryBusinessRootDigest(account),
-          forkedFromNativeSessionId: undefined,
-        }
-      : projectPin(roots.get(threadId), { ...identity, threadId });
-    const { tool } = call;
-    const h = original.human;
-    const expected = {
-      source: 'dsh-native-prompt',
-      generation: '4.0',
-      threadId,
-      employeeInstanceId,
-      personId,
-      vmId: pin.vmId,
-      rootSessionId: pin.rootNativeSessionId,
-      employeeRelease: original.employeeRelease,
-      adapterId: original.nativeProfileRef,
-      nativeRequestId: original.originalRequestId,
-    };
-    if (
-      Object.entries(expected).some(([k, v]) => spec[k] !== v) ||
-      (spec.forkedFromNativeSessionId ?? null) !==
-        (pin.forkedFromNativeSessionId ?? null) ||
-      original.b !== b ||
-      original.threadId !== threadId ||
-      original.employeeInstanceId !== employeeInstanceId ||
-      original.vm.vmId !== pin.vmId ||
-      original.vm.personId !== personId ||
-      original.vm.organizationId !== organizationId ||
-      original.rootOriginRef !== pin.rootOriginDigest ||
-      original.rootSessionRef !== pin.rootNativeSessionId ||
-      h.kind !== 'ordinary-human-message' ||
-      h.occurrence.sessionId !== original.rootSessionRef ||
-      h.occurrence.parentSessionId !== undefined ||
-      h.occurrence.requestId !== original.originalRequestId
-    )
-      return deny();
-    const first = memoryAttempt(
-      events,
-      original,
-      b,
-      original.originalExecutionId,
-      original.rootSessionRef,
-      null,
-    );
-    const request = memoryAttempt(
-      events,
-      original,
-      b,
-      call.executionId,
-      tool.executionSessionRef,
-      tool.executionParentRef,
-    );
-    if (
-      !isDeepStrictEqual(first.human, h) ||
-      !isDeepStrictEqual(
-        first.adoptedModelConfiguration,
-        original.adoptedModelConfiguration,
-      ) ||
-      call.b !== b ||
-      requireOne(
-        events.filter(
-          (e) => e.payload.kind === 'memory-root' && e.payload.b === b,
-        ),
-      ).payload.executionRef !== call.executionRef ||
-      tool.attemptId !== request.nativeAttemptId ||
-      tool.assistantSequence <= request.nativeCursor ||
-      tool.sequence <= tool.assistantSequence ||
-      !isDeepStrictEqual(tool.human, request.human) ||
-      tool.human.occurrence.sessionId !== original.rootSessionRef ||
-      tool.human.occurrence.parentSessionId !== undefined
-    )
-      return deny();
-    return { original, first, call, nativeRequestRef: row.ref };
+    if (!row?.events || row.run_id !== b || !roots.has(threadId)) return [];
+    try {
+      const { business, events, spec } = row;
+      const original = originSchema.parse(
+        requireOne(events.filter((e) => e.payload.kind === 'origin')).payload,
+      );
+      const call = toolSchema.parse(row.tool);
+      const account =
+        business && row.binding && parseOriginRow(row.binding).binding;
+      if (
+        business &&
+        (!account ||
+          business.source?.kind !== 'human' ||
+          account.threadId !== threadId ||
+          account.nativeSessionId !== business.employee?.rootNativeSessionId ||
+          !isDeepStrictEqual(account, business.employee?.session))
+      )
+        return deny();
+      const pin = account
+        ? {
+            vmId: account.vmId,
+            rootNativeSessionId: account.nativeSessionId,
+            rootOriginDigest: dEntryBusinessRootDigest(account),
+            forkedFromNativeSessionId: undefined,
+          }
+        : projectPin(roots.get(threadId), { ...identity, threadId });
+      const { tool } = call;
+      const h = original.human;
+      const expected = {
+        source: 'dsh-native-prompt',
+        generation: '4.0',
+        threadId,
+        employeeInstanceId,
+        personId,
+        vmId: pin.vmId,
+        rootSessionId: pin.rootNativeSessionId,
+        employeeRelease: original.employeeRelease,
+        adapterId: original.nativeProfileRef,
+        nativeRequestId: original.originalRequestId,
+      };
+      if (
+        !spec ||
+        Object.entries(expected).some(([k, v]) => spec[k] !== v) ||
+        (spec.forkedFromNativeSessionId ?? null) !==
+          (pin.forkedFromNativeSessionId ?? null) ||
+        original.b !== b ||
+        original.threadId !== threadId ||
+        original.employeeInstanceId !== employeeInstanceId ||
+        original.vm.vmId !== pin.vmId ||
+        original.vm.personId !== personId ||
+        original.vm.organizationId !== organizationId ||
+        original.rootOriginRef !== pin.rootOriginDigest ||
+        original.rootSessionRef !== pin.rootNativeSessionId ||
+        h.kind !== 'ordinary-human-message' ||
+        h.occurrence.sessionId !== original.rootSessionRef ||
+        h.occurrence.parentSessionId !== undefined ||
+        h.occurrence.requestId !== original.originalRequestId
+      )
+        return deny();
+      const first = memoryAttempt(
+        events,
+        original,
+        b,
+        original.originalExecutionId,
+        original.rootSessionRef,
+        null,
+      );
+      const request = memoryAttempt(
+        events,
+        original,
+        b,
+        call.executionId,
+        tool.executionSessionRef,
+        tool.executionParentRef,
+      );
+      if (
+        !isDeepStrictEqual(first.human, h) ||
+        !isDeepStrictEqual(
+          first.adoptedModelConfiguration,
+          original.adoptedModelConfiguration,
+        ) ||
+        call.b !== b ||
+        requireOne(
+          events.filter(
+            (e) => e.payload.kind === 'memory-root' && e.payload.b === b,
+          ),
+        ).payload.executionRef !== call.executionRef ||
+        tool.attemptId !== request.nativeAttemptId ||
+        tool.assistantSequence <= request.nativeCursor ||
+        tool.sequence <= tool.assistantSequence ||
+        !isDeepStrictEqual(tool.human, request.human) ||
+        tool.human.occurrence.sessionId !== original.rootSessionRef ||
+        tool.human.occurrence.parentSessionId !== undefined ||
+        tool.executionSessionRef !== original.rootSessionRef ||
+        tool.executionParentRef !== null ||
+        tool.name !== 'mcp__allrice__memory_remember'
+      )
+        return deny();
+      return [{ original, first, call, nativeRequestRef: row.ref }];
+    } catch (error) {
+      // An invalid retained row cannot provision a new pin. Callers with an
+      // already sealed pin still require an exact match and fail closed.
+      if (error instanceof z.ZodError || error instanceof DataAccessError)
+        return [];
+      throw error;
+    }
   });
 }

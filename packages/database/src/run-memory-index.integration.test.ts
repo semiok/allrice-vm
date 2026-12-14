@@ -10,7 +10,7 @@ import {
   type RunMemoryContextV2State,
 } from '@allrice/contracts';
 import { resolveTaskRuntimePolicy } from './task-runtime-policy.ts';
-import { lockOrigins } from './memory-pins.ts';
+import { lockOrigins, qualifyMemoryOrigins } from './memory-pins.ts';
 import { transactionRetryCounts } from './core/transaction-retries.ts';
 import * as client from './core/client.ts';
 import { traceMemory, seedIndex, sizes } from './memory-performance.fixture.ts';
@@ -634,6 +634,7 @@ suite(
             async (_, roots) => {
               expect([...roots.keys()]).toEqual([thread]);
               await tx`select id from allrice_runs where id=${f.rootRunId} for share`;
+              return { allowed: new Set(rows.map(({ id }) => id)) };
             },
             { messageId: f.messageId, sessionId: f.session },
           );
@@ -654,6 +655,58 @@ suite(
               q.includes('for share of o'),
           ),
         ).toBeGreaterThan(run);
+        let retired!: (pid: number) => void;
+        let commit!: () => void;
+        const ready = new Promise<number>((resolve) => {
+          retired = resolve;
+        });
+        const release = new Promise<void>((resolve) => {
+          commit = resolve;
+        });
+        const retirement = fixture.db.begin(async (tx) => {
+          const [row] = await tx<{ pid: number }[]>`with changed as (
+            update allrice_chat_sessions set archived_at=clock_timestamp() where id=${thread} returning *
+          ), logged as (
+            insert into allrice_audit_events
+              (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at)
+            select organization_id,workspace_id,owner_id,'session.retire_native_root','chat_session',
+              id,'recorded','native_root_unavailable',archived_at from changed
+          ) select pg_backend_pid() pid`;
+          retired(row!.pid);
+          await release;
+        });
+        const holdPid = await ready;
+        const reading = t.traced.begin(async (tx) => {
+          const { permitted } = await qualifyMemoryOrigins(
+            tx,
+            f.scope,
+            rows.slice(0, 1),
+            {
+              sourceMode: 'resident',
+              async qualify([row], roots) {
+                return {
+                  allowed: new Set(row && roots.has(thread) ? [row.id] : []),
+                };
+              },
+            },
+          );
+          return permitted(rows[0]!);
+        });
+        try {
+          await expect
+            .poll(
+              async () =>
+                (
+                  await fixture.db`select pid from pg_stat_activity
+            where ${holdPid}=any(pg_blocking_pids(pid))`
+                ).length,
+            )
+            .toBeGreaterThan(0);
+        } finally {
+          commit();
+          await retirement;
+          await expect(reading).resolves.toBe(false);
+        }
       } finally {
         await t.close();
       }

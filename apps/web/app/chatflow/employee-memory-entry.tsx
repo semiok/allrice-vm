@@ -47,6 +47,7 @@ type Draft = {
   summary: string;
   details: string;
 };
+type DeleteConfirmation = { row: MemoryRow; checkOnly: boolean };
 type Clear = { version: string; count: number; key: string; unknown?: boolean };
 
 function sameVersion(row: MemoryRow, detail: EmployeeMemoryRecord) {
@@ -132,7 +133,7 @@ function EmployeeMemoryManager(
   const [search, setSearch] = useState('');
   const [draft, setDraft] = useState<Draft>();
   const [expanded, setExpanded] = useState<EmployeeMemoryRecord>();
-  const [deleting, setDeleting] = useState<MemoryRow>();
+  const [deleting, setDeleting] = useState<DeleteConfirmation>();
   const [clear, setClear] = useState<Clear>();
   const [error, setError] = useState('');
   const [discard, setDiscard] = useState(false);
@@ -306,7 +307,7 @@ function EmployeeMemoryManager(
           cause.reason === 'cas_conflict'
         )
           refresh();
-        else setError(memoryReadFailed);
+        else if (!client.hasPendingDelete()) setError(memoryReadFailed);
       } finally {
         if (!signal.aborted) setLoading(false);
       }
@@ -341,8 +342,22 @@ function EmployeeMemoryManager(
   const pair = PersonalMemoryPairSchema.safeParse(
     draft && { summary: draft.summary, details: draft.details },
   );
+  const canCheckDelete =
+    !deleting &&
+    !clear &&
+    !draft &&
+    !saving &&
+    !loading &&
+    client.hasPendingDelete();
+  const waitingForDeleteReceipt =
+    canCheckDelete || (deleting?.checkOnly && !saving);
+  const notice = waitingForDeleteReceipt ? memoryUnknown : error;
   // r1-exempt(own-text): 只比对本页固定的读取失败提示，决定是否展示重新读取按钮。
-  const canRetryRead = error === memoryReadFailed;
+  const canRetryRead = notice === memoryReadFailed;
+  const retryList = () => {
+    setError('');
+    refresh();
+  };
   async function write() {
     if (writing.current) return;
     writing.current = true;
@@ -356,8 +371,10 @@ function EmployeeMemoryManager(
           !!clear.unknown,
           lifetime.signal,
         );
-      else if (deleting) await client.remove(deleting);
-      else if (draft && pair.success) await client.save(pair.data, draft.row);
+      else if (deleting) {
+        if (deleting.checkOnly) await client.checkDelete(deleting.row.id);
+        else await client.remove(deleting.row);
+      } else if (draft && pair.success) await client.save(pair.data, draft.row);
       else return;
       if (lifetime.signal.aborted || props.signal?.aborted) return;
       setDraft(undefined);
@@ -380,6 +397,8 @@ function EmployeeMemoryManager(
           setDraft(undefined);
           refresh();
         }
+      } else if (deleting && client.hasPendingDelete(deleting.row.id)) {
+        setDeleting({ ...deleting, checkOnly: true });
       } else {
         if (clear) setClear({ ...clear, unknown: true });
         setError(memoryUnknown);
@@ -423,19 +442,12 @@ function EmployeeMemoryManager(
       onBack={draft?.row && !discard ? returnToDetail : onBack}
     >
       <section className={css.page} aria-label={props.name + '的员工记忆'}>
-        {error && (
+        {notice && (
           <StatusNotice tone="danger">
-            {error}{' '}
-            {canRetryRead && (
-              <Button
-                size="field"
-                variant="outline"
-                onClick={() => {
-                  setError('');
-                  refresh();
-                }}
-              >
-                重新读取
+            {notice}{' '}
+            {(canCheckDelete || canRetryRead) && (
+              <Button size="field" variant="outline" onClick={retryList}>
+                {canCheckDelete ? '核对删除结果' : '重新读取'}
               </Button>
             )}
           </StatusNotice>
@@ -542,7 +554,7 @@ function EmployeeMemoryManager(
             <EmployeeMemorySource memoryId={expanded.id} onRead={readSource} />
             {deleting ? (
               <div role="alert">
-                删除这条记忆？删除后无法恢复。
+                {!deleting.checkOnly && '删除这条记忆？删除后无法恢复。'}
                 <div className={css.actions}>
                   {cancel}
                   <Button
@@ -552,7 +564,7 @@ function EmployeeMemoryManager(
                     disabled={saving}
                     onClick={() => void write()}
                   >
-                    确认删除
+                    {deleting.checkOnly ? '核对删除结果' : '确认删除'}
                   </Button>
                 </div>
               </div>
@@ -563,7 +575,12 @@ function EmployeeMemoryManager(
                   variant="ghost"
                   className={css.remove}
                   disabled={saving}
-                  onClick={() => setDeleting(expanded)}
+                  onClick={() =>
+                    setDeleting({
+                      row: expanded,
+                      checkOnly: client.hasPendingDelete(expanded.id),
+                    })
+                  }
                 >
                   删除
                 </Button>

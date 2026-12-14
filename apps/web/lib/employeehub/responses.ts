@@ -16,7 +16,10 @@ import {
 } from '../api-error-response';
 import { pgConcurrencyErrorResponse } from '../execution/responses';
 
-export function employeeHubErrorResponse(error: unknown) {
+export function employeeHubErrorResponse(
+  error: unknown,
+  { logUnhandled = true } = {},
+) {
   if (
     error instanceof EmployeeContentError &&
     error.code === 'workflow_invalid'
@@ -146,7 +149,7 @@ export function employeeHubErrorResponse(error: unknown) {
   } else if (!isRequestValidationError(error)) {
     const pgResponse = pgConcurrencyErrorResponse(error);
     if (pgResponse) return pgResponse;
-    if (error instanceof Error) {
+    if (logUnhandled && error instanceof Error) {
       console.error('Unhandled EmployeeHub request error', {
         name: error.name,
         message: error.message,

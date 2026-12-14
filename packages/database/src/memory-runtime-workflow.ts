@@ -26,6 +26,12 @@ import {
   type readLockedNativeMemoryScopeAuthority,
 } from './memory-runtime-current.ts';
 import { runtimePolicyDigest } from './runtime-policy-digest.ts';
+import {
+  memoryBusinessScope,
+  nativeMemorySource,
+} from './memory-native-source.ts';
+import type { EmployeeMemoryScope } from './workspace/employee-memory.ts';
+import type { SourceQualifier } from './memory-pins.ts';
 
 export type NativeMemoryRootObservation = Readonly<
   ({ mode: 'issue'; nativeRequestRef: string } | { mode: 'restore' }) & {
@@ -75,7 +81,7 @@ const deny = (): never => {
 
 function project(
   evidence: Evidence,
-  authority: SourceAuthority,
+  authority: Pick<SourceAuthority, 'scope'>,
 ): MemoryRuntimeExecution {
   const { original, call, nativeRequestRef } = evidence;
   const nativeCall = call
@@ -107,6 +113,7 @@ function project(
     nativeSessionRef: nativeCall?.sessionRef ?? original.rootSessionRef,
     parentSessionRef: nativeCall?.parentSessionRef ?? null,
     moduleConfigRevisionRef: original.moduleConfigRevisionRef,
+    ...(call?.tool.memoryFact && { memoryFact: call.tool.memoryFact }),
     moduleOrigin: {
       kind: 'builtin',
       moduleId: 'employee-memory',
@@ -160,6 +167,69 @@ function source(
     : { ...value, kind: human.kind };
 }
 
+/** The already authorized management or business reader can independently
+ * qualify an active memory. No original login, Guest or conversation body is
+ * read or reactivated. The caller controls whether the snapshot needs locks. */
+export function residentNativeSourceQualifier(
+  tx: Sql | TransactionSql,
+  scope: EmployeeMemoryScope,
+  lock: boolean,
+): SourceQualifier {
+  return async (rows, roots) => {
+    const expectedScope = memoryBusinessScope(scope);
+    const candidates = rows.flatMap((row) => {
+      const stored = nativeMemorySource(row.metadata, true);
+      return row.native_source &&
+        row.source_type === 'message' &&
+        row.source_id === null &&
+        stored &&
+        isDeepStrictEqual(stored.scope, expectedScope) &&
+        UuidSchema.safeParse(stored.nativeCall.callRef).success
+        ? [{ id: row.id, stored }]
+        : [];
+    });
+    const records = await readStoredMemoryEvidenceBatch(
+      tx,
+      {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+        personId: scope.ownerId,
+        employeeInstanceId: scope.instanceId,
+      },
+      candidates.map(({ stored }) => stored),
+      roots,
+      lock,
+    );
+    const byRef = new Map(
+      records.map((record) => [record.nativeRequestRef, record]),
+    );
+    const allowed = new Set<string>();
+    for (const { id, stored } of candidates) {
+      const record = byRef.get(stored.nativeCall.callRef);
+      if (!record) continue;
+      const { binding, nativeOwnerRef, nativeProfileRef } = project(record, {
+        scope: expectedScope,
+      });
+      const human = observedHuman(record.call);
+      if (
+        stored.threadId === binding.threadId &&
+        stored.b === binding.b &&
+        stored.executionBoundaryRef === binding.executionBoundaryRef &&
+        stored.rootOriginRef === binding.rootOriginRef &&
+        isDeepStrictEqual(stored.nativeCall, binding.nativeCall) &&
+        stored.sourceRef ===
+          runtimePolicyDigest(record.call.tool.human.occurrence) &&
+        stored.nativeOwnerRef === nativeOwnerRef &&
+        stored.nativeProfileRef === nativeProfileRef &&
+        stored.kind === human.kind &&
+        stored.proof.version === human.proofVersion &&
+        stored.proof.digest === human.proofDigest
+      )
+        allowed.add(id);
+    }
+    return { allowed };
+  };
+}
 export async function readWorkflowStoredMemorySource(
   tx: Sql | TransactionSql,
   context: RequestContext,

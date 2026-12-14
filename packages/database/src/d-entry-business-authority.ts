@@ -14,6 +14,7 @@ import {
   type DEntryGoalRoundReceipt,
   type DEntryIdentity,
   type DEntryDelegationOrigin,
+  type ContentPrincipal,
   type EmployeeFileMentionPin,
   type StorageObject,
   type RequestContext,
@@ -52,7 +53,13 @@ import {
 } from './reference-runtime.ts';
 import type { EmployeeFileMentionTarget } from './employee-file-mention.ts';
 import { businessDeliverablePredicate } from './workbench-file-personal.ts';
-import { personalMemoryIndexReadPredicate } from './workspace/employee-memory-read.ts';
+import {
+  qualifiedResidentRows,
+  residentCandidates,
+} from './workspace/employee-memory-read.ts';
+import { residentNativeSourceQualifier } from './memory-runtime-workflow.ts';
+import { runtimePolicyDigest } from './runtime-policy-digest.ts';
+import { retryMemorySource } from './memory-pins.ts';
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
@@ -107,6 +114,7 @@ export type DEntryEmployeeBusinessOrigin = Readonly<{
 export type DEntryBusinessScope = Readonly<{
   origin: DEntryEmployeeBusinessOrigin;
   principal: ContentIdentity;
+  memoryPrincipal: ContentPrincipal & { workspaceId: string };
   currentEmployeeRelease: string;
   memoryScope: {
     organizationId: string;
@@ -551,8 +559,8 @@ export async function withDEntryBusinessAuthority<T>(
         sessionId: source.receipt.scope.loginSessionId,
       }),
     };
-    if (!(await readContentPrincipal(principal, tx, true))?.writable)
-      return deny();
+    const authorized = await readContentPrincipal(principal, tx, true);
+    if (!authorized?.writable) return deny();
     const employee = await getEmployeeInstance(
       principal,
       session.employeeInstanceId,
@@ -677,6 +685,7 @@ export async function withDEntryBusinessAuthority<T>(
       {
         origin,
         principal,
+        memoryPrincipal: { ...authorized, workspaceId: session.workspaceId },
         currentEmployeeRelease: employee.source.employeeVersionId,
         memoryScope: {
           organizationId: session.organizationId,
@@ -765,14 +774,34 @@ export async function readDEntryBusinessMemory(
   memoryId?: string,
   includeDetails?: true,
 ) {
-  await lockEmployeeMemoryOrder(tx, scope.memoryScope);
-  return tx<
-    { id: string; summary: string; details: string | null; revision: number }[]
-  >`
-    select m.id,m.summary,${memoryId || includeDetails ? tx`m.details` : tx`null::text as details`},m.revision
-    from allrice_memories m where ${personalMemoryIndexReadPredicate(tx, scope.memoryScope)}
-      and m.summary is not null and (${memoryId ?? null}::uuid is null or m.id=${memoryId ?? null})
-    order by m.updated_at desc,m.id limit 100 for share of m`;
+  const s = scope.memoryScope;
+  const candidates = await residentCandidates(tx, s, memoryId);
+  const selected = await qualifiedResidentRows(
+    tx,
+    s,
+    candidates,
+    residentNativeSourceQualifier(tx, s, true),
+    { lock: true, lockedPrincipal: scope.memoryPrincipal },
+  );
+  await lockEmployeeMemoryOrder(tx, s);
+  if (!isDeepStrictEqual(candidates, await residentCandidates(tx, s, memoryId)))
+    return retryMemorySource();
+  return {
+    proof: runtimePolicyDigest(
+      selected.map(({ id, revision, sourceArchive, metadata }) => [
+        id,
+        revision,
+        sourceArchive ?? null,
+        metadata,
+      ]),
+    ),
+    rows: selected.map(({ id, summary, details, revision }) => ({
+      id,
+      summary,
+      details: memoryId || includeDetails ? details : null,
+      revision,
+    })),
+  };
 }
 
 export async function readDEntryBusinessReference(
