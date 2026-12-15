@@ -56,6 +56,40 @@ export const DEntryDelegationOriginSchema = z.strictObject({
   nativeSessionId: z.string().min(1).max(256),
   callId: z.string().min(1).max(256),
 });
+// Stored beside the accepted prompt. Only the Host supplies this field.
+export const dEntryAdmittedTeamIntentKey = 'admittedTeamIntent';
+const teamIntentBase = {
+  rootSessionId: z.string().min(1).max(256),
+  preferenceRevision: z.int().nonnegative(),
+};
+export const DEntryAdmittedTeamIntentSchema = z.discriminatedUnion('enabled', [
+  z.strictObject({
+    ...teamIntentBase,
+    enabled: z.literal(true),
+    grantEpoch: UuidSchema,
+  }),
+  z.strictObject({
+    ...teamIntentBase,
+    enabled: z.literal(false),
+    grantEpoch: UuidSchema.optional(),
+  }),
+]);
+export type DEntryAdmittedTeamIntent = z.infer<
+  typeof DEntryAdmittedTeamIntentSchema
+>;
+
+export function readDEntryAdmittedTeamIntent(
+  input: Record<string, unknown>,
+  rootSessionId: string,
+) {
+  const raw = input[dEntryAdmittedTeamIntentKey];
+  if (raw === undefined) return undefined;
+  const intent = DEntryAdmittedTeamIntentSchema.parse(raw);
+  if (intent.rootSessionId !== rootSessionId)
+    throw Error('D_ENTRY_TEAM_INTENT_ROOT_MISMATCH');
+  return intent;
+}
+
 export const DEntryTeamReturnAuthorizationSchema = z.strictObject({
   grantEpoch: UuidSchema,
   preferenceRevision: z.number().int().nonnegative(),

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type {
   DEntryAccountHostKey,
+  DEntryAdmittedTeamIntent,
   DEntryTaskQueueState,
   DEntryTeamReturnAuthorization,
   RequestContext,
@@ -16,6 +17,7 @@ export type DEntryTeamReturn = {
   nativeSessionId: string;
   loginSessionId: string;
   authorization: DEntryTeamReturnAuthorization;
+  admittedTeamIntent?: DEntryAdmittedTeamIntent | null;
   members: {
     id: string;
     workspaceId: string;
@@ -68,6 +70,7 @@ export function readDEntryTeamReturns(
     select lead.id as "runId", lead.workspace_id as "workspaceId",
       lead.employee_instance_id as "employeeInstanceId", lead.thread_id as "threadId",
       lead.native_session_id as "nativeSessionId", lead.login_session_id as "loginSessionId",
+      lead.input->'admittedTeamIntent' as "admittedTeamIntent",
       (array_agg(member.input->'teamReturnAuthorization' order by member.position desc)
         filter (where member.input ? 'teamReturnAuthorization'))[1] as authorization,
       jsonb_agg(jsonb_build_object(
@@ -101,6 +104,12 @@ export function readDEntryTeamReturns(
       and member.login_session_id=lead.login_session_id
       and member.input->'delegation'->>'runId'=lead.id::text
       and member.input->'delegation'->>'nativeSessionId'=lead.native_session_id
+      and (not (lead.input ? 'admittedTeamIntent') or (
+        lead.input->'admittedTeamIntent'->>'enabled'='true'
+        and lead.input->'admittedTeamIntent'->>'rootSessionId'=lead.native_session_id
+        and lead.input->'admittedTeamIntent'->>'grantEpoch'=member.input->'teamReturnAuthorization'->>'grantEpoch'
+        and lead.input->'admittedTeamIntent'->>'preferenceRevision'=member.input->'teamReturnAuthorization'->>'preferenceRevision'
+      ))
     where lead.person_id=${host.personId} and lead.organization_id=${host.organizationId}
       and lead.vm_id=${host.vmId} and lead.source='prompt'
       and (lead.state='succeeded' or (lead.state='failed' and exists (

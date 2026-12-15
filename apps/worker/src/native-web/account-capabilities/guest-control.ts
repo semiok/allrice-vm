@@ -234,22 +234,128 @@ function throwAccountTurnReadFailure(response: Response): never {
   );
 }
 
-function accountGuestReadTransportFailed(error: unknown) {
-  const cause = error instanceof TypeError ? error.cause : undefined;
-  return (
-    (error instanceof DOMException && error.name === 'AbortError') ||
-    (cause instanceof Error &&
-      'code' in cause &&
-      typeof cause.code === 'string' &&
-      [
+export function accountGuestReadTransportFailed(error: unknown) {
+  for (let depth = 0; depth < 6 && error instanceof Error; depth++) {
+    if (error.name === 'AbortError') return true;
+    if ('code' in error && typeof error.code === 'string')
+      return [
+        'CONNECTION_CLOSED',
         'ECONNREFUSED',
         'ECONNRESET',
         'EPIPE',
         'ETIMEDOUT',
         'UND_ERR_CONNECT_TIMEOUT',
         'UND_ERR_SOCKET',
-      ].includes(cause.code))
-  );
+      ].includes(error.code);
+    error = error.cause;
+  }
+  return false;
+}
+
+export class AccountGuestReadError extends Error {
+  constructor(
+    readonly code: 'DENIED' | 'UNAVAILABLE' | 'CANCELLED' | 'INVALID_RESPONSE',
+    cause?: unknown,
+  ) {
+    super(
+      code === 'DENIED'
+        ? 'D_ENTRY_ACCOUNT_GUEST_REVOKED'
+        : code === 'UNAVAILABLE'
+          ? 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE'
+          : 'D_ENTRY_ACCOUNT_GUEST_' + code,
+      { cause },
+    );
+  }
+}
+
+/** The two read-only A2 session projections share the egress error contract.
+ * A proxy status alone does not prove that the bound Guest was revoked. */
+export async function readAccountGuestSessionProjection<T>(
+  config: AccountGuestReverse,
+  command: 'read-session' | 'read-sessions',
+  args: object,
+  signal: AbortSignal,
+  revoked: AbortSignal,
+  parse: (value: unknown) => T,
+): Promise<{ value: T; headers: Headers }> {
+  const active = new AbortController();
+  const onAbort = () => active.abort(signal.reason);
+  const onRevoked = () => active.abort(revoked.reason);
+  signal.addEventListener('abort', onAbort, { once: true });
+  revoked.addEventListener('abort', onRevoked, { once: true });
+  if (signal.aborted) onAbort();
+  if (revoked.aborted) onRevoked();
+  try {
+    let retried = false;
+    for (;;) {
+      try {
+        active.signal.throwIfAborted();
+        const response = await postAccountGuestControl(
+          config,
+          command,
+          args,
+          active.signal,
+        );
+        active.signal.throwIfAborted();
+        if (command === 'read-session' && isAccountGuestWriteFrozen(response)) {
+          await response.body?.cancel();
+          await waitForAccountGuestControlRetry(active.signal);
+          continue;
+        }
+        if (response.status === 502 && !retried) {
+          await response.body?.cancel();
+          retried = true;
+          continue;
+        }
+        if (!response.ok) {
+          if (response.status === 499) {
+            await response.body?.cancel();
+            throw new AccountGuestReadError('CANCELLED');
+          }
+          if (
+            response.status === 409 ||
+            response.status === 429 ||
+            response.status >= 500
+          ) {
+            await response.body?.cancel();
+            throw new AccountGuestReadError('UNAVAILABLE');
+          }
+          if (
+            response.status === 403 &&
+            response.headers.get('content-type')?.startsWith('application/json')
+          ) {
+            const error: unknown = await response.json();
+            if (
+              error &&
+              typeof error === 'object' &&
+              'code' in error &&
+              (error.code === 'DENIED' || error.code === 'STALE_BINDING')
+            )
+              throw new AccountGuestReadError('DENIED');
+          } else await response.body?.cancel();
+          throw new AccountGuestReadError('INVALID_RESPONSE');
+        }
+        const value: unknown = await response.json();
+        active.signal.throwIfAborted();
+        return { value: parse(value), headers: response.headers };
+      } catch (error) {
+        if (active.signal.aborted) active.signal.throwIfAborted();
+        if (error instanceof AccountGuestReadError) throw error;
+        const transportFailure = accountGuestReadTransportFailed(error);
+        if (!retried && transportFailure) {
+          retried = true;
+          continue;
+        }
+        throw new AccountGuestReadError(
+          transportFailure ? 'UNAVAILABLE' : 'INVALID_RESPONSE',
+          error,
+        );
+      }
+    }
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+    revoked.removeEventListener('abort', onRevoked);
+  }
 }
 
 async function readAccountGuestToolGrant(
@@ -515,80 +621,43 @@ export async function readAccountGuestSessionBinding(
   peers?: readonly string[],
   vocational?: true | 'projection',
 ) {
-  // Periodic A2 reads must release their listeners on the Guest lifetime.
-  signal.throwIfAborted();
-  revoked.throwIfAborted();
-  const active = new AbortController();
-  const cancel = () => active.abort(signal.reason);
-  const revoke = () => active.abort(revoked.reason);
-  signal.addEventListener('abort', cancel, { once: true });
-  revoked.addEventListener('abort', revoke, { once: true });
-  try {
-    let retried = false;
-    for (;;) {
-      try {
-        const response = await postAccountGuestControl(
-          config,
-          'read-session',
-          { id, peers, vocational },
-          active.signal,
-        );
-        active.signal.throwIfAborted();
-        if (!response.ok) {
-          await response.body?.cancel().catch(() => {});
-          active.signal.throwIfAborted();
-          if (isAccountGuestWriteFrozen(response)) {
-            await waitForAccountGuestControlRetry(active.signal);
-            continue;
-          }
-          if (response.status === 502 && !retried) {
-            retried = true;
-            continue;
-          }
-          if (response.status === 404) return null;
-          if (response.status >= 500)
-            throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
-          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-        }
-        const {
-          binding,
-          peerEmployeeIds,
-          vocational: tools,
-        } = (await response.json()) as {
-          binding?: DEntryEmployeeSessionBinding;
-          peerEmployeeIds?: unknown;
-          vocational?: unknown;
-        };
-        active.signal.throwIfAborted();
-        if (
-          binding?.nativeSessionId !== id ||
-          !Array.isArray(peerEmployeeIds) ||
-          !peerEmployeeIds.every(
-            (peer: unknown) =>
-              typeof peer === 'string' &&
-              /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
-          )
+  const { value, headers } = await readAccountGuestSessionProjection(
+    config,
+    'read-session',
+    { id, peers, vocational },
+    signal,
+    revoked,
+    (raw) => {
+      if (
+        !raw ||
+        typeof raw !== 'object' ||
+        !('binding' in raw) ||
+        !('peerEmployeeIds' in raw) ||
+        !Array.isArray(raw.peerEmployeeIds) ||
+        !raw.peerEmployeeIds.every(
+          (peer: unknown) =>
+            typeof peer === 'string' &&
+            /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(peer),
         )
-          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-        return {
-          binding,
-          peerEmployeeIds,
-          revoked,
-          tools,
-          ...(response.headers.get(accountTurnProtocolHeader) === '1' && {
-            supportsTurnContext: true as const,
-          }),
-        };
-      } catch (error) {
-        active.signal.throwIfAborted();
-        if (retried || !accountGuestReadTransportFailed(error)) throw error;
-        retried = true;
-      }
-    }
-  } finally {
-    signal.removeEventListener('abort', cancel);
-    revoked.removeEventListener('abort', revoke);
-  }
+      )
+        throw new AccountGuestReadError('INVALID_RESPONSE');
+      const binding = raw.binding as DEntryEmployeeSessionBinding | undefined;
+      if (binding?.nativeSessionId !== id)
+        throw new AccountGuestReadError('INVALID_RESPONSE');
+      return {
+        binding,
+        peerEmployeeIds: raw.peerEmployeeIds as string[],
+        revoked,
+        tools: 'vocational' in raw ? raw.vocational : undefined,
+      };
+    },
+  );
+  return {
+    ...value,
+    ...(headers.get(accountTurnProtocolHeader) === '1' && {
+      supportsTurnContext: true as const,
+    }),
+  };
 }
 
 export async function readAccountGuestVocationalTools(
@@ -631,7 +700,10 @@ export function createAccountGuestDelegationTool(
     delegationId: z.uuid(),
     state: z.string().min(1).max(16),
   });
-  return (grantEpoch: string, preferenceRevision: number): ToolDefinition => ({
+  return (
+    grantEpoch: string,
+    revision: number | (() => number | undefined),
+  ): ToolDefinition => ({
     name: DEntryDelegationToolName,
     description:
       'First use operation=list to find real colleagues in this account. Use operation=delegate with a listed employee ID and a self-contained task. Each colleague works in their own conversation, workspace, memory, and permissions. Accepted tasks are queued and can run in parallel. After you finish this turn, the results will be returned to this conversation together. Summarize the returned results before giving the final answer.',
@@ -672,6 +744,9 @@ export function createAccountGuestDelegationTool(
         });
         return Error('D_ENTRY_DELEGATION_' + reason);
       };
+      const preferenceRevision =
+        typeof revision === 'function' ? revision() : revision;
+      if (preferenceRevision === undefined) throw refuse('ORIGIN_DENIED');
       const parsed = delegationInput.safeParse(args);
       if (!parsed.success) throw refuse('INVALID_ARGUMENTS');
       const request = parsed.data;

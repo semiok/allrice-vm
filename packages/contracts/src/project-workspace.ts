@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { UuidSchema } from './common.ts';
+import {
+  UuidSchema,
+  ToolObjectIdSchema,
+  ToolChecksumSchema,
+} from './common.ts';
 import { ChecksumSchema } from './runs.ts';
 import { RuntimeContentRefSchema } from './runtime-v2/identity.ts';
 import { isRuntimeRelativePath } from './runtime-v2/policy.ts';
@@ -18,23 +22,42 @@ export const projectWorkflowBudget = Object.freeze({
   elapsedMs: 1_800_000,
 });
 const path = z.string().min(1).max(240).refine(isRuntimeRelativePath);
+const [artifactRef, storageRef, deliverableRef] =
+  RuntimeContentRefSchema.options;
+const exactReference = { id: ToolObjectIdSchema, checksum: ToolChecksumSchema };
+const projectContentRef = z.discriminatedUnion('kind', [
+  artifactRef.extend(exactReference),
+  storageRef.extend(exactReference),
+  deliverableRef.extend({
+    ...exactReference,
+    objectId: ToolObjectIdSchema,
+    seriesId: ToolObjectIdSchema,
+  }),
+]);
+
 export const ProjectFileInputSchema = z.union([
   z
     .object({ path, text: z.string().max(projectSourceLimits.fileBytes) })
     .strict(),
-  z.object({ path, objectId: UuidSchema, checksum: ChecksumSchema }).strict(),
+  z
+    .object({
+      path,
+      objectId: ToolObjectIdSchema,
+      checksum: ToolChecksumSchema,
+    })
+    .strict(),
 ]);
 export const ProjectSnapshotSchema = z
   .object({
     version: z.literal(1),
-    projectId: UuidSchema,
-    sourceDigest: ChecksumSchema,
+    projectId: ToolObjectIdSchema,
+    sourceDigest: ToolChecksumSchema,
     files: z
       .array(
         z
           .object({
             path,
-            sha256: ChecksumSchema,
+            sha256: ToolChecksumSchema,
             sizeBytes: z
               .number()
               .int()
@@ -45,9 +68,9 @@ export const ProjectSnapshotSchema = z
           .strict(),
       )
       .max(projectSourceLimits.files),
-    source: RuntimeContentRefSchema.optional(),
-    parent: RuntimeContentRefSchema.optional(),
-    inputs: z.array(RuntimeContentRefSchema).max(64).optional(),
+    source: projectContentRef.optional(),
+    parent: projectContentRef.optional(),
+    inputs: z.array(projectContentRef).max(64).optional(),
   })
   .strict()
   .superRefine((snapshot, ctx) => {
@@ -68,8 +91,8 @@ export const ProjectSnapshotSchema = z
 export type ProjectSnapshot = z.infer<typeof ProjectSnapshotSchema>;
 export const ProjectVersionRefSchema = z
   .object({
-    projectId: UuidSchema,
-    snapshot: RuntimeContentRefSchema,
+    projectId: ToolObjectIdSchema,
+    snapshot: projectContentRef,
   })
   .strict();
 export type ProjectVersionRef = z.infer<typeof ProjectVersionRefSchema>;
@@ -79,7 +102,7 @@ export const ProjectExecutionOriginSchema = z
     toolName: z.literal('workspace.project'),
     callId: z.string().min(1).max(255),
     argumentsDigest: ChecksumSchema,
-    selectionId: UuidSchema,
+    selectionId: ToolObjectIdSchema,
   })
   .strict();
 export type ProjectExecutionOrigin = z.infer<
@@ -124,7 +147,7 @@ export const ProjectWorkspaceCommandSchema = z.discriminatedUnion('action', [
     .object({
       action: z.literal('open'),
       files: z.array(ProjectFileInputSchema).max(64).optional(),
-      source: RuntimeContentRefSchema.optional(),
+      source: projectContentRef.optional(),
     })
     .strict()
     .refine((c) => !(c.files && c.source), 'Supply source OR files'),
@@ -155,7 +178,7 @@ export const ProjectWorkspaceCommandSchema = z.discriminatedUnion('action', [
       project: ProjectVersionRefSchema,
       baseline: ProjectVersionRefSchema.optional(),
       // Revises the source ZIP only; baseline still selects the source diff.
-      parentObjectId: UuidSchema.optional(),
+      parentObjectId: ToolObjectIdSchema.optional(),
     })
     .strict(),
   z

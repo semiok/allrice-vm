@@ -70,6 +70,7 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/schedule-wire.js',
     'account-capabilities/turn-context.js',
     'account-employee-tool-guard.js',
+    'account-tool-failure-budget.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
     'account-goal-guest.js',

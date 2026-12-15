@@ -563,6 +563,9 @@ export function createMeteredTransport(options: {
             resolveDone();
           }
         })());
+      let dispatchPhase: NonNullable<
+        Parameters<ModelPredispatchFailure>[2]
+      >['phase'];
       let registrationStage: Parameters<ModelPredispatchFailure>[0] =
         'watch-capacity';
       const measure = <T>(stage: string, work: () => Promise<T>) =>
@@ -606,6 +609,7 @@ export function createMeteredTransport(options: {
           await watch?.close();
         }
         registrationStage = 'dispatch-authorization';
+        dispatchPhase = 'post-intent';
         // The owned model path checks live authority after activation and
         // still holds the grant through the first write. Its admission owns
         // activation itself, so a second read between these checkpoints adds
@@ -617,7 +621,9 @@ export function createMeteredTransport(options: {
         requestSignal.throwIfAborted();
         // A pre-freeze 8-slot waiter remains queued until its first actual
         // transport. The activation owns the entire request and final drain.
+        dispatchPhase = 'activate';
         await measure('activate', () => options.activate());
+        dispatchPhase = 'post-activate';
         if (!refreshing)
           await measure('post-activate-authorization', () =>
             options.assertCurrent(requestSignal),
@@ -626,6 +632,7 @@ export function createMeteredTransport(options: {
         // Construct only after admission and durable intent. A replayable body
         // (including null) lets native Fetch resend 421 inside one call. Send the
         // prepared Request as a one-shot stream, without tee.
+        dispatchPhase = 'prepare-request';
         const requestInit: RequestInit & { duplex: 'half' } = {
           ...init,
           signal: requestSignal,
@@ -695,6 +702,7 @@ export function createMeteredTransport(options: {
             }),
           duplex: 'half',
         };
+        dispatchPhase = 'credential';
         const authority = options.provider.assertDispatchCurrent
           ? await measure('credential-authorization', () =>
               options.provider.assertDispatchCurrent!(requestSignal),
@@ -705,6 +713,7 @@ export function createMeteredTransport(options: {
             ? codexBearerDeadline(request)
             : undefined;
         // Preparation and intent are complete. Observe revocation while connecting.
+        dispatchPhase = 'pre-connect';
         if (!refreshing && options.observeModelDelivery)
           await measure('pre-connect-observation', () =>
             options.observeModelDelivery!(requestSignal),
@@ -726,6 +735,7 @@ export function createMeteredTransport(options: {
               : nativeFetch(request, init),
           );
         let response: Response;
+        dispatchPhase = 'first-write';
         if (contextStop && options.withContextCurrent) {
           // Authority held through the first write requires the owned HTTP/1 dispatcher.
           // Node's implicit dispatcher does not provide first-chunk proof.
@@ -1281,7 +1291,12 @@ export function createMeteredTransport(options: {
         });
       } catch (error) {
         if (!dispatched)
-          options.onPredispatchFailure?.(registrationStage, error);
+          options.onPredispatchFailure?.(registrationStage, error, {
+            phase: dispatchPhase,
+            ...(requestSignal.aborted && {
+              cancellation: requestSignal.reason,
+            }),
+          });
         // A held first write can already own a socket when refused. A fetch
         // rejection proves neither that socket nor a dispatched request joined.
         const refusedSocket =

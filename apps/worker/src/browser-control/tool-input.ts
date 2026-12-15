@@ -3,6 +3,8 @@ import {
   BrowserActionSchema,
   BrowserNavigationUrlSchema,
   UuidSchema,
+  ToolObjectIdSchema,
+  ToolChecksumSchema,
   ExecutionLocationSchema,
   StaticBrowserReferenceSchema,
   BrowserVerificationPlanSchema,
@@ -21,7 +23,10 @@ export const BrowserWorkspaceToolInputSchema = z.discriminatedUnion('command', [
   z
     .object({
       command: z.literal('verify'),
-      artifact: StaticBrowserReferenceSchema,
+      artifact: StaticBrowserReferenceSchema.extend({
+        versionId: ToolObjectIdSchema,
+        checksum: ToolChecksumSchema,
+      }),
       plan: BrowserVerificationPlanSchema,
       location: ExecutionLocationSchema.optional(),
     })
@@ -30,7 +35,7 @@ export const BrowserWorkspaceToolInputSchema = z.discriminatedUnion('command', [
     .object({
       command: z.literal('open'),
       url: BrowserNavigationUrlSchema,
-      grantId: UuidSchema.optional(),
+      grantId: ToolObjectIdSchema.optional(),
       location: ExecutionLocationSchema.optional(),
       requireLocalInputs: z.boolean().optional(),
     })
@@ -38,17 +43,17 @@ export const BrowserWorkspaceToolInputSchema = z.discriminatedUnion('command', [
   z
     .object({
       command: z.literal('close'),
-      workspaceId: UuidSchema,
+      workspaceId: ToolObjectIdSchema,
       fence: z.number().int().positive(),
     })
     .strict(),
   z
     .object({
       command: z.literal('act'),
-      workspaceId: UuidSchema,
-      profileId: UuidSchema,
+      workspaceId: ToolObjectIdSchema,
+      profileId: ToolObjectIdSchema,
       fence: z.number().int().positive(),
-      observationId: UuidSchema.nullable(),
+      observationId: ToolObjectIdSchema.nullable(),
       action: BrowserActionSchema.refine(
         (a) => a.type !== 'sensitive_fill' && a.type !== 'request',
       ),

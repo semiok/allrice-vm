@@ -906,6 +906,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             fileName: 'summary.docx',
             objectId: expect.any(String),
           });
+          let confirmedExport = call.fact.callId;
           const callTool = (
             reference: string,
             args: Record<string, unknown>,
@@ -917,6 +918,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               fact: {
                 ...call.fact,
                 callId: randomUUID(),
+                confirmedWorkspaceExportCalls: [confirmedExport],
                 name: tool.name,
                 dispatch: {
                   kind: 'sealed-handler' as const,
@@ -969,9 +971,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 await finishWrite.promise;
                 return put.apply(this, args);
               });
-            const publishing = executeVocationalCall(
-              callTool('workspace.export.create', slideArgs),
-            );
+            const slideCall = callTool('workspace.export.create', slideArgs);
+            const publishing = executeVocationalCall(slideCall);
             try {
               expect(await Promise.race([writing.promise, publishing])).toBe(
                 undefined,
@@ -1002,6 +1003,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             }
             const slide = await publishing;
             expect(slide.outcome).toBe('result');
+            confirmedExport = slideCall.fact.callId;
             const presentation = JSON.parse(slide.text);
             expect(presentation).toMatchObject({
               fileName: slideArgs.fileName,
@@ -1095,27 +1097,24 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               cancellation.storageWrite.mockRestore();
             }
 
+            let previousVersionId: string | undefined;
             for (const lostReceipt of [false, true]) {
               const originalArgs = {
                 ...slideArgs,
                 fileName: lostReceipt
                   ? 'receipt-later.pptx'
                   : 'receipt-now.pptx',
+                parentObjectId: '00000000-0000-0000-0000-000000000000',
               };
               const original = callTool(
                 'workspace.export.create',
                 originalArgs,
               );
-              const receipt = runtimePolicyDigest([
-                nativeSessionId,
-                1,
-                original.fact.callId,
-              ]);
               const lost = afterStaging(async (args) => {
                 await Reflect.apply(originalBegin, db, args);
                 if (lostReceipt) {
                   // The publication committed. Make the automatic read miss
-                  // its deadline too, then recover using the returned receipt.
+                  // its deadline too, then recover the private witness from a new call.
                   lost.transaction.mockRejectedValueOnce(
                     Object.assign(Error('receipt read offline'), {
                       code: 'CONNECTION_CLOSED',
@@ -1128,49 +1127,70 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               });
               try {
                 const outcome = await executeVocationalCall(original);
+                const readbackCall = callTool(
+                  'workspace.export.create',
+                  originalArgs,
+                );
                 if (lostReceipt) {
                   expect(outcome).toMatchObject({
-                    outcome: 'rejected',
-                    code: 'EXPORT_RESULT_UNCONFIRMED',
-                    text: expect.stringContaining(receipt),
+                    outcome: 'unknown',
+                    text: expect.stringContaining('成果和任务记录'),
                   });
+                  const recovered = await executeVocationalCall(readbackCall);
+                  expect(recovered.outcome).toBe('result');
+                  await expect(
+                    executeVocationalCall(original),
+                  ).resolves.toEqual(recovered);
                 } else {
                   expect(outcome.outcome).toBe('result');
+                  // The Host returned a result, but the native journal has no
+                  // successful receipt yet. A new call must recover it.
+                  await expect(
+                    executeVocationalCall(readbackCall),
+                  ).resolves.toEqual(outcome);
+                  await expect(
+                    executeVocationalCall(original),
+                  ).resolves.toEqual(outcome);
                 }
                 const recovered = await executeVocationalCall(original);
-                expect(recovered.outcome).toBe('result');
-                const checked = await executeVocationalCall(
-                  callTool('workspace.export.create', {
-                    ...originalArgs,
-                    receipt,
-                  }),
-                );
-                expect(checked).toMatchObject({
-                  outcome: 'result',
-                  text: recovered.text,
-                });
-                if (!lostReceipt) expect(outcome.text).toBe(recovered.text);
-                const wrong = await executeVocationalCall(
-                  callTool('workspace.export.create', {
-                    ...originalArgs,
-                    content: 'different',
-                    receipt,
-                  }),
-                );
-                expect(wrong).toMatchObject({
+                await expect(
+                  executeVocationalCall(
+                    callTool('workspace.export.create', {
+                      ...originalArgs,
+                      receipt: `sha256:${'0'.repeat(64)}`,
+                    }),
+                  ),
+                ).resolves.toMatchObject({
                   outcome: 'rejected',
-                  code: 'EXPORT_RESULT_UNCONFIRMED',
+                  code: 'EXPORT_RECEIPT_NOT_ACCEPTED',
                 });
                 expect(lost.storageWrite).toHaveBeenCalledOnce();
                 expect(
                   await db`select id from allrice_deliverable_versions
                   where session_id=${f.a.threadId} and file_name=${originalArgs.fileName}`,
                 ).toEqual([{ id: JSON.parse(recovered.text).versionId }]);
+                confirmedExport = readbackCall.fact.callId;
+                previousVersionId = JSON.parse(recovered.text).versionId;
               } finally {
                 lost.transaction.mockRestore();
                 lost.storageWrite.mockRestore();
               }
             }
+            const sameContent = await executeVocationalCall(
+              callTool('workspace.export.create', {
+                ...slideArgs,
+                fileName: 'receipt-later.pptx',
+                parentObjectId: '00000000-0000-0000-0000-000000000000',
+              }),
+            );
+            expect(sameContent.outcome).toBe('result');
+            const sameContentId = JSON.parse(sameContent.text).versionId;
+            expect(sameContentId).not.toBe(previousVersionId);
+            expect(
+              await db`select id from allrice_deliverable_versions
+              where session_id=${f.a.threadId}
+                and id in ${db([previousVersionId!, sameContentId])}`,
+            ).toHaveLength(2);
             for (const [objectId, file, text] of [
               [word.objectId, 'word/document.xml', '42'],
               [presentation.objectId, 'ppt/slides/slide1.xml', '季度交付'],

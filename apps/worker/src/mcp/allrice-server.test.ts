@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import {
@@ -12,8 +13,9 @@ import {
 import {
   ApiErrorSchema,
   DeliverableReadInputProjectionSchema,
+  ToolChecksumSchema,
+  ToolObjectIdSchema,
   DeliverableReadMcpProjectionSchema,
-  ReferenceArchiveReadInputSchema,
   ReferenceSelectionErrorSchema,
 } from '@allrice/contracts';
 import { z } from 'zod';
@@ -236,10 +238,7 @@ describe('AllRice M2 six optional native SDK callbacks (protocol fixtures only)'
     expect(
       ToolSchema.shape.inputSchema.safeParse(tool.inputSchema).success,
     ).toBe(true);
-    expect(tool.inputSchema).toEqual({
-      ...z.toJSONSchema(ReferenceArchiveReadInputSchema, { io: 'input' }),
-      type: 'object',
-    });
+    expect(tool.inputSchema.type).toBe('object');
     expect(tool.inputSchema).not.toHaveProperty('properties');
     expect(tool.inputSchema).not.toHaveProperty('additionalProperties');
     expect(tool.inputSchema).toMatchObject({
@@ -655,7 +654,13 @@ describe('AllRice M2 deliverable_read (protocol fixtures, no business carrier)',
       (item) => item.name === 'deliverable_read',
     )!;
     expect(tool.inputSchema).toEqual(
-      z.toJSONSchema(DeliverableReadInputProjectionSchema, { io: 'input' }),
+      z.toJSONSchema(
+        DeliverableReadInputProjectionSchema.extend({
+          objectId: ToolObjectIdSchema,
+          checksum: ToolChecksumSchema,
+        }),
+        { io: 'input' },
+      ),
     );
     expect(tool.inputSchema).toMatchObject({
       type: 'object',
@@ -1677,4 +1682,100 @@ describe('AllRice native SDK MCP managed boundary (contract fixtures, no product
     expect(JSON.stringify(result)).toContain('may already be committed');
     expect(JSON.stringify(result)).not.toContain('persisted receipt withheld');
   });
+});
+
+it('fuzzes all 11 independently registered MCP schemas and SDK dispatch paths', async () => {
+  const f = extensionFixture();
+  const deliverableRead = vi.fn<AllriceMcpDeliverableRead>(async () => ({
+    content: [{ type: 'text', text: 'test result' }],
+  }));
+  const { client } = await connect({
+    ...f,
+    services: { ...f.services, deliverableRead },
+  });
+  const { tools } = await client.listTools();
+  expect(tools).toHaveLength(11);
+  const nil = '00000000-0000-0000-0000-000000000000';
+  const zero = 'sha256:' + '0'.repeat(64);
+  const cases: Record<
+    string,
+    {
+      input: Record<string, unknown>;
+      field: string;
+      accepted?: unknown[];
+    }
+  > = {
+    identity_read: { input: {}, field: 'objectId', accepted: [undefined] },
+    memory_read: { input: { number: 1 }, field: 'number' },
+    memory_remember: {
+      input: { action: 'remember', summary: 'user fact' },
+      field: 'action',
+    },
+    reference_read: { input: pin, field: 'revisionId' },
+    reference_read_image: { input: pin, field: 'checksum' },
+    reference_archive_list: { input: pin, field: 'digest' },
+    reference_archive_read: {
+      input: extensionCases[3].input,
+      field: 'entryId',
+    },
+    reference_search: {
+      input: { query: 'handbook' },
+      field: 'category',
+      accepted: [undefined],
+    },
+    deliverable_document_read: {
+      input: { objectId: id(30) },
+      field: 'objectId',
+    },
+    deliverable_read: {
+      input: { objectId: id(30), checksum: pin.checksum },
+      field: 'checksum',
+    },
+    deliverable_create: {
+      input: { fileName: 'result.txt', format: 'text', content: 'result' },
+      field: 'parentObjectId',
+      accepted: [undefined, nil],
+    },
+  };
+  for (const { name, inputSchema } of tools) {
+    const row = cases[name]!;
+    expect(row, name).toBeDefined();
+    const validate = new AjvJsonSchemaValidator().getValidator(inputSchema);
+    expect(validate(row.input).valid, name).toBe(true);
+    for (const value of [undefined, null, '', nil, zero]) {
+      const input = { ...row.input };
+      if (value === undefined) delete input[row.field];
+      else input[row.field] = value;
+      const accepted = row.accepted?.includes(value) ?? false;
+      expect(
+        validate(input).valid,
+        `${name} ${row.field} ${String(value)}`,
+      ).toBe(accepted);
+      const result = client.callTool({ name, arguments: input });
+      if (accepted)
+        await expect(result).resolves.toMatchObject({
+          content: expect.any(Array),
+        });
+      else
+        await expect(result).rejects.toMatchObject({
+          code: ErrorCode.InvalidParams,
+        });
+    }
+  }
+  expect(f.services.deliverableCreate).toHaveBeenCalledTimes(2);
+  expect(f.services.deliverableCreate).toHaveBeenLastCalledWith(
+    f.scope,
+    cases.deliverable_create!.input,
+    expect.any(AbortSignal),
+  );
+  await expect(
+    client.callTool({
+      name: 'deliverable_create',
+      arguments: {
+        ...cases.deliverable_create!.input,
+        parentObjectId: nil,
+        changeSummary: 'revision',
+      },
+    }),
+  ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
 });

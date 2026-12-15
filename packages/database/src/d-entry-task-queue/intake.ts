@@ -5,6 +5,9 @@ import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
   dEntryTaskModelSelectionKey,
+  dEntryAdmittedTeamIntentKey,
+  DEntryAdmittedTeamIntentSchema,
+  type DEntryAdmittedTeamIntent,
   DEntryDelegationOriginSchema,
   DEntryPromptReceiptSchema,
   DEntryPromptRequestIdSchema,
@@ -64,6 +67,7 @@ const ownerSkipKey = 'ownerSkipRequest';
 const reservedInputKeys = [
   ownerSkipKey,
   dEntryTaskModelSelectionKey,
+  dEntryAdmittedTeamIntentKey,
   steerAttemptKey,
   steeredIntoKey,
   admittedSteersKey,
@@ -464,6 +468,7 @@ export function createIntakeMethods(
     teamReturnHost?: DEntryTaskHost,
     quotaLocked = false,
     guardFirstPrompt = false,
+    admittedTeamIntent?: DEntryAdmittedTeamIntent,
   ): Promise<{
     id: string;
     state: DEntryTaskQueueState;
@@ -510,6 +515,21 @@ export function createIntakeMethods(
           await import('../d-entry-account-host.ts');
         await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
       }
+      const priorPrompt = async () => {
+        const [prior] = await tx<{ id: string; state: DEntryTaskQueueState }[]>`
+          select id,state from allrice_d_entry_task_queue where person_id=${binding.personId}
+            and organization_id=${binding.organizationId} and source='prompt'
+            and request_id=${input.requestId} and vm_id=${binding.vmId}
+            and native_session_id=${binding.nativeSessionId}
+            and login_session_id=${login}
+            and input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
+              - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey}
+              - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
+              = ${tx.json(input.input)}::jsonb`;
+        return prior;
+      };
+      const stored = source === 'prompt' ? await priorPrompt() : undefined;
+      if (stored) return stored;
       if (!quotaLocked) {
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${binding.personId}) on conflict (person_id) do nothing`;
@@ -564,6 +584,27 @@ export function createIntakeMethods(
         if (conflict) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       }
 
+      const admittedInput = { ...input.input };
+      if (admittedTeamIntent) {
+        const intent = DEntryAdmittedTeamIntentSchema.parse(admittedTeamIntent);
+        if (
+          (source !== 'prompt' &&
+            !(teamReturnHost && input.input.teamReturnToLead === true)) ||
+          intent.rootSessionId !== binding.nativeSessionId
+        )
+          return deny();
+        if (intent.grantEpoch) {
+          const { readTeamTaskPluginGrant } =
+            await import('../team-task-plugin.ts');
+          if (
+            (await readTeamTaskPluginGrant(tx, binding, true)) !==
+            intent.grantEpoch
+          )
+            return deny();
+        }
+        admittedInput[dEntryAdmittedTeamIntentKey] = intent;
+      }
+
       signal.throwIfAborted();
       const [inserted] = await tx<
         { id: string; state: DEntryTaskQueueState }[]
@@ -573,7 +614,7 @@ export function createIntakeMethods(
            source,request_id,login_session_id,input,state)
         values (${binding.personId},${nextPosition},${nextPosition},${binding.organizationId},${binding.workspaceId},
           ${binding.employeeInstanceId},${binding.threadId},${binding.vmId},${binding.nativeSessionId},
-          ${source},${input.requestId},${login},${tx.json(input.input)},${queueTransitions.enqueue.to})
+          ${source},${input.requestId},${login},${tx.json(admittedInput)},${queueTransitions.enqueue.to})
         on conflict (person_id,organization_id,source,request_id) do nothing
         returning id,state`;
       if (inserted) {
@@ -584,17 +625,20 @@ export function createIntakeMethods(
         });
         return inserted;
       }
+      if (source === 'prompt') {
+        const prior = await priorPrompt();
+        if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
+        return prior;
+      }
       const [prior] = await tx<{ id: string; state: DEntryTaskQueueState }[]>`
         select id,state from allrice_d_entry_task_queue where person_id=${binding.personId}
           and organization_id=${binding.organizationId} and source=${source} and request_id=${input.requestId}
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and ${
             source === 'delegation'
-              ? tx`((input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'nativeDispatchScopeId' - ${dEntryTaskModelSelectionKey} - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
+              ? tx`((input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'nativeDispatchScopeId' - ${dEntryTaskModelSelectionKey} - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds' - ${dEntryAdmittedTeamIntentKey}) #- '{delegation,callId}') =
                 ((${tx.json(input.input)}::jsonb - 'teamReturnAuthorization') #- '{delegation,callId}')`
-              : source === 'prompt'
-                ? tx`input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed' - ${dEntryTaskModelSelectionKey} - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey} = ${tx.json(input.input)}::jsonb`
-                : tx`input=${tx.json(input.input)}`
+              : tx`input=${tx.json(admittedInput)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
       return prior;
@@ -648,7 +692,10 @@ export function createIntakeMethods(
         tx: TransactionSql,
         binding: DEntryEmployeeSessionBinding,
       ) => Promise<void>,
-      promptOptions?: { guardFirstPrompt?: true },
+      promptOptions?: {
+        guardFirstPrompt?: true;
+        admittedTeamIntent?: DEntryAdmittedTeamIntent;
+      },
     ) {
       if (
         !context.sessionId ||
@@ -690,6 +737,7 @@ export function createIntakeMethods(
         undefined,
         false,
         promptOptions?.guardFirstPrompt,
+        promptOptions?.admittedTeamIntent,
       );
     },
 
@@ -780,14 +828,17 @@ export function createIntakeMethods(
       };
       // Verify the Guest preference strictly outside PostgreSQL and bind it to
       // the employee's in-process mutation seqlock before opening the tx.
-      const mutationVersion = readTeamTaskEmployeeVersion(employee);
-      if ((mutationVersion & 1) !== 0) throw new TeamTaskPluginConflict();
-      const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
-      const preferenceConfirmed = await confirmPreference(checking);
-      checking.throwIfAborted();
-      if (readTeamTaskEmployeeVersion(employee) !== mutationVersion)
-        throw new TeamTaskPluginConflict();
-      if (!preferenceConfirmed) return deny();
+      let mutationVersion: number | undefined;
+      if (!delivery.admittedTeamIntent) {
+        mutationVersion = readTeamTaskEmployeeVersion(employee);
+        if ((mutationVersion & 1) !== 0) throw new TeamTaskPluginConflict();
+        const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+        const preferenceConfirmed = await confirmPreference(checking);
+        checking.throwIfAborted();
+        if (readTeamTaskEmployeeVersion(employee) !== mutationVersion)
+          throw new TeamTaskPluginConflict();
+        if (!preferenceConfirmed) return deny();
+      }
 
       const requestId = dEntryTeamReturnRequestId(delivery.runId);
       return enqueue(
@@ -825,9 +876,11 @@ export function createIntakeMethods(
             binding.employeeInstanceId !== employee.employeeInstanceId
           )
             return deny();
-          if (!(await lockTeamTaskEmployee(tx, binding)))
-            throw new TeamTaskPluginConflict();
-          if (readTeamTaskEmployeeVersion(binding) !== mutationVersion)
+          if (
+            mutationVersion !== undefined &&
+            (!(await lockTeamTaskEmployee(tx, binding)) ||
+              readTeamTaskEmployeeVersion(binding) !== mutationVersion)
+          )
             throw new TeamTaskPluginConflict();
           const [current] = await readDEntryTeamReturns(
             tx,
@@ -862,6 +915,9 @@ export function createIntakeMethods(
         },
         signal,
         host,
+        false,
+        false,
+        delivery.admittedTeamIntent ?? undefined,
       );
     },
 

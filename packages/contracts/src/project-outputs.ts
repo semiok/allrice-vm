@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { UuidSchema } from './common.ts';
+import { ToolObjectIdSchema } from './common.ts';
 import { ChecksumSchema } from './runs.ts';
 import { isRuntimeRelativePath } from './runtime-v2/policy.ts';
 
@@ -33,7 +33,7 @@ export const ProjectOutputSpecSchema = z
           [...s].every((c) => c.codePointAt(0)! >= 32),
       ),
     format: z.enum(['html', 'json', 'text', 'zip']),
-    parentObjectId: UuidSchema.optional(),
+    parentObjectId: ToolObjectIdSchema.optional(),
   })
   .strict();
 export const ProjectOutputSpecsSchema = z

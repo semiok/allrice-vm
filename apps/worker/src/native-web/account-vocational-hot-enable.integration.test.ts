@@ -610,12 +610,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
                   signal,
                   {
-                    readPreference: (active) =>
-                      nativeTeamControl(
-                        'read-ant-collab-preference',
-                        { id, grantEpoch },
-                        active,
-                      ),
                     receiver: receiverNative,
                     async enqueue(
                       nativeSessionId,
@@ -981,7 +975,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               if (turn.upstreamUnavailable) {
                 expect(result.content[0].text).toBe(
-                  'Error: 暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。',
+                  'Error: 本次只读工具暂不可用。',
                 );
               } else {
                 expect(JSON.parse(result.content[0].text)).toMatchObject({
@@ -1823,6 +1817,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ],
           },
         };
+        const preference = teamEnabled
+          ? await teamControl(undefined, root.nativeSessionId)
+          : undefined;
         const ticketId =
           options?.queuedTicketId ??
           (
@@ -1831,6 +1828,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               root,
               { requestId, input },
               signal,
+              undefined,
+              {
+                admittedTeamIntent: preference?.enabled
+                  ? {
+                      rootSessionId: root.nativeSessionId,
+                      enabled: true,
+                      preferenceRevision: preference.revision,
+                      grantEpoch: preference.grantEpoch,
+                    }
+                  : {
+                      rootSessionId: root.nativeSessionId,
+                      enabled: false,
+                      preferenceRevision: preference?.revision ?? 0,
+                      ...(preference && { grantEpoch: preference.grantEpoch }),
+                    },
+              },
             )
           ).id;
         const armed = await claim(ticketId);
@@ -1923,7 +1936,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
         return runAccountTeamTaskControl({
           host,
-          store: createDEntryAccountHostStore(db),
           context,
           rootSessionId: id,
           state,
@@ -3508,19 +3520,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         db,
       );
       const fresh = await teamControl();
-      expect(fresh).toMatchObject({ enabled: false, revision: 0 });
-      expect(await teamControl(undefined, siblingId)).toEqual(fresh);
+      expect(fresh).toMatchObject({ enabled: false, revision: 1 });
+      const freshSibling = await teamControl(undefined, siblingId);
+      expect(freshSibling).toEqual({ ...fresh, revision: 0 });
       const switchedOn = await teamControl({ ...fresh, enabled: true });
-      expect(await teamControl(undefined, siblingId)).toEqual(switchedOn);
-      await expect(
-        teamControl({ ...fresh, enabled: false }, siblingId),
-      ).rejects.toThrow();
+      expect(await teamControl(undefined, siblingId)).toEqual(freshSibling);
+      await expect(teamControl({ ...fresh, enabled: false })).rejects.toThrow();
+      const siblingOn = await teamControl(
+        { ...freshSibling, enabled: true },
+        siblingId,
+      );
       const switchedOff = await teamControl(
-        { ...switchedOn, enabled: false },
+        { ...siblingOn, enabled: false },
         siblingId,
       );
       expect(switchedOff).toMatchObject({ enabled: false, revision: 2 });
-      expect(await teamControl()).toEqual(switchedOff);
+      expect(await teamControl()).toEqual(switchedOn);
       expect(
         await teamControl(undefined, receiver.root.nativeSessionId),
       ).toMatchObject({
@@ -3595,7 +3610,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       const readback = await teamControl(
         undefined,
-        sessionId,
+        siblingId,
         lead.grantEpoch,
         async () => {
           // The model admission fence in a second root can join a readback.
@@ -3622,7 +3637,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await expect(
         teamControl(undefined, siblingId, lead.grantEpoch),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
-      expect(await teamControl()).toEqual(lead);
+      expect(await teamControl()).toEqual(switchedOn);
       expect(fixture.child.pid).toBe(originalPid);
       expect(fixture.child.exitCode).toBeNull();
       await fixture.owner.close();

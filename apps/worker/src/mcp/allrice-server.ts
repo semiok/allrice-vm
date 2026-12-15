@@ -24,6 +24,9 @@ import {
   RememberPersonalMemoryInputSchema,
   RequestContextSchema,
   UuidSchema,
+  ToolObjectIdSchema,
+  ToolChecksumSchema,
+  nilObjectId,
   WorkspaceDocumentReadArgsSchema,
   type DeliveryFormat,
   type ExecutionGeneration,
@@ -201,6 +204,41 @@ export interface AllriceMcpServerPort {
   close(): Promise<void>;
 }
 
+const identityInput = z.strictObject({});
+const referencePin = {
+  sourceId: ToolObjectIdSchema,
+  revisionId: ToolObjectIdSchema,
+  digest: ToolChecksumSchema,
+  checksum: ToolChecksumSchema,
+};
+const referenceRead = ReferenceReadInputSchema.extend(referencePin);
+const referenceImage = ReferenceReadImageInputSchema.extend(referencePin);
+const referenceArchiveList = ReferenceArchiveListInputSchema.extend({
+  ...referencePin,
+  cursor: ReferenceArchiveListInputSchema.shape.cursor
+    .unwrap()
+    .extend({
+      pinDigest: ToolChecksumSchema,
+      directoryChecksum: ToolChecksumSchema,
+    })
+    .optional(),
+});
+const [archiveText, archiveImage] = ReferenceArchiveReadInputSchema.options;
+const referenceArchiveRead = z.discriminatedUnion('as', [
+  archiveText.safeExtend({
+    ...referencePin,
+    expectedTextChecksum: ToolChecksumSchema.optional(),
+  }),
+  archiveImage.extend(referencePin),
+]);
+const deliverableDocumentRead = WorkspaceDocumentReadArgsSchema.extend({
+  objectId: ToolObjectIdSchema,
+});
+const deliverableRead = DeliverableReadInputProjectionSchema.extend({
+  objectId: ToolObjectIdSchema,
+  checksum: ToolChecksumSchema,
+});
+
 const deliverySourceSchema = riceToolDefinitions.find(
   (tool) => tool.name === 'workspace.export.create',
 )!.inputSchema;
@@ -226,24 +264,22 @@ const rememberSchema = ToolSchema.shape.inputSchema.parse(rememberWireSchema);
 // The strict text/image branches remain intact; MCP requires an object root
 // even when the source contract is a discriminated union.
 const archiveReadSchema = ToolSchema.shape.inputSchema.parse({
-  ...z.toJSONSchema(ReferenceArchiveReadInputSchema, { io: 'input' }),
+  ...z.toJSONSchema(referenceArchiveRead, { io: 'input' }),
   type: 'object',
 });
 const tools: Tool[] = [
   {
     name: 'identity_read',
     description: 'Read the current non-secret AllRice identity display.',
-    inputSchema: {
-      type: 'object',
-      properties: {},
-      additionalProperties: false,
-    },
+    inputSchema: ToolSchema.shape.inputSchema.parse(
+      z.toJSONSchema(identityInput),
+    ),
     annotations: { readOnlyHint: true },
   },
   {
     name: 'reference_read',
     description: 'Read an authorized exact enterprise-material revision.',
-    inputSchema: z.toJSONSchema(ReferenceReadInputSchema, {
+    inputSchema: z.toJSONSchema(referenceRead, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -273,7 +309,7 @@ const tools: Tool[] = [
   {
     name: 'reference_read_image',
     description: 'Read an authorized exact enterprise-material image.',
-    inputSchema: z.toJSONSchema(ReferenceReadImageInputSchema, {
+    inputSchema: z.toJSONSchema(referenceImage, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -281,7 +317,7 @@ const tools: Tool[] = [
   {
     name: 'reference_archive_list',
     description: 'List the directory of an authorized exact reference archive.',
-    inputSchema: z.toJSONSchema(ReferenceArchiveListInputSchema, {
+    inputSchema: z.toJSONSchema(referenceArchiveList, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -295,7 +331,7 @@ const tools: Tool[] = [
   {
     name: 'deliverable_document_read',
     description: 'Read a currently authorized deliverable document.',
-    inputSchema: z.toJSONSchema(WorkspaceDocumentReadArgsSchema, {
+    inputSchema: z.toJSONSchema(deliverableDocumentRead, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -310,7 +346,7 @@ const tools: Tool[] = [
     name: 'deliverable_read',
     description: 'Read an authorized exact deliverable object and checksum.',
     inputSchema: ToolSchema.shape.inputSchema.parse(
-      z.toJSONSchema(DeliverableReadInputProjectionSchema, { io: 'input' }),
+      z.toJSONSchema(deliverableRead, { io: 'input' }),
     ),
     annotations: { readOnlyHint: true },
   },
@@ -520,7 +556,7 @@ export function createAllriceMcpServer(
       let result: CallToolResult;
       try {
         if (name === 'identity_read') {
-          z.object({}).strict().parse(args);
+          identityInput.parse(args);
           result = {
             content: [
               {
@@ -537,7 +573,7 @@ export function createAllriceMcpServer(
         } else if (name === 'reference_read') {
           result = await services!.referenceRead!(
             scope,
-            ReferenceReadInputSchema.parse(args),
+            referenceRead.parse(args),
             signal,
           );
         } else if (name === 'memory_read') {
@@ -555,25 +591,25 @@ export function createAllriceMcpServer(
         } else if (name === 'reference_read_image') {
           result = await services!.referenceReadImage!(
             scope,
-            ReferenceReadImageInputSchema.parse(args),
+            referenceImage.parse(args),
             signal,
           );
         } else if (name === 'reference_archive_list') {
           result = await services!.referenceArchiveList!(
             scope,
-            ReferenceArchiveListInputSchema.parse(args),
+            referenceArchiveList.parse(args),
             signal,
           );
         } else if (name === 'reference_archive_read') {
           result = await services!.referenceArchiveRead!(
             scope,
-            ReferenceArchiveReadInputSchema.parse(args),
+            referenceArchiveRead.parse(args),
             signal,
           );
         } else if (name === 'deliverable_document_read') {
           result = await services!.deliverableDocumentRead!(
             scope,
-            WorkspaceDocumentReadArgsSchema.parse(args),
+            deliverableDocumentRead.parse(args),
             signal,
           );
         } else if (name === 'memory_remember') {
@@ -585,7 +621,7 @@ export function createAllriceMcpServer(
         } else if (name === 'deliverable_read') {
           result = await services!.deliverableRead!(
             scope,
-            DeliverableReadInputProjectionSchema.parse(args),
+            deliverableRead.parse(args),
             signal,
           );
         } else if (name === 'deliverable_create') {
@@ -595,9 +631,10 @@ export function createAllriceMcpServer(
               ErrorCode.InvalidParams,
               'Invalid deliverable arguments',
             );
+          const { parentObjectId, ...delivery } = validated.data;
           result = await services!.deliverableCreate!(
             scope,
-            validated.data,
+            parentObjectId === nilObjectId ? delivery : validated.data,
             signal,
           );
         } else {

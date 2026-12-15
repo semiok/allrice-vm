@@ -12,17 +12,18 @@ import {
   getDatabase,
   publishDEntryNativeData,
   readDEntryWorkspaceExportReceipt,
-  runtimePolicyDigest,
   stageDEntryNativeData,
   withRetryableTransaction,
   type DEntryDataAction,
+  type DEntryDataWitness,
 } from '@allrice/database';
 import {
   ChangesetProposalSchema,
-  ChecksumSchema,
   DeliveryFormatSchema,
   NativeOfficeExportSchema,
-  UuidSchema,
+  NewExportParentSchema,
+  nilObjectId,
+  ToolObjectIdSchema,
   assessOfficeFormulaCaches,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
@@ -56,44 +57,52 @@ export const dEntryWorkspaceExportArguments = z.strictObject({
     'pptx',
     'pdf',
   ]),
-  parentObjectId: UuidSchema.optional(),
+  parentObjectId: NewExportParentSchema,
   changeSummary: z.string().max(2_000).optional(),
-  receipt: ChecksumSchema.describe(
-    '核对原导出回执时同时传入原参数与这个回执编号。此操作只读。',
-  ).optional(),
 });
 
-function unconfirmedExportReceipt(receipt: string, cause?: unknown) {
-  return new HandlerError(
-    'EXPORT_RESULT_UNCONFIRMED',
-    `暂未查到原导出回执。请在当前操作中以原参数加 receipt="${receipt}" 核对，结果确认前请勿重新发布。`,
-    false,
-    { cause },
-  );
+export class ExportResultUnconfirmed extends HandlerError {
+  constructor(cause?: unknown) {
+    super(
+      'EXPORT_RESULT_UNCONFIRMED',
+      '暂时无法确认原导出的结果。请在原会话的成果和任务记录中核对，确认前请勿重新发布。',
+      false,
+      { cause },
+    );
+  }
 }
 
 export async function exportDEntryWorkspaceData(
   authority: DEntryDataAction,
   storageRoot: string,
   db = getDatabase(),
-  receiptOnly = false,
+  recovery?: DEntryDataWitness,
 ) {
   const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
+  if (
+    args.changeSummary !== undefined &&
+    args.parentObjectId === undefined &&
+    authority.arguments &&
+    typeof authority.arguments === 'object' &&
+    'parentObjectId' in authority.arguments &&
+    authority.arguments.parentObjectId === nilObjectId
+  )
+    throw new HandlerError(
+      'EXPORT_PARENT_INVALID',
+      '更新成果需要真实的 parentObjectId。',
+      false,
+    );
   authority.signal.throwIfAborted();
-  if (receiptOnly || args.receipt) {
-    const { receipt, ...original } = authority.arguments as z.input<
-      typeof dEntryWorkspaceExportArguments
-    >;
+  if (recovery) {
     const result = await readDEntryWorkspaceExportReceipt(
       authority,
       db,
-      receipt
-        ? { callKey: receipt, argumentsDigest: runtimePolicyDigest(original) }
-        : undefined,
-    ).catch(() => undefined);
+      recovery,
+    ).catch((cause: unknown) => {
+      throw new ExportResultUnconfirmed(cause);
+    });
     authority.signal.throwIfAborted();
-    if (!result)
-      throw unconfirmedExportReceipt(receipt ?? authority.claim.callKey);
+    if (!result) throw new ExportResultUnconfirmed();
     return result;
   }
   let rendered;
@@ -161,15 +170,24 @@ export async function exportDEntryWorkspaceData(
     if (!readyToCommit || code === '40001' || code === '40P01') throw cause;
     // The transaction callback completed. A failed COMMIT response alone
     // cannot prove that a version is missing. Resolve the same witness first.
-    const result = await readDEntryWorkspaceExportReceipt(
-      {
-        ...authority,
-        signal: AbortSignal.any([authority.signal, AbortSignal.timeout(2_000)]),
-      },
-      db,
-    ).catch(() => undefined);
-    if (result) return result;
-    throw unconfirmedExportReceipt(authority.claim.callKey, cause);
+    try {
+      const result = await readDEntryWorkspaceExportReceipt(
+        {
+          ...authority,
+          signal: AbortSignal.any([
+            authority.signal,
+            AbortSignal.timeout(2_000),
+          ]),
+        },
+        db,
+      );
+      if (result) return result;
+    } catch (readFailure) {
+      throw new ExportResultUnconfirmed(
+        new AggregateError([cause, readFailure], 'Export receipt read failed'),
+      );
+    }
+    throw new ExportResultUnconfirmed(cause);
   });
   warmPublishedOfficePreview(
     artifact.version.fileName,
@@ -212,6 +230,12 @@ export async function createControlledWorkspaceExport(
       false,
     );
   }
+  if (Object.hasOwn(args, 'receipt'))
+    throw new HandlerError(
+      'EXPORT_RECEIPT_NOT_ACCEPTED',
+      '请移除 receipt 字段。原导出回执由系统核对。',
+      false,
+    );
   const format = DeliveryFormatSchema.parse(stringValue(args.format, 'format'));
   const canPublishWorkbench = Boolean(input.sessionId && workbenchEnabled());
   const hasPython = args.python !== undefined;
@@ -272,6 +296,20 @@ export async function createControlledWorkspaceExport(
     typeof args.changeSummary === 'string'
       ? args.changeSummary
       : python?.changeSummary;
+  const requestedParent =
+    args.parentObjectId === nilObjectId &&
+    changeSummary == null &&
+    !python?.sourceObjectId
+      ? undefined
+      : args.parentObjectId;
+  const parent = ToolObjectIdSchema.optional().safeParse(requestedParent);
+  if (!parent.success)
+    throw new HandlerError(
+      'EXPORT_PARENT_INVALID',
+      '请填写已有交付文件的真实 parentObjectId，创建新文件时可省略。',
+      false,
+    );
+  const parentObjectId = parent.data;
   if (content.length > 200_000) {
     throw new HandlerError(
       'TOOL_INPUT_INVALID',
@@ -457,9 +495,7 @@ export async function createControlledWorkspaceExport(
       ...(officeType && kind === 'document'
         ? { trustedOfficeExport: true as const }
         : {}),
-      ...(typeof args.parentObjectId === 'string'
-        ? { parentObjectId: args.parentObjectId }
-        : {}),
+      ...(parentObjectId && { parentObjectId }),
       ...(typeof changeSummary === 'string' ? { changeSummary } : {}),
       ...(hasOfficePdf
         ? {
@@ -626,9 +662,7 @@ export async function createControlledWorkspaceExport(
       format,
       ...(generated.sourceFile ? { sourceFile: generated.sourceFile } : {}),
       ...(officeReceipt ? { officeReceipt } : {}),
-      ...(typeof args.parentObjectId === 'string'
-        ? { parentObjectId: args.parentObjectId }
-        : {}),
+      ...(parentObjectId && { parentObjectId }),
       ...(typeof changeSummary === 'string' ? { changeSummary } : {}),
       object,
     });

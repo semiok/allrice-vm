@@ -109,6 +109,7 @@ const nativeMemoryToolObservation = nativeToolObservation.extend({
   executionSessionRef: nativeMessageId,
   executionParentRef: nativeMessageId.nullable(),
   memoryFact: NativeMemoryFactProofSchema.optional(),
+  confirmedWorkspaceExportCalls: z.array(nativeMessageId).max(64).optional(),
 });
 export type NativeMemoryToolObservation = z.infer<
   typeof nativeMemoryToolObservation

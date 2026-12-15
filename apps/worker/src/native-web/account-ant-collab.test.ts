@@ -46,6 +46,7 @@ import ToolRuntime, {
   type ToolDefinition,
 } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
@@ -85,11 +86,10 @@ import {
   nativeDelegationIssuer,
   setAccountAntCollabStatus,
 } from './account-guest-control.js';
-import { teamReturnPreferenceMatches } from './account-team-return-authority.js';
 import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
-it('imports rc.2 session preferences once using employee workspace membership and grant epochs', async () => {
+it('isolates restored preferences, CAS and lost write acknowledgements by native root', async () => {
   const composition = createRequire(
     new URL(
       '../../../../packages/dsh-web-composition/package.json',
@@ -102,274 +102,135 @@ it('imports rc.2 session preferences once using employee workspace membership an
   const jsonPlugin = await import(
     pathToFileURL(dsh.resolve('@deepseek-ai/dsh-storage-json')).href
   );
-  const root = await mkdtemp(join(tmpdir(), 'allrice-account-team-store-'));
+  const directory = await mkdtemp(
+    join(tmpdir(), 'allrice-account-team-store-'),
+  );
   const ctx = new Context();
+  const epoch = randomUUID();
+  const rotated = randomUUID();
   try {
     await ctx.plugin(Storage);
-    await ctx.plugin(jsonPlugin, { root });
+    await ctx.plugin(jsonPlugin, { root: directory });
     await ctx.plugin(domainPlugin, { backend: 'json' });
-    const epoch = randomUUID();
-    const conflict = randomUUID();
-    const unmapped = randomUUID();
-    const workspaces = [
-      {
-        id: 'a',
-        sessionIds: ['a-old', 'a-equal', 'a-with-history', 'a-untouched'],
-      },
-      { id: 'b', sessionIds: ['b-old', 'b-off'] },
-      { id: 'c', sessionIds: ['c-off'] },
-      { id: 'd', sessionIds: ['d-new'] },
-    ];
-    ctx.provide('workspaceRegistry', { list: () => workspaces });
+    const sessionIds = ['a', 'sibling', 'c'];
+    ctx.provide('workspaceRegistry', {
+      list: () => [{ id: 'employee', sessionIds }],
+    });
     ctx.provide('agents', { get: () => undefined });
-    const first = await ctx.storageDomain.open({
-      name: 'allrice_ant_collab',
-      version: 1,
-      tables: {
-        sessions: {
-          valueSchema: z.strictObject({
-            enabled: z.boolean(),
-            revision: z.int().nonnegative(),
-            grantEpoch: z.uuid().optional(),
-          }),
-        },
-      },
-    });
-    const legacy = first.table('sessions');
-    await legacy.put('a-old', {
+    const legacy = await openAccountAntCollabPreferences(ctx, z);
+    await legacy
+      .table('sessions')
+      .put('a', { enabled: true, revision: 8, grantEpoch: epoch });
+    await legacy.table('employees').put(epoch, {
       enabled: true,
-      revision: 8,
-      grantEpoch: epoch,
-    });
-    await legacy.put('a-equal', {
-      enabled: true,
-      revision: 8,
-      grantEpoch: epoch,
-    });
-    await legacy.put('a-with-history', {
-      enabled: true,
-      revision: 6,
-      grantEpoch: epoch,
-    });
-    await legacy.put('c-off', { enabled: false, revision: 9 });
-    await legacy.put('b-old', {
-      enabled: true,
-      revision: 2,
-      grantEpoch: conflict,
-    });
-    await legacy.put('b-off', { enabled: false, revision: 4 });
-    await legacy.put('a-untouched', { enabled: true, revision: 1 });
-    await legacy.put('missing', {
-      enabled: true,
-      revision: 2,
-      grantEpoch: unmapped,
-    });
-    await first.close();
-
-    const imported = createAccountAntCollabPreferenceStore(ctx, z);
-    const startup = vi
-      .spyOn(ctx.storageDomain, 'open')
-      .mockRejectedValueOnce(Error('startup unavailable'));
-    const signal = new AbortController().signal;
-    const ant = createAccountAntCollab(ctx, () => undefined, imported, {
-      signal,
-      readGrant: async () => epoch,
-    });
-    try {
-      await expect(imported.ensureAvailable()).rejects.toThrow(
-        'startup unavailable',
-      );
-      expect(imported.available()).toBe(false);
-      const a = await ant.readReturnPreference('a-old', epoch, signal);
-      const sibling = await ant.readReturnPreference(
-        'a-with-history',
-        epoch,
-        signal,
-      );
-      expect(a).toEqual({ enabled: true, revision: 10, legacyRevision: 8 });
-      expect(sibling).toEqual({
-        enabled: true,
-        revision: 10,
-        legacyRevision: 6,
-      });
-      expect(teamReturnPreferenceMatches(a, 8)).toBe(true);
-      expect(teamReturnPreferenceMatches(sibling, 6)).toBe(true);
-      expect(teamReturnPreferenceMatches(sibling, 8)).toBe(false);
-      expect(teamReturnPreferenceMatches(a, 6)).toBe(false);
-      expect(ant.read('a-old', epoch, true)).toEqual({
-        enabled: true,
-        revision: 10,
-      });
-    } finally {
-      startup.mockRestore();
-    }
-    expect(imported.get(epoch)).toMatchObject({ enabled: true, revision: 10 });
-    expect(imported.get(conflict)).toMatchObject({
-      enabled: false,
       revision: 10,
+      nativeWorkspaceId: 'employee',
+      imported: true,
     });
-    const conflicted = await ant.readReturnPreference(
-      'b-old',
-      conflict,
-      signal,
+    await legacy.close();
+
+    const store = createAccountAntCollabPreferenceStore(ctx, z);
+    vi.spyOn(ctx.storageDomain, 'open').mockRejectedValueOnce(
+      Error('startup offline'),
     );
-    expect(teamReturnPreferenceMatches(conflicted, 2)).toBe(true);
-    expect(teamReturnPreferenceMatches(conflicted, 10)).toBe(false);
-    expect(
-      teamReturnPreferenceMatches(
-        await ant.readReturnPreference('b-off', conflict, signal),
-        2,
-      ),
-    ).toBe(false);
-    expect(
-      teamReturnPreferenceMatches(
-        await ant.readReturnPreference('b-old', unmapped, signal),
-        2,
-      ),
-    ).toBe(false);
-    expect(imported.get(unmapped)).toEqual({ enabled: false, revision: 9 });
-    expect(imported.hasEnabled('a-equal')).toBe(true);
-    expect(imported.hasEnabled('c-off')).toBe(false);
-    expect(imported.hasEnabled('a-old', epoch)).toBe(false);
-    const closedOnly = randomUUID();
-    expect(imported.get(closedOnly)).toEqual({ enabled: false, revision: 9 });
-    await expect(
-      imported.compareAndSet('c-off', closedOnly, 0, {
-        enabled: true,
-        revision: 1,
-      }),
-    ).rejects.toThrow('ANT_COLLAB_REVISION_CHANGED');
-    await imported.compareAndSet('c-off', closedOnly, 9, {
+    await expect(store.ensureAvailable()).rejects.toThrow('startup offline');
+    expect(store.available()).toBe(false);
+    await store.ensureAvailable();
+    expect(store.get('a', epoch)).toEqual({ enabled: true, revision: 10 });
+    expect(store.legacyRevision('a', epoch)).toBe(8);
+    expect(store.get('sibling', epoch)).toEqual({
       enabled: true,
       revision: 10,
     });
-    function loseWriteAfterRename() {
-      const table = ctx.storageDomain
-        .get('allrice_ant_collab')!
-        .table('employees');
-      return vi
-        .spyOn(table, 'put')
-        .mockImplementationOnce(async (key, value) => {
-          // Exercise the real native JSON backend for the following write. The
-          // disk holds the replacement while its current handler still has the
-          // old in-memory document, as after a directory fsync fault in rc.2.
-          const file = join(root, 'allrice_ant_collab.json');
-          const document = JSON.parse(await readFile(file, 'utf8'));
-          document.tables.employees[key] = value;
-          await writeFile(file, JSON.stringify(document));
-          throw Error('write acknowledgement lost');
-        });
-    }
-    const closed = loseWriteAfterRename();
-    try {
-      await expect(
-        imported.compareAndSet('a-old', epoch, 10, {
-          enabled: false,
-          revision: 11,
-        }),
-      ).rejects.toThrow('write acknowledgement lost');
-    } finally {
-      closed.mockRestore();
-    }
-    const open = vi
-      .spyOn(ctx.storageDomain, 'open')
-      .mockRejectedValueOnce(Error('temporary storage fault'));
-    try {
-      expect(imported.isUnconfirmed(epoch)).toBe(true);
-      await expect(imported.reconcile(epoch)).rejects.toThrow(
-        'temporary storage fault',
-      );
-      expect(imported.get(closedOnly)).toMatchObject({
-        enabled: true,
-        revision: 10,
-      });
-      // A different employee queues a write before A has reconciled.
-      await imported.compareAndSet('c-off', closedOnly, 10, {
-        enabled: false,
-        revision: 11,
-      });
-      await imported.reconcile(epoch);
-      expect(imported.get(epoch)).toMatchObject({
-        enabled: false,
-        revision: 11,
-      });
-      await imported.compareAndSet('a-old', epoch, 11, {
-        enabled: true,
-        revision: 12,
-      });
-      const reopenedA = await ant.readReturnPreference('a-old', epoch, signal);
-      expect(reopenedA).toEqual({ enabled: true, revision: 12 });
-      expect(teamReturnPreferenceMatches(reopenedA, 8)).toBe(false);
-      expect(imported.isUnconfirmed(epoch)).toBe(false);
-    } finally {
-      open.mockRestore();
-    }
-
-    const newGrant = randomUUID();
-    expect(imported.hasEnabled('d-new')).toBe(false);
-    const opening = loseWriteAfterRename();
-    try {
-      await expect(
-        imported.compareAndSet('d-new', newGrant, 9, {
-          enabled: true,
-          revision: 10,
-        }),
-      ).rejects.toThrow('write acknowledgement lost');
-      expect(imported.get(newGrant)).toBeUndefined();
-      expect(imported.hasEnabled('d-new')).toBe(true);
-      await imported.reconcile(newGrant);
-      expect(imported.get(newGrant)).toMatchObject({
-        enabled: true,
-        revision: 10,
-      });
-    } finally {
-      opening.mockRestore();
-      await ant.close();
-      await imported.close();
-    }
-    workspaces[1] = { id: 'b', sessionIds: ['b-old'] };
-    const reopened = createAccountAntCollabPreferenceStore(ctx, z);
-    await reopened.ensureAvailable();
-    expect(reopened.get(conflict)).toMatchObject({
+    expect(store.get('foreign', epoch)).toEqual({
       enabled: false,
-      revision: 10,
+      revision: 0,
     });
-    expect(reopened.legacyRevision('b-old', conflict)).toBe(2);
-    await reopened.compareAndSet('b-old', conflict, 10, {
+    sessionIds.push('new-root');
+    expect(store.get('new-root', epoch)).toEqual({
+      enabled: false,
+      revision: 0,
+    });
+    expect(store.get('a', rotated)?.enabled).toBe(false);
+
+    const table = ctx.storageDomain.get('allrice_ant_collab')!.table('roots');
+    const lostWrite = vi
+      .spyOn(table, 'put')
+      .mockImplementationOnce(async (key, record) => {
+        const file = join(directory, 'allrice_ant_collab.json');
+        const document = JSON.parse(await readFile(file, 'utf8'));
+        document.tables.roots[key] = record;
+        await writeFile(file, JSON.stringify(document));
+        throw Error('write acknowledgement lost');
+      });
+    try {
+      await expect(
+        store.compareAndSet('a', epoch, 10, { enabled: false, revision: 11 }),
+      ).rejects.toThrow('write acknowledgement lost');
+    } finally {
+      lostWrite.mockRestore();
+    }
+    expect(store.isUnconfirmed('a')).toBe(true);
+    expect(store.get('a', epoch)).toBeUndefined();
+    expect(store.isUnconfirmed('sibling')).toBe(false);
+    vi.spyOn(ctx.storageDomain, 'open').mockRejectedValueOnce(
+      Error('temporary storage fault'),
+    );
+    await expect(store.reconcile('a')).rejects.toThrow(
+      'temporary storage fault',
+    );
+    await store.compareAndSet('sibling', epoch, 10, {
       enabled: true,
       revision: 11,
     });
-    expect(reopened.legacyRevision('b-old', conflict)).toBeUndefined();
-    expect(reopened.get(epoch)).toMatchObject({ enabled: true, revision: 12 });
-    expect(reopened.legacyRevision('a-old', epoch)).toBeUndefined();
-    await reopened.close();
-    const preserved = await openAccountAntCollabPreferences(ctx, z);
-    expect(preserved.table('sessions').get('a-old')).toEqual({
+    await store.reconcile('a');
+    expect(store.get('a', epoch)).toEqual({ enabled: false, revision: 11 });
+    expect(store.get('sibling', epoch)).toEqual({
       enabled: true,
-      revision: 8,
-      grantEpoch: epoch,
+      revision: 11,
     });
-    await preserved.close();
+    await expect(
+      store.compareAndSet('a', epoch, 10, { enabled: true, revision: 11 }),
+    ).rejects.toThrow('ANT_COLLAB_REVISION_CHANGED');
+    await store.close();
+    const reopened = createAccountAntCollabPreferenceStore(ctx, z);
+    try {
+      await reopened.ensureAvailable();
+      expect(reopened.get('a', epoch)).toEqual({
+        enabled: false,
+        revision: 11,
+      });
+      expect(reopened.get('sibling', rotated)).toEqual({
+        enabled: false,
+        revision: 11,
+      });
+      expect(reopened.get('c', epoch)).toEqual({ enabled: true, revision: 10 });
+      expect(reopened.get('new-root', epoch)).toEqual({
+        enabled: false,
+        revision: 0,
+      });
+    } finally {
+      await reopened.close();
+    }
   } finally {
+    vi.restoreAllMocks();
     await ctx.fiber.dispose();
-    await rm(root, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true });
   }
 });
 
-type Teams = Context['agentTeams'];
-
-function fixture() {
-  const { ctx, control } = teamFixture();
+function fixture(admittedTurns?: true) {
+  const { ctx, control } = teamFixture(admittedTurns);
   return control(ctx);
 }
 
-function teamFixture() {
+function teamFixture(admittedTurns?: true) {
   const ctx = new Context();
   const a = { id: 'lead-a' } as Agent;
   const b = { id: 'lead-b' } as Agent;
   const sibling = { id: 'lead-a-sibling' } as Agent;
   const live = new Set([a, b, sibling]);
-  const views: Teams[] = [];
+  const views: TeamService[] = [];
   const scopes: Context[] = [];
   ctx.provide('agents', { list: () => [...live] });
   const byAgent = new Map<Agent, object>();
@@ -409,16 +270,19 @@ function teamFixture() {
     >();
     const compareAndSet = vi.fn(
       async (
-        _root: string,
-        id: string,
+        rootId: string,
+        epoch: string,
         expected: number,
         value: AntCollabPreference,
       ) => {
-        if ((records.get(id)?.revision ?? 0) !== expected) throw Error('CAS');
-        records.set(id, value);
+        const key = JSON.stringify([rootId, epoch]);
+        if ((records.get(key)?.revision ?? 0) !== expected) throw Error('CAS');
+        records.set(key, value);
       },
     );
-    const reconcile = vi.fn<(id: string) => Promise<void>>(async () => {});
+    const reconcile = vi.fn<(rootId: string, epoch: string) => Promise<void>>(
+      async () => {},
+    );
     const ensureAvailable = vi.fn(async () => {});
     const generation = new AbortController();
     const epoch = randomUUID();
@@ -448,18 +312,19 @@ function teamFixture() {
         },
       },
       {
-        get: (id) => records.get(id),
-        hasEnabled: (_root, except) =>
-          [...records].some(
-            ([epoch, value]) => epoch !== except && value.enabled,
-          ),
+        get: (root, epoch) => records.get(JSON.stringify([root, epoch])),
+        hasEnabled: (root, except) =>
+          [...records].some(([key, value]) => {
+            const [id, epoch] = JSON.parse(key);
+            return id === root && epoch !== except && value.enabled;
+          }),
         available: () => true,
         ensureAvailable,
         isUnconfirmed: () => false,
         compareAndSet,
         reconcile,
       },
-      { assertExecution, readGrant, signal: generation.signal },
+      { assertExecution, readGrant, signal: generation.signal, admittedTurns },
     );
     const signals = {
       spawn: {
@@ -601,7 +466,10 @@ describe('scoped native Ant Collaboration composition', () => {
   it('leaves the normal prompt usable after a manual enable during cold-restore recovery', async () => {
     const f = fixture();
     try {
-      f.records.set(f.epoch, { enabled: true, revision: 1 });
+      f.records.set(JSON.stringify([f.a.id, f.epoch]), {
+        enabled: true,
+        revision: 1,
+      });
       expect(f.service.read(f.a.id, f.epoch)).toEqual({
         enabled: false,
         revision: 1,
@@ -679,71 +547,94 @@ describe('scoped native Ant Collaboration composition', () => {
     }
   });
 
-  it('shares one revision across sibling roots and retires every sibling mount on opt-out', async () => {
+  it('uses a separate CAS revision per root and fences only the affected legacy mount', async () => {
     const f = fixture();
-    const live = new AbortController().signal;
     try {
-      await f.service.set(f.b.id, { enabled: true, revision: 0 }, f.otherEpoch);
-      // This root was open before the employee enabled Team in another root.
-      await f.service.restore(f.sibling.id);
-      expect(f.service.definition(f.sibling, 'spawn_teammate')).toBeUndefined();
-      await expect(
-        f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch),
-      ).resolves.toEqual({ enabled: true, revision: 1 });
+      await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
       expect(f.service.read(f.sibling.id, f.epoch, true)).toEqual({
-        enabled: true,
-        revision: 1,
+        enabled: false,
+        revision: 0,
       });
-      await expect(
-        f.service.restoreAfterReadFailure(f.sibling, live),
-      ).resolves.toBe(true);
+      await f.service.set(
+        f.sibling.id,
+        { enabled: true, revision: 0 },
+        f.epoch,
+      );
       const first = f.service.mountSignal(f.a)!;
       const second = f.service.mountSignal(f.sibling)!;
       await expect(
         f.service.set(f.sibling.id, { enabled: false, revision: 0 }, f.epoch),
       ).rejects.toThrow();
-      await expect(
-        f.service.set(f.sibling.id, { enabled: false, revision: 1 }, f.epoch),
-      ).resolves.toEqual({ enabled: false, revision: 2 });
-      expect(first.aborted && second.aborted).toBe(true);
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
-      expect(f.service.definition(f.sibling, 'spawn_teammate')).toBeUndefined();
-      expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
+      await f.service.set(
+        f.sibling.id,
+        { enabled: false, revision: 1 },
+        f.epoch,
+      );
+      expect(first.aborted).toBe(false);
+      expect(second.aborted).toBe(true);
       expect(f.service.read(f.a.id, f.epoch, true)).toEqual({
-        enabled: false,
-        revision: 2,
-      });
-      expect(f.service.read(f.b.id, f.otherEpoch, true)).toEqual({
         enabled: true,
         revision: 1,
       });
+      const renewed = randomUUID();
+      f.readGrant.mockResolvedValue(renewed);
+      await f.service.restore(f.a.id);
+      expect(first.aborted).toBe(true);
+      expect(f.service.mountGrant(f.a)).toBeUndefined();
+      await f.service.set(f.a.id, { enabled: true, revision: 0 }, renewed);
+      expect(f.service.mountGrant(f.a)?.epoch).toBe(renewed);
     } finally {
       await f.service.close();
     }
   });
 
-  it('replaces a sibling mount on the first prompt after a new grant opted in', async () => {
-    const f = fixture();
+  it('keeps an admitted Team turn and sibling grant through OFF, including lost acknowledgement', async () => {
+    const f = fixture(true);
     try {
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
-      const previous = f.service.mountSignal(f.a)!;
-      const renewed = randomUUID();
-      f.readGrant.mockImplementation(async (id) =>
-        id === f.b.id ? f.otherEpoch : renewed,
-      );
-      await f.service.set(
-        f.sibling.id,
-        { enabled: true, revision: 0 },
-        renewed,
-      );
+      await f.service.restore(f.a.id);
+      await f.service.restore(f.sibling.id);
+      const root = f.service.mountSignal(f.a)!;
+      const sibling = f.service.mountSignal(f.sibling)!;
+      f.service.setTurnIntent(f.a, {
+        enabled: true,
+        rootSessionId: f.a.id,
+        grantEpoch: f.epoch,
+        preferenceRevision: 1,
+      });
+      f.compareAndSet.mockRejectedValueOnce(Error('lost acknowledgement'));
       await expect(
-        f.service.restoreAfterReadFailure(f.a, f.generation.signal),
-      ).resolves.toBe(true);
-      expect(previous.aborted).toBe(true);
-      expect(f.service.mountGrant(f.a)?.epoch).toBe(renewed);
-      await expect(
-        f.service.liveDefinitions(f.a, f.generation.signal),
-      ).resolves.toHaveProperty('size', 1);
+        f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
+      ).rejects.toThrow();
+      expect(f.service.permitsTurnTools(f.a, f.epoch)).toBe(true);
+      expect(root.aborted).toBe(false);
+      expect(sibling.aborted).toBe(false);
+      f.reconcile.mockImplementationOnce(async () => {
+        f.records.set(JSON.stringify([f.a.id, f.epoch]), {
+          enabled: false,
+          revision: 2,
+        });
+      });
+      expect(
+        await f.service.readReturnPreference(
+          f.a.id,
+          f.epoch,
+          f.generation.signal,
+        ),
+      ).toEqual({ enabled: false, revision: 2 });
+      expect(f.service.permitsTurnTools(f.a, f.epoch)).toBe(true);
+      f.service.setTurnIntent(f.a, {
+        enabled: false,
+        rootSessionId: f.a.id,
+        grantEpoch: f.epoch,
+        preferenceRevision: 2,
+      });
+      expect(f.service.permitsTurnTools(f.a, f.epoch)).toBe(false);
+      expect(root.aborted).toBe(false);
+      f.readGrant.mockResolvedValue(null);
+      await f.service.restore(f.a.id);
+      await f.service.restore(f.sibling.id);
+      expect(root.aborted && sibling.aborted).toBe(true);
     } finally {
       await f.service.close();
     }
@@ -941,7 +832,10 @@ describe('scoped native Ant Collaboration composition', () => {
       ).rejects.toThrow();
       expect(() => f.service.read(f.a.id, f.epoch, true)).toThrow();
       expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
-      f.records.set(f.otherEpoch, { enabled: true, revision: 1 });
+      f.records.set(JSON.stringify([f.b.id, f.otherEpoch]), {
+        enabled: true,
+        revision: 1,
+      });
       f.ensureAvailable.mockRejectedValueOnce(Error('shared storage offline'));
       await expect(
         f.service.restoreAfterReadFailure(f.b, f.generation.signal),
@@ -955,8 +849,11 @@ describe('scoped native Ant Collaboration composition', () => {
           async () => {},
         ),
       ).rejects.toThrow();
-      f.reconcile.mockImplementationOnce(async (id) => {
-        f.records.set(id, { enabled: false, revision: 2 });
+      f.reconcile.mockImplementationOnce(async (id, epoch) => {
+        f.records.set(JSON.stringify([id, epoch]), {
+          enabled: false,
+          revision: 2,
+        });
       });
       await f.service.restore(f.a.id);
       expect(f.service.read(f.a.id, f.epoch, true)).toEqual({
@@ -974,10 +871,10 @@ describe('scoped native Ant Collaboration composition', () => {
     const started = deferred();
     const release = deferred();
     const caller = new AbortController();
-    f.compareAndSet.mockImplementationOnce(async (_root, epoch, _, value) => {
+    f.compareAndSet.mockImplementationOnce(async (root, epoch, _, value) => {
       started.resolve();
       await release.promise;
-      f.records.set(epoch, value);
+      f.records.set(JSON.stringify([root, epoch]), value);
     });
     const write = expect(
       f.service.set(
@@ -1000,7 +897,7 @@ describe('scoped native Ant Collaboration composition', () => {
         ),
       ).toBeNull();
       await expect(receipt()).rejects.toThrow('ANT_COLLAB_UNAVAILABLE');
-      expect(f.records.get(f.epoch)).toBeUndefined();
+      expect(f.records.get(JSON.stringify([f.a.id, f.epoch]))).toBeUndefined();
       release.resolve();
       await write;
       await expect(receipt()).resolves.toEqual({ enabled: true, revision: 1 });
@@ -1102,7 +999,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       ctx,
       teamTools,
       {
-        get: (id) => records.get(id),
+        get: (_root, id) => records.get(id),
         hasEnabled: (_root, except) =>
           [...records].some(
             ([epoch, value]) => epoch !== except && value?.enabled,
@@ -1610,7 +1507,7 @@ async function verifyNativeDelegationGrants(leased: boolean) {
         }),
       },
       {
-        get: (id) => records.get(id),
+        get: (_root, id) => records.get(id),
         hasEnabled: (_root, except) =>
           [...records].some(
             ([epoch, value]) => epoch !== except && value?.enabled,
@@ -3275,7 +3172,7 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
       ensureAvailable: async () => {},
       isUnconfirmed: () => false,
       reconcile: async () => {},
-      get: (key) => records.get(key) ?? { enabled: false, revision: 0 },
+      get: (_root, key) => records.get(key) ?? { enabled: false, revision: 0 },
       hasEnabled: (key) => records.get(key)?.enabled === true,
       compareAndSet: async (_sid, key, expected, next) => {
         const current = records.get(key) ?? { enabled: false, revision: 0 };
@@ -3703,7 +3600,7 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
       ensureAvailable: async () => {},
       isUnconfirmed: () => false,
       reconcile: async () => {},
-      get: (key) => records.get(key) ?? { enabled: false, revision: 0 },
+      get: (_root, key) => records.get(key) ?? { enabled: false, revision: 0 },
       hasEnabled: (key) => records.get(key)?.enabled === true,
       compareAndSet: async (_sid, key, expected, next) => {
         const current = records.get(key) ?? { enabled: false, revision: 0 };
@@ -4151,7 +4048,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       ensureAvailable: async () => {},
       isUnconfirmed: () => false,
       reconcile: async () => {},
-      get: (key) => records.get(key) ?? { enabled: false, revision: 0 },
+      get: (_root, key) => records.get(key) ?? { enabled: false, revision: 0 },
       hasEnabled: (_rootId, exceptEpoch) =>
         [...records.entries()].some(
           ([key, row]) => row?.enabled === true && key !== exceptEpoch,
@@ -6100,7 +5997,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
         }),
       },
       {
-        get: (epochId) => records.get(epochId),
+        get: (_root, epochId) => records.get(epochId),
         hasEnabled: (_root, except) =>
           [...records].some(([k, v]) => k !== except && v?.enabled),
         available: () => true,

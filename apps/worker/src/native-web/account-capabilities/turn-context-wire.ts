@@ -54,7 +54,25 @@ export function accountTurnContextReceipts(z: typeof Zod) {
     modelRoute: accountSelectedModelReceipt(z).nullable(),
     picker: accountPickerReceipt(z).optional(),
   });
+  const team = {
+    rootSessionId: z.string().min(1).max(256),
+    preferenceRevision: z.int().nonnegative(),
+  };
   const prep = dispatch.extend({
+    teamIntent: z
+      .discriminatedUnion('enabled', [
+        z.strictObject({
+          ...team,
+          enabled: z.literal(true),
+          grantEpoch: z.uuid(),
+        }),
+        z.strictObject({
+          ...team,
+          enabled: z.literal(false),
+          grantEpoch: z.uuid().optional(),
+        }),
+      ])
+      .optional(),
     sessionBinding: sessionBinding.extend({
       vocational: z.array(z.string()).optional(),
     }),

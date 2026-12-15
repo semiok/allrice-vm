@@ -1,3 +1,4 @@
+import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import {
   isAccountAntCollabTool,
@@ -13,7 +14,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import type {
+  DEntryAdmittedTeamIntent,
+  DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
@@ -1335,6 +1339,9 @@ type ToolAssemblyContext = NonNullable<
 const vocationalAssemblyReadMs = 1_200;
 type AssemblyReads = {
   assemblyReadSignal?(context: ToolAssemblyContext): AbortSignal | undefined;
+  preparedTeamIntent?(
+    context: ToolAssemblyContext,
+  ): DEntryAdmittedTeamIntent | null | undefined;
   preparedBrandMedia?(
     context: ToolAssemblyContext,
   ): AccountBrandMediaGrantReceipt | undefined;
@@ -1364,7 +1371,10 @@ export function installAccountEmployeeToolGuard(
       | 'executeTool'
     > &
       Partial<
-        Pick<ReturnType<typeof createAccountAntCollab>, 'read' | 'returnGrant'>
+        Pick<
+          ReturnType<typeof createAccountAntCollab>,
+          'read' | 'returnGrant' | 'setTurnIntent' | 'permitsTurnTools'
+        >
       >;
     joinContextSections?: typeof joinContextSections;
     vocational?: VocationalRegistration;
@@ -1387,6 +1397,7 @@ export function installAccountEmployeeToolGuard(
     writes?: AccountEmployeeWriteObservation;
   } & AssemblyReads,
 ) {
+  if (options) installAccountToolFailureBudget(ctx);
   const writes = options?.writes;
   const scheduleDefinition =
     options && writes?.registerSchedule && writes.discard
@@ -1620,7 +1631,12 @@ export function installAccountEmployeeToolGuard(
   ) {
     const ant = options?.antCollab;
     const read = ant?.read;
-    if (!ant || !read || agent.session.header.parentSession !== undefined)
+    if (
+      options?.preparedTeamIntent ||
+      !ant ||
+      !read ||
+      agent.session.header.parentSession !== undefined
+    )
       return false;
     try {
       if (epochs) {
@@ -1920,6 +1936,11 @@ export function installAccountEmployeeToolGuard(
     async (_assembly, context, next) => {
       const { agent, scope, signal } = context;
       const readSignal = options.assemblyReadSignal?.(context);
+      if (agent && scope === agent && options.preparedTeamIntent) {
+        const intent = options.preparedTeamIntent(context);
+        if (intent !== undefined)
+          options.antCollab?.setTurnIntent?.(agent, intent ?? undefined);
+      }
       const turn = agent && options.readToolTurn?.(agent.id);
       const automated =
         isAutomatedToolTurn(turn) || (agent && goalRound(agent));
@@ -2214,7 +2235,11 @@ export function installAccountEmployeeToolGuard(
                 : leasedTeam(agent)
             : await teamDisclosure(agent, active);
       const grant = useLease || before === live?.definitions ? live : undefined;
-      const team = grant?.definitions;
+      const team =
+        grant &&
+        options.antCollab?.permitsTurnTools?.(agent, grant.epoch) !== false
+          ? grant.definitions
+          : undefined;
       const baseTools =
         useLease && scope === agent && !special && !delegated && team
           ? prompt.tools.map((schema) => {
@@ -2349,7 +2374,7 @@ export function installAccountEmployeeToolGuard(
         ({ name }) => !known.has(name),
       );
       if (signal) {
-        if (grant) assemblies.set(signal, { agent, ...grant });
+        if (grant && team) assemblies.set(signal, { agent, ...grant });
         else assemblies.delete(signal);
         if (retainedReturnProtected.length)
           retainedTeamReturnSignals.set(signal, {
@@ -2372,65 +2397,76 @@ export function installAccountEmployeeToolGuard(
               ((subagentEpoch && !delegated) || name !== 'tool:subagent:depth'),
           ),
         }),
-        tools: [...baseTools, ...additions, ...retained].filter((schema) => {
-          if (delegated && requiresRootAgent(schema.name)) return false;
-          if (
-            options.brandMedia &&
-            !options.brandMedia.permitsTool(agent, schema.name)
-          )
-            return false;
-          const retainedHumanTool = retainedHuman.some((prior) =>
-            matchesSchema(schema, prior),
-          );
-          if (
-            !humanTools &&
-            requiresHumanAccountInput(schema.name) &&
-            !retainedHumanTool
-          )
-            return false;
-          if (retainedHumanTool) return true;
-          const retainedReturnTool = retainedReturnProtected.some((prior) =>
-            matchesSchema(schema, prior),
-          );
-          if (retainedReturnTool) return true;
-          const managed = managedDefinition(agent, schema.name);
-          const vocational =
-            scope === agent && humanTools && !delegated
-              ? options.vocational?.definition(agent, schema.name)
+        tools: [...baseTools, ...additions, ...retained]
+          .filter((schema) => {
+            if (delegated && requiresRootAgent(schema.name)) return false;
+            if (
+              options.brandMedia &&
+              !options.brandMedia.permitsTool(agent, schema.name)
+            )
+              return false;
+            const retainedHumanTool = retainedHuman.some((prior) =>
+              matchesSchema(schema, prior),
+            );
+            if (
+              !humanTools &&
+              requiresHumanAccountInput(schema.name) &&
+              !retainedHumanTool
+            )
+              return false;
+            if (retainedHumanTool) return true;
+            const retainedReturnTool = retainedReturnProtected.some((prior) =>
+              matchesSchema(schema, prior),
+            );
+            if (retainedReturnTool) return true;
+            const managed = managedDefinition(agent, schema.name);
+            const vocational =
+              scope === agent && humanTools && !delegated
+                ? options.vocational?.definition(agent, schema.name)
+                : undefined;
+            const ant = team?.get(schema.name);
+            const subagent = subagentEpoch
+              ? ordinarySubagentDefinition(agent, schema.name)
               : undefined;
-          const ant = team?.get(schema.name);
-          const subagent = subagentEpoch
-            ? ordinarySubagentDefinition(agent, schema.name)
-            : undefined;
-          // The adapter still removes the reader from the outbound request.
-          // Retain its registered schema in the native scheduled transcript
-          // so a timer firing does not look like a plugin uninstall.
-          const brand = options.brandMedia?.definition(
-            agent,
-            schema.name,
-            Boolean(retainBrandReader),
-          );
-          const goal =
-            scope === agent
-              ? options.goalDefinition?.(agent, schema.name)
-              : undefined;
-          if (!managed && !ant && !goal && !vocational && !brand && !subagent)
-            return false;
-          const definition = ctx.tools.get(schema.name, agent);
-          if (
-            !definition ||
-            (definition !== managed &&
-              definition !== ant &&
-              definition !== subagent &&
-              definition !== goal &&
-              definition !== vocational &&
-              definition !== brand)
-          )
-            return false;
-          // The native prompt snapshots schemas before asynchronous listeners
-          // run. A removed shadow must not be published under a trusted name.
-          return matchesSchema(schema, definition);
-        }),
+            // The adapter still removes the reader from the outbound request.
+            // Retain its registered schema in the native scheduled transcript
+            // so a timer firing does not look like a plugin uninstall.
+            const brand = options.brandMedia?.definition(
+              agent,
+              schema.name,
+              Boolean(retainBrandReader),
+            );
+            const goal =
+              scope === agent
+                ? options.goalDefinition?.(agent, schema.name)
+                : undefined;
+            if (!managed && !ant && !goal && !vocational && !brand && !subagent)
+              return false;
+            const definition = ctx.tools.get(schema.name, agent);
+            if (
+              !definition ||
+              (definition !== managed &&
+                definition !== ant &&
+                definition !== subagent &&
+                definition !== goal &&
+                definition !== vocational &&
+                definition !== brand)
+            )
+              return false;
+            // The native prompt snapshots schemas before asynchronous listeners
+            // run. A removed shadow must not be published under a trusted name.
+            return matchesSchema(schema, definition);
+          })
+          .map((schema) =>
+            schema.name === 'bash'
+              ? {
+                  ...schema,
+                  description:
+                    schema.description +
+                    ' For the current employee workspace, omit workdir or pass ".". Use relative subdirectories within that workspace.',
+                }
+              : schema,
+          ),
       };
     },
     { global: true, prepend: true },
@@ -2747,6 +2783,13 @@ export function installAccountEmployeeToolGuard(
     )
       throw Error(unavailable);
     if (access.ant) {
+      const mount = options.antCollab?.mountGrant(access.agent);
+      if (
+        options.antCollab?.permitsTurnTools &&
+        (!mount ||
+          !options.antCollab.permitsTurnTools(access.agent, mount.epoch))
+      )
+        throw Error(unavailable);
       // The rc.2 loop hands this step's signal to its queued tool calls.
       // A later explicit opt-in must not authorize a prior model's tools.
       const assembled = assemblies.get(previous);
@@ -4076,7 +4119,10 @@ export async function installAccountEmployeeTools(
       | 'executeTool'
     > &
       Partial<
-        Pick<ReturnType<typeof createAccountAntCollab>, 'read' | 'returnGrant'>
+        Pick<
+          ReturnType<typeof createAccountAntCollab>,
+          'read' | 'returnGrant' | 'setTurnIntent' | 'permitsTurnTools'
+        >
       >;
   } & AssemblyReads,
 ) {
@@ -4091,6 +4137,7 @@ export async function installAccountEmployeeTools(
     admitted: () => registry.admitted,
     brandMedia: input.brandMedia,
     assemblyReadSignal: input.assemblyReadSignal,
+    preparedTeamIntent: input.preparedTeamIntent,
     preparedBrandMedia: input.preparedBrandMedia,
     preparedVocational: input.preparedVocational,
     readToolTurn: input.readToolTurn,

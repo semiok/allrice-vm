@@ -23,7 +23,9 @@ export function isModelConnectionClosed(error: unknown): boolean {
   // Follow transport wrappers that carry no competing classification.
   for (let depth = 0; depth < 8 && error instanceof Error; depth++) {
     if ('code' in error && typeof error.code === 'string')
-      return error.code === 'CONNECTION_CLOSED';
+      return ['CONNECTION_CLOSED', 'ECONNRESET', 'UND_ERR_SOCKET'].includes(
+        error.code,
+      );
     error = error.cause;
   }
   return false;

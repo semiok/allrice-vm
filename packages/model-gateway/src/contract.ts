@@ -254,6 +254,17 @@ export type ModelPredispatchFailure = (
     | 'register-attempt'
     | 'dispatch-authorization',
   error: unknown,
+  checkpoint?: {
+    phase?:
+      | 'post-intent'
+      | 'activate'
+      | 'post-activate'
+      | 'prepare-request'
+      | 'credential'
+      | 'pre-connect'
+      | 'first-write';
+    cancellation?: unknown;
+  },
 ) => void;
 export interface GatewayProvider {
   readonly hostedWebSearch?: ModelRouteKey;

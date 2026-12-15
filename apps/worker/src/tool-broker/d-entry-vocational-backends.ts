@@ -17,6 +17,7 @@ import {
   publishDEntryNativeData,
   stageDEntryNativeData,
   type RenderedDEntryData,
+  type DEntryDataWitness,
   readArtifactBytes,
   readDEntryRunInputFile,
   readOfficialResource,
@@ -30,7 +31,8 @@ import {
   ProjectExecuteInputSchema,
   ProjectServiceStartInputSchema,
   ProjectServiceControlInputSchema,
-  UuidSchema,
+  ToolObjectIdSchema,
+  NewExportParentSchema,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { runManagedBrowserTask } from '../managed-browser.js';
@@ -56,9 +58,13 @@ import {
   managedFileDownloadUrl,
   qualifyArtifactDownloadUrls,
 } from '../config.js';
-import { exportDEntryWorkspaceData } from './handlers/delivery.js';
+import {
+  exportDEntryWorkspaceData,
+  ExportResultUnconfirmed,
+} from './handlers/delivery.js';
 import { exportDEntryReconciliation } from './handlers/reconciliation.js';
 import { managedBrowserUntrustedContent } from './managed-browser-input.js';
+import { researchToolArgumentSchemas } from './definitions.js';
 import { executeResearchTool } from './handlers/research.js';
 import { stringValue } from './input-values.js';
 import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
@@ -109,7 +115,7 @@ export const dEntryProjectArguments = z.union([
 ]);
 
 export const dEntryDocumentReadArguments = z.strictObject({
-  objectId: UuidSchema,
+  objectId: ToolObjectIdSchema,
   maxCharacters: z.int().min(1_000).max(24_000).optional(),
   pages: z.array(z.int().min(1)).min(1).max(10).optional(),
   includeStructure: z.boolean().optional(),
@@ -124,9 +130,9 @@ export const dEntrySkillReadArguments = z.strictObject({
 // Match the input parse in createDEntryReconciliationExport. Its transaction
 // remains the authority for the selected artifact and optional parent.
 export const dEntryReconciliationExportArguments = z.strictObject({
-  artifactId: UuidSchema,
+  artifactId: ToolObjectIdSchema,
   fileName: z.string().trim().min(1).max(120),
-  parentObjectId: UuidSchema.optional(),
+  parentObjectId: NewExportParentSchema,
 });
 
 // Match the private input parse in createDEntryBrowserRun. The native Run
@@ -177,7 +183,7 @@ function exportRejection(error: unknown) {
   if (
     error instanceof HandlerError &&
     (error.code === 'OFFICE_EXPORT_RENDER_FAILED' ||
-      error.code === 'EXPORT_RESULT_UNCONFIRMED')
+      error.code === 'EXPORT_PARENT_INVALID')
   )
     return new DEntryVocationalInputError(error.message, error.code);
   const code =
@@ -315,12 +321,16 @@ const researchInputMessages = new Set([
   'symbol 只能包含市场代码常用的字母、数字、^、.、= 和 -',
 ]);
 
+export class VocationalOperationStatus {
+  readonly message = '请核对这次操作的回执；结果未确认时请勿重发。';
+  constructor(
+    readonly operationId: string,
+    readonly status: string,
+  ) {}
+}
+
 export function vocationalOperationStatus(operationId: string, status: string) {
-  return {
-    operationId,
-    status,
-    message: '请核对这次操作的回执；结果未确认时请勿重发。',
-  };
+  return new VocationalOperationStatus(operationId, status);
 }
 
 /** The Worker authenticates the native occurrence before entering this seam.
@@ -334,7 +344,7 @@ export async function prepareDEntryVocationalBackend(
     db?: ReturnType<typeof getDatabase>;
     cloud?: CloudRunnerBackend;
     browser?: typeof startBrowserControlDriver;
-    exportReceiptOnly?: true;
+    exportRecovery?: DEntryDataWitness;
   } = {},
 ): Promise<Dispatch> {
   const { claim, signal, storageRoot } = input;
@@ -348,7 +358,7 @@ export async function prepareDEntryVocationalBackend(
     claim.tool === 'market.history'
   ) {
     const tool = claim.tool;
-    const args = z.record(z.string(), z.unknown()).parse(input.arguments);
+    const args = researchToolArgumentSchemas[tool].parse(input.arguments);
     const authorize = () =>
       db.begin((tx) =>
         withDEntryDataAction(tx, input, tool, async () => {}, 'read'),
@@ -385,7 +395,9 @@ export async function prepareDEntryVocationalBackend(
     function search() {
       if (tool === 'wechat.article.read') {
         try {
-          validateWechatArticleUrl(stringValue(args.url, 'url'));
+          validateWechatArticleUrl(
+            stringValue('url' in args ? args.url : undefined, 'url'),
+          );
         } catch (error) {
           if (error instanceof HandlerError)
             throw new DEntryVocationalInputError(error.message, error.code);
@@ -532,9 +544,9 @@ export async function prepareDEntryVocationalBackend(
         input,
         storageRoot,
         db,
-        options.exportReceiptOnly,
+        options.exportRecovery,
       ).catch((error: unknown) => {
-        signal.throwIfAborted();
+        if (error instanceof ExportResultUnconfirmed) throw error;
         throw exportRejection(error) ?? error;
       });
       return {

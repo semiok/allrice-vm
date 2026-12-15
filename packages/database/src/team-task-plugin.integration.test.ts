@@ -13,6 +13,10 @@ import {
   ensureBootstrapPortalPrincipal,
   revokeSession,
 } from './identity.ts';
+import {
+  dEntryAuthorityChannel,
+  dEntryTeamTaskPluginChange,
+} from './d-entry-authority-channel.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import {
   changeTeamTaskPlugin,
@@ -174,6 +178,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(await grant(a)).toBe(original);
       const bEpoch = await grant(b);
       expect(bEpoch).toBeTruthy();
+      const changes: unknown[] = [];
+      const watch = await db.listen(dEntryAuthorityChannel, (payload) => {
+        const change = JSON.parse(payload);
+        if (
+          change.table === dEntryTeamTaskPluginChange &&
+          change.personId === user.id
+        )
+          changes.push(change);
+      });
       await changeTeamTaskPlugin(
         context,
         a,
@@ -200,6 +213,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           signal,
         ),
       ).rejects.toBeInstanceOf(TeamTaskPluginConflict);
+      await vi.waitFor(() =>
+        expect(changes).toContainEqual(
+          expect.objectContaining({
+            personId: user.id,
+            organizationId,
+            table: dEntryTeamTaskPluginChange,
+          }),
+        ),
+      );
+      await watch.unlisten();
       expect(await grant(a)).toBeNull();
       expect(await grant(b)).toBe(bEpoch);
       await changeTeamTaskPlugin(

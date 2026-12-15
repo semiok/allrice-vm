@@ -669,6 +669,17 @@ const publishedMemoryTools = new WeakMap();
 const hostMemoryTools = new WeakSet();
 const publishedVocationalTools = new WeakMap();
 const isVocationalTool = (name) => name.startsWith('mcp__allrice__vocational_');
+const workspaceExportTool = 'mcp__allrice__vocational_workspace_export_create';
+const readOnlyVocationalTools = new Set(
+  [
+    'workspace_document_read',
+    'workspace_skill_read',
+    'market_quote',
+    'market_history',
+    'wechat_article_read',
+    'wechat_article_search',
+  ].map((name) => 'mcp__allrice__vocational_' + name),
+);
 const scheduleMutationTools = new Set([
   'schedule_create',
   'schedule_update',
@@ -676,6 +687,28 @@ const scheduleMutationTools = new Set([
 ]);
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
+
+function confirmedWorkspaceExports(session, turn) {
+  const successful = new Set();
+  const confirmed = [];
+  const events = session.snapshotEvents();
+  for (let index = events.length - 1; index >= 0; index--) {
+    const { type, data } = events[index];
+    if (type === 'turn/start') break;
+    if (data.turn !== turn) continue;
+    if (type === 'tool/result' && !data.message.isError)
+      successful.add(data.message.toolCallId);
+    if (
+      type === 'tool/call' &&
+      data.name === workspaceExportTool &&
+      successful.delete(data.callId)
+    ) {
+      confirmed.push(data.callId);
+      if (confirmed.length === 64) break;
+    }
+  }
+  return confirmed;
+}
 const unknownMemoryText =
   'Memory outcome is unknown. Do not retry. Check current entries in 员工记忆';
 const unknownMemoryCandidate = Object.freeze({
@@ -1501,6 +1534,7 @@ export function observeNativePrompts(
       attempt.dispatched.add(exec.callId);
       let sealedVersion;
       let vocationalDispatched = false;
+      let vocationalReadOnly = readOnlyVocationalTools.has(exec.name);
       if (nativeToolBodyClaims.has(exec.token)) return next();
       const vocational = publishedVocationalTools.has(definition);
       let inputRejection;
@@ -1515,6 +1549,10 @@ export function observeNativePrompts(
           /^sha256:[a-f0-9]{64}$/.test(reply.skillSource.revision)
         )
           resourceReceipt = reply;
+        if (vocational && reply?.outcome === 'unknown') {
+          inputRejection = { code: 'TOOL_OUTCOME_UNKNOWN', text: reply.text };
+          return null;
+        }
         if (reply?.outcome !== 'rejected') return reply;
         inputRejection = reply;
         // Hold details until this exact invocation reaches DSH's result seam.
@@ -1543,6 +1581,11 @@ export function observeNativePrompts(
           )
             return false;
           if (!matchesCommittedToolArguments(call, args)) return false;
+          if (
+            exec.name === 'mcp__allrice__vocational_author_personal_skill' &&
+            args?.operation === 'read_resource'
+          )
+            vocationalReadOnly = true;
           vocationalDispatched = true;
           return observer
             .publishMemoryCall(
@@ -1556,6 +1599,12 @@ export function observeNativePrompts(
                 executionSessionRef: session.id,
                 executionParentRef: null,
                 dispatch: { kind: 'sealed-handler', version },
+                ...(call.name === workspaceExportTool && {
+                  confirmedWorkspaceExportCalls: confirmedWorkspaceExports(
+                    session,
+                    attempt.turn,
+                  ),
+                }),
               },
               exec.signal,
               { value: args },
@@ -1695,12 +1744,26 @@ export function observeNativePrompts(
         (vocational || currentMemoryTools(attempt.memoryToolWitness))
       ) {
         if (!inputRejection) {
-          const text = vocationalDispatched
+          const unknownOutcome = vocationalDispatched && !vocationalReadOnly;
+          const text = unknownOutcome
             ? '暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。'
-            : '本次职业工具调用未通过执行前校验，请核对后再试。';
+            : vocationalDispatched
+              ? '本次只读工具暂不可用。'
+              : '本次职业工具调用未通过执行前校验，请核对后再试。';
           return {
             ...result,
-            error: { ...result.error, message: text },
+            error: {
+              ...result.error,
+              message: text,
+              info: {
+                name: 'Error',
+                code: unknownOutcome
+                  ? 'TOOL_OUTCOME_UNKNOWN'
+                  : vocationalDispatched
+                    ? 'TOOL_RESULT_UNAVAILABLE'
+                    : 'TOOL_ADMISSION_FAILED',
+              },
+            },
             content: [{ type: 'text', text: 'Error: ' + text }],
           };
         }

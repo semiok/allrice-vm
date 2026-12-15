@@ -39,7 +39,7 @@ import {
 } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   assertAccountModelWriteDeadline,
@@ -58,7 +58,10 @@ import {
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
 import { accountModelSyncCapability } from './account-capabilities/model-wire.js';
-import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
+import {
+  createAccountGuestTurnReader,
+  readAccountGuestSessionProjection,
+} from './account-capabilities/guest-control.js';
 import {
   accountTurnBindingPending,
   accountTurnContextCommands,
@@ -3682,3 +3685,78 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+describe.each(['read-session', 'read-sessions'] as const)(
+  '%s error contract',
+  (command) => {
+    it.each([
+      [401, undefined, 'INVALID_RESPONSE'],
+      [403, undefined, 'INVALID_RESPONSE'],
+      [403, 'DENIED', 'DENIED'],
+      [404, undefined, 'INVALID_RESPONSE'],
+      [409, undefined, 'UNAVAILABLE'],
+      [429, undefined, 'UNAVAILABLE'],
+      [502, 'UNAVAILABLE', 'UNAVAILABLE'],
+    ])(
+      'classifies HTTP %s with domain code %s',
+      async (status, code, expected) => {
+        const send = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(async () =>
+            code
+              ? Response.json({ code }, { status })
+              : new Response(null, { status }),
+          );
+        const signal = new AbortController().signal;
+        try {
+          await expect(
+            readAccountGuestSessionProjection(
+              accountReverse,
+              command,
+              {},
+              signal,
+              signal,
+              (value) => value,
+            ),
+          ).rejects.toMatchObject({ code: expected });
+          expect(send).toHaveBeenCalledTimes(status === 502 ? 2 : 1);
+        } finally {
+          send.mockRestore();
+        }
+      },
+    );
+
+    it('recovers one connection reset and preserves later transport and cancellation failures', async () => {
+      const reset = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+      const send = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValueOnce(reset)
+        .mockResolvedValueOnce(Response.json({ valid: true }))
+        .mockRejectedValue(reset);
+      const caller = new AbortController();
+      const lifetime = new AbortController();
+      const read = () =>
+        readAccountGuestSessionProjection(
+          accountReverse,
+          command,
+          {},
+          caller.signal,
+          lifetime.signal,
+          (value) => value,
+        );
+      try {
+        await expect(read()).resolves.toMatchObject({ value: { valid: true } });
+        await expect(read()).rejects.toMatchObject({
+          code: 'UNAVAILABLE',
+          cause: reset,
+        });
+        expect(send).toHaveBeenCalledTimes(4);
+        caller.abort();
+        await expect(read()).rejects.toBe(caller.signal.reason);
+        expect(send).toHaveBeenCalledTimes(4);
+      } finally {
+        send.mockRestore();
+      }
+    });
+  },
+);

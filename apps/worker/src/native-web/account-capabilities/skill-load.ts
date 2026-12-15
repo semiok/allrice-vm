@@ -1,4 +1,5 @@
 import type {} from '@allrice/d-entry-principal/host';
+import { accountGuestReadTransportFailed } from './guest-control.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -363,7 +364,13 @@ export function installSkillLoadGuard(
           : undefined;
       const live =
         needsProof && agent
-          ? await principal?.readCurrent(agent, signal)
+          ? await principal
+              ?.readCurrent(agent, signal)
+              .catch((error: unknown) => {
+                signal.throwIfAborted();
+                if (!accountGuestReadTransportFailed(error)) throw error;
+                return principal.readCurrent(agent, signal);
+              })
           : undefined;
       // The Owner proves the current native input. The Host reauthorizes its
       // receipt or inherited grant before the request can reach the provider.
