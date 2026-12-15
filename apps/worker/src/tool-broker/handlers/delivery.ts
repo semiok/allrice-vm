@@ -79,6 +79,7 @@ export async function exportDEntryWorkspaceData(
   options: {
     recovery?: DEntryWorkspaceExportWitness;
     confirmedCallKeys?: readonly string[];
+    onRecovery?(original: DEntryWorkspaceExportWitness): void;
   } = {},
 ) {
   const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
@@ -97,22 +98,6 @@ export async function exportDEntryWorkspaceData(
     );
   authority.signal.throwIfAborted();
   let recovered = options.recovery;
-  type Receipt = NonNullable<
-    Awaited<ReturnType<typeof readDEntryWorkspaceExportReceipt>>
-  >;
-  const present = (receipt: Receipt) =>
-    recovered &&
-    (recovered.runId !== authority.runId ||
-      recovered.argumentsDigest !== authority.claim.argumentsDigest)
-      ? {
-          kind: 'workspace-export-reconciled',
-          message:
-            recovered.argumentsDigest === authority.claim.argumentsDigest
-              ? '已核对原导出，原成果可在当前会话查看。'
-              : '已核对原导出，成果可在原会话查看。本次新参数尚未执行。',
-          original: receipt,
-        }
-      : receipt;
   if (recovered) {
     const result = await readDEntryWorkspaceExportReceipt(
       authority,
@@ -123,7 +108,8 @@ export async function exportDEntryWorkspaceData(
     });
     authority.signal.throwIfAborted();
     if (!result) throw new ExportResultUnconfirmed();
-    return present(result);
+    options.onRecovery?.(recovered);
+    return result;
   }
   let rendered;
   try {
@@ -219,12 +205,13 @@ export async function exportDEntryWorkspaceData(
     }
     throw new ExportResultUnconfirmed(cause);
   });
-  if (recovered) return present(artifact);
-  warmPublishedOfficePreview(
-    artifact.version.fileName,
-    artifact.object,
-    storage,
-  );
+  if (recovered) options.onRecovery?.(recovered);
+  else
+    warmPublishedOfficePreview(
+      artifact.version.fileName,
+      artifact.object,
+      storage,
+    );
   return artifact;
 }
 

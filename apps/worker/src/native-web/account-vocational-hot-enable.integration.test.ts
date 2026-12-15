@@ -48,7 +48,10 @@ import {
 } from '@allrice/database';
 import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import type { ModelCallBinding } from '@allrice/model-gateway';
+import {
+  ModelGatewayError,
+  type ModelCallBinding,
+} from '@allrice/model-gateway';
 import { parsePersonalSkill } from '@allrice/skill-import';
 import {
   changeTeamTaskPlugin,
@@ -463,6 +466,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         beforeTool?: () => Promise<void>;
         beforeReference?: (frames: number) => Promise<void>;
         issuerRevoked?: true;
+        issuerDenial?: 'AUTHORIZATION_DENIED';
         nativeCalls: NativeCall[];
         nativeResults: { isError: boolean; text: string }[];
         reply?: (messages: unknown) => string | Promise<string>;
@@ -553,12 +557,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               method: request.method,
               url: request.url,
             }) as IncomingMessage;
-            const resolved = await resolveReference(input, binding, signal);
-            if (!resolved) {
-              if (turn.issuerRevoked) {
+            const resolved = await resolveReference(
+              input,
+              binding,
+              signal,
+            ).catch((error: unknown) => {
+              if (
+                turn.issuerRevoked &&
+                error instanceof ModelGatewayError &&
+                error.code === 'AUTHORIZATION_DENIED'
+              ) {
+                turn.issuerDenial = error.code;
                 response.writeHead(403).end();
-                return;
+                return null;
               }
+              throw error;
+            });
+            if (!resolved) {
+              if (turn.issuerDenial) return;
               throw Error('Production model reference denied');
             }
             await referenceSkillFence.run(skillHistoryFence, () =>
@@ -3055,6 +3071,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expected: false,
             upstreamUnavailable: false,
             runtimeDispatch: true,
+            stopSkillLoopAfter: index,
             nativeCalls: index
               ? [{ name: 'skill', args: { name: market.name } }]
               : [],
@@ -3110,8 +3127,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           teamEnabled = false;
           for (const { turn } of memberTurns) turn.issuerRevoked = true;
           memberGate.resolve();
-          for (const { root, turn, ack } of memberTurns) {
-            expect(await waitForPromptFact(ack.settled, signal)).toBe('ended');
+          for (const member of memberTurns) {
+            const { root, turn, ack } = member;
+            if (turn.frames) await finishTurn(member);
+            else
+              expect(await waitForPromptFact(ack.settled, signal)).toBe(
+                'ended',
+              );
+            expect(turn.issuerDenial).toBe('AUTHORIZATION_DENIED');
             expect(
               await queue.terminal(host, turn.armed, 'failed', randomUUID()),
             ).toBe(true);

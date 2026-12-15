@@ -17,6 +17,7 @@ import {
   publishDEntryNativeData,
   stageDEntryNativeData,
   type RenderedDEntryData,
+  type DEntryWorkspaceExportWitness,
   readArtifactBytes,
   readDEntryRunInputFile,
   readOfficialResource,
@@ -541,17 +542,21 @@ export async function prepareDEntryVocationalBackend(
   }
   if (claim.tool === 'workspace.export.create')
     return async () => {
-      const receipt = await exportDEntryWorkspaceData(
+      let recovered: DEntryWorkspaceExportWitness | undefined;
+      const { version, object } = await exportDEntryWorkspaceData(
         input,
         storageRoot,
         db,
-        options.workspaceExport,
+        {
+          ...options.workspaceExport,
+          onRecovery(original) {
+            recovered = original;
+          },
+        },
       ).catch((error: unknown) => {
         if (error instanceof ExportResultUnconfirmed) throw error;
         throw exportRejection(error) ?? error;
       });
-      const { version, object } =
-        'original' in receipt ? receipt.original : receipt;
       const result = {
         versionId: version.id,
         objectId: object.id,
@@ -562,8 +567,17 @@ export async function prepareDEntryVocationalBackend(
           fileName: version.fileName,
         }),
       };
-      return 'original' in receipt
-        ? { kind: receipt.kind, message: receipt.message, original: result }
+      return recovered &&
+        (recovered.runId !== input.runId ||
+          recovered.argumentsDigest !== claim.argumentsDigest)
+        ? {
+            kind: 'workspace-export-reconciled',
+            message:
+              recovered.argumentsDigest === claim.argumentsDigest
+                ? '已核对原导出，原成果可在当前会话查看。'
+                : '已核对原导出，成果可在原会话查看。本次新参数尚未执行。',
+            original: result,
+          }
         : result;
     };
   if (claim.tool === 'workspace.reconciliation.export') {
