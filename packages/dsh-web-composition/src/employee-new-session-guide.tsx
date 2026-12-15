@@ -2,9 +2,13 @@ import {
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { brandMediaModule, brandMediaRelease } from '@allrice/contracts';
+import {
+  brandMediaModule,
+  brandMediaRelease,
+  type DEntrySelectionInput,
+} from '@allrice/contracts';
 import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
-import { Button } from '@allrice/ui/workbench';
+import { BackButton, Button } from '@allrice/ui/workbench';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -38,6 +42,7 @@ import {
   newSessionGuidePages,
   watchGuideBrandMedia,
   watchGuidePluginInstallation,
+  type GuideCatalog,
   type IndustryPackGuide,
   type NewSessionGuidePage,
   type NewSessionGuideSources,
@@ -120,7 +125,8 @@ type Example = {
 type GuideSources = NewSessionGuideSources & {
   readonly teamTasks?: Pick<EmployeeTeamTaskDock, 'getSnapshot' | 'subscribe'>;
   catalogScope(
-    root: EmployeeAccountActiveRoot,
+    target: DEntrySelectionInput,
+    signal: AbortSignal,
   ): { key: string; signal: AbortSignal } | undefined;
 };
 const noTeam = () => null;
@@ -227,11 +233,95 @@ export function bindEmployeeNewSessionGuide(
       },
     ),
   );
-  return () => {
-    removeGuide();
-    removeMark();
-    cache.dispose();
+  return {
+    subscribe: cache.subscribe,
+    cached(target: DEntrySelectionInput, signal: AbortSignal) {
+      const scope = sources.catalogScope(target, signal);
+      const catalog = cache.get(scope?.key, scope?.signal);
+      if (
+        catalog.industry.length ||
+        catalog.brandInstalled !== undefined ||
+        catalog.teamInstalled !== undefined ||
+        catalog.subagentInstalled !== undefined
+      )
+        return catalog;
+    },
+    dispose() {
+      removeGuide();
+      removeMark();
+      cache.dispose();
+    },
   };
+}
+
+function GuideCardContent({ page }: { page: NewSessionGuidePage }) {
+  const { title, description, Art } = cards[page];
+  return (
+    <>
+      <span className={css.visualField}>
+        <Art />
+      </span>
+      <span className={css.copy}>
+        <span className={css.title}>
+          <strong>{title}</strong>
+          <IconChevronRightOutlineRegular size={14} />
+        </span>
+        <span className={css.description}>{description}</span>
+      </span>
+    </>
+  );
+}
+
+function GuideGreeting({
+  name,
+  pageCount,
+}: {
+  name?: string;
+  pageCount: number;
+}) {
+  return (
+    <NewSessionGreeting name={name}>
+      {pageCount === 1
+        ? '可以直接写下任务，或先了解工作台的入口。'
+        : '看一个接近手头工作的例子，或直接写下任务。'}
+    </NewSessionGreeting>
+  );
+}
+
+export function CachedNewSessionGuide({
+  name,
+  catalog,
+  teamInstalled,
+}: {
+  name?: string;
+  catalog: GuideCatalog;
+  teamInstalled?: boolean;
+}) {
+  const pages = newSessionGuidePages(
+    catalog.industry,
+    Boolean(
+      catalog.brandInstalled ||
+      catalog.brandMedia ||
+      catalog.subagentInstalled ||
+      (teamInstalled ?? catalog.teamInstalled),
+    ),
+  );
+  return (
+    <>
+      <GuideGreeting name={name} pageCount={pages.length} />
+      <div className={css.grid} data-guide-pages={pages.length}>
+        {pages.map((page) => (
+          <div
+            className={`${css.card} ${css.pendingCard}`}
+            data-guide-page={page}
+            key={page}
+          >
+            <GuideCardContent page={page} />
+          </div>
+        ))}
+      </div>
+    </>
+  );
 }
 
 function NewSessionGuide({
@@ -254,7 +344,7 @@ function NewSessionGuide({
   const name = useSyncExternalStore(selection.subscribe, () =>
     employeeName(root.root.target.employeeInstanceId),
   );
-  const catalogScope = sources.catalogScope(root);
+  const catalogScope = sources.catalogScope(root.root.target, root.signal);
   const catalogKey = catalogScope?.key;
   const catalogAuthority = catalogScope?.signal;
   const {
@@ -600,15 +690,14 @@ function NewSessionGuide({
         <header className={css.header}>
           <div className={css.column}>
             {shownPage && (
-              <Button
+              <BackButton
                 ref={backButton}
-                size="sm"
-                variant="ghost"
-                startIcon={<IconChevronLeftOutlineRegular />}
+                className={css.guideBack}
+                startIcon={<IconChevronLeftOutlineRegular size={16} />}
                 onClick={() => setPage(undefined)}
               >
                 返回新会话
-              </Button>
+              </BackButton>
             )}
             {notice && (
               <p className={css.notice} role="alert">
@@ -731,14 +820,9 @@ function NewSessionGuide({
             </div>
           ) : (
             <>
-              <NewSessionGreeting name={name}>
-                {pages.length === 1
-                  ? '可以直接写下任务，或先了解工作台的入口。'
-                  : '看一个接近手头工作的例子，或直接写下任务。'}
-              </NewSessionGreeting>
+              <GuideGreeting name={name} pageCount={pages.length} />
               <div className={css.grid} data-guide-pages={pages.length}>
                 {pages.map((item) => {
-                  const { title, description, Art } = cards[item];
                   return (
                     <Button
                       key={item}
@@ -750,16 +834,7 @@ function NewSessionGuide({
                       onPointerDown={capture}
                       onClick={() => showPage(item)}
                     >
-                      <span className={css.visualField}>
-                        <Art />
-                      </span>
-                      <span className={css.copy}>
-                        <span className={css.title}>
-                          <strong>{title}</strong>
-                          <IconChevronRightOutlineRegular size={14} />
-                        </span>
-                        <span className={css.description}>{description}</span>
-                      </span>
+                      <GuideCardContent page={item} />
                     </Button>
                   );
                 })}

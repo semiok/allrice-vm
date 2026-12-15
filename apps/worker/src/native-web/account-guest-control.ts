@@ -103,6 +103,7 @@ import {
 } from './account-capabilities/model-wire.js';
 import {
   nativeDelegationReceipt,
+  nativeDispatchInboxOutcome,
   nativeDelegationResult,
   readAccountNativeInbox,
   readNativeDelegationJournal,
@@ -1712,6 +1713,27 @@ export async function apply(ctx: Context, config: Configuration) {
         wanted,
         id,
       ),
+    'read-dispatch-inbox': async (input: unknown, signal: AbortSignal) => {
+      const { id, ...wanted } = z
+        .strictObject({
+          id: z.string().min(1).max(256),
+          source: z.enum(['prompt', 'delegation']),
+          requestId: z.string().min(1).max(256),
+          scopeId: z.uuid(),
+        })
+        .parse(input);
+      const sessionId = id as SessionId;
+      const live = ctx.sessions.get(sessionId);
+      const journal = await readNativeDelegationJournal(ctx, sessionId, signal);
+      const outcome = nativeDispatchInboxOutcome(journal, wanted);
+      if (
+        outcome.kind === 'not-accepted' &&
+        (live !== ctx.sessions.get(sessionId) ||
+          (live && live.seq !== journal.events.length))
+      )
+        return { kind: 'unknown' };
+      return outcome;
+    },
     'read-inbox': async (
       args: NativeInboxLookup & { id: string },
       signal: AbortSignal,

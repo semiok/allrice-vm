@@ -20,6 +20,7 @@ type ReadInbox = (
   messageId: string;
   cursor: number;
   terminal: 'succeeded' | 'failed' | null;
+  terminalTurn?: number;
 } | null>;
 
 export async function readAccountDispatchReceipt(
@@ -105,6 +106,7 @@ export function createAccountTaskObserver(input: {
       {
         messageId: attempt.messageId,
         source: task.source,
+        terminalDetails: true,
         ...(task.source !== 'schedule' && { requestId: task.requestId }),
         ...(task.input.teamReturnToLead === true && {
           teamReturn: true as const,
@@ -155,6 +157,10 @@ export function createAccountTaskObserver(input: {
       teamBefore.revision !== teamAfter.revision
     )
       return { kind: 'unknown' };
-    return { kind: fact.terminal, ...accepted };
+    return {
+      kind: fact.terminal,
+      ...accepted,
+      terminalTurn: fact.terminalTurn,
+    };
   };
 }

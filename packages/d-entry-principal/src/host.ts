@@ -998,11 +998,26 @@ class Scope implements Projection {
     const offer = publication.offer;
     if (!offer || offer.id !== frameId) throw followDenied();
     const active = AbortSignal.any([signal, follow.signal, this.abort.signal]);
-    let pending;
-    while ((pending = this.pendingFollowRead()))
+    // A follow already has its exact ancestry. For attached sessions read
+    // those live headers directly instead of joining an unrelated full list.
+    // A pending page authorization refresh still owns the scope.
+    for (;;) {
+      active.throwIfAborted();
+      if (this.pendingPageRefresh) {
+        await waitForRead(this.pendingPageRefresh, active);
+        continue;
+      }
+      const live = this.host.liveFollowChain(follow.chain);
+      if (live === false) throw followDenied();
+      const pending = live ? undefined : this.pendingFollowRead();
+      if (!pending) break;
       await waitForRead(pending, active);
-    active.throwIfAborted();
-    if (publication.offer !== offer || this.archivedFollow(follow.chain))
+    }
+    if (
+      !this.active ||
+      publication.offer !== offer ||
+      this.archivedFollow(follow.chain)
+    )
       throw followDenied();
     const deadline = this.host.holdFollowPublication(follow.chain.keys());
     publication.offer = undefined;
@@ -1295,6 +1310,24 @@ class PrincipalService extends TypertRemoteService {
         await read.task.catch(() => {});
       }
     }
+  }
+  /** Undefined leaves cold or unavailable facts to the native catalog.
+   * Each header belongs to the already-authorized, exact follow chain. */
+  liveFollowChain(chain: ReadonlyMap<SessionId, SessionSummary>) {
+    const sessions = this.hostContext.get('sessions');
+    if (!sessions) return;
+    for (const [id, original] of chain) {
+      const current = sessions.get(id)?.header;
+      if (!current) return;
+      if (
+        current.id !== id ||
+        (current.origin ?? 'session') !== (original.origin ?? 'session') ||
+        current.parentSession !== (original.parentSessionId ?? undefined) ||
+        current.cwd !== original.cwd
+      )
+        return false;
+    }
+    return true;
   }
   holdFollowPublication(ids: SessionId | Iterable<SessionId>) {
     if (!this.publicationPins) throw followDenied();

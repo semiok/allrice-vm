@@ -1,3 +1,4 @@
+import type { DEntryTaskQueueState } from '@allrice/contracts';
 import type { ModelFailureCategory } from '@allrice/contracts';
 import type {
   McpFailureKind,
@@ -43,6 +44,7 @@ export interface Session {
   teamSession?: boolean;
   activeRunIds?: string[];
   pendingInteraction?: 'approval' | 'plan-review' | 'question';
+  nativeTask?: { state: DEntryTaskQueueState; terminalTurn?: number };
   completed?: boolean;
   completionOutcome?: 'succeeded' | 'failed' | 'cancelled' | 'unknown';
   runningSubagentCount?: number;

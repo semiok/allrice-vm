@@ -705,7 +705,19 @@ function executionWriter(
             Boolean(
               acceptance || (messageId && change.previousState === 'running'),
             );
-          if (!(terminal || (unsent && messageId === null))) return denied();
+          const unconfirmedDispatchClosed =
+            change.closeUnconfirmedDispatch === true &&
+            change.state === 'failed' &&
+            messageId === null &&
+            change.previousAttempt?.operation === 'dispatch' &&
+            change.previousAttempt.generation === key.generation &&
+            (prior.stage === 'dispatching' || prior.stage === 'effect-unknown');
+          if (!(
+            terminal ||
+            (unsent && messageId === null) ||
+            unconfirmedDispatchClosed
+          ))
+            return denied();
           await writeFence(ref, 'finished', messageId, cursor);
         }
       } else return denied();

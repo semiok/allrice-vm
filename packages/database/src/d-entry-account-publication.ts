@@ -57,7 +57,8 @@ export const accountPublicationKindHeader = 'x-allrice-account-kind';
 export const accountPublicationStatusHeader =
   'x-allrice-account-publication-status';
 export const accountPublicationClaimPrefix = 'allrice-account-claim-v1 ';
-export const accountPublicationClaimMaxMs = 2_000;
+// Time to negotiate and obtain a fresh Guest claim, before any pin exists.
+export const accountPublicationClaimMaxMs = 4_000;
 export const accountPublicationPinMaxMs = 1_000;
 export const accountNavigationClaimPrefix = 'allrice-navigation-claim-v1 ';
 export const accountNavigationReceiptPrefix = 'allrice-navigation-receipt-v1 ';

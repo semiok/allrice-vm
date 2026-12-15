@@ -217,6 +217,14 @@ const diagnosticCodes = new Set([
   'TOOL_NOT_AVAILABLE',
   'TOOL_SOURCE_CHANGED',
   'TOOL_RESPONSE_TOO_LARGE',
+  'OFFICE_EXPORT_RENDER_FAILED',
+  'EXPORT_PARENT_UNAVAILABLE',
+  'EXPORT_PARENT_STALE',
+  'EXPORT_SIZE_INVALID',
+  'EXPORT_QUOTA_EXCEEDED',
+  'EXPORT_STORAGE_UNAVAILABLE',
+  'EXPORT_AUTHORITY_UNAVAILABLE',
+  'EXPORT_TEMPORARILY_BUSY',
   '55P03',
   '57014',
   'CONNECTION_CLOSED',
@@ -824,7 +832,11 @@ export async function executeVocationalCall(input: {
         return await execute();
       } catch (error) {
         signal.throwIfAborted();
-        if (error instanceof DEntryVocationalInputError) return error;
+        if (error instanceof DEntryVocationalInputError) {
+          if (tool.ref === 'workspace.export.create')
+            logVocationalToolFailure(fact.name, 'dispatch', signal, error);
+          return error;
+        }
         const [owned] = await db<{ id: string; status: string }[]>`
           select op.id,case when cloud.operation_id is not null then 'unknown'
             else op.snapshot->>'status' end as status

@@ -1,5 +1,6 @@
 'use client';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { dEntryNewSessionTitle } from '@allrice/contracts';
 import {
   nativeSubagentActivityUnknown,
   type NativeSubagentRead,
@@ -28,6 +29,7 @@ import {
 } from './employee-navigation';
 import css from './employee-sidebar.module.css';
 import workspaceCss from './dsh-upstream/archive/WorkspaceBrowser.module.css';
+import rowCss from './dsh-upstream/workspace/Rows.module.css';
 import {
   employeeChoice,
   employeeChoiceProfile,
@@ -58,7 +60,6 @@ export function EmployeeSidebarView({
   workspace,
   sessions,
   activeId,
-  pendingSessionId,
   showSelection = true,
   pendingEmployeeAssignmentId,
   onNewSession,
@@ -81,7 +82,6 @@ export function EmployeeSidebarView({
   workspace: Workspace;
   sessions: Session[];
   activeId: string | null;
-  pendingSessionId?: string;
   showSelection?: boolean;
   pendingEmployeeAssignmentId?: string | null;
   onNewSession?: (assignmentId: string) => void;
@@ -319,15 +319,6 @@ export function EmployeeSidebarView({
                       }
                     >
                       {session.title}
-                      {pendingSessionId === session.id && (
-                        <span
-                          className={css.openingStatus}
-                          role="status"
-                          data-session-opening={session.id}
-                        >
-                          打开中
-                        </span>
-                      )}
                     </Button>
                   ))}
                   {onDetails && hasDetails && (
@@ -452,17 +443,25 @@ export function EmployeeSidebarView({
                 className={`${workspaceCss.flatList} ${css.sessions}`}
               >
                 {!activeId && pendingEmployeeAssignmentId === group.key && (
-                  <div
-                    className={css.draftSession}
-                    role="treeitem"
-                    aria-selected={showSelection}
-                  >
-                    <span>新会话</span>
-                    <span className={css.draftTime}>现在</span>
+                  <div>
+                    <div
+                      className={`${rowCss.sessionRow} ${showSelection ? rowCss.selected : ''}`}
+                      role="treeitem"
+                      aria-selected={showSelection}
+                      aria-busy="true"
+                    >
+                      <span className={rowCss.slot} aria-hidden="true" />
+                      <span className={rowCss.title}>
+                        {dEntryNewSessionTitle}
+                      </span>
+                      <span className={rowCss.time}>
+                        {employeeTranslate('time.now')}
+                      </span>
+                    </div>
                   </div>
                 )}
                 {rows.map((node) => (
-                  <div key={node.id} className={css.sessionChoice}>
+                  <div key={node.id}>
                     <SessionNodeItem
                       node={node}
                       leading={
@@ -515,15 +514,6 @@ export function EmployeeSidebarView({
                           : label;
                       }}
                     />
-                    {pendingSessionId === node.id && (
-                      <span
-                        className={css.openingStatus}
-                        role="status"
-                        data-session-opening={node.id}
-                      >
-                        打开中
-                      </span>
-                    )}
                   </div>
                 ))}
                 {group.sessionCount === 0 &&

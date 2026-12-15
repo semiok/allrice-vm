@@ -11,7 +11,10 @@ import {
 import { createPortal, flushSync } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
-import type { SidebarOwnerProps } from '@deepseek-ai/dsh-client-ui-layout/client';
+import type {
+  MainPanelId,
+  SidebarOwnerProps,
+} from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
@@ -33,6 +36,8 @@ import '../../../apps/web/app/styles/sidebar-palette.css';
 import mobileCss from './employee-mobile-shell.module.css';
 
 const compactQuery = '(max-width: 767.98px)';
+export const employeeHistoryLoadingPanel =
+  'allrice-session-history-pending' as MainPanelId;
 const compactSnapshot = () => window.matchMedia(compactQuery).matches;
 const subscribeCompact = (listener: () => void) => {
   const media = window.matchMedia(compactQuery);
@@ -280,6 +285,7 @@ export function EmployeeSidebar({
                 }}
                 showSelection={
                   panel.activePanelId === null ||
+                  panel.activePanelId === employeeHistoryLoadingPanel ||
                   !!snapshot.tree.pendingEmployeeAssignmentId
                 }
                 onDetails={management?.openDetails ?? snapshot.tree.onDetails}

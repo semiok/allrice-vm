@@ -476,6 +476,70 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
   };
 }
 
+it('silently repairs two transient history follows and keeps the next failure readable', () => {
+  const f = fixture();
+  const socket = f.socket();
+  const visible: unknown[] = [];
+  socket.addEventListener('message', (event) =>
+    visible.push(JSON.parse(event.data)),
+  );
+  const send = (frame: object) =>
+    socket.dispatchEvent(
+      new MessageEvent('message', { data: JSON.stringify(frame) }),
+    );
+  const failure = (stage: string) => ({
+    code: 'gateway/unavailable',
+    message: 'ENTRY_ACTION_UNAVAILABLE',
+    details: { stage },
+  });
+  const open = (id: string) =>
+    socket.send(
+      JSON.stringify({
+        type: 'open',
+        endpoint: 'session/follow',
+        streamId: id,
+        payload: {
+          args: {
+            request: {
+              address: { kind: 'session', sessionId: f.first.nativeSessionId },
+            },
+          },
+        },
+      }),
+    );
+  for (const id of ['one', 'two', 'three']) {
+    open(id);
+    send({ type: 'item', streamId: id, value: { type: 'snapshot' } });
+    send({
+      type: 'error',
+      streamId: id,
+      error: failure('follow-claim-timeout'),
+    });
+  }
+  expect(
+    visible.filter((frame) => (frame as { type: string }).type !== 'item'),
+  ).toEqual([
+    { type: 'end', streamId: 'one' },
+    { type: 'end', streamId: 'two' },
+    {
+      type: 'error',
+      streamId: 'three',
+      error: failure('follow-claim-timeout'),
+    },
+  ]);
+  open('revoked');
+  send({
+    type: 'error',
+    streamId: 'revoked',
+    error: { code: 'remote-access/denied', message: 'revoked', details: {} },
+  });
+  expect(visible.at(-1)).toMatchObject({
+    type: 'error',
+    error: { code: 'remote-access/denied' },
+  });
+  expect(socket.readyState).toBe(WebSocket.OPEN);
+});
+
 it('retries an unavailable settings refresh after the first read and returns authority errors directly', async () => {
   vi.useFakeTimers();
   const { transport } = fixture();

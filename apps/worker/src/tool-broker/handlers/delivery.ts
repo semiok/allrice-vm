@@ -12,6 +12,7 @@ import {
   getDatabase,
   publishDEntryNativeData,
   stageDEntryNativeData,
+  withRetryableTransaction,
   type DEntryDataAction,
 } from '@allrice/database';
 import {
@@ -63,7 +64,17 @@ export async function exportDEntryWorkspaceData(
 ) {
   const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
   authority.signal.throwIfAborted();
-  const rendered = await generateDeliverable(args);
+  let rendered;
+  try {
+    rendered = await generateDeliverable(args);
+  } catch (cause) {
+    throw new HandlerError(
+      'OFFICE_EXPORT_RENDER_FAILED',
+      '生成文件失败，尚未发布。请检查内容或缩小文档后重试。',
+      false,
+      { cause },
+    );
+  }
   const fileName = Array.from(args.fileName, (c) =>
     c.charCodeAt(0) < 32 || '\\/:*?"<>|'.includes(c) ? '-' : c,
   ).join('');
@@ -75,34 +86,36 @@ export async function exportDEntryWorkspaceData(
       : fileName + rendered.extension,
   };
   const storage = new LocalStorageAdapter(storageRoot);
-  await stageDEntryNativeData(
+  const previous = await stageDEntryNativeData(
     authority,
     'workspace.export.create',
     storage,
     [{ content }],
     db,
   );
-  let created = false;
-  const artifact = await db.begin((tx) =>
-    publishDEntryNativeData(
-      tx,
-      authority,
-      'workspace.export.create',
-      storage,
-      async () => content,
-      async () => {
-        created = true;
-      },
-      undefined,
-      true,
-    ),
+  if (previous) return previous;
+  const artifact = await withRetryableTransaction(
+    db,
+    async (tx) => {
+      await tx`set local lock_timeout = '2000ms'`;
+      return publishDEntryNativeData(
+        tx,
+        authority,
+        'workspace.export.create',
+        storage,
+        async () => content,
+        undefined,
+        undefined,
+        true,
+      );
+    },
+    { site: 'd_entry_export_publish', signal: authority.signal },
   );
-  if (created)
-    warmPublishedOfficePreview(
-      artifact.version.fileName,
-      artifact.object,
-      storage,
-    );
+  warmPublishedOfficePreview(
+    artifact.version.fileName,
+    artifact.object,
+    storage,
+  );
   return artifact;
 }
 

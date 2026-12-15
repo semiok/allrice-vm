@@ -194,18 +194,42 @@ export function createEmployeeSidebarStatus(
       )
         outcomes.delete(root.signal);
       const verified = id && root && outcomes.get(root.signal)?.outcome;
-      const completionOutcome =
+      const task = id ? thread.nativeTask : undefined;
+      const outline =
+        projections && 'turnOutline' in projections
+          ? projections.turnOutline
+          : nativeRow?.projectionValues &&
+              'turnOutline' in nativeRow.projectionValues
+            ? nativeRow.projectionValues.turnOutline
+            : undefined;
+      const lastTurn = Array.isArray(outline)
+        ? outline.at(-1)?.turn
+        : undefined;
+      const taskFailure =
+        task?.state === 'failed' || task?.state === 'cancelled'
+          ? task.state
+          : undefined;
+      const taskBlocksSuccess = task && task.state !== 'succeeded';
+      const taskSucceeded =
+        task?.state === 'succeeded' &&
+        task.terminalTurn !== undefined &&
+        task.terminalTurn === lastTurn;
+      const completionOutcome: Session['completionOutcome'] =
         running || pendingInteraction
           ? undefined
-          : (verified !== 'succeeded' || live?.completionUnread
-              ? verified
-              : undefined) ||
+          : (taskFailure ??
+            (verified && verified !== 'succeeded' ? verified : undefined) ??
             (id &&
             root &&
             ['failed', 'rejected'].includes(prompt?.(root)?.phase ?? '')
               ? 'failed'
-              : undefined) ||
-            (live?.completionUnread ? 'unknown' : undefined);
+              : undefined) ??
+            (live?.completionUnread
+              ? !taskBlocksSuccess &&
+                (taskSucceeded || verified === 'succeeded')
+                ? 'succeeded'
+                : 'unknown'
+              : undefined));
       const completed = completionOutcome === 'succeeded';
       const children =
         projections?.subagentCatalog ??

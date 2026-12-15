@@ -541,14 +541,27 @@ export function employeeMemoryClient(
       const response = await fetch(
         path(memoryId) + '?workspaceId=' + encodeURIComponent(workspaceId),
         {
+          // The page owns this write through panel navigation. If its HTTP
+          // reply is lost, only the original receipt may be checked.
           method: 'DELETE',
-          keepalive: true,
-          headers: { ...headers, 'content-type': 'application/json' },
+          cache: 'no-store',
+          headers: {
+            ...headers,
+            accept: 'application/json',
+            'content-type': 'application/json',
+          },
           body: JSON.stringify(mutation),
         },
       );
       if (!response.ok) await rejectResponse(response);
-      if (response.status !== 204) throw new MemoryClientError(memoryUnknown);
+      if (response.status !== 204) {
+        const result = await response.json();
+        if (
+          result?.status !== 'recorded' ||
+          result.operationKey !== receipt.idempotencyKey
+        )
+          throw new MemoryClientError(memoryUnknown);
+      }
       outcome = 'recorded';
     } catch (error) {
       if (error instanceof MemoryClientError && error.definitive)

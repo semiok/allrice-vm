@@ -925,6 +925,112 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               },
             };
           };
+          const slideArgs = {
+            format: 'pptx',
+            fileName: '季度总结 (完成).pptx',
+            content: '# 季度交付\n实际数据 42',
+          };
+          const warnings = vi
+            .spyOn(console, 'warn')
+            .mockImplementation(() => {});
+          try {
+            const unsupported = await executeVocationalCall(
+              callTool('workspace.export.create', {
+                ...slideArgs,
+                parentObjectId: word.objectId,
+              }),
+            );
+            expect(unsupported).toMatchObject({
+              outcome: 'rejected',
+              code: 'EXPORT_PARENT_UNAVAILABLE',
+            });
+            expect(warnings).toHaveBeenCalledWith(
+              '[person-vm.vocational] failed',
+              {
+                tool: 'workspace.export.create',
+                stage: 'dispatch',
+                errorCode: 'EXPORT_PARENT_UNAVAILABLE',
+                aborted: false,
+              },
+            );
+            expect(
+              await db`select id from allrice_storage_objects where owner_id=${personId} and category='exports'`,
+            ).toEqual([{ id: word.objectId }]);
+            const writing = deferred();
+            const finishWrite = deferred();
+            const put = LocalStorageAdapter.prototype.put;
+            const write = vi
+              .spyOn(LocalStorageAdapter.prototype, 'put')
+              .mockImplementationOnce(async function (
+                this: LocalStorageAdapter,
+                ...args
+              ) {
+                writing.resolve();
+                await finishWrite.promise;
+                return put.apply(this, args);
+              });
+            const publishing = executeVocationalCall(
+              callTool('workspace.export.create', slideArgs),
+            );
+            try {
+              expect(await Promise.race([writing.promise, publishing])).toBe(
+                undefined,
+              );
+              await db.begin(async (tx) => {
+                const [blocker] = await tx<{ pid: number }[]>`
+                  select pg_backend_pid() pid from allrice_runs
+                  where id=${runId} for share`;
+                expect(blocker).toBeDefined();
+                finishWrite.resolve();
+                await vi.waitFor(
+                  async () => {
+                    const [row] = await tx<{ blocked: boolean }[]>`
+                      select exists (select 1 from pg_stat_activity
+                        where ${blocker!.pid} = any(pg_blocking_pids(pid))) blocked`;
+                    expect(row!.blocked).toBe(true);
+                  },
+                  { timeout: 1_500 },
+                );
+              });
+              await publishing;
+              expect(write).toHaveBeenCalledOnce();
+            } finally {
+              finishWrite.resolve();
+              await publishing.catch(() => {});
+              write.mockRestore();
+            }
+            const slide = await publishing;
+            expect(slide.outcome).toBe('result');
+            const presentation = JSON.parse(slide.text);
+            expect(presentation).toMatchObject({
+              fileName: slideArgs.fileName,
+              downloadUrl: expect.stringContaining('%28'),
+            });
+            for (const [objectId, file, text] of [
+              [word.objectId, 'word/document.xml', '42'],
+              [presentation.objectId, 'ppt/slides/slide1.xml', '季度交付'],
+            ]) {
+              const [stored] = await db<
+                { object_key: string; state: string }[]
+              >`
+                select object_key,state from allrice_storage_objects where id=${objectId}
+              `;
+              expect(stored?.state).toBe('ready');
+              const files = unzipSync(
+                await readFile(join(isolated.storageRoot, stored!.object_key)),
+              );
+              expect(Buffer.from(files[file]!).toString()).toContain(text);
+            }
+            expect(warnings).not.toHaveBeenCalledWith(
+              '[person-vm.vocational] failed',
+              expect.objectContaining({
+                tool: 'workspace.export.create',
+                errorCode: 'UNKNOWN',
+              }),
+            );
+          } finally {
+            warnings.mockRestore();
+          }
           const documentCall = (args: Record<string, unknown>) =>
             callTool('workspace.document.read', args);
           await expect(

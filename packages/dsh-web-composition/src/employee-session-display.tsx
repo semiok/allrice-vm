@@ -16,6 +16,7 @@ import type {
   SessionDisplaySnapshot,
 } from './employee-session-keepalive';
 import css from './employee-session-display.module.css';
+import { AssistantMarkdown } from '../../../apps/web/app/chatflow/assistant-markdown';
 
 type ViewState = {
   measure?: ReturnType<typeof beginAccountViewTiming>;
@@ -32,15 +33,65 @@ export function SessionDisplayTail({
 }) {
   return (
     <div
-      className={css.snapshot}
+      className={`${css.snapshot} ${css.snapshotTail}`}
       data-allrice-session-snapshot=""
       aria-label={snapshot ? '最近消息' : undefined}
     >
-      {snapshot?.messages.map(({ seq, role, text }) => (
-        <p key={seq} data-role={role}>
-          {text}
-        </p>
-      ))}
+      {children}
+      {snapshot?.messages.map(({ seq, role, text }) =>
+        role === 'user' ? (
+          <p key={seq} className={css.snapshotBubble} data-role={role}>
+            {text}
+          </p>
+        ) : (
+          <div key={seq} data-role={role}>
+            <AssistantMarkdown text={text} allowRemoteImages={false} />
+          </div>
+        ),
+      )}
+    </div>
+  );
+}
+
+export function PendingSessionHistory({
+  title,
+  snapshot,
+}: {
+  title?: string;
+  snapshot?: SessionDisplaySnapshot;
+}) {
+  return (
+    <section className={css.historyPanel}>
+      {title && <h1 className={css.historyTitle}>{title}</h1>}
+      {snapshot ? (
+        <div className={css.historyScroll}>
+          <SessionDisplayTail snapshot={snapshot} />
+        </div>
+      ) : (
+        <div role="status" className={css.historyLoading}>
+          载入历史...
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function FirstPromptDisplay({
+  phase,
+  children,
+}: {
+  phase: 'checking' | 'accepted' | 'failed';
+  children: React.ReactNode;
+}) {
+  return (
+    <div
+      data-allrice-first-prompt={phase}
+      className={
+        phase === 'checking'
+          ? `${css.snapshot} ${css.firstPromptCheck}`
+          : css.snapshot
+      }
+    >
       {children}
     </div>
   );
@@ -117,28 +168,33 @@ export function bindEmployeeSessionDisplay(
 
         if (!root) return null;
         const failed = state === 'error';
+        const flow =
+          failed && !snapshot
+            ? scroll?.querySelector<HTMLElement>(
+                '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])',
+              )
+            : undefined;
+        const notice = failed && (
+          <div role="status" className={css.openNotice}>
+            暂时无法打开会话。
+            <Button size="sm" variant="outline" onClick={() => reopen(root)}>
+              重试
+            </Button>
+          </div>
+        );
         return (
           <>
             <span hidden ref={setAnchor} />
             {scroll &&
               (snapshot || failed) &&
-              createPortal(
-                <SessionDisplayTail snapshot={snapshot}>
-                  {failed && (
-                    <div role="status">
-                      暂时无法打开会话。{' '}
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => reopen(root)}
-                      >
-                        重试
-                      </Button>
-                    </div>
-                  )}
-                </SessionDisplayTail>,
-                scroll,
-              )}
+              (flow
+                ? createPortal(notice, flow)
+                : createPortal(
+                    <SessionDisplayTail snapshot={snapshot}>
+                      {notice}
+                    </SessionDisplayTail>,
+                    scroll,
+                  ))}
           </>
         );
       },

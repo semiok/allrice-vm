@@ -44,6 +44,12 @@
   color: var(--dsw-alias-label-secondary);
 }
 
+.muted[role='status'] {
+  margin: 0;
+  font-size: var(--dsh-content-font-size-secondary, 13px);
+  line-height: calc(24px + var(--dsh-content-font-delta, 0px));
+}
+
 .examples {
   margin: var(--ar-space-1) 0 0;
   padding-inline-start: var(--ar-space-4);

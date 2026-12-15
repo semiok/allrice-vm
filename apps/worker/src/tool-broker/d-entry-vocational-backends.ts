@@ -1,6 +1,11 @@
 import type { OfficialSkillSource } from '@allrice/contracts';
 import {
   createDEntryBrowserRun,
+  databaseErrorCode,
+  DataAccessError,
+  DEntryAccountHostFenceError,
+  ProjectWorkspaceError,
+  RuntimePolicyError,
   createDEntryBrowserAction,
   createDEntryCloudOperation,
   DEntryCloudOperationUnsettled,
@@ -164,6 +169,73 @@ export class DEntryVocationalInputError extends HandlerError {
   ) {
     super(code, message, false);
   }
+}
+
+/** Only known validation failures or confirmed SQL rollbacks reach this
+ * mapping. A dropped connection during publication still needs its receipt. */
+function exportRejection(error: unknown) {
+  if (
+    error instanceof HandlerError &&
+    error.code === 'OFFICE_EXPORT_RENDER_FAILED'
+  )
+    return new DEntryVocationalInputError(error.message, error.code);
+  const code =
+    error instanceof RuntimePolicyError ||
+    error instanceof ProjectWorkspaceError ||
+    error instanceof DataAccessError
+      ? error.code
+      : databaseErrorCode(error);
+  switch (code) {
+    case 'output_parent_unavailable':
+    case 'd_entry_export_parent_invalid':
+      return new DEntryVocationalInputError(
+        '当前会话中无法使用该父成果。请选择同格式的可用成果，或移除 parentObjectId 以发布新文件。',
+        'EXPORT_PARENT_UNAVAILABLE',
+      );
+    case 'output_parent_stale':
+      return new DEntryVocationalInputError(
+        '父成果已经更新。请读取最新版本并使用其 objectId。',
+        'EXPORT_PARENT_STALE',
+      );
+    case 'd_entry_export_size_invalid':
+      return new DEntryVocationalInputError(
+        '生成的文件为空或超过 8 MB。请补充内容或拆分文件后重试。',
+        'EXPORT_SIZE_INVALID',
+      );
+    case 'quota_exceeded':
+      return new DEntryVocationalInputError(
+        '工作区存储空间不足。请释放空间或减小文件后重试。',
+        'EXPORT_QUOTA_EXCEEDED',
+      );
+    case 'd_entry_export_stage_failed':
+      return new DEntryVocationalInputError(
+        '文件写入暂未完成，本次没有发布成果。可稍后重试。',
+        'EXPORT_STORAGE_UNAVAILABLE',
+      );
+    case 'authorization_denied':
+    case 'd_entry_tool_authority_unavailable':
+      return new DEntryVocationalInputError(
+        '当前会话的导出授权已失效，请确认权限后重新提交。',
+        'EXPORT_AUTHORITY_UNAVAILABLE',
+      );
+    case '55P03':
+    case '57014':
+    case '40001':
+    case '40P01':
+      return new DEntryVocationalInputError(
+        '文件发布遇到暂时的并发冲突，本次没有发布成果。可稍后重试。',
+        'EXPORT_TEMPORARILY_BUSY',
+      );
+  }
+  if (
+    error instanceof DEntryAccountHostFenceError ||
+    (error instanceof DOMException && error.name === 'TimeoutError')
+  )
+    return new DEntryVocationalInputError(
+      '本次文件发布的授权检查未完成。请确认当前会话可用后重试。',
+      'EXPORT_TEMPORARILY_BUSY',
+    );
+  return null;
 }
 
 type SkillHintSource = {
@@ -458,7 +530,10 @@ export async function prepareDEntryVocationalBackend(
         input,
         storageRoot,
         db,
-      );
+      ).catch((error: unknown) => {
+        signal.throwIfAborted();
+        throw exportRejection(error) ?? error;
+      });
       return {
         versionId: version.id,
         objectId: object.id,

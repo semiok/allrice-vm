@@ -7,6 +7,7 @@ import { createSteerMethods } from './d-entry-task-queue/steer.ts';
 import { createQueueTransactions } from './d-entry-task-queue/transactions.ts';
 import type { DEntryTaskHostAuthority } from './d-entry-task-queue/types.ts';
 
+export { dispatchReplayedKey } from './d-entry-task-queue/types.ts';
 export { subscribeDEntryTaskWakeups } from './d-entry-task-queue/wakeups.ts';
 export {
   readLockedDEntryTaskModelAdmission,

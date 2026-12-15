@@ -1,4 +1,4 @@
-/* global document, window, performance, requestAnimationFrame */
+/* global document, window, performance, requestAnimationFrame, MutationObserver, HTMLElement */
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: () => ({
@@ -20,6 +20,9 @@ window.__ModuleLoader__.load({
               : [];
           });
         let paint;
+        let hot;
+        let temporaryView;
+        let previewPaints;
         window.__sessionKeepalive = {
           snapshots,
           refreshCatalog: () => ctx.sessions.refresh(),
@@ -61,8 +64,40 @@ window.__ModuleLoader__.load({
             });
           },
           paint: () => paint,
+          async holdOpen(id) {
+            hot = ctx.sessions.retain(id, { source: 'composition-test' });
+            await hot.ready;
+            previewPaints = 0;
+            temporaryView = new MutationObserver((changes) => {
+              for (const { addedNodes } of changes)
+                for (const node of addedNodes)
+                  if (
+                    node instanceof HTMLElement &&
+                    (node.matches('[data-allrice-session-snapshot]') ||
+                      node.querySelector('[data-allrice-session-snapshot]'))
+                  )
+                    previewPaints++;
+            });
+          },
+          watchHotSelection() {
+            temporaryView.observe(document.body, {
+              childList: true,
+              subtree: true,
+            });
+          },
+          releaseHotSelection() {
+            temporaryView.disconnect();
+            temporaryView = undefined;
+            hot.release();
+            hot = undefined;
+            return previewPaints;
+          },
         };
-        return () => delete window.__sessionKeepalive;
+        return () => {
+          temporaryView?.disconnect();
+          hot?.release();
+          delete window.__sessionKeepalive;
+        };
       });
     },
   }),

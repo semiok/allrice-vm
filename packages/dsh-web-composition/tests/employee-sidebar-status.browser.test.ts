@@ -10,6 +10,9 @@ import { routeManagedAccountEntry } from './managed-account-boot.fixture';
 
 declare global {
   interface Window {
+    __setSidebarTaskOutcome: (
+      state: 'succeeded' | 'failed' | 'cancelled' | 'uncertain',
+    ) => void;
     __sidebarStatusFixture: {
       pending(sessionId: string, kind?: string): void;
       deleteSchedule(sessionId: string, id: string): Promise<boolean>;
@@ -115,7 +118,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             nativeSessionId: root.referenceNativeSessionId,
           },
         ]);
-        const directory: AccountWorkbenchDirectory = {
+        let directory: AccountWorkbenchDirectory = {
           workspace: {
             organizationId: principal.organizationId,
             viewerId: principal.personId,
@@ -161,6 +164,21 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             }),
           ),
         };
+        const observers = new Set<() => void>();
+        window.__setSidebarTaskOutcome = (state) => {
+          directory = {
+            ...directory,
+            workspace: {
+              ...directory.workspace,
+              sessions: directory.workspace.sessions.map((session) =>
+                session.id === 'thread-b'
+                  ? { ...session, nativeTask: { state, terminalTurn: 1 } }
+                  : session,
+              ),
+            },
+          };
+          for (const notify of observers) notify();
+        };
         window.__a6Sockets = [];
         window.__a6Admission = {
           principal,
@@ -172,7 +190,12 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           },
           sidebar: { createEmployee() {}, openEmployeeSettings() {} },
           getDirectory: () => directory,
-          subscribeDirectory: () => () => {},
+          subscribeDirectory(notify) {
+            observers.add(notify);
+            return () => {
+              observers.delete(notify);
+            };
+          },
           async openThread() {
             throw Error('Expected a retained native catalog entry');
           },
@@ -267,6 +290,19 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         }
       }
       await capture('live');
+      await page.evaluate(() => window.__setSidebarTaskOutcome('succeeded'));
+      await bRow.locator(dot('done')).waitFor();
+      await composer(a.nativeSessionId).waitFor();
+      expect(await composer(b.nativeSessionId).count()).toBe(0);
+      for (const state of ['failed', 'cancelled', 'uncertain'] as const) {
+        await page.evaluate(
+          (outcome) => window.__setSidebarTaskOutcome(outcome),
+          state,
+        );
+        await bRow.locator(dot('done')).waitFor({ state: 'hidden' });
+      }
+      await page.evaluate(() => window.__setSidebarTaskOutcome('succeeded'));
+      await bRow.locator(dot('done')).waitFor();
       await bRow.click();
       await page.getByText('A6-b-start A6-b-complete').waitFor();
       await bRow

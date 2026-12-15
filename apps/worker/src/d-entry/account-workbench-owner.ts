@@ -32,6 +32,7 @@ import {
   readDEntrySessionPublicationSource,
   requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
+  subscribeDEntryTaskWakeups,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
@@ -1626,12 +1627,45 @@ export function createStageAAccountWorkbenchOwner(input: {
               publishDirectory,
               publishDirectory,
             );
+            // Reuse the account task feed. A burst of completions needs one
+            // fresh directory read, with a follow-up for changes during it.
+            let refreshAgain = false;
+            let refreshing: Promise<void> | undefined;
+            const refresh = () => {
+              refreshAgain = true;
+              if (refreshing || request.signal.aborted) return;
+              refreshing = Promise.resolve()
+                .then(async () => {
+                  while (refreshAgain && !request.signal.aborted) {
+                    refreshAgain = false;
+                    await publishDirectory();
+                  }
+                })
+                .catch(() => {
+                  if (!request.signal.aborted)
+                    console.warn(
+                      '[d-entry-workbench] task directory refresh failed',
+                    );
+                })
+                .finally(() => {
+                  refreshing = undefined;
+                  if (refreshAgain) refresh();
+                });
+            };
+            const stopTasks = subscribeDEntryTaskWakeups(identity.personId, {
+              receive({ kind }) {
+                if (kind === 'ready' || kind === 'settled') refresh();
+              },
+              rescan: refresh,
+            });
             try {
               // A change between the upgrade snapshot and LISTEN is covered
               // by the first read after the subscription is live.
               await publishDirectory();
               await carrier.mux(request);
             } finally {
+              await stopTasks();
+              await refreshing;
               await unsubscribe();
             }
           },

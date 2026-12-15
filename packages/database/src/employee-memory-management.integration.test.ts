@@ -1258,12 +1258,20 @@ suite(
       ).memory;
       expect(await read(f, row.id)).toEqual(row);
       const before = await snapshot(row.id);
-      const deleted = await remove(
-        request(f, 'DELETE', `/api/v1/memories/${row.id}`, cas(f, row)),
-        params(row.id),
+      const input = cas(f, row);
+      const deletion = request(
+        f,
+        'DELETE',
+        `/api/v1/memories/${row.id}`,
+        input,
       );
-      expect(deleted.status).toBe(204);
-      expect(await deleted.text()).toBe('');
+      deletion.headers.set('accept', 'application/json');
+      const deleted = await remove(deletion, params(row.id));
+      expect(deleted.status).toBe(200);
+      expect(await deleted.json()).toEqual({
+        status: 'recorded',
+        operationKey: input.idempotencyKey,
+      });
       const saved = await snapshot(row.id);
       expect(saved.memory).toMatchObject({
         archived_at: expect.any(String),

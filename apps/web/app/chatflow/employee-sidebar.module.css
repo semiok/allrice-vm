@@ -141,7 +141,6 @@
   --dsh-workspace-indent: 5px;
   padding-top: 4px;
 }
-.sessions > .draftSession,
 .sessions > .empty,
 .sessions > .more {
   margin-inline-start: 25px;
@@ -157,18 +156,6 @@
    selected fill); text-tertiary is the icon colour held to 3:1. */
 .sessions [role='treeitem'] > [role='img'] {
   color: var(--ar-text-tertiary);
-}
-.sessionChoice:has(> .openingStatus) {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  column-gap: var(--ar-space-1);
-}
-.openingStatus {
-  padding-inline-end: var(--ar-space-2);
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-  white-space: nowrap;
 }
 .empty {
   display: block;
@@ -292,25 +279,6 @@
 }
 .employeeCard[data-active] {
   background: var(--allrice-session-selected);
-}
-.draftSession {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 34px;
-  padding: 7px 8px;
-  border-radius: 8px;
-  color: var(--dsw-alias-label-primary);
-  font-size: 12px;
-  line-height: 18px;
-  font-weight: 500;
-}
-.draftTime {
-  flex: none;
-  color: var(--ar-text-secondary);
-  font-size: 11px;
-  font-weight: 400;
 }
 @media (pointer: coarse) {
   .newChat {

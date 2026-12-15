@@ -1,3 +1,7 @@
+import {
+  readTeamTaskPluginGrant,
+  readTeamTaskEmployeeVersion,
+} from '@allrice/database/team-task-plugin';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -12,6 +16,7 @@ import {
 import { reconcileAdoptedBrandMediaImage } from '../account-brand-media-image-meter.js';
 import {
   DEntryDelegationOriginSchema,
+  DEntryTeamReturnAuthorizationSchema,
   BrandMediaAiTicketSchema,
   sameDEntryAccountVm,
   type DEntryEmployeeSessionBinding,
@@ -21,6 +26,10 @@ import {
 import {
   createDEntryTaskQueue,
   DEntryA2WriteFrozenError,
+  DataAccessError,
+  dispatchReplayedKey,
+  readContentPrincipal,
+  withDatabaseShortRead,
   DEntryAccountModelChoiceSchema,
   DEntryAccountHostFenceError,
   assertDEntryA2WriteOpen,
@@ -86,6 +95,8 @@ import {
 } from '../employee-session-authority.js';
 import {
   assertEmployeeInboxClaim,
+  isUnconfirmedAccountDispatch,
+  JoinedAccountInboxOffer,
   retryAccountPromptPreparation,
   type DEntryTaskNativeInbox,
 } from '../employee-task-queue.js';
@@ -110,6 +121,7 @@ import {
 } from './team-lease.js';
 
 const ownerSkipDispatchMs = 3_000;
+const nativeInboxOfferMs = 8_000;
 const steerReconcileTimeoutMs = 3_000;
 
 export class AccountSteerUnconfirmedError extends Error {
@@ -391,6 +403,80 @@ export function createAccountHostTaskRuntime(
       await assertAttached(signal);
       return fact;
     };
+    async function currentDelegationGrant(
+      tx: EmployeeInboxTransaction,
+      task: DEntryTaskClaim,
+      signal: AbortSignal,
+      lock = false,
+    ) {
+      const origin = DEntryDelegationOriginSchema.parse(task.input.delegation);
+      const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
+        task.input.teamReturnAuthorization,
+      );
+      const issuer = await currentOrigin(
+        entry,
+        origin.nativeSessionId,
+        signal,
+        { transaction: tx },
+      );
+      if (!issuer || issuer.binding.parentNativeSessionId !== null)
+        throw denied();
+      const binding = issuer.binding;
+      if (
+        binding.workspaceId !== task.workspaceId &&
+        !(
+          await readContentPrincipal(
+            {
+              actor: { type: 'user', id: task.personId },
+              sessionId: task.loginSessionId!,
+              organizationId: task.organizationId,
+              workspaceId: binding.workspaceId,
+            },
+            tx,
+            lock,
+          )
+        )?.writable
+      )
+        throw denied();
+      if (
+        authorization.success &&
+        (await readTeamTaskPluginGrant(tx, binding, lock)) !==
+          authorization.data.grantEpoch
+      )
+        throw denied();
+      return { binding, authorization: authorization.data };
+    }
+
+    async function assertObservationCurrent(
+      task: DEntryTaskClaim,
+      signal: AbortSignal,
+    ) {
+      await withDatabaseShortRead(
+        signal,
+        async (tx, active) => {
+          const { binding } = await taskOrigin(entry, task, false, tx, active);
+          if (
+            !task.loginSessionId ||
+            !(
+              await readContentPrincipal(
+                {
+                  actor: { type: 'user', id: binding.personId },
+                  sessionId: task.loginSessionId,
+                  organizationId: binding.organizationId,
+                  workspaceId: binding.workspaceId,
+                },
+                tx,
+              )
+            )?.writable
+          )
+            throw denied();
+          if (task.source === 'delegation')
+            await currentDelegationGrant(tx, task, active);
+        },
+        getDatabase(),
+      );
+    }
+
     async function readCheckpoint(
       binding: DEntryEmployeeSessionBinding,
       requestId: string,
@@ -445,8 +531,63 @@ export function createAccountHostTaskRuntime(
     async function observeNativeTask(
       task: DEntryTaskClaim,
       signal: AbortSignal,
+      joinedOffer?: true,
     ) {
       const attempt = task.attempt;
+      if (
+        joinedOffer &&
+        attempt &&
+        (task.source === 'prompt' || task.source === 'delegation')
+      ) {
+        const result = z
+          .discriminatedUnion('kind', [
+            z.object({ kind: z.literal('accepted'), receipt: inboxFacts }),
+            z.object({ kind: z.literal('not-accepted') }),
+            z.object({ kind: z.literal('unknown') }),
+          ])
+          .parse(
+            await call(
+              entry,
+              'read-dispatch-inbox',
+              {
+                id: task.nativeSessionId,
+                source: task.source,
+                requestId: task.requestId,
+                scopeId: attempt.attemptId,
+              },
+              signal,
+              owner,
+            ),
+          );
+        if (result.kind === 'unknown') return result;
+        const witness = {
+          executionId: task.id,
+          attemptId: attempt.attemptId,
+        };
+        if (result.kind === 'not-accepted')
+          return {
+            kind: 'not-accepted' as const,
+            ...witness,
+            receiptId: attempt.attemptId,
+            retryable:
+              !task.input.brandMediaAi &&
+              (task.source === 'prompt' ||
+                Boolean(task.input.teamReturnAuthorization)),
+          };
+        const receipt = {
+          ...witness,
+          messageId: result.receipt.messageId,
+          cursor: result.receipt.cursor,
+          receiptId: result.receipt.messageId,
+        };
+        return task.source === 'delegation'
+          ? {
+              kind: 'delegation-receipt' as const,
+              ...receipt,
+              terminal: result.receipt.terminal !== null,
+            }
+          : { kind: 'accepted' as const, ...receipt };
+      }
       if (accountSkipRequested(task)) {
         if (task.state === 'recovering') return { kind: 'unknown' } as const;
         if (
@@ -669,12 +810,32 @@ export function createAccountHostTaskRuntime(
       }
       return observeCurrentTask(task, signal);
     }
-    const observeTask = (task: DEntryTaskClaim, signal: AbortSignal) =>
-      task.state === 'recovering'
-        ? PostgresPersonVmStore.withDedicatedReads(() =>
-            observeNativeTask(task, signal),
-          )
-        : observeNativeTask(task, signal);
+    const observeTask: DEntryTaskNativeInbox['observe'] = async (
+      task,
+      signal,
+      joinedOffer,
+    ) => {
+      if (task.state === 'recovering')
+        return PostgresPersonVmStore.withDedicatedReads(() =>
+          observeNativeTask(task, signal),
+        );
+      if (!isUnconfirmedAccountDispatch(entry.host, task))
+        return observeNativeTask(task, signal);
+      try {
+        await assertObservationCurrent(task, signal);
+        const observed = await observeNativeTask(task, signal, joinedOffer);
+        if (observed.kind !== 'unknown')
+          await assertObservationCurrent(task, signal);
+        return observed;
+      } catch (error) {
+        if (
+          error instanceof DataAccessError &&
+          error.code === 'authorization_denied'
+        )
+          return { kind: 'revoked' };
+        throw error;
+      }
+    };
     const nativeInbox: DEntryTaskNativeInbox = {
       prepareOutsideDispatchFence: true,
       async send(task, signal, authority) {
@@ -821,6 +982,37 @@ export function createAccountHostTaskRuntime(
             if (!staged) return noAcceptance(retryable);
           }
           const readTeamPreference = readStoredTeamPreference(entry, owner);
+          const replay =
+            source === 'delegation' && task.input[dispatchReplayedKey] === true
+              ? await withDatabaseShortRead(
+                  preparing,
+                  (tx, active) => currentDelegationGrant(tx, task, active),
+                  getDatabase(),
+                )
+              : undefined;
+          const replayPreferenceVersion =
+            replay && readTeamTaskEmployeeVersion(replay.binding);
+          if (replay) {
+            if (!replay.authorization || replayPreferenceVersion! % 2 !== 0)
+              throw denied();
+            const preference = z
+              .strictObject({
+                enabled: z.boolean(),
+                revision: z.int().nonnegative(),
+              })
+              .parse(
+                await readTeamPreference(
+                  replay.binding.nativeSessionId,
+                  replay.authorization.grantEpoch,
+                  preparing,
+                ),
+              );
+            if (
+              !preference.enabled ||
+              preference.revision !== replay.authorization.preferenceRevision
+            )
+              throw denied();
+          }
           stage = 'team-return-preparation';
           const report =
             task.input.teamReturnToLead === true
@@ -963,6 +1155,14 @@ export function createAccountHostTaskRuntime(
                 tx: EmployeeInboxTransaction,
               ) => {
                 await assertEmployeeInboxClaim(tx, entry.host, task, active);
+                if (replay) {
+                  await currentDelegationGrant(tx, task, active, true);
+                  if (
+                    readTeamTaskEmployeeVersion(replay.binding) !==
+                    replayPreferenceVersion
+                  )
+                    throw denied();
+                }
                 if (task.input.brandMediaAi)
                   await assertBrandMediaAiTicket(
                     tx,
@@ -1279,7 +1479,7 @@ export function createAccountHostTaskRuntime(
                   signal,
                   owner.revoked,
                   owner.jobExited,
-                  AbortSignal.timeout(nativePromptPreparationMs),
+                  AbortSignal.timeout(nativeInboxOfferMs),
                 ]);
                 await assertAttached(active);
                 const offering = beginInboxOffer(active);
@@ -1329,7 +1529,7 @@ export function createAccountHostTaskRuntime(
                     offering,
                     wire.error,
                   );
-                  if (source === 'prompt' && !signal.aborted) {
+                  if (!signal.aborted) {
                     // An exact durable splice can keep the original scope
                     // serving tools while the acknowledged input runs.
                     const receipt = await reconcileReceipt(
@@ -1367,8 +1567,7 @@ export function createAccountHostTaskRuntime(
                 markInboxAccepted();
               })();
               const reconciled = await offer.catch(async (error: unknown) => {
-                if (!joinedScope || source !== 'prompt' || signal.aborted)
-                  throw error;
+                if (!joinedScope || signal.aborted) throw error;
                 const checking = recoverySignal();
                 const receipt = await reconcileReceipt(
                   readCurrentInbox,
@@ -1378,21 +1577,28 @@ export function createAccountHostTaskRuntime(
                   markInboxAccepted();
                   return receipt;
                 }
-                // An empty journal lookup can also mean unavailable or
-                // incomplete evidence. Only the live exact occurrence can
-                // attest a negative after the write's scope has joined.
-                if (joinedScope && receipt === null) {
-                  try {
-                    const inserted =
-                      await observer.readInsertedMessageId(checking);
-                    await assertAttached(checking);
-                    if (inserted === undefined)
-                      return noAcceptance(
-                        !modelSyncSent && (await settleModelSync()),
-                      );
-                  } catch (cause) {
-                    reportInboxFailure('inbox-occurrence', cause, checking);
+                // The supervisor can retry the journal check after this
+                // scope joins. Model sync must also be reconciled before replay.
+                if (await settleModelSync()) {
+                  if (
+                    !modelSyncSent &&
+                    source === 'prompt' &&
+                    receipt === null
+                  ) {
+                    try {
+                      const inserted =
+                        await observer.readInsertedMessageId(checking);
+                      await assertAttached(checking);
+                      if (inserted === undefined)
+                        return {
+                          ...noAcceptance(!task.input.brandMediaAi),
+                          verifiedDispatch: true as const,
+                        };
+                    } catch (cause) {
+                      reportInboxFailure('inbox-reconcile', cause, checking);
+                    }
                   }
+                  throw new JoinedAccountInboxOffer(error);
                 }
                 throw error;
               });

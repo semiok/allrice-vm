@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  dEntryNewSessionTitle,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionTarget,
   type DEntryIdentity,
@@ -186,7 +187,7 @@ export async function createDEntryFirstEmployee(
         workspaceId,
         employeeInstanceId: employee.id,
         employeeAssignmentId: employee.assignmentId,
-        title: '新建对话',
+        title: dEntryNewSessionTitle,
       },
       { executionGeneration: '4.0' },
       tx,
@@ -326,7 +327,8 @@ export async function prepareDEntryAccountThread(
           workspaceId: target.workspaceId,
           employeeInstanceId: employee.id,
           employeeAssignmentId: employee.assignmentId,
-          title: purpose === 'brand-media' ? '品牌自媒体' : '新建对话',
+          title:
+            purpose === 'brand-media' ? '品牌自媒体' : dEntryNewSessionTitle,
         },
         {
           executionGeneration: '4.0',

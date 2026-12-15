@@ -32,6 +32,9 @@ declare global {
       setCapacity(value: number): number[];
       measureNextClick(text: string): void;
       paint(): Promise<number>;
+      holdOpen(id: string): Promise<void>;
+      watchHotSelection(): void;
+      releaseHotSelection(): number;
     };
   }
 }
@@ -89,6 +92,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         });
         const page = await context.newPage();
         page.setDefaultTimeout(8000);
+        await page.route('https://example.invalid/**', (route) =>
+          route.abort(),
+        );
         await page.goto(host.authUrl);
         const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
         if (await proceed.isVisible()) await proceed.click();
@@ -253,6 +259,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const referenceErrors: string[] = [];
         const browserErrors: string[] = [];
         let delaySession: string | undefined;
+        const cold = Promise.withResolvers<void>();
         const childId = 'session-00000000-0000-4000-8000-000000000037';
         let childTimeouts = 0;
         let failChildOnce = true;
@@ -316,7 +323,12 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               typeof data === 'string' && data.startsWith('{')
                 ? JSON.parse(data)
                 : {};
-            if (!delayed.has(streamId)) socket.send(data);
+            if (delayed.has(streamId)) return;
+            if (streams.get(streamId) === seeds[1]!.sessionId)
+              void cold.promise.then(() => {
+                if (streams.has(streamId)) socket.send(data);
+              });
+            else socket.send(data);
           });
         });
         page.on('console', (message) => {
@@ -366,7 +378,31 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           page.evaluate(() => window.__sessionKeepalive.snapshots());
         await history(0);
         await page.getByRole('button', { name: '展开其余 11 个会话' }).click();
-        for (let i = 1; i < 14; i++) {
+        await show(1);
+        await page
+          .getByRole('heading', { name: seeds[1]!.title, exact: true })
+          .waitFor();
+        await page
+          .getByRole('status')
+          .filter({ hasText: '载入历史...' })
+          .waitFor();
+        await page
+          .getByRole('treeitem', {
+            name: new RegExp(seeds[1]!.title),
+            selected: true,
+          })
+          .waitFor();
+        expect(await page.locator('[data-session-opening]').count()).toBe(0);
+        expect(
+          await page
+            .locator('[data-chat-flow]')
+            .getByText(seeds[0]!.text, { exact: true })
+            .filter({ visible: true })
+            .count(),
+        ).toBe(0);
+        cold.resolve();
+        await history(1);
+        for (let i = 2; i < 14; i++) {
           await show(i);
           await history(i);
         }
@@ -375,6 +411,23 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await page.evaluate(() => window.__sessionKeepalive.live()),
         ).toEqual([13]);
         await expect.poll(() => followCancels).toContain(seeds[0]!.sessionId);
+
+        await page.evaluate(
+          (id) => window.__sessionKeepalive.holdOpen(id),
+          seeds[13]!.sessionId,
+        );
+        await show(12);
+        await history(12);
+        await page.evaluate(() =>
+          window.__sessionKeepalive.watchHotSelection(),
+        );
+        await show(13);
+        await history(13);
+        expect(
+          await page.evaluate(() =>
+            window.__sessionKeepalive.releaseHotSelection(),
+          ),
+        ).toBe(0);
 
         const samples: number[] = [];
         for (const i of [...Array(13).keys(), ...Array(13).keys()]) {
@@ -405,6 +458,23 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .locator('[data-allrice-session-snapshot]')
           .getByText(seeds[3]!.text, { exact: true })
           .waitFor();
+        const snapshot = page.locator('[data-allrice-session-snapshot]');
+        await snapshot.getByRole('heading', { name: '快照示例' }).waitFor();
+        await snapshot.getByRole('cell', { name: '42' }).waitFor();
+        await snapshot.getByRole('link', { name: '来源' }).waitFor();
+        expect(
+          await snapshot.locator('strong').filter({ hasText: '重点' }).count(),
+        ).toBe(1);
+        expect(await snapshot.locator('img').count()).toBe(0);
+        expect(
+          await snapshot.locator('[data-role="user"]').evaluate((element) => {
+            const style = getComputedStyle(element);
+            return [style.backgroundColor, style.padding];
+          }),
+        ).toEqual([
+          expect.not.stringMatching(/^(transparent|rgba\(0, 0, 0, 0\))$/),
+          '10px 16px',
+        ]);
         const loadingCount = followOpens.filter(
           (id) => id === delaySession,
         ).length;
@@ -456,6 +526,27 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .getByRole('button', { name: '重试', exact: true })
           .filter({ visible: true });
         await retryOpen.waitFor({ timeout: 9000 });
+        const notice = page.getByRole('status').filter({
+          hasText: '暂时无法打开会话。',
+        });
+        const noticeStyle = await notice.evaluate((element) => {
+          const style = getComputedStyle(element);
+          const bounds = element.getBoundingClientRect();
+          const column = element.parentElement!.getBoundingClientRect();
+          return {
+            font: style.fontSize,
+            inFlow: !['absolute', 'fixed'].includes(style.position),
+            centered:
+              Math.abs(
+                bounds.left + bounds.right - column.left - column.right,
+              ) < 1,
+          };
+        });
+        expect(noticeStyle).toEqual({
+          font: '13px',
+          inFlow: true,
+          centered: true,
+        });
         hiddenFromCatalog = undefined;
         await retryOpen.click();
         await history(10);

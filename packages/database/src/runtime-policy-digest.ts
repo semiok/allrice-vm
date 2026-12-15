@@ -1,8 +1,11 @@
 import { createHash } from 'node:crypto';
 
 export class RuntimePolicyError extends Error {
-  constructor(public readonly code: string) {
-    super(code);
+  constructor(
+    public readonly code: string,
+    options?: ErrorOptions,
+  ) {
+    super(code, options);
   }
 }
 

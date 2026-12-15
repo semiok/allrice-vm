@@ -14,6 +14,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  accountPublicationClaimMaxMs,
   authenticateSession,
   claimDEntryEmployeeSessionRoot,
   createChatSession,
@@ -1927,7 +1928,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         });
       await expect
-        .poll(() => frames, { timeout: 4000 })
+        .poll(() => frames, { timeout: accountPublicationClaimMaxMs + 2_000 })
         .toContainEqual({
           type: 'error',
           streamId: 'history',

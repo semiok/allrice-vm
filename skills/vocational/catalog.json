@@ -106,8 +106,8 @@
       "tier": "builtin",
       "version": "1.1.0",
       "requiredToolRefs": [],
-      "sourceChecksum": "sha256:2e0a7e82bb96655de51196f7f26c1f84806eec486a77b96534ebd4c38bc3a3ea",
-      "contentChecksum": "sha256:233515b34c269e844493b40c0989515b3c5fc746f2aa64cd399f7374f46f636e",
+      "sourceChecksum": "sha256:b62f8aeb6f337678bdffa4da50d6ad2334ec5ad23d2fabb8df11dc8c225486b9",
+      "contentChecksum": "sha256:658e4bb016e0ad523a359821bece239db92b54815d1d8e415eaddd0c376797d0",
       "resources": [
         {
           "path": "references/LICENSE.upstream.txt",

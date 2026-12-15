@@ -47,6 +47,7 @@ import {
 } from '../../../apps/web/lib/d-entry/account-workbench';
 import {
   bindEmployeeSidebar,
+  employeeHistoryLoadingPanel,
   type EmployeeSidebarPort,
   type EmployeeSidebarSnapshot,
 } from './employee-sidebar';
@@ -58,7 +59,7 @@ import type {
 import { bindEmployeeSessionKeepalive } from './employee-session-keepalive';
 import {
   bindEmployeeSessionDisplay,
-  SessionDisplayTail,
+  PendingSessionHistory,
 } from './employee-session-display';
 import { sessionHistoryDenied } from './employee-sidebar-history';
 import { beginAccountViewTiming } from '../../../apps/web/lib/d-entry/account-workbench-timing';
@@ -73,7 +74,10 @@ import {
   UnavailableSavedSession,
 } from './employee-account-navigation-panels';
 import { bindEmployeeAutomations } from './employee-automations';
-import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
+import {
+  bindEmployeeNewSessionGuide,
+  CachedNewSessionGuide,
+} from './employee-new-session-guide';
 import { watchGuideIndustry } from './employee-new-session-guide-catalog';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
@@ -342,6 +346,8 @@ export function bindEmployeeAccountWorkbench(
       let withdrawn = false;
       let expired: (DEntrySelectionInput & { threadId: string }) | null = null;
       let pendingFallbackPanel: MainPanelId | null = null;
+      let guideCatalog:
+        ReturnType<typeof bindEmployeeNewSessionGuide> | undefined;
       let clearSelected: (() => void) | undefined;
       let committingSelection = false;
       let selectionOrder = 0;
@@ -714,18 +720,22 @@ export function bindEmployeeAccountWorkbench(
         const creating = request?.signal.aborted
           ? undefined
           : request?.creating;
-        const activeId = creating
-          ? ''
-          : (expired?.threadId ?? getSelected()?.root.target.threadId ?? '');
         const preview = request?.signal.aborted ? undefined : request?.preview;
         const previewId =
           preview &&
+          preview.workspaceId === workspace?.workspaceId &&
           sessions.find(
             (thread) =>
               thread.id === preview.threadId &&
               !thread.archivedAt &&
               sessionEmployeeKey(thread) === preview.employeeInstanceId,
           )?.id;
+        const activeId = creating
+          ? ''
+          : previewId ||
+            expired?.threadId ||
+            getSelected()?.root.target.threadId ||
+            '';
         sidebarSnapshot =
           active.aborted ||
           !workspace ||
@@ -740,8 +750,6 @@ export function bindEmployeeAccountWorkbench(
                   workspace,
                   sessions,
                   activeId,
-                  pendingSessionId:
-                    previewId !== activeId ? previewId : undefined,
                   pendingEmployeeAssignmentId: creating?.employeeInstanceId,
                   onSelectSession(threadId) {
                     const thread = sessions.find(
@@ -793,7 +801,6 @@ export function bindEmployeeAccountWorkbench(
 
       const unavailable = 'allrice-account-thread-unavailable' as MainPanelId;
       const pendingWelcome = 'allrice-new-session-pending' as MainPanelId;
-      const pendingHistory = 'allrice-session-history-pending' as MainPanelId;
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
       function RetrySessionPanel() {
         const retry = useSyncExternalStore(subscribe, () => retryView);
@@ -802,14 +809,6 @@ export function bindEmployeeAccountWorkbench(
         return createElement(
           'div',
           null,
-          retry.draft !== undefined &&
-            createElement(PendingNewSession, {
-              name: employeeName(retry.root.target.employeeInstanceId),
-              draft: retry.draft,
-              onDraft: (value) => {
-                if (retryView === retry) retry.draft = value;
-              },
-            }),
           createElement(
             StatusNotice,
             null,
@@ -836,27 +835,37 @@ export function bindEmployeeAccountWorkbench(
         ),
       );
       const isPendingPanel = (panel: MainPanelId | null) =>
-        panel === pendingWelcome || panel === pendingHistory;
+        panel === pendingWelcome || panel === employeeHistoryLoadingPanel;
       function PendingHistoryPanel() {
         const pending = useSyncExternalStore(subscribe, () => request);
         const root = pending?.preview && rootFor(pending.preview);
+        const title = useSyncExternalStore(subscribe, () => {
+          const target = pending?.preview;
+          const workspace = port.getDirectory()?.workspace;
+          if (
+            !target ||
+            pending.signal.aborted ||
+            workspace?.workspaceId !== target.workspaceId
+          )
+            return;
+          return workspace.sessions.find(
+            (session) =>
+              session.id === target.threadId &&
+              !session.archivedAt &&
+              sessionEmployeeKey(session) === target.employeeInstanceId,
+          )?.title;
+        });
         const snapshot = useSyncExternalStore(keepalive.subscribe, () =>
           root && !pending?.signal.aborted ? keepalive.get(root) : undefined,
         );
         useLayoutEffect(() => {
           if (snapshot) pending?.measure('preview');
         }, [pending, snapshot]);
-        return snapshot
-          ? createElement(SessionDisplayTail, { snapshot })
-          : createElement(
-              StatusNotice,
-              null,
-              pending?.preview && !root ? '当前会话不可用。' : '正在打开会话…',
-            );
+        return createElement(PendingSessionHistory, { title, snapshot });
       }
       native.slots.inject('main', () =>
         native.slots.register(
-          { name: 'main', key: pendingHistory },
+          { name: 'main', key: employeeHistoryLoadingPanel },
           PendingHistoryPanel,
         ),
       );
@@ -874,17 +883,31 @@ export function bindEmployeeAccountWorkbench(
       function PendingWelcomePanel() {
         const name = useSyncExternalStore(subscribe, pendingName);
         const pending = useSyncExternalStore(subscribe, () => request);
+        const catalog = useSyncExternalStore(
+          guideCatalog?.subscribe ?? subscribe,
+          () =>
+            pending?.creating
+              ? guideCatalog?.cached(pending.creating, pending.signal)
+              : undefined,
+        );
+        const team = teamDock?.getSnapshot();
+        const teamTarget = team?.root?.root.target;
         return (
           pending?.creating &&
           createElement(PendingNewSession, {
             key: selectionOrder,
-            name,
-            onEditable: () => pending.measure('editable'),
-            onDraft: (draft) => {
-              if (request === pending && !pending.signal.aborted)
-                pending.draft = draft;
-            },
-            draft: pending.draft,
+            guide:
+              catalog &&
+              createElement(CachedNewSessionGuide, {
+                name,
+                catalog,
+                teamInstalled:
+                  teamTarget?.workspaceId === pending.creating.workspaceId &&
+                  teamTarget?.employeeInstanceId ===
+                    pending.creating.employeeInstanceId
+                    ? team?.installed
+                    : undefined,
+              }),
           })
         );
       }
@@ -1279,11 +1302,18 @@ export function bindEmployeeAccountWorkbench(
             ? selection
             : undefined;
         const incoming = preview && rootFor(preview);
+        const incomingId = incoming && catalogTarget(incoming, false);
+        const alreadyOpen =
+          incomingId &&
+          incomingId !== 'pending' &&
+          incomingId !== 'unavailable' &&
+          native.sessions.binding(incomingId)?.session.getSnapshot()
+            .openState === 'open';
         const panel =
           create && source === 'user'
             ? pendingWelcome
-            : incoming && keepalive.get(incoming)
-              ? pendingHistory
+            : preview && !alreadyOpen
+              ? employeeHistoryLoadingPanel
               : null;
         const shown = native.layout.panelInfo.getSnapshot().activePanelId;
         if (panel) {
@@ -1878,6 +1908,10 @@ export function bindEmployeeAccountWorkbench(
             ? location.href
             : undefined;
         const retainedBeforePreflight = brandMedia ? getSelected() : null;
+        // Retire the pending view before the plugin owns a navigation. The
+        // abandoned history's panel cleanup would otherwise cancel preflight.
+        if (isPendingPanel(native.layout.panelInfo.getSnapshot().activePanelId))
+          native.layout.selectPanel(pendingFallbackPanel);
         const panelBeforePreflight =
           native.layout.panelInfo.getSnapshot().activePanelId;
         const orderBeforePreflight = selectionOrder;
@@ -2330,67 +2364,77 @@ export function bindEmployeeAccountWorkbench(
           ),
         );
         native.inject(['conversation', 'allriceEmployeePluginCarrier'], (ctx) =>
-          ctx.effect(() =>
-            bindEmployeeNewSessionGuide(ctx, selection, employeeName, {
-              teamTasks: teamDock,
-              loginSessionId,
-              catalogScope(view) {
-                const {
-                  workspaceId,
-                  employeeInstanceId,
-                  organizationId,
-                  personId,
-                } = view.root.target;
-                const version =
-                  employeeFor(employeeInstanceId)?.currentVersion.id;
-                const authority = effectiveReadAuthority();
-                if (!version || view.signal.aborted || authority.aborted)
-                  return;
-                return {
-                  key: JSON.stringify([
-                    loginSessionId,
-                    organizationId,
-                    personId,
-                    workspaceId,
-                    employeeInstanceId,
-                    version,
-                  ]),
-                  signal: combinedLifetimeAuthority(
-                    employeeLifetimeSignal(workspaceId, employeeInstanceId),
-                    authority,
-                  ),
-                };
-              },
-              brandEmployees: {
-                getIds(scope) {
+          ctx.effect(() => {
+            const binding = bindEmployeeNewSessionGuide(
+              ctx,
+              selection,
+              employeeName,
+              {
+                teamTasks: teamDock,
+                loginSessionId,
+                catalogScope({ workspaceId, employeeInstanceId }, signal) {
+                  const { organizationId, personId } = port.principal;
                   const workspace = port.getDirectory()?.workspace;
-                  if (
-                    workspace?.workspaceId !== scope.workspaceId ||
-                    workspace.organizationId !== scope.organizationId ||
-                    workspace.viewerId !== scope.personId
-                  )
-                    return [];
-                  return employeeChoices(workspace).flatMap(({ instanceId }) =>
-                    instanceId ? [instanceId] : [],
+                  const version =
+                    workspace?.workspaceId === workspaceId &&
+                    workspace.organizationId === organizationId &&
+                    workspace.viewerId === personId
+                      ? employeeChoice(workspace, employeeInstanceId)
+                          ?.currentVersion.id
+                      : undefined;
+                  const authority = effectiveReadAuthority();
+                  if (!version || signal.aborted || authority.aborted) return;
+                  return {
+                    key: JSON.stringify([
+                      loginSessionId,
+                      organizationId,
+                      personId,
+                      workspaceId,
+                      employeeInstanceId,
+                      version,
+                    ]),
+                    signal: combinedLifetimeAuthority(
+                      employeeLifetimeSignal(workspaceId, employeeInstanceId),
+                      authority,
+                    ),
+                  };
+                },
+                brandEmployees: {
+                  getIds(scope) {
+                    const workspace = port.getDirectory()?.workspace;
+                    if (
+                      workspace?.workspaceId !== scope.workspaceId ||
+                      workspace.organizationId !== scope.organizationId ||
+                      workspace.viewerId !== scope.personId
+                    )
+                      return [];
+                    return employeeChoices(workspace).flatMap(
+                      ({ instanceId }) => (instanceId ? [instanceId] : []),
+                    );
+                  },
+                  subscribe: (listener) => port.subscribeDirectory(listener),
+                },
+                watchIndustry(scope, signal, publish) {
+                  watchGuideIndustry(
+                    { ...scope, loginSessionId },
+                    signal,
+                    publish,
+                    {
+                      current: () =>
+                        selection.getSnapshot()?.root.target
+                          .employeeInstanceId === scope.employeeInstanceId,
+                      subscribe: selection.subscribe,
+                    },
                   );
                 },
-                subscribe: (listener) => port.subscribeDirectory(listener),
               },
-              watchIndustry(scope, signal, publish) {
-                watchGuideIndustry(
-                  { ...scope, loginSessionId },
-                  signal,
-                  publish,
-                  {
-                    current: () =>
-                      selection.getSnapshot()?.root.target
-                        .employeeInstanceId === scope.employeeInstanceId,
-                    subscribe: selection.subscribe,
-                  },
-                );
-              },
-            }),
-          ),
+            );
+            guideCatalog = binding;
+            return () => {
+              if (guideCatalog === binding) guideCatalog = undefined;
+              binding.dispose();
+            };
+          }),
         );
         bindEmployeeAccountPanels(native, port, selection);
         bindEmployeeMemoryToolViews(

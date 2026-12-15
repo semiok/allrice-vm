@@ -1,4 +1,5 @@
 .shell {
+  --guide-detail-inset: 2px;
   display: flex;
   flex: 1;
   min-block-size: 0;
@@ -22,6 +23,11 @@
 
 .header .column {
   padding-block-end: var(--ar-space-1);
+}
+
+.header .guideBack[data-slot='workbench-button'] {
+  margin-inline-start: var(--guide-detail-inset);
+  padding-inline-start: var(--ar-space-1);
 }
 
 .scroll {
@@ -312,7 +318,7 @@
   display: grid;
   justify-items: start;
   gap: 11px;
-  padding: 2px;
+  padding: var(--guide-detail-inset);
 }
 
 .details h2 {
@@ -1077,9 +1083,68 @@
   }
 }
 
+.pendingCard {
+  border: 1px solid var(--ar-border-subtle);
+}
+
+.skeletonGreeting > span,
+.skeletonCardText > span {
+  display: block;
+  border-radius: 4px;
+  background: var(--ar-surface-hover);
+}
+
+.skeletonGreeting > span:first-child {
+  inline-size: min(55%, 210px);
+  block-size: 30px;
+}
+
+.skeletonGreeting > span:last-child {
+  inline-size: min(82%, 300px);
+  block-size: 22px;
+}
+
+.pendingCard .visualField.skeletonPulse {
+  background: var(--ar-surface-hover);
+}
+
+.skeletonCardText > span:first-child {
+  inline-size: 40%;
+  block-size: 20px;
+}
+
+.skeletonCardText > span:last-child {
+  inline-size: 82%;
+  block-size: 20px;
+}
+
+.pendingDock {
+  flex: none;
+  padding-block-start: 0;
+}
+
 .preparingDraftFrame {
+  block-size: 104px;
+  border-radius: var(--dsw-radius-xl);
+  background: var(--ar-surface-hover);
+}
+
+.cachedDraftFrame {
   border: 1px solid var(--ar-border);
-  border-radius: var(--dsw-radius-lg);
-  padding: var(--ar-space-3, 12px);
   background: var(--ar-surface-raised);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeletonPulse {
+    animation: pendingGuidePulse 1.6s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes pendingGuidePulse {
+  from {
+    opacity: 0.55;
+  }
+  to {
+    opacity: 1;
+  }
 }

@@ -1858,7 +1858,43 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
     const frameId = (
       firstOffer.value as { value: { allriceFollowFrame: string } }
     ).value.allriceFollowFrame;
-    const claimed = await claim(directFollowId, frameId);
+    // The exact attached chain stays usable even while the account's full
+    // catalog is busy. Claiming must not wait for that unrelated disk read.
+    fixture.host.provide('sessions', {
+      get(id: SessionId) {
+        if (id === root) return { header: { id } };
+        if (id === child)
+          return { header: { id, origin: 'subagent', parentSession: root } };
+      },
+    } as never);
+    const readingCatalog = deferred();
+    const releaseCatalog = deferred();
+    fixture.catalog.beforeList = async () => {
+      readingCatalog.resolve();
+      await releaseCatalog.promise;
+    };
+    let claimed;
+    try {
+      await readingCatalog.promise;
+      const claimSignal = AbortSignal.timeout(500);
+      claimed = await TYPERT_REMOTE.methods[
+        'allricePrincipal/invokeScoped'
+      ].invoke(
+        fixture.node.remote,
+        {
+          call: {
+            kind: 'page',
+            scopeId,
+            endpoint: 'allrice/follow-publication',
+            args: { followId: directFollowId, frameId },
+          },
+        },
+        claimSignal,
+      );
+    } finally {
+      releaseCatalog.resolve();
+      fixture.catalog.beforeList = undefined;
+    }
     expect(claimed).toMatchObject({
       ok: true,
       value: {
@@ -1866,6 +1902,11 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
         value: { validForMs: expect.any(Number), value: { type: 'snapshot' } },
       },
     });
+    if (!claimed.ok || claimed.value.kind !== 'page')
+      throw Error('Missing follow pin');
+    expect(
+      Number((claimed.value.value as { validForMs: number }).validForMs),
+    ).toBeLessThanOrEqual(750);
     const revoked = new AbortController();
     const superseded = fixture.host.allricePrincipal.withArchiveAuthority(
       child,

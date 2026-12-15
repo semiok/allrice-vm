@@ -20,6 +20,7 @@ import {
   writeDEntryToolStorage,
 } from './d-entry-tool-storage.ts';
 import { getDatabase } from './core/client.ts';
+import { withRetryableTransaction } from './core/transaction-retries.ts';
 import { registerDEntryDataExport } from './execution/tool-broker.ts';
 import { assertExplicitOutputParent } from './project-output-parent.ts';
 import {
@@ -97,6 +98,74 @@ function dataObject(
   return object;
 }
 
+async function readPublishedData(
+  tx: TransactionSql,
+  authority: DEntryDataAction,
+  tool: DEntryDataTool,
+  publicationPart?: PublicationPart,
+) {
+  const { organizationId, workspaceId, threadId, personId } =
+    authority.claim.session;
+  const { requestId, requestDigest } = dataRequest(
+    authority,
+    tool,
+    publicationPart,
+  );
+  const [previous] = await tx<{ version_id: string; request_digest: string }[]>`
+    select a.version_id,a.request_digest from allrice_workbench_artifacts a
+    join allrice_deliverable_versions v on v.id=a.version_id
+      and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
+    where a.run_id=${authority.runId} and a.organization_id=${organizationId}
+      and a.workspace_id=${workspaceId} and a.owner_id=${personId}
+      and a.request_id=${requestId} and v.session_id=${threadId}
+    for share of a,v`;
+  if (!previous) return;
+  if (previous.request_digest !== requestDigest)
+    throw new RuntimePolicyError('d_entry_export_replay_conflict');
+  return readArtifact(
+    tx,
+    {
+      actor: { type: 'user', id: personId },
+      organizationId,
+      workspaceId,
+    },
+    threadId,
+    previous.version_id,
+  );
+}
+
+async function exportParent(
+  tx: TransactionSql,
+  { claim: { session } }: DEntryDataAction,
+  content: Pick<RenderedDEntryData, 'parentObjectId' | 'format'>,
+  projectSnapshot: boolean,
+) {
+  if (!content.parentObjectId) return 'document';
+  const { organizationId, workspaceId, threadId, personId } = session;
+  const parent = await assertExplicitOutputParent(
+    {
+      sessionId: threadId,
+      context: {
+        organizationId,
+        workspaceId,
+        policySnapshot: { subjectId: personId },
+      },
+      parentObjectId: content.parentObjectId,
+      format: content.format,
+    },
+    tx,
+    true,
+    true,
+  );
+  if (
+    !parent.immutable ||
+    (parent.provenance_kind === 'project_snapshot') !== projectSnapshot ||
+    (parent.kind !== 'document' && parent.kind !== 'file')
+  )
+    throw new RuntimePolicyError('d_entry_export_parent_invalid');
+  return parent.kind;
+}
+
 /** Reserve the complete set before writing any object, then write outside a
  * transaction so admission and lease renewal do not share storage I/O. */
 export async function stageDEntryNativeData(
@@ -115,24 +184,46 @@ export async function stageDEntryNativeData(
     ),
     bytes: content.bytes,
   }));
-  await db.begin(async (tx) => {
-    await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
-    // The finite browser renews its lease as files are staged. Its heartbeat
-    // can briefly own this same Run row. Wait before any storage I/O starts.
+  const isExport = tool === 'workspace.export.create';
+  const reserve = async (tx: TransactionSql) => {
     await tx`set local lock_timeout = '2000ms'`;
-    await withDEntryDataAction(
+    await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
+    // A browser heartbeat or another release can temporarily own a Run.
+    // Only the SQL transaction is eligible to retry before any storage I/O.
+    return withDEntryDataAction(
       tx,
       authority,
       tool,
       async () => {
+        if (isExport) {
+          const previous = await readPublishedData(tx, authority, tool);
+          if (previous) return previous;
+          await exportParent(tx, authority, contents[0]!.content, false);
+        }
         for (const { object } of outputs)
           await reserveDEntryToolStorage(tx, object);
       },
       true,
     );
-  });
-  for (const { object, bytes } of outputs)
-    await writeDEntryToolStorage(storage, object, bytes, authority.signal);
+  };
+  const previous = isExport
+    ? await withRetryableTransaction(db, reserve, {
+        site: 'd_entry_export_reserve',
+        signal: authority.signal,
+      })
+    : await db.begin(reserve);
+  if (previous) return previous;
+  for (const { object, bytes } of outputs) {
+    try {
+      await writeDEntryToolStorage(storage, object, bytes, authority.signal);
+    } catch (cause) {
+      authority.signal.throwIfAborted();
+      if (!isExport) throw cause;
+      // No publication transaction has run. Partially staged bytes remain
+      // private and are already covered by the reservation sweeper.
+      throw new RuntimePolicyError('d_entry_export_stage_failed', { cause });
+    }
+  }
 }
 
 /** The same private version/CAS path applies with or without the Workbench
@@ -156,58 +247,32 @@ export async function publishDEntryNativeData(
     workspaceId,
   };
   await lockWorkspaceStorageQuota(tx, organizationId, workspaceId);
-  return withDEntryDataAction(tx, authority, tool, async () => {
-    const { requestId, requestDigest } = dataRequest(
-      authority,
-      tool,
-      publicationPart,
-    );
-    const [previous] = await tx<
-      { version_id: string; request_digest: string }[]
-    >`
-      select a.version_id,a.request_digest from allrice_workbench_artifacts a
-      join allrice_deliverable_versions v on v.id=a.version_id
-        and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
-      where a.run_id=${runId} and a.organization_id=${organizationId} and a.workspace_id=${workspaceId}
-        and a.owner_id=${personId} and a.request_id=${requestId} and v.session_id=${threadId}
-      for share of a,v`;
-    if (previous) {
-      if (previous.request_digest !== requestDigest)
-        throw new RuntimePolicyError('d_entry_export_replay_conflict');
-      return readArtifact(tx, principal, threadId, previous.version_id);
-    }
-    const content = await render();
-    if (!content.bytes.byteLength || content.bytes.byteLength > 8_000_000)
-      throw new RuntimePolicyError('d_entry_export_size_invalid');
-    let kind: 'document' | 'file' = 'document';
-    if (content.parentObjectId) {
-      const parent = await assertExplicitOutputParent(
-        {
-          sessionId: threadId,
-          context: {
-            organizationId,
-            workspaceId,
-            policySnapshot: { subjectId: personId },
-          },
-          parentObjectId: content.parentObjectId,
-          format: content.format,
-        },
-        tx,
-        true,
-        true,
+  return withDEntryDataAction(
+    tx,
+    authority,
+    tool,
+    async () => {
+      const { requestId, requestDigest } = dataRequest(
+        authority,
+        tool,
+        publicationPart,
       );
-      if (
-        !parent.immutable ||
-        (parent.provenance_kind === 'project_snapshot') !==
-          (tool === 'workspace.project' && !publicationPart) ||
-        (parent.kind !== 'document' && parent.kind !== 'file')
-      )
-        throw new RuntimePolicyError('d_entry_export_parent_invalid');
-      kind = parent.kind;
-    }
-    const object = dataObject(authority, requestDigest, content);
-    const checksum = object.checksum!;
-    return withDEntryDataAction(tx, authority, tool, async () => {
+      const previous = await readPublishedData(
+        tx,
+        authority,
+        tool,
+        publicationPart,
+      );
+      if (previous) return previous;
+      const content = await render();
+      const kind = await exportParent(
+        tx,
+        authority,
+        content,
+        tool === 'workspace.project' && !publicationPart,
+      );
+      const object = dataObject(authority, requestDigest, content);
+      const checksum = object.checksum!;
       if (staged) await promoteDEntryToolStorage(tx, object);
       const version = await registerDEntryDataExport(
         {
@@ -224,7 +289,6 @@ export async function publishDEntryNativeData(
             : {}),
         },
         authority,
-        tool,
         tx,
       );
       if (!staged)
@@ -251,6 +315,7 @@ export async function publishDEntryNativeData(
           })},${requestId},${requestDigest})`;
       await registered?.({ id: version.id, checksum });
       return readArtifact(tx, principal, threadId, version.id);
-    });
-  });
+    },
+    tool === 'workspace.export.create',
+  );
 }

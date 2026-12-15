@@ -42,6 +42,7 @@ import type {
   Row,
 } from './types.ts';
 
+import { dispatchReplayedKey } from './types.ts';
 import { steerAttemptKey } from './steer.ts';
 import { stageDEntryTaskWake } from './wakeups.ts';
 
@@ -124,6 +125,17 @@ export function createExecutionMethods(
         quotaLimit,
       );
       if (!previous) return null;
+      if (
+        options.unconfirmedDispatch &&
+        ((previous.source !== 'prompt' && previous.source !== 'delegation') ||
+          previous.native_operation !== 'dispatch' ||
+          previous.native_generation !== host.generation ||
+          previous.native_instance_id !== host.instanceId ||
+          Number(previous.native_epoch) !== host.leaseEpoch ||
+          previous.native_message_id !== null ||
+          previous.no_acceptance_retryable !== null)
+      )
+        return null;
       // Delegation recovers its original receipt under its own witness checks.
       // The ordinary prompt path still requires a current dispatch attempt.
       if (
@@ -171,7 +183,8 @@ export function createExecutionMethods(
               tx,
               host,
               current,
-              isCurrentDEntryInboxDispatch(host, current),
+              options.closeUnconfirmedDispatch === true ||
+                isCurrentDEntryInboxDispatch(host, current),
             )))
         )
           return null;
@@ -195,6 +208,7 @@ export function createExecutionMethods(
         row,
         options.notAcceptedReceiptId,
         options.acceptance,
+        options.closeUnconfirmedDispatch,
       );
       const acknowledged =
         options.acceptance && previous.native_message_id === null;
@@ -549,13 +563,66 @@ export function createExecutionMethods(
       );
     },
 
+    /** The original scope joined and the Guest proved no intake for this
+     * request. The retry budget is committed with the requeue and survives
+     * Host replacement. The new claim will reuse the original request ID. */
+    async requeueVerifiedDispatch(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      proof: { receiptId: string; retryable: boolean },
+    ) {
+      if (!proof.receiptId || proof.receiptId.length > 256)
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+      const retry =
+        proof.retryable && ticket.input[dispatchReplayedKey] !== true;
+      return Boolean(
+        await change(
+          host,
+          ticket,
+          retry ? queueTransitions.retryUnsent : queueTransitions.failUnsent,
+          {
+            unconfirmedDispatch: true,
+            notAcceptedReceiptId: proof.receiptId,
+            ...(retry
+              ? {
+                  input: { ...ticket.input, [dispatchReplayedKey]: true },
+                  resetAttempt: true,
+                  postpone: true,
+                }
+              : { promptNotAccepted: true }),
+          },
+        ),
+      );
+    },
+
+    /** Retire this delivery without fabricating a Guest rejection or receipt.
+     * A later offer with the same idempotency key still resolves this row. */
+    async closeUnconfirmedDispatch(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+    ) {
+      return Boolean(
+        await change(host, ticket, queueTransitions.failUnsent, {
+          unconfirmedDispatch: true,
+          closeUnconfirmedDispatch: true,
+          confirmExternalEffects: true,
+        }),
+      );
+    },
+
     async terminal(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
       outcome: 'succeeded' | 'failed',
       receiptId: string,
       acceptance?: DEntryTaskNativeAcceptance,
+      terminalTurn?: number,
     ) {
+      if (
+        terminalTurn !== undefined &&
+        (!acceptance || !Number.isSafeInteger(terminalTurn) || terminalTurn < 0)
+      )
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       if (!ticket.attempt || !receiptId || receiptId.length > 256)
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       if (acceptance) assertDEntryTaskNativeAcceptance(acceptance);
@@ -566,6 +633,9 @@ export function createExecutionMethods(
           matchAttemptOnly: true,
           confirmExternalEffects: true,
           clearCheckpoint: true,
+          ...(terminalTurn !== undefined && {
+            terminalTurn,
+          }),
         }),
       );
     },

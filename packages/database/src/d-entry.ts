@@ -1,3 +1,5 @@
+import { terminalTurnKey } from './d-entry-task-queue/types.ts';
+import type { DEntryTaskQueueState } from '@allrice/contracts';
 import { Buffer } from 'node:buffer';
 import {
   DEntryAccountWorkbenchRootSchema,
@@ -8,6 +10,7 @@ import {
   hasDEntryPersonRelease,
   sameDEntryIdentity,
   type DEntryIdentity,
+  type DEntryAccountDirectory,
   type RequestContext,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
@@ -639,6 +642,8 @@ async function readAccountDirectorySessions(
     active_run_ids: string[];
     pending_approval: boolean;
     pending_question: boolean;
+    native_task_state: DEntryTaskQueueState | null;
+    native_terminal_turn: unknown;
   };
   const queryRows = (
     filterThreadId: string | null,
@@ -650,6 +655,7 @@ async function readAccountDirectorySessions(
         s.title,s.created_at,s.updated_at,
         to_char(s.updated_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as cursor_updated_at,
         s.pinned_at,n.native_workspace_id,n.native_session_id,
+        task.state native_task_state,task.terminal_turn native_terminal_turn,
         coalesce(case when ${personalInstanceNameSql(sql)} then i.profile->>'name' end,v.name) employee_name,
         ${accountDelegationPrepared(sql)} team_session,
         array(select er.run_id from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
@@ -673,6 +679,18 @@ async function readAccountDirectorySessions(
         and n.organization_id=s.organization_id and n.workspace_id=s.workspace_id
         and n.person_id=s.owner_id and n.employee_instance_id=s.employee_instance_id
         and n.parent_native_session_id is null
+      left join lateral (
+        select q.state, case when q.native_message_id is not null and q.native_receipt_id is not null
+          then q.input->${terminalTurnKey}::text end as terminal_turn
+        from (
+          select * from allrice_d_entry_task_queue
+          where vm_id=n.vm_id and native_session_id=n.native_session_id
+          order by position desc limit 1
+        ) q
+        where q.person_id=s.owner_id and q.organization_id=s.organization_id
+          and q.workspace_id=s.workspace_id and q.thread_id=s.id
+          and q.employee_instance_id=s.employee_instance_id
+      ) task on true
       join allrice_employee_instances i on i.id=s.employee_instance_id
       join allrice_employee_versions v on v.id=s.employee_version_id
       where s.organization_id=${organizationId} and s.workspace_id=${workspaceId} and s.owner_id=${personId}
@@ -739,6 +757,16 @@ async function readAccountDirectorySessions(
       pinnedAt: row.pinned_at?.toISOString() ?? null,
       activeRunIds: row.active_run_ids,
       running: row.active_run_ids.length > 0,
+      ...(row.native_task_state && {
+        nativeTask: {
+          state: row.native_task_state,
+          ...(typeof row.native_terminal_turn === 'number' &&
+            Number.isSafeInteger(row.native_terminal_turn) &&
+            row.native_terminal_turn >= 0 && {
+              terminalTurn: row.native_terminal_turn,
+            }),
+        },
+      }),
       pendingInteraction: row.pending_approval
         ? ('approval' as const)
         : row.pending_question
@@ -898,7 +926,13 @@ export async function readDEntryEmployeeDirectoryProjection(
           },
         )
       : undefined;
-    const sessions =
+    const sessions: (Awaited<
+      ReturnType<typeof readLegacyDirectorySessions>
+    >[number] &
+      Pick<
+        DEntryAccountDirectory['workspace']['sessions'][number],
+        'nativeTask'
+      >)[] =
       account?.sessions ??
       (await readLegacyDirectorySessions(
         sql,
