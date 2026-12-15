@@ -1,6 +1,7 @@
 import { StatusNotice } from '@allrice/ui/workbench';
 import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useState, type ReactNode } from 'react';
+import { useState, type CSSProperties } from 'react';
+import { EmployeeProfileSkeletonBlock } from '../../../apps/web/app/chatflow/employee-profile-details';
 import css from './employee-new-session-guide.module.css';
 
 export function NewSessionGreeting({
@@ -18,50 +19,61 @@ export function NewSessionGreeting({
   );
 }
 
-export function PendingNewSession({ guide }: { guide?: ReactNode }) {
+export function readConversationColumn(): CSSProperties | undefined {
+  const content = document.querySelector(
+    '[data-conversation-content][data-conversation-session]',
+  );
+  if (!content) return;
+  const styles = getComputedStyle(content);
+  const maxWidth = styles.getPropertyValue('--dsh-chat-user-width').trim();
+  const clearance = styles
+    .getPropertyValue('--dsh-composer-side-clearance')
+    .trim();
+  return {
+    ...(maxWidth && { '--dsh-chat-user-width': maxWidth }),
+    ...(clearance && { '--dsh-composer-side-clearance': clearance }),
+  } as CSSProperties;
+}
+
+export function PendingNewSession({ column }: { column?: CSSProperties }) {
   return (
     <section
-      className={css.shell}
+      className={`${css.shell} ${css.pendingShell}`}
+      style={column}
       aria-label="新建对话"
       aria-busy="true"
-      data-allrice-new-session-pending={guide ? 'cached' : 'cold'}
+      data-allrice-new-session-pending=""
     >
       <div className={css.scroll}>
         <div className={`${css.column} ${css.home}`}>
-          {guide ?? (
-            <div role="status" aria-label="正在创建会话">
-              <div
-                className={`${css.welcome} ${css.skeletonGreeting}`}
-                aria-hidden="true"
-              >
-                <span className={css.skeletonPulse} />
-                <span className={css.skeletonPulse} />
-              </div>
-              <div className={css.grid} data-guide-pages="3" aria-hidden="true">
-                {(['industry', 'apps', 'guide'] as const).map((page) => (
-                  <div
-                    key={page}
-                    className={`${css.card} ${css.pendingCard}`}
-                    data-guide-page={page}
-                  >
-                    <span
-                      className={`${css.visualField} ${css.skeletonPulse}`}
-                    />
-                    <span className={`${css.copy} ${css.skeletonCardText}`}>
-                      <span className={css.skeletonPulse} />
-                      <span className={css.skeletonPulse} />
-                    </span>
-                  </div>
-                ))}
-              </div>
+          <div role="status" aria-label="正在创建会话">
+            <div
+              className={`${css.welcome} ${css.skeletonGreeting}`}
+              aria-hidden="true"
+            >
+              <EmployeeProfileSkeletonBlock />
+              <EmployeeProfileSkeletonBlock />
             </div>
-          )}
+            <div className={css.grid} data-guide-pages="3" aria-hidden="true">
+              {(['industry', 'apps', 'guide'] as const).map((page) => (
+                <div
+                  key={page}
+                  className={`${css.card} ${css.pendingCard}`}
+                  data-guide-page={page}
+                >
+                  <EmployeeProfileSkeletonBlock className={css.visualField} />
+                  <span className={`${css.copy} ${css.skeletonCardText}`}>
+                    <EmployeeProfileSkeletonBlock />
+                    <EmployeeProfileSkeletonBlock />
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       </div>
       <div className={`${css.column} ${css.pendingDock}`} aria-hidden="true">
-        <div
-          className={`${css.preparingDraftFrame} ${guide ? css.cachedDraftFrame : css.skeletonPulse}`}
-        />
+        <EmployeeProfileSkeletonBlock className={css.preparingDraftFrame} />
       </div>
     </section>
   );

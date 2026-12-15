@@ -10,8 +10,15 @@ import {
 } from '../../../../packages/dsh-web-composition/src/employee-brand-media-reads';
 import { createEmployeeBrandMediaClient } from '../../../../packages/dsh-web-composition/src/employee-brand-media-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
-import { createAccountWorkbenchBrowser } from './account-workbench-browser';
+import {
+  parseRemoteStreamClientMessage,
+  parseRemoteStreamServerMessage,
+} from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import {
+  createAccountBlankIntents,
+  createAccountMuxSeats,
+  createAccountWorkbenchBrowser,
+} from './account-workbench-browser';
 import { AccountThreadDataUnavailable } from './account-workbench';
 import {
   AUTH_AUTHORITY_CHANNEL,
@@ -4575,4 +4582,126 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
       expect(f.workbench.queryReadAuthority!().aborted).toBe(true);
     },
   );
+});
+
+it('reserves front interaction slots and holds closing streams until Worker reclaim', () => {
+  const sent: string[] = [];
+  const mux = createAccountMuxSeats((data) => sent.push(data), vi.fn());
+  mux.admit();
+  const background = new Set<string>();
+  for (let i = 0; i < 64; i++) {
+    const id = 'stream-' + i;
+    const session = i < 60 ? 'session-' + i : undefined;
+    if (session) background.add(session);
+    mux.open(id, session, id);
+    mux.observe(id, 'item');
+  }
+  expect(mux.seats(background)).toBe(59);
+  mux.open('foreground', 'next', 'open-foreground');
+  expect(sent).toHaveLength(64);
+  mux.forward('stream-0', 'cancel', 'cancel-background');
+  mux.observe('stream-1', 'end');
+  expect(sent.at(-1)).toBe('cancel-background');
+  expect(mux.seats(background)).toBe(56);
+  mux.release('stream-0');
+  expect(sent.at(-1)).toBe('open-foreground');
+  mux.open('terminal', undefined, 'open-terminal');
+  mux.forward('terminal', 'item', 'first-terminal-input');
+  expect(sent.at(-1)).toBe('open-foreground');
+  mux.release('stream-1');
+  expect(sent.slice(-2)).toEqual(['open-terminal', 'first-terminal-input']);
+});
+
+it('consumes reclaim notices on the reserved native-compatible mux stream', () => {
+  const account = fixture();
+  const socket = account.socket();
+  const downstream = vi.fn();
+  socket.addEventListener('message', downstream);
+  const budget = () => account.workbench.sessionMuxBudget!.seats(new Set());
+  const deliver = (frame: unknown) => {
+    const data = JSON.stringify(frame);
+    expect(parseRemoteStreamServerMessage(data)).toEqual(frame);
+    socket.dispatchEvent(new MessageEvent('message', { data }));
+  };
+  const control = (value: unknown) =>
+    deliver({ type: 'item', streamId: 'allrice-account-mux-seats-v1', value });
+  try {
+    expect(budget()).toBe(0);
+    control({ type: 'mux-seats', limit: 64 });
+    expect(budget()).toBe(63);
+    const streamId = crypto.randomUUID();
+    socket.send(
+      JSON.stringify({
+        type: 'open',
+        streamId,
+        endpoint: 'terminal/attach',
+        payload: {},
+      }),
+    );
+    deliver({ type: 'item', streamId, value: 'native output' });
+    socket.send(JSON.stringify({ type: 'cancel', streamId }));
+    expect(budget()).toBe(62);
+    control({ type: 'stream-released', streamId });
+    expect(budget()).toBe(63);
+    expect(downstream).toHaveBeenCalledTimes(1);
+    expect(account.workbench.signal.aborted).toBe(false);
+  } finally {
+    account.cancel();
+  }
+});
+
+it('uses one exact creation ID for the same blank intent across documents', async () => {
+  const shared = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => shared.get(key) ?? null,
+    setItem: (key: string, value: string) => shared.set(key, value),
+  });
+  const a = createAccountBlankIntents();
+  const b = createAccountBlankIntents();
+  const signal = new AbortController().signal;
+  const first = await Promise.all([
+    a.claim(
+      'same-login/workspace/employee/version',
+      'prior',
+      false,
+      signal,
+      () => true,
+    ),
+    b.claim(
+      'same-login/workspace/employee/version',
+      'prior',
+      false,
+      signal,
+      () => true,
+    ),
+  ]);
+  expect(first[0]).toBe(first[1]);
+  expect(
+    await b.claim(
+      'same-login/workspace/employee/version',
+      first[0],
+      false,
+      signal,
+      () => true,
+    ),
+  ).toBe(first[0]);
+  a.occupy('same-login/workspace/employee/version', first[0], signal);
+  expect(
+    await b.claim(
+      'same-login/workspace/employee/version',
+      'prior',
+      false,
+      signal,
+      () => true,
+    ),
+  ).not.toBe(first[0]);
+  expect(
+    await b.claim(
+      'same-login/other-workspace/employee/version',
+      'prior',
+      false,
+      signal,
+      () => true,
+    ),
+  ).not.toBe(first[0]);
 });

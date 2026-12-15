@@ -104,6 +104,21 @@ export function ContentSourceBadge({
   );
 }
 
+export function EmployeeProfileSkeletonBlock({
+  className,
+}: {
+  className?: string;
+}) {
+  return (
+    <span
+      className={
+        className ? `${css.skeletonBlock} ${className}` : css.skeletonBlock
+      }
+      aria-hidden="true"
+    />
+  );
+}
+
 export function EmployeeProfileSkeleton() {
   return (
     <div
@@ -114,31 +129,31 @@ export function EmployeeProfileSkeleton() {
     >
       <div className={css.intro} aria-hidden="true">
         <div className={css.identity}>
-          <span className={css.skeletonAvatar} />
+          <EmployeeProfileSkeletonBlock className={css.skeletonAvatar} />
           <div className={css.identityText}>
-            <span className={css.skeletonName} />
-            <span className={css.skeletonMission} />
+            <EmployeeProfileSkeletonBlock className={css.skeletonName} />
+            <EmployeeProfileSkeletonBlock className={css.skeletonMission} />
           </div>
         </div>
         <div className={css.skeletonPersona}>
-          <span />
-          <span />
+          <EmployeeProfileSkeletonBlock />
+          <EmployeeProfileSkeletonBlock />
         </div>
       </div>
       <div className={css.workArea} aria-hidden="true">
         <div className={css.sceneRail}>
-          <span className={css.skeletonName} />
-          <span className={css.skeletonScene} />
+          <EmployeeProfileSkeletonBlock className={css.skeletonName} />
+          <EmployeeProfileSkeletonBlock className={css.skeletonScene} />
         </div>
         <div className={css.workMain}>
           <div className={css.skeletonTabs}>
             {Array.from({ length: 3 }, (_, index) => (
-              <span key={index} />
+              <EmployeeProfileSkeletonBlock key={index} />
             ))}
           </div>
           <div className={css.skeletonLines}>
             {Array.from({ length: 6 }, (_, index) => (
-              <span key={index} />
+              <EmployeeProfileSkeletonBlock key={index} />
             ))}
           </div>
         </div>

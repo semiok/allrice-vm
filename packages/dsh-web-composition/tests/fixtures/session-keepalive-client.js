@@ -1,101 +1,78 @@
-/* global document, window, performance, requestAnimationFrame, MutationObserver, HTMLElement */
+/* global CSS, document, window, requestAnimationFrame */
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: () => ({
-    inject: [
-      'sessions',
-      'allriceEmployeeAccountSelection',
-      'allriceEmployeeSessionKeepalive',
-    ],
+    inject: ['sessions'],
     apply(ctx) {
       ctx.effect(() => {
         const { ids } = window.__sessionKeepaliveFixture;
-        const snapshots = () =>
-          ids.flatMap((id, index) => {
-            const root = window.__ALLRICE_ACCOUNT_WORKBENCH__
-              .getDirectory()
-              .roots.find(({ target }) => target.nativeSessionId === id);
-            return root && ctx.allriceEmployeeSessionKeepalive.hasSnapshot(root)
-              ? [index]
-              : [];
-          });
-        let paint;
-        let hot;
-        let temporaryView;
-        let previewPaints;
-        window.__sessionKeepalive = {
-          snapshots,
-          refreshCatalog: () => ctx.sessions.refresh(),
-          retained: (id) =>
-            ctx.sessions.retainInfo(id).getSnapshot().retainedBy,
-          live: () =>
-            ids.flatMap((id, index) =>
-              ctx.sessions.retainInfo(id).getSnapshot().retainedBy.mainView
-                ? [index]
-                : [],
+        const retained = (id) =>
+          ctx.sessions.retainInfo(id).getSnapshot().retainedBy;
+        const sample = (id) => {
+          const content = document.querySelector(
+            `[data-conversation-content][data-conversation-session="${CSS.escape(id)}"]`,
+          );
+          if (!content?.getClientRects().length) return null;
+          const header = content.parentElement.querySelector('header');
+          const flow = content.querySelector('[data-chat-flow]');
+          return {
+            title: header?.querySelector('nav')?.innerText,
+            actions: [...(header?.querySelectorAll('button') ?? [])].map(
+              (node) => node.getAttribute('aria-label') ?? node.title,
             ),
-          setCapacity(value) {
-            ctx.allriceEmployeeSessionKeepalive.setCapacity(value);
-            return snapshots();
+            text: flow?.innerText,
+            headings: [...(flow?.querySelectorAll('h1,h2,h3') ?? [])].map(
+              (node) => node.innerText,
+            ),
+            interactive: [...(flow?.querySelectorAll('button, a') ?? [])].map(
+              (node) => [
+                node.tagName,
+                node.innerText,
+                node.getAttribute('role'),
+              ],
+            ),
+          };
+        };
+        let painted;
+        window.__sessionKeepalive = {
+          background: () =>
+            ids.flatMap((id, index) =>
+              retained(id).allriceAccountBackground ? [index] : [],
+            ),
+          refreshCatalog: () => ctx.sessions.refresh(),
+          retained,
+          state: (id) => {
+            const current = ctx.sessions.binding(id)?.session.getSnapshot();
+            if (current)
+              return { openState: current.openState, running: current.running };
           },
-          measureNextClick(text) {
-            paint = new Promise((resolve) => {
-              document.addEventListener(
-                'click',
-                () => {
-                  const started = performance.now();
-                  const sample = () => {
-                    const visible = [
-                      ...document.querySelectorAll(
-                        '[data-chat-flow], [data-allrice-session-snapshot]',
-                      ),
-                    ].some(
-                      (flow) =>
-                        flow.getClientRects().length &&
-                        flow.textContent.includes(text),
-                    );
-                    if (visible) resolve(performance.now() - started);
-                    else requestAnimationFrame(sample);
-                  };
-                  requestAnimationFrame(sample);
-                },
-                { capture: true, once: true },
-              );
+          live: () =>
+            ids.flatMap((id, index) => (retained(id).mainView ? [index] : [])),
+          sample,
+          watchFirstFrame(id) {
+            const before = ctx.sessions.binding(id);
+            let dropped = false;
+            const info = ctx.sessions.retainInfo(id);
+            const off = info.subscribe(() => {
+              if (!info.getSnapshot().referenceCount) dropped = true;
+            });
+            painted = new Promise((resolve) => {
+              const tick = () => {
+                const frame = sample(id);
+                if (!frame) return requestAnimationFrame(tick);
+                off();
+                resolve({
+                  frame,
+                  sameBinding: before === ctx.sessions.binding(id),
+                  dropped,
+                });
+              };
+              requestAnimationFrame(tick);
             });
           },
-          paint: () => paint,
-          async holdOpen(id) {
-            hot = ctx.sessions.retain(id, { source: 'composition-test' });
-            await hot.ready;
-            previewPaints = 0;
-            temporaryView = new MutationObserver((changes) => {
-              for (const { addedNodes } of changes)
-                for (const node of addedNodes)
-                  if (
-                    node instanceof HTMLElement &&
-                    (node.matches('[data-allrice-session-snapshot]') ||
-                      node.querySelector('[data-allrice-session-snapshot]'))
-                  )
-                    previewPaints++;
-            });
-          },
-          watchHotSelection() {
-            temporaryView.observe(document.body, {
-              childList: true,
-              subtree: true,
-            });
-          },
-          releaseHotSelection() {
-            temporaryView.disconnect();
-            temporaryView = undefined;
-            hot.release();
-            hot = undefined;
-            return previewPaints;
-          },
+          firstFrame: () => painted,
         };
         return () => {
-          temporaryView?.disconnect();
-          hot?.release();
           delete window.__sessionKeepalive;
         };
       });

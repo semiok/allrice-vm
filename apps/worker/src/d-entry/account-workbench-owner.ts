@@ -1081,6 +1081,12 @@ export function createStageAAccountWorkbenchOwner(input: {
       }
 
       let revision = 0;
+      let directoryRead = Promise.resolve();
+      function reserveDirectoryRevision() {
+        const gate = createAttemptWaitSignal();
+        directoryRead = gate.settled;
+        return { mark: ++revision, [Symbol.dispose]: gate.settle };
+      }
       let selectionOrder = 0;
       let activeSelection: DEntrySelectionInput = initial;
       let activeRoot = root;
@@ -1090,7 +1096,8 @@ export function createStageAAccountWorkbenchOwner(input: {
         query?: { cursor?: string; nativeSessionIds?: readonly string[] },
       ) {
         // Only a fresh first page supersedes a directory / selection.
-        const mark = query ? revision : ++revision;
+        using reserved = query ? undefined : reserveDirectoryRevision();
+        const mark = reserved?.mark ?? revision;
         if (runtime.checkWorkbenchRoute) {
           let result:
             Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
@@ -1306,7 +1313,8 @@ export function createStageAAccountWorkbenchOwner(input: {
               navigation ? 'navigation' : undefined,
             );
             // Reserve before reading so a newer directory publication wins.
-            const mark = ++revision;
+            using reserved = reserveDirectoryRevision();
+            const { mark } = reserved;
             const read = (
               active: AbortSignal,
               transaction?: BusinessTransaction,
@@ -1629,30 +1637,39 @@ export function createStageAAccountWorkbenchOwner(input: {
               publishDirectory,
             );
             const publishTaskStatus = AsyncResource.bind(async () => {
+              const mark = revision;
+              // A reserved revision is not ready for incremental refresh
+              // until its full directory has finished reading.
+              await awaitAccountAuthorityRead(
+                request.signal,
+                () => directoryRead,
+              );
+              if (revision !== mark) return true;
               const roots = carrier.publishedDirectoryRootIds?.();
-              if (!roots) return publishDirectory();
-              if (!roots.length) return;
+              if (!roots) {
+                await publishDirectory();
+                return false;
+              }
+              if (!roots.length) return false;
               const current = await request.current(request.signal, {
                 observe: true,
               });
-              const mark = revision;
-              for (
-                let start = 0;
-                start < roots.length && revision === mark;
-                start += 200
-              ) {
+              for (let start = 0; start < roots.length; start += 200) {
+                if (revision !== mark) return true;
                 const nativeSessionIds = roots.slice(start, start + 200);
                 const snapshot = await awaitAccountAuthorityRead(
                   request.signal,
                   () =>
                     directory(current, request.signal, { nativeSessionIds }),
                 );
-                if (revision !== mark || snapshot.revision !== mark) return;
+                if (revision !== mark || snapshot.revision !== mark)
+                  return true;
                 await request.publish({
                   ...snapshot,
                   taskStatusFor: nativeSessionIds,
                 });
               }
+              return revision !== mark;
             });
             // A task wake refreshes the granted roots without replacing a
             // paginated directory or changing the active cursor.
@@ -1667,7 +1684,9 @@ export function createStageAAccountWorkbenchOwner(input: {
                 .then(async () => {
                   while (refreshAgain && !request.signal.aborted) {
                     refreshAgain = false;
-                    await publishTaskStatus();
+                    // A newer directory or selection invalidated this read.
+                    // Recover the same wake on its current grants and revision.
+                    if (await publishTaskStatus()) refreshAgain = true;
                   }
                 })
                 .catch(() => {

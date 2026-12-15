@@ -9,6 +9,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import type { DEntryAccountDocument } from './account-workbench-http.js';
 import { EgressError } from '@allrice/egress-gateway';
 import {
   PersonVmAccountAttestationFailed,
@@ -40,6 +41,8 @@ vi.mock('@allrice/database', async (original) => ({
   requireDEntryNativeIdentity: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
   readDEntrySessionPublicationSource: vi.fn(),
+  subscribeDEntryEmployeeArchive: vi.fn(),
+  subscribeDEntryTaskWakeups: vi.fn(),
   writeDEntryAccountSessionMetadata: vi.fn(),
 }));
 
@@ -57,6 +60,8 @@ async function fixture(
     startVm?: Parameters<
       typeof createStageAAccountWorkbenchOwner
     >[0]['startVm'];
+    mux?: DEntryAccountDocument['mux'];
+    publishedDirectoryRootIds?: () => string[];
   },
 ) {
   const root: DEntryAccountWorkbenchRoot = {
@@ -186,7 +191,8 @@ async function fixture(
       rpc,
       close,
       bundle: unexpected,
-      mux: unexpected,
+      mux: options?.mux ?? unexpected,
+      publishedDirectoryRootIds: options?.publishedDirectoryRootIds,
       task: { prompt: unexpected },
     }),
   });
@@ -883,6 +889,81 @@ it('updates the carrier for a committed selection and a current status directory
       status,
     ]);
   } finally {
+    await f.owner.close();
+  }
+});
+
+it('replays a task wake superseded by another directory revision', async () => {
+  const connected = deferred<void>();
+  const disconnected = deferred<void>();
+  const reading = deferred<void>();
+  const release = deferred<void>();
+  const delivered = deferred<DEntryAccountDirectory>();
+  let granted: string[] = [];
+  const archiveSubscription = vi.mocked(
+    database.subscribeDEntryEmployeeArchive,
+  );
+  const taskSubscription = vi.mocked(database.subscribeDEntryTaskWakeups);
+  archiveSubscription.mockResolvedValueOnce(async () => {});
+  taskSubscription.mockReturnValueOnce(async () => {});
+  const f = await fixture(undefined, undefined, {
+    publishedDirectoryRootIds: () => granted,
+    mux() {
+      connected.resolve();
+      return disconnected.promise;
+    },
+  });
+  const directoryReads = vi.mocked(database.readDEntryAccountDirectory);
+  granted = [f.root.nativeSessionId];
+  const newId = 'another-granted-root';
+  const connection = new AbortController();
+  const published: DEntryAccountDirectory[] = [];
+  directoryReads
+    .mockResolvedValueOnce(f.directory)
+    .mockImplementationOnce(
+      async (_context, _selection, _vm, _signal, query) => {
+        expect(query?.nativeSessionIds).toEqual([f.root.nativeSessionId]);
+        reading.resolve();
+        await release.promise;
+        return f.directory;
+      },
+    )
+    .mockResolvedValueOnce(f.directory)
+    .mockImplementationOnce(
+      async (_context, _selection, _vm, _signal, query) => {
+        expect(query?.nativeSessionIds).toEqual([newId]);
+        return f.directory;
+      },
+    );
+  const mux = f.document.mux({
+    signal: connection.signal,
+    current: async () => f.context,
+    incoming: (async function* () {})(),
+    async send() {},
+    async publish(result) {
+      const snapshot = await result;
+      published.push(snapshot);
+      if (snapshot.taskStatusFor) delivered.resolve(snapshot);
+    },
+  });
+  try {
+    await connected.promise;
+    const wake = taskSubscription.mock.lastCall![1];
+    wake.receive({ personId: f.identity.personId, kind: 'settled' });
+    await reading.promise;
+    const latest = await f.document.directory(f.context, f.lifetime);
+    granted = [newId];
+    release.resolve();
+    expect(await delivered.promise).toMatchObject({
+      revision: latest.revision,
+      taskStatusFor: [newId],
+    });
+    expect(published).toHaveLength(2);
+  } finally {
+    release.resolve();
+    connection.abort();
+    disconnected.resolve();
+    await Promise.allSettled([mux]);
     await f.owner.close();
   }
 });

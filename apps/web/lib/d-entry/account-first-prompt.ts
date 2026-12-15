@@ -12,6 +12,7 @@ export type FirstPrompt = Readonly<{
   phase: 'sending' | 'checking' | 'accepted' | 'failed' | 'rejected';
 }>;
 type Pending = {
+  root: AccountWorkbenchRoot;
   value: FirstPrompt;
   dispatched: boolean;
   finished?: true;
@@ -30,8 +31,10 @@ const receiptEnvelope = z.object({
 export function createAccountFirstPromptTracker(
   loginSessionId: string,
   lifetime: AbortSignal,
+  accepted?: (root: AccountWorkbenchRoot) => void,
 ) {
   const records = new Map<AbortSignal, Pending>();
+  const confirmed = new WeakSet<AbortSignal>();
   const authority = new WeakMap<AbortSignal, AbortController>();
   function owner(root: AccountWorkbenchRoot) {
     let current = authority.get(root.signal);
@@ -40,6 +43,11 @@ export function createAccountFirstPromptTracker(
   }
   const listeners = new Set<() => void>();
   const publish = () => listeners.forEach((listener) => listener());
+  function noteAcceptance(record: Pending) {
+    if (record.signal.aborted || confirmed.has(record.root.signal)) return;
+    confirmed.add(record.root.signal);
+    accepted?.(record.root);
+  }
   function update(record: Pending, phase: FirstPrompt['phase']) {
     const previous = record.value.phase;
     if (
@@ -50,6 +58,7 @@ export function createAccountFirstPromptTracker(
     )
       return;
     record.value = { ...record.value, phase };
+    if (phase === 'accepted') noteAcceptance(record);
     publish();
   }
   function get(root: AccountWorkbenchRoot) {
@@ -63,6 +72,9 @@ export function createAccountFirstPromptTracker(
     },
     read(root: AccountWorkbenchRoot) {
       return get(root)?.value;
+    },
+    wasAccepted(root: AccountWorkbenchRoot) {
+      return confirmed.has(root.signal);
     },
     readAuthority(root: AccountWorkbenchRoot) {
       return owner(root).signal;
@@ -105,6 +117,7 @@ export function createAccountFirstPromptTracker(
         owner(root).signal,
       ]);
       const record: Pending = {
+        root,
         value: {
           requestId: requestId.data,
           text: text.slice(0, 256 * 1024),
@@ -159,7 +172,10 @@ export function createAccountFirstPromptTracker(
       }
       if (record?.value.requestId !== receipt.requestId) return;
       if (receipt.nativeNotAccepted) update(record, 'rejected');
-      else if (receipt.state === 'failed') update(record, 'failed');
+      else if (receipt.nativeAccepted && receipt.state !== 'uncertain') {
+        noteAcceptance(record);
+        update(record, receipt.state === 'failed' ? 'failed' : 'accepted');
+      } else if (receipt.state === 'failed') update(record, 'failed');
       else if (record.finished) update(record, 'checking');
     },
     async dispatch(
@@ -257,11 +273,11 @@ export function createAccountFirstPromptTracker(
           signal.throwIfAborted();
           if (receipt?.requestId !== record.value.requestId) return;
           if (receipt.nativeNotAccepted) update(record, 'rejected');
-          else if (receipt.state === 'failed') update(record, 'failed');
-          else if (receipt.state === 'cancelled' && !receipt.nativeAccepted)
-            record.forget();
-          else if (receipt.nativeAccepted && receipt.state !== 'uncertain')
-            update(record, 'accepted');
+          else if (receipt.nativeAccepted && receipt.state !== 'uncertain') {
+            noteAcceptance(record);
+            update(record, receipt.state === 'failed' ? 'failed' : 'accepted');
+          } else if (receipt.state === 'failed') update(record, 'failed');
+          else if (receipt.state === 'cancelled') record.forget();
         })
         .catch(() => {})
         .finally(() => {

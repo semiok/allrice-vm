@@ -53,7 +53,7 @@ function source<T>(snapshot: T) {
   };
 }
 
-function fixture() {
+function fixture(refreshCompletion?: () => Promise<void>) {
   const a1 = { ...makeRow('a1', 'a'), pinnedAt: '2026-12-02T00:00:00.000Z' };
   const a2 = makeRow('a2', 'a');
   const b1 = makeRow('b1', 'b');
@@ -98,6 +98,7 @@ function fixture() {
     principal,
     () => directory,
     firstPrompt,
+    refreshCompletion,
   );
   return {
     sidebar,
@@ -558,4 +559,68 @@ it('discards confirmed completion when queue access is withdrawn before the dire
     completed: false,
     completionOutcome: undefined,
   });
+});
+
+it('joins an out-of-order task receipt with hot native completion and expires proof on the next turn', async () => {
+  const refresh = vi.fn(async () => {});
+  const f = fixture(refresh);
+  const root = f.getDirectory().roots[0]!;
+  const id = nativeId('a1');
+  const entries = source<{ entries: unknown[] }>({ entries: [] });
+  const view = new AbortController();
+  const row = () => f.sidebar.getSnapshot().sessions[0];
+  const activity = (running: boolean) =>
+    f.activity.publish(
+      new Map([[id, { running, completionUnread: !running }]]),
+    );
+  function task(nativeTask: Session['nativeTask']) {
+    const directory = f.getDirectory();
+    f.setDirectory({
+      ...directory,
+      workspace: {
+        ...directory.workspace,
+        sessions: [
+          { ...directory.workspace.sessions[0]!, nativeTask },
+          ...directory.workspace.sessions.slice(1),
+        ],
+      },
+    });
+  }
+  const off = f.sidebar.subscribe(() => {});
+  f.sidebar.observeOutcome(
+    root,
+    { sessionId: id, eventSource: entries } as unknown as Parameters<
+      typeof f.sidebar.observeOutcome
+    >[1],
+    view.signal,
+    () => f.sidebar.getSnapshot(),
+  );
+  const start = (turn: number, seq: number) => ({
+    type: 'event',
+    event: { seq, type: 'turn/start', data: { turn } },
+  });
+  const end = (turn: number, seq: number) => ({
+    type: 'event',
+    event: {
+      seq,
+      type: 'turn/end',
+      data: { turn, reason: { kind: 'completed' } },
+    },
+  });
+  activity(true);
+  entries.publish({ entries: [start(2, 20)] });
+  task({ state: 'running' });
+  entries.publish({ entries: [start(2, 20), end(2, 21)] });
+  activity(false);
+  expect(row()?.completionOutcome).toBeUndefined();
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  task({ state: 'succeeded', terminalTurn: 2 });
+  expect(row()?.completionOutcome).toBe('succeeded');
+  entries.publish({ entries: [start(3, 22)] });
+  expect(row()?.completed).toBe(false);
+  // A late earlier event cannot republish the previous turn as green.
+  entries.publish({ entries: [end(2, 21)] });
+  expect(row()?.completed).toBe(false);
+  view.abort();
+  off();
 });

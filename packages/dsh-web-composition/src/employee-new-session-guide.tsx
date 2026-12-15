@@ -42,7 +42,6 @@ import {
   newSessionGuidePages,
   watchGuideBrandMedia,
   watchGuidePluginInstallation,
-  type GuideCatalog,
   type IndustryPackGuide,
   type NewSessionGuidePage,
   type NewSessionGuideSources,
@@ -158,6 +157,7 @@ export function bindEmployeeNewSessionGuide(
   employeeName: (employeeId: string) => string | undefined,
   sources: GuideSources,
 ) {
+  const loadedIndustry = new WeakSet<readonly IndustryPackGuide[]>();
   const cache = createGuideCatalogCache((scope, signal, update, visibility) => {
     const pluginScope = { ...scope, loginSessionId: sources.loginSessionId };
     watchGuideBrandMedia(
@@ -184,7 +184,10 @@ export function bindEmployeeNewSessionGuide(
         update({ subagentInstalled, subagentAllowed }),
       visibility,
     );
-    sources.watchIndustry(scope, signal, (industry) => update({ industry }));
+    sources.watchIndustry(scope, signal, (industry) => {
+      loadedIndustry.add(industry);
+      update({ industry });
+    });
   });
   const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let lastOwnerKey = 0;
@@ -234,17 +237,42 @@ export function bindEmployeeNewSessionGuide(
     ),
   );
   return {
-    subscribe: cache.subscribe,
-    cached(target: DEntrySelectionInput, signal: AbortSignal) {
+    prepare(
+      target: EmployeeAccountActiveRoot['root']['target'],
+      signal: AbortSignal,
+    ) {
       const scope = sources.catalogScope(target, signal);
-      const catalog = cache.get(scope?.key, scope?.signal);
-      if (
-        catalog.industry.length ||
-        catalog.brandInstalled !== undefined ||
-        catalog.teamInstalled !== undefined ||
-        catalog.subagentInstalled !== undefined
-      )
-        return catalog;
+      if (!scope) return Promise.resolve();
+      const active = AbortSignal.any([signal, scope.signal]);
+      active.throwIfAborted();
+      const stop = cache.watch(scope.key, scope.signal, target);
+      return new Promise<void>((resolve, reject) => {
+        const finish = () => {
+          off();
+          stop?.();
+          active.removeEventListener('abort', cancelled);
+        };
+        const cancelled = () => {
+          finish();
+          reject(active.reason);
+        };
+        const ready = () => {
+          const catalog = cache.get(scope.key, scope.signal);
+          if (
+            !loadedIndustry.has(catalog.industry) ||
+            catalog.brandInstalled === undefined ||
+            catalog.subagentInstalled === undefined ||
+            (!sources.teamTasks && catalog.teamInstalled === undefined)
+          )
+            return;
+          finish();
+          resolve();
+        };
+        const off = cache.subscribe(ready);
+        active.addEventListener('abort', cancelled, { once: true });
+        if (active.aborted) cancelled();
+        else ready();
+      });
     },
     dispose() {
       removeGuide();
@@ -285,42 +313,6 @@ function GuideGreeting({
         ? '可以直接写下任务，或先了解工作台的入口。'
         : '看一个接近手头工作的例子，或直接写下任务。'}
     </NewSessionGreeting>
-  );
-}
-
-export function CachedNewSessionGuide({
-  name,
-  catalog,
-  teamInstalled,
-}: {
-  name?: string;
-  catalog: GuideCatalog;
-  teamInstalled?: boolean;
-}) {
-  const pages = newSessionGuidePages(
-    catalog.industry,
-    Boolean(
-      catalog.brandInstalled ||
-      catalog.brandMedia ||
-      catalog.subagentInstalled ||
-      (teamInstalled ?? catalog.teamInstalled),
-    ),
-  );
-  return (
-    <>
-      <GuideGreeting name={name} pageCount={pages.length} />
-      <div className={css.grid} data-guide-pages={pages.length}>
-        {pages.map((page) => (
-          <div
-            className={`${css.card} ${css.pendingCard}`}
-            data-guide-page={page}
-            key={page}
-          >
-            <GuideCardContent page={page} />
-          </div>
-        ))}
-      </div>
-    </>
   );
 }
 

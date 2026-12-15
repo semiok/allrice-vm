@@ -128,15 +128,16 @@ export function createEmployeeSidebarStatus(
   principal: AccountWorkbenchPrincipal,
   getDirectory: () => AccountWorkbenchDirectory | null,
   prompt?: Pick<AccountFirstPromptTracker, 'read' | 'readAuthority'>,
+  refreshCompletion?: () => Promise<void>,
 ) {
   let directory: AccountWorkbenchDirectory | null = null;
   let rows: Session[] = [];
   let roots = new Map<string, AccountWorkbenchRoot>();
   const outcomes = new WeakMap<
-    AbortSignal,
+    AccountWorkbenchRoot,
     {
       outcome: Session['completionOutcome'];
-      activityAt: number | undefined;
+      seq: number;
       turn: number;
     }
   >();
@@ -144,6 +145,26 @@ export function createEmployeeSidebarStatus(
     sessions: rows,
     nativeSessionIds: new Map<string, SidebarNativeSessionId>(),
   };
+
+  let refreshing = false;
+  let refreshAgain = false;
+  function reconcileCompletion() {
+    if (!refreshCompletion) return;
+    refreshAgain = true;
+    if (refreshing) return;
+    refreshing = true;
+    void Promise.resolve()
+      .then(async () => {
+        while (refreshAgain) {
+          refreshAgain = false;
+          await refreshCompletion().catch(() => {});
+        }
+      })
+      .finally(() => {
+        refreshing = false;
+        if (refreshAgain) reconcileCompletion();
+      });
+  }
 
   function getSnapshot() {
     const next = getDirectory();
@@ -194,31 +215,53 @@ export function createEmployeeSidebarStatus(
               'turnOutline' in nativeRow.projectionValues
             ? nativeRow.projectionValues.turnOutline
             : undefined;
-      const lastTurn = Array.isArray(outline)
+      const projectedTurn = Array.isArray(outline)
         ? outline.at(-1)?.turn
         : undefined;
       const queueReadable = id && root && !prompt?.readAuthority(root).aborted;
-      const observation = root && outcomes.get(root.signal);
-      if (
-        root &&
+      const observation = root && outcomes.get(root);
+      const verified =
+        queueReadable &&
         observation &&
-        (!queueReadable ||
-          running ||
-          observation.activityAt !== nativeRow?.updatedAt ||
-          (lastTurn !== undefined && observation.turn !== lastTurn))
-      )
-        outcomes.delete(root.signal);
-      const verified = queueReadable && outcomes.get(root.signal)?.outcome;
-      const task = queueReadable ? thread.nativeTask : undefined;
+        (projectedTurn === undefined || observation.turn >= projectedTurn)
+          ? observation.outcome
+          : undefined;
+      const lastTurn =
+        observation &&
+        (projectedTurn === undefined || observation.turn > projectedTurn)
+          ? observation.turn
+          : projectedTurn;
+      const candidate = queueReadable ? thread.nativeTask : undefined;
+      const task =
+        candidate?.terminalTurn !== undefined &&
+        lastTurn !== undefined &&
+        candidate.terminalTurn < lastTurn
+          ? undefined
+          : candidate;
       const taskFailure =
         task?.state === 'failed' || task?.state === 'cancelled'
           ? task.state
           : undefined;
-      const taskBlocksSuccess = task && task.state !== 'succeeded';
       const taskSucceeded =
         task?.state === 'succeeded' &&
         task.terminalTurn !== undefined &&
         task.terminalTurn === lastTurn;
+      const settling =
+        verified === 'succeeded' &&
+        task &&
+        !['uncertain', 'succeeded', 'failed', 'cancelled'].includes(task.state);
+      const starting =
+        observation &&
+        observation.outcome === undefined &&
+        observation.turn === lastTurn;
+      const success =
+        (taskSucceeded || (!task && verified === 'succeeded')) && !starting;
+      const unread =
+        live?.completionUnread && !settling && !starting
+          ? success
+            ? 'succeeded'
+            : 'unknown'
+          : undefined;
       const completionOutcome: Session['completionOutcome'] =
         !queueReadable || running || pendingInteraction
           ? undefined
@@ -228,12 +271,7 @@ export function createEmployeeSidebarStatus(
             ['failed', 'rejected'].includes(prompt?.read(root)?.phase ?? '')
               ? 'failed'
               : undefined) ??
-            (live?.completionUnread
-              ? !taskBlocksSuccess &&
-                (taskSucceeded || verified === 'succeeded')
-                ? 'succeeded'
-                : 'unknown'
-              : undefined));
+            unread);
       const completed = completionOutcome === 'succeeded';
       const children =
         projections?.subagentCatalog ??
@@ -289,12 +327,14 @@ export function createEmployeeSidebarStatus(
             type === 'event' &&
             (event.type === 'turn/end' || event.type === 'turn/start'),
         )?.event;
-        if (boundary?.type === 'turn/start') {
-          if (outcomes.delete(root.signal)) notify();
+        if (boundary?.type !== 'turn/start' && boundary?.type !== 'turn/end')
           return;
-        }
-        if (boundary?.type !== 'turn/end') return;
-        const reason = boundary.data.reason.kind;
+        const previous = outcomes.get(root);
+        const { turn } = boundary.data;
+        if (previous && (turn < previous.turn || boundary.seq <= previous.seq))
+          return;
+        const reason =
+          boundary.type === 'turn/end' ? boundary.data.reason.kind : undefined;
         const outcome =
           reason === 'completed'
             ? 'succeeded'
@@ -302,19 +342,12 @@ export function createEmployeeSidebarStatus(
               ? 'cancelled'
               : reason === 'error'
                 ? 'failed'
-                : 'unknown';
-        const previous = outcomes.get(root.signal);
-        const activityAt =
-          native.list.getSnapshot().byId[binding.sessionId]?.updatedAt;
-        const turn = boundary.data.turn;
-        if (
-          outcome === previous?.outcome &&
-          activityAt === previous.activityAt &&
-          turn === previous.turn
-        )
-          return;
-        outcomes.set(root.signal, { outcome, activityAt, turn });
+                : boundary.type === 'turn/end'
+                  ? 'unknown'
+                  : undefined;
+        outcomes.set(root, { outcome, seq: boundary.seq, turn });
         notify();
+        if (boundary.type === 'turn/end' && previous) reconcileCompletion();
       };
       const off = binding.eventSource.subscribe(update);
       active.addEventListener(
@@ -323,7 +356,7 @@ export function createEmployeeSidebarStatus(
           off();
           if (
             (authority?.aborted || root.signal.aborted) &&
-            outcomes.delete(root.signal)
+            outcomes.delete(root)
           )
             notify();
         },
@@ -336,9 +369,33 @@ export function createEmployeeSidebarStatus(
       signal: AbortSignal,
     ) {
       let previous = getSnapshot().nativeSessionIds;
+      let previousDirectory = getDirectory();
       let pending = Promise.resolve();
       return (creationReceipt?: Promise<string | undefined>) => {
+        const before = previousDirectory;
         const current = getSnapshot().nativeSessionIds;
+        previousDirectory = directory;
+        if (before && directory !== before) {
+          const priorTasks = new Map(
+            before.workspace.sessions.map(({ id, nativeTask }) => [
+              id,
+              nativeTask,
+            ]),
+          );
+          if (
+            directory?.workspace.sessions.some(({ id, nativeTask }) => {
+              const prior = priorTasks.get(id);
+              return (
+                nativeTask &&
+                priorTasks.has(id) &&
+                (prior?.state !== nativeTask.state ||
+                  prior.terminalTurn !== nativeTask.terminalTurn) &&
+                ['succeeded', 'failed', 'cancelled'].includes(nativeTask.state)
+              );
+            })
+          )
+            reconcileCompletion();
+        }
         const added = [...current].filter(
           ([thread, id]) => previous.get(thread) !== id,
         );
@@ -375,7 +432,20 @@ export function createEmployeeSidebarStatus(
         const previous = snapshot;
         if (getSnapshot() !== previous) listener();
       };
-      const offActivity = native.activity.subscribe(update);
+      let previous = native.activity.getSnapshot();
+      const offActivity = native.activity.subscribe(() => {
+        const current = native.activity.getSnapshot();
+        const ids = snapshot.nativeSessionIds;
+        if (
+          [...ids.values()].some(
+            (id) =>
+              previous.get(id)?.running && current.get(id)?.running === false,
+          )
+        )
+          reconcileCompletion();
+        previous = current;
+        update();
+      });
       const offList = native.list.subscribe(update);
       return () => {
         offActivity();

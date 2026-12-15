@@ -202,6 +202,12 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           principal,
           firstPrompt,
           signal: control.signal,
+          sessionDisplayAuthority: () => ({
+            login: 'sidebar-test',
+            hostGeneration: 'sidebar-test-host',
+            signal: control.signal,
+          }),
+          sessionMuxBudget: { seats: () => 3, subscribe: () => () => {} },
           initial: {
             workspaceId,
             employeeInstanceId: 'a',
@@ -338,8 +344,11 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       expect(await bRow.locator(dot('done')).count()).toBe(0);
 
       await writeFile(join(fixture, 'release-a'), '');
-      await aRow.locator('[data-session-outcome="unknown"]').waitFor();
-      expect(await aRow.locator(dot('done')).count()).toBe(0);
+      await aRow.locator(dot('done')).waitFor();
+      expect(
+        await aRow.locator('[data-session-outcome="unknown"]').count(),
+      ).toBe(0);
+      expect(await composer(a.nativeSessionId).count()).toBe(0);
       expect(await aClock.count()).toBe(0);
       await aRow.click();
       await aClock.waitFor();

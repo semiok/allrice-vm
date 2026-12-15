@@ -1,66 +1,35 @@
-/* Leave the native transcript mounted so its store and cursor keep advancing. */
-.snapshotScroll > :global([data-slot='conversation.session']) {
+.historyOpening :global([data-conversation-scroll]) {
+  container-type: size;
+}
+
+.historyOpening
+  :global([data-conversation-scroll])
+  > :global([data-composer-seat]) {
   display: none;
 }
 
-.snapshot {
+/* The native ChatView gives its loading hint a 16px block inset. */
+.historyOpening
+  :global([data-conversation-scroll])
+  :global([data-chat-flow])
+  > :first-child {
+  display: grid;
+  place-items: center;
+  min-block-size: calc(100cqb - 32px);
+}
+
+/* The task queue uses this class for its rejected first-prompt notice. */
+.snapshot,
+.firstPrompt {
+  box-sizing: border-box;
   order: -1;
   width: min(100%, var(--ar-content-max, 760px));
   margin-inline: auto;
   padding: var(--ar-space-4, 16px);
 }
 
-.snapshotTail {
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: var(--dsh-chat-flow-gap, 6px);
-  width: min(
-    calc(100% - (var(--dsh-composer-side-clearance, 16px) + 16px) * 2),
-    var(--dsh-chat-content-width, var(--ar-content-max, 760px))
-  );
-  padding-inline: 0;
-}
-
-.snapshotBubble {
-  width: fit-content;
-  max-width: 100%;
-  margin-block: 0;
-  margin-inline-start: auto;
-}
-
-.historyPanel {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-block-size: 0;
-  block-size: 100%;
-}
-
-.historyTitle {
-  margin: 0;
-  padding: var(--ar-space-3) var(--ar-space-4);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--dsw-alias-label-primary);
-  font: var(--ar-font-title);
-}
-
-.historyLoading {
-  display: grid;
-  flex: 1;
-  place-items: center;
-  color: var(--dsw-alias-label-tertiary);
-}
-
-.historyScroll {
-  min-block-size: 0;
-  overflow-y: auto;
-}
-
 /* The receipt check sits in the same dock stack as the queue and composer. */
-.snapshot.firstPromptCheck {
+.firstPrompt.firstPromptCheck {
   box-sizing: border-box;
   width: calc(100% - var(--dsh-composer-side-clearance, 16px) * 2);
   max-width: var(--dsh-composer-card-max-width, 100%);

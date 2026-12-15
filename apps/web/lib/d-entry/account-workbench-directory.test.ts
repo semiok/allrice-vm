@@ -122,6 +122,66 @@ describe('account workbench directory', () => {
     expect(state.getDirectory()?.roots).toHaveLength(0);
   });
 
+  it('applies task status delivered before the matching directory without exposing a retired grant', () => {
+    const { state, root } = fixture();
+    const original = root();
+    const delta = {
+      ...projection,
+      revision: 2,
+      taskStatusFor: [projection.roots[0]!.nativeSessionId],
+      workspace: {
+        ...projection.workspace,
+        sessions: [
+          {
+            ...projection.workspace.sessions[0]!,
+            nativeTask: { state: 'succeeded' as const, terminalTurn: 2 },
+          },
+        ],
+      },
+    };
+    const task = () => state.getDirectory()?.workspace.sessions[0]?.nativeTask;
+    expect(state.publish(delta)).toBe(false);
+    expect(task()).toBeUndefined();
+    const statusOnPublish: ReturnType<typeof task>[] = [];
+    const stop = state.subscribeDirectory(() => statusOnPublish.push(task()));
+    state.publish({ ...projection, revision: 2 });
+    expect(statusOnPublish).toEqual([{ state: 'succeeded', terminalTurn: 2 }]);
+    expect(root()).toBe(original);
+    state.publish({ ...delta, revision: 3 });
+    state.publish({
+      ...projection,
+      revision: 4,
+      roots: [],
+      workspace: { ...projection.workspace, sessions: [] },
+    });
+    expect(original?.signal.aborted).toBe(true);
+    expect(state.publish({ ...projection, revision: 3 })).toBe(false);
+    expect(task()).toBeUndefined();
+    stop();
+  });
+
+  it('rotates the grant when the employee version changes at the same native address', () => {
+    const { state, root } = fixture();
+    const original = root();
+    state.publish({
+      ...projection,
+      revision: 2,
+      workspace: {
+        ...projection.workspace,
+        employees: [
+          {
+            ...projection.workspace.employees[0]!,
+            currentVersion: { ...version, id: crypto.randomUUID() },
+          },
+        ],
+      },
+    });
+    expect(original?.signal.aborted).toBe(true);
+    expect(root()).toBeDefined();
+    expect(root()?.target).toEqual(original?.target);
+    expect(root()?.signal.aborted).toBe(false);
+  });
+
   it('updates authorized task outcomes on later pages without replacing roots or advancing pagination', () => {
     const { state } = fixture();
     const rows = Array.from({ length: 201 }, (_, index) => ({

@@ -8583,17 +8583,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     previousSelection.requested,
                   );
                   onlyOriginalHistory();
-                  const pendingComposer = page.locator(
-                    `[data-conversation-session="${pendingB.nativeSessionId}"] [data-composer-input]`,
+                  // The directory has withheld A's native grant. Its label
+                  // stays in the sidebar until the Host confirms the root.
+                  expect(
+                    await page
+                      .locator('[data-slot="main.conversation"] header')
+                      .getByText(unloadedTitle, { exact: true })
+                      .count(),
+                  ).toBe(0);
+                  expect(await composer(directory.roots[0]!).isVisible()).toBe(
+                    false,
                   );
-                  await page
-                    .getByRole('heading', { name: unloadedTitle, exact: true })
-                    .waitFor();
-                  await page
-                    .getByRole('status')
-                    .filter({ hasText: '载入历史...' })
-                    .waitFor();
-                  expect(await pendingComposer.isVisible()).toBe(false);
                   await openDetails('数据分析');
                   if (outcome === 'preflight-back') {
                     const checks = await inventory();
@@ -10961,6 +10961,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const previousBottom = await composerBottom(page);
           const previousUrl = page.url();
           const newSessionFrames = await recordComposerFrames(page);
+          const creationPaints = await page.evaluateHandle(() => {
+            const frames: { temporaryTitle: boolean; skeleton: boolean }[] = [];
+            let frame = 0;
+            function record() {
+              const skeleton = document.querySelector(
+                '[data-allrice-new-session-pending]',
+              );
+              const titles = document.querySelectorAll(
+                '[data-slot="main.conversation"] header nav, [data-slot="main"] h1',
+              );
+              frames.push({
+                skeleton: Boolean(skeleton?.getClientRects().length),
+                temporaryTitle: [...titles].some(
+                  (node) =>
+                    node.getClientRects().length &&
+                    node.textContent?.trim() === '新建对话',
+                ),
+              });
+              frame = requestAnimationFrame(record);
+            }
+            record();
+            return {
+              stop() {
+                cancelAnimationFrame(frame);
+                return frames;
+              },
+            };
+          });
           const releaseTeamRead = Promise.withResolvers<void>();
           let created: (typeof explicitCreates)[number];
           try {
@@ -11031,8 +11059,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await welcome.waitFor();
             expect(
               await welcome.getAttribute('data-allrice-new-session-pending'),
-            ).toBe('cached');
+            ).toBe('');
+            expect(await welcome.getByRole('heading').count()).toBe(0);
+            expect(await welcome.getByRole('button').count()).toBe(0);
             expect(await welcome.getByRole('textbox').count()).toBe(0);
+            const pendingWidth = (await welcome
+              .locator('[data-guide-pages]')
+              .boundingBox())!.width;
             expect(await composer(pendingB).isVisible()).toBe(false);
             expect(await editor(created).count()).toBe(0);
             const presented = await page.evaluate(() =>
@@ -11045,6 +11078,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
             await editor(created).waitFor();
+            const readyWidth = (await guide
+              .locator('[data-guide-pages]')
+              .boundingBox())!.width;
+            expect(Math.abs(readyWidth - pendingWidth)).toBeLessThanOrEqual(
+              0.5,
+            );
+            const plus = page.getByRole('button', {
+              name: /和 产品策划 开新会话/,
+            });
+            await plus.click();
+            await plus.click();
+            await waitForThreadAddress(created.threadId);
+            expect(explicitCreates).toHaveLength(1);
             const openingDraft = '会话就绪后写下这条草稿';
             await editor(created).fill(openingDraft);
             await expect
@@ -11077,10 +11123,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               (await collectGuidePaints(page, created.nativeSessionId)).home,
             ).toEqual([doubleGuide]);
+            const creationPaint = await creationPaints.evaluate((trace) =>
+              trace.stop(),
+            );
+            expect(creationPaint.some((frame) => frame.skeleton)).toBe(true);
+            expect(creationPaint.some((frame) => frame.temporaryTitle)).toBe(
+              false,
+            );
+            if (pluginEvidence)
+              await writeFile(
+                join(pluginEvidence, 'explicit-new-dom-frames.json'),
+                JSON.stringify(creationPaint),
+              );
             const frames = await newSessionFrames();
             const newFrames = frames.filter(
               (frame) => frame.sessionId === created.nativeSessionId,
             );
+            expect(newFrames[0]).toMatchObject({
+              phase: 'hero',
+              hasGuide: true,
+            });
             expect(newFrames.at(-1)).toMatchObject({
               phase: 'hero',
               hasGuide: true,
