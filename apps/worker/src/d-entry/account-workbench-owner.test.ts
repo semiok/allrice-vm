@@ -9,6 +9,7 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import type { DEntryAccountDocument } from './account-workbench-http.js';
 import { EgressError } from '@allrice/egress-gateway';
 import {
   PersonVmAccountAttestationFailed,
@@ -40,8 +41,14 @@ vi.mock('@allrice/database', async (original) => ({
   requireDEntryNativeIdentity: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
   readDEntrySessionPublicationSource: vi.fn(),
+  subscribeDEntryEmployeeArchive: vi.fn(),
+  subscribeDEntryTaskWakeups: vi.fn(),
   writeDEntryAccountSessionMetadata: vi.fn(),
 }));
+
+type WorkbenchOwnerRuntime = Parameters<
+  typeof createStageAAccountWorkbenchOwner
+>[0]['runtime'];
 
 async function fixture(
   waitForStartupMemory?: VmStartupMemoryWait,
@@ -57,6 +64,9 @@ async function fixture(
     startVm?: Parameters<
       typeof createStageAAccountWorkbenchOwner
     >[0]['startVm'];
+    mux?: DEntryAccountDocument['mux'];
+    publishedDirectoryRootIds?: () => string[];
+    checkWorkbenchRoute?: WorkbenchOwnerRuntime['checkWorkbenchRoute'];
   },
 ) {
   const root: DEntryAccountWorkbenchRoot = {
@@ -113,9 +123,6 @@ async function fixture(
     directory,
   );
   const jobId = randomUUID();
-  type Runtime = Parameters<
-    typeof createStageAAccountWorkbenchOwner
-  >[0]['runtime'];
   const start = vi.fn<
     (
       context: RequestContext,
@@ -128,7 +135,7 @@ async function fixture(
     phase: 'running',
   }));
   const runningControl = vi.fn(async () => ({ host, jobId }));
-  const openWorkbenchRoot = vi.fn<Runtime['openWorkbenchRoot']>(
+  const openWorkbenchRoot = vi.fn<WorkbenchOwnerRuntime['openWorkbenchRoot']>(
     async () => root,
   );
   const setSelection =
@@ -143,10 +150,12 @@ async function fixture(
       resolve,
       read,
       async assertCurrentBinding() {},
+      async assertCurrentBindingInTransaction() {},
     },
     runningControl,
     openWorkbenchRoot,
-  } as unknown as Runtime;
+    checkWorkbenchRoute: options?.checkWorkbenchRoute,
+  } as unknown as WorkbenchOwnerRuntime;
   const reply = deferred<Response>();
   const rpc = vi.fn(() => reply.promise);
   const close = vi.fn(async () => {});
@@ -186,7 +195,8 @@ async function fixture(
       rpc,
       close,
       bundle: unexpected,
-      mux: unexpected,
+      mux: options?.mux ?? unexpected,
+      publishedDirectoryRootIds: options?.publishedDirectoryRootIds,
       task: { prompt: unexpected },
     }),
   });
@@ -860,14 +870,15 @@ it('updates the carrier for a committed selection and a current status directory
     expect(f.didPublishDirectory).not.toHaveBeenCalled();
     expect(f.setSelection).not.toHaveBeenCalled();
     prepare();
-    publish.mockImplementationOnce(async (result, commit) => {
+    publish.mockImplementationOnce(async (_result, commit) => {
       expect(f.didPublishDirectory).not.toHaveBeenCalled();
       commit();
-      expect(f.didPublishDirectory).toHaveBeenCalledExactlyOnceWith(
-        result.directory,
-      );
+      expect(f.didPublishDirectory).not.toHaveBeenCalled();
     });
     const { directory: selectedDirectory } = await select();
+    expect(f.didPublishDirectory).toHaveBeenCalledExactlyOnceWith(
+      selectedDirectory,
+    );
     expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(
       selected,
       selectedDirectory.revision,
@@ -886,6 +897,321 @@ it('updates the carrier for a committed selection and a current status directory
     await f.owner.close();
   }
 });
+
+it('checks the creation source again on every full refresh during native handoff', async () => {
+  const f = await fixture();
+  const created = {
+    ...f.root,
+    threadId: randomUUID(),
+    nativeSessionId: 'created',
+  };
+  const { workspaceId, employeeInstanceId } = f.root;
+  const selection = { workspaceId, employeeInstanceId };
+  const read = vi.mocked(database.readDEntryAccountDirectory);
+  const prepare = (root: DEntryAccountWorkbenchRoot) => {
+    vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+      chosen: root,
+      identity: { ...f.identity, threadId: root.threadId },
+    });
+    f.openWorkbenchRoot.mockResolvedValueOnce(root);
+  };
+  try {
+    prepare(created);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [f.root, created] });
+    await f.document.select(
+      f.context,
+      {
+        accountId: f.accountId,
+        selection,
+        operationId: created.threadId,
+      },
+      f.lifetime,
+    );
+    read.mockResolvedValueOnce({ ...f.directory, roots: [f.root, created] });
+    const refresh = () => f.document.directory(f.context, f.lifetime);
+    expect((await refresh()).roots).toEqual([f.root, created]);
+    expect(read.mock.lastCall?.[4]?.retainThreadId).toBe(f.root.threadId);
+    prepare(created);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [f.root, created] });
+    await f.document.select(
+      f.context,
+      {
+        accountId: f.accountId,
+        selection,
+        operationId: created.threadId,
+      },
+      f.lifetime,
+    );
+    expect(read.mock.lastCall?.[4]?.retainThreadId).toBe(f.root.threadId);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [created] });
+    expect((await refresh()).roots).toEqual([created]);
+    expect(read.mock.lastCall?.[4]?.retainThreadId).toBe(f.root.threadId);
+    const next = {
+      ...created,
+      threadId: randomUUID(),
+      nativeSessionId: 'next',
+    };
+    prepare(next);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [created, next] });
+    await f.document.select(
+      f.context,
+      { accountId: f.accountId, selection: next },
+      f.lifetime,
+    );
+    read.mockResolvedValueOnce({ ...f.directory, roots: [next] });
+    expect((await refresh()).roots).toEqual([next]);
+    expect(read.mock.lastCall?.[4]?.retainThreadId).toBeUndefined();
+  } finally {
+    await f.owner.close();
+  }
+});
+
+it.each(['transactional', 'standard'] as const)(
+  'reads the creation anchor and active selection together after %s authority waits',
+  async (branch) => {
+    const held = deferred<void>();
+    const releaseRead = deferred<void>();
+    const beforeCommit = deferred<void>();
+    const releaseCommit = deferred<void>();
+    let holdNextCheck = false;
+    async function holdStatus() {
+      if (!holdNextCheck) return;
+      holdNextCheck = false;
+      held.resolve();
+      await releaseRead.promise;
+    }
+    const transactional = branch === 'transactional';
+    const f = await fixture(undefined, undefined, {
+      checkWorkbenchRoute: transactional
+        ? async (_expected, _binding, active, _check, _observe, read) => {
+            await holdStatus();
+            if (read) await read({} as Parameters<typeof read>[0], active);
+          }
+        : undefined,
+    });
+    if (!transactional)
+      f.runningControl.mockImplementation(async () => {
+        await holdStatus();
+        return { host: f.host, jobId: f.jobId };
+      });
+    const { workspaceId, employeeInstanceId } = f.root;
+    const created = {
+      ...f.root,
+      threadId: randomUUID(),
+      nativeSessionId: 'created-while-refresh-held',
+    };
+    const read = vi.mocked(database.readDEntryAccountDirectory);
+    vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+      chosen: created,
+      identity: { ...f.identity, threadId: created.threadId },
+    });
+    f.openWorkbenchRoot.mockResolvedValueOnce(created);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [f.root, created] });
+    read.mockImplementationOnce(
+      async (_context, target, _vm, _active, options) => {
+        expect(target.threadId).toBe(created.threadId);
+        return {
+          ...f.directory,
+          roots:
+            options?.retainThreadId === f.root.threadId
+              ? [f.root, created]
+              : [created],
+        };
+      },
+    );
+    const creating = f.document.select(
+      f.context,
+      {
+        accountId: f.accountId,
+        selection: { workspaceId, employeeInstanceId },
+        operationId: created.threadId,
+      },
+      f.lifetime,
+      async (_receipt, commit) => {
+        beforeCommit.resolve();
+        await releaseCommit.promise;
+        commit();
+      },
+    );
+    let refreshing: Promise<DEntryAccountDirectory> | undefined;
+    try {
+      await beforeCommit.promise;
+      holdNextCheck = true;
+      refreshing = f.document.directory(f.context, f.lifetime);
+      await held.promise;
+      releaseCommit.resolve();
+      const receipt = await creating;
+      releaseRead.resolve();
+      const status = await refreshing;
+      expect(status.revision).toBeGreaterThan(receipt.directory.revision);
+      expect(status.roots).toEqual([f.root, created]);
+    } finally {
+      releaseCommit.resolve();
+      releaseRead.resolve();
+      await Promise.allSettled([creating, refreshing]);
+      await f.owner.close();
+    }
+  },
+);
+
+it('waits for an older in-flight directory after the newest reservation fails', async () => {
+  const connected = deferred<void>();
+  const disconnected = deferred<void>();
+  const reading = deferred<void>();
+  const release = deferred<void>();
+  const delivered = deferred<DEntryAccountDirectory>();
+  let granted: string[] = [];
+  const taskSubscription = vi.mocked(database.subscribeDEntryTaskWakeups);
+  vi.mocked(database.subscribeDEntryEmployeeArchive).mockResolvedValueOnce(
+    async () => {},
+  );
+  taskSubscription.mockReturnValueOnce(async () => {});
+  const f = await fixture(undefined, undefined, {
+    publishedDirectoryRootIds: () => granted,
+    mux() {
+      connected.resolve();
+      return disconnected.promise;
+    },
+  });
+  granted = [f.root.nativeSessionId];
+  const directoryReads = vi.mocked(database.readDEntryAccountDirectory);
+  const resultRead = vi.fn(async () => f.directory);
+  directoryReads
+    .mockResolvedValueOnce(f.directory)
+    .mockImplementationOnce(async () => {
+      reading.resolve();
+      await release.promise;
+      return f.directory;
+    })
+    .mockRejectedValueOnce(Error('newest directory dropped'))
+    .mockImplementationOnce(resultRead);
+  const connection = new AbortController();
+  const mux = f.document.mux({
+    signal: connection.signal,
+    current: async () => f.context,
+    incoming: (async function* () {})(),
+    async send() {},
+    async publish(result) {
+      const snapshot = await result;
+      if (snapshot.taskStatusFor) delivered.resolve(snapshot);
+    },
+  });
+  try {
+    await connected.promise;
+    const older = f.document.directory(f.context, f.lifetime);
+    await reading.promise;
+    await expect(f.document.directory(f.context, f.lifetime)).rejects.toThrow(
+      'newest directory dropped',
+    );
+    taskSubscription.mock.lastCall![1].receive({
+      personId: f.identity.personId,
+      kind: 'settled',
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(resultRead).not.toHaveBeenCalled();
+    release.resolve();
+    expect((await delivered.promise).revision).toBe((await older).revision);
+    expect(resultRead).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    connection.abort();
+    disconnected.resolve();
+    await Promise.allSettled([mux]);
+    await f.owner.close();
+  }
+});
+
+it.each([true, false])(
+  'replays a superseded task wake with a newer publication succeeding=%s',
+  async (succeeds) => {
+    const connected = deferred<void>();
+    const disconnected = deferred<void>();
+    const reading = deferred<void>();
+    const release = deferred<void>();
+    const delivered = deferred<DEntryAccountDirectory>();
+    let granted: string[] = [];
+    const archiveSubscription = vi.mocked(
+      database.subscribeDEntryEmployeeArchive,
+    );
+    const taskSubscription = vi.mocked(database.subscribeDEntryTaskWakeups);
+    archiveSubscription.mockResolvedValueOnce(async () => {});
+    taskSubscription.mockReturnValueOnce(async () => {});
+    const f = await fixture(undefined, undefined, {
+      publishedDirectoryRootIds: () => granted,
+      mux() {
+        connected.resolve();
+        return disconnected.promise;
+      },
+    });
+    const directoryReads = vi.mocked(database.readDEntryAccountDirectory);
+    granted = [f.root.nativeSessionId];
+    const newId = 'another-granted-root';
+    const connection = new AbortController();
+    const published: DEntryAccountDirectory[] = [];
+    directoryReads
+      .mockResolvedValueOnce(f.directory)
+      .mockImplementationOnce(
+        async (_context, _selection, _vm, _signal, query) => {
+          expect(query?.nativeSessionIds).toEqual([f.root.nativeSessionId]);
+          reading.resolve();
+          await release.promise;
+          return f.directory;
+        },
+      )
+      .mockImplementationOnce(async () => {
+        if (!succeeds) throw Error('Reserved directory did not publish');
+        return f.directory;
+      })
+      .mockImplementationOnce(
+        async (_context, _selection, _vm, _signal, query) => {
+          expect(query?.nativeSessionIds).toEqual([
+            succeeds ? newId : f.root.nativeSessionId,
+          ]);
+          return f.directory;
+        },
+      );
+    const mux = f.document.mux({
+      signal: connection.signal,
+      current: async () => f.context,
+      incoming: (async function* () {})(),
+      async send() {},
+      async publish(result) {
+        const snapshot = await result;
+        published.push(snapshot);
+        if (snapshot.taskStatusFor) delivered.resolve(snapshot);
+      },
+    });
+    try {
+      await connected.promise;
+      const wake = taskSubscription.mock.lastCall![1];
+      wake.receive({ personId: f.identity.personId, kind: 'settled' });
+      await reading.promise;
+      const status = f.document.directory(f.context, f.lifetime);
+      let latest: DEntryAccountDirectory;
+      if (succeeds) {
+        latest = await status;
+        granted = [newId];
+      } else {
+        await expect(status).rejects.toThrow(
+          'Reserved directory did not publish',
+        );
+        latest = published[0]!;
+      }
+      release.resolve();
+      expect(await delivered.promise).toMatchObject({
+        revision: latest.revision,
+        taskStatusFor: [succeeds ? newId : f.root.nativeSessionId],
+      });
+      expect(published).toHaveLength(2);
+    } finally {
+      release.resolve();
+      connection.abort();
+      disconnected.resolve();
+      await Promise.allSettled([mux]);
+      await f.owner.close();
+    }
+  },
+);
 
 async function brandMediaFixture() {
   const f = await fixture();

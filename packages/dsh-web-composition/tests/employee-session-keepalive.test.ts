@@ -5,10 +5,7 @@ import type {
 } from '@deepseek-ai/dsh-api-session-controller/client';
 import { expect, it, vi } from 'vitest';
 import type { AccountWorkbenchDirectory } from '../../../apps/web/lib/d-entry/account-workbench';
-import {
-  bindEmployeeSessionKeepalive,
-  DEFAULT_SESSION_KEEPALIVE_CAPACITY,
-} from '../src/employee-session-keepalive';
+import { bindEmployeeSessionKeepalive } from '../src/employee-session-keepalive';
 
 function source<T>(initial: T) {
   let value = initial;
@@ -26,7 +23,7 @@ function source<T>(initial: T) {
   };
 }
 
-function fixture(sessionKeepaliveCapacity?: number, count = 17) {
+function fixture(count = 7) {
   const principal = { organizationId: 'org', personId: 'viewer', vmId: 'vm' };
   const workspaceId = 'workspace';
   const nativeWorkspaceId = 'native-workspace';
@@ -82,48 +79,57 @@ function fixture(sessionKeepaliveCapacity?: number, count = 17) {
     archivedSessionIds: [] as typeof ids,
     items: [{ workspaceId: nativeWorkspaceId, sessionIds: ids }],
   });
-  const states = ids.map(() => source({ openState: 'open' as OpenState }));
-  const journals = ids.map((id, index) =>
-    source({
-      entries: [
-        {
-          type: 'event',
-          event: {
-            type: 'user/message',
-            seq: index + 1,
-            data: {
-              role: 'user',
-              source: { kind: 'user' },
-              content: [{ type: 'text', text: 'question ' + id }],
-            },
-          },
-        },
-      ],
-    }),
+  const states = ids.map(() =>
+    source({ openState: 'open' as OpenState, running: false }),
   );
   const bindings = states.map((session, index) => ({
     session,
-    eventSource: journals[index],
+    sessionId: ids[index]!,
   }));
+  const main = new Set<number>();
+  const background = new Set<number>();
+  const budget = source(count);
+  const releases: number[] = [];
   const lifetime = new AbortController();
   let host = new AbortController();
   let hostGeneration = 'host-1';
-  const retain = vi.fn();
+  const retain = vi.fn((id: (typeof ids)[number]) => {
+    const index = ids.indexOf(id);
+    const binding = bindings[index];
+    expect(main.has(index)).toBe(true);
+    background.add(index);
+    return {
+      binding,
+      ready: Promise.resolve(binding),
+      release() {
+        expect(background.delete(index)).toBe(true);
+        releases.push(index);
+      },
+    };
+  });
   const ctx = {
     workspaces: { list: workspaces },
     sessions: {
       list: catalog,
       retain,
       binding: (id: (typeof ids)[number]) => bindings[ids.indexOf(id)],
+      retainInfo(id: (typeof ids)[number]) {
+        return {
+          getSnapshot: () => ({
+            retainedBy: { mainView: main.has(ids.indexOf(id)) ? 1 : undefined },
+          }),
+        };
+      },
     },
   } as unknown as Pick<Context, 'sessions' | 'workspaces'>;
   const keepalive = bindEmployeeSessionKeepalive(
     ctx,
     {
       principal,
-      ...(sessionKeepaliveCapacity !== undefined && {
-        sessionKeepaliveCapacity,
-      }),
+      sessionMuxBudget: {
+        seats: budget.getSnapshot,
+        subscribe: budget.subscribe,
+      },
       getDirectory: directory.getSnapshot,
       subscribeDirectory: directory.subscribe,
       sessionDisplayAuthority: () => ({
@@ -143,12 +149,28 @@ function fixture(sessionKeepaliveCapacity?: number, count = 17) {
     catalog,
     directory,
     lifetime,
-    journals,
-    capture: (index: number, position?: number) =>
-      keepalive.capture(roots[index]!, position),
-    get: (index: number) => keepalive.get(roots[index]!),
-    touch: (index: number) => keepalive.touch(roots[index]!),
-    setCapacity: keepalive.setCapacity,
+    releases,
+    main,
+    background,
+    start: (next: number, previous?: number) =>
+      keepalive.beginHandoff(
+        roots[next]!,
+        previous === undefined ? undefined : roots[previous],
+      ),
+    finish: (next: number, previous?: number) =>
+      keepalive.finishHandoff(
+        roots[next]!,
+        previous === undefined ? undefined : roots[previous],
+      ),
+    switch(next: number, previous: number) {
+      main.add(previous);
+      keepalive.beginHandoff(roots[next]!, roots[previous]);
+      main.delete(previous);
+      main.add(next);
+      keepalive.finishHandoff(roots[next]!, roots[previous]);
+    },
+    has: (index: number) => keepalive.has(roots[index]!),
+    limit: budget.publish,
     reconnect() {
       host.abort();
       hostGeneration = 'host-2';
@@ -157,84 +179,71 @@ function fixture(sessionKeepaliveCapacity?: number, count = 17) {
   };
 }
 
-it('holds a 13-session working set without retaining any native session', () => {
-  expect(DEFAULT_SESSION_KEEPALIVE_CAPACITY).toBe(13);
+it('transfers the same binding to the main view before releasing its lease', () => {
   const f = fixture();
-  for (let i = 0; i < 13; i++) f.capture(i, i * 10);
-  for (let i = 0; i < 13; i++) {
-    expect(f.get(i)).toEqual({
-      cursor: i + 1,
-      scrollFromEnd: i * 10,
-      messages: [{ role: 'user', text: 'question native-' + i, seq: i + 1 }],
-    });
-  }
-  f.touch(0);
-  f.capture(13);
-  expect(f.get(1)).toBeUndefined();
-  expect(f.get(0)?.cursor).toBe(1);
-  expect(f.retain).not.toHaveBeenCalled();
+  f.main.add(0);
+  f.start(1, 0);
+  expect(f.background.has(0)).toBe(true);
+  f.main.delete(0);
+  f.main.add(1);
+  f.finish(1, 0);
+  expect(f.has(0)).toBe(true);
+  f.start(0, 1);
+  expect(f.background.has(0)).toBe(true);
+  f.main.add(0);
+  f.main.delete(1);
+  f.finish(0, 1);
+  expect(f.background.has(0)).toBe(false);
+  expect(f.main.has(0)).toBe(true);
+  expect(f.releases).toEqual([0]);
+  expect(f.has(1)).toBe(true);
 });
 
-it('bounds large messages and entries while covering the full working set', () => {
-  const f = fixture(16);
-  for (let i = 0; i < 16; i++) {
-    f.journals[i]!.publish({
-      entries: Array.from({ length: 40 }, (_, j) => ({
-        type: 'event',
-        event: {
-          seq: j + 1,
-          type: 'user/message',
-          data: {
-            role: 'user',
-            source: { kind: 'user' },
-            content: [{ type: 'text', text: '测'.repeat(100_000) }],
-          },
-        },
-      })),
-    });
-    f.capture(i);
-  }
-  let bytes = 0;
-  for (let i = 0; i < 16; i++) {
-    const snapshot = f.get(i);
-    expect(snapshot?.messages).toHaveLength(10);
-    bytes += new TextEncoder().encode(JSON.stringify(snapshot)).length;
-  }
-  expect(bytes).toBeLessThan(1024 * 1024);
-  f.setCapacity(2);
-  expect(f.get(13)).toBeUndefined();
-  expect(f.get(15)).toBeDefined();
+it('yields the earliest idle leases before running work as mux pressure changes', () => {
+  const f = fixture();
+  f.states[0]!.publish({ openState: 'open', running: true });
+  for (let i = 0; i < 5; i++) f.switch(i + 1, i);
+  f.limit(2);
+  expect(f.releases).toEqual([1, 2, 3]);
+  expect([...f.background]).toEqual([0, 4]);
+  f.limit(1);
+  expect([...f.background]).toEqual([0]);
+  f.states[0]!.publish({ openState: 'open', running: false });
+  f.limit(0);
+  expect([...f.background]).toEqual([]);
 });
 
-it('purges on grant withdrawal, archive, authoritative catalog removal and Host change', () => {
+it('keeps metadata refreshes and releases on archive, read withdrawal, Host change and logout', () => {
   const f = fixture();
-  for (let i = 0; i < 5; i++) f.capture(i);
+  for (let i = 0; i < 5; i++) f.switch(i + 1, i);
+  f.directory.publish({ ...f.directory.getSnapshot() });
+  expect(f.background.size).toBe(5);
   f.grants[0]!.abort();
   f.workspaces.publish({
     ...f.workspaces.getSnapshot(),
     archivedSessionIds: [f.ids[1]!],
   });
   f.catalog.publish({ phase: 'pending', ids: [] });
-  expect(f.get(2)).toBeDefined();
+  expect(f.has(2)).toBe(true);
   f.catalog.publish({
     phase: 'ready',
     ids: f.ids.filter((id) => id !== f.ids[2]),
   });
-  expect([0, 1, 2].map(f.get)).toEqual([undefined, undefined, undefined]);
+  expect([0, 1, 2].map(f.has)).toEqual([false, false, false]);
   f.reconnect();
-  expect([3, 4].map(f.get)).toEqual([undefined, undefined]);
-  f.capture(4);
-  expect(f.get(4)).toBeDefined();
+  expect(f.background.size).toBe(0);
+  f.switch(5, 4);
+  expect(f.has(4)).toBe(true);
   f.lifetime.abort();
-  expect(f.get(4)).toBeUndefined();
+  expect(f.background.size).toBe(0);
 });
 
-it('drops a snapshot when the employee version changes and skips incomplete native histories', () => {
+it('releases a changed employee version and skips incomplete native histories', () => {
   const f = fixture();
-  f.capture(0);
-  f.states[1]!.publish({ openState: 'loading' });
-  f.capture(1);
-  expect(f.get(1)).toBeUndefined();
+  f.switch(1, 0);
+  f.states[1]!.publish({ openState: 'loading', running: false });
+  f.switch(2, 1);
+  expect(f.has(1)).toBe(false);
   const directory = f.directory.getSnapshot();
   f.directory.publish({
     ...directory,
@@ -246,5 +255,5 @@ it('drops a snapshot when the employee version changes and skips incomplete nati
       })),
     },
   });
-  expect(f.get(0)).toBeUndefined();
+  expect(f.has(0)).toBe(false);
 });

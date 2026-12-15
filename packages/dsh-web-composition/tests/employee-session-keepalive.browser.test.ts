@@ -5,8 +5,10 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
+import type { createAccountBlankIntents } from '../../../apps/web/lib/d-entry/account-workbench-browser';
 import type { AccountWorkbenchDirectory } from '../../../apps/web/lib/d-entry/account-workbench';
 import { startInstalledProfile } from './installed-profile';
+import { deliveryName } from './native-history.mjs';
 
 type Seed = {
   sessionId: string;
@@ -17,30 +19,39 @@ type Seed = {
 
 declare global {
   interface Window {
+    __blankCreationIntents: ReturnType<typeof createAccountBlankIntents>;
     __sessionKeepaliveFixture: {
       ids: string[];
       remove(index: number): void;
       revoke(index: number): void;
+      regrant(index: number): void;
       resetReadAuthority(): void;
+      setSeats(seats: number): void;
+      setLongTitle(index: number, title: string): void;
       logout(): void;
     };
     __sessionKeepalive: {
-      snapshots(): number[];
+      background(): number[];
       refreshCatalog(): Promise<void>;
       live(): number[];
       retained(nativeId: string): Record<string, number>;
-      setCapacity(value: number): number[];
-      measureNextClick(text: string): void;
-      paint(): Promise<number>;
-      holdOpen(id: string): Promise<void>;
-      watchHotSelection(): void;
-      releaseHotSelection(): number;
+      state(
+        nativeId: string,
+      ): { openState: string; running: boolean } | undefined;
+      sample(id: string): unknown;
+      watchFirstFrame(id: string): void;
+      firstFrame(): Promise<{
+        frame: unknown;
+        sameBinding: boolean;
+        dropped: boolean;
+        missing: boolean;
+      }>;
     };
   }
 }
 
 it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
-  'rotates thirteen recent histories, cancels superseded native loading, and clears withdrawn snapshots',
+  'mounts native cold and warm history, yields mux seats, and withdraws native leases',
   { timeout: 150_000 },
   async () => {
     const host = await startInstalledProfile(
@@ -77,7 +88,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const rows = JSON.parse(
             await readFile(join(fixture, 'keepalive.json'), 'utf8'),
           ) as Seed[];
-          expect(rows).toHaveLength(16);
+          expect(rows).toHaveLength(17);
           return rows;
         },
         { timeout: 15000 },
@@ -90,11 +101,20 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const context = await browser.newContext({
           viewport: { width: 1440, height: 900 },
         });
+        const registry = await build({
+          stdin: {
+            contents: `import { createAccountBlankIntents } from "./apps/web/lib/d-entry/account-workbench-browser.ts";
+              window.__blankCreationIntents = createAccountBlankIntents();`,
+            resolveDir: process.cwd(),
+          },
+          bundle: true,
+          write: false,
+          loader: { '.module.css': 'empty', '.css': 'empty' },
+          logLevel: 'silent',
+        });
+        await context.addInitScript({ content: registry.outputFiles[0]!.text });
         const page = await context.newPage();
         page.setDefaultTimeout(8000);
-        await page.route('https://example.invalid/**', (route) =>
-          route.abort(),
-        );
         await page.goto(host.authUrl);
         const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
         if (await proceed.isVisible()) await proceed.click();
@@ -104,7 +124,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           threadIds,
         }: {
           seeds: Seed[];
-          ids: readonly [string, string, string, string, string];
+          ids: readonly [string, string, string, string, string, string];
           threadIds: string[];
         }) {
           const [
@@ -113,6 +133,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             vmId,
             workspaceId,
             employeeInstanceId,
+            loginSessionId,
           ] = ids;
 
           const principal = { organizationId, personId, vmId };
@@ -121,6 +142,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           let authority = new AbortController();
           const grants = seeds.map(() => new AbortController());
           const listeners = new Set<() => void>();
+          const budgets = new Set<() => void>();
+          let seats = 6;
           const roots = seeds.map((seed, i) => ({
             target: {
               ...principal,
@@ -168,10 +191,18 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           };
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
             principal,
+            loginSessionId,
             signal: owner.signal,
             queryReadAuthority: () => authority.signal,
+            sessionMuxBudget: {
+              seats: () => seats,
+              subscribe(listener) {
+                budgets.add(listener);
+                return () => budgets.delete(listener);
+              },
+            },
             sessionDisplayAuthority: () => ({
-              login: 'fixture-login',
+              login: loginSessionId,
               hostGeneration: 'fixture-host',
               signal: owner.signal,
             }),
@@ -181,6 +212,28 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               threadId: first.threadId,
             },
             sidebar: { openEmployeeSettings() {} },
+            async antCollab(root, _wanted, signal) {
+              signal.throwIfAborted();
+              if (root.nativeSessionId !== seeds[15]!.sessionId)
+                throw new DOMException(
+                  'No fixture team grant',
+                  'NotAllowedError',
+                );
+              return {
+                enabled: true,
+                revision: 1,
+                grantEpoch: version,
+                rootProof: 'A'.repeat(43),
+              };
+            },
+            async readDelegationTeam(root, signal) {
+              signal.throwIfAborted();
+              return {
+                lead: { ...root, employeeName: '验收员工' },
+                leadRunning: false,
+                tasks: [],
+              };
+            },
             getDirectory: () => directory,
             subscribeDirectory(listener) {
               listeners.add(listener);
@@ -213,6 +266,42 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               for (const listener of listeners) listener();
             },
             revoke: (index) => grants[index]!.abort(),
+            regrant(index) {
+              grants[index] = new AbortController();
+              roots[index] = {
+                ...roots[index]!,
+                signal: grants[index]!.signal,
+              };
+              directory = {
+                ...directory,
+                roots: directory.roots.map((root) =>
+                  root.target === roots[index]!.target ? roots[index]! : root,
+                ),
+              };
+              for (const listener of listeners) listener();
+            },
+            setLongTitle(index, title) {
+              directory = {
+                ...directory,
+                workspace: {
+                  ...directory.workspace,
+                  sessions: directory.workspace.sessions.map((row) =>
+                    row.id === roots[index]!.target.threadId
+                      ? {
+                          ...row,
+                          title,
+                          nativeTask: { state: 'failed', terminalTurn: 1 },
+                        }
+                      : row,
+                  ),
+                },
+              };
+              listeners.forEach((listener) => listener());
+            },
+            setSeats(value) {
+              seats = value;
+              budgets.forEach((listener) => listener());
+            },
             resetReadAuthority() {
               authority.abort();
               authority = new AbortController();
@@ -228,20 +317,35 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const storage = await build({
           stdin: {
             contents: `import { installAccountWorkbenchDraftStorage } from ${JSON.stringify(storageAdapter)};
-              installAccountWorkbenchDraftStorage({ ...window.__ALLRICE_ACCOUNT_WORKBENCH__, loginSessionId: 'fixture-login' });`,
+              installAccountWorkbenchDraftStorage(window.__ALLRICE_ACCOUNT_WORKBENCH__);`,
             resolveDir: process.cwd(),
           },
           bundle: true,
           format: 'iife',
           write: false,
         });
+        const accountIds = Array.from({ length: 6 }, () => randomUUID());
         await context.addInitScript({
           content: `(${installFixture.toString()})(${JSON.stringify({
             seeds,
-            ids: Array.from({ length: 5 }, () => randomUUID()),
+            ids: accountIds,
             threadIds: seeds.map(() => randomUUID()),
           })});\n${storage.outputFiles[0]!.text}`,
         });
+        await page.route(/\/team-task-plugin\?/, (route) =>
+          route.fulfill({
+            json: {
+              installed: true,
+              revision: 1,
+              enabledEmployeeIds: [
+                new URL(route.request().url()).pathname.split('/').at(-2),
+              ],
+            },
+          }),
+        );
+        await page.route(/\/deliverables\?.*projection=unread/, (route) =>
+          route.fulfill({ json: { viewerId: accountIds[1], objectIds: [] } }),
+        );
 
         let hiddenFromCatalog: string | undefined;
         await page.route('**/api/session/list', async (route) => {
@@ -260,6 +364,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const browserErrors: string[] = [];
         let delaySession: string | undefined;
         const cold = Promise.withResolvers<void>();
+        const delayedHistory = Promise.withResolvers<void>();
+        const teamHistory = Promise.withResolvers<void>();
         const childId = 'session-00000000-0000-4000-8000-000000000037';
         let childTimeouts = 0;
         let failChildOnce = true;
@@ -323,9 +429,18 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               typeof data === 'string' && data.startsWith('{')
                 ? JSON.parse(data)
                 : {};
-            if (delayed.has(streamId)) return;
+            if (delayed.has(streamId)) {
+              void delayedHistory.promise.then(() => {
+                if (streams.has(streamId)) socket.send(data);
+              });
+              return;
+            }
             if (streams.get(streamId) === seeds[1]!.sessionId)
               void cold.promise.then(() => {
+                if (streams.has(streamId)) socket.send(data);
+              });
+            else if (streams.get(streamId) === seeds[15]!.sessionId)
+              void teamHistory.promise.then(() => {
                 if (streams.has(streamId)) socket.send(data);
               });
             else socket.send(data);
@@ -337,7 +452,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               message.text().split('\n', 2).join('\n').slice(0, 450),
             );
           if (/session reference.*is released/i.test(message.text()))
-            referenceErrors.push(message.text());
+            referenceErrors.push(message.text().split('\n', 1)[0]!);
         });
         page.on('pageerror', (error) => {
           browserErrors.push(error.message);
@@ -374,148 +489,172 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               );
             });
         }
-        const snapshots = () =>
-          page.evaluate(() => window.__sessionKeepalive.snapshots());
+        const background = () =>
+          page.evaluate(() => window.__sessionKeepalive.background());
         await history(0);
-        await page.getByRole('button', { name: '展开其余 11 个会话' }).click();
+        await page.getByRole('button', { name: '展开其余 12 个会话' }).click();
         await show(1);
-        await page
-          .getByRole('heading', { name: seeds[1]!.title, exact: true })
+        const nativeHeader = page
+          .locator('header[data-window-drag="true"]')
+          .filter({ hasText: seeds[1]!.title });
+        await nativeHeader.waitFor();
+        await nativeHeader
+          .locator('[data-conversation-header-corner] button')
+          .first()
           .waitFor();
-        await page
-          .getByRole('status')
-          .filter({ hasText: '载入历史...' })
-          .waitFor();
-        await page
-          .getByRole('treeitem', {
-            name: new RegExp(seeds[1]!.title),
-            selected: true,
-          })
-          .waitFor();
-        expect(await page.locator('[data-session-opening]').count()).toBe(0);
+        const loading = page
+          .locator('[data-chat-flow]')
+          .getByText('载入历史…', { exact: true });
+        await loading.waitFor();
+        const placement = await loading.evaluate((node) => {
+          const flow = node.closest('[data-chat-flow]')!;
+          const scroll = flow.parentElement!;
+          const column = flow.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          const text = range.getBoundingClientRect();
+          return {
+            flowTop: column.top - scroll.getBoundingClientRect().top,
+            nativePadding: Number.parseFloat(
+              getComputedStyle(scroll).paddingBlockStart,
+            ),
+            textStart: text.left - column.left,
+            textTop: text.top - column.top,
+            blockSize: node.getBoundingClientRect().height,
+            lineHeight: Number.parseFloat(getComputedStyle(node).lineHeight),
+          };
+        });
+        expect(placement.flowTop).toBeCloseTo(placement.nativePadding, 0);
+        expect(placement.textStart).toBeCloseTo(0, 0);
+        expect(placement.textTop).toBeGreaterThanOrEqual(0);
+        expect(placement.textTop).toBeLessThan(placement.lineHeight);
+        expect(placement.blockSize).toBeCloseTo(placement.lineHeight, 0);
+        expect(await page.locator('[data-composer-card]:visible').count()).toBe(
+          0,
+        );
         expect(
           await page
-            .locator('[data-chat-flow]')
-            .getByText(seeds[0]!.text, { exact: true })
-            .filter({ visible: true })
+            .getByRole('heading', { name: seeds[1]!.title, exact: true })
             .count(),
         ).toBe(0);
         cold.resolve();
         await history(1);
-        for (let i = 2; i < 14; i++) {
-          await show(i);
-          await history(i);
-        }
-        expect(await snapshots()).toEqual([...Array(13).keys()]);
-        expect(
-          await page.evaluate(() => window.__sessionKeepalive.live()),
-        ).toEqual([13]);
-        await expect.poll(() => followCancels).toContain(seeds[0]!.sessionId);
-
-        await page.evaluate(
-          (id) => window.__sessionKeepalive.holdOpen(id),
-          seeds[13]!.sessionId,
-        );
-        await show(12);
-        await history(12);
-        await page.evaluate(() =>
-          window.__sessionKeepalive.watchHotSelection(),
-        );
-        await show(13);
-        await history(13);
-        expect(
-          await page.evaluate(() =>
-            window.__sessionKeepalive.releaseHotSelection(),
-          ),
-        ).toBe(0);
-
-        const samples: number[] = [];
-        for (const i of [...Array(13).keys(), ...Array(13).keys()]) {
-          await page.evaluate(
-            (text) => window.__sessionKeepalive.measureNextClick(text),
-            seeds[i]!.text,
-          );
-          await show(i);
-          samples.push(
-            await page.evaluate(() => window.__sessionKeepalive.paint()),
-          );
-          await history(i);
-        }
-        const sorted = [...samples].sort((a, b) => a - b);
-        console.log(
-          'session-snapshot-browser',
-          JSON.stringify({
-            chromium: browser.version(),
-            samples,
-            p50: sorted[Math.ceil(samples.length * 0.5) - 1],
-            p95: sorted[Math.ceil(samples.length * 0.95) - 1],
-          }),
-        );
-
-        delaySession = seeds[3]!.sessionId;
-        await show(3);
-        await page
-          .locator('[data-allrice-session-snapshot]')
-          .getByText(seeds[3]!.text, { exact: true })
-          .waitFor();
-        const snapshot = page.locator('[data-allrice-session-snapshot]');
-        await snapshot.getByRole('heading', { name: '快照示例' }).waitFor();
-        await snapshot.getByRole('cell', { name: '42' }).waitFor();
-        await snapshot.getByRole('link', { name: '来源' }).waitFor();
-        expect(
-          await snapshot.locator('strong').filter({ hasText: '重点' }).count(),
-        ).toBe(1);
-        expect(await snapshot.locator('img').count()).toBe(0);
-        expect(
-          await snapshot.locator('[data-role="user"]').evaluate((element) => {
-            const style = getComputedStyle(element);
-            return [style.backgroundColor, style.padding];
-          }),
-        ).toEqual([
-          expect.not.stringMatching(/^(transparent|rgba\(0, 0, 0, 0\))$/),
-          '10px 16px',
-        ]);
-        const loadingCount = followOpens.filter(
-          (id) => id === delaySession,
-        ).length;
-        const cancelsBefore = followCancels.filter(
-          (id) => id === delaySession,
-        ).length;
-        await show(4);
-        await history(4);
-        await expect
-          .poll(() => followCancels.filter((id) => id === delaySession).length)
-          .toBe(cancelsBefore + 1);
-        delaySession = undefined;
+        await show(2);
+        await history(2);
         await show(3);
         await history(3);
+        await page
+          .locator('[data-chat-flow-kind="turn-error"]')
+          .getByRole('status')
+          .getByText('HTTP_400', { exact: true })
+          .waitFor()
+          .catch(async (error: unknown) => {
+            throw Error(await page.locator('[data-chat-flow]').innerText(), {
+              cause: error,
+            });
+          });
+        await expect.poll(background).toEqual([0, 1, 2]);
         expect(
-          followOpens.filter((id) => id === seeds[3]!.sessionId),
-        ).toHaveLength(loadingCount + 1);
+          await page.evaluate(() => window.__sessionKeepalive.live()),
+        ).toEqual([3]);
 
-        expect(await snapshots()).toContain(4);
-        denyMainOnce = seeds[4]!.sessionId;
-        await show(4);
-        await expect
-          .poll(async () => (await snapshots()).includes(4))
-          .toBe(false);
+        for (const i of [0, 1, 2, 3, 2, 1, 0]) {
+          const id = seeds[i]!.sessionId;
+          const count = followOpens.filter(
+            (followed) => followed === id,
+          ).length;
+          await page.evaluate(
+            (id) => window.__sessionKeepalive.watchFirstFrame(id),
+            id,
+          );
+          await show(i);
+          const first = await page.evaluate(() =>
+            window.__sessionKeepalive.firstFrame(),
+          );
+          await history(i);
+          expect(first).toEqual({
+            frame: await page.evaluate(
+              (id) => window.__sessionKeepalive.sample(id),
+              id,
+            ),
+            sameBinding: true,
+            dropped: false,
+            missing: false,
+          });
+          expect(
+            followOpens.filter((followed) => followed === id),
+          ).toHaveLength(count);
+        }
+        expect(referenceErrors).toEqual([]);
+        await page.evaluate(() => window.__sessionKeepaliveFixture.setSeats(2));
+        await expect.poll(background).toEqual([1, 2]);
+        await expect.poll(() => followCancels).toContain(seeds[3]!.sessionId);
+
         delaySession = seeds[4]!.sessionId;
-        const attemptsBefore = followOpens.filter(
-          (id) => id === delaySession,
-        ).length;
         await show(4);
-        await expect
-          .poll(() => followOpens.filter((id) => id === delaySession).length)
-          .toBe(attemptsBefore + 1);
+        await loading.waitFor();
+        await expect.poll(() => followOpens).toContain(delaySession);
+        const delayedId = delaySession;
         expect(
-          await page
-            .locator('[data-allrice-session-snapshot]')
-            .getByText(seeds[4]!.text)
-            .count(),
-        ).toBe(0);
+          await page.evaluate(
+            (id) => window.__sessionKeepalive.state(id),
+            delayedId,
+          ),
+        ).toEqual({ openState: 'loading', running: true });
+        await show(1);
+        await history(1);
+        const retainedLoading = await page.evaluate(
+          (id) => window.__sessionKeepalive.retained(id),
+          delayedId,
+        );
+        expect(retainedLoading.mainView).toBeUndefined();
+        expect(retainedLoading.allriceAccountBackground).toBeUndefined();
+        // Native command and skill catalogs may still own their opening reads.
+        delayedHistory.resolve();
+        await expect.poll(() => followCancels).toContain(delayedId);
         delaySession = undefined;
-        await show(8);
-        await history(8);
+
+        await show(4);
+        await history(4);
+        await show(1);
+        await history(1);
+        expect(await background()).toContain(4);
+        const runningFollows = followOpens.filter((id) => id === delayedId);
+        await page.evaluate(
+          (id) => window.__sessionKeepalive.watchFirstFrame(id),
+          delayedId,
+        );
+        await show(4);
+        const runningFrame = await page.evaluate(() =>
+          window.__sessionKeepalive.firstFrame(),
+        );
+        expect(runningFrame).toEqual({
+          frame: await page.evaluate(
+            (id) => window.__sessionKeepalive.sample(id),
+            delayedId,
+          ),
+          sameBinding: true,
+          dropped: false,
+          missing: false,
+        });
+        expect(followOpens.filter((id) => id === delayedId)).toEqual(
+          runningFollows,
+        );
+        await show(1);
+        await history(1);
+        await writeFile(join(fixture, 'release-keepalive-run'), '');
+        await page
+          .getByRole('treeitem', { name: /保活会话 5/ })
+          .locator('[data-state="done"]')
+          .waitFor();
+
+        denyMainOnce = seeds[5]!.sessionId;
+        await show(5);
+        await page
+          .getByRole('status')
+          .filter({ hasText: '当前会话不可用。' })
+          .waitFor();
+        expect(await background()).not.toContain(5);
         await show(3);
         await history(3);
 
@@ -553,6 +692,91 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await show(3);
         await history(3);
 
+        const longTitle =
+          '首字不能被状态挡住，跟踪非常长的历史标题在侧栏里的几何位置';
+        await page.evaluate(
+          (title) => window.__sessionKeepaliveFixture.setLongTitle(6, title),
+          longTitle,
+        );
+        const row = page.getByRole('treeitem', { name: /首字不能被状态挡住/ });
+        const geometry = () =>
+          row.evaluate((node) => {
+            const icon = node.children[0]!.querySelector(
+              '[data-session-outcome]',
+            )!.getBoundingClientRect();
+            const title = node.children[1] as HTMLSpanElement;
+            const range = document.createRange();
+            range.setStart(title.firstChild!, 0);
+            range.setEnd(title.firstChild!, 1);
+            return {
+              gap: range.getBoundingClientRect().left - icon.right,
+              scroll: title.scrollLeft,
+              overflow: getComputedStyle(title).textOverflow,
+            };
+          });
+        for (const reducedMotion of ['no-preference', 'reduce'] as const) {
+          await page.emulateMedia({ reducedMotion });
+          await page.mouse.move(700, 60);
+          await row.hover();
+          await expect
+            .poll(async () => (await geometry()).scroll)
+            .toBeGreaterThan(8);
+          // Select while the native marquee is still displaced under the pointer.
+          await row.press('Enter');
+          await row.and(page.locator('[aria-selected="true"]')).waitFor();
+          expect(await geometry()).toMatchObject({
+            scroll: 0,
+            overflow: 'ellipsis',
+          });
+          expect((await geometry()).gap).toBeGreaterThanOrEqual(0);
+          await page.mouse.move(700, 60);
+          await row.hover();
+          await history(6);
+          expect(await geometry()).toMatchObject({
+            scroll: 0,
+            overflow: 'ellipsis',
+          });
+          expect((await geometry()).gap).toBeGreaterThanOrEqual(0);
+          await show(3);
+          await history(3);
+        }
+
+        await show(16);
+        await history(16);
+        const document = page.locator('[data-chat-flow]');
+        await document.getByText(deliveryName, { exact: true }).waitFor();
+        await document
+          .locator('[data-chat-flow-kind="turn-process"]')
+          .first()
+          .waitFor();
+        await show(3);
+        await history(3);
+        const documentId = seeds[16]!.sessionId;
+        const documentFollows = followOpens.filter(
+          (id) => id === documentId,
+        ).length;
+        await page.evaluate(
+          (id) => window.__sessionKeepalive.watchFirstFrame(id),
+          documentId,
+        );
+        await show(16);
+        expect(
+          await page.evaluate(() => window.__sessionKeepalive.firstFrame()),
+        ).toEqual({
+          frame: await page.evaluate(
+            (id) => window.__sessionKeepalive.sample(id),
+            documentId,
+          ),
+          sameBinding: true,
+          dropped: false,
+          missing: false,
+        });
+        expect(followOpens.filter((id) => id === documentId)).toHaveLength(
+          documentFollows,
+        );
+        await show(3);
+        await history(3);
+
         const second = await context.newPage();
         second.setDefaultTimeout(8000);
         try {
@@ -584,6 +808,65 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             );
           expect(await saved(page)).toBe(seeds[3]!.sessionId);
           expect(await saved(second)).toBe(seeds[2]!.sessionId);
+          const intentScope = crypto.randomUUID();
+          const claim = (tab: typeof page, anchor: string) =>
+            tab.evaluate(
+              ({ scope, anchor }) =>
+                window.__blankCreationIntents.claim(
+                  scope,
+                  anchor,
+                  false,
+                  new AbortController().signal,
+                  () => true,
+                ),
+              { scope: intentScope, anchor },
+            );
+          const [first, repeat] = await Promise.all([
+            claim(page, 'original-anchor'),
+            claim(second, 'original-anchor'),
+          ]);
+          expect(repeat).toBe(first);
+          await page.evaluate(
+            ({ scope, first }) =>
+              window.__blankCreationIntents.change(
+                scope,
+                first,
+                'sending',
+                new AbortController().signal,
+                'fixture-first-request',
+              ),
+            { scope: intentScope, first },
+          );
+          expect(await claim(second, 'other-anchor')).not.toBe(first);
+          await second.reload();
+          expect(await claim(second, first)).toBe(first);
+          const transition = (
+            phase: 'sending' | 'retired' | 'accepted',
+            requestId: string,
+          ) =>
+            page.evaluate(
+              ({ scope, first, phase, requestId }) =>
+                window.__blankCreationIntents.change(
+                  scope,
+                  first,
+                  phase,
+                  new AbortController().signal,
+                  requestId,
+                ),
+              { scope: intentScope, first, phase, requestId },
+            );
+          await transition('retired', 'fixture-first-request');
+          const nextFromSameAnchor = await claim(second, 'original-anchor');
+          expect(nextFromSameAnchor).not.toBe(first);
+          await transition('sending', 'fixture-retry-request');
+          await transition('retired', 'fixture-first-request');
+          await second.reload();
+          expect(await claim(second, first)).toBe(first);
+          await transition('accepted', 'fixture-retry-request');
+          expect(await claim(second, 'original-anchor')).toBe(
+            nextFromSameAnchor,
+          );
+          expect(await claim(second, first)).not.toBe(first);
         } finally {
           await second.close();
         }
@@ -591,33 +874,20 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(
           await page.evaluate(() => {
             window.__sessionKeepaliveFixture.remove(1);
-            return window.__sessionKeepalive.snapshots();
+            return window.__sessionKeepalive.background();
           }),
         ).not.toContain(1);
         expect(
           await page.evaluate(() => {
             window.__sessionKeepaliveFixture.resetReadAuthority();
-            return window.__sessionKeepalive.snapshots();
+            return window.__sessionKeepalive.background();
           }),
         ).toEqual([]);
         await show(7);
         await history(7);
-        expect(await snapshots()).toContain(3);
-        delaySession = seeds[3]!.sessionId;
-        await show(3);
-        await page
-          .locator('[data-allrice-session-snapshot]')
-          .getByText(seeds[3]!.text)
-          .waitFor();
+        expect(await background()).toContain(3);
         await page.evaluate(() => window.__sessionKeepaliveFixture.revoke(3));
-        await page
-          .getByRole('status')
-          .filter({ hasText: '当前会话不可用。' })
-          .waitFor();
-        expect(await snapshots()).not.toContain(3);
-        expect(
-          await page.locator('[data-allrice-session-snapshot]').count(),
-        ).toBe(0);
+        await expect.poll(background).not.toContain(3);
         await show(14);
         await history(14);
         expect(
@@ -631,10 +901,50 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .innerText(),
         ).not.toContain('abcdefab-1234-4123-a123-abcdefabcdef');
         await show(15);
+        await loading.waitFor();
+        const teamHeader = page
+          .locator('[data-slot="main.conversation"]')
+          .filter({
+            has: page.locator(
+              `[data-conversation-content][data-conversation-session="${seeds[15]!.sessionId}"]`,
+            ),
+          })
+          .locator('header[data-window-drag="true"]');
+        const teamAction = teamHeader.getByRole('button', {
+          name: '智能体团队',
+          exact: true,
+        });
+        const childAction = teamHeader.getByRole('button', {
+          name: '1 个子智能体',
+          exact: true,
+        });
+        const filesAction = teamHeader.getByRole('button', {
+          name: '交付成果',
+          exact: true,
+        });
+        const materialsAction = teamHeader.getByRole('button', {
+          name: '企业资料',
+          exact: true,
+        });
+        const cornerAction = teamHeader
+          .locator('[data-conversation-header-corner] button')
+          .first();
+        const headerActions = [
+          teamAction,
+          childAction,
+          filesAction,
+          materialsAction,
+          cornerAction,
+        ];
+        await Promise.all(headerActions.map((action) => action.waitFor()));
+        const actionPositions = () =>
+          Promise.all(headerActions.map((action) => action.boundingBox()));
+        const coldActions = await actionPositions();
+        expect(await loading.isVisible()).toBe(true);
+        teamHistory.resolve();
         await history(15);
-        await page
-          .getByRole('button', { name: '1 个子智能体', exact: true })
-          .click();
+        expect(await actionPositions()).toEqual(coldActions);
+        await childAction.click();
         await page
           .getByRole('tree', { name: '子智能体会话' })
           .getByRole('treeitem')
@@ -656,6 +966,15 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         ).toMatchObject({ allriceChildHistory: 1 });
         await page.evaluate(() => window.__sessionKeepaliveFixture.revoke(15));
         await child.waitFor({ state: 'hidden' });
+        const withdrawnParent = seeds[15]!.sessionId;
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__sessionKeepalive.retained(id),
+              withdrawnParent,
+            ),
+          )
+          .toEqual({});
         await expect
           .poll(() =>
             page.evaluate(
@@ -664,17 +983,97 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             ),
           )
           .toEqual({});
+        const [parked] = await page.evaluate(() =>
+          window.__sessionKeepalive.live(),
+        );
+        expect(parked).toBeDefined();
+        const parkedId = seeds[parked!]!.sessionId;
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__sessionKeepalive.state(id)?.openState,
+              parkedId,
+            ),
+          )
+          .toBe('open');
+        await page.evaluate(
+          (index) => window.__sessionKeepaliveFixture.revoke(index),
+          parked!,
+        );
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__sessionKeepalive.retained(id),
+              parkedId,
+            ),
+          )
+          .toEqual({});
+        const parkedFollows = followOpens.filter(
+          (id) => id === parkedId,
+        ).length;
+        await page.evaluate(
+          (index) => window.__sessionKeepaliveFixture.regrant(index),
+          parked!,
+        );
+        await show(parked!);
+        await history(parked!);
+        expect(followOpens.filter((id) => id === parkedId)).toHaveLength(
+          parkedFollows + 1,
+        );
+        const priorFollows = followOpens.filter(
+          (id) => id === withdrawnParent,
+        ).length;
+        await page.evaluate(() => window.__sessionKeepaliveFixture.regrant(15));
+        await show(15);
+        await history(15);
+        expect(followOpens.filter((id) => id === withdrawnParent)).toHaveLength(
+          priorFollows + 1,
+        );
         await show(8);
         await history(8);
         await show(9);
         await history(9);
+
+        await page.setViewportSize({ width: 390, height: 844 });
+        const mobileHeader = page.locator('header[data-window-drag="true"]');
+        const back = mobileHeader.getByRole('button', {
+          name: '展开侧边栏',
+          exact: true,
+        });
+        const backGlyph = back.locator('svg');
+        const panelGlyph = mobileHeader.locator(
+          '[data-sidebar-right-expand] svg',
+        );
+        const glyphStyle = (glyph: typeof backGlyph) =>
+          glyph.evaluate((node) => {
+            const { width, height, strokeWidth, color } =
+              getComputedStyle(node);
+            return { width, height, strokeWidth, color };
+          });
+        await expect
+          .poll(() => glyphStyle(backGlyph))
+          .toEqual(await glyphStyle(panelGlyph));
+        expect(await backGlyph.getAttribute('viewBox')).toBe('0 0 16 16');
+        await back.click();
+        await page.getByRole('dialog', { name: '任务与历史' }).waitFor();
         expect(
           await page.evaluate(() => {
             window.__sessionKeepaliveFixture.logout();
-            return window.__sessionKeepalive.snapshots();
+            return window.__sessionKeepalive.background();
           }),
         ).toEqual([]);
-        expect(referenceErrors).toEqual([]);
+        // The native sidebar rejects its opening waiter if we leave a cold
+        // Session or its follow is denied. Keep hot handoffs out of this set.
+        const abandoned = [delayedId, seeds[5]!.sessionId].map(
+          (id) =>
+            `Sidebar Session opening failed: Error: Session reference "${id}" is released`,
+        );
+        expect(
+          referenceErrors.filter((error) => !abandoned.includes(error)),
+          JSON.stringify(
+            seeds.map(({ sessionId, title }) => ({ sessionId, title })),
+          ),
+        ).toEqual([]);
       } finally {
         await browser.close();
       }

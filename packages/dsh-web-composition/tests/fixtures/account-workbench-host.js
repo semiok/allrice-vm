@@ -77,6 +77,7 @@ export function apply(
     source: 'runtime',
   });
   const employeeBySession = new Map();
+  const historyBySession = new Map();
   const requests = [];
   const toolName = 'delegate_to_colleague';
   ctx.tools.register({
@@ -208,12 +209,34 @@ export function apply(
         yield { type: 'finish', reason: { kind: 'stop' } };
         return;
       }
+      const historyIndex = historyBySession.get(sessionId);
+      if (historyIndex === 4) {
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: {
+              code: 'HTTP_400',
+              status: 400,
+              message: '验收夹具：原生运行失败',
+            },
+          },
+        };
+        return;
+      }
       const first = 'A6-' + employee + '-start';
       yield { type: 'block-start', index: 0, blockType: 'text' };
       yield { type: 'text-delta', index: 0, text: first };
       for (;;) {
         try {
-          await access(join(fixture, 'release-' + employee));
+          await access(
+            join(
+              fixture,
+              historyIndex === 5
+                ? 'release-keepalive-run'
+                : 'release-' + employee,
+            ),
+          );
           break;
         } catch (error) {
           if (error.code !== 'ENOENT') throw error;
@@ -225,7 +248,7 @@ export function apply(
         employee +
         '-complete' +
         (keepaliveHistoryCount
-          ? '\n\n## 快照示例\n\n**重点**\n\n| 项目 | 数量 |\n| --- | --- |\n| 销量 | 42 |\n\n[来源](https://example.invalid/source)\n\n![远程图片](https://example.invalid/sample.png)'
+          ? '\n\n## 历史示例\n\n**重点**\n\n| 项目 | 数量 |\n| --- | --- |\n| 销量 | 42 |\n\n[来源](https://example.invalid/source)'
           : '');
       yield { type: 'text-delta', index: 0, text: last };
       yield {
@@ -270,6 +293,7 @@ export function apply(
               agentPreset: 'standard',
             });
             employeeBySession.set(sessionId, employee);
+            historyBySession.set(sessionId, index);
             await ctx.sessionController.rename({
               sessionId,
               title:
@@ -297,7 +321,9 @@ export function apply(
             '原生子会话样例',
           );
           const parent = 'session-00000000-0000-4000-8000-000000000036';
+          const document = 'session-00000000-0000-4000-8000-000000000038';
           await example.attachSession(parent);
+          await example.attachSession(document);
           await publish('keepalive.json', [
             ...sessions,
             {
@@ -305,6 +331,12 @@ export function apply(
               workspaceId: example.id,
               title: '带有原生子智能体的会话',
               text: '请核对三条销售记录，计算合计，并简要说明结果。',
+            },
+            {
+              sessionId: document,
+              workspaceId: example.id,
+              title: '问答与文档原生保留验证',
+              text: '请确认报告格式，并交付核对说明。',
             },
           ]);
         }

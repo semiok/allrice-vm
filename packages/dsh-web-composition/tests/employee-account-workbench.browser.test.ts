@@ -251,6 +251,8 @@ declare global {
       openMain(): void;
       openFiles(): void;
       openTerminal(): void;
+      closeForegroundTabs(): void;
+      refreshSessions(): Promise<void>;
       cancelNavigation(): void;
       readModelCatalog(): Promise<boolean>;
       replacementNavigationAborted?: boolean;
@@ -3082,6 +3084,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
               }
             } finally {
+              if (native.readyState === nativeConnect.CONNECTING)
+                native.once('error', () => {});
               native.terminate();
             }
           }
@@ -3503,6 +3507,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             seal.mockRestore();
           }
           const explicitCreates: Array<(typeof directory.roots)[number]> = [];
+          let holdNewWorkspace:
+            | { workspaceId: string; reached(): void; until: Promise<void> }
+            | undefined;
           const localeRevisions: number[] = [];
           const modelProjections: unknown[] = [];
           let publishFixtureDirectory:
@@ -3598,15 +3605,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const reveal = target.threadId === unlistedThread;
                 const receipt = {
                   threadId: target.threadId,
-                  directory: reveal
-                    ? { ...directory, revision: directory.revision + 1 }
-                    : browserDirectory(),
+                  directory: {
+                    ...(reveal ? directory : browserDirectory()),
+                    revision: directory.revision + 1,
+                  },
                 };
                 await publish!(receipt, () => {
-                  if (reveal) {
-                    unlistedThread = undefined;
-                    directory.revision = receipt.directory.revision;
-                  }
+                  if (reveal) unlistedThread = undefined;
+                  directory.revision = receipt.directory.revision;
                   focusFixtureRoot(target);
                 });
                 return receipt;
@@ -3752,13 +3758,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const ownedFrames = new PassThrough({ objectMode: true });
               const streams = new Set<string>();
               const eventStreams = new Set<string>();
+              const workspaceStreams = new Set<string>();
               const directoryWatchStreams = new Set<string>();
               const controlled = modelCarrier!.mux({
                 ...socket,
                 incoming: ownedFrames,
                 async send(text, assertObserved) {
                   const frame = JSON.parse(text);
+                  // This bridge sends some streams directly to the stock Host.
+                  // The Worker's release receipts cover only its own streams.
+                  if (frame.streamId === 'allrice-account-mux-seats-v1') return;
                   const value = frame.value;
+                  const hold = holdNewWorkspace;
+                  if (
+                    hold &&
+                    frame.type === 'item' &&
+                    workspaceStreams.has(frame.streamId) &&
+                    (value?.workspace?.workspaceId === hold.workspaceId ||
+                      value?.value?.items?.some(
+                        (item: { workspaceId: string }) =>
+                          item.workspaceId === hold.workspaceId,
+                      ))
+                  ) {
+                    hold.reached();
+                    await whileFixtureOpen(hold.until);
+                  }
                   if (
                     value?.type === 'projection' &&
                     value.key === 'modelSelection'
@@ -3802,6 +3826,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (frame.type === 'open') {
                       if (frame.endpoint === '$events')
                         eventStreams.add(frame.streamId);
+                      if (frame.endpoint === 'workspace/follow')
+                        workspaceStreams.add(frame.streamId);
                       if (frame.endpoint === 'workspaceFiles/changes')
                         directoryWatchStreams.add(frame.streamId);
                       if (
@@ -7338,7 +7364,57 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           const title = '账号工作台品牌选题';
           await page.setViewportSize({ width: 1440, height: 900 });
+          await editor(roots[1]!).waitFor();
+          await page.evaluate(() => window.__a6Observed!.closeForegroundTabs());
           await runtime.close();
+          // Keep an unrelated authorized root available while the BrandMedia
+          // tests withdraw A and temporarily omit B from the directory.
+          const fallbackSource = directory.roots[0]!;
+          const fallbackOrigin =
+            await readDEntryEmployeeSessionOrigin(fallbackSource);
+          if (!fallbackOrigin) throw Error('Missing fallback seed binding');
+          const { referenceNativeSessionId: fallbackId, referenceTitle } =
+            roots[0]!;
+          const fallbackThread = await createChatSession(
+            context,
+            { workspaceId, employeeInstanceId, title: referenceTitle },
+            { executionGeneration: '4.0' },
+          );
+          const fallbackRoot = {
+            ...fallbackSource,
+            threadId: fallbackThread.id,
+            nativeSessionId: fallbackId,
+          };
+          await db.begin(async (tx) => {
+            const { cwd, preset } = fallbackOrigin.binding;
+            const claimed = await claimDEntryEmployeeSessionRoot(
+              tx,
+              { ...fallbackRoot, cwd },
+              fallbackOrigin.preset,
+            );
+            expect(claimed).toBeTruthy();
+            await pinDEntryEmployeeSession(tx, {
+              ...fallbackRoot,
+              cwd,
+              preset,
+              parentNativeSessionId: null,
+            });
+          });
+          directory.roots.push(fallbackRoot);
+          directory.workspace.sessions.push({
+            ...directory.workspace.sessions[0]!,
+            id: fallbackThread.id,
+            title: referenceTitle,
+          });
+          directory.revision++;
+          await publishFixtureDirectory!(browserDirectory());
+          await page.evaluate(() => window.__a6Observed!.refreshSessions());
+          await page.waitForFunction((id) => {
+            const snapshot = window.__a6Observed?.inspect() as {
+              sessions?: [string, unknown][];
+            };
+            return snapshot.sessions?.some(([sessionId]) => sessionId === id);
+          }, fallbackId);
           expect(
             await taskQueue.terminal(hostKey, armed, 'succeeded', randomUUID()),
           ).toBe(true);
@@ -7822,6 +7898,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'deny-restoration',
               ] as const) {
                 await waitForFocusedRoot(directory.roots[0]!);
+                await page.evaluate(() =>
+                  window.__a6Observed!.closeForegroundTabs(),
+                );
                 await unloadBrandThread();
                 const holdOpeningStream =
                   invalidate === 'restore-success' ||
@@ -8623,17 +8702,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     previousSelection.requested,
                   );
                   onlyOriginalHistory();
-                  const pendingComposer = page.locator(
-                    `[data-conversation-session="${pendingB.nativeSessionId}"] [data-composer-input]`,
+                  // The directory has withheld A's native grant. Its label
+                  // stays in the sidebar until the Host confirms the root.
+                  expect(
+                    await page
+                      .locator('[data-slot="main.conversation"] header')
+                      .getByText(unloadedTitle, { exact: true })
+                      .count(),
+                  ).toBe(0);
+                  expect(await composer(directory.roots[0]!).isVisible()).toBe(
+                    false,
                   );
-                  await page
-                    .getByRole('heading', { name: unloadedTitle, exact: true })
-                    .waitFor();
-                  await page
-                    .getByRole('status')
-                    .filter({ hasText: '载入历史...' })
-                    .waitFor();
-                  expect(await pendingComposer.isVisible()).toBe(false);
                   await openDetails('数据分析');
                   if (outcome === 'preflight-back') {
                     const checks = await inventory();
@@ -8750,6 +8829,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await clickSidebarSession(/产品策划.*个工作/, threadId);
                 await waitForFocusedRoot(directory.roots[0]!);
                 await unloadBrandThread();
+                // Focus commits before cold history finishes. Start the
+                // held-receipt case with an already visible native composer.
+                if (stage === 'before-receipt')
+                  await editor(directory.roots[0]!).waitFor();
                 const historyB = await delayHostSelection(pendingB.threadId);
                 const dispatchedBrand = Promise.withResolvers<number>();
                 const lateBrand = Promise.withResolvers<void>();
@@ -10370,7 +10453,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   and a.resource_type='chat_session' and a.action='session.brand_media.prepare'
                 limit 1
               ) marker on true where s.person_id=${viewerId}`,
-          ).toEqual([{ visible: 2, archived_fixture: 200, brand_media: 5 }]);
+          ).toEqual([{ visible: 3, archived_fixture: 200, brand_media: 5 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
           const employeeA = await requireEmployeePanelsAccess(
             context,
@@ -11000,10 +11083,79 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               guideReads.push(url.pathname);
           };
           page.on('request', recordNewGuideRead);
+          const originalViewport = page.viewportSize()!;
+          const widthPreference = 'dsh.conversation.contentWidth';
+          const originalWidthPreference = await page.evaluate((key) => {
+            const previous = localStorage.getItem(key);
+            localStorage.setItem(key, '1000');
+            return previous;
+          }, widthPreference);
+          const wideViewport = { ...originalViewport, width: 1700 };
+          const compactViewport = { ...originalViewport, width: 1000 };
+          await page.setViewportSize(wideViewport);
+          await page.waitForFunction((id) => {
+            const content = document.querySelector(
+              `[data-conversation-content][data-conversation-session="${id}"]`,
+            );
+            if (!content) return false;
+            const width = parseFloat(
+              getComputedStyle(content).getPropertyValue(
+                '--dsh-chat-user-width',
+              ),
+            );
+            return width === 1000;
+          }, pendingB.nativeSessionId);
           const previousBottom = await composerBottom(page);
           const previousUrl = page.url();
           const newSessionFrames = await recordComposerFrames(page);
+          const creationPaints = await page.evaluateHandle(() => {
+            const frames: { temporaryTitle: boolean; skeleton: boolean }[] = [];
+            let frame = 0;
+            function record() {
+              const skeleton = document.querySelector(
+                '[data-allrice-new-session-pending]',
+              );
+              const titles = document.querySelectorAll(
+                '[data-slot="main.conversation"] header nav, [data-slot="main"] h1',
+              );
+              frames.push({
+                skeleton: Boolean(skeleton?.getClientRects().length),
+                temporaryTitle: [...titles].some(
+                  (node) =>
+                    node.getClientRects().length &&
+                    node.textContent?.trim() === '新建对话',
+                ),
+              });
+              frame = requestAnimationFrame(record);
+            }
+            record();
+            return {
+              stop() {
+                cancelAnimationFrame(frame);
+                return frames;
+              },
+            };
+          });
           const releaseTeamRead = Promise.withResolvers<void>();
+          const workspaceMembership = Promise.withResolvers<void>();
+          const releaseWorkspace = Promise.withResolvers<void>();
+          holdNewWorkspace = {
+            workspaceId: roots[0]!.nativeWorkspaceId,
+            reached: workspaceMembership.resolve,
+            until: releaseWorkspace.promise,
+          };
+          const guideRecovery = Promise.withResolvers<void>();
+          const releaseGuide = Promise.withResolvers<void>();
+          const guideTeam = (url: URL) =>
+            url.pathname ===
+            `/api/v1/d-entry/panels/${employeeInstanceId}/team-task-plugin`;
+          let guideAttempts = 0;
+          const holdGuideRetry = async (route: Route) => {
+            if (++guideAttempts === 1) return route.fulfill({ status: 503 });
+            guideRecovery.resolve();
+            await releaseGuide.promise;
+            await route.fallback().catch(() => {});
+          };
           let created: (typeof explicitCreates)[number];
           try {
             await page
@@ -11013,6 +11165,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               'new-session creation',
               creationPersisted.promise,
             );
+            for (let click = 1; click < 10; click++)
+              await page
+                .getByRole('button', { name: /和 产品策划 开新会话/ })
+                .click();
             expect(explicitCreates).toHaveLength(1);
             created = explicitCreates[0]!;
             holdTeamRenewal = {
@@ -11026,6 +11182,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (!publishFixtureDirectory)
               throw Error('Missing account mux publisher');
             expect(directory.revision).toBeGreaterThanOrEqual(receiptRevision);
+            // The old selected row can fall off page one when the create
+            // receipt anchors the directory on the newly created thread.
+            unlistedThread = pendingB.threadId;
             const snapshot = browserDirectory();
             const projectedTitle = '已投影的新会话';
             await publishFixtureDirectory({
@@ -11073,20 +11232,95 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await welcome.waitFor();
             expect(
               await welcome.getAttribute('data-allrice-new-session-pending'),
-            ).toBe('cached');
+            ).toBe('');
+            expect(await welcome.getByRole('heading').count()).toBe(0);
+            expect(await welcome.getByRole('button').count()).toBe(0);
             expect(await welcome.getByRole('textbox').count()).toBe(0);
+            const pendingCards = welcome.locator('[data-guide-pages]');
+            const pendingCardWidth = () =>
+              pendingCards.evaluate(
+                (node) =>
+                  new Promise<number>((resolve) =>
+                    requestAnimationFrame(() =>
+                      requestAnimationFrame(() =>
+                        resolve(node.getBoundingClientRect().width),
+                      ),
+                    ),
+                  ),
+              );
+            const widePendingWidth = await pendingCardWidth();
+            await page.setViewportSize(compactViewport);
+            // The native desktop frame collapses the sidebar on resize.
+            await page.locator('[data-sidebar-collapsed]').first().waitFor();
+            const compactPendingWidth = await pendingCardWidth();
+            expect(widePendingWidth - compactPendingWidth).toBeGreaterThan(100);
             expect(await composer(pendingB).isVisible()).toBe(false);
             expect(await editor(created).count()).toBe(0);
             const presented = await page.evaluate(() =>
               window.__a6Observed?.inspect(),
             );
             expect(presented?.active).toBeFalsy();
-            expect(presented?.account).toBe(pendingB.threadId);
+            expect(presented?.account).toBeUndefined();
             releaseRecheck.resolve();
+            await waitForAccountFixture(
+              'native Workspace membership',
+              workspaceMembership.promise,
+            );
+            expect(await welcome.isVisible()).toBe(true);
+            expect(
+              await welcome.getAttribute('data-allrice-new-session-pending'),
+            ).toBe('');
+            expect(await editor(created).count()).toBe(0);
+            await page.route(guideTeam, holdGuideRetry);
+            holdNewWorkspace = undefined;
+            releaseWorkspace.resolve();
+            await waitForAccountFixture('guide retry', guideRecovery.promise);
+            expect(await welcome.isVisible()).toBe(true);
+            expect(
+              await welcome.getAttribute('data-allrice-new-session-pending'),
+            ).toBe('');
+            expect(await editor(created).count()).toBe(0);
+            await page.setViewportSize(wideViewport);
+            const pendingWidth = await pendingCardWidth();
+            expect(pendingWidth).toBe(widePendingWidth);
+            releaseGuide.resolve();
             await page.waitForURL(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
             await editor(created).waitFor();
+            unlistedThread = undefined;
+            directory.revision++;
+            await publishFixtureDirectory(browserDirectory());
+            const readyWidth = (await guide
+              .locator('[data-guide-pages]')
+              .boundingBox())!.width;
+            expect(Math.abs(readyWidth - pendingWidth)).toBeLessThanOrEqual(
+              0.5,
+            );
+            await page.setViewportSize(compactViewport);
+            await expect
+              .poll(async () => {
+                const width = (await guide
+                  .locator('[data-guide-pages]')
+                  .boundingBox())!.width;
+                return Math.abs(width - compactPendingWidth);
+              })
+              .toBeLessThanOrEqual(0.5);
+            await page.evaluate(
+              ({ key, previous }) => {
+                if (previous === null) localStorage.removeItem(key);
+                else localStorage.setItem(key, previous);
+              },
+              { key: widthPreference, previous: originalWidthPreference },
+            );
+            await page.setViewportSize(originalViewport);
+            const plus = page.getByRole('button', {
+              name: /和 产品策划 开新会话/,
+            });
+            await plus.click();
+            await plus.click();
+            await waitForThreadAddress(created.threadId);
+            expect(explicitCreates).toHaveLength(1);
             const openingDraft = '会话就绪后写下这条草稿';
             await editor(created).fill(openingDraft);
             await expect
@@ -11118,10 +11352,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               (await collectGuidePaints(page, created.nativeSessionId)).home,
             ).toEqual([doubleGuide]);
+            const creationPaint = await creationPaints.evaluate((trace) =>
+              trace.stop(),
+            );
+            expect(creationPaint.some((frame) => frame.skeleton)).toBe(true);
+            expect(creationPaint.some((frame) => frame.temporaryTitle)).toBe(
+              false,
+            );
+            if (pluginEvidence)
+              await writeFile(
+                join(pluginEvidence, 'explicit-new-dom-frames.json'),
+                JSON.stringify(creationPaint),
+              );
             const frames = await newSessionFrames();
             const newFrames = frames.filter(
               (frame) => frame.sessionId === created.nativeSessionId,
             );
+            expect(newFrames[0]).toMatchObject({
+              phase: 'hero',
+              hasGuide: true,
+            });
             expect(newFrames.at(-1)).toMatchObject({
               phase: 'hero',
               hasGuide: true,
@@ -11146,6 +11396,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           } finally {
             focusDispatched.resolve();
             releaseRecheck.resolve();
+            holdNewWorkspace = undefined;
+            releaseWorkspace.resolve();
+            releaseGuide.resolve();
+            unlistedThread = undefined;
+            await page.unroute(guideTeam, holdGuideRetry);
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
             heldGuideRefresh.release();

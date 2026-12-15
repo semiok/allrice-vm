@@ -8,7 +8,20 @@ import type {
   AccountDirectory,
 } from './account-workbench-wire';
 
-type LiveRoot = AccountWorkbenchRoot & { controller: AbortController };
+type LiveRoot = AccountWorkbenchRoot & {
+  controller: AbortController;
+  employeeVersion: string | undefined;
+  sessionVersion: string | undefined;
+};
+type DirectoryRow = AccountDirectory['workspace']['sessions'][number];
+type TaskStatus = {
+  target: AccountDirectory['roots'][number];
+  employeeVersion: string | undefined;
+  employeeVersionId: string;
+  task: DirectoryRow['nativeTask'];
+};
+const employeeKey = (employee: { instanceId?: string; id: string }) =>
+  employee.instanceId ?? employee.id;
 export const sameAccountWorkbenchRoot = (
   a: AccountWorkbenchRoot['target'],
   b: AccountWorkbenchRoot['target'],
@@ -39,8 +52,91 @@ export function createAccountDirectory(
   let snapshot: AccountWorkbenchDirectory | null = null;
   let roots: LiveRoot[] = [];
   let revision = -1;
+  const withdrawnThrough = new Map<string, { mark: number; keepRow?: true }>();
+  const withdrawnEmployees = new Map<
+    string,
+    {
+      mark: number;
+      version?: string;
+      assignmentId: string;
+    }
+  >();
+  let earlyTaskStatus:
+    | { revision: number; updates: Map<string, TaskStatus | undefined> }
+    | undefined;
 
   let nextCursor: string | null | undefined;
+
+  function mergeTaskStatus(
+    updates: ReadonlyMap<string, TaskStatus | undefined>,
+    mark: number,
+    invalidationsOnly = false,
+    employeeVersions?: ReadonlyMap<string, string>,
+  ) {
+    if (!snapshot || !updates.size) return false;
+    const known = new Map(roots.map((root) => [root.target.threadId, root]));
+    const employees = snapshot.workspace.employees.filter((employee) => {
+      const id = employeeKey(employee);
+      const version = employeeVersions?.get(id);
+      if (!employeeVersions || employee.currentVersion.id === version)
+        return true;
+      withdrawnEmployees.set(id, { mark, version, assignmentId: employee.id });
+      return false;
+    });
+    const withdrawn = new Set(
+      roots.filter((root) =>
+        withdrawnEmployees.has(root.target.employeeInstanceId),
+      ),
+    );
+    const withdrawnAssignments = new Set(
+      [...withdrawnEmployees.values()].map(({ assignmentId }) => assignmentId),
+    );
+    let changed =
+      employees.length !== snapshot.workspace.employees.length ||
+      withdrawn.size > 0;
+    const sessions = snapshot.workspace.sessions.flatMap((row) => {
+      if (
+        (row.employeeInstanceId &&
+          withdrawnEmployees.has(row.employeeInstanceId)) ||
+        withdrawnAssignments.has(row.employeeAssignmentId)
+      ) {
+        changed = true;
+        return [];
+      }
+      const root = known.get(row.id);
+      if (!root || !updates.has(root.target.nativeSessionId)) return [row];
+      const status = updates.get(root.target.nativeSessionId);
+      if (
+        !status ||
+        !sameAccountWorkbenchRoot(root.target, status.target) ||
+        root.employeeVersion !== status.employeeVersion ||
+        row.employeeVersionId !== status.employeeVersionId
+      ) {
+        withdrawn.add(root);
+        withdrawnThrough.set(row.id, { mark });
+        changed = true;
+        return [];
+      }
+      if (invalidationsOnly) return [row];
+      const nativeTask = status.task;
+      if (
+        nativeTask?.state === row.nativeTask?.state &&
+        nativeTask?.terminalTurn === row.nativeTask?.terminalTurn
+      )
+        return [row];
+      changed = true;
+      return [{ ...row, nativeTask }];
+    });
+    if (!changed) return false;
+    if (withdrawn.size) roots = roots.filter((root) => !withdrawn.has(root));
+    snapshot = {
+      workspace: { ...snapshot.workspace, employees, sessions },
+      roots,
+    };
+    for (const root of withdrawn) root.controller.abort();
+    return true;
+  }
+
   function publish(
     directory: AccountDirectory,
     cursor?: string,
@@ -61,45 +157,54 @@ export function createAccountDirectory(
     )
       throw Error('Account directory authority changed');
     if (directory.taskStatusFor) {
-      if (!snapshot || renewed || cursor || directory.revision !== revision)
+      if (!snapshot || renewed || cursor || directory.revision < revision)
         return false;
-      const scoped = new Set(directory.taskStatusFor);
       const refreshed = new Map(
-        directory.roots.map((root) => [root.threadId, root]),
+        directory.roots.map((root) => [root.nativeSessionId, root]),
       );
-      const tasks = new Map(
-        directory.workspace.sessions.map((row) => [row.id, row.nativeTask]),
+      const rows = new Map(
+        directory.workspace.sessions.map((row) => [row.id, row]),
       );
-      const known = new Map(roots.map((root) => [root.target.threadId, root]));
-      const withdrawn = new Set<LiveRoot>();
-      let changed = false;
-      const sessions = snapshot.workspace.sessions.flatMap((row) => {
-        const root = known.get(row.id);
-        if (!root || !scoped.has(root.target.nativeSessionId)) return [row];
-        const target = refreshed.get(row.id);
+      const employeeVersions = new Map(
+        directory.workspace.employees.map((employee) => [
+          employeeKey(employee),
+          employee.currentVersion.id,
+        ]),
+      );
+      const updates = new Map<string, TaskStatus | undefined>();
+      for (const id of directory.taskStatusFor) {
+        const target = refreshed.get(id);
+        const row = target && rows.get(target.threadId);
+        updates.set(
+          id,
+          target && row && !row.archivedAt
+            ? {
+                target,
+                task: row.nativeTask,
+                employeeVersion: employeeVersions.get(
+                  target.employeeInstanceId,
+                ),
+                employeeVersionId: row.employeeVersionId,
+              }
+            : undefined,
+        );
+      }
+      if (directory.revision > revision) {
         if (
-          !target ||
-          !sameAccountWorkbenchRoot(root.target, target) ||
-          !tasks.has(row.id)
-        ) {
-          withdrawn.add(root);
-          changed = true;
-          return [];
-        }
-        const nativeTask = tasks.get(row.id);
-        if (
-          nativeTask?.state === row.nativeTask?.state &&
-          nativeTask?.terminalTurn === row.nativeTask?.terminalTurn
+          mergeTaskStatus(updates, directory.revision, true, employeeVersions)
         )
-          return [row];
-        changed = true;
-        return [{ ...row, nativeTask }];
-      });
-      if (!changed) return true;
-      roots = roots.filter((root) => !withdrawn.has(root));
-      snapshot = { workspace: { ...snapshot.workspace, sessions }, roots };
-      for (const root of withdrawn) root.controller.abort();
-      listeners.forEach((listener) => listener());
+          listeners.forEach((listener) => listener());
+        // A mux delta can overtake the HTTP response establishing its grants.
+        // Hold only the newest revision and apply it after that full receipt.
+        if (!earlyTaskStatus || directory.revision > earlyTaskStatus.revision)
+          earlyTaskStatus = { revision: directory.revision, updates };
+        else if (directory.revision === earlyTaskStatus.revision)
+          for (const [id, status] of updates)
+            earlyTaskStatus.updates.set(id, status);
+        return false;
+      }
+      if (mergeTaskStatus(updates, directory.revision, false, employeeVersions))
+        listeners.forEach((listener) => listener());
       return true;
     }
     const workspace: AccountWorkbenchDirectory['workspace'] = {
@@ -134,19 +239,89 @@ export function createAccountDirectory(
       if (directory.revision === revision) return true;
     }
     const byThread = new Map(roots.map((root) => [root.target.threadId, root]));
-    const next = targets.map((target) => {
+    const employeeVersions = new Map(
+      workspace.employees.map((employee) => [
+        employeeKey(employee),
+        employee.currentVersion.id,
+      ]),
+    );
+    if (!cursor)
+      for (const [id, fence] of withdrawnEmployees) {
+        if (
+          directory.revision > fence.mark ||
+          (directory.revision === fence.mark &&
+            employeeVersions.get(id) === fence.version)
+        )
+          withdrawnEmployees.delete(id);
+      }
+    const withdrawnAssignments = new Set(
+      [...withdrawnEmployees.values()].map(({ assignmentId }) => assignmentId),
+    );
+    workspace.employees = workspace.employees.filter(
+      (employee) => !withdrawnEmployees.has(employeeKey(employee)),
+    );
+    const blockedThread = (id: string) => {
+      const fence = withdrawnThrough.get(id);
+      return (
+        fence &&
+        (directory.revision < fence.mark ||
+          (cursor && directory.revision === fence.mark))
+      );
+    };
+    workspace.sessions = workspace.sessions.filter(
+      (row) =>
+        !(
+          row.employeeInstanceId &&
+          withdrawnEmployees.has(row.employeeInstanceId)
+        ) &&
+        !withdrawnAssignments.has(row.employeeAssignmentId) &&
+        (!blockedThread(row.id) || withdrawnThrough.get(row.id)?.keepRow),
+    );
+    const sessionVersions = new Map(
+      workspace.sessions.map(({ id, employeeVersionId }) => [
+        id,
+        employeeVersionId,
+      ]),
+    );
+    const next = targets.flatMap((target) => {
+      if (
+        withdrawnEmployees.has(target.employeeInstanceId) ||
+        blockedThread(target.threadId)
+      )
+        return [];
+      withdrawnThrough.delete(target.threadId);
       const existing = byThread.get(target.threadId);
-      if (existing && sameAccountWorkbenchRoot(existing.target, target)) {
+      const employeeVersion = employeeVersions.get(target.employeeInstanceId);
+      const sessionVersion = sessionVersions.get(target.threadId);
+      if (
+        existing &&
+        existing.employeeVersion === employeeVersion &&
+        existing.sessionVersion === sessionVersion &&
+        sameAccountWorkbenchRoot(existing.target, target)
+      ) {
         byThread.delete(target.threadId);
         return existing;
       }
       const controller = new AbortController();
-      return { target, controller, signal: controller.signal };
+      return {
+        target,
+        controller,
+        signal: controller.signal,
+        employeeVersion,
+        sessionVersion,
+      };
     });
     revision = directory.revision;
     nextCursor = directory.nextCursor;
     roots = next;
     snapshot = { workspace, roots };
+    if (renewed) earlyTaskStatus = undefined;
+    else if (earlyTaskStatus && revision >= earlyTaskStatus.revision) {
+      const pending = earlyTaskStatus;
+      earlyTaskStatus = undefined;
+      if (revision === pending.revision)
+        mergeTaskStatus(pending.updates, revision);
+    }
     for (const root of byThread.values()) root.controller.abort();
     listeners.forEach((listener) => listener());
     return true;
@@ -156,6 +331,9 @@ export function createAccountDirectory(
     'abort',
     () => {
       snapshot = null;
+      earlyTaskStatus = undefined;
+      withdrawnThrough.clear();
+      withdrawnEmployees.clear();
       for (const root of roots) root.controller.abort();
       roots = [];
       listeners.forEach((listener) => listener());
@@ -167,6 +345,26 @@ export function createAccountDirectory(
   return {
     principal,
     publish,
+    retire(root: AccountWorkbenchRoot, keepRow?: true) {
+      const current = roots.find((entry) => entry === root);
+      if (!snapshot || !current) return;
+      withdrawnThrough.set(root.target.threadId, { mark: revision, keepRow });
+      roots = roots.filter((entry) => entry !== current);
+      const workspace = snapshot.workspace;
+      snapshot = {
+        workspace: keepRow
+          ? workspace
+          : {
+              ...workspace,
+              sessions: workspace.sessions.filter(
+                ({ id }) => id !== root.target.threadId,
+              ),
+            },
+        roots,
+      };
+      current.controller.abort();
+      listeners.forEach((listener) => listener());
+    },
     isWorkspace(selection: DEntrySelectionInput) {
       return selection.workspaceId === workspaceId;
     },

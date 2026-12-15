@@ -10,8 +10,15 @@ import {
 } from '../../../../packages/dsh-web-composition/src/employee-brand-media-reads';
 import { createEmployeeBrandMediaClient } from '../../../../packages/dsh-web-composition/src/employee-brand-media-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { parseRemoteStreamClientMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
-import { createAccountWorkbenchBrowser } from './account-workbench-browser';
+import {
+  parseRemoteStreamClientMessage,
+  parseRemoteStreamServerMessage,
+} from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import {
+  createAccountBlankIntents,
+  createAccountMuxSeats,
+  createAccountWorkbenchBrowser,
+} from './account-workbench-browser';
 import { AccountThreadDataUnavailable } from './account-workbench';
 import {
   AUTH_AUTHORITY_CHANNEL,
@@ -1325,6 +1332,7 @@ describe('account workbench browser focus', () => {
         fixture();
       const navigation = new AbortController();
       const opened = create(navigation.signal);
+      await vi.waitFor(() => expect(pending).toHaveLength(1));
       const created = { ...next, threadId: pending[0]!.threadId };
       const result =
         authority === 'preserved'
@@ -2265,20 +2273,20 @@ describe('BrandMedia account navigation', () => {
   });
 });
 
-describe('startup read-only RPC deduplication and post-nav client timing', () => {
-  function rpcEnvelope(
-    method: string,
-    rpcId: string,
-    args: Record<string, unknown> = {},
-  ) {
-    return JSON.stringify({
-      type: 'client-request',
-      method,
-      rpcId,
-      payload: { args },
-    });
-  }
+function rpcEnvelope(
+  method: string,
+  rpcId: string,
+  args: Record<string, unknown> = {},
+) {
+  return JSON.stringify({
+    type: 'client-request',
+    method,
+    rpcId,
+    payload: { args },
+  });
+}
 
+describe('startup read-only RPC deduplication and post-nav client timing', () => {
   function serverOk(
     rpcId: string,
     value: unknown,
@@ -4575,4 +4583,307 @@ describe('cross-window 0ms auth fence (CARBON-REVIEW P0-1 / Mandatory Test #1)',
       expect(f.workbench.queryReadAuthority!().aborted).toBe(true);
     },
   );
+});
+
+it('reserves front interaction slots and holds closing streams until Worker reclaim', () => {
+  const sent: string[] = [];
+  const mux = createAccountMuxSeats((data) => sent.push(data), vi.fn());
+  mux.admit();
+  const background = new Set<string>();
+  for (let i = 0; i < 64; i++) {
+    const id = 'stream-' + i;
+    const session = i < 60 ? 'session-' + i : undefined;
+    if (session) background.add(session);
+    mux.open(id, session, id);
+    mux.observe(id, 'item');
+  }
+  expect(mux.seats(background)).toBe(59);
+  mux.open('foreground', 'next', 'open-foreground');
+  expect(sent).toHaveLength(64);
+  mux.forward('stream-0', 'cancel', 'cancel-background');
+  mux.observe('stream-1', 'end');
+  expect(sent.at(-1)).toBe('cancel-background');
+  expect(mux.seats(background)).toBe(56);
+  mux.release('stream-0');
+  expect(sent.at(-1)).toBe('open-foreground');
+  mux.open('terminal', undefined, 'open-terminal');
+  mux.forward('terminal', 'item', 'first-terminal-input');
+  expect(sent.at(-1)).toBe('open-foreground');
+  mux.release('stream-1');
+  expect(sent.slice(-2)).toEqual(['open-terminal', 'first-terminal-input']);
+});
+
+it('keeps pre-admission cancellations occupied until capability and reclaim arrive', () => {
+  const sent: string[] = [];
+  const mux = createAccountMuxSeats((frame) => sent.push(frame), vi.fn());
+  for (let index = 0; index < 64; index++)
+    mux.open(`${index}`, undefined, `${index}`);
+  mux.forward('0', 'cancel', 'cancel-0');
+  mux.admit();
+  mux.open('65', undefined, 'open-65');
+  expect(sent).toHaveLength(65);
+  expect(sent.at(-1)).toBe('cancel-0');
+  mux.release('0');
+  expect(sent.at(-1)).toBe('open-65');
+});
+
+it('consumes reclaim notices on the reserved native-compatible mux stream', () => {
+  const account = fixture();
+  const socket = account.socket();
+  const downstream = vi.fn();
+  socket.addEventListener('message', downstream);
+  const budget = () => account.workbench.sessionMuxBudget!.seats(new Set());
+  const deliver = (frame: unknown) => {
+    const data = JSON.stringify(frame);
+    expect(parseRemoteStreamServerMessage(data)).toEqual(frame);
+    socket.dispatchEvent(new MessageEvent('message', { data }));
+  };
+  const control = (value: unknown) =>
+    deliver({ type: 'item', streamId: 'allrice-account-mux-seats-v1', value });
+  try {
+    expect(budget()).toBe(0);
+    control({ type: 'mux-seats', limit: 64 });
+    expect(budget()).toBe(63);
+    const streamId = crypto.randomUUID();
+    socket.send(
+      JSON.stringify({
+        type: 'open',
+        streamId,
+        endpoint: 'terminal/attach',
+        payload: {},
+      }),
+    );
+    deliver({ type: 'item', streamId, value: 'native output' });
+    socket.send(JSON.stringify({ type: 'cancel', streamId }));
+    expect(budget()).toBe(62);
+    control({ type: 'stream-released', streamId });
+    expect(budget()).toBe(63);
+    expect(downstream).toHaveBeenCalledTimes(1);
+    expect(account.workbench.signal.aborted).toBe(false);
+  } finally {
+    account.cancel();
+  }
+});
+
+it('uses one exact creation ID for the same blank intent across documents', async () => {
+  const shared = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => shared.get(key) ?? null,
+    setItem: (key: string, value: string) => shared.set(key, value),
+  });
+  const a = createAccountBlankIntents();
+  const b = createAccountBlankIntents();
+  const signal = new AbortController().signal;
+  const first = await Promise.all([
+    a.claim(
+      'same-login/workspace/employee/version',
+      'prior',
+      false,
+      signal,
+      () => true,
+    ),
+    b.claim(
+      'same-login/workspace/employee/version',
+      'prior',
+      false,
+      signal,
+      () => true,
+    ),
+  ]);
+  expect(first[0]).toBe(first[1]);
+  expect(
+    await b.claim(
+      'same-login/workspace/employee/version',
+      first[0],
+      false,
+      signal,
+      () => true,
+    ),
+  ).toBe(first[0]);
+  const scope = 'same-login/workspace/employee/version';
+  a.change(scope, first[0], 'draft', signal);
+  expect(b.readPhase(scope, first[0])).toBe('draft');
+  const originalRequest = 'original-request';
+  await a.change(scope, first[0], 'sending', signal, originalRequest);
+  const refreshedTab = createAccountBlankIntents();
+  expect(refreshedTab.readPhase(scope, first[0])).toBe('sending');
+  const other = await b.claim(scope, 'other-anchor', false, signal, () => true);
+  expect(other).not.toBe(first[0]);
+  expect(refreshedTab.readIntent(scope, first[0])?.requestId).toBe(
+    originalRequest,
+  );
+  expect(
+    await refreshedTab.claim(
+      scope,
+      'prior',
+      false,
+      signal,
+      (_id, sending) => sending,
+    ),
+  ).toBe(first[0]);
+  await a.change(scope, first[0], 'retired', signal, 'unrelated-request');
+  expect(refreshedTab.readPhase(scope, first[0])).toBe('sending');
+  await a.change(scope, first[0], 'retired', signal, originalRequest);
+  expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
+  await a.change(scope, first[0], 'sending', signal, originalRequest);
+  expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
+  const nextFromSameAnchor = await b.claim(
+    scope,
+    'prior',
+    false,
+    signal,
+    () => true,
+  );
+  expect(nextFromSameAnchor).not.toBe(first[0]);
+  const retryRequest = 'retry-request';
+  await a.change(scope, first[0], 'sending', signal, retryRequest);
+  await a.change(scope, first[0], 'retired', signal, originalRequest);
+  expect(refreshedTab.readIntent(scope, first[0])).toMatchObject({
+    phase: 'sending',
+    requestId: retryRequest,
+  });
+  expect(
+    await refreshedTab.claim(scope, first[0], false, signal, () => true),
+  ).toBe(first[0]);
+  await a.change(scope, first[0], 'accepted', signal, retryRequest);
+  expect(refreshedTab.readPhase(scope, other)).toBe('empty');
+  expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
+    nextFromSameAnchor,
+  );
+  expect(
+    await b.claim(
+      'same-login/other-workspace/employee/version',
+      'prior',
+      false,
+      signal,
+      () => true,
+    ),
+  ).not.toBe(first[0]);
+});
+
+it('recovers the newest terminal revision after a blocked navigation releases', async () => {
+  const account = fixture(true, true, false);
+  const socket = account.mux();
+  const navigation = new AbortController();
+  const { nativeSessionId, threadId } = account.first;
+  const snapshot = (
+    revision: number,
+    state: 'failed' | 'running',
+    delta = false,
+  ): AccountBootstrap['directory'] => ({
+    ...account.initialProjection,
+    revision,
+    ...(delta && { taskStatusFor: [nativeSessionId] }),
+    workspace: {
+      ...account.initialProjection.workspace,
+      sessions: account.initialProjection.workspace.sessions.map((row) =>
+        row.id === threadId ? { ...row, nativeTask: { state } } : row,
+      ),
+    },
+  });
+  const original = fetch;
+  const status = vi.fn(async () => Response.json(snapshot(5, 'failed')));
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+    path.endsWith('/status') ? status() : original(path, init),
+  );
+  try {
+    account.publishMux(socket);
+    account.start(navigation.signal);
+    account.publishMux(
+      socket,
+      account.connectionId,
+      snapshot(2, 'failed', true),
+    );
+    await Promise.resolve();
+    account.publishMux(
+      socket,
+      account.connectionId,
+      snapshot(4, 'failed', true),
+    );
+    account.publishMux(socket, account.connectionId, snapshot(2, 'running'));
+    expect(status).not.toHaveBeenCalled();
+    navigation.abort();
+    await vi.waitFor(() => expect(status).toHaveBeenCalledOnce());
+    await vi.waitFor(() =>
+      expect(
+        account.workbench
+          .getDirectory()
+          ?.workspace.sessions.find(({ id }) => id === threadId)?.nativeTask,
+      ).toEqual({ state: 'failed' }),
+    );
+  } finally {
+    navigation.abort();
+    account.cancel();
+  }
+});
+
+it('ends an attested document before a retired physical carrier can renew', async () => {
+  const account = fixture(true, true, false);
+  const socket = account.mux();
+  const replace = vi.fn();
+  Object.assign(location, { replace });
+  socket.dispatchEvent(
+    new MessageEvent('message', {
+      data:
+        accountFramePrefix +
+        JSON.stringify({
+          type: 'directory',
+          directory: account.initialProjection,
+          brandMediaConnectionId: account.connectionId,
+          hostGeneration: crypto.randomUUID(),
+        }),
+    }),
+  );
+  const oldRoot = account.workbench.getDirectory()!.roots[0]!;
+  socket.close(1012);
+  expect(oldRoot.signal.aborted).toBe(true);
+  expect(replace).toHaveBeenCalledOnce();
+  const prompt = await account.transport.fetch('api/session/prompt', {
+    method: 'POST',
+    body: rpcEnvelope('session/prompt', 'retired-host', {
+      request: { sessionId: account.first.nativeSessionId },
+    }),
+  });
+  expect(prompt.status).toBe(409);
+  expect(
+    account.requests.filter(({ path }) => /\/(renew|rpc)$/.test(path)),
+  ).toHaveLength(0);
+});
+
+it('withdraws the native document when a replacement mux attests a different Host', () => {
+  const account = fixture(true, true, false);
+  const replace = vi.fn();
+  const url = location.href;
+  Object.assign(location, { replace });
+  const publish = (socket: WebSocket, hostGeneration: string) => {
+    socket.dispatchEvent(
+      new MessageEvent('message', {
+        data:
+          accountFramePrefix +
+          JSON.stringify({
+            type: 'directory',
+            directory: account.initialProjection,
+            brandMediaConnectionId: crypto.randomUUID(),
+            hostGeneration,
+          }),
+      }),
+    );
+  };
+  try {
+    const first = account.mux();
+    publish(first, crypto.randomUUID());
+    const grant = account.workbench.getDirectory()!.roots[0]!;
+    first.close(1000);
+    const second = account.mux();
+    publish(second, crypto.randomUUID());
+    expect(account.workbench.signal.aborted).toBe(true);
+    expect(account.workbench.signal.reason).toMatchObject({
+      name: 'AbortError',
+    });
+    expect(replace).toHaveBeenCalledExactlyOnceWith(url);
+    expect(grant.signal.aborted).toBe(true);
+    expect(account.workbench.getDirectory()).toBeNull();
+  } finally {
+    account.cancel();
+  }
 });

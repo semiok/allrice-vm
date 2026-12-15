@@ -306,11 +306,26 @@
 .preview {
   overflow-wrap: anywhere;
 }
-.skeleton span {
+.skeletonBlock {
   display: block;
-  border-radius: 4px;
+  border-radius: var(--ar-radius-xs);
   background: var(--ar-surface-hover);
 }
+@media (prefers-reduced-motion: no-preference) {
+  .skeletonBlock {
+    animation: employeeSkeletonPulse 1.6s ease-in-out infinite alternate;
+  }
+}
+
+@keyframes employeeSkeletonPulse {
+  from {
+    opacity: 0.55;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 .skeletonAvatar {
   width: 34px;
   height: 34px;

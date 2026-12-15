@@ -5,6 +5,7 @@ window.__ModuleLoader__.load({
     inject: [
       'layout',
       'theme',
+      'sessions',
       'sidebarRight',
       'allriceEmployeeAccountSelection',
       'allriceEmployeePluginCarrier',
@@ -60,6 +61,8 @@ window.__ModuleLoader__.load({
             native: ctx.sidebarRight.mounted.getSnapshot(),
             thread: selection.getSnapshot()?.root.target.threadId,
           }),
+          retainCount: (id) =>
+            ctx.sessions.retainInfo(id).getSnapshot().referenceCount,
           queryStatus: () => ({
             pending: reads.length,
             aborted: reads.filter((read) => read.signal.aborted).length,

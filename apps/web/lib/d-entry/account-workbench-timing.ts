@@ -552,9 +552,7 @@ export function beginAccountViewTiming(
 ) {
   const start = safeNow();
   const viewSequence = ++viewTimingSequence;
-  return (
-    checkpoint: 'preview' | 'native-open' | 'editable' | 'failed' | 'cancelled',
-  ) =>
+  return (checkpoint: 'native-open' | 'editable' | 'failed' | 'cancelled') =>
     emitWorkbenchClientTiming('selection', {
       action,
       checkpoint,

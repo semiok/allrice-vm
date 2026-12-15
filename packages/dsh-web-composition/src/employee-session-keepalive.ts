@@ -10,130 +10,54 @@ import {
 } from '../../../apps/web/lib/d-entry/account-workbench';
 import type { EmployeeAccountWorkbenchPort } from './employee-account-workbench';
 
-export const DEFAULT_SESSION_KEEPALIVE_CAPACITY = 13;
-const MAX_CAPACITY = 16;
-const SNAPSHOT_BUDGET = 64 * 1024;
-const DOCUMENT_BUDGET = 1024 * 1024;
-const MESSAGE_LIMIT = 12;
-const EVENT_LIMIT = 512;
-
-declare module '@deepseek-ai/cordis' {
-  interface Context {
-    allriceEmployeeSessionKeepalive: {
-      setCapacity(nextCapacity: number): void;
-      hasSnapshot(root: AccountWorkbenchRoot): boolean;
-    };
+declare module '@deepseek-ai/dsh-api-session-controller/client' {
+  interface SessionReferenceSourceMap {
+    allriceAccountBackground: unknown;
   }
 }
 
+export interface EmployeeSessionMuxBudget {
+  seats(retained: ReadonlySet<string>): number;
+  subscribe(listener: () => void): () => void;
+}
+
 type SessionId = SessionReference['sessionId'];
-export type SessionDisplaySnapshot = Readonly<{
-  messages: readonly {
-    seq: number;
-    role: 'user' | 'assistant';
-    text: string;
-  }[];
-  cursor: number;
-  scrollFromEnd: number;
-}>;
-type CachedSession = {
-  key: string;
-  bytes: number;
-  display: SessionDisplaySnapshot;
-  current(): boolean;
-  evict(): void;
+type Lease = {
+  readonly root: AccountWorkbenchRoot;
+  readonly binding: SessionBinding;
+  readonly signal: AbortSignal;
+  readonly identity: string;
+  readonly switchedAt: number;
+  idleSince: number | undefined;
+  release(): void;
 };
 
-type SnapshotPort = Pick<
+type LeasePort = Pick<
   EmployeeAccountWorkbenchPort,
   | 'principal'
   | 'getDirectory'
   | 'subscribeDirectory'
   | 'queryReadAuthority'
   | 'sessionDisplayAuthority'
-  | 'sessionKeepaliveCapacity'
+  | 'sessionMuxBudget'
 >;
 
-function normalizeCapacity(value: number) {
-  return Number.isFinite(value)
-    ? Math.min(MAX_CAPACITY, Math.max(0, Math.trunc(value)))
-    : 0;
-}
-
-function captureDisplay(binding: SessionBinding, scrollFromEnd: number) {
-  const messages: Array<SessionDisplaySnapshot['messages'][number]> = [];
-  const { entries } = binding.eventSource.getSnapshot();
-  let cursor = 0;
-  let remaining = SNAPSHOT_BUDGET - 1024;
-  let scanned = 0;
-  for (
-    let i = entries.length - 1;
-    i >= 0 && scanned < EVENT_LIMIT;
-    i--, scanned++
-  ) {
-    const entry = entries[i]!;
-    if (entry.type !== 'event') continue;
-    const { event } = entry;
-    cursor ||= event.seq;
-    const role = event.type === 'user/message' ? 'user' : 'assistant';
-    const message =
-      event.type === 'user/message'
-        ? event.data
-        : event.type === 'assistant/message'
-          ? event.data.message
-          : undefined;
-    if (!message || (role === 'user' && message.source.kind !== 'user'))
-      continue;
-    let text = '';
-    for (const block of message.content) {
-      if (block.type !== 'text') continue;
-      text += block.text.slice(0, 2048 - text.length);
-      if (text.length >= 2048) break;
-    }
-    if (!text.trim()) continue;
-    // Account for UTF-8, record overhead, spacing and the retained map key.
-    const cost = text.length * 3 + 96;
-    if (cost > remaining) break;
-    remaining -= cost;
-    messages.push({ role, seq: event.seq, text });
-    if (messages.length === MESSAGE_LIMIT) break;
-  }
-  if (messages.length)
-    return {
-      display: { messages: messages.reverse(), cursor, scrollFromEnd },
-      bytes: SNAPSHOT_BUDGET - remaining,
-    };
-}
-
-/** Keep a bounded presentation tail. Native bindings own all cursors,
- * subscriptions, replay and interactive state. The cache holds no reference. */
+/** Keep the Controller's existing binding alive across the main-view handoff. */
 export function bindEmployeeSessionKeepalive(
   { sessions, workspaces }: Pick<Context, 'sessions' | 'workspaces'>,
-  port: SnapshotPort,
+  port: LeasePort,
   lifetime: AbortSignal,
+  observe?: (
+    root: AccountWorkbenchRoot,
+    binding: SessionBinding,
+    signal: AbortSignal,
+  ) => void,
 ) {
-  let capacity = normalizeCapacity(
-    port.sessionKeepaliveCapacity ?? DEFAULT_SESSION_KEEPALIVE_CAPACITY,
-  );
-  const entries = new Map<string, CachedSession>();
-  const grants = new WeakMap<AbortSignal, number>();
-  const denied = new WeakSet<AbortSignal>();
-  const listeners = new Set<() => void>();
-  let nextGrant = 0;
-  let bytes = 0;
-  const publish = () => listeners.forEach((listener) => listener());
-  function trim() {
-    for (const entry of entries.values()) {
-      if (entries.size <= capacity && bytes <= DOCUMENT_BUDGET) break;
-      entry.evict();
-    }
-  }
-  function prune() {
-    for (const entry of entries.values()) if (!entry.current()) entry.evict();
-  }
-  function clear() {
-    for (const entry of entries.values()) entry.evict();
-  }
+  const leases = new Map<string, Lease>();
+  const denied = new WeakSet<AccountWorkbenchRoot>();
+  let incoming: string | undefined;
+  let order = 0;
+  let adjusting = false;
 
   function scope(root: AccountWorkbenchRoot) {
     const read = port.queryReadAuthority?.();
@@ -141,7 +65,7 @@ export function bindEmployeeSessionKeepalive(
     if (
       lifetime.aborted ||
       root.signal.aborted ||
-      denied.has(root.signal) ||
+      denied.has(root) ||
       read?.aborted ||
       !owner ||
       owner.signal.aborted
@@ -167,107 +91,168 @@ export function bindEmployeeSessionKeepalive(
       !employeeVersion ||
       !session ||
       (catalog.phase === 'ready' &&
-        !catalog.ids.some((id) => id === target.nativeSessionId)) ||
+        !catalog.ids.includes(target.nativeSessionId as SessionId)) ||
       workspaces.list
         .getSnapshot()
-        .archivedSessionIds.some((id) => id === target.nativeSessionId)
+        .archivedSessionIds.includes(target.nativeSessionId as SessionId)
     )
       return;
-    if (!grants.has(root.signal)) grants.set(root.signal, ++nextGrant);
     return {
-      key: JSON.stringify([
+      identity: JSON.stringify([
         owner.login,
+        target.personId,
         target.organizationId,
         target.workspaceId,
-        target.personId,
         target.employeeInstanceId,
         employeeVersion,
         session.employeeVersionId,
         target.threadId,
         target.nativeSessionId,
         owner.hostGeneration,
-        grants.get(root.signal),
       ]),
-      signals: [root.signal, owner.signal, ...(read ? [read] : [])],
+      owner: owner.signal,
+      read,
     };
+  }
+
+  function evictToBudget() {
+    if (adjusting) return;
+    adjusting = true;
+    try {
+      const candidates = [...leases.values()].filter(
+        ({ binding }) => binding.sessionId !== incoming,
+      );
+      const ids = new Set(candidates.map(({ binding }) => binding.sessionId));
+      const available = port.sessionMuxBudget?.seats(ids) ?? 0;
+      if (candidates.length <= available) return;
+      candidates.sort(
+        (left, right) =>
+          (left.idleSince ?? Infinity) - (right.idleSince ?? Infinity) ||
+          left.switchedAt - right.switchedAt,
+      );
+      for (let index = 0; index < candidates.length - available; index++)
+        candidates[index]!.release();
+    } finally {
+      adjusting = false;
+    }
+  }
+
+  function prune() {
+    for (const lease of leases.values()) {
+      if (
+        lease.signal.aborted ||
+        scope(lease.root)?.identity !== lease.identity ||
+        sessions.binding(lease.binding.sessionId) !== lease.binding ||
+        lease.binding.session.getSnapshot().removed
+      )
+        lease.release();
+    }
+  }
+
+  function clear() {
+    for (const lease of leases.values()) lease.release();
   }
 
   const stop = [
     port.subscribeDirectory(prune),
     sessions.list.subscribe(prune),
     workspaces.list.subscribe(prune),
+    port.sessionMuxBudget?.subscribe(evictToBudget),
   ];
   function dispose() {
-    stop.forEach((off) => off());
+    for (const off of stop) off?.();
     clear();
-    listeners.clear();
   }
   lifetime.addEventListener('abort', dispose, { once: true });
   if (lifetime.aborted) dispose();
 
-  function read(root: AccountWorkbenchRoot) {
-    const key = scope(root)?.key;
-    return key ? entries.get(key) : undefined;
-  }
-
   return {
-    capture(root: AccountWorkbenchRoot, scrollFromEnd = 0) {
-      const authority = scope(root);
-      if (!authority || !capacity) return;
-      const binding = sessions.binding(
-        root.target.nativeSessionId as SessionId,
-      );
+    beginHandoff(root: AccountWorkbenchRoot, previous?: AccountWorkbenchRoot) {
+      incoming = root.target.nativeSessionId;
+      prune();
+      if (
+        !previous ||
+        previous.target.nativeSessionId === incoming ||
+        leases.has(previous.target.nativeSessionId)
+      )
+        return;
+      const authority = scope(previous);
+      if (!authority || !port.sessionMuxBudget) return;
+      const id = previous.target.nativeSessionId as SessionId;
+      const binding = sessions.binding(id);
       const state = binding?.session.getSnapshot();
       if (!binding || state?.openState !== 'open' || state.removed) return;
-      const data = captureDisplay(binding, scrollFromEnd);
-      if (!data) return;
-      const { key, signals } = authority;
-      entries.get(key)?.evict();
-      const signal = AbortSignal.any(signals);
-      const entry: CachedSession = {
-        ...data,
-        key,
-        current: () => !signal.aborted && scope(root)?.key === key,
-        evict() {
-          if (entries.get(key) !== entry) return;
-          signal.removeEventListener('abort', entry.evict);
-          entries.delete(key);
-          bytes -= entry.bytes;
-          publish();
+
+      const stop = new AbortController();
+      const signal = AbortSignal.any([
+        stop.signal,
+        lifetime,
+        previous.signal,
+        authority.owner,
+        ...(authority.read ? [authority.read] : []),
+      ]);
+      if (signal.aborted) return;
+      const reference = sessions.retain(id, {
+        source: 'allriceAccountBackground',
+      });
+      void reference.ready.catch(() => {});
+      const switchedAt = ++order;
+      const update = () => {
+        const next = binding.session.getSnapshot();
+        if (next.removed || next.openState === 'error') lease.release();
+        else if (next.running) lease.idleSince = undefined;
+        else lease.idleSince ??= ++order;
+      };
+      const lease: Lease = {
+        root: previous,
+        binding,
+        signal,
+        identity: authority.identity,
+        switchedAt,
+        idleSince: state.running ? undefined : switchedAt,
+        release() {
+          if (leases.get(id) !== lease) return;
+          leases.delete(id);
+          signal.removeEventListener('abort', lease.release);
+          off();
+          stop.abort();
+          reference.release();
         },
       };
-      if (!entry.current()) return;
-      entries.set(key, entry);
-      bytes += entry.bytes;
-      signal.addEventListener('abort', entry.evict, { once: true });
-      trim();
-      publish();
+      const off = binding.session.subscribe(update);
+      leases.set(id, lease);
+      signal.addEventListener('abort', lease.release, { once: true });
+      if (signal.aborted || !scope(previous) || reference.binding !== binding)
+        lease.release();
+      else observe?.(previous, binding, signal);
     },
-    get(root: AccountWorkbenchRoot) {
-      return read(root)?.display;
-    },
-    touch(root: AccountWorkbenchRoot) {
-      const entry = read(root);
-      if (entry) {
-        entries.delete(entry.key);
-        entries.set(entry.key, entry);
+    finishHandoff(root: AccountWorkbenchRoot, previous?: AccountWorkbenchRoot) {
+      incoming = undefined;
+      for (const candidate of [root, previous]) {
+        if (!candidate) continue;
+        const lease = leases.get(candidate.target.nativeSessionId);
+        if (
+          lease &&
+          sessions.retainInfo(lease.binding.sessionId).getSnapshot().retainedBy
+            .mainView
+        )
+          lease.release();
       }
+      evictToBudget();
+    },
+    has(root: AccountWorkbenchRoot) {
+      prune();
+      return (
+        leases.get(root.target.nativeSessionId)?.root.signal === root.signal
+      );
     },
     withdraw(root: AccountWorkbenchRoot) {
-      const entry = read(root);
-      denied.add(root.signal);
-      entry?.evict();
+      denied.add(root);
+      const lease = leases.get(root.target.nativeSessionId);
+      if (lease?.root.signal === root.signal) lease.release();
     },
     authorize(root: AccountWorkbenchRoot) {
-      denied.delete(root.signal);
-    },
-    subscribe(listener: () => void) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    setCapacity(nextCapacity: number) {
-      capacity = normalizeCapacity(nextCapacity);
-      trim();
+      denied.delete(root);
     },
     clear,
   };

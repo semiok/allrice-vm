@@ -53,7 +53,7 @@ function source<T>(snapshot: T) {
   };
 }
 
-function fixture() {
+function fixture(refreshCompletion?: () => Promise<void>) {
   const a1 = { ...makeRow('a1', 'a'), pinnedAt: '2026-12-02T00:00:00.000Z' };
   const a2 = makeRow('a2', 'a');
   const b1 = makeRow('b1', 'b');
@@ -98,6 +98,7 @@ function fixture() {
     principal,
     () => directory,
     firstPrompt,
+    refreshCompletion,
   );
   return {
     sidebar,
@@ -492,6 +493,173 @@ it.each([
   },
 );
 
+it('does not reuse an earlier green result when an evicted session starts and stops again', () => {
+  const f = fixture();
+  const initial = f.getDirectory();
+  const root = initial.roots[0]!;
+  const id = nativeId('a1');
+  const outcome = () => f.sidebar.getSnapshot().sessions[0]?.completionOutcome;
+  const activity = (running: boolean) =>
+    f.activity.publish(
+      new Map([[id, { running, completionUnread: !running }]]),
+    );
+  const end = (turn: number) => ({
+    type: 'event',
+    event: {
+      seq: turn * 5,
+      type: 'turn/end',
+      data: { turn, reason: { kind: 'completed' } },
+    },
+  });
+  const entries = source<{ entries: unknown[] }>({ entries: [end(1)] });
+  const binding = { eventSource: entries } as unknown as Parameters<
+    typeof f.sidebar.observeOutcome
+  >[1];
+  const observer = new AbortController();
+  activity(false);
+  f.sidebar.observeOutcome(root, binding, observer.signal, vi.fn());
+  expect(outcome()).toBe('succeeded');
+  observer.abort();
+  activity(true);
+  expect(outcome()).toBeUndefined();
+  activity(false);
+  expect(outcome()).toBe('unknown');
+  f.setDirectory({
+    ...initial,
+    workspace: {
+      ...initial.workspace,
+      sessions: [
+        {
+          ...initial.workspace.sessions[0]!,
+          nativeTask: { state: 'failed', terminalTurn: 1 },
+        },
+        ...initial.workspace.sessions.slice(1),
+      ],
+    },
+  });
+  entries.publish({ entries: [end(2)] });
+  f.sidebar.observeOutcome(
+    root,
+    binding,
+    new AbortController().signal,
+    vi.fn(),
+  );
+  expect(outcome()).toBe('succeeded');
+});
+
+it.each(['failed', 'cancelled'] as const)(
+  'holds the latest unnumbered %s after a previous successful end arrives late',
+  (state) => {
+    const f = fixture();
+    const directory = f.getDirectory();
+    const root = directory.roots[0]!;
+    const id = nativeId('a1');
+    const entries = source<{ entries: unknown[] }>({ entries: [] });
+    const view = new AbortController();
+    const outcome = () =>
+      f.sidebar.getSnapshot().sessions[0]?.completionOutcome;
+    const activity = (running: boolean) =>
+      f.activity.publish(
+        new Map([[id, { running, completionUnread: !running }]]),
+      );
+    const task = (nativeTask: Session['nativeTask']) =>
+      f.setDirectory({
+        ...directory,
+        workspace: {
+          ...directory.workspace,
+          sessions: [
+            { ...directory.workspace.sessions[0]!, nativeTask },
+            ...directory.workspace.sessions.slice(1),
+          ],
+        },
+      });
+    f.sidebar.observeOutcome(
+      root,
+      { eventSource: entries } as unknown as Parameters<
+        typeof f.sidebar.observeOutcome
+      >[1],
+      view.signal,
+      outcome,
+    );
+    activity(true);
+    entries.publish({
+      entries: [
+        {
+          type: 'event',
+          event: { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        },
+      ],
+    });
+    activity(false);
+    task({ state: 'succeeded', terminalTurn: 1 });
+    task({ state });
+    expect(outcome()).toBe(state);
+    entries.publish({
+      entries: [
+        {
+          type: 'event',
+          event: {
+            seq: 2,
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'completed' } },
+          },
+        },
+      ],
+    });
+    expect(outcome()).toBe(state);
+    view.abort();
+  },
+);
+
+it('rejects a late end event for the outline already present before a new run', () => {
+  const f = fixture();
+  const root = f.getDirectory().roots[0]!;
+  const id = nativeId('a1');
+  f.list.publish({
+    ...f.list.getSnapshot(),
+    projectionsBySession: {
+      [id]: {
+        values: {
+          turnOutline: [{ turn: 1, seq: 1, prompt: '', response: '' }],
+        },
+      },
+    },
+  } as SessionListState);
+  const activity = (running: boolean) =>
+    f.activity.publish(
+      new Map([[id, { running, completionUnread: !running }]]),
+    );
+  const row = () => f.sidebar.getSnapshot().sessions[0];
+  activity(false);
+  expect(row()?.completionOutcome).toBe('unknown');
+  activity(true);
+  expect(row()?.completionOutcome).toBeUndefined();
+  activity(false);
+  expect(row()?.completed).toBe(false);
+  const end = (turn: number) => ({
+    type: 'event',
+    event: {
+      seq: turn * 5,
+      type: 'turn/end',
+      data: { turn, reason: { kind: 'completed' } },
+    },
+  });
+  const entries = source<{ entries: unknown[] }>({ entries: [end(1)] });
+  const view = new AbortController();
+  f.sidebar.observeOutcome(
+    root,
+    { eventSource: entries } as unknown as Parameters<
+      typeof f.sidebar.observeOutcome
+    >[1],
+    view.signal,
+    () => f.sidebar.getSnapshot(),
+  );
+  expect(row()?.completionOutcome).toBe('unknown');
+  entries.publish({ entries: [end(2)] });
+  expect(row()?.completionOutcome).toBe('succeeded');
+  view.abort();
+});
+
 it('discards confirmed completion when queue access is withdrawn before the directory changes', () => {
   const f = fixture();
   const directory = f.getDirectory();
@@ -558,4 +726,78 @@ it('discards confirmed completion when queue access is withdrawn before the dire
     completed: false,
     completionOutcome: undefined,
   });
+});
+
+it('joins an out-of-order task receipt with hot native completion and expires proof on the next turn', async () => {
+  const refresh = vi.fn(async () => {});
+  const f = fixture(refresh);
+  const root = f.getDirectory().roots[0]!;
+  const id = nativeId('a1');
+  const entries = source<{ entries: unknown[] }>({ entries: [] });
+  const view = new AbortController();
+  const row = () => f.sidebar.getSnapshot().sessions[0];
+  const activity = (running: boolean) =>
+    f.activity.publish(
+      new Map([[id, { running, completionUnread: !running }]]),
+    );
+  function task(nativeTask: Session['nativeTask']) {
+    const directory = f.getDirectory();
+    f.setDirectory({
+      ...directory,
+      workspace: {
+        ...directory.workspace,
+        sessions: [
+          { ...directory.workspace.sessions[0]!, nativeTask },
+          ...directory.workspace.sessions.slice(1),
+        ],
+      },
+    });
+  }
+  const off = f.sidebar.subscribe(() => {});
+  f.sidebar.observeOutcome(
+    root,
+    { sessionId: id, eventSource: entries } as unknown as Parameters<
+      typeof f.sidebar.observeOutcome
+    >[1],
+    view.signal,
+    () => f.sidebar.getSnapshot(),
+  );
+  const start = (turn: number, seq: number) => ({
+    type: 'event',
+    event: { seq, type: 'turn/start', data: { turn } },
+  });
+  const end = (turn: number, seq: number) => ({
+    type: 'event',
+    event: {
+      seq,
+      type: 'turn/end',
+      data: { turn, reason: { kind: 'completed' } },
+    },
+  });
+  activity(true);
+  entries.publish({ entries: [start(2, 20)] });
+  task({ state: 'running' });
+  entries.publish({ entries: [start(2, 20), end(2, 21)] });
+  activity(false);
+  expect(row()?.completionOutcome).toBeUndefined();
+  await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+  task({ state: 'succeeded', terminalTurn: 2 });
+  expect(row()?.completionOutcome).toBe('succeeded');
+  task({ state: 'failed' });
+  expect(row()?.completionOutcome).toBe('failed');
+  task({ state: 'queued' });
+  expect(row()?.completionOutcome).toBeUndefined();
+  task({ state: 'cancelled' });
+  expect(row()?.completionOutcome).toBe('cancelled');
+  task({ state: 'queued' });
+  expect(row()?.completionOutcome).toBeUndefined();
+  task({ state: 'failed' });
+  expect(row()?.completionOutcome).toBe('failed');
+  entries.publish({ entries: [start(3, 22)] });
+  expect(row()?.completed).toBe(false);
+  // A late earlier event cannot republish the previous turn as green.
+  entries.publish({ entries: [end(2, 21)] });
+  expect(row()?.completed).toBe(false);
+  view.abort();
+  off();
 });

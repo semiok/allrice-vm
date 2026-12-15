@@ -1082,38 +1082,58 @@ export function createStageAAccountWorkbenchOwner(input: {
 
       let revision = 0;
       let selectionOrder = 0;
+      let publishedRevision = 0;
+      const directoryReads = new Set<Promise<void>>();
+      function reserveDirectoryRevision() {
+        const gate = createAttemptWaitSignal();
+        directoryReads.add(gate.settled);
+        return {
+          mark: ++revision,
+          [Symbol.dispose]() {
+            directoryReads.delete(gate.settled);
+            gate.settle();
+          },
+        };
+      }
       let activeSelection: DEntrySelectionInput = initial;
       let activeRoot = root;
+      let creationSourceThread: string | undefined;
       async function directory(
         next: RequestContext,
         signal: AbortSignal,
         query?: { cursor?: string; nativeSessionIds?: readonly string[] },
+        reservedMark?: number,
       ) {
         // Only a fresh first page supersedes a directory / selection.
-        const mark = query ? revision : ++revision;
+        using reserved =
+          query || reservedMark !== undefined
+            ? undefined
+            : reserveDirectoryRevision();
+        const mark = reservedMark ?? reserved?.mark ?? publishedRevision;
+        const read = (active: AbortSignal, transaction?: BusinessTransaction) =>
+          readDEntryAccountDirectory(
+            next,
+            activeSelection,
+            binding.vmId,
+            active,
+            {
+              ...query,
+              retainThreadId: query ? undefined : creationSourceThread,
+              allowArchivedAnchor: true,
+              transaction,
+            },
+          );
         if (runtime.checkWorkbenchRoute) {
           let result:
             Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
           await assertCurrent(next, signal, undefined, async (tx, active) => {
-            result = await readDEntryAccountDirectory(
-              next,
-              activeSelection,
-              binding.vmId,
-              active,
-              { ...query, allowArchivedAnchor: true, transaction: tx },
-            );
+            result = await read(active, tx);
           });
           if (!result) throw denied();
           return { revision: mark, ...result };
         }
         await assertCurrent(next, signal);
-        const result = await readDEntryAccountDirectory(
-          next,
-          activeSelection,
-          binding.vmId,
-          signal,
-          { ...query, allowArchivedAnchor: true },
-        );
+        const result = await read(signal);
         await assertCurrent(next, signal);
         return { revision: mark, ...result };
       }
@@ -1153,10 +1173,20 @@ export function createStageAAccountWorkbenchOwner(input: {
       }
       function selectPrepared(
         prepared: Awaited<ReturnType<typeof prepareRoot>>,
+        mark = publishedRevision,
+        retainThreadId?: string,
       ) {
+        if (prepared.chosen.threadId !== activeSelection.threadId)
+          creationSourceThread = retainThreadId;
         activeSelection = prepared.chosen;
         activeRoot = prepared.root;
-        carrier.setSelection?.(prepared.root, revision);
+        carrier.setSelection?.(prepared.root, mark);
+      }
+
+      function notePublished(snapshot: DEntryAccountDirectory) {
+        if (snapshot.revision <= publishedRevision) return;
+        carrier.didPublishDirectory?.(snapshot);
+        publishedRevision = snapshot.revision;
       }
 
       async function archiveShortcut(
@@ -1282,9 +1312,15 @@ export function createStageAAccountWorkbenchOwner(input: {
           retire,
           assertCurrent,
           async directory(next, signal, query) {
-            const snapshot = await directory(next, signal, query);
+            using reserved = query ? undefined : reserveDirectoryRevision();
+            const snapshot = await directory(
+              next,
+              signal,
+              query,
+              reserved?.mark,
+            );
             signal.throwIfAborted();
-            if (!query) carrier.didPublishDirectory?.(snapshot);
+            if (!query) notePublished(snapshot);
             else if (query.cursor)
               carrier.didPublishDirectory?.(snapshot, query.cursor);
             return snapshot;
@@ -1306,7 +1342,16 @@ export function createStageAAccountWorkbenchOwner(input: {
               navigation ? 'navigation' : undefined,
             );
             // Reserve before reading so a newer directory publication wins.
-            const mark = ++revision;
+            using reserved = reserveDirectoryRevision();
+            const { mark } = reserved;
+            // Keep the source of a creation in first-page refreshes. The
+            // browser can still be handing off the previous native view.
+            const retainThreadId =
+              prepared.chosen.threadId === activeSelection.threadId
+                ? creationSourceThread
+                : operationId
+                  ? activeSelection.threadId
+                  : undefined;
             const read = (
               active: AbortSignal,
               transaction?: BusinessTransaction,
@@ -1318,6 +1363,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                 active,
                 {
                   transaction,
+                  retainThreadId,
                   ...(transaction && { allowArchivedAnchor: true }),
                 },
               );
@@ -1350,11 +1396,11 @@ export function createStageAAccountWorkbenchOwner(input: {
             const commit = () => {
               signal.throwIfAborted();
               if (retiring || order !== selectionOrder) throw denied();
-              selectPrepared(prepared);
-              carrier.didPublishDirectory?.(receipt.directory);
+              selectPrepared(prepared, mark, retainThreadId);
             };
             if (publish) await publish(receipt, commit);
             else commit();
+            notePublished(receipt.directory);
             return receipt;
           },
           async brandMediaBootstrap(
@@ -1615,11 +1661,12 @@ export function createStageAAccountWorkbenchOwner(input: {
               const current = await request.current(request.signal, {
                 observe: true,
               });
+              using reserved = reserveDirectoryRevision();
               const snapshot = awaitAccountAuthorityRead(request.signal, () =>
-                directory(current, request.signal),
+                directory(current, request.signal, undefined, reserved.mark),
               );
               await request.publish(snapshot);
-              carrier.didPublishDirectory?.(await snapshot);
+              notePublished(await snapshot);
             });
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,
@@ -1629,30 +1676,44 @@ export function createStageAAccountWorkbenchOwner(input: {
               publishDirectory,
             );
             const publishTaskStatus = AsyncResource.bind(async () => {
+              const reserved = revision;
+              // A reserved revision is not ready for incremental refresh
+              // until its full directory has finished reading.
+              await awaitAccountAuthorityRead(request.signal, () =>
+                Promise.all(directoryReads),
+              );
+              if (revision !== reserved) return true;
+              const mark = publishedRevision;
               const roots = carrier.publishedDirectoryRootIds?.();
-              if (!roots) return publishDirectory();
-              if (!roots.length) return;
+              if (!roots) {
+                await publishDirectory();
+                return false;
+              }
+              if (!roots.length) return false;
               const current = await request.current(request.signal, {
                 observe: true,
               });
-              const mark = revision;
-              for (
-                let start = 0;
-                start < roots.length && revision === mark;
-                start += 200
-              ) {
+              for (let start = 0; start < roots.length; start += 200) {
+                if (revision !== reserved || publishedRevision !== mark)
+                  return true;
                 const nativeSessionIds = roots.slice(start, start + 200);
                 const snapshot = await awaitAccountAuthorityRead(
                   request.signal,
                   () =>
                     directory(current, request.signal, { nativeSessionIds }),
                 );
-                if (revision !== mark || snapshot.revision !== mark) return;
+                if (
+                  revision !== reserved ||
+                  publishedRevision !== mark ||
+                  snapshot.revision !== mark
+                )
+                  return true;
                 await request.publish({
                   ...snapshot,
                   taskStatusFor: nativeSessionIds,
                 });
               }
+              return revision !== reserved || publishedRevision !== mark;
             });
             // A task wake refreshes the granted roots without replacing a
             // paginated directory or changing the active cursor.
@@ -1667,7 +1728,9 @@ export function createStageAAccountWorkbenchOwner(input: {
                 .then(async () => {
                   while (refreshAgain && !request.signal.aborted) {
                     refreshAgain = false;
-                    await publishTaskStatus();
+                    // A newer directory or selection invalidated this read.
+                    // Recover the same wake on its current grants and revision.
+                    if (await publishTaskStatus()) refreshAgain = true;
                   }
                 })
                 .catch(() => {

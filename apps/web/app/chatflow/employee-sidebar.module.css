@@ -152,6 +152,20 @@
      4.5:1 on every row state, so rows map tertiary, icons included, to it. */
   --dsw-alias-label-tertiary: var(--ar-text-secondary);
 }
+.sessions [data-row-key^='session:'] > span:first-child {
+  flex: 0 0 16px;
+}
+.sessions [data-row-key^='session:'] > span:nth-child(2) {
+  min-inline-size: 0;
+}
+.sessions
+  [data-row-key^='session:']:is([aria-selected='true'], :not(:hover))
+  > span:nth-child(2) {
+  /* Keep resting and selected titles anchored even after a native marquee. */
+  overflow: clip;
+  mask-image: none;
+  text-overflow: ellipsis;
+}
 /* DSH's pinned marker is caption grey (1.70:1 light, 2.79:1 dark on the
    selected fill); text-tertiary is the icon colour held to 3:1. */
 .sessions [role='treeitem'] > [role='img'] {

@@ -47,6 +47,7 @@ declare global {
     __f0: {
       openReadScope(): Promise<void>;
       selection(): { native?: string; thread?: string };
+      retainCount(id: string): number;
       queryStatus(): { pending: number; aborted: number; settled: string[] };
       releaseLate(): void;
       withdrawModule(): void;
@@ -54,10 +55,11 @@ declare global {
     };
     __f0ClickAt: number;
     __f0FeedbackAt?: number;
+    __recordF0Retirement(retired: boolean): Promise<void>;
   }
 }
 
-function fixture(roots: readonly NativeRoot[]) {
+function fixture(roots: readonly NativeRoot[], withFallback: boolean) {
   const organizationId = randomUUID();
   const viewerId = randomUUID();
   const workspaceId = randomUUID();
@@ -137,13 +139,13 @@ function fixture(roots: readonly NativeRoot[]) {
         employees: records.map(({ employee }) => employee),
         sessions: records.map(({ session }) => session),
       },
-      roots: [first.root],
+      roots: withFallback ? [first.root, third.root] : [first.root],
     },
   };
   return { bootstrap, first, next, third };
 }
 
-function recordClick(row: ReturnType<Page['locator']>, panel?: string) {
+function recordClick(row: ReturnType<Page['locator']>, selector: string) {
   return row.evaluate(
     (element, selector) =>
       element.addEventListener(
@@ -154,9 +156,7 @@ function recordClick(row: ReturnType<Page['locator']>, panel?: string) {
           window.__f0FeedbackAt = undefined;
           function frame(now: number) {
             if (window.__f0ClickAt !== start) return;
-            const painted = selector
-              ? document.querySelector(selector)
-              : element.getAttribute('aria-selected') === 'true';
+            const painted = document.querySelector(selector);
             if (painted) window.__f0FeedbackAt = performance.now();
             else if (now - start < 2_000) requestAnimationFrame(frame);
           }
@@ -164,7 +164,7 @@ function recordClick(row: ReturnType<Page['locator']>, panel?: string) {
         },
         { once: true, capture: true },
       ),
-    panel,
+    selector,
   );
 }
 
@@ -280,14 +280,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         route.fulfill({
           json: { tasks: [], activeLimit: 4, nextCursor: null },
         }),
+      withFallback = false,
     ) {
       const page = await browser.newPage({
         storageState: storage,
         viewport: { width: 1440, height: 900 },
         reducedMotion: 'reduce',
       });
-      const scenario = fixture(records);
+      const scenario = fixture(records, withFallback);
       const loginSessionId = randomUUID();
+      const deniedThreads = new Set<string>();
       try {
         await page.addInitScript({
           content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)});`,
@@ -331,7 +333,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             const directory = {
               ...scenario.bootstrap.directory,
               revision: 2,
-              roots: [scenario.first.root, scenario.next.root],
+              workspace: {
+                ...scenario.bootstrap.directory.workspace,
+                sessions:
+                  scenario.bootstrap.directory.workspace.sessions.filter(
+                    ({ id }) => !deniedThreads.has(id),
+                  ),
+              },
+              roots: [
+                ...scenario.bootstrap.directory.roots,
+                scenario.next.root,
+              ].filter(({ threadId }) => !deniedThreads.has(threadId)),
             };
             await page.evaluate(
               (value) => window.__f0Document.publish(value),
@@ -408,38 +420,48 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
           );
         }
-        await page.route('**/employee-instances/*/modules?*', (route) => {
-          const instanceId = new URL(route.request().url()).pathname
-            .split('/')
-            .at(-2);
-          return route.fulfill({
-            json: {
-              modules: [
-                {
-                  descriptor: {
-                    id: brandMediaRelease.moduleId,
-                    displayName: '品牌自媒体',
-                  },
-                  enabled: true,
-                  available: true,
-                  binding: {
-                    instanceId,
-                    workspaceId: scenario.first.root.workspaceId,
-                    organizationId: scenario.first.root.organizationId,
-                    ownerId: scenario.first.root.personId,
-                    release: brandMediaRelease,
-                    revision: 1,
-                    enabledAt: '2026-12-04T00:00:00.000Z',
-                    revokedAt: null,
-                  },
-                },
-              ],
-            },
-          });
+        const { organizationId, workspaceId, viewerId } =
+          scenario.bootstrap.directory.workspace;
+        const brandEntry = (instanceId: string) => ({
+          descriptor: {
+            id: brandMediaRelease.moduleId,
+            displayName: '品牌自媒体',
+          },
+          enabled: true,
+          available: true,
+          binding: {
+            instanceId,
+            workspaceId,
+            organizationId,
+            ownerId: viewerId,
+            release: brandMediaRelease,
+            revision: 1,
+            enabledAt: '2026-12-04T00:00:00.000Z',
+            revokedAt: null,
+          },
         });
-        await page.route('**/team-task-plugin?*', (route) =>
+        await page.route('**/employee-instances/*/modules?*', (route) => {
+          const url = new URL(route.request().url());
+          if (url.searchParams.get('view') === 'vocational')
+            return route.fulfill({
+              json: {
+                bindings: url.searchParams.getAll('employeeId').map((id) => ({
+                  instanceId: id,
+                  entry: brandEntry(id),
+                })),
+              },
+            });
+          const instanceId = url.pathname.split('/').at(-2)!;
+          return route.fulfill({ json: { modules: [brandEntry(instanceId)] } });
+        });
+        await page.route(/\/(team-task|subagent)-plugin\?/, (route) =>
           route.fulfill({
             json: { installed: false, revision: 1, enabledEmployeeIds: [] },
+          }),
+        );
+        await page.route('**/api/v1/me/industry-packs?*', (route) =>
+          route.fulfill({
+            json: { organizationId, workspaceId, viewerId, packs: [] },
           }),
         );
         await page.route('**/api/v1/me/native-task-queue?*', readQueue);
@@ -452,6 +474,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           page,
           ...scenario,
           calls,
+          denyThread: (id: string) => deniedThreads.add(id),
           loginSessionId,
           brandCalls,
           interceptSelect(handler: typeof select) {
@@ -558,7 +581,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     }, 25_000);
 
     it(
-      'paints selection intent and the plugin shell before held receipts',
+      'keeps the confirmed session and paints the plugin shell before held receipts',
       { timeout: 50_000 },
       async () => {
         const { page, bootstrap, first, next, calls, interceptSelect } =
@@ -612,21 +635,22 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const firstRow = sidebar
             .getByRole('treeitem')
             .filter({ hasText: title.a });
-          const selectedNext = `#chat-sidebar [data-row-key="session:${next.root.threadId}"][aria-selected="true"]`;
-          await recordClick(nextRow, selectedNext);
+          const blockedComposer = `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][aria-disabled="true"]`;
+          await recordClick(nextRow, blockedComposer);
           await nextRow.click();
           await requested.promise;
-          await page.locator(selectedNext).waitFor({ timeout: 7_000 });
-          const selection = await nextPaint(page, selectedNext);
-          expect(await firstRow.getAttribute('aria-selected')).toBe('false');
-          expect(await nextRow.getAttribute('aria-selected')).toBe('true');
-          await page
-            .getByRole('heading', { name: title.b, exact: true })
-            .waitFor();
-          await page
-            .getByRole('status')
-            .filter({ hasText: '载入历史...' })
-            .waitFor();
+          const selection = await nextPaint(page, blockedComposer);
+          expect(await firstRow.getAttribute('aria-selected')).toBe('true');
+          expect(await nextRow.getAttribute('aria-selected')).toBe('false');
+          expect(await page.getByText(title.b, { exact: true }).count()).toBe(
+            1,
+          );
+          expect(
+            await page
+              .locator('[data-chat-flow]')
+              .getByText('载入历史…', { exact: true })
+              .count(),
+          ).toBe(0);
           expect(
             await page.evaluate(() => window.__f0.selection().thread),
           ).toBe(first.root.threadId);
@@ -695,7 +719,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             const shell = await nextPaint(page, pendingPlugin);
             const sample = {
               selection: {
-                selected: selection.visible,
+                composerBlocked: selection.visible,
                 feedbackMs: selection.feedbackMs,
                 sampledMs: selection.sampledMs,
               },
@@ -713,7 +737,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               JSON.stringify(sample),
               artifacts,
             );
-            expect(sample.selection.selected).toBe(true);
+            expect(sample.selection.composerBlocked).toBe(true);
             expect(sample.focusedEmployeeSelects).toBe(0);
             expect(shell.visible).toBe(true);
             await detail.waitFor({ state: 'hidden' });
@@ -742,10 +766,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       },
     );
 
-    it('highlights consecutive cold selections and restores the prior draft and focus on failure', async () => {
+    it('restores the prior draft and focus after consecutive unconfirmed selections', async () => {
       const { page, bootstrap, first, next, third, calls, interceptSelect } =
         await open();
       const requestedB = Promise.withResolvers<void>();
+      const requestedC = Promise.withResolvers<void>();
       const releaseB = Promise.withResolvers<void>();
       const settledB = Promise.withResolvers<void>();
       const releaseC = Promise.withResolvers<void>();
@@ -774,6 +799,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             await releaseB.promise;
           }
           if (threadId === third.root.threadId && denyC) {
+            requestedC.resolve();
             await releaseC.promise;
             return route.fulfill({ status: 403 });
           }
@@ -800,8 +826,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const selected = (id: string) =>
           row(id).and(page.locator('[aria-selected="true"]'));
         const loading = page
-          .getByRole('status')
-          .filter({ hasText: '载入历史...' });
+          .locator('[data-chat-flow]')
+          .getByText('载入历史…', { exact: true });
         const current = row(first.root.threadId);
         const originalConversation = page.locator(
           `[data-conversation-session="${first.root.nativeSessionId}"]`,
@@ -844,22 +870,20 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         }
         await row(next.root.threadId).click();
         await requestedB.promise;
-        await selected(next.root.threadId).waitFor();
-        await page
-          .getByRole('heading', { name: title.b, exact: true })
-          .waitFor();
-        await loading.waitFor();
-        await row(third.root.threadId).click();
-        await selected(third.root.threadId).waitFor();
-        await page
-          .getByRole('heading', { name: title.c, exact: true })
-          .waitFor();
-        await loading.waitFor();
+        expect(await current.getAttribute('aria-selected')).toBe('true');
         expect(await selected(next.root.threadId).count()).toBe(0);
-        expect(await current.getAttribute('aria-selected')).toBe('false');
+        expect(await page.getByText(title.b, { exact: true }).count()).toBe(1);
+        expect(await loading.count()).toBe(0);
+        await row(third.root.threadId).click();
+        await requestedC.promise;
+        expect(await selected(third.root.threadId).count()).toBe(0);
+        expect(await page.getByText(title.c, { exact: true }).count()).toBe(1);
+        expect(await loading.count()).toBe(0);
+        expect(await selected(next.root.threadId).count()).toBe(0);
+        expect(await current.getAttribute('aria-selected')).toBe('true');
         await page.mouse.move(700, 60);
         const artifacts = await createBrowserArtifacts();
-        console.info('Cold selection Chromium evidence:', artifacts);
+        console.info('Unconfirmed selection Chromium evidence:', artifacts);
         for (const theme of ['light', 'dark'] as const) {
           await page.evaluate((mode) => window.__f0.theme(mode), theme);
           await page.waitForFunction(
@@ -867,26 +891,25 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             theme === 'dark',
           );
           await page.screenshot({
-            path: join(artifacts, 'cold-selection-1440-' + theme + '.png'),
+            path: join(
+              artifacts,
+              'unconfirmed-selection-1440-' + theme + '.png',
+            ),
             animations: 'disabled',
           });
         }
-        await editor.waitFor({ state: 'hidden' });
-        if (await editor.count()) {
-          // A retained editor must reject a stale submit while its view is hidden.
-          await editor.dispatchEvent('keydown', {
-            key: 'Enter',
-            bubbles: true,
-            cancelable: true,
-          });
-        }
+        expect(await editor.getAttribute('aria-disabled')).toBe('true');
+        expect(await editor.getAttribute('contenteditable')).toBe('false');
+        await editor.dispatchEvent('keydown', {
+          key: 'Enter',
+          bubbles: true,
+          cancelable: true,
+        });
         expect(requests).toEqual([]);
         expect(forwarded).toBe(0);
         await row(third.root.threadId).focus();
         releaseC.resolve();
-        await sidebar
-          .getByText('暂时无法打开会话。', { exact: true })
-          .waitFor();
+        await sidebar.getByText('当前会话不可用。', { exact: true }).waitFor();
         await expect
           .poll(() =>
             editor.evaluate((element) => element === document.activeElement),
@@ -949,11 +972,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await row.click();
         await selecting.promise;
         const loading = page
-          .getByRole('status')
-          .filter({ hasText: '载入历史...' });
-        await row.and(page.locator('[aria-selected="true"]')).waitFor();
-        await loading.waitFor();
-        expect(await row.getAttribute('aria-selected')).toBe('true');
+          .locator('[data-chat-flow]')
+          .getByText('载入历史…', { exact: true });
+        expect(await row.getAttribute('aria-selected')).toBe('false');
+        expect(await loading.count()).toBe(0);
         await sidebar
           .getByRole('button', {
             name: '和 ' + name.a + ' 开新会话',
@@ -1277,8 +1299,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           next,
           calls,
           brandCalls,
+          denyThread,
           interceptSelect,
-        } = await open();
+        } = await open(undefined, true);
         const original = Promise.withResolvers<void>();
         const focus = Promise.withResolvers<void>();
         const beforeReconnect = Promise.withResolvers<void>();
@@ -1394,11 +1417,23 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await brand.click();
           await held.requested;
           await details.waitFor({ state: 'hidden' });
+          denyThread(first.root.threadId);
           denyFocus.resolve();
           await page.getByText('当前会话不可用。', { exact: true }).waitFor();
-          expect(
-            await page.evaluate(() => window.__f0.selection().thread),
-          ).toBeUndefined();
+          await expect
+            .poll(() =>
+              page.evaluate(
+                (id) => ({
+                  thread: window.__f0.selection().thread,
+                  retained: window.__f0.retainCount(id),
+                }),
+                first.root.nativeSessionId,
+              ),
+            )
+            .toEqual({
+              thread: undefined,
+              retained: 0,
+            });
           expect(
             await page.evaluate(() => window.__f0Document.hasAuthority()),
           ).toBe(true);
@@ -1455,6 +1490,33 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         }
       },
     );
+
+    it('replaces the native document when its sole admitted root is denied', async () => {
+      const { page, interceptSelect } = await open();
+      try {
+        interceptSelect((route) => route.fulfill({ status: 403 }));
+        const retirement = Promise.withResolvers<boolean>();
+        await page.exposeFunction('__recordF0Retirement', retirement.resolve);
+        const origin = await page.evaluate(() => performance.timeOrigin);
+        await page.evaluate(() => {
+          const documentAuthority =
+            window.__ALLRICE_ACCOUNT_WORKBENCH__!.signal;
+          documentAuthority.addEventListener(
+            'abort',
+            () => void window.__recordF0Retirement(documentAuthority.aborted),
+            { once: true },
+          );
+          window.__f0Document.startFocusCheck();
+        });
+        await page.waitForFunction(
+          (earlier) => performance.timeOrigin !== earlier,
+          origin,
+        );
+        expect(await retirement.promise).toBe(true);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
 
     it.each(['open', 'closed'] as const)(
       'retires protected reads on the logout receipt with settings %s',

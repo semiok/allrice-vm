@@ -122,6 +122,103 @@ describe('account workbench directory', () => {
     expect(state.getDirectory()?.roots).toHaveLength(0);
   });
 
+  it('applies task status delivered before the matching directory without exposing a retired grant', () => {
+    const { state, root } = fixture();
+    const original = root();
+    const delta = {
+      ...projection,
+      revision: 2,
+      taskStatusFor: [projection.roots[0]!.nativeSessionId],
+      workspace: {
+        ...projection.workspace,
+        sessions: [
+          {
+            ...projection.workspace.sessions[0]!,
+            nativeTask: { state: 'succeeded' as const, terminalTurn: 2 },
+          },
+        ],
+      },
+    };
+    const task = () => state.getDirectory()?.workspace.sessions[0]?.nativeTask;
+    expect(state.publish(delta)).toBe(false);
+    expect(task()).toBeUndefined();
+    const statusOnPublish: ReturnType<typeof task>[] = [];
+    const stop = state.subscribeDirectory(() => statusOnPublish.push(task()));
+    state.publish({ ...projection, revision: 2 });
+    expect(statusOnPublish).toEqual([{ state: 'succeeded', terminalTurn: 2 }]);
+    expect(root()).toBe(original);
+    state.publish({ ...delta, revision: 3 });
+    state.publish({
+      ...projection,
+      revision: 4,
+      roots: [],
+      workspace: { ...projection.workspace, sessions: [] },
+    });
+    expect(original?.signal.aborted).toBe(true);
+    expect(state.publish({ ...projection, revision: 3 })).toBe(false);
+    expect(task()).toBeUndefined();
+    stop();
+  });
+
+  it('rotates the grant when the employee version changes at the same native address', () => {
+    const { state, root } = fixture();
+    const original = root();
+    state.publish({
+      ...projection,
+      revision: 2,
+      workspace: {
+        ...projection.workspace,
+        employees: [
+          {
+            ...projection.workspace.employees[0]!,
+            currentVersion: { ...version, id: crypto.randomUUID() },
+          },
+        ],
+      },
+    });
+    expect(original?.signal.aborted).toBe(true);
+    expect(root()).toBeDefined();
+    expect(root()?.target).toEqual(original?.target);
+    expect(root()?.signal.aborted).toBe(false);
+  });
+
+  it('withdraws an older grant when only the task delta has the new employee version', () => {
+    const { state, root } = fixture();
+    const original = root();
+    const changed = {
+      ...projection,
+      revision: 3,
+      workspace: {
+        ...projection.workspace,
+        employees: [
+          {
+            ...projection.workspace.employees[0]!,
+            currentVersion: { ...version, id: crypto.randomUUID() },
+          },
+        ],
+      },
+    };
+    state.publish({
+      ...changed,
+      taskStatusFor: [projection.roots[0]!.nativeSessionId],
+    });
+    expect(original?.signal.aborted).toBe(true);
+    expect(root()).toBeUndefined();
+    state.publish({ ...projection, revision: 2 });
+    expect(root()).toBeUndefined();
+    state.publish(changed);
+    const current = root();
+    expect(current?.signal.aborted).toBe(false);
+    expect(current).not.toBe(original);
+    expect(
+      state.publish({
+        ...projection,
+        taskStatusFor: [projection.roots[0]!.nativeSessionId],
+      }),
+    ).toBe(false);
+    expect(root()).toBe(current);
+  });
+
   it('updates authorized task outcomes on later pages without replacing roots or advancing pagination', () => {
     const { state } = fixture();
     const rows = Array.from({ length: 201 }, (_, index) => ({
@@ -180,6 +277,54 @@ describe('account workbench directory', () => {
     expect(roots[0]?.signal.aborted).toBe(false);
     expect(state.getDirectory()!.roots).toHaveLength(200);
     expect(state.getCursor()).toBe('page3');
+  });
+
+  it('withdraws every root of a changed employee from the first task batch and fences older titles', () => {
+    const { state } = fixture();
+    const rows = Array.from({ length: 201 }, (_, index) => {
+      const root = {
+        ...projection.roots[0]!,
+        threadId: crypto.randomUUID(),
+        nativeSessionId: `version-root-${index}`,
+      };
+      return {
+        root,
+        row: { ...projection.workspace.sessions[0]!, id: root.threadId },
+      };
+    });
+    function page(selection: typeof rows, revision: number): AccountDirectory {
+      return {
+        ...projection,
+        revision,
+        roots: selection.map(({ root }) => root),
+        workspace: {
+          ...projection.workspace,
+          sessions: selection.map(({ row }) => row),
+        },
+      };
+    }
+    state.publish({ ...page(rows.slice(0, 200), 2), nextCursor: 'page2' });
+    expect(state.publish(page(rows.slice(200), 2), 'page2')).toBe(true);
+    const original = state.getDirectory()!.roots;
+    expect(original).toHaveLength(201);
+    const changed = page(rows.slice(0, 200), 4);
+    const employee = changed.workspace.employees[0]!;
+    changed.workspace.employees = [
+      { ...employee, currentVersion: { ...version, id: crypto.randomUUID() } },
+    ];
+    state.publish({
+      ...changed,
+      taskStatusFor: changed.roots.map(
+        ({ nativeSessionId }) => nativeSessionId,
+      ),
+    });
+    expect(original.every((root) => root.signal.aborted)).toBe(true);
+    expect(state.getDirectory()?.workspace.employees).toEqual([]);
+    state.publish(page(rows, 3));
+    expect(state.getDirectory()?.workspace.sessions).toEqual([]);
+    expect(state.getDirectory()?.roots).toEqual([]);
+    state.publish(changed);
+    expect(state.getDirectory()?.roots).toHaveLength(200);
   });
 
   it('does not publish an unrelated VM root and invalidates grants on account abort', () => {

@@ -1083,15 +1083,20 @@
   }
 }
 
-.pendingCard {
-  border: 1px solid var(--ar-border-subtle);
+.pendingShell {
+  container-type: inline-size;
 }
 
-.skeletonGreeting > span,
-.skeletonCardText > span {
-  display: block;
-  border-radius: var(--ar-radius-xs);
-  background: var(--ar-surface-hover);
+/* Keep the pending column on the native Conversation width contract even
+   when the workspace panel temporarily owns the main seat. */
+.pendingShell .column {
+  --dsh-composer-card-max-width: calc(
+    var(--dsh-chat-user-width, clamp(680px, 64cqi, 920px)) + 32px
+  );
+}
+
+.pendingCard {
+  border: 1px solid var(--ar-border-subtle);
 }
 
 .skeletonGreeting > span:first-child {
@@ -1104,7 +1109,7 @@
   block-size: 22px;
 }
 
-.pendingCard .visualField.skeletonPulse {
+.pendingCard .visualField {
   background: var(--ar-surface-hover);
 }
 
@@ -1127,24 +1132,4 @@
   block-size: 104px;
   border-radius: var(--dsw-radius-xl);
   background: var(--ar-surface-hover);
-}
-
-.cachedDraftFrame {
-  border: 1px solid var(--ar-border);
-  background: var(--ar-surface-raised);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .skeletonPulse {
-    animation: pendingGuidePulse 1.6s ease-in-out infinite alternate;
-  }
-}
-
-@keyframes pendingGuidePulse {
-  from {
-    opacity: 0.55;
-  }
-  to {
-    opacity: 1;
-  }
 }
