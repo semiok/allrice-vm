@@ -195,7 +195,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const accepted = once(listener, 'connection') as Promise<[Socket]>;
       const wire = createConnection(listenerAddress.port, '127.0.0.1');
       const [receiver] = await accepted;
-      const queued = Promise.withResolvers<void>();
+      let markQueued!: () => void;
+      let rejectQueue!: (error: unknown) => void;
+      const queued = new Promise<void>((resolve, reject) => {
+        markQueued = resolve;
+        rejectQueue = reject;
+      });
       let flushed = false;
       try {
         const dispatch = withDEntryAccountFirstModelDispatch(
@@ -210,14 +215,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 if (error) reject(error);
                 else resolve();
               });
-              queued.resolve();
+              markQueued();
             });
             flushed = true;
           },
         );
-        void dispatch.catch(queued.reject);
+        void dispatch.catch(rejectQueue);
         try {
-          await queued.promise;
+          await queued;
           await delay(1_200);
           expect(flushed).toBe(false);
           await expect(

@@ -977,8 +977,16 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     const a = await employeeSession('Tool Grant assignment revocation');
     const operationId = randomUUID();
     await a.start(operationId);
-    const fenced = Promise.withResolvers<number>();
-    const publish = Promise.withResolvers<void>();
+    let markFenced!: (pid: number) => void;
+    let rejectFence!: (error: unknown) => void;
+    const fenced = new Promise<number>((resolve, reject) => {
+      markFenced = resolve;
+      rejectFence = reject;
+    });
+    let send!: () => void;
+    const publish = new Promise<void>((resolve) => {
+      send = resolve;
+    });
     const enqueue = vi.fn();
     const grant = db.begin(async (tx) => {
       await assertDEntryA2WriteOpen(tx, a.binding, {
@@ -988,18 +996,18 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       const [backend] = await tx<
         { pid: number }[]
       >`select pg_backend_pid() as pid`;
-      fenced.resolve(backend!.pid);
-      await publish.promise;
+      markFenced(backend!.pid);
+      await publish;
       expect(
         await tx`select 1 from allrice_d_entry_a2_revocation_freezes
         where organization_id=${f.org}`,
       ).toHaveLength(0);
       enqueue();
     });
-    void grant.catch(fenced.reject);
+    void grant.catch(rejectFence);
     let withdrawal: Promise<unknown> | undefined;
     try {
-      const publisher = await fenced.promise;
+      const publisher = await fenced;
       withdrawal = withDEntryA2RevocationDrain(
         (run) => db.begin(run),
         async (tx) => {
@@ -1021,7 +1029,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
           and query like '%pg_advisory_xact_lock%'`,
         ).toHaveLength(1);
       });
-      publish.resolve();
+      send();
       await grant;
       await vi.waitFor(async () => {
         expect(
@@ -1039,7 +1047,7 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       ).rejects.toMatchObject(denied);
       expect(enqueue).toHaveBeenCalledOnce();
     } finally {
-      publish.resolve();
+      send();
       await Promise.allSettled([grant]);
       await a.finish(operationId);
       await withdrawal;
