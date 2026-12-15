@@ -809,7 +809,11 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           expect(await saved(page)).toBe(seeds[3]!.sessionId);
           expect(await saved(second)).toBe(seeds[2]!.sessionId);
           const intentScope = crypto.randomUUID();
-          const claim = (tab: typeof page, anchor: string) =>
+          const claim = (
+            tab: typeof page,
+            anchor: string,
+            scope = intentScope,
+          ) =>
             tab.evaluate(
               ({ scope, anchor }) =>
                 window.__blankCreationIntents.claim(
@@ -819,7 +823,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                   new AbortController().signal,
                   () => true,
                 ),
-              { scope: intentScope, anchor },
+              { scope, anchor },
             );
           const [first, repeat] = await Promise.all([
             claim(page, 'original-anchor'),
@@ -867,6 +871,54 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             nextFromSameAnchor,
           );
           expect(await claim(second, first)).not.toBe(first);
+
+          const staleScope = crypto.randomUUID();
+          await Promise.all(
+            [page, second].map((tab) =>
+              tab.evaluate((key) => {
+                const get = Storage.prototype.getItem;
+                Storage.prototype.getItem = function (name) {
+                  return this === localStorage && name === key
+                    ? null
+                    : get.call(this, name);
+                };
+              }, 'allrice:account-new:' + staleScope),
+            ),
+          );
+          // Independent renderers can hold stale Web Storage reads even when the
+          // callbacks run under a shared Web Lock.
+          const [winner, competitor] = await Promise.all([
+            claim(page, 'stale-anchor', staleScope),
+            claim(second, 'stale-anchor', staleScope),
+          ]);
+          expect(competitor).toBe(winner);
+
+          const legacyScope = crypto.randomUUID();
+          const legacyIntentId = crypto.randomUUID();
+          const legacyKey = 'allrice:account-new:' + legacyScope;
+          await page.evaluate(
+            ({ key, id }) =>
+              localStorage.setItem(
+                key,
+                JSON.stringify({ id, anchor: 'legacy-anchor' }),
+              ),
+            { key: legacyKey, id: legacyIntentId },
+          );
+          expect(
+            await page.evaluate(
+              ({ scope, id }) =>
+                window.__blankCreationIntents.readIntent(
+                  scope,
+                  id,
+                  new AbortController().signal,
+                ),
+              { scope: legacyScope, id: legacyIntentId },
+            ),
+          ).toMatchObject({ id: legacyIntentId, phase: 'empty' });
+          await page.evaluate((key) => localStorage.removeItem(key), legacyKey);
+          expect(await claim(second, 'legacy-anchor', legacyScope)).toBe(
+            legacyIntentId,
+          );
         } finally {
           await second.close();
         }
@@ -1033,6 +1085,61 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await history(8);
         await show(9);
         await history(9);
+
+        const fromHistory = await page.evaluateHandle(() => {
+          const port = window.__ALLRICE_ACCOUNT_WORKBENCH__!;
+          const originalIntent = port.blankCreationIntent;
+          const originalOpen = port.openThread;
+          const hold = Promise.withResolvers<'empty'>();
+          let reads = 0;
+          let creations = 0;
+          port.blankCreationIntent = () => {
+            reads++;
+            return hold.promise;
+          };
+          port.openThread = (target, options) => {
+            if (!options.create)
+              return originalOpen.call(port, target, options);
+            creations++;
+            return new Promise((_, reject) => {
+              const { signal } = options;
+              if (signal.aborted) reject(signal.reason);
+              else
+                signal.addEventListener('abort', () => reject(signal.reason), {
+                  once: true,
+                });
+            });
+          };
+          return {
+            status: () => ({ reads, creations }),
+            release() {
+              port.blankCreationIntent = originalIntent;
+              port.openThread = originalOpen;
+              hold.resolve('empty');
+            },
+          };
+        });
+        try {
+          await page
+            .getByRole('button', { name: /验收员工.*开新会话/ })
+            .click();
+          await expect
+            .poll(() => fromHistory.evaluate((gate) => gate.status()))
+            .toEqual({ reads: 0, creations: 1 });
+          await page.locator('[data-allrice-new-session-pending]').waitFor();
+          expect(
+            await page
+              .locator(
+                `[data-conversation-session="${seeds[9]!.sessionId}"] [data-composer-input][contenteditable="true"]`,
+              )
+              .isVisible(),
+          ).toBe(false);
+          await show(9);
+          await history(9);
+        } finally {
+          await fromHistory.evaluate((gate) => gate.release());
+          await fromHistory.dispose();
+        }
 
         await page.setViewportSize({ width: 390, height: 844 });
         const mobileHeader = page.locator('header[data-window-drag="true"]');

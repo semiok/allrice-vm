@@ -9,7 +9,7 @@ import {
   brandMediaInitialCalendar,
 } from '../../../../packages/dsh-web-composition/src/employee-brand-media-reads';
 import { createEmployeeBrandMediaClient } from '../../../../packages/dsh-web-composition/src/employee-brand-media-client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   parseRemoteStreamClientMessage,
   parseRemoteStreamServerMessage,
@@ -40,6 +40,58 @@ import {
   subscribeScheduleDirectory,
 } from './schedule-directory';
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
+
+beforeEach(() => {
+  const records = new Map<string, unknown>();
+  let tail = Promise.resolve();
+  const database = {
+    transaction() {
+      let aborted = false;
+      let commit: (() => void) | undefined;
+      const transaction = {
+        onabort: undefined as (() => void) | undefined,
+        oncomplete: undefined as (() => void) | undefined,
+        abort() {
+          aborted = true;
+          queueMicrotask(() => transaction.onabort?.());
+        },
+        objectStore() {
+          return {
+            get(key: string) {
+              const read = {
+                result: undefined as unknown,
+                onsuccess: undefined as (() => void) | undefined,
+              };
+              tail = tail.then(() => {
+                if (aborted) return;
+                read.result = records.get(key);
+                read.onsuccess?.();
+                if (aborted) return;
+                commit?.();
+                transaction.oncomplete?.();
+              });
+              return read;
+            },
+            put(value: unknown, key: string) {
+              commit = () => records.set(key, value);
+            },
+          };
+        },
+      };
+      return transaction;
+    },
+  };
+  vi.stubGlobal('indexedDB', {
+    open() {
+      const request = {
+        result: database,
+        onsuccess: undefined as (() => void) | undefined,
+      };
+      queueMicrotask(() => request.onsuccess?.());
+      return request;
+    },
+  });
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -4701,17 +4753,23 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
     ),
   ).toBe(first[0]);
   const scope = 'same-login/workspace/employee/version';
-  a.change(scope, first[0], 'draft', signal);
-  expect(b.readPhase(scope, first[0])).toBe('draft');
+  await a.change(scope, first[0], 'draft', signal);
+  expect((await b.readIntent(scope, first[0], signal))?.phase).toBe('draft');
   const originalRequest = 'original-request';
   await a.change(scope, first[0], 'sending', signal, originalRequest);
   const refreshedTab = createAccountBlankIntents();
-  expect(refreshedTab.readPhase(scope, first[0])).toBe('sending');
+  const read = (id = first[0]) => refreshedTab.readIntent(scope, id, signal);
+  expect((await read())?.phase).toBe('sending');
+  const afterHistory = await Promise.all(
+    [a, b].map((tab) =>
+      tab.claim(scope, first[0], false, signal, () => true, first[0]),
+    ),
+  );
+  expect(afterHistory[0]).not.toBe(first[0]);
+  expect(afterHistory[1]).toBe(afterHistory[0]);
   const other = await b.claim(scope, 'other-anchor', false, signal, () => true);
   expect(other).not.toBe(first[0]);
-  expect(refreshedTab.readIntent(scope, first[0])?.requestId).toBe(
-    originalRequest,
-  );
+  expect((await read())?.requestId).toBe(originalRequest);
   expect(
     await refreshedTab.claim(
       scope,
@@ -4722,11 +4780,11 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
     ),
   ).toBe(first[0]);
   await a.change(scope, first[0], 'retired', signal, 'unrelated-request');
-  expect(refreshedTab.readPhase(scope, first[0])).toBe('sending');
+  expect((await read())?.phase).toBe('sending');
   await a.change(scope, first[0], 'retired', signal, originalRequest);
-  expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
+  expect(await read()).toBeUndefined();
   await a.change(scope, first[0], 'sending', signal, originalRequest);
-  expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
+  expect(await read()).toBeUndefined();
   const nextFromSameAnchor = await b.claim(
     scope,
     'prior',
@@ -4738,7 +4796,7 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   const retryRequest = 'retry-request';
   await a.change(scope, first[0], 'sending', signal, retryRequest);
   await a.change(scope, first[0], 'retired', signal, originalRequest);
-  expect(refreshedTab.readIntent(scope, first[0])).toMatchObject({
+  expect(await read()).toMatchObject({
     phase: 'sending',
     requestId: retryRequest,
   });
@@ -4746,7 +4804,7 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
     await refreshedTab.claim(scope, first[0], false, signal, () => true),
   ).toBe(first[0]);
   await a.change(scope, first[0], 'accepted', signal, retryRequest);
-  expect(refreshedTab.readPhase(scope, other)).toBe('empty');
+  expect((await read(other))?.phase).toBe('empty');
   expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
     nextFromSameAnchor,
   );
@@ -4759,6 +4817,44 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       () => true,
     ),
   ).not.toBe(first[0]);
+});
+
+it('requires transactional storage before claiming a blank creation ID', async () => {
+  vi.stubGlobal('indexedDB', undefined);
+  const setItem = vi.fn();
+  vi.stubGlobal('localStorage', { getItem: () => null, setItem });
+  const registry = createAccountBlankIntents();
+  const signal = new AbortController().signal;
+  await expect(
+    registry.claim('scope', 'old', false, signal, () => true),
+  ).rejects.toMatchObject({ name: 'NotSupportedError' });
+  await expect(
+    registry.change('scope', crypto.randomUUID(), 'sending', signal, 'first'),
+  ).rejects.toMatchObject({ name: 'NotSupportedError' });
+  expect(setItem).not.toHaveBeenCalled();
+});
+
+it('blocks a first prompt encoded after queue authority was withdrawn', async () => {
+  const account = fixture();
+  const root = account.workbench.getDirectory()!.roots[0]!;
+  const tracker = account.workbench.firstPrompt!;
+  const requestId = crypto.randomUUID();
+  try {
+    expect(tracker.begin(root, requestId, '仍在编码的草稿')).toBe(true);
+    tracker.withdraw(root);
+    expect(root.signal.aborted).toBe(false);
+    expect(tracker.read(root)).toBeUndefined();
+    const response = await account.transport.fetch('api/session/prompt', {
+      method: 'POST',
+      body: rpcEnvelope('session/prompt', 'withdrawn-prompt', {
+        request: { sessionId: root.target.nativeSessionId, requestId },
+      }),
+    });
+    expect(response.status).toBe(409);
+    expect(account.requests).toHaveLength(0);
+  } finally {
+    account.cancel();
+  }
 });
 
 it('recovers the newest terminal revision after a blocked navigation releases', async () => {

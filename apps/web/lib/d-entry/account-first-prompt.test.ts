@@ -46,6 +46,36 @@ it('returns a definitively rejected first question to the draft and permits anot
   expect(tracker.begin(root, 'another', '修改后提问')).toBe(true);
 });
 
+it('keeps the first draft and does not send when recording its intent aborts', async () => {
+  const { tracker, root } = fixture(async (_root, phase, requestId) => {
+    if (phase === 'sending' && requestId === 'original')
+      throw new DOMException(
+        'Storage transaction aborted',
+        'QuotaExceededError',
+      );
+  });
+  const send = vi.fn(async () => new Response(null, { status: 413 }));
+  expect(tracker.begin(root, 'original', '保留在草稿里的问题')).toBe(true);
+  await expect(
+    tracker.dispatch(root, 'original', 'rpc', send),
+  ).rejects.toMatchObject({
+    name: 'QuotaExceededError',
+  });
+  expect(tracker.finish(root, 'original')).toBe(false);
+  expect(tracker.read(root)).toMatchObject({
+    phase: 'rejected',
+    text: '保留在草稿里的问题',
+  });
+  expect((await tracker.dispatch(root, 'original', 'rpc', send)).status).toBe(
+    409,
+  );
+  expect(send).not.toHaveBeenCalled();
+
+  expect(tracker.begin(root, 'retry', '保留在草稿里的问题')).toBe(true);
+  await tracker.dispatch(root, 'retry', 'rpc2', send);
+  expect(send).toHaveBeenCalledOnce();
+});
+
 it('preserves an unresolved first question and checks its exact receipt without sending again', async () => {
   const { tracker, root, grant } = fixture();
   const send = vi.fn(async () => {

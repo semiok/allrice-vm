@@ -74,7 +74,8 @@ export function createAccountFirstPromptTracker(
       return;
     record.value = { ...record.value, phase };
     if (phase === 'accepted') noteAcceptance(record);
-    else if (phase === 'checking') void recordBlank(record, 'sending');
+    else if (phase === 'checking')
+      void Promise.resolve(recordBlank(record, 'sending')).catch(() => {});
     else if (phase === 'rejected') void recordBlank(record, 'rejected');
     else if (phase === 'failed' && !confirmed.has(record.root.signal))
       void recordBlank(record, 'retired');
@@ -236,13 +237,20 @@ export function createAccountFirstPromptTracker(
     ) {
       const record = get(root);
       if (!record || record.value.requestId !== requestId) return send();
-      if (record.dispatched) return new Response(null, { status: 409 });
+      if (record.dispatched || record.value.phase === 'rejected')
+        return new Response(null, { status: 409 });
       record.dispatched = true;
-      const opening = setTimeout(() => update(record, 'checking'), 1500);
       try {
         const persisted = recordBlank(record, 'sending');
         if (persisted) await persisted;
         record.signal.throwIfAborted();
+      } catch (error) {
+        record.dispatched = false;
+        update(record, 'rejected');
+        throw error;
+      }
+      const opening = setTimeout(() => update(record, 'checking'), 1500);
+      try {
         const response = await send();
         if (record.signal.aborted) return response;
         if ([400, 413, 422].includes(response.status))
