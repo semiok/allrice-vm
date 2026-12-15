@@ -593,6 +593,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           targetDelegationId,
           ...Array.from({ length: 7 }, () => randomUUID()),
         ];
+        const qSidebar = await runner<{ 'QUERY PLAN': unknown }[]>`
+          explain (analyze, buffers, format json)
+          select state, native_message_id, native_receipt_id, input
+          from allrice_d_entry_task_queue
+          where thread_id=${leadEmp.threadId}
+            and vm_id=${vmId}
+            and native_session_id=${leadEmp.nativeSessionId}
+          order by position desc limit 1`;
+
         const q3StatusBatch = await runner<{ 'QUERY PLAN': unknown }[]>`
           explain (analyze, buffers, format json)
           select id, state, workspace_id, employee_instance_id, thread_id,
@@ -684,6 +693,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           delegationLink: summarizeExplain(q1[0]!['QUERY PLAN']),
           delegationHistory: summarizeExplain(q2[0]!['QUERY PLAN']),
           teamReturns: summarizeExplain(q3[0]!['QUERY PLAN']),
+          sidebarLatestTask: summarizeExplain(qSidebar[0]!['QUERY PLAN']),
           delegationStatusBatch: summarizeExplain(
             q3StatusBatch[0]!['QUERY PLAN'],
           ),
@@ -707,6 +717,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await db.begin(async (tx) => {
           for (const indexName of MIGRATION_0279_INDEXES)
             await tx.unsafe(`drop index ${indexName}`);
+          // The comparison uses the schema before 0279, including the absence
+          // of the later sidebar index that can also service native-ID probes.
+          await tx`drop index allrice_d_entry_task_queue_sidebar_latest`;
           before = await runQueries(tx as unknown as typeof db);
           throw rollbackSentinel;
         });
@@ -746,6 +759,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(after.teamReturns.seqScanTables).not.toContain(
         'allrice_d_entry_task_queue',
       );
+      expect(after.teamReturns.indexes).not.toContain(
+        'allrice_d_entry_task_queue_sidebar_latest',
+      );
+
+      expect(after.sidebarLatestTask.indexes).toContain(
+        'allrice_d_entry_task_queue_sidebar_latest',
+      );
+      expect(after.sidebarLatestTask.seqScanTables).not.toContain(
+        'allrice_d_entry_task_queue',
+      );
+      expect(after.sidebarLatestTask.sortNodes).toBe(0);
 
       // Batch status reads by id = any(...) must continue probing the primary key
       // rather than being hijacked onto allrice_d_entry_task_queue_delegation_run.

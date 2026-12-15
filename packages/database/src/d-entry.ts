@@ -684,7 +684,8 @@ async function readAccountDirectorySessions(
           then q.input->${terminalTurnKey}::text end as terminal_turn
         from (
           select * from allrice_d_entry_task_queue
-          where vm_id=n.vm_id and native_session_id=n.native_session_id
+          where thread_id=s.id and vm_id=n.vm_id
+            and native_session_id=n.native_session_id
           order by position desc limit 1
         ) q
         where q.person_id=s.owner_id and q.organization_id=s.organization_id

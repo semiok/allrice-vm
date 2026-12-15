@@ -1090,7 +1090,7 @@
 .skeletonGreeting > span,
 .skeletonCardText > span {
   display: block;
-  border-radius: 4px;
+  border-radius: var(--ar-radius-xs);
   background: var(--ar-surface-hover);
 }
 

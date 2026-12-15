@@ -873,3 +873,32 @@
     transition: none;
   }
 }
+
+.toolFlowStatus {
+  margin: 0;
+  font-size: var(
+    --dsh-content-font-size-secondary,
+    var(--dsw-font-xs-13-font-size)
+  );
+  line-height: calc(
+    var(--dsw-font-base-16-line-height) + var(--dsh-content-font-delta, 0px)
+  );
+}
+
+/* The employee profile supplies the same accent to the live and cached bubbles. */
+:global(body) {
+  --ar-user-message-bubble: var(--dsw-alias-bg-layer-1);
+}
+
+.userMessageBubble {
+  background: var(--ar-user-message-bubble);
+  border-radius: var(--dsw-radius-xl);
+  color: var(--dsw-alias-label-primary);
+  font-size: var(--dsh-content-font-size, var(--dsw-font-s-14-font-size));
+  line-height: calc(
+    var(--dsw-font-s-14-line-height) + var(--dsh-content-font-delta, 0px)
+  );
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  padding: 10px 16px;
+}

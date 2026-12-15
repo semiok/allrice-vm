@@ -612,14 +612,21 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const firstRow = sidebar
             .getByRole('treeitem')
             .filter({ hasText: title.a });
-          const opening = `#chat-sidebar [data-session-opening="${next.root.threadId}"]`;
-          await recordClick(nextRow, opening);
+          const selectedNext = `#chat-sidebar [data-row-key="session:${next.root.threadId}"][aria-selected="true"]`;
+          await recordClick(nextRow, selectedNext);
           await nextRow.click();
           await requested.promise;
-          await page.locator(opening).waitFor({ timeout: 7_000 });
-          const selection = await nextPaint(page, opening);
-          expect(await firstRow.getAttribute('aria-selected')).toBe('true');
-          expect(await nextRow.getAttribute('aria-selected')).toBe('false');
+          await page.locator(selectedNext).waitFor({ timeout: 7_000 });
+          const selection = await nextPaint(page, selectedNext);
+          expect(await firstRow.getAttribute('aria-selected')).toBe('false');
+          expect(await nextRow.getAttribute('aria-selected')).toBe('true');
+          await page
+            .getByRole('heading', { name: title.b, exact: true })
+            .waitFor();
+          await page
+            .getByRole('status')
+            .filter({ hasText: '载入历史...' })
+            .waitFor();
           expect(
             await page.evaluate(() => window.__f0.selection().thread),
           ).toBe(first.root.threadId);
@@ -688,7 +695,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             const shell = await nextPaint(page, pendingPlugin);
             const sample = {
               selection: {
-                opening: selection.visible,
+                selected: selection.visible,
                 feedbackMs: selection.feedbackMs,
                 sampledMs: selection.sampledMs,
               },
@@ -706,7 +713,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               JSON.stringify(sample),
               artifacts,
             );
-            expect(sample.selection.opening).toBe(true);
+            expect(sample.selection.selected).toBe(true);
             expect(sample.focusedEmployeeSelects).toBe(0);
             expect(shell.visible).toBe(true);
             await detail.waitFor({ state: 'hidden' });
@@ -735,10 +742,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       },
     );
 
-    it('keeps the committed row through consecutive cold selections and restores the draft and focus on failure', async () => {
+    it('highlights consecutive cold selections and restores the prior draft and focus on failure', async () => {
       const { page, bootstrap, first, next, third, calls, interceptSelect } =
         await open();
+      const requestedB = Promise.withResolvers<void>();
       const releaseB = Promise.withResolvers<void>();
+      const settledB = Promise.withResolvers<void>();
       const releaseC = Promise.withResolvers<void>();
       const requests: number[] = [];
       let denyC = true;
@@ -760,7 +769,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         });
         interceptSelect(async (route) => {
           const threadId = calls.at(-1)!.threadId;
-          if (threadId === next.root.threadId) await releaseB.promise;
+          if (threadId === next.root.threadId) {
+            requestedB.resolve();
+            await releaseB.promise;
+          }
           if (threadId === third.root.threadId && denyC) {
             await releaseC.promise;
             return route.fulfill({ status: 403 });
@@ -780,12 +792,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               },
             })
             .catch(() => {});
+          if (threadId === next.root.threadId) settledB.resolve();
         });
         const sidebar = page.locator('#chat-sidebar');
         const row = (id: string) =>
           sidebar.locator(`[data-row-key="session:${id}"]`);
-        const opening = (id: string) =>
-          sidebar.locator(`[data-session-opening="${id}"]`);
+        const selected = (id: string) =>
+          row(id).and(page.locator('[aria-selected="true"]'));
+        const loading = page
+          .getByRole('status')
+          .filter({ hasText: '载入历史...' });
         const current = row(first.root.threadId);
         const originalConversation = page.locator(
           `[data-conversation-session="${first.root.nativeSessionId}"]`,
@@ -827,11 +843,20 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await group.getByText(employee, { exact: true }).click();
         }
         await row(next.root.threadId).click();
-        await opening(next.root.threadId).waitFor();
+        await requestedB.promise;
+        await selected(next.root.threadId).waitFor();
+        await page
+          .getByRole('heading', { name: title.b, exact: true })
+          .waitFor();
+        await loading.waitFor();
         await row(third.root.threadId).click();
-        await opening(third.root.threadId).waitFor();
-        expect(await opening(next.root.threadId).count()).toBe(0);
-        expect(await current.getAttribute('aria-selected')).toBe('true');
+        await selected(third.root.threadId).waitFor();
+        await page
+          .getByRole('heading', { name: title.c, exact: true })
+          .waitFor();
+        await loading.waitFor();
+        expect(await selected(next.root.threadId).count()).toBe(0);
+        expect(await current.getAttribute('aria-selected')).toBe('false');
         await page.mouse.move(700, 60);
         const artifacts = await createBrowserArtifacts();
         console.info('Cold selection Chromium evidence:', artifacts);
@@ -846,17 +871,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             animations: 'disabled',
           });
         }
-        await expect
-          .poll(() => editor.getAttribute('aria-disabled'))
-          .toBe('true');
-        await editor.evaluate((input: HTMLElement) => {
-          input.tabIndex = -1;
-          input.focus();
-        });
-        await page.keyboard.press('Enter');
+        await editor.waitFor({ state: 'hidden' });
+        if (await editor.count()) {
+          // A retained editor must reject a stale submit while its view is hidden.
+          await editor.dispatchEvent('keydown', {
+            key: 'Enter',
+            bubbles: true,
+            cancelable: true,
+          });
+        }
         expect(requests).toEqual([]);
         expect(forwarded).toBe(0);
-        await expect.poll(() => editor.innerText()).toBe(draft);
         await row(third.root.threadId).focus();
         releaseC.resolve();
         await sidebar
@@ -880,13 +905,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .getByRole('button', { name: '移除图片 cold.png' })
           .waitFor();
         expect(await current.getAttribute('aria-selected')).toBe('true');
-        expect(await opening(third.root.threadId).count()).toBe(0);
+        expect(await selected(third.root.threadId).count()).toBe(0);
+        await loading.waitFor({ state: 'hidden' });
         denyC = false;
         await row(third.root.threadId).press('Enter');
         await expect
-          .poll(() => row(third.root.threadId).getAttribute('aria-selected'))
-          .toBe('true');
+          .poll(() => page.evaluate(() => window.__f0.selection().thread))
+          .toBe(third.root.threadId);
+        await loading.waitFor({ state: 'hidden' });
         releaseB.resolve();
+        await settledB.promise;
+        expect(await selected(third.root.threadId).count()).toBe(1);
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
           third.root.threadId,
         );
@@ -897,7 +926,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 40_000);
 
-    it('clears a superseded sidebar opening indicator while an explicit create waits', async () => {
+    it('replaces a superseded cold selection with the pending new session', async () => {
       const { page, first, next, calls, interceptSelect } = await open();
       const release = Promise.withResolvers<void>();
       const selecting = Promise.withResolvers<void>();
@@ -919,18 +948,23 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const row = group.getByRole('treeitem').filter({ hasText: title.b });
         await row.click();
         await selecting.promise;
-        const opening = sidebar.locator(
-          `[data-session-opening="${next.root.threadId}"]`,
-        );
-        await opening.waitFor();
-        expect(await row.getAttribute('aria-selected')).toBe('false');
+        const loading = page
+          .getByRole('status')
+          .filter({ hasText: '载入历史...' });
+        await row.and(page.locator('[aria-selected="true"]')).waitFor();
+        await loading.waitFor();
+        expect(await row.getAttribute('aria-selected')).toBe('true');
         await sidebar
           .getByRole('button', {
             name: '和 ' + name.a + ' 开新会话',
           })
           .click();
         await creating.promise;
-        await opening.waitFor({ state: 'detached' });
+        await page.locator('[data-allrice-new-session-pending]').waitFor();
+        await sidebar
+          .getByRole('treeitem', { name: /^新建对话/, selected: true })
+          .waitFor();
+        await loading.waitFor({ state: 'hidden' });
         expect(await row.getAttribute('aria-selected')).toBe('false');
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
           first.root.threadId,

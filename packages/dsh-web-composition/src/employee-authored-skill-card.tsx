@@ -14,7 +14,7 @@ import {
   EmployeeSkillAuthorResultSchema,
   type EmployeeAuthoredSkillPreview,
 } from '@allrice/contracts';
-import { StatusNotice } from '@allrice/ui/workbench';
+import { StatusNotice, ToolFlowStatus } from '@allrice/ui/workbench';
 import {
   useCallback,
   useEffect,
@@ -78,16 +78,14 @@ export function bindEmployeeAuthoredSkillCard(
       return null;
     if (props.phase !== 'result')
       return (
-        <p className={css.muted} role="status">
+        <ToolFlowStatus className={css.muted}>
           <TextShimmer active>正在准备技能预览…</TextShimmer>
-        </p>
+        </ToolFlowStatus>
       );
     const [content] = props.block.content;
     if (props.block.isError || content?.type !== 'text')
       return (
-        <p className={css.muted} role="status">
-          技能预览未生成。
-        </p>
+        <ToolFlowStatus className={css.muted}>技能预览未生成。</ToolFlowStatus>
       );
     let output: unknown;
     try {
@@ -105,17 +103,17 @@ export function bindEmployeeAuthoredSkillCard(
         output.kind === 'skill-resource-stale')
     )
       return (
-        <p className={css.muted} role="status">
+        <ToolFlowStatus className={css.muted}>
           {output.kind === 'skill-resource'
             ? '已读取技能资源。'
             : '技能版本已变化，请从头读取资源。'}
-        </p>
+        </ToolFlowStatus>
       );
     if (!ref.success)
       return (
-        <p className={css.muted} role="status">
+        <ToolFlowStatus className={css.muted}>
           技能预览尚未生成，员工可核对后重新提交。
-        </p>
+        </ToolFlowStatus>
       );
     return (
       <EmployeeAuthoredSkillCard
@@ -346,9 +344,9 @@ export function EmployeeAuthoredSkillCard({
       </header>
       {!visible ? (
         !failure && (
-          <p className={css.muted} role="status">
+          <ToolFlowStatus className={css.muted}>
             正在读取技能预览…
-          </p>
+          </ToolFlowStatus>
         )
       ) : (
         <>

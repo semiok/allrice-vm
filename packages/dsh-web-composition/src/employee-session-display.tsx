@@ -3,7 +3,11 @@ import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import { UuidSchema } from '@allrice/contracts';
-import { Button } from '@allrice/ui/workbench';
+import {
+  Button,
+  ToolFlowStatus,
+  UserMessageBubble,
+} from '@allrice/ui/workbench';
 import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import type { beginAccountViewTiming } from '../../../apps/web/lib/d-entry/account-workbench-timing';
@@ -40,9 +44,13 @@ export function SessionDisplayTail({
       {children}
       {snapshot?.messages.map(({ seq, role, text }) =>
         role === 'user' ? (
-          <p key={seq} className={css.snapshotBubble} data-role={role}>
+          <UserMessageBubble
+            key={seq}
+            className={css.snapshotBubble}
+            data-role={role}
+          >
             {text}
-          </p>
+          </UserMessageBubble>
         ) : (
           <div key={seq} data-role={role}>
             <AssistantMarkdown text={text} allowRemoteImages={false} />
@@ -68,9 +76,9 @@ export function PendingSessionHistory({
           <SessionDisplayTail snapshot={snapshot} />
         </div>
       ) : (
-        <div role="status" className={css.historyLoading}>
+        <ToolFlowStatus as="div" className={css.historyLoading}>
           载入历史...
-        </div>
+        </ToolFlowStatus>
       )}
     </section>
   );
@@ -175,12 +183,12 @@ export function bindEmployeeSessionDisplay(
               )
             : undefined;
         const notice = failed && (
-          <div role="status" className={css.openNotice}>
+          <ToolFlowStatus as="div" className={css.openNotice}>
             暂时无法打开会话。
             <Button size="sm" variant="outline" onClick={() => reopen(root)}>
               重试
             </Button>
-          </div>
+          </ToolFlowStatus>
         );
         return (
           <>
