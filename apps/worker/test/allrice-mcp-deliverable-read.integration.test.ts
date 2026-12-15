@@ -1,6 +1,6 @@
 /** Native SDK + real owner/PG/Storage. Host qualification below is a named
  * test substitute, never a production 271/273 binding, Run or carrier. */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setImmediate as turn } from 'node:timers/promises';
 import {
   afterAll,
@@ -304,9 +304,21 @@ suite('SDK deliverable_read: real owners, test-only qualification', () => {
         undefined,
         mode !== 'unqualified',
       );
+      if (mode === 'pin') {
+        await expect(
+          call(connection.client, {
+            ...input,
+            checksum: 'sha256:' + '0'.repeat(64),
+          }),
+        ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+        expect(connection.read).not.toHaveBeenCalled();
+      }
       const args =
         mode === 'pin'
-          ? { ...input, checksum: 'sha256:' + '0'.repeat(64) }
+          ? {
+              ...input,
+              checksum: `sha256:${createHash('sha256').update('different deliverable bytes').digest('hex')}`,
+            }
           : input;
       const denied = mode === 'unqualified';
       expect(await call(connection.client, args)).toEqual({
