@@ -510,14 +510,16 @@ it('binds upgrade maintenance to the authenticated operator, Worker boot and exa
     vmId: randomUUID(),
     generation: randomUUID(),
   };
+  const published: AbortSignal[] = [];
   const maintain = vi.fn(
     async (
       _context: unknown,
       _target: unknown,
-      _signal: AbortSignal,
+      signal: AbortSignal,
       publish: (result: object) => void,
     ) => {
       publish({ before: 'uncertain', after: 'uncertain' });
+      published.push(signal);
     },
   );
   const socket = await openProductionRecoverySocket({
@@ -609,4 +611,9 @@ it('binds upgrade maintenance to the authenticated operator, Worker boot and exa
   } finally {
     await socket.close();
   }
+  expect(published.map((signal) => signal.aborted)).toEqual([
+    false,
+    false,
+    false,
+  ]);
 });

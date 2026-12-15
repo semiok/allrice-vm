@@ -114,7 +114,9 @@ export async function openProductionRecoverySocket(input: {
     const token =
       request.headers.authorization?.match(/^Bearer ([^\s]+)$/)?.[1];
     const disconnected = new AbortController();
-    response.once('close', () => disconnected.abort());
+    response.once('close', () => {
+      if (!response.writableFinished) disconnected.abort();
+    });
     const deadline =
       !claim && upgrade?.drainTimeoutMs !== undefined
         ? AbortSignal.timeout(upgrade.drainTimeoutMs)
