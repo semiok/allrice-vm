@@ -373,6 +373,7 @@ export async function readDEntryAccountDirectory(
   signal: AbortSignal,
   options: {
     allowArchivedAnchor?: boolean;
+    retainThreadId?: string;
     transaction?: TransactionSql;
     cursor?: string;
     nativeSessionIds?: readonly string[];
@@ -405,6 +406,7 @@ export async function readDEntryAccountDirectory(
         accountVmId: vmId,
         accountWorkspaceOnly: options.allowArchivedAnchor,
         anchorThreadId: selection.threadId ?? null,
+        retainThreadId: options.retainThreadId,
         transaction: options.transaction,
         nativeSessionIds: options.nativeSessionIds,
         cursor: options.cursor,

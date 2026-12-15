@@ -544,6 +544,55 @@ it('does not reuse an earlier green result when an evicted session starts and st
   expect(outcome()).toBe('succeeded');
 });
 
+it('rejects a late end event for the outline already present before a new run', () => {
+  const f = fixture();
+  const root = f.getDirectory().roots[0]!;
+  const id = nativeId('a1');
+  f.list.publish({
+    ...f.list.getSnapshot(),
+    projectionsBySession: {
+      [id]: {
+        values: {
+          turnOutline: [{ turn: 1, seq: 1, prompt: '', response: '' }],
+        },
+      },
+    },
+  } as SessionListState);
+  const activity = (running: boolean) =>
+    f.activity.publish(
+      new Map([[id, { running, completionUnread: !running }]]),
+    );
+  const row = () => f.sidebar.getSnapshot().sessions[0];
+  activity(false);
+  expect(row()?.completionOutcome).toBe('unknown');
+  activity(true);
+  expect(row()?.completionOutcome).toBeUndefined();
+  activity(false);
+  expect(row()?.completed).toBe(false);
+  const end = (turn: number) => ({
+    type: 'event',
+    event: {
+      seq: turn * 5,
+      type: 'turn/end',
+      data: { turn, reason: { kind: 'completed' } },
+    },
+  });
+  const entries = source<{ entries: unknown[] }>({ entries: [end(1)] });
+  const view = new AbortController();
+  f.sidebar.observeOutcome(
+    root,
+    { eventSource: entries } as unknown as Parameters<
+      typeof f.sidebar.observeOutcome
+    >[1],
+    view.signal,
+    () => f.sidebar.getSnapshot(),
+  );
+  expect(row()?.completionOutcome).toBe('unknown');
+  entries.publish({ entries: [end(2)] });
+  expect(row()?.completionOutcome).toBe('succeeded');
+  view.abort();
+});
+
 it('discards confirmed completion when queue access is withdrawn before the directory changes', () => {
   const f = fixture();
   const directory = f.getDirectory();
@@ -667,6 +716,16 @@ it('joins an out-of-order task receipt with hot native completion and expires pr
   await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
   task({ state: 'succeeded', terminalTurn: 2 });
   expect(row()?.completionOutcome).toBe('succeeded');
+  task({ state: 'failed' });
+  expect(row()?.completionOutcome).toBe('failed');
+  task({ state: 'queued' });
+  expect(row()?.completionOutcome).toBeUndefined();
+  task({ state: 'cancelled' });
+  expect(row()?.completionOutcome).toBe('cancelled');
+  task({ state: 'queued' });
+  expect(row()?.completionOutcome).toBeUndefined();
+  task({ state: 'failed' });
+  expect(row()?.completionOutcome).toBe('failed');
   entries.publish({ entries: [start(3, 22)] });
   expect(row()?.completed).toBe(false);
   // A late earlier event cannot republish the previous turn as green.

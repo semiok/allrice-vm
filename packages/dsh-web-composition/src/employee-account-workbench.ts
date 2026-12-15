@@ -866,17 +866,24 @@ export function bindEmployeeAccountWorkbench(
         if (!info.getSnapshot().referenceCount) return;
         // Explicit native tabs can own a view after the main reference moves.
         // Give the normal React unmount its commit before recycling the entry.
-        const cleanup = () => clearTimeout(check);
-        const check = setTimeout(() => {
-          active.removeEventListener('abort', cleanup);
-          if (
-            !active.aborted &&
-            native.sessions.binding(id) === binding &&
-            info.getSnapshot().referenceCount
-          )
-            port.replaceNativeDocument?.(getSelected()?.root.target);
-        }, 150);
-        active.addEventListener('abort', cleanup, { once: true });
+        const checkRetirement = () => {
+          if (active.aborted) return;
+          const cleanup = () => clearTimeout(check);
+          const check = setTimeout(() => {
+            active.removeEventListener('abort', cleanup);
+            if (
+              native.sessions.binding(id) === binding &&
+              info.getSnapshot().referenceCount
+            )
+              port.replaceNativeDocument?.(getSelected()?.root.target);
+          }, 150);
+          active.addEventListener('abort', cleanup, { once: true });
+        };
+        if (request?.creating && !request.signal.aborted)
+          request.signal.addEventListener('abort', checkRetirement, {
+            once: true,
+          });
+        else checkRetirement();
       }
 
       function watchNativeAuthority(
@@ -949,6 +956,25 @@ export function bindEmployeeAccountWorkbench(
               native.sessions.subagentAddress(mounted)?.parentSessionId === id)
           ) {
             retireNativeBinding(mounted);
+            if (revoked && request?.creating && !request.signal.aborted) {
+              // The pending panel already shields the old view. Let the
+              // intended native open consume this navigation and release it.
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  queueMicrotask(() => {
+                    if (
+                      !active.aborted &&
+                      !selected &&
+                      nativeSelection.selected() === mounted
+                    )
+                      withdrawCurrent(true, false, revoked);
+                  });
+                },
+                { once: true },
+              );
+              return;
+            }
             // rc.2 releases the native main reference when another authorized
             // root known to the Session Controller takes ownership. The
             // unavailable panel masks the native selection change.
@@ -969,10 +995,10 @@ export function bindEmployeeAccountWorkbench(
             if (fallback) {
               const panel = native.layout.panelInfo.getSnapshot().activePanelId;
               try {
-                native.uiWorkspace.openSession(
-                  fallback.target
-                    .nativeSessionId as SessionReference['sessionId'],
-                );
+                const target = fallback.target
+                  .nativeSessionId as SessionReference['sessionId'];
+                watchNativeAuthority(fallback, target);
+                native.uiWorkspace.openSession(target);
                 if (panel && panel !== unavailable)
                   native.layout.selectPanel(panel);
               } catch {
@@ -1054,6 +1080,7 @@ export function bindEmployeeAccountWorkbench(
         const binding = native.sessions.binding(id);
         if (!binding) return;
         watchNativeAuthority(root, id);
+        port.blankCreationIntent?.(root);
         sidebarStatus.observeOutcome(root, binding, signal, publish);
         watchBlankDraft(root, binding, signal);
         let retried = false;
@@ -1325,7 +1352,6 @@ export function bindEmployeeAccountWorkbench(
                 : undefined);
           if (
             root &&
-            (intent || prompt?.phase === 'rejected') &&
             root.target.workspaceId === selection.workspaceId &&
             root.target.employeeInstanceId === selection.employeeInstanceId
           ) {
@@ -1342,9 +1368,13 @@ export function bindEmployeeAccountWorkbench(
                 ({ id }) => id === root.target.threadId,
               )?.nativeTask;
             if (
-              intent === 'sending' ||
-              prompt?.phase === 'sending' ||
-              prompt?.phase === 'checking' ||
+              (!['succeeded', 'failed', 'cancelled'].includes(
+                task?.state ?? '',
+              ) &&
+                (prompt?.phase === 'sending' ||
+                  prompt?.phase === 'checking' ||
+                  (intent === 'sending' &&
+                    (session?.openState !== 'open' || session.blank)))) ||
               (session?.blank &&
                 (input?.phase === 'submitting' ||
                   input?.phase === 'adjudicating'))
@@ -1363,6 +1393,7 @@ export function bindEmployeeAccountWorkbench(
               input &&
               (restored ||
                 (session?.blank &&
+                  intent === 'empty' &&
                   !session.awaitingFirstTurn &&
                   !input.draft)) &&
               !input.attachmentIds.length &&
@@ -1370,7 +1401,7 @@ export function bindEmployeeAccountWorkbench(
               !input.queue.length
             )
               return Promise.resolve(view);
-            independent = true;
+            independent = Boolean(intent || prompt?.phase === 'rejected');
           }
         }
         const { admission, expectedRoot, restoreAddress, brandMedia } = options;
@@ -1572,7 +1603,7 @@ export function bindEmployeeAccountWorkbench(
                   const preparing = AbortSignal.any([opening, deadline.signal]);
                   if (port.loginSessionId && !guideCatalog)
                     throw new DOMException('Guide unavailable', 'TimeoutError');
-                  await guideCatalog?.prepare(root.target, preparing);
+                  await guideCatalog?.prepare(root, preparing);
                   preparing.throwIfAborted();
                   if (rootFor(root.target) !== root) return;
                   handoff = true;

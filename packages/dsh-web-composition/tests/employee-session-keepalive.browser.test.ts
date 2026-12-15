@@ -5,6 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
+import type { createAccountBlankIntents } from '../../../apps/web/lib/d-entry/account-workbench-browser';
 import type { AccountWorkbenchDirectory } from '../../../apps/web/lib/d-entry/account-workbench';
 import { startInstalledProfile } from './installed-profile';
 import { deliveryName } from './native-history.mjs';
@@ -18,6 +19,7 @@ type Seed = {
 
 declare global {
   interface Window {
+    __blankCreationIntents: ReturnType<typeof createAccountBlankIntents>;
     __sessionKeepaliveFixture: {
       ids: string[];
       remove(index: number): void;
@@ -99,6 +101,18 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const context = await browser.newContext({
           viewport: { width: 1440, height: 900 },
         });
+        const registry = await build({
+          stdin: {
+            contents: `import { createAccountBlankIntents } from "./apps/web/lib/d-entry/account-workbench-browser.ts";
+              window.__blankCreationIntents = createAccountBlankIntents();`,
+            resolveDir: process.cwd(),
+          },
+          bundle: true,
+          write: false,
+          loader: { '.module.css': 'empty', '.css': 'empty' },
+          logLevel: 'silent',
+        });
+        await context.addInitScript({ content: registry.outputFiles[0]!.text });
         const page = await context.newPage();
         page.setDefaultTimeout(8000);
         await page.goto(host.authUrl);
@@ -740,6 +754,50 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             );
           expect(await saved(page)).toBe(seeds[3]!.sessionId);
           expect(await saved(second)).toBe(seeds[2]!.sessionId);
+          const intentScope = crypto.randomUUID();
+          const claim = (tab: typeof page, anchor: string) =>
+            tab.evaluate(
+              ({ scope, anchor }) =>
+                window.__blankCreationIntents.claim(
+                  scope,
+                  anchor,
+                  false,
+                  new AbortController().signal,
+                  () => true,
+                ),
+              { scope: intentScope, anchor },
+            );
+          const [first, repeat] = await Promise.all([
+            claim(page, 'original-anchor'),
+            claim(second, 'original-anchor'),
+          ]);
+          expect(repeat).toBe(first);
+          await page.evaluate(
+            ({ scope, first }) =>
+              window.__blankCreationIntents.change(
+                scope,
+                first,
+                'sending',
+                new AbortController().signal,
+                'fixture-first-request',
+              ),
+            { scope: intentScope, first },
+          );
+          expect(await claim(second, 'other-anchor')).not.toBe(first);
+          await second.reload();
+          expect(await claim(second, first)).toBe(first);
+          await page.evaluate(
+            ({ scope, first }) =>
+              window.__blankCreationIntents.change(
+                scope,
+                first,
+                'accepted',
+                new AbortController().signal,
+                'fixture-first-request',
+              ),
+            { scope: intentScope, first },
+          );
+          expect(await claim(second, first)).not.toBe(first);
         } finally {
           await second.close();
         }
@@ -816,6 +874,35 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             ),
           )
           .toEqual({});
+        const [parked] = await page.evaluate(() =>
+          window.__sessionKeepalive.live(),
+        );
+        expect(parked).toBeDefined();
+        const parkedId = seeds[parked!]!.sessionId;
+        await page.evaluate(
+          (index) => window.__sessionKeepaliveFixture.revoke(index),
+          parked!,
+        );
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__sessionKeepalive.retained(id),
+              parkedId,
+            ),
+          )
+          .toEqual({});
+        const parkedFollows = followOpens.filter(
+          (id) => id === parkedId,
+        ).length;
+        await page.evaluate(
+          (index) => window.__sessionKeepaliveFixture.regrant(index),
+          parked!,
+        );
+        await show(parked!);
+        await history(parked!);
+        expect(followOpens.filter((id) => id === parkedId)).toHaveLength(
+          parkedFollows + 1,
+        );
         const priorFollows = followOpens.filter(
           (id) => id === withdrawnParent,
         ).length;

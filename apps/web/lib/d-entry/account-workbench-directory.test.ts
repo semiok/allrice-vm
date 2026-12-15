@@ -279,6 +279,54 @@ describe('account workbench directory', () => {
     expect(state.getCursor()).toBe('page3');
   });
 
+  it('withdraws every root of a changed employee from the first task batch and fences older titles', () => {
+    const { state } = fixture();
+    const rows = Array.from({ length: 201 }, (_, index) => {
+      const root = {
+        ...projection.roots[0]!,
+        threadId: crypto.randomUUID(),
+        nativeSessionId: `version-root-${index}`,
+      };
+      return {
+        root,
+        row: { ...projection.workspace.sessions[0]!, id: root.threadId },
+      };
+    });
+    function page(selection: typeof rows, revision: number): AccountDirectory {
+      return {
+        ...projection,
+        revision,
+        roots: selection.map(({ root }) => root),
+        workspace: {
+          ...projection.workspace,
+          sessions: selection.map(({ row }) => row),
+        },
+      };
+    }
+    state.publish({ ...page(rows.slice(0, 200), 2), nextCursor: 'page2' });
+    expect(state.publish(page(rows.slice(200), 2), 'page2')).toBe(true);
+    const original = state.getDirectory()!.roots;
+    expect(original).toHaveLength(201);
+    const changed = page(rows.slice(0, 200), 4);
+    const employee = changed.workspace.employees[0]!;
+    changed.workspace.employees = [
+      { ...employee, currentVersion: { ...version, id: crypto.randomUUID() } },
+    ];
+    state.publish({
+      ...changed,
+      taskStatusFor: changed.roots.map(
+        ({ nativeSessionId }) => nativeSessionId,
+      ),
+    });
+    expect(original.every((root) => root.signal.aborted)).toBe(true);
+    expect(state.getDirectory()?.workspace.employees).toEqual([]);
+    state.publish(page(rows, 3));
+    expect(state.getDirectory()?.workspace.sessions).toEqual([]);
+    expect(state.getDirectory()?.roots).toEqual([]);
+    state.publish(changed);
+    expect(state.getDirectory()?.roots).toHaveLength(200);
+  });
+
   it('does not publish an unrelated VM root and invalidates grants on account abort', () => {
     const { owner, state, root } = fixture();
     const before = root()!;

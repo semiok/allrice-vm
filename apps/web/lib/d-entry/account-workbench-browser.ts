@@ -7,6 +7,7 @@ import {
   accountAntCollabViewStateSchema,
   accountPromptPendingSchema,
   DEntryPageUnarySchema,
+  DEntryPromptRequestIdSchema,
   UuidSchema,
   dEntrySavedThreadUnavailable,
   accountAttachmentBinary,
@@ -78,30 +79,66 @@ const missingThreadReply = z.object({
 const blankIntentSchema = z.object({
   id: UuidSchema,
   anchor: z.string().optional(),
-  phase: z.enum(['empty', 'draft', 'sending', 'accepted']).default('empty'),
+  phase: z
+    .enum(['empty', 'draft', 'sending', 'accepted', 'retired'])
+    .default('empty'),
+  requestId: DEntryPromptRequestIdSchema.optional(),
+  draftOwners: z.array(UuidSchema).optional(),
   draftOwner: UuidSchema.optional(),
 });
+const blankIntentsSchema = z.union([
+  z.array(blankIntentSchema),
+  blankIntentSchema,
+]);
+type BlankIntent = z.infer<typeof blankIntentSchema>;
 
-/** Share an exact create ID between tabs, without sharing their native drafts. */
+function activeBlankIntent(intent: BlankIntent | undefined) {
+  const phase = intent?.phase;
+  if (intent && phase && phase !== 'accepted' && phase !== 'retired')
+    return { ...intent, phase };
+}
+
+/** Serialize creation within an account scope and retain independent anchors. */
 export function createAccountBlankIntents() {
-  const local = new Map<string, z.infer<typeof blankIntentSchema>>();
-  const writer = crypto.randomUUID();
+  const local = new Map<string, BlankIntent[]>();
+  let writer = crypto.randomUUID();
+  try {
+    const tabKey = 'allrice:account-new:tab';
+    const navigation = performance.getEntriesByType('navigation')[0] as
+      PerformanceNavigationTiming | undefined;
+    if (navigation?.type === 'reload') {
+      const saved = UuidSchema.safeParse(sessionStorage.getItem(tabKey));
+      if (saved.success) writer = saved.data;
+    }
+    sessionStorage.setItem(tabKey, writer);
+  } catch {
+    // Native draft storage can be restricted independently of the page.
+  }
   const storageKey = (scope: string) => 'allrice:account-new:' + scope;
   function read(key: string) {
     try {
       const value = localStorage.getItem(key);
-      if (value !== null) return blankIntentSchema.parse(JSON.parse(value));
+      if (value !== null) {
+        const entries = blankIntentsSchema.parse(JSON.parse(value));
+        return Array.isArray(entries) ? entries : [entries];
+      }
     } catch {
       // Restricted browser storage still permits retries in this document.
     }
-    return local.get(key);
+    return local.get(key) ?? [];
   }
-  function write(key: string, value: z.infer<typeof blankIntentSchema>) {
+  function write(key: string, entries: BlankIntent[]) {
+    const anchors = new Set<string | undefined>();
+    const value = entries.filter((intent) => {
+      const latest = !anchors.has(intent.anchor);
+      anchors.add(intent.anchor);
+      return latest || !!activeBlankIntent(intent);
+    });
     local.set(key, value);
     try {
       localStorage.setItem(key, JSON.stringify(value));
     } catch {
-      // The document retains the same operation ID while storage is denied.
+      // The document retains its operation IDs while storage is denied.
     }
   }
   function underLock<T>(key: string, signal: AbortSignal, operation: () => T) {
@@ -121,51 +158,87 @@ export function createAccountBlankIntents() {
       const key = storageKey(scope);
       return underLock(key, signal, () => {
         signal.throwIfAborted();
-        const current = read(key);
+        const entries = read(key);
+        const exact = activeBlankIntent(
+          entries.find((intent) => intent.id === anchor),
+        );
+        const current =
+          exact ??
+          activeBlankIntent(entries.find((intent) => intent.anchor === anchor));
         if (
           !independent &&
           current &&
           (current.phase === 'empty' || current.phase === 'sending') &&
-          (anchor === current.anchor || anchor === current.id) &&
           usable(current.id, current.phase === 'sending')
         )
           return current.id;
         const id = crypto.randomUUID();
-        write(key, { id, anchor, phase: 'empty' });
+        write(key, [{ id, anchor, phase: 'empty' }, ...entries]);
         return id;
       });
     },
+    readIntent(scope: string, id: string) {
+      return activeBlankIntent(
+        read(storageKey(scope)).find((intent) => intent.id === id),
+      );
+    },
     readPhase(scope: string, id: string) {
-      const current = read(storageKey(scope));
-      return current?.id === id && current.phase !== 'accepted'
-        ? current.phase
-        : undefined;
+      return this.readIntent(scope, id)?.phase;
     },
     change(
       scope: string,
       id: string,
-      next: 'draft' | 'clear' | 'sending' | 'accepted' | 'rejected',
+      next: 'draft' | 'clear' | 'sending' | 'accepted' | 'rejected' | 'retired',
       signal: AbortSignal,
+      requestId?: string,
     ) {
       const key = storageKey(scope);
-      void underLock(key, signal, () => {
+      return underLock(key, signal, () => {
         if (signal.aborted) return;
-        const current = read(key);
-        if (current?.id !== id || current.phase === 'accepted') return;
-        if (next === 'accepted' || next === 'sending') {
-          write(key, { ...current, phase: next });
-        } else if (
-          next === 'rejected' ||
-          (next === 'draft' && current.phase !== 'sending')
-        ) {
-          write(key, { ...current, phase: 'draft', draftOwner: writer });
-        } else if (
-          next === 'clear' &&
-          current.phase === 'draft' &&
-          current.draftOwner === writer
-        ) {
-          write(key, { ...current, phase: 'empty', draftOwner: undefined });
+        const entries = read(key);
+        const index = entries.findIndex((intent) => intent.id === id);
+        const current = activeBlankIntent(entries[index]);
+        if (!current) return;
+        if (
+          requestId &&
+          current.requestId &&
+          current.requestId !== requestId &&
+          next !== 'sending'
+        )
+          return;
+        let updated: BlankIntent;
+        if (next === 'accepted' || next === 'retired')
+          updated = { id, anchor: current.anchor, phase: next };
+        else if (next === 'sending')
+          updated = {
+            ...current,
+            phase: next,
+            requestId: requestId ?? current.requestId,
+          };
+        else {
+          const owners = new Set(
+            current.draftOwners ??
+              (current.draftOwner ? [current.draftOwner] : []),
+          );
+          if (
+            next === 'rejected' ||
+            (next === 'draft' && current.phase !== 'sending')
+          )
+            owners.add(writer);
+          else if (next === 'clear' && current.phase === 'draft')
+            owners.delete(writer);
+          else return;
+          updated = {
+            id,
+            anchor: current.anchor,
+            phase: owners.size ? 'draft' : 'empty',
+            draftOwners: [...owners],
+          };
         }
+        write(
+          key,
+          entries.map((intent, i) => (i === index ? updated : intent)),
+        );
       }).catch(() => {});
     },
   };
@@ -1261,13 +1334,19 @@ export function createAccountWorkbenchBrowser(
     if (peer.recoveringTaskDirectory) return;
     peer.recoveringTaskDirectory = true;
     void (async () => {
+      let tried = 0;
+      let attemptedRevision = 0;
       while (!signal.aborted && !active.aborted) {
         const requested = peer.taskRecoveryRevision;
         await openingThread;
         if (active.aborted || signal.aborted || directoryRevision >= requested)
           return;
+        if (attemptedRevision !== requested) {
+          attemptedRevision = requested;
+          tried = 0;
+        }
+        if (tried++ === 2) return;
         await readDirectory(active).catch(() => {});
-        if (peer.taskRecoveryRevision === requested) return;
       }
     })().finally(() => {
       peer.recoveringTaskDirectory = false;
@@ -1564,10 +1643,17 @@ export function createAccountWorkbenchBrowser(
   function updateBlankIntent(
     root: AccountWorkbenchRoot,
     next: Parameters<typeof blankIntents.change>[2],
+    requestId?: string,
   ) {
     const scope = blankScope(root.target);
     if (scope && knownRoot(root.target) === root)
-      blankIntents.change(scope, root.target.threadId, next, root.signal);
+      return blankIntents.change(
+        scope,
+        root.target.threadId,
+        next,
+        root.signal,
+        requestId,
+      );
   }
 
   const selectThread: EmployeeAccountWorkbenchPort['openThread'] = async (
@@ -1597,7 +1683,11 @@ export function createAccountWorkbenchBrowser(
               return (
                 !row ||
                 (!row.archivedAt &&
-                  (sending || (!row.nativeTask && !row.running)) &&
+                  ((sending &&
+                    !['succeeded', 'failed', 'cancelled'].includes(
+                      row.nativeTask?.state ?? '',
+                    )) ||
+                    (!row.nativeTask && !row.running)) &&
                   sessionEmployeeKey(row) === selection.employeeInstanceId)
               );
             },
@@ -1925,7 +2015,12 @@ export function createAccountWorkbenchBrowser(
                   (error instanceof DOMException &&
                     error.name === 'NotAllowedError')
                 )
-                  directory.retire(expected);
+                  directory.retire(
+                    expected,
+                    error instanceof AccountThreadDataUnavailable
+                      ? true
+                      : undefined,
+                  );
                 focusFailures.forEach((listener) => listener(expected));
               }
             }
@@ -2430,8 +2525,11 @@ export function createAccountWorkbenchBrowser(
     },
     blankCreationIntent(root) {
       const scope = blankScope(root.target);
-      if (scope && knownRoot(root.target) === root)
-        return blankIntents.readPhase(scope, root.target.threadId);
+      if (!scope || knownRoot(root.target) !== root) return;
+      const intent = blankIntents.readIntent(scope, root.target.threadId);
+      if (intent?.phase === 'sending' && intent.requestId)
+        firstPrompt.reconcileIntent(root, intent.requestId);
+      return intent?.phase;
     },
     protectBlankDraft: (root, occupied) =>
       updateBlankIntent(root, occupied ? 'draft' : 'clear'),
@@ -3371,7 +3469,6 @@ export function createAccountWorkbenchBrowser(
               throw Error('Account Host generation changed');
             if (
               lastHostGeneration &&
-              frame.hostGeneration &&
               frame.hostGeneration !== lastHostGeneration
             ) {
               replaceNativeDocument();

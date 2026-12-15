@@ -1082,11 +1082,17 @@ export function createStageAAccountWorkbenchOwner(input: {
 
       let revision = 0;
       let publishedRevision = 0;
-      let directoryRead = Promise.resolve();
+      const directoryReads = new Set<Promise<void>>();
       function reserveDirectoryRevision() {
         const gate = createAttemptWaitSignal();
-        directoryRead = gate.settled;
-        return { mark: ++revision, [Symbol.dispose]: gate.settle };
+        directoryReads.add(gate.settled);
+        return {
+          mark: ++revision,
+          [Symbol.dispose]() {
+            directoryReads.delete(gate.settled);
+            gate.settle();
+          },
+        };
       }
       let selectionOrder = 0;
       let activeSelection: DEntrySelectionInput = initial;
@@ -1301,7 +1307,13 @@ export function createStageAAccountWorkbenchOwner(input: {
           retire,
           assertCurrent,
           async directory(next, signal, query) {
-            const snapshot = await directory(next, signal, query);
+            using reserved = query ? undefined : reserveDirectoryRevision();
+            const snapshot = await directory(
+              next,
+              signal,
+              query,
+              reserved?.mark,
+            );
             signal.throwIfAborted();
             if (!query) notePublished(snapshot);
             else if (query.cursor)
@@ -1327,6 +1339,9 @@ export function createStageAAccountWorkbenchOwner(input: {
             // Reserve before reading so a newer directory publication wins.
             using reserved = reserveDirectoryRevision();
             const { mark } = reserved;
+            const retainThreadId = operationId
+              ? activeSelection.threadId
+              : undefined;
             const read = (
               active: AbortSignal,
               transaction?: BusinessTransaction,
@@ -1338,6 +1353,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                 active,
                 {
                   transaction,
+                  retainThreadId,
                   ...(transaction && { allowArchivedAnchor: true }),
                 },
               );
@@ -1653,9 +1669,8 @@ export function createStageAAccountWorkbenchOwner(input: {
               const reserved = revision;
               // A reserved revision is not ready for incremental refresh
               // until its full directory has finished reading.
-              await awaitAccountAuthorityRead(
-                request.signal,
-                () => directoryRead,
+              await awaitAccountAuthorityRead(request.signal, () =>
+                Promise.all(directoryReads),
               );
               if (revision !== reserved) return true;
               const mark = publishedRevision;

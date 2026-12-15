@@ -4703,9 +4703,15 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   const scope = 'same-login/workspace/employee/version';
   a.change(scope, first[0], 'draft', signal);
   expect(b.readPhase(scope, first[0])).toBe('draft');
-  a.change(scope, first[0], 'sending', signal);
+  const originalRequest = 'original-request';
+  await a.change(scope, first[0], 'sending', signal, originalRequest);
   const refreshedTab = createAccountBlankIntents();
   expect(refreshedTab.readPhase(scope, first[0])).toBe('sending');
+  const other = await b.claim(scope, 'other-anchor', false, signal, () => true);
+  expect(other).not.toBe(first[0]);
+  expect(refreshedTab.readIntent(scope, first[0])?.requestId).toBe(
+    originalRequest,
+  );
   expect(
     await refreshedTab.claim(
       scope,
@@ -4715,8 +4721,11 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       (_id, sending) => sending,
     ),
   ).toBe(first[0]);
-  a.change(scope, first[0], 'accepted', signal);
+  await a.change(scope, first[0], 'retired', signal, 'unrelated-request');
+  expect(refreshedTab.readPhase(scope, first[0])).toBe('sending');
+  await a.change(scope, first[0], 'retired', signal, originalRequest);
   expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
+  expect(refreshedTab.readPhase(scope, other)).toBe('empty');
   expect(
     await b.claim(
       'same-login/workspace/employee/version',

@@ -255,7 +255,7 @@ export function bindEmployeeNewSessionGuide(
             employeeName={employeeName}
             sources={mountedSources}
             cache={cache}
-            preparedTeam={scope && preparedTeams.get(scope.signal)}
+            preparedTeam={scope && preparedTeams.get(root.root.signal)}
             {...props}
           />
         );
@@ -263,10 +263,8 @@ export function bindEmployeeNewSessionGuide(
     ),
   );
   return {
-    prepare(
-      target: EmployeeAccountActiveRoot['root']['target'],
-      signal: AbortSignal,
-    ) {
+    prepare(root: EmployeeAccountActiveRoot['root'], signal: AbortSignal) {
+      const { target } = root;
       const scope = cacheScope(target, signal);
       if (!scope)
         return Promise.reject(
@@ -302,7 +300,7 @@ export function bindEmployeeNewSessionGuide(
             catalog.brandInstalled === undefined ||
             catalog.subagentInstalled === undefined ||
             (sources.teamTasks
-              ? !preparedTeams.has(scope.signal)
+              ? !preparedTeams.has(root.signal)
               : catalog.teamInstalled === undefined)
           )
             return;
@@ -317,7 +315,7 @@ export function bindEmployeeNewSessionGuide(
           if (
             !settled &&
             sources.teamTasks &&
-            !preparedTeams.has(scope.signal)
+            !preparedTeams.has(root.signal)
           ) {
             void teamTaskPluginClient
               .request(
@@ -326,13 +324,13 @@ export function bindEmployeeNewSessionGuide(
               )
               .then(({ installed }) => {
                 if (active.aborted || settled) return;
-                preparedTeams.set(scope.signal, installed);
+                preparedTeams.set(root.signal, installed);
                 ready();
               })
               .catch((error: unknown) => {
                 if (active.aborted || settled) return;
                 if (panelReadDenied(error)) {
-                  preparedTeams.set(scope.signal, false);
+                  preparedTeams.set(root.signal, false);
                   ready();
                 } else if (finish()) reject(error);
               });

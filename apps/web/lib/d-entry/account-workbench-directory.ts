@@ -20,6 +20,8 @@ type TaskStatus = {
   employeeVersionId: string;
   task: DirectoryRow['nativeTask'];
 };
+const employeeKey = (employee: { instanceId?: string; id: string }) =>
+  employee.instanceId ?? employee.id;
 export const sameAccountWorkbenchRoot = (
   a: AccountWorkbenchRoot['target'],
   b: AccountWorkbenchRoot['target'],
@@ -50,7 +52,15 @@ export function createAccountDirectory(
   let snapshot: AccountWorkbenchDirectory | null = null;
   let roots: LiveRoot[] = [];
   let revision = -1;
-  const withdrawnThrough = new Map<string, number>();
+  const withdrawnThrough = new Map<string, { mark: number; keepRow?: true }>();
+  const withdrawnEmployees = new Map<
+    string,
+    {
+      mark: number;
+      version?: string;
+      assignmentId: string;
+    }
+  >();
   let earlyTaskStatus:
     | { revision: number; updates: Map<string, TaskStatus | undefined> }
     | undefined;
@@ -61,12 +71,38 @@ export function createAccountDirectory(
     updates: ReadonlyMap<string, TaskStatus | undefined>,
     mark: number,
     invalidationsOnly = false,
+    employeeVersions?: ReadonlyMap<string, string>,
   ) {
     if (!snapshot || !updates.size) return false;
     const known = new Map(roots.map((root) => [root.target.threadId, root]));
-    const withdrawn = new Set<LiveRoot>();
-    let changed = false;
+    const employees = snapshot.workspace.employees.filter((employee) => {
+      const id = employeeKey(employee);
+      const version = employeeVersions?.get(id);
+      if (!employeeVersions || employee.currentVersion.id === version)
+        return true;
+      withdrawnEmployees.set(id, { mark, version, assignmentId: employee.id });
+      return false;
+    });
+    const withdrawn = new Set(
+      roots.filter((root) =>
+        withdrawnEmployees.has(root.target.employeeInstanceId),
+      ),
+    );
+    const withdrawnAssignments = new Set(
+      [...withdrawnEmployees.values()].map(({ assignmentId }) => assignmentId),
+    );
+    let changed =
+      employees.length !== snapshot.workspace.employees.length ||
+      withdrawn.size > 0;
     const sessions = snapshot.workspace.sessions.flatMap((row) => {
+      if (
+        (row.employeeInstanceId &&
+          withdrawnEmployees.has(row.employeeInstanceId)) ||
+        withdrawnAssignments.has(row.employeeAssignmentId)
+      ) {
+        changed = true;
+        return [];
+      }
       const root = known.get(row.id);
       if (!root || !updates.has(root.target.nativeSessionId)) return [row];
       const status = updates.get(root.target.nativeSessionId);
@@ -77,7 +113,7 @@ export function createAccountDirectory(
         row.employeeVersionId !== status.employeeVersionId
       ) {
         withdrawn.add(root);
-        withdrawnThrough.set(row.id, mark);
+        withdrawnThrough.set(row.id, { mark });
         changed = true;
         return [];
       }
@@ -93,7 +129,10 @@ export function createAccountDirectory(
     });
     if (!changed) return false;
     if (withdrawn.size) roots = roots.filter((root) => !withdrawn.has(root));
-    snapshot = { workspace: { ...snapshot.workspace, sessions }, roots };
+    snapshot = {
+      workspace: { ...snapshot.workspace, employees, sessions },
+      roots,
+    };
     for (const root of withdrawn) root.controller.abort();
     return true;
   }
@@ -127,12 +166,10 @@ export function createAccountDirectory(
         directory.workspace.sessions.map((row) => [row.id, row]),
       );
       const employeeVersions = new Map(
-        directory.workspace.employees.map(
-          ({ instanceId, id, currentVersion }) => [
-            instanceId ?? id,
-            currentVersion.id,
-          ],
-        ),
+        directory.workspace.employees.map((employee) => [
+          employeeKey(employee),
+          employee.currentVersion.id,
+        ]),
       );
       const updates = new Map<string, TaskStatus | undefined>();
       for (const id of directory.taskStatusFor) {
@@ -153,7 +190,9 @@ export function createAccountDirectory(
         );
       }
       if (directory.revision > revision) {
-        if (mergeTaskStatus(updates, directory.revision, true))
+        if (
+          mergeTaskStatus(updates, directory.revision, true, employeeVersions)
+        )
           listeners.forEach((listener) => listener());
         // A mux delta can overtake the HTTP response establishing its grants.
         // Hold only the newest revision and apply it after that full receipt.
@@ -164,7 +203,7 @@ export function createAccountDirectory(
             earlyTaskStatus.updates.set(id, status);
         return false;
       }
-      if (mergeTaskStatus(updates, directory.revision))
+      if (mergeTaskStatus(updates, directory.revision, false, employeeVersions))
         listeners.forEach((listener) => listener());
       return true;
     }
@@ -199,13 +238,44 @@ export function createAccountDirectory(
       if (directory.revision < revision) return false;
       if (directory.revision === revision) return true;
     }
-    if (renewed) withdrawnThrough.clear();
     const byThread = new Map(roots.map((root) => [root.target.threadId, root]));
     const employeeVersions = new Map(
-      workspace.employees.map(({ instanceId, id, currentVersion }) => [
-        instanceId ?? id,
-        currentVersion.id,
+      workspace.employees.map((employee) => [
+        employeeKey(employee),
+        employee.currentVersion.id,
       ]),
+    );
+    if (!cursor)
+      for (const [id, fence] of withdrawnEmployees) {
+        if (
+          directory.revision > fence.mark ||
+          (directory.revision === fence.mark &&
+            employeeVersions.get(id) === fence.version)
+        )
+          withdrawnEmployees.delete(id);
+      }
+    const withdrawnAssignments = new Set(
+      [...withdrawnEmployees.values()].map(({ assignmentId }) => assignmentId),
+    );
+    workspace.employees = workspace.employees.filter(
+      (employee) => !withdrawnEmployees.has(employeeKey(employee)),
+    );
+    const blockedThread = (id: string) => {
+      const fence = withdrawnThrough.get(id);
+      return (
+        fence &&
+        (directory.revision < fence.mark ||
+          (cursor && directory.revision === fence.mark))
+      );
+    };
+    workspace.sessions = workspace.sessions.filter(
+      (row) =>
+        !(
+          row.employeeInstanceId &&
+          withdrawnEmployees.has(row.employeeInstanceId)
+        ) &&
+        !withdrawnAssignments.has(row.employeeAssignmentId) &&
+        (!blockedThread(row.id) || withdrawnThrough.get(row.id)?.keepRow),
     );
     const sessionVersions = new Map(
       workspace.sessions.map(({ id, employeeVersionId }) => [
@@ -214,11 +284,9 @@ export function createAccountDirectory(
       ]),
     );
     const next = targets.flatMap((target) => {
-      const withdrawn = withdrawnThrough.get(target.threadId);
       if (
-        withdrawn !== undefined &&
-        (directory.revision < withdrawn ||
-          (cursor && directory.revision === withdrawn))
+        withdrawnEmployees.has(target.employeeInstanceId) ||
+        blockedThread(target.threadId)
       )
         return [];
       withdrawnThrough.delete(target.threadId);
@@ -265,6 +333,7 @@ export function createAccountDirectory(
       snapshot = null;
       earlyTaskStatus = undefined;
       withdrawnThrough.clear();
+      withdrawnEmployees.clear();
       for (const root of roots) root.controller.abort();
       roots = [];
       listeners.forEach((listener) => listener());
@@ -276,12 +345,23 @@ export function createAccountDirectory(
   return {
     principal,
     publish,
-    retire(root: AccountWorkbenchRoot) {
+    retire(root: AccountWorkbenchRoot, keepRow?: true) {
       const current = roots.find((entry) => entry === root);
       if (!snapshot || !current) return;
-      withdrawnThrough.set(root.target.threadId, revision);
+      withdrawnThrough.set(root.target.threadId, { mark: revision, keepRow });
       roots = roots.filter((entry) => entry !== current);
-      snapshot = { ...snapshot, roots };
+      const workspace = snapshot.workspace;
+      snapshot = {
+        workspace: keepRow
+          ? workspace
+          : {
+              ...workspace,
+              sessions: workspace.sessions.filter(
+                ({ id }) => id !== root.target.threadId,
+              ),
+            },
+        roots,
+      };
       current.controller.abort();
       listeners.forEach((listener) => listener());
     },

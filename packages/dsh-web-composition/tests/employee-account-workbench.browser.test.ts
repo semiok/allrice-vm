@@ -11111,6 +11111,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (!publishFixtureDirectory)
               throw Error('Missing account mux publisher');
             expect(directory.revision).toBeGreaterThanOrEqual(receiptRevision);
+            // The old selected row can fall off page one when the create
+            // receipt anchors the directory on the newly created thread.
+            unlistedThread = pendingB.threadId;
             const snapshot = browserDirectory();
             const projectedTitle = '已投影的新会话';
             await publishFixtureDirectory({
@@ -11171,7 +11174,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               window.__a6Observed?.inspect(),
             );
             expect(presented?.active).toBeFalsy();
-            expect(presented?.account).toBe(pendingB.threadId);
+            expect(presented?.account).toBeUndefined();
             releaseRecheck.resolve();
             await waitForAccountFixture(
               'native Workspace membership',
@@ -11196,6 +11199,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
             await editor(created).waitFor();
+            unlistedThread = undefined;
+            directory.revision++;
+            await publishFixtureDirectory(browserDirectory());
             const readyWidth = (await guide
               .locator('[data-guide-pages]')
               .boundingBox())!.width;
@@ -11288,6 +11294,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             holdNewWorkspace = undefined;
             releaseWorkspace.resolve();
             releaseGuide.resolve();
+            unlistedThread = undefined;
             await page.unroute(guideTeam, holdGuideRetry);
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();

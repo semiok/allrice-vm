@@ -515,6 +515,7 @@ type DirectoryOptions = {
   accountWorkspaceOnly?: boolean;
   nativeSessionIds?: readonly string[];
   anchorThreadId?: string | null;
+  retainThreadId?: string;
   transaction?: TransactionSql;
   cursor?: string;
   limit?: number;
@@ -616,6 +617,7 @@ async function readAccountDirectorySessions(
     limit?: number;
     nativeSessionIds?: readonly string[];
     anchorThreadId?: string | null;
+    retainThreadId?: string;
   } = {},
 ) {
   // Native calls identify candidates, never grants. Intersect the entire
@@ -729,16 +731,12 @@ async function readAccountDirectorySessions(
     !candidates && fetched.length > limit && last
       ? encodeAccountDirectoryCursor(last)
       : null;
-  if (
-    !candidates &&
-    !cursor &&
-    !threadId &&
-    options.anchorThreadId &&
-    !page.some((row) => row.id === options.anchorThreadId)
-  ) {
-    const [anchor] = await queryRows(options.anchorThreadId, null, 1);
-    if (anchor) page.push(anchor);
-  }
+  if (!candidates && !cursor && !threadId)
+    for (const id of [options.anchorThreadId, options.retainThreadId]) {
+      if (!id || page.some((row) => row.id === id)) continue;
+      const [anchor] = await queryRows(id, null, 1);
+      if (anchor) page.push(anchor);
+    }
   const rows = page;
   return {
     sessions: rows.map((row) => ({
@@ -924,6 +922,7 @@ export async function readDEntryEmployeeDirectoryProjection(
               options.cursor === undefined && options.limit === undefined
                 ? (options.anchorThreadId ?? identity.threadId)
                 : null,
+            retainThreadId: options.retainThreadId,
           },
         )
       : undefined;

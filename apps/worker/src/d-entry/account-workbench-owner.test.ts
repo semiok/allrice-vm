@@ -894,6 +894,73 @@ it('updates the carrier for a committed selection and a current status directory
   }
 });
 
+it('waits for an older in-flight directory after the newest reservation fails', async () => {
+  const connected = deferred<void>();
+  const disconnected = deferred<void>();
+  const reading = deferred<void>();
+  const release = deferred<void>();
+  const delivered = deferred<DEntryAccountDirectory>();
+  let granted: string[] = [];
+  const taskSubscription = vi.mocked(database.subscribeDEntryTaskWakeups);
+  vi.mocked(database.subscribeDEntryEmployeeArchive).mockResolvedValueOnce(
+    async () => {},
+  );
+  taskSubscription.mockReturnValueOnce(async () => {});
+  const f = await fixture(undefined, undefined, {
+    publishedDirectoryRootIds: () => granted,
+    mux() {
+      connected.resolve();
+      return disconnected.promise;
+    },
+  });
+  granted = [f.root.nativeSessionId];
+  const directoryReads = vi.mocked(database.readDEntryAccountDirectory);
+  const resultRead = vi.fn(async () => f.directory);
+  directoryReads
+    .mockResolvedValueOnce(f.directory)
+    .mockImplementationOnce(async () => {
+      reading.resolve();
+      await release.promise;
+      return f.directory;
+    })
+    .mockRejectedValueOnce(Error('newest directory dropped'))
+    .mockImplementationOnce(resultRead);
+  const connection = new AbortController();
+  const mux = f.document.mux({
+    signal: connection.signal,
+    current: async () => f.context,
+    incoming: (async function* () {})(),
+    async send() {},
+    async publish(result) {
+      const snapshot = await result;
+      if (snapshot.taskStatusFor) delivered.resolve(snapshot);
+    },
+  });
+  try {
+    await connected.promise;
+    const older = f.document.directory(f.context, f.lifetime);
+    await reading.promise;
+    await expect(f.document.directory(f.context, f.lifetime)).rejects.toThrow(
+      'newest directory dropped',
+    );
+    taskSubscription.mock.lastCall![1].receive({
+      personId: f.identity.personId,
+      kind: 'settled',
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(resultRead).not.toHaveBeenCalled();
+    release.resolve();
+    expect((await delivered.promise).revision).toBe((await older).revision);
+    expect(resultRead).toHaveBeenCalledOnce();
+  } finally {
+    release.resolve();
+    connection.abort();
+    disconnected.resolve();
+    await Promise.allSettled([mux]);
+    await f.owner.close();
+  }
+});
+
 it.each([true, false])(
   'replays a superseded task wake with a newer publication succeeding=%s',
   async (succeeds) => {

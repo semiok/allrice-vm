@@ -2,7 +2,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createAccountFirstPromptTracker } from './account-first-prompt';
 import type { AccountWorkbenchRoot } from './account-workbench';
 
-function fixture() {
+function fixture(
+  blankState?: Parameters<typeof createAccountFirstPromptTracker>[2],
+) {
   const grant = new AbortController();
   const login = new AbortController();
   const root: AccountWorkbenchRoot = {
@@ -21,6 +23,7 @@ function fixture() {
   const tracker = createAccountFirstPromptTracker(
     'current-login',
     login.signal,
+    blankState,
   );
   return { tracker, root, grant, login };
 }
@@ -137,4 +140,37 @@ it('restores an asynchronously confirmed no-effect response as a rejected draft'
     phase: 'rejected',
     text: '原问题仍可编辑',
   });
+});
+
+it('ends the shared intent on direct cancellation or recovery of the exact durable receipt', async () => {
+  const mark = vi.fn();
+  const { tracker, root } = fixture(mark);
+  tracker.begin(root, 'original', '已取消的问题');
+  await tracker.dispatch(root, 'original', 'rpc', async () =>
+    Response.json({
+      type: 'server-response',
+      rpcId: 'rpc',
+      result: { ok: false, error: { message: 'ENTRY_TASK_CANCELLED' } },
+    }),
+  );
+  expect(mark).toHaveBeenLastCalledWith(root, 'retired', 'original');
+  expect(tracker.wasAccepted(root)).toBe(false);
+  expect(tracker.read(root)).toBeUndefined();
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () =>
+      Response.json({
+        receipt: {
+          requestId: 'lost',
+          state: 'succeeded',
+          nativeAccepted: true,
+        },
+      }),
+    ),
+  );
+  tracker.reconcileIntent(root, 'lost');
+  await vi.waitFor(() =>
+    expect(mark).toHaveBeenLastCalledWith(root, 'accepted', 'lost'),
+  );
 });
