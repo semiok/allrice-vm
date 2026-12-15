@@ -299,10 +299,11 @@ export function apply(
               title:
                 index === 15 ? 'abcdefab-1234-4123-a123-abcdefabcdef' : title,
             });
+            const requestId = randomUUID();
             const receipt = await ctx.sessionController.prompt(
               {
                 sessionId,
-                requestId: randomUUID(),
+                requestId,
                 mode: 'queue',
                 content: [{ type: 'text', text }],
               },
@@ -314,6 +315,7 @@ export function apply(
               workspaceId: workspace.id,
               title,
               text,
+              requestId,
             });
           }
           const example = await ctx.workspaceRegistry.create(

@@ -63,7 +63,7 @@ export interface EmployeeSidebarManagement {
     stopActivity: boolean,
   ) => Promise<Response> | undefined;
   onEmployeeChanged(instance: EmployeeInstance): void;
-  onSessionChanged(session: Session): void;
+  onSessionChanged(session: Session): void | Promise<void>;
 }
 
 export function OpenEmployeeArchive({

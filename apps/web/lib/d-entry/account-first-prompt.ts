@@ -25,7 +25,8 @@ type Pending = {
 const receiptEnvelope = z.object({
   receipt: DEntryPromptReceiptSchema.nullable(),
 });
-type BlankPromptPhase = 'sending' | 'accepted' | 'rejected' | 'retired';
+type BlankPromptPhase = 'sending' | 'checking' | 'accepted' | 'retired';
+const pendingFirstPrompt = z.object({ requestId: DEntryPromptRequestIdSchema });
 
 /** Track only the first native prompt of an admitted view, using the original
  * RPC identity. The POST is never replayed by this reconciliation. */
@@ -36,6 +37,7 @@ export function createAccountFirstPromptTracker(
     root: AccountWorkbenchRoot,
     phase: BlankPromptPhase,
     requestId: string,
+    replacedRequestId?: string,
   ) => void | Promise<void>,
 ) {
   const records = new Map<AbortSignal, Pending>();
@@ -75,9 +77,11 @@ export function createAccountFirstPromptTracker(
     record.value = { ...record.value, phase };
     if (phase === 'accepted') noteAcceptance(record);
     else if (phase === 'checking')
-      void Promise.resolve(recordBlank(record, 'sending')).catch(() => {});
-    else if (phase === 'rejected') void recordBlank(record, 'rejected');
-    else if (phase === 'failed' && !confirmed.has(record.root.signal))
+      void Promise.resolve(recordBlank(record, 'checking')).catch(() => {});
+    else if (
+      phase === 'rejected' ||
+      (phase === 'failed' && !confirmed.has(record.root.signal))
+    )
       void recordBlank(record, 'retired');
     publish();
   }
@@ -277,13 +281,30 @@ export function createAccountFirstPromptTracker(
             body?.type === 'server-response' &&
             body.rpcId === rpcId &&
             body.result?.ok === false &&
-            [
-              'ENTRY_PROMPT_NOT_ACCEPTED',
-              'ENTRY_INITIAL_PROMPT_UNRESOLVED',
-            ].includes(body.result.error?.message)
-          )
+            body.result.error?.message === 'ENTRY_PROMPT_NOT_ACCEPTED'
+          ) {
             update(record, 'rejected');
-          else update(record, 'checking');
+          } else if (
+            body?.type === 'server-response' &&
+            body.rpcId === rpcId &&
+            body.result?.ok === false &&
+            body.result.error?.message === 'ENTRY_INITIAL_PROMPT_UNRESOLVED'
+          ) {
+            const original = pendingFirstPrompt.safeParse(
+              body.result.error.details,
+            );
+            const earlier =
+              original.success && original.data.requestId !== requestId
+                ? original.data.requestId
+                : undefined;
+            if (earlier) {
+              await blankState?.(root, 'checking', earlier, requestId);
+            }
+            // The Worker refused this submit even when the existing request
+            // belongs to another login and its ID is intentionally withheld.
+            update(record, 'rejected');
+            if (earlier) tracker.reconcileIntent(root, earlier);
+          } else update(record, 'checking');
         } else update(record, 'checking');
         return response;
       } catch (error) {
@@ -294,7 +315,15 @@ export function createAccountFirstPromptTracker(
       }
     },
     reconcileIntent(root: AccountWorkbenchRoot, requestId: string) {
-      if (get(root) || intentReads.has(root.signal)) return;
+      const ownsAnotherPrompt = () => {
+        const current = get(root);
+        return (
+          current &&
+          (current.value.phase !== 'rejected' ||
+            current.value.requestId === requestId)
+        );
+      };
+      if (ownsAnotherPrompt() || intentReads.has(root.signal)) return;
       const signal = AbortSignal.any([
         lifetime,
         root.signal,
@@ -304,10 +333,14 @@ export function createAccountFirstPromptTracker(
       if (signal.aborted) return;
       const checking = readReceipt(root, requestId, signal)
         .then(async (receipt) => {
-          if (!receipt || signal.aborted || get(root)) return;
+          if (!receipt || signal.aborted || ownsAnotherPrompt()) return;
           if (receipt.nativeAccepted && receipt.state !== 'uncertain')
             await blankState?.(root, 'accepted', requestId);
-          else if (receipt.state === 'cancelled' || receipt.state === 'failed')
+          else if (
+            receipt.nativeNotAccepted ||
+            receipt.state === 'cancelled' ||
+            receipt.state === 'failed'
+          )
             await blankState?.(root, 'retired', requestId);
         })
         .catch(() => {})

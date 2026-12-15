@@ -36,6 +36,9 @@ import {
   createDEntryAccountReadBudget,
   DataAccessError,
   DEntryA2WriteFrozenError,
+  DEntryAccountModelPolicyBusy,
+  DEntryAccountPublicationSourceDenied,
+  DEntryAccountPublicationStale,
   type DEntryAccountPublicationSource,
   DEntryDelegationHistoryUnavailable,
   getDatabase,
@@ -1270,7 +1273,6 @@ export function createProductionAccountCarrier(
         allowed = children,
       ) => {
         const values: JsonValue[] = [];
-        const projections: Record<string, JsonValue> = {};
         for (const row of nativeSessionList.parse(list).items) {
           const root = allowed.get(row.sessionId);
           if (
@@ -1294,20 +1296,21 @@ export function createProductionAccountCarrier(
               });
           } else if (activity.projections?.kind === 'sequenced') {
             const { asOfSeq, values: projected } = activity.projections;
-            if (baseline)
-              projections[row.sessionId] = { asOfSeq, values: projected };
-            else if (childProjection && projected[key] !== undefined)
+            const entries = baseline
+              ? Object.entries(projected)
+              : childProjection && projected[key] !== undefined
+                ? [[key, projected[key]] as const]
+                : [];
+            for (const [key, value] of entries)
               values.push({
                 type: 'projection',
                 sessionId: row.sessionId,
                 seq: asOfSeq,
                 key,
-                value: projected[key],
+                value,
               });
           }
         }
-        if (Object.keys(projections).length)
-          values.push({ type: 'baseline', value: { projections } });
         if (removal && removed.length && allowed.has(removed[0]!))
           values.push({ type: 'emit', event, args: [removed[0]!] });
         return values.map((value) =>
@@ -1318,8 +1321,13 @@ export function createProductionAccountCarrier(
         if (!socket.sendPinned) throw denied();
         const entries = [...children];
         // Keep native events inside the mux's existing 64-frame batch.
-        // A status event can generate both a summary and the status itself.
-        const batchSize = event === 'api-session/status' ? 32 : 64;
+        // A child opening snapshot contributes at most three deltas after
+        // the original control baseline. Status emits a summary and a delta.
+        const batchSize = baseline
+          ? 21
+          : event === 'api-session/status'
+            ? 32
+            : 64;
         for (let offset = 0; offset < entries.length; offset += batchSize) {
           const batch = new Map(entries.slice(offset, offset + batchSize));
           const sourceChildren = new Map<AccountRoot, string[]>();
@@ -3786,13 +3794,25 @@ export function createProductionAccountCarrier(
                     value.type !== 'item' &&
                     socket.finishFollow
                       ? socket.finishFollow(serialized, browserCancel.signal)
-                      : socket.send(
-                          serialized,
-                          assertObserved,
-                          browserCancel.signal,
-                          publish,
-                          socket.publication ? sources : undefined,
-                        );
+                      : value.type === 'item' &&
+                          socket.publication &&
+                          socket.sendBatch &&
+                          !assertObserved &&
+                          !publish &&
+                          sources.length > 0
+                        ? socket.sendBatch(
+                            [serialized],
+                            browserCancel.signal,
+                            sources,
+                            streamId,
+                          )
+                        : socket.send(
+                            serialized,
+                            assertObserved,
+                            browserCancel.signal,
+                            publish,
+                            socket.publication ? sources : undefined,
+                          );
                   return delivery.catch((error: unknown) => {
                     if (!browserCancel.signal.aborted) throw error;
                   });
@@ -4429,16 +4449,29 @@ export function createProductionAccountCarrier(
                     DEntryPageRpcRequestSchema.shape.payload.parse(payload)
                       .args,
                   );
-                  const facts = checked
-                    ? checked.resource.proof
-                    : await pin(context, selection, child, socket.publication);
+                  const focused = selection;
+                  // The account directory can retire the selected employee
+                  // before the browser switches. Shared streams may open
+                  // through a surviving root on this same account Host.
+                  const survivingRoot =
+                    !checked &&
+                    socket.publication &&
+                    publishedRevision > selectionDirectoryRevision &&
+                    !publishedRoots.has(focused.nativeSessionId)
+                      ? publishedRoots.values().next().value
+                      : undefined;
+                  const streamRoot =
+                    checked?.resource.root ?? survivingRoot ?? focused;
+                  const facts =
+                    checked?.resource.proof ??
+                    (await pin(context, streamRoot, child, socket.publication));
                   const teamPublication = checked?.resource.teamPublication;
                   if (socket.publication)
                     source = teamPublication
                       ? teamPublication.sources
                       : [
                           {
-                            ...rootSource(checked?.resource.root ?? selection),
+                            ...rootSource(streamRoot),
                             employeeVersionId: facts.identity.employeeVersionId,
                             employeeRevision: facts.identity.employeeRevision,
                           },
@@ -4570,15 +4603,18 @@ export function createProductionAccountCarrier(
                               sources,
                             );
                         }));
-                      const projectedModels = new Map<string, JsonValue>();
+                      const projectedModels = new Set<string>();
                       const modelHistory = new Map<string, JsonValue>();
-                      const modelProjection = (sessionId: string) => ({
+                      const modelProjection = (
+                        sessionId: string,
+                        next: JsonValue,
+                      ) => ({
                         type: 'projection',
                         sessionId,
                         key: 'modelSelection',
                         seq: ++modelProjectionSequence,
                         value: {
-                          next: projectedModels.get(sessionId) ?? null,
+                          next,
                           lastUsed: modelHistory.get(sessionId) ?? null,
                         },
                       });
@@ -4633,74 +4669,97 @@ export function createProductionAccountCarrier(
                         sessionId = selection.nativeSessionId,
                       ) => {
                         const option = native.adapter?.accountModelSelection;
-                        if (!option) return;
-                        const { context, visible: current } =
-                          await muxDirectory(
+                        if (
+                          !option ||
+                          !accountModelSelectionEnabled(
+                            native.adapter,
+                            sessionId,
+                          )
+                        )
+                          return;
+                        for (let attempt = 0; attempt < 2; attempt++) {
+                          const { context, visible } = await muxDirectory(
                             socket,
                             active,
                             { observe: true },
                             [sessionId],
                           );
-                        for (const root of current.roots) {
-                          if (
-                            root.nativeSessionId !== sessionId ||
-                            !accountModelSelectionEnabled(
-                              native.adapter,
-                              root.nativeSessionId,
+                          const root = visible.roots.find(
+                            (candidate) =>
+                              candidate.nativeSessionId === sessionId,
+                          );
+                          if (!root) return;
+                          try {
+                            const stored = socket.publication
+                              ? await readDEntryAccountModelSelection(root)
+                              : undefined;
+                            const chosen = await readAccountModelSelection(
+                              root,
+                              option,
+                            );
+                            if (
+                              socket.publication &&
+                              chosen &&
+                              chosen.revision !== stored?.revision
                             )
-                          )
-                            continue;
-                          const stored = socket.publication
-                            ? await readDEntryAccountModelSelection(root)
-                            : undefined;
-                          const chosen = await readAccountModelSelection(
-                            root,
-                            option,
-                          );
-                          if (
-                            socket.publication &&
-                            chosen &&
-                            chosen.revision !== stored?.revision
-                          )
-                            continue;
-                          await pin(context, root, active);
-                          active.throwIfAborted();
-                          // Missing or withdrawn choices use the current
-                          // authorized catalog default in the native picker.
-                          projectedModels.set(
-                            root.nativeSessionId,
-                            chosen?.selected ?? null,
-                          );
-                          await send(
-                            {
-                              type: 'item',
-                              streamId,
-                              value: modelProjection(root.nativeSessionId),
-                            },
-                            undefined,
-                            undefined,
-                            [
+                              continue;
+                            await pin(context, root, active);
+                            active.throwIfAborted();
+                            // Missing or withdrawn choices use the current
+                            // authorized catalog default in the native picker.
+                            await send(
                               {
-                                ...rootSource(root),
-                                ...(socket.publication && {
-                                  modelSelectionRevision:
-                                    stored?.revision ?? null,
-                                  ...(chosen && {
-                                    modelRoutes: [
-                                      {
-                                        connectionId: chosen.connectionId,
-                                        provider: chosen.selected.provider,
-                                        model: chosen.selected.model,
-                                        efforts: [
-                                          chosen.selected.reasoningEffort,
-                                        ],
-                                      },
-                                    ],
-                                  }),
-                                }),
+                                type: 'item',
+                                streamId,
+                                value: modelProjection(
+                                  sessionId,
+                                  chosen?.selected ?? null,
+                                ),
                               },
-                            ],
-                          );
+                              undefined,
+                              undefined,
+                              [
+                                {
+                                  ...rootSource(root),
+                                  ...(socket.publication && {
+                                    modelSelectionRevision:
+                                      stored?.revision ?? null,
+                                    ...(chosen && {
+                                      modelRoutes: [
+                                        {
+                                          connectionId: chosen.connectionId,
+                                          provider: chosen.selected.provider,
+                                          model: chosen.selected.model,
+                                          efforts: [
+                                            chosen.selected.reasoningEffort,
+                                          ],
+                                        },
+                                      ],
+                                    }),
+                                  }),
+                                },
+                              ],
+                            );
+                            projectedModels.add(sessionId);
+                            return;
+                          } catch (error) {
+                            if (
+                              !socket.publication ||
+                              (!(
+                                error instanceof DEntryAccountPublicationStale
+                              ) &&
+                                !(
+                                  error instanceof DEntryAccountModelPolicyBusy
+                                ) &&
+                                !(
+                                  error instanceof
+                                  DEntryAccountPublicationSourceDenied
+                                ))
+                            )
+                              throw error;
+                            // The Worker rejected the old projection before
+                            // writing it. Re-read both the row and its policy.
+                          }
                         }
                       };
                       const notifyModel = (id = selection.nativeSessionId) =>

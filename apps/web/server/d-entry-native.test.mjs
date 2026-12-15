@@ -973,7 +973,7 @@ it('publishes batched account mux frames under one proof transaction and leaks z
   expect(received).toEqual(['batch-1', 'batch-2', 'batch-3']);
 });
 
-it('isolates single-stream source denial on batched mux frames without closing the shared socket and rejects control-prefixed frames', async () => {
+it('isolates legacy single frames and batched mux frames without closing the shared socket and rejects control-prefixed frames', async () => {
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(worker, 'listening');
@@ -1045,8 +1045,7 @@ it('isolates single-stream source denial on batched mux frames without closing t
     JSON.stringify({
       peer: request.headers[accountPublicationPeerHeader],
       proof: makeProof([rootSource]),
-      streamId: 'term-revoked',
-      frames: ['{"type":"item","streamId":"term-revoked","value":"SECRET"}'],
+      frame: '{"type":"item","streamId":"term-revoked","value":"SECRET"}',
     }),
   );
   // Trailing batched item AND trailing Worker single-frame error/end are dropped.

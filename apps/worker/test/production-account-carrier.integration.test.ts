@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import { once } from 'node:events';
+import { EventEmitter, on, once } from 'node:events';
 import {
   createServer,
   type IncomingMessage,
   type ServerResponse,
 } from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import {
+  ACCOUNT_OPENAI_SOL_HIGH,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   dEntryEmployeeAgentPresetId,
@@ -24,7 +26,10 @@ import {
   createDEntryCutoverGateStore,
   createEmployeeInstance,
   createSession,
+  DEntryAccountModelPolicyBusy,
+  DEntryAccountPublicationStale,
   dEntryReleasePolicyKey,
+  lockDEntryAccountModelSelection,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
   readDEntryEmployeeSessionOrigin,
@@ -37,8 +42,15 @@ import {
 import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
 import { expect, it, vi } from 'vitest';
 import type { DEntryPageNativeCall } from '@allrice/d-entry-principal/types';
+import {
+  RemoteSnapshotStream,
+  RemoteStream,
+  RemoteStreamCarrierError,
+} from '@deepseek-ai/dsh-api-gateway/client';
+import { parseRemoteStreamServerMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
+import { chromium } from 'playwright-core';
 import { WebSocket } from 'ws';
 import * as database from '../../../packages/database/src/core/client.ts';
 import * as authority from '../../../packages/database/src/d-entry-authority.ts';
@@ -1433,7 +1445,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 );
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'keeps other employees live through a follow claim timeout and publishes current direct-child activity through Web',
+  'keeps the account mux live through directory, model, control and follow publication races',
   { timeout: 30_000 },
   async () => {
     const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
@@ -1456,11 +1468,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     const webReachedChild = deferred<void>();
     const releaseWeb = deferred<void>();
     const claimStarted = deferred<void>();
+    const showStaleEvent = deferred<void>();
     try {
       const { context, login, host, jobId, createRoot } =
         await accountResource(db);
       const initial = await createRoot();
       const other = await createRoot('另一位员工');
+      const directoryOnly = await createRoot('目录中撤回的员工会话');
+      const workerDirectoryOnly = await createRoot('Worker 发布前撤回的会话');
+      const controlSource = await createRoot();
+      const eventSource = await createRoot();
       const { binding } = (await readDEntryEmployeeSessionOrigin(initial, db))!;
       const leaf: string = randomUUID();
       const branch: string = randomUUID();
@@ -1527,6 +1544,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let initialHistory = 0;
       let withdrawal: 'page-error' | 'follow-revoked' | undefined;
       let protectWithdrawnChild = false;
+      let withdrawDirectory = true;
+      let withdrawWorkerDirectory = true;
+      let withdrawOrdinaryFrame: 'opening' | 'open' | undefined;
+      let withdrawEvent = false;
+      let replaySurvivor = false;
+      const modelPublicationFailures: Error[] = [];
+      let modelPublicationAttempts = 0;
+      const { connectionId, model, provider, reasoningEffort } =
+        ACCOUNT_OPENAI_SOL_HIGH;
+      const ordinaryProjection = {
+        type: 'projection',
+        sessionId: other.nativeSessionId,
+        key: 'tokenUsage',
+        value: tokenUsage,
+        seq: 1,
+      };
       const invokePage = vi.fn(
         async (call: DEntryPageNativeCall, caller: AbortSignal) => {
           switch (call.endpoint) {
@@ -1599,6 +1632,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         host,
         jobId,
         revoked: signal,
+        adapter: {
+          accountModelSelection: { connectionId, openAiSolHigh: () => true },
+        },
         async assertCurrent(_context: unknown, active: AbortSignal) {
           active.throwIfAborted();
         },
@@ -1639,18 +1675,64 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   yield { scopeId, value: status(branch) };
                   yield { scopeId, value: status(foreign) };
                   yield { scopeId, value: status(grandchild) };
+                  await showStaleEvent.promise;
+                  yield { scopeId, value: status(eventSource.nativeSessionId) };
+                  yield { scopeId, value: status(other.nativeSessionId) };
                   await publishWithdrawnChild.promise;
                   yield { scopeId, value: status(leaf) };
                 },
-                streamPage(call: DEntryPageNativeCall) {
+                streamPage(call: DEntryPageNativeCall, active: AbortSignal) {
                   const failed = new AbortController();
                   const loss = withdrawal;
+                  const controlMode = withdrawOrdinaryFrame;
+                  const replay = replaySurvivor;
                   async function* frames() {
                     if (call.endpoint === 'session/control') {
+                      if (controlMode === 'opening') {
+                        yield { scopeId, value: ordinaryProjection };
+                        return;
+                      }
                       yield {
                         scopeId,
-                        value: { type: 'baseline', value: { projections: {} } },
+                        value: {
+                          type: 'baseline',
+                          value: {
+                            projections:
+                              replay && target === initial.nativeSessionId
+                                ? {
+                                    [leaf]: {
+                                      asOfSeq: sequence,
+                                      values: { tokenUsage },
+                                    },
+                                  }
+                                : {},
+                          },
+                        },
                       };
+                      if (controlMode === 'open') {
+                        yield {
+                          scopeId,
+                          value: {
+                            ...ordinaryProjection,
+                            sessionId: controlSource.nativeSessionId,
+                          },
+                        };
+                        return;
+                      }
+                      if (replay) {
+                        yield {
+                          scopeId,
+                          value: { ...ordinaryProjection, seq: 2 },
+                        };
+                        await new Promise<void>((resolve) => {
+                          if (active.aborted) resolve();
+                          else
+                            active.addEventListener('abort', () => resolve(), {
+                              once: true,
+                            });
+                        });
+                        return;
+                      }
                       await updateUsage.promise;
                       yield {
                         scopeId,
@@ -1732,6 +1814,61 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         owner: () => owner,
         authenticate: authenticateSession,
         assertOpen: async () => {},
+        async publishAccount(
+          proof,
+          token,
+          active,
+          write,
+          sql,
+          budget,
+          streamTerminal,
+        ) {
+          if (
+            withdrawWorkerDirectory &&
+            proof.sources.some(
+              ({ threadId }) => threadId === workerDirectoryOnly.threadId,
+            )
+          ) {
+            withdrawWorkerDirectory = false;
+            await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${workerDirectoryOnly.threadId}`;
+          }
+          const publish = () =>
+            publishDEntryAccountOutput(
+              proof,
+              token,
+              active,
+              write,
+              sql ?? db,
+              budget,
+              streamTerminal,
+            );
+          const projectsModel = proof.sources.some(
+            ({ modelSelectionRevision }) =>
+              modelSelectionRevision !== undefined,
+          );
+          const attempt = projectsModel ? ++modelPublicationAttempts : 0;
+          try {
+            if (attempt === 1) {
+              // Commit the first picker choice after the carrier observed an
+              // empty picker and before the Worker locks it for publication.
+              await db`insert into allrice_d_entry_account_model_selections
+                (organization_id,workspace_id,person_id,employee_instance_id,connection_id,model,effort,revision)
+                values (${initial.organizationId},${initial.workspaceId},${initial.personId},${initial.employeeInstanceId},
+                  ${connectionId},${model},${reasoningEffort},1)`;
+            } else if (attempt === 3) {
+              await db.begin(async (tx) => {
+                await lockDEntryAccountModelSelection(tx, initial, true);
+                await publish();
+              });
+              return;
+            }
+            await publish();
+          } catch (error) {
+            if (projectsModel && error instanceof Error)
+              modelPublicationFailures.push(error);
+            throw error;
+          }
+        },
       });
       cleanup.push(() => handlers.close());
       const worker = createServer((request, response) => {
@@ -1749,7 +1886,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', workerOrigin);
       cleanup.push(() => closeServer(worker));
 
-      const web = createServer();
+      const web = createServer((request, response) => {
+        if (request.url === '/') {
+          response.writeHead(200, { 'content-type': 'text/html' });
+          response.end('<!doctype html><title>Account mux fixture</title>');
+        } else response.writeHead(404).end();
+      });
       const webOrigin = await listen(web);
       const port = Number(new URL(webOrigin).port);
       const gateway = createDEntryNativeGateway({
@@ -1764,6 +1906,46 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           budget?: Parameters<typeof publishDEntryAccountOutput>[5],
           streamTerminal?: true,
         ) => {
+          if (
+            withdrawDirectory &&
+            proof.sources.some(
+              ({ threadId }) => threadId === directoryOnly.threadId,
+            )
+          ) {
+            withdrawDirectory = false;
+            await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${directoryOnly.threadId}`;
+          }
+          const sourceThread =
+            proof.sources.length === 1 ? proof.sources[0]?.threadId : undefined;
+          const archivedSource =
+            withdrawOrdinaryFrame === 'open' &&
+            sourceThread === controlSource.threadId
+              ? controlSource
+              : withdrawEvent && sourceThread === eventSource.threadId
+                ? eventSource
+                : undefined;
+          if (archivedSource) {
+            if (archivedSource === controlSource) replaySurvivor = true;
+            withdrawEvent = false;
+            withdrawOrdinaryFrame = undefined;
+            await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${archivedSource.threadId}`;
+          }
+          if (
+            withdrawOrdinaryFrame === 'opening' &&
+            sourceThread === other.threadId
+          ) {
+            withdrawOrdinaryFrame = undefined;
+            // Simulate a stale observation between Worker and Web. The real
+            // database publication must reject the mismatched root binding.
+            proof = {
+              ...proof,
+              sources: proof.sources.map((source) =>
+                source.nativeSessionId === other.nativeSessionId
+                  ? { ...source, nativeWorkspaceId: randomUUID() }
+                  : source,
+              ),
+            };
+          }
           if (
             protectWithdrawnChild &&
             proof.sources.some(({ directSubagentIds }) =>
@@ -1791,31 +1973,98 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await gateway.close();
         await closeServer(web);
       });
-      const browser = new WebSocket(
+      const muxUrl =
         webOrigin.replace('http:', 'ws:') +
-          '/api/v1/d-entry/account-mux?' +
-          new URLSearchParams({
-            accountId,
-            organizationId: host.organizationId,
-            workspaceId: initial.workspaceId,
-          }),
-        {
+        '/api/v1/d-entry/account-mux?' +
+        new URLSearchParams({
+          accountId,
+          organizationId: host.organizationId,
+          workspaceId: initial.workspaceId,
+        });
+      const frames: unknown[] = [];
+      const directories: string[] = [];
+      const closeCodes: number[] = [];
+      const received = new EventEmitter();
+      const receive = (raw: string) => {
+        if (raw.startsWith('allrice-account-v1 ')) directories.push(raw);
+        else {
+          const frame = parseRemoteStreamServerMessage(raw);
+          frames.push(frame);
+          received.emit(frame.streamId, frame);
+        }
+      };
+      let send: (value: string) => void | Promise<void>;
+      let closeClient: () => Promise<void>;
+      if (process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1') {
+        const browser = await chromium.launch({
+          executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+        });
+        cleanup.push(() => browser.close());
+        const page = await browser.newPage();
+        await page
+          .context()
+          .addCookies([
+            { name: 'allrice_session', value: login.token, url: webOrigin },
+          ]);
+        await page.goto(webOrigin);
+        await page.exposeFunction('recordMuxFrame', receive);
+        await page.exposeFunction('recordMuxClose', (code: number) =>
+          closeCodes.push(code),
+        );
+        const client = await page.evaluateHandle(async (url) => {
+          const browser = window as unknown as {
+            recordMuxFrame(value: string): void;
+            recordMuxClose(code: number): void;
+          };
+          const socket = new window.WebSocket(url);
+          socket.addEventListener('message', (event) =>
+            browser.recordMuxFrame(event.data),
+          );
+          socket.addEventListener('close', (event) =>
+            browser.recordMuxClose(event.code),
+          );
+          await new Promise<void>((resolve, reject) => {
+            socket.addEventListener('open', () => resolve(), { once: true });
+            socket.addEventListener(
+              'error',
+              () => reject(Error('Chromium mux upgrade failed')),
+              { once: true },
+            );
+          });
+          return socket;
+        }, muxUrl);
+        send = (value) =>
+          client.evaluate((socket, frame) => socket.send(frame), value);
+        closeClient = () =>
+          client.evaluate(
+            (socket) =>
+              new Promise<void>((resolve) => {
+                socket.addEventListener('close', () => resolve(), {
+                  once: true,
+                });
+                socket.close(1000);
+              }),
+          );
+      } else {
+        const browser = new WebSocket(muxUrl, {
           headers: {
             origin: webOrigin,
             cookie: 'allrice_session=' + login.token,
           },
-        },
-      );
-      cleanup.push(() => browser.terminate());
-      const frames: unknown[] = [];
-      browser.on('message', (data) => {
-        const raw = String(data);
-        if (!raw.startsWith('allrice-account-v1 '))
-          frames.push(JSON.parse(raw));
-      });
-      await once(browser, 'open');
+        });
+        cleanup.push(() => browser.terminate());
+        browser.on('message', (data) => receive(String(data)));
+        browser.on('close', (code) => closeCodes.push(code));
+        await once(browser, 'open');
+        send = (value) => browser.send(value);
+        closeClient = async () => {
+          const closed = once(browser, 'close');
+          browser.close(1000);
+          await closed;
+        };
+      }
       const open = (streamId: string, endpoint: string, args = {}) =>
-        browser.send(
+        send(
           JSON.stringify({
             type: 'open',
             streamId,
@@ -1823,11 +2072,96 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             payload: { args },
           }),
         );
+      function observeControl(prefix: string) {
+        type Baseline = { type: 'baseline'; value: unknown };
+        type Delta = {
+          type: 'projection';
+          sessionId: string;
+          key: string;
+          seq: number;
+          value: unknown;
+        };
+        let count = 0;
+        const baselines: Baseline[] = [];
+        const deltas: Delta[] = [];
+        const failures: unknown[] = [];
+        const stream = new RemoteStream<Baseline | Delta>(
+          {
+            generation: {
+              getSnapshot: () => ({ id: 1, host: { home: '/work' } }),
+              subscribe: () => () => {},
+            },
+          },
+          {
+            name: 'session control stream',
+            async *open(active) {
+              const streamId = `${prefix}-${++count}`;
+              const incoming = on(received, streamId, { signal: active });
+              let ended = false;
+              try {
+                await open(streamId, 'session/control');
+                for await (const [item] of incoming) {
+                  const frame = item as ReturnType<
+                    typeof parseRemoteStreamServerMessage
+                  >;
+                  if (frame.type === 'item')
+                    yield frame.value as Baseline | Delta;
+                  else {
+                    ended = true;
+                    if (frame.type === 'error')
+                      throw new Error(frame.error.message, {
+                        cause: frame.error,
+                      });
+                    return;
+                  }
+                }
+              } finally {
+                await incoming.return?.();
+                if (!ended && !signal.aborted && !closeCodes.length)
+                  await send(JSON.stringify({ type: 'cancel', streamId }));
+              }
+            },
+            ended: (accepted) =>
+              accepted
+                ? new RemoteStreamCarrierError(
+                    'session control stream ended without a terminal result',
+                  )
+                : new Error(
+                    'session control stream ended before its opening snapshot',
+                  ),
+          },
+        );
+        const snapshots = new RemoteSnapshotStream<Baseline, Delta>(stream, {
+          name: 'session control stream',
+          isSnapshot: (value): value is Baseline => value.type === 'baseline',
+          replace: (baseline) => baselines.push(baseline),
+          update: (delta) => deltas.push(delta),
+          failed: (error) => failures.push(error),
+        });
+        cleanup.push(() => snapshots.dispose());
+        snapshots.start();
+        return { snapshots, baselines, deltas, failures };
+      }
       const follow = (sessionId: string) => ({
         request: { address: { kind: 'session', sessionId } },
       });
-      open('events', '$events');
-      open('control', 'session/control');
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: accountMuxSeatStream,
+          value: { type: 'mux-seats', limit: accountMuxStreamLimit },
+        });
+      await expect.poll(() => directories.join('\n')).toContain(other.threadId);
+      expect(directories.join('\n')).toContain(initial.threadId);
+      expect(directories.join('\n')).not.toContain(directoryOnly.threadId);
+      expect(directories.join('\n')).not.toContain(
+        workerDirectoryOnly.threadId,
+      );
+      expect(withdrawDirectory).toBe(false);
+      expect(withdrawWorkerDirectory).toBe(false);
+      await open('events', '$events');
+      await open('control', 'session/control');
       await expect
         .poll(() => frames)
         .toContainEqual(
@@ -1837,6 +2171,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             value: expect.objectContaining({ type: 'ready' }),
           }),
         );
+      const expectedModel = (streamId: string) => ({
+        type: 'item',
+        streamId,
+        value: expect.objectContaining({
+          type: 'projection',
+          sessionId: initial.nativeSessionId,
+          key: 'modelSelection',
+          value: { next: { model, provider, reasoningEffort }, lastUsed: null },
+        }),
+      });
+      await expect.poll(() => frames).toContainEqual(expectedModel('control'));
+      expect(modelPublicationFailures[0]).toBeInstanceOf(
+        DEntryAccountPublicationStale,
+      );
+      await open('policy-control', 'session/control');
+      await expect
+        .poll(() => frames)
+        .toContainEqual(expectedModel('policy-control'));
+      expect(modelPublicationFailures[1]).toBeInstanceOf(
+        DEntryAccountModelPolicyBusy,
+      );
+      expect(closeCodes).toEqual([]);
       const coldList = await fetch(
         workerOrigin + '/internal/d-entry/account/rpc',
         {
@@ -1861,8 +2217,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       expect(coldList.status).toBe(200);
       expect(await coldList.json()).toMatchObject({ result: { ok: true } });
-      open('history', 'session/follow', follow(initial.nativeSessionId));
-      open('other', 'session/follow', follow(other.nativeSessionId));
+      await open('history', 'session/follow', follow(initial.nativeSessionId));
+      await open('other', 'session/follow', follow(other.nativeSessionId));
       await claimStarted.promise;
       await expect
         .poll(() => frames)
@@ -1963,7 +2319,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           },
         });
-      expect(browser.readyState).toBe(WebSocket.OPEN);
+      expect(closeCodes).toEqual([]);
       const replayedHistory = frames.filter(
         (frame) => (frame as { streamId: string }).streamId === 'history',
       );
@@ -1973,7 +2329,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ([call]) => call.endpoint === 'allrice/follow-publication',
         ),
       ).toHaveLength(2);
-      open(
+      await open(
         'reopened-history',
         'session/follow',
         follow(initial.nativeSessionId),
@@ -1987,7 +2343,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
       for (const first of ['page-error', 'follow-revoked'] as const) {
         withdrawal = first;
-        open(first, 'session/follow', follow(initial.nativeSessionId));
+        await open(first, 'session/follow', follow(initial.nativeSessionId));
         await expect
           .poll(() => frames)
           .toContainEqual(
@@ -1997,9 +2353,93 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               error: expect.objectContaining({ code: 'remote-access/denied' }),
             }),
           );
-        expect(browser.readyState).toBe(WebSocket.OPEN);
+        expect(closeCodes).toEqual([]);
       }
       withdrawal = undefined;
+      const baseline = { type: 'baseline', value: { projections: {} } };
+      withdrawOrdinaryFrame = 'opening';
+      await open('opening-control', 'session/control');
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'opening-control',
+          value: baseline,
+        });
+      expect(frames).not.toContainEqual(
+        expect.objectContaining({
+          type: 'item',
+          streamId: accountMuxSeatStream,
+          value: { type: 'stream-released', streamId: 'opening-control' },
+        }),
+      );
+      const scheduleInvalidations = () =>
+        frames.filter((frame) =>
+          isDeepStrictEqual(frame, {
+            type: 'item',
+            streamId: 'events',
+            value: { type: 'emit', event: 'schedule/changed', args: [] },
+          }),
+        ).length;
+      const beforeControlWithdrawal = scheduleInvalidations();
+      withdrawOrdinaryFrame = 'open';
+      const recovered = observeControl('active-control');
+      await expect
+        .poll(() => recovered.deltas)
+        .toContainEqual({ ...ordinaryProjection, seq: 2 });
+      expect(recovered.baselines).toEqual([baseline, baseline]);
+      expect(recovered.failures).toEqual([]);
+      expect(frames).toContainEqual({
+        type: 'end',
+        streamId: 'active-control-1',
+      });
+      expect(directories.at(-1)).not.toContain(controlSource.threadId);
+      expect(directories.at(-1)).toContain(other.threadId);
+      expect(recovered.deltas).toContainEqual({
+        type: 'projection',
+        sessionId: leaf,
+        seq: sequence,
+        key: 'tokenUsage',
+        value: { ...tokenUsage, outputTokens: 32 },
+      });
+      await expect
+        .poll(scheduleInvalidations)
+        .toBe(beforeControlWithdrawal + 1);
+      await recovered.snapshots.dispose();
+      expect(frames).not.toContainEqual({
+        type: 'item',
+        streamId: 'opening-control',
+        value: ordinaryProjection,
+      });
+      expect(frames).not.toContainEqual({
+        type: 'item',
+        streamId: 'active-control-1',
+        value: {
+          ...ordinaryProjection,
+          sessionId: controlSource.nativeSessionId,
+        },
+      });
+      const beforeEventWithdrawal = scheduleInvalidations();
+      withdrawEvent = true;
+      showStaleEvent.resolve();
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'events',
+          value: status(other.nativeSessionId),
+        });
+      expect(frames).not.toContainEqual({
+        type: 'item',
+        streamId: 'events',
+        value: status(eventSource.nativeSessionId),
+      });
+      expect(directories.at(-1)).not.toContain(eventSource.threadId);
+      expect(withdrawEvent).toBe(false);
+      expect(closeCodes).toEqual([]);
+      // The authorized directory replay also invalidates schedule reads.
+      // Drain that notification before fencing the blocked child update.
+      await expect.poll(scheduleInvalidations).toBe(beforeEventWithdrawal + 1);
       const previousEvents = frames.filter(
         (frame) => (frame as { streamId: string }).streamId === 'events',
       );
@@ -2025,11 +2465,42 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ).toEqual(previousEvents);
       expect(JSON.stringify(frames)).not.toContain(foreign);
       expect(JSON.stringify(frames)).not.toContain(grandchild);
-      expect(browser.readyState).toBe(WebSocket.OPEN);
+      await db`update allrice_employee_instances set archived_at=clock_timestamp() where id=${initial.employeeInstanceId}`;
+      const refreshed = await fetch(
+        workerOrigin + '/internal/d-entry/account/status',
+        {
+          method: 'POST',
+          signal,
+          headers: {
+            authorization: `Bearer ${login.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            accountId,
+            organizationId: host.organizationId,
+            workspaceId: initial.workspaceId,
+          }),
+        },
+      );
+      expect(refreshed.status).toBe(200);
+      const refreshedBody = await refreshed.text();
+      expect(refreshedBody).not.toContain(initial.threadId);
+      expect(refreshedBody).toContain(other.threadId);
+      const afterWithdrawal = observeControl('after-focused-withdrawal');
+      await expect
+        .poll(() => afterWithdrawal.deltas)
+        .toContainEqual({ ...ordinaryProjection, seq: 2 });
+      expect(afterWithdrawal.baselines).toEqual([baseline]);
+      expect(afterWithdrawal.failures).toEqual([]);
+      await afterWithdrawal.snapshots.dispose();
+      expect(closeCodes).toEqual([]);
+      await closeClient();
+      await expect.poll(() => closeCodes).toEqual([1000]);
     } finally {
       stopping.abort();
       showActivity.resolve();
       updateUsage.resolve();
+      showStaleEvent.resolve();
       publishWithdrawnChild.resolve();
       releaseWeb.resolve();
       afterFollowFailure.resolve();

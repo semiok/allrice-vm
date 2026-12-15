@@ -564,7 +564,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                   }),
                 };
               },
-              async openThread(selection, { create }) {
+              async openThread(selection, { create, onCreationClaimed }) {
                 if (!create && selection.threadId === 'reference-b') {
                   if (
                     Object.keys(selection).length !== 3 ||
@@ -580,6 +580,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 }
                 if (create && window.__a6Creation) {
                   window.__a6Creation.count++;
+                  onCreationClaimed?.(crypto.randomUUID());
                   return window.__a6Creation.receipt.promise;
                 }
                 throw Error(
@@ -703,6 +704,17 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             };
           });
           await newConversation.click();
+          await expect
+            .poll(() =>
+              editor(a.nativeSessionId).evaluate(
+                (node) => document.activeElement === node,
+              ),
+            )
+            .toBe(true);
+          expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(0);
+          await selectThread('b');
+          await editor(b.nativeSessionId).waitFor();
+          await newConversation.click();
           const pendingWelcome = page.getByRole('region', {
             name: '新建对话',
             exact: true,
@@ -734,6 +746,8 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             creation.receipt = Promise.withResolvers<string>();
           });
           await pendingWelcome.waitFor({ state: 'hidden' });
+          await selectThread('b');
+          await editor(b.nativeSessionId).waitFor();
           await newConversation.click();
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(2);
           await page.evaluate(() => {
@@ -3595,13 +3609,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
               }
               const { selection, operationId } = request;
-              const target = directory.roots.find(
-                (root) =>
-                  root.employeeInstanceId === selection.employeeInstanceId &&
-                  (!selection.threadId || root.threadId === selection.threadId),
-              );
+              const existing =
+                operationId &&
+                directory.roots.find(
+                  (root) =>
+                    root.threadId === operationId &&
+                    root.employeeInstanceId === selection.employeeInstanceId,
+                );
+              const target =
+                existing ||
+                directory.roots.find(
+                  (root) =>
+                    root.employeeInstanceId === selection.employeeInstanceId &&
+                    (!selection.threadId ||
+                      root.threadId === selection.threadId),
+                );
               if (!target) throw Error('Missing fixture session');
-              if (!operationId) {
+              if (!operationId || existing) {
                 const reveal = target.threadId === unlistedThread;
                 const receipt = {
                   threadId: target.threadId,
@@ -11109,7 +11133,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const previousUrl = page.url();
           const newSessionFrames = await recordComposerFrames(page);
           const creationPaints = await page.evaluateHandle(() => {
-            const frames: { temporaryTitle: boolean; skeleton: boolean }[] = [];
+            const frames: {
+              temporaryTitle: boolean;
+              skeleton: boolean;
+              newSessionRows: number;
+            }[] = [];
             let frame = 0;
             function record() {
               const skeleton = document.querySelector(
@@ -11120,6 +11148,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               frames.push({
                 skeleton: Boolean(skeleton?.getClientRects().length),
+                newSessionRows: Array.from(
+                  document.querySelectorAll('[role="treeitem"]'),
+                ).filter(
+                  (row) =>
+                    row.getClientRects().length &&
+                    row.textContent?.trim().startsWith('新建对话'),
+                ).length,
                 temporaryTitle: [...titles].some(
                   (node) =>
                     node.getClientRects().length &&
@@ -11186,7 +11221,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             // receipt anchors the directory on the newly created thread.
             unlistedThread = pendingB.threadId;
             const snapshot = browserDirectory();
-            const projectedTitle = '已投影的新会话';
+            const projectedTitle = '新建对话';
             await publishFixtureDirectory({
               ...snapshot,
               revision: ++directory.revision,
@@ -11208,6 +11243,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ),
               { id: created.threadId, title: projectedTitle },
             );
+            await sessionRow(created.threadId)
+              .getByText(projectedTitle, { exact: true })
+              .waitFor();
+            expect(
+              await sidebar
+                .getByRole('treeitem', { name: /^新建对话/ })
+                .count(),
+            ).toBe(1);
+            await sessionRow(created.threadId).click();
+            await page.locator('[data-allrice-new-session-pending]').waitFor();
+            expect(page.url()).toBe(previousUrl);
             await page.evaluate(() => {
               window.dispatchEvent(new Event('focus'));
               window.__a6SlowSelection!.events.push({ kind: 'focus' });
@@ -11388,6 +11434,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               trace.stop(),
             );
             expect(creationPaint.some((frame) => frame.skeleton)).toBe(true);
+            expect(
+              Math.max(...creationPaint.map((frame) => frame.newSessionRows)),
+            ).toBe(1);
             expect(creationPaint.some((frame) => frame.temporaryTitle)).toBe(
               false,
             );
@@ -11612,8 +11661,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
-          // A request rejected before enqueue returns the original question to
-          // the editor. New reuses that authorized blank instead of adding a row.
+          // A rejected submission keeps its original draft. An explicit plus
+          // starts another conversation even if native history is still blank.
           const rejectedQuestion = '请保留这条明确未接收的首问。';
           let rejectedRequestId: string | undefined;
           const rejectFirstPrompt = async (route: Route) => {
@@ -11651,12 +11700,66 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await expect
               .poll(() => createdEditor.textContent())
               .toBe(rejectedQuestion);
-            await page
-              .getByRole('button', { name: /和 产品策划 开新会话/ })
-              .click();
+            const plus = page.getByRole('button', {
+              name: /和 产品策划 开新会话/,
+            });
+            const rejected = page.locator(
+              '[data-allrice-first-prompt="rejected"] [role="alert"]',
+            );
+            await rejected.waitFor();
+            expect(await rejected.getAttribute('data-tone')).toBe('danger');
+
+            let failedId: string | undefined;
+            const failOpen = async (route: Route) => {
+              if (!isCreation(route.request()) || failedId)
+                return route.fallback();
+              failedId = route.request().postDataJSON().operationId;
+              const committed = await route.fetch();
+              expect(committed.status()).toBe(200);
+              expect(await committed.json()).toMatchObject({
+                threadId: failedId,
+              });
+              await route.fulfill({ status: 503 });
+            };
+            await page.route(selectUrl, failOpen);
+            try {
+              await plus.click();
+              await sidebar
+                .getByText('暂时无法打开会话。', { exact: true })
+                .waitFor();
+              expect(failedId).toEqual(expect.any(String));
+              expect(failedId).not.toBe(created.threadId);
+              expect(explicitCreates).toHaveLength(2);
+              const start = performance.now();
+              await plus.click();
+              await expect.poll(() => explicitCreates.length).toBe(2);
+              const recovered = explicitCreates[1]!;
+              await waitForThreadAddress(recovered.threadId);
+              await editor(recovered).waitFor();
+              console.info(
+                'PR-10B new conversation after failed open (ms)',
+                Math.round(performance.now() - start),
+              );
+              expect(recovered.threadId).toBe(failedId);
+              expect(recovered.employeeInstanceId).toBe(
+                created.employeeInstanceId,
+              );
+              await plus.click();
+              await expect
+                .poll(() =>
+                  editor(recovered).evaluate(
+                    (node) => document.activeElement === node,
+                  ),
+                )
+                .toBe(true);
+              expect(explicitCreates).toHaveLength(2);
+            } finally {
+              await page.unroute(selectUrl, failOpen);
+            }
+            await page.evaluate(() => history.back());
             await waitForThreadAddress(created.threadId);
             await createdEditor.waitFor();
-            expect(explicitCreates).toHaveLength(1);
+            expect(await createdEditor.textContent()).toBe(rejectedQuestion);
             await clearGuideDraft(createdEditor);
           } finally {
             await page.unroute(teamRpcUrl, rejectFirstPrompt);
@@ -11679,7 +11782,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           await createdEditor.waitFor();
           expect(sockets).toHaveLength(socketCount);
-          expect(explicitCreates).toHaveLength(1);
+          expect(explicitCreates).toHaveLength(2);
           const createdUrl = page.url();
           const earlierUrl = new URL(createdUrl);
           earlierUrl.searchParams.set('threadId', threadId);
