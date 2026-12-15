@@ -2556,6 +2556,53 @@ it('publishes batched mux frames through one publishAccount transaction and reje
     frames: ['{"type":"item","streamId":"s2","value":"still-open"}'],
   });
 
+  const lockTimeout = Object.assign(Error('fixture row lock budget'), {
+    code: '55P03',
+  });
+  publishSpy.mockRejectedValueOnce(lockTimeout);
+  await expect(
+    capturedSocket!.sendBatch!(
+      ['{"type":"item","streamId":"s1","value":"unsent-protected-item"}'],
+      undefined,
+      [source],
+      's1',
+    ),
+  ).rejects.toMatchObject({ reason: 'pg-contention', cause: lockTimeout });
+  expect(received.join()).not.toContain('unsent-protected-item');
+  expect(ws.readyState).toBe(WebSocket.OPEN);
+
+  const fresh = { ...f.directory, revision: f.directory.revision + 3 };
+  const read = deferred<typeof fresh>();
+  f.readDirectory.mockReturnValueOnce(read.promise);
+  f.readDirectory.mockResolvedValue(fresh);
+  f.readDirectory.mockClear();
+  publishSpy.mockRejectedValueOnce(lockTimeout);
+  const repairing = capturedSocket!.publish(f.directory);
+  await vi.waitFor(() => expect(f.readDirectory).toHaveBeenCalledOnce());
+  const peerRepair = capturedSocket!.publish({
+    ...f.directory,
+    revision: f.directory.revision + 1,
+  });
+  await Promise.resolve();
+  read.resolve(fresh);
+  await expect(repairing).resolves.toEqual(fresh);
+  await expect(peerRepair).resolves.toEqual(fresh);
+  expect(f.readDirectory).toHaveBeenCalledTimes(2);
+  await vi.waitFor(() => {
+    const directories = received
+      .map((value) => JSON.parse(value).frame)
+      .filter(
+        (frame) =>
+          typeof frame === 'string' && frame.startsWith(accountFramePrefix),
+      );
+    expect(directories).toHaveLength(2);
+    expect(
+      JSON.parse(directories[1].slice(accountFramePrefix.length)).directory
+        .revision,
+    ).toBe(fresh.revision);
+  });
+  expect(ws.readyState).toBe(WebSocket.OPEN);
+
   // Account-frame-prefixed or empty batches are rejected without calling publishAccount.
   const publishCallsBeforeInvalid = publishSpy.mock.calls.length;
   await expect(
@@ -2569,7 +2616,22 @@ it('publishes batched mux frames through one publishAccount transaction and reje
     ),
   ).rejects.toThrow();
   expect(publishSpy).toHaveBeenCalledTimes(publishCallsBeforeInvalid);
-  ws.close();
+  const failureAfterEnqueue = once(ws, 'close');
+  publishSpy.mockImplementationOnce(async (_proof, _token, _active, write) => {
+    write();
+    throw lockTimeout;
+  });
+  await expect(
+    capturedSocket!.sendBatch!(
+      [
+        '{"type":"item","streamId":"s2","value":"in-flight-when-transaction-failed"}',
+      ],
+      undefined,
+      [source],
+      's2',
+    ),
+  ).rejects.toBe(lockTimeout);
+  expect((await failureAfterEnqueue)[0]).toBe(1011);
 });
 
 it.each(['session/page', 'session/attachment'] as const)(

@@ -137,6 +137,20 @@ function denied(): never {
   throw new DEntryAccountHostFenceError();
 }
 
+/** Keep the server in charge even when the Worker cannot run its timers.
+ * Preserve tighter role and caller limits, including an existing read budget. */
+export async function capDEntryAccountWriteTransaction(tx: ISql) {
+  await tx`with caps as (
+    select least(nullif(setting::int, 0), 5000) as lifetime,
+           (select least(nullif(setting::int, 0), 1000)
+            from pg_catalog.pg_settings where name='idle_in_transaction_session_timeout') as idle
+    from pg_catalog.pg_settings where name='transaction_timeout'
+  ) select set_config('transaction_timeout', lifetime::text, true),
+           set_config('idle_in_transaction_session_timeout',
+             greatest(1, least(idle, lifetime - 1))::text, true)
+    from caps`;
+}
+
 async function lockCurrentVm(
   tx: TransactionSql,
   vm: DEntryAccountVm,
@@ -250,6 +264,12 @@ export async function assertDEntryAccountHostReader(
 
 const readPublicationMs = 1_500;
 
+export class DEntryAccountReadDeadline extends DOMException {
+  constructor() {
+    super('Account read deadline', 'TimeoutError');
+  }
+}
+
 export function isDEntryAccountReadConflict(error: unknown) {
   return (
     error instanceof Error &&
@@ -267,14 +287,14 @@ export function createDEntryAccountReadBudget(
   const deadline = performance.now() + readPublicationMs;
   const link = createLinkedAbortSignal([signal, ...additionalSignals], {
     timeoutMs: readPublicationMs,
+    timeoutReason: new DEntryAccountReadDeadline(),
   });
   const active = link.signal;
   let transactions = 0;
   const remaining = () => {
     active.throwIfAborted();
     const ms = Math.ceil(deadline - performance.now());
-    if (ms <= 0)
-      throw new DOMException('Account read deadline', 'TimeoutError');
+    if (ms <= 0) throw new DEntryAccountReadDeadline();
     return ms;
   };
   return {
@@ -333,6 +353,7 @@ export async function withDEntryAccountReadPublication<T>(
     budget?: DEntryAccountReadBudget;
     waitForHost?: (signal: AbortSignal) => Promise<void>;
     runTransaction?: <Result>(start: () => Promise<Result>) => Promise<Result>;
+    checkedOut?: (waitMs: number) => void;
   },
 ): Promise<T> {
   using ownedBudget = options?.budget
@@ -352,6 +373,7 @@ export async function withDEntryAccountReadPublication<T>(
     // PG measures transaction_timeout from BEGIN. Anchor the server duration
     // before checkout so our publication deadline cannot outlive its locks.
     const transactionMs = budget.start();
+    const queuedAt = performance.now();
     const settled = new AbortController();
     using currentLink = createLinkedAbortSignal([active, settled.signal]);
     const current = currentLink.signal;
@@ -360,6 +382,7 @@ export async function withDEntryAccountReadPublication<T>(
       remaining(current);
     };
     const run = async (tx: TransactionSql) => {
+      options?.checkedOut?.(performance.now() - queuedAt);
       check();
       // Exact job reads must see settings committed before their row or
       // advisory lock was acquired, including the first Subagent uninstall.
@@ -398,11 +421,17 @@ export async function withDEntryAccountReadPublication<T>(
       // Its old authority must not publish after the transaction has failed.
       settled.abort(error);
       if (published) throw error;
+      // Preserve the failure already established by SQL. In particular,
+      // a deadline firing as a denial settles cannot turn it into a retry.
+      if (
+        !isDEntryAccountReadConflict(error) &&
+        !(error instanceof DEntryAccountHostLeaseBusy && options?.waitForHost)
+      )
+        throw error;
       remaining(active);
       if (!budget.canStart()) throw error;
       if (error instanceof DEntryAccountHostLeaseBusy && options?.waitForHost)
         await wait(options.waitForHost(active));
-      else if (!isDEntryAccountReadConflict(error)) throw error;
     } finally {
       settled.abort();
     }
@@ -1090,6 +1119,7 @@ export function createDEntryAccountHostStore(
         return await withRetryableTransaction(
           sql,
           async (tx) => {
+            await capDEntryAccountWriteTransaction(tx);
             const [backend] = await tx<{ pid: number; started: string }[]>`
               select pg_backend_pid() as pid,transaction_timestamp()::text as started,
                 set_config('lock_timeout','500ms',true)`;
@@ -1102,7 +1132,13 @@ export function createDEntryAccountHostStore(
                 );
             }, 250);
             sample.unref();
-            await lockWriter(tx, key);
+            // Issuance persists independent receipts. A shared generation
+            // pin still excludes Host replacement, stop, and A4 transitions.
+            await assertDEntryAccountHostWriter(
+              tx,
+              key,
+              options.requireCutover,
+            );
             signal.throwIfAborted();
             const result = await write(tx);
             signal.throwIfAborted();
@@ -1129,6 +1165,7 @@ export function createDEntryAccountHostStore(
       assertCommit?: () => void,
     ): Promise<T> {
       const result = await sql.begin(async (tx) => {
+        await capDEntryAccountWriteTransaction(tx);
         const host = await lockWriter(tx, key);
         let active = false;
         const value = await operation(
@@ -1155,6 +1192,7 @@ export function createDEntryAccountHostStore(
     ): Promise<T> {
       signal?.throwIfAborted();
       const { value } = await sql.begin(async (tx) => {
+        await capDEntryAccountWriteTransaction(tx);
         if (signal) {
           signal.throwIfAborted();
           await tx`select set_config('lock_timeout', '500ms', true),

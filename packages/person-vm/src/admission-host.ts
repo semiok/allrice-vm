@@ -1,5 +1,6 @@
 import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { addAbortListener } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { RequestContextSchema, type RequestContext } from '@allrice/contracts';
@@ -73,6 +74,12 @@ type GatewayPermitOwner = {
   signal: AbortSignal;
   follow(source: string): void;
   close(): Promise<void>;
+};
+type GatewayBindingRead = {
+  started: boolean;
+  owners: number;
+  stop: AbortController;
+  result: ReturnType<PostgresPersonVmAdmissionStore['readBinding']>;
 };
 type PermitRegistration = {
   disposition: 'queued' | 'deferred';
@@ -780,6 +787,71 @@ export class PersonVmAdmissionHost
 
   private readonly gatewayPreparation =
     new AsyncLocalStorage<GatewayPreparationScope>();
+  private readonly gatewayBindingReads = new Map<string, GatewayBindingRead>();
+
+  private async readGatewayBinding(
+    binding: PersonVmBinding,
+    source: string,
+    signal: AbortSignal,
+  ) {
+    signal.throwIfAborted();
+    const key = JSON.stringify([
+      binding.personId,
+      binding.organizationId,
+      binding.vmId,
+      binding.instanceId,
+      binding.leaseEpoch,
+      source,
+    ]);
+    let read = this.gatewayBindingReads.get(key);
+    if (!read || read.started || read.stop.signal.aborted) {
+      const previous = read;
+      const stop = new AbortController();
+      const queued: GatewayBindingRead = {
+        started: false,
+        owners: 0,
+        stop,
+        // Callbacks for the same NOTIFY join before SQL starts. A later
+        // invalidation needs a fresh read after the current one settles.
+        result: Promise.resolve()
+          .then(async () => {
+            await previous?.result.catch(() => {});
+            queued.started = true;
+            stop.signal.throwIfAborted();
+            return this.options.shared.readBinding(
+              binding.personId,
+              stop.signal,
+            );
+          })
+          .finally(() => {
+            if (this.gatewayBindingReads.get(key) === queued)
+              this.gatewayBindingReads.delete(key);
+          }),
+      };
+      read = queued;
+      this.gatewayBindingReads.set(key, read);
+    }
+    read.owners++;
+    let cancelled: Disposable | undefined;
+    try {
+      const observed = await Promise.race([
+        read.result,
+        new Promise<never>((_, reject) => {
+          cancelled = addAbortListener(signal, () => reject(signal.reason));
+        }),
+      ]);
+      signal.throwIfAborted();
+      checkAdmissionBinding(observed, binding);
+      if (!observed.current || observed.state.sourceId !== source)
+        throw new PersonVmError('LEASE_LOST');
+    } finally {
+      cancelled?.[Symbol.dispose]();
+      if (--read.owners === 0 && signal.aborted) {
+        read.stop.abort(signal.reason);
+        await read.result.catch(() => {});
+      }
+    }
+  }
 
   /** The authenticated request owns the scope. Gateway snapshots its context. */
   withGatewayPreparation<T>(
@@ -823,6 +895,7 @@ export class PersonVmAdmissionHost
     signal: AbortSignal,
   ): Promise<GatewayPermitOwner> {
     const failed = new AbortController();
+    const closed = new AbortController();
     let source: string | undefined;
     let dirty = false;
     let closing: Promise<void> | undefined;
@@ -833,13 +906,7 @@ export class PersonVmAdmissionHost
       checking = (async () => {
         while (dirty && !closing) {
           dirty = false;
-          const observed = await this.options.shared.readBinding(
-            binding.personId,
-            active.signal,
-          );
-          checkAdmissionBinding(observed, binding);
-          if (!observed.current || observed.state.sourceId !== source)
-            throw new PersonVmError('LEASE_LOST');
+          await this.readGatewayBinding(binding, source, active.signal);
         }
       })()
         .catch((error: unknown) => failed.abort(error))
@@ -848,15 +915,14 @@ export class PersonVmAdmissionHost
           if (dirty) check();
         });
     };
-    const listener = await this.options.shared.listen(
-      binding.personId,
-      check,
-      signal,
-    );
+    const listener = this.options.watchEntry
+      ? await this.options.watchEntry(binding.personId, check, signal)
+      : await this.options.shared.listen(binding.personId, check, signal);
     const active = createLinkedAbortSignal([
       signal,
       listener.signal,
       failed.signal,
+      closed.signal,
     ]);
     return {
       signal: active.signal,
@@ -866,6 +932,7 @@ export class PersonVmAdmissionHost
       },
       close() {
         return (closing ??= Promise.resolve().then(async () => {
+          closed.abort(new PersonVmError('LEASE_LOST'));
           try {
             await checking;
             await listener.close();
@@ -1127,6 +1194,7 @@ export class PersonVmAdmissionHost
         false,
         preparingRoster,
         gateway && (() => authorize(binding, active)),
+        true,
       );
     } catch (error) {
       if (inserting && retainUnknown) retainUnknown(permitId, owner);
@@ -1211,9 +1279,15 @@ export class PersonVmAdmissionHost
       };
       const personId = permit.binding.personId;
       const gateway = owned.gateway;
-      const listener =
+      const gatewayObserver =
         gateway?.owner ??
-        (permit.participant === 'entry' && this.options.watchEntry
+        (permit.participant === 'gateway'
+          ? await this.openGatewayPermitOwner(permit.binding, current)
+          : undefined);
+      if (!gateway) gatewayObserver?.follow(owned.source);
+      const listener =
+        gatewayObserver ??
+        (this.options.watchEntry
           ? await this.options.watchEntry(personId, verify, current)
           : await this.options.shared.listen(personId, verify, current));
       const lost = () => owned.controller.abort(listener.signal.reason);
@@ -1277,6 +1351,7 @@ export class PersonVmAdmissionHost
             false,
             preparingRoster,
             gateway && (() => owned.authorize(permit.binding, operationSignal)),
+            true,
           );
         }
         operationSignal.throwIfAborted();

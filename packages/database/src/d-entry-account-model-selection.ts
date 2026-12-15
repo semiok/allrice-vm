@@ -10,12 +10,16 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
+import { withLinkedAbortSignal } from '@allrice/person-vm';
 import { z } from 'zod';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { lockNativeMemoryCodexDispatch } from './employee-memory-runtime.ts';
-import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
+import {
+  assertDEntryAccountHostWriter,
+  capDEntryAccountWriteTransaction,
+} from './d-entry-account-host.ts';
 import { withDedicatedCallerWriter } from './business-runtime/caller-transaction.ts';
 import {
   readDEntryEmployeeSessionRoot,
@@ -434,6 +438,8 @@ export async function withDEntryAccountFirstModelDispatch(
     };
   }
   async function locked(tx: Sql, active: AbortSignal) {
+    active.throwIfAborted();
+    if (transaction) await capDEntryAccountWriteTransaction(tx);
     let principal: ReturnType<ReadLockedPrincipal> | undefined;
     const readLockedPrincipal = context
       ? () => {
@@ -459,16 +465,43 @@ export async function withDEntryAccountFirstModelDispatch(
         : undefined;
     if (target.codex) await lockNativeMemoryCodexDispatch(tx, target.codex);
     active.throwIfAborted();
-    if (!assertLoginCurrent && !assertExecutionCurrent)
-      return send(undefined, active);
-    function assertCurrent() {
-      assertLoginCurrent?.();
-      assertExecutionCurrent?.();
-    }
-    assertCurrent();
-    await send(assertCurrent, active);
+    // The last SQL response starts the server's idle interval. Anchor to
+    // before sending that statement so a delayed callback cannot put bytes
+    // on the wire after the server's transaction or idle deadline.
+    const started = performance.now();
+    const [pin] = await tx<{ remaining_ms: number }[]>`
+      select floor(least(
+        (select setting::int from pg_catalog.pg_settings where name='idle_in_transaction_session_timeout'),
+        (select setting::int from pg_catalog.pg_settings where name='transaction_timeout')
+          - extract(epoch from clock_timestamp()-transaction_timestamp())*1000
+      ))::float8 as remaining_ms`;
+    if (!pin) throw deny();
+    // Keep time to cancel and join the send before PG's idle pin expires.
+    const expires = started + pin.remaining_ms - 50;
+    const remaining = Math.floor(expires - performance.now());
+    const expired = new DOMException(
+      'Model dispatch pin expired',
+      'TimeoutError',
+    );
+    if (!(remaining > 0)) throw expired;
+    await withLinkedAbortSignal(
+      [active],
+      async (writing) => {
+        function assertCurrent() {
+          writing.throwIfAborted();
+          if (performance.now() >= expires) throw expired;
+          assertLoginCurrent?.();
+          assertExecutionCurrent?.();
+        }
+        assertCurrent();
+        await send(assertCurrent, writing);
+        writing.throwIfAborted();
+        if (performance.now() >= expires) throw expired;
+      },
+      { timeoutMs: remaining, timeoutReason: expired },
+    );
   }
-  if (!context && !target.codex && !lockExecution) {
+  if (!transaction && !context && !target.codex && !lockExecution) {
     signal.throwIfAborted();
     return send();
   }

@@ -10,9 +10,31 @@ import { expect, it, vi } from 'vitest';
 import { retryModelConnectionRead } from '@allrice/model-gateway';
 import { deferredPromptFact } from '../../native-web/prompt-observation.js';
 import {
+  AccountAuthorityReadDeadline,
   awaitAccountAuthorityRead,
   awaitAccountVmShortRead,
 } from './authority-read.js';
+
+it('spends one elapsed budget across transient row-lock retries', async () => {
+  const now = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+  const busy = Object.assign(Error('fixture lock timed out'), {
+    code: '55P03',
+  });
+  const read = vi.fn(async (active: AbortSignal) => {
+    active.throwIfAborted();
+    if (read.mock.calls.length === 3) now.mockReturnValue(15_001);
+    throw busy;
+  });
+  try {
+    await expect(
+      awaitAccountAuthorityRead(new AbortController().signal, read),
+    ).rejects.toBeInstanceOf(AccountAuthorityReadDeadline);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(new Set(read.mock.calls.map(([active]) => active)).size).toBe(1);
+  } finally {
+    now.mockRestore();
+  }
+});
 
 it('shares one reconnect across the gateway and Worker authorization readers', async () => {
   const signal = new AbortController().signal;

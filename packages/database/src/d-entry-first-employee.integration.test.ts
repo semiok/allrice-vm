@@ -164,7 +164,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(await readDEntryLoginDispatchDeadline(tx, one)).toBeGreaterThan(
           performance.now(),
         );
-        await tx`update allrice_sessions set expires_at=clock_timestamp()+interval '2 seconds'
+        await tx`update allrice_sessions set expires_at=clock_timestamp()+interval '450 milliseconds'
           where id=${one.sessionId}`;
         await withDEntryAccountFirstModelDispatch(
           one,
@@ -173,7 +173,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async (assertLoginCurrent) => {
             if (!assertLoginCurrent) throw Error('missing login guard');
             expect(assertLoginCurrent).not.toThrow();
-            await delay(2050);
+            await delay(500);
             expect(assertLoginCurrent).toThrow('authorization_denied');
           },
           tx,
@@ -182,6 +182,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           'authorization_denied',
         );
       });
+      // A transport waiting on its own writes must stop before the database
+      // can end the idle pin. The operative login is still live at this point.
+      const afterPin = vi.fn();
+      await expect(
+        withDEntryAccountFirstModelDispatch(
+          two,
+          target,
+          signal,
+          async (assertCurrent, active) => {
+            expect(assertCurrent).toBeTypeOf('function');
+            expect(active).toBeDefined();
+            await expect(
+              db`select id from allrice_sessions where id=${two.sessionId} for update nowait`,
+            ).rejects.toMatchObject({ code: '55P03' });
+            expect(assertCurrent).not.toThrow();
+            await delay(10_000, undefined, { signal: active }).catch(() =>
+              active!.throwIfAborted(),
+            );
+            afterPin();
+          },
+        ),
+      ).rejects.toMatchObject({ name: 'TimeoutError' });
+      expect(afterPin).not.toHaveBeenCalled();
+      await db`select id from allrice_sessions where id=${two.sessionId} for update nowait`;
       await revokeSession(logins[0]!.token);
       await expect(
         withDEntryAccountFirstModelDispatch(one, target, signal, firstWrite),

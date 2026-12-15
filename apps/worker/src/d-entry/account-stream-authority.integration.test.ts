@@ -7,10 +7,12 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   DEntryAccountHostLeaseBusy,
+  DEntryAccountPublicationUnavailable,
   publishDEntryAccountOutput,
   publishDEntryAccountSocketOutput,
   revokeSession,
   requireEmployeePanelsAccess,
+  subscribeDEntryScopedChanges,
 } from '@allrice/database';
 import {
   changeTeamTaskPlugin,
@@ -44,6 +46,89 @@ suite('account stream authority on committed PostgreSQL changes', () => {
       vi.unstubAllEnvs();
     }
   }, 30_000);
+
+  it('drops counter-only VM hints for tool observers and falls back to raw when 0275 is disabled', async () => {
+    const { db } = fixture;
+    const f = await createRunAuthorityFixture(db, { configure: false });
+    const signal = new AbortController().signal;
+    const scope = {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+      personId: f.user,
+      employeeInstanceId: randomUUID(),
+    };
+    const vm = randomUUID();
+    const native = randomUUID();
+    await db`insert into person_virtual_machines
+      (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,verified_web_slot_capacity,egress_receipt)
+      values (${f.user},${vm},${f.org},'running','warm',true,${native},1,20,'{}')`;
+    const observe = async (semanticVm: boolean) => {
+      const seen = vi.fn();
+      const watch = await subscribeDEntryScopedChanges(
+        scope,
+        undefined,
+        signal,
+        seen,
+        vi.fn(),
+        undefined,
+        false,
+        true,
+        undefined,
+        semanticVm,
+      );
+      return { watch, seen };
+    };
+    const semantic = await observe(true);
+    const raw = await observe(false);
+    const churn = () => db`update person_virtual_machines
+      set admission_revision=admission_revision+1
+      where person_id=${f.user}`;
+    try {
+      for (let i = 0; i < 13; i++) await churn();
+      await semantic.watch.throughCommit(signal);
+      expect(raw.seen).toHaveBeenCalledTimes(13);
+      expect(semantic.seen).not.toHaveBeenCalled();
+      const patches = [
+        { binding: { vmId: vm, instanceId: native } },
+        { round: { frozen: ['gateway'] } },
+        { revoked: 'withdrawn' },
+      ];
+      for (const patch of patches) {
+        await db`update person_virtual_machines
+          set admission_state=admission_state || ${db.json(patch)},
+              admission_revision=admission_revision+1
+          where person_id=${f.user}`;
+      }
+      await db`update person_virtual_machines
+        set lease_owner=${randomUUID()},lease_expires_at=clock_timestamp()+interval '1 minute',
+            lease_epoch=lease_epoch+1,instance_id=${randomUUID()}
+        where person_id=${f.user}`;
+      await semantic.watch.throughCommit(signal);
+      expect(semantic.seen).toHaveBeenCalledTimes(4);
+    } finally {
+      semantic.watch.close();
+      raw.watch.close();
+    }
+    await db`alter table person_virtual_machines disable trigger allrice_d_entry_vm_route_changed`;
+    try {
+      const fallback = await observe(true);
+      try {
+        await churn();
+        await fallback.watch.throughCommit(signal);
+        expect(fallback.seen).toHaveBeenCalledWith(
+          expect.objectContaining({
+            table: 'person_virtual_machines',
+            schema: '*',
+            personId: f.user,
+          }),
+        );
+      } finally {
+        fallback.watch.close();
+      }
+    } finally {
+      await db`alter table person_virtual_machines enable trigger allrice_d_entry_vm_route_changed`;
+    }
+  });
 
   it.each(['employee archive', 'session archive', 'logout'] as const)(
     'stops sending within one second of %s',
@@ -360,5 +445,35 @@ suite('account stream authority on committed PostgreSQL changes', () => {
     ).rejects.toBe(busy);
     expect(publish).toHaveBeenCalledTimes(4);
     expect(enqueue).toHaveBeenCalledTimes(2);
+    await db.begin(async (blocker) => {
+      await blocker`select person_id from person_virtual_machines where person_id=${f.user} for update`;
+      const protectedFrame = vi.fn();
+      await expect(
+        publishDEntryAccountSocketOutput(
+          publish,
+          proof,
+          login.token,
+          signal,
+          protectedFrame,
+          undefined,
+          { isolate: true },
+        ),
+      ).rejects.toMatchObject({ reason: 'pg-contention' });
+      expect(protectedFrame).not.toHaveBeenCalled();
+    });
+    await revokeSession(login.token);
+    const staleFrame = vi.fn();
+    const revoked = await publishDEntryAccountSocketOutput(
+      publish,
+      proof,
+      login.token,
+      signal,
+      staleFrame,
+      undefined,
+      { isolate: true },
+    ).catch((error: unknown) => error);
+    expect(revoked).toBeInstanceOf(Error);
+    expect(revoked).not.toBeInstanceOf(DEntryAccountPublicationUnavailable);
+    expect(staleFrame).not.toHaveBeenCalled();
   });
 });

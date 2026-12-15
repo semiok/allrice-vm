@@ -1631,9 +1631,10 @@ export function bindEmployeeAccountWorkbench(
                   ),
                 6000,
               );
+              const preparing = AbortSignal.any([opening, deadline.signal]);
               const reference = native.sessions.retain(id, {
                 source: 'allriceAccountOpening',
-                signal: AbortSignal.any([opening, deadline.signal]),
+                signal: preparing,
               });
               const release = () => {
                 opening.removeEventListener('abort', release);
@@ -1643,35 +1644,45 @@ export function bindEmployeeAccountWorkbench(
               else opening.addEventListener('abort', release, { once: true });
               let handoff = false;
               try {
-                const binding = await reference.ready;
-                opening.throwIfAborted();
-                const state = binding.session.getSnapshot();
-                if (state.removed || sessionHistoryDenied(state.openError)) {
-                  failed(
-                    new DOMException(
+                function assertOpen(binding: Awaited<typeof reference.ready>) {
+                  preparing.throwIfAborted();
+                  const state = binding.session.getSnapshot();
+                  if (state.removed || sessionHistoryDenied(state.openError))
+                    throw new DOMException(
                       'Session history withdrawn',
                       'NotAllowedError',
-                    ),
-                  );
-                  return;
+                    );
+                  if (state.openState !== 'open')
+                    throw new DOMException(
+                      'Native history unavailable',
+                      'TimeoutError',
+                    );
                 }
-                if (
-                  state.openState === 'open' &&
-                  rootFor(root.target) === root
-                ) {
-                  const preparing = AbortSignal.any([opening, deadline.signal]);
-                  if (port.loginSessionId && !guideCatalog)
-                    throw new DOMException('Guide unavailable', 'TimeoutError');
-                  await guideCatalog?.prepare(root, preparing);
-                  preparing.throwIfAborted();
-                  if (rootFor(root.target) !== root) return;
-                  handoff = true;
-                  prepared = root;
-                  prepare = undefined;
-                  refreshed = false;
-                  resumeOpen?.();
-                  return;
-                }
+                const ready = reference.ready.then((binding) => {
+                  assertOpen(binding);
+                  return binding;
+                });
+                // open() already accepted the exact root. Guide reads use
+                // its own authority and can proceed while DSH reads history.
+                const guide = guideCatalog
+                  ? guideCatalog.prepare(root, preparing)
+                  : ready.then(() => {
+                      if (port.loginSessionId && !guideCatalog)
+                        throw new DOMException(
+                          'Guide unavailable',
+                          'TimeoutError',
+                        );
+                      return guideCatalog?.prepare(root, preparing);
+                    });
+                const [binding] = await Promise.all([ready, guide]);
+                assertOpen(binding);
+                if (rootFor(root.target) !== root) return;
+                handoff = true;
+                prepared = root;
+                prepare = undefined;
+                refreshed = false;
+                resumeOpen?.();
+                return;
               } catch (error) {
                 if (opening.aborted) return;
                 if (sessionHistoryDenied(error)) {
@@ -1681,7 +1692,10 @@ export function bindEmployeeAccountWorkbench(
                 if (!deadline.signal.aborted && delay) break;
               } finally {
                 clearTimeout(timeout);
-                if (!handoff) release();
+                if (!handoff) {
+                  deadline.abort();
+                  release();
+                }
               }
             }
           } catch {
@@ -1821,9 +1835,16 @@ export function bindEmployeeAccountWorkbench(
           const root = admittedRoot ?? prepare;
           // A failed receipt can hide a committed create. Keep its operation
           // ID for readback. A failed native open has an admitted exact root.
-          if ((create || options.created) && root)
-            port.retireBlankCreation?.(root);
           const denied = sessionHistoryDenied(reason);
+          const recover =
+            root &&
+            !denied &&
+            reason instanceof DOMException &&
+            reason.name === 'TimeoutError' &&
+            source !== 'plugin' &&
+            rootFor(root.target) === root;
+          if (!recover && (create || options.created) && root)
+            port.retireBlankCreation?.(root);
           if (denied && root) {
             keepalive.withdraw(root);
             if (activeRoot() === root) {
@@ -1852,13 +1873,6 @@ export function bindEmployeeAccountWorkbench(
             return;
           }
           error = denied ? '当前会话不可用。' : '暂时无法打开会话。';
-          const recover =
-            root &&
-            !denied &&
-            reason instanceof DOMException &&
-            reason.name === 'TimeoutError' &&
-            source !== 'plugin' &&
-            rootFor(root.target) === root;
           if (recover) {
             const created = create || options.created;
             const next = {

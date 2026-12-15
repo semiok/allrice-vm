@@ -257,6 +257,8 @@ export async function streamAccountToolGrants(
         binding.threadId,
         false,
         true,
+        undefined,
+        true,
       );
       if (signal.aborted) subscription.close();
       else scoped = subscription;
@@ -294,6 +296,11 @@ export async function streamAccountToolGrants(
       });
       const current = currentLink.signal;
       using budget = createDEntryAccountReadBudget(current);
+      // Drain already-committed hints before taking any row locks. The
+      // publication below still pins the Host, root, and grants through send.
+      await scoped!.throughCommit(budget.signal);
+      budget.remaining();
+      if (before !== revision) continue;
       await withDEntryAccountReadPublication(
         getDatabase(),
         current,
@@ -391,11 +398,6 @@ export async function streamAccountToolGrants(
               }),
           } satisfies AccountToolLeaseFrame;
           const bytes = JSON.stringify(frame) + '\n';
-          await scoped!.throughCommit(locked);
-          check();
-          // The LISTEN connection orders notifications. The original
-          // transaction still has to own the Host and plugin locks.
-          await tx`select 1`;
           if (entry.job !== job || entry.unpublished) throw denied();
           if (before !== revision || expiresAt <= performance.now()) return;
           publish(() => send(bytes));

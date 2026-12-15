@@ -14,6 +14,7 @@ import {
 } from '../company-assets.ts';
 import { mutateEmployeeContent } from '../employees/employee-content.ts';
 import { DataAccessError } from '../data.ts';
+import { capDEntryAccountWriteTransaction } from '../d-entry-account-host.ts';
 import { queryLegacyOriginForCaller } from './legacy-origin.ts';
 import { readEmployeeBusinessCurrentPreflight } from './current-preflight.ts';
 
@@ -232,7 +233,7 @@ type DedicatedCallerDatabase = Pick<
   'options' | 'PostgresError'
 >;
 
-/** @internal Keep external writers tied to the dedicated PostgreSQL socket. */
+/** @internal Keep bounded dispatch writers tied to the dedicated PostgreSQL socket. */
 export async function withDedicatedCallerWriter<T>(
   db: DedicatedCallerDatabase,
   signal: AbortSignal,
@@ -245,6 +246,8 @@ export async function withDedicatedCallerWriter<T>(
   let writing: Promise<T> | undefined;
   const pending = owned
     .begin(async (tx) => {
+      active.throwIfAborted();
+      await capDEntryAccountWriteTransaction(tx);
       active.throwIfAborted();
       writing = work(tx, active);
       return { value: await writing };

@@ -1007,22 +1007,48 @@ class Scope implements Projection {
     const offer = publication.offer;
     if (!offer || offer.id !== frameId) throw followDenied();
     const active = AbortSignal.any([signal, follow.signal, this.abort.signal]);
-    for (;;) {
-      active.throwIfAborted();
-      const pending = this.pendingPublicationRead(follow.chain);
-      if (!pending) break;
-      await waitForRead(pending, active);
+    const started = performance.now();
+    let pageRefreshMs = 0;
+    let catalogWaitMs = 0;
+    let failed = false;
+    try {
+      for (;;) {
+        active.throwIfAborted();
+        const refreshing = this.pendingPageRefresh;
+        const pending = this.pendingPublicationRead(follow.chain);
+        if (!pending) break;
+        const queued = performance.now();
+        try {
+          await waitForRead(pending, active);
+        } finally {
+          if (pending === refreshing)
+            pageRefreshMs += performance.now() - queued;
+          else catalogWaitMs += performance.now() - queued;
+        }
+      }
+      if (
+        !this.active ||
+        publication.offer !== offer ||
+        this.archivedFollow(follow.chain)
+      )
+        throw followDenied();
+      const deadline = this.host.holdFollowPublication(follow.chain.keys());
+      publication.offer = undefined;
+      offer.resolve();
+      return { deadline, value: offer.value };
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      const elapsed = performance.now() - started;
+      if (failed || elapsed >= followPublicationMs)
+        console.info('[d-entry] Guest follow claim', {
+          elapsedMs: Math.round(elapsed),
+          pageRefreshMs: Math.round(pageRefreshMs),
+          catalogWaitMs: Math.round(catalogWaitMs),
+          outcome: failed ? (active.aborted ? 'aborted' : 'failed') : 'held',
+        });
     }
-    if (
-      !this.active ||
-      publication.offer !== offer ||
-      this.archivedFollow(follow.chain)
-    )
-      throw followDenied();
-    const deadline = this.host.holdFollowPublication(follow.chain.keys());
-    publication.offer = undefined;
-    offer.resolve();
-    return { deadline, value: offer.value };
   }
   watchFollow(
     args: unknown,

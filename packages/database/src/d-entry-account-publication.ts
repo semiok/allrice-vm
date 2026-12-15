@@ -25,6 +25,7 @@ import {
   createDEntryAccountReadBudget,
   type DEntryAccountReadBudget,
   DEntryAccountHostLeaseBusy,
+  DEntryAccountReadDeadline,
   withDEntryAccountReadPublication,
 } from './d-entry-account-host.ts';
 import {
@@ -202,6 +203,37 @@ export class DEntryAccountPublicationStale extends Error {
   constructor() {
     super('D_ENTRY_PUBLICATION_PICKER_CHANGED');
   }
+}
+
+/** The socket publisher can prove a transient authority read failed before
+ * its enqueue callback. Keep connection and protocol errors out of this type. */
+export class DEntryAccountPublicationUnavailable extends Error {
+  constructor(
+    readonly reason: 'host-busy' | 'pg-budget' | 'pg-contention',
+    cause: unknown,
+  ) {
+    super('ENTRY_ACTION_UNAVAILABLE', { cause });
+  }
+}
+
+export type DEntryAccountPublicationTiming = {
+  pgAttempts?: number;
+  pgCheckoutMs?: number;
+  hostPinMs?: number;
+  authorityMs?: number;
+};
+
+function transientReadFailure(error: unknown) {
+  if (error instanceof DEntryAccountHostLeaseBusy) return 'host-busy';
+  if (error instanceof DEntryAccountReadDeadline) return 'pg-budget';
+  if (
+    error instanceof Error &&
+    'code' in error &&
+    ['55P03', '40001', '40P01', '57014', '25P03', '25P04'].includes(
+      String(error.code),
+    )
+  )
+    return 'pg-contention';
 }
 
 /** Record the session-change source before the owner can read native data.
@@ -920,6 +952,7 @@ export async function publishDEntryAccountOutput(
   sql = getDatabase(),
   budget?: DEntryAccountReadBudget,
   streamTerminal?: true,
+  timing?: DEntryAccountPublicationTiming,
 ) {
   const scope = DEntryAccountHttpPublicationSchema.parse(input);
   const portal = monotonicPortalDeadline(scope.portalExpiresAt);
@@ -1002,6 +1035,7 @@ export async function publishDEntryAccountOutput(
   async function authorize(tx: TransactionSql, active: AbortSignal) {
     try {
       if (owner) {
+        const pinStarted = performance.now();
         await assertDEntryAccountHostReader(
           tx,
           {
@@ -1014,13 +1048,22 @@ export async function publishDEntryAccountOutput(
           },
           owner.jobId,
           active,
-        ).catch((error: unknown) => {
-          // The reader already proved this exact VM and job before reporting
-          // transient lease contention. A source-free terminal can still
-          // reach its browser after the login and release checks below.
-          if (!streamTerminal || !(error instanceof DEntryAccountHostLeaseBusy))
-            throw error;
-        });
+        )
+          .catch((error: unknown) => {
+            // The reader already proved this exact VM and job before reporting
+            // transient lease contention. A source-free terminal can still
+            // reach its browser after the login and release checks below.
+            if (
+              !streamTerminal ||
+              !(error instanceof DEntryAccountHostLeaseBusy)
+            )
+              throw error;
+          })
+          .finally(() => {
+            if (timing)
+              timing.hostPinMs =
+                (timing.hostPinMs ?? 0) + performance.now() - pinStarted;
+          });
       } else if (!citation) {
         await assertDEntryCutoverAdmission(tx, 'account', active);
       }
@@ -1347,10 +1390,25 @@ export async function publishDEntryAccountOutput(
       sql,
       signal,
       async (tx, publication) => {
-        const authority = await authorize(tx, publication.signal);
+        const started = performance.now();
+        const authority = await authorize(tx, publication.signal).finally(
+          () => {
+            if (timing)
+              timing.authorityMs =
+                (timing.authorityMs ?? 0) + performance.now() - started;
+          },
+        );
         publication.publish(() => write(authority));
       },
-      { budget },
+      {
+        budget,
+        checkedOut:
+          timing &&
+          ((ms) => {
+            timing.pgCheckoutMs = (timing.pgCheckoutMs ?? 0) + ms;
+            timing.pgAttempts = (timing.pgAttempts ?? 0) + 1;
+          }),
+      },
     );
   } catch (error) {
     // A disconnect can reject BEGIN before its callback returns. Use the
@@ -1377,12 +1435,17 @@ export async function publishDEntryAccountSocketOutput(
   signal: AbortSignal,
   enqueue: () => void,
   streamTerminal?: true,
+  options?: {
+    timing?: DEntryAccountPublicationTiming;
+    pinned?: true;
+    isolate?: true;
+  },
 ) {
   using budget = createDEntryAccountReadBudget(signal);
   for (;;) {
-    budget.remaining();
     let sent = false;
     try {
+      budget.remaining();
       return await publish(
         input,
         token,
@@ -1394,18 +1457,28 @@ export async function publishDEntryAccountSocketOutput(
         undefined,
         budget,
         streamTerminal,
+        options?.timing,
       );
     } catch (error) {
+      if (sent || signal.aborted) throw error;
       if (
-        sent ||
+        options?.pinned ||
         !(error instanceof DEntryAccountHostLeaseBusy) ||
         !budget.canStart()
-      )
+      ) {
+        const reason = options?.isolate && transientReadFailure(error);
+        if (reason)
+          throw new DEntryAccountPublicationUnavailable(reason, error);
         throw error;
+      }
       await delay(100, undefined, { signal: budget.signal, ref: false }).catch(
         (cause: unknown) => {
           signal.throwIfAborted();
-          if (budget.signal.aborted) throw error;
+          if (budget.signal.aborted) {
+            if (options?.isolate)
+              throw new DEntryAccountPublicationUnavailable('host-busy', error);
+            throw error;
+          }
           throw cause;
         },
       );

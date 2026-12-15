@@ -2,6 +2,7 @@ import { closeUpgradeTransports } from '../worker-shutdown.js';
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { on } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import {
@@ -81,6 +82,7 @@ import {
   DEntryAccountModelPolicyBusy,
   DEntryAccountPublicationSourceDenied,
   DEntryAccountPublicationStale,
+  DEntryAccountPublicationUnavailable,
   explainDEntryAccountBrowserDenial,
   observeAccountRead,
   publishDEntryAccountOutput,
@@ -89,6 +91,7 @@ import {
   readDEntrySessionPublicationSource,
   type DEntryAccountPublication,
   type DEntryAccountPublicationSource,
+  type DEntryAccountPublicationTiming,
   waitForDEntryAccountRead,
   ReferenceRuntimeError,
 } from '@allrice/database';
@@ -126,6 +129,7 @@ import { AccountWorkbenchCarrierLoginDenied } from '../native-web/account-author
 import { AccountSteerUnconfirmedError } from '../native-web/account-host/tasks.js';
 import { accountWorkbenchClientDisconnected } from '../native-web/startup-diagnostic.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
+import { AccountAuthorityReadDeadline } from '../person-vm/model-authorization/authority-read.js';
 import {
   awaitAccountAuthorityRead,
   openAccountStreamAuthority,
@@ -167,6 +171,13 @@ type FrameClaim = (signal: AbortSignal) => Promise<
     }
   | undefined
 >;
+type ClaimTiming = {
+  offerSendMs?: number;
+  webWaitMs?: number;
+  guestWaitMs?: number;
+  guestPreparationMs?: number;
+  claimTransportMs?: number;
+};
 const navigationPublicationMs = 750;
 
 /** Comes from the carrier that the document verified, never a lookup of
@@ -631,6 +642,7 @@ export interface DEntryAccountDocument {
       caller?: AbortSignal,
       publish?: (write: () => void) => Promise<void>,
       sources?: DEntryAccountPublicationSource[],
+      streamId?: string,
     ): Promise<void>;
     sendBatch?(
       frames: readonly string[],
@@ -661,7 +673,7 @@ export interface DEntryAccountDocument {
     readonly publication?: true;
     publish(
       directory: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
-    ): Promise<void>;
+    ): Promise<DEntryAccountDirectory | null | void>;
   }): Promise<void>;
 }
 
@@ -2154,9 +2166,7 @@ export function createDEntryAccountWorkbenchHandlers(
             )
               throw denied();
             const selected = directory(result.directory);
-            await awaitAccountAuthorityRead(focus.signal, () =>
-              authorize(focus.signal),
-            );
+            await awaitAccountAuthorityRead(focus.signal, authorize);
             await publishJson(
               login,
               accountId,
@@ -2796,8 +2806,8 @@ export function createDEntryAccountWorkbenchHandlers(
       const check = AsyncResource.bind(admission.current);
       const current: typeof check = (caller, options, project) =>
         withLinkedAbortSignal([active, caller], (checking) =>
-          awaitAccountAuthorityRead(checking, () =>
-            check(caller, options, project),
+          awaitAccountAuthorityRead(checking, (reading) =>
+            check(reading, options, project),
           ),
         );
       document = admission.document;
@@ -3067,6 +3077,7 @@ export function createDEntryAccountWorkbenchHandlers(
       async function claimFrame(
         delivery: AbortSignal,
         claim: FrameClaim,
+        timing: ClaimTiming,
         streamId?: string,
       ) {
         if (pendingClaims.size >= 32)
@@ -3096,18 +3107,25 @@ export function createDEntryAccountWorkbenchHandlers(
                 }),
               ).then(() => {
                 offerSentAt = performance.now();
+                timing.offerSendMs = Math.round(offerSentAt - started);
               }),
               ready,
             ]),
             checking,
           );
           guestStartedAt = performance.now();
+          timing.webWaitMs = Math.round(guestStartedAt - started);
           const held = await waitForDEntryAccountRead(
             claim(checking),
             checking,
           );
           checking.throwIfAborted();
           if (held) {
+            timing.guestPreparationMs = held.observedMs;
+            timing.claimTransportMs = Math.max(
+              0,
+              Math.round(performance.now() - guestStartedAt) - held.observedMs,
+            );
             issued = true;
             return { id, ...held };
           }
@@ -3136,6 +3154,8 @@ export function createDEntryAccountWorkbenchHandlers(
             throw new FollowPublicationUnavailable('follow-pin-expired');
           throw error;
         } finally {
+          if (guestStartedAt !== undefined)
+            timing.guestWaitMs = Math.round(performance.now() - guestStartedAt);
           pendingClaims.delete(id);
           if (!issued) releaseFrameClaim(id);
         }
@@ -3174,11 +3194,25 @@ export function createDEntryAccountWorkbenchHandlers(
         let sent: Promise<void> | undefined;
         let pin: Awaited<ReturnType<typeof claimFrame>>;
         const started = performance.now();
+        const claimTiming: ClaimTiming = {};
+        const timing: DEntryAccountPublicationTiming = {};
+        let pgStarted: number | undefined;
+        let enqueueMs: number | undefined;
+        let sendStarted: number | undefined;
         let stage = 'publication';
         try {
+          // Serialize the reusable envelope before asking the Guest to hold
+          // its native ancestry. The claimed item and receipt are added below.
+          const envelope = JSON.stringify({
+            ...(options?.followTerminal && {
+              type: 'follow-publication-terminal',
+            }),
+            peer: publicationPeer,
+            proof,
+          }).slice(0, -1);
           if (typeof frame === 'function') {
             stage = 'follow-claim';
-            pin = await claimFrame(delivery, frame, streamId);
+            pin = await claimFrame(delivery, frame, claimTiming, streamId);
             if (!pin) return;
           }
           stage = pin ? 'follow-publication' : 'publication';
@@ -3191,27 +3225,19 @@ export function createDEntryAccountWorkbenchHandlers(
               (pin && !options?.activity))
           )
             throw denied();
-          const wrapped = JSON.stringify(
-            options?.followTerminal
-              ? {
-                  type: 'follow-publication-terminal',
-                  peer: publicationPeer,
-                  proof,
-                  frame: output,
-                }
-              : batchOutput
-                ? {
-                    peer: publicationPeer,
-                    proof,
-                    frames: output,
-                    ...(streamId && { streamId }),
-                  }
-                : {
-                    peer: publicationPeer,
-                    proof,
-                    frame: output,
-                  },
-          );
+          const payload = batchOutput
+            ? { frames: output, ...(streamId && { streamId }) }
+            : { frame: output };
+          const wrapped = envelope + ',' + JSON.stringify(payload).slice(1, -1);
+          const receipt =
+            pin &&
+            JSON.stringify({
+              id: pin.id,
+              observedMs: pin.observedMs,
+              remainingMs: pin.validForMs,
+              streamId,
+              ...(options?.activity && { activity: true }),
+            });
           const enqueue = () => {
             if (
               dependencies.owner() !== owner ||
@@ -3219,23 +3245,17 @@ export function createDEntryAccountWorkbenchHandlers(
               ws.readyState !== WebSocket.OPEN
             )
               throw unavailable();
-            if (pin) {
-              if (performance.now() >= pin.deadline)
-                throw new FollowPublicationUnavailable('follow-pin-expired');
-              // Web starts its clock when it acknowledges the offer, before
-              // the Guest starts its hold. Send the Guest's original receipt
-              // duration so Web does not deduct the same transit time twice.
-              const receipt = JSON.stringify({
-                id: pin.id,
-                observedMs: pin.observedMs,
-                remainingMs: pin.validForMs,
-                streamId,
-                ...(options?.activity && { activity: true }),
-              });
-              sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');
-            } else sent = send(wrapped);
+            if (pin && performance.now() >= pin.deadline)
+              throw new FollowPublicationUnavailable('follow-pin-expired');
+            // Web measures the original Guest hold from its own claim ACK.
+            sendStarted = performance.now();
+            sent = send(wrapped + (receipt ? ',"pin":' + receipt : '') + '}');
+            enqueueMs = performance.now() - sendStarted;
             void sent.catch(() => {});
           };
+          const isolate =
+            !options?.followTerminal && Boolean(streamId || options?.directory);
+          pgStarted = performance.now();
           if (pin) {
             const remaining = Math.floor(pin.deadline - performance.now());
             if (remaining <= 0)
@@ -3245,17 +3265,23 @@ export function createDEntryAccountWorkbenchHandlers(
             );
             const expiring = AbortSignal.timeout(remaining);
             const pinned = AbortSignal.any([delivery, expiring]);
-            await publishAccount(proof, token, pinned, enqueue).catch(
-              (error: unknown) => {
-                if (
-                  sent === undefined &&
-                  expiring.aborted &&
-                  error === expiring.reason
-                )
-                  throw expiry;
-                throw error;
-              },
-            );
+            await publishDEntryAccountSocketOutput(
+              publishAccount,
+              proof,
+              token,
+              pinned,
+              enqueue,
+              undefined,
+              { timing, pinned: true, ...(isolate && { isolate: true }) },
+            ).catch((error: unknown) => {
+              if (
+                sent === undefined &&
+                expiring.aborted &&
+                error === expiring.reason
+              )
+                throw expiry;
+              throw error;
+            });
           } else
             await publishDEntryAccountSocketOutput(
               publishAccount,
@@ -3264,6 +3290,7 @@ export function createDEntryAccountWorkbenchHandlers(
               delivery,
               enqueue,
               options?.followTerminal ? true : undefined,
+              { timing, ...(isolate && { isolate: true }) },
             );
           await sent;
         } catch (cause) {
@@ -3271,12 +3298,14 @@ export function createDEntryAccountWorkbenchHandlers(
           const error =
             sent === undefined &&
             typeof frame === 'function' &&
-            cause instanceof DEntryAccountHostLeaseBusy
+            (cause instanceof DEntryAccountHostLeaseBusy ||
+              (cause instanceof DEntryAccountPublicationUnavailable &&
+                cause.reason === 'host-busy'))
               ? new FollowPublicationUnavailable('follow-host-busy')
               : cause;
           const remote = remoteErrorOf(error);
           const guestStreamFailure =
-            stage === 'follow-claim' && (remote || error instanceof z.ZodError);
+            stage === 'follow-claim' && remote?.code === 'remote-access/denied';
           const staleModel =
             (error instanceof DEntryAccountPublicationStale ||
               error instanceof DEntryAccountModelPolicyBusy) &&
@@ -3286,17 +3315,20 @@ export function createDEntryAccountWorkbenchHandlers(
             );
           const isolatedStreamLoss =
             Boolean(streamId) &&
+            !options?.followTerminal &&
             sent === undefined &&
             (error instanceof DEntryAccountPublicationSourceDenied ||
               error instanceof DEntryA2WriteFrozenError ||
               error instanceof FollowPublicationUnavailable ||
+              error instanceof DEntryAccountPublicationUnavailable ||
               staleModel ||
               Boolean(guestStreamFailure));
           const staleDirectory =
             options?.directory === true &&
             sent === undefined &&
-            error instanceof DEntryAccountPublicationSourceDenied;
-          if (!delivery.aborted) {
+            (error instanceof DEntryAccountPublicationSourceDenied ||
+              error instanceof DEntryAccountPublicationUnavailable);
+          if (!delivery.aborted || sent !== undefined) {
             console.info('[d-entry] account publication failed', {
               hop: 'worker',
               connectionRef,
@@ -3312,8 +3344,24 @@ export function createDEntryAccountWorkbenchHandlers(
                   ? error.stage
                   : stage,
               budgetConsumedMs: Math.round(performance.now() - started),
-              ...(error instanceof FollowPublicationUnavailable &&
-                error.claimTiming && { claimTiming: error.claimTiming }),
+              ...(typeof frame === 'function' && { claimTiming }),
+              ...(pgStarted !== undefined && {
+                pgElapsedMs: Math.round(
+                  (sendStarted ?? performance.now()) - pgStarted,
+                ),
+                ...timing,
+              }),
+              enqueueMs,
+              failure:
+                cause instanceof DEntryAccountPublicationUnavailable
+                  ? cause.reason
+                  : (remote?.code ??
+                    (cause instanceof Error ? cause.name : typeof cause)),
+              sqlState: databaseErrorCode(
+                cause instanceof DEntryAccountPublicationUnavailable
+                  ? cause.cause
+                  : cause,
+              ),
               enqueued: sent !== undefined,
               isolated: isolatedStreamLoss || staleDirectory,
               status: muxFailureStatus(error),
@@ -3322,6 +3370,7 @@ export function createDEntryAccountWorkbenchHandlers(
           if (
             options?.activity &&
             isolatedStreamLoss &&
+            !(error instanceof DEntryAccountPublicationUnavailable) &&
             (!guestStreamFailure || remote?.code === 'remote-access/denied')
           )
             return;
@@ -3330,7 +3379,7 @@ export function createDEntryAccountWorkbenchHandlers(
           if (
             !isolatedStreamLoss &&
             !staleDirectory &&
-            !delivery.aborted &&
+            (!delivery.aborted || sent !== undefined) &&
             ws.readyState === WebSocket.OPEN
           ) {
             closeMux('publication', muxFailureStatus(error), admitted.revoked);
@@ -3407,53 +3456,101 @@ export function createDEntryAccountWorkbenchHandlers(
           delegation,
         );
       }
+      let repairingDirectory:
+        Promise<DEntryAccountDirectory | null> | undefined;
+      let directoryInvalidation = 0;
+      async function sendDirectory(
+        snapshot: DEntryAccountDirectory,
+        delivery: AbortSignal,
+      ) {
+        const login = publicationPeer
+          ? initial
+          : await current(delivery, { observe: true });
+        const directory = accountDirectorySchema.parse(snapshot);
+        assertDirectory(directory, scope, login.actor.id, admitted.vmId);
+        const frame =
+          accountFramePrefix +
+          JSON.stringify({
+            type: 'directory',
+            directory,
+            ...(brandMediaConnectionId && { brandMediaConnectionId }),
+            ...(scope.displaySnapshots &&
+              captured.owner && {
+                hostGeneration: captured.owner.host.generation,
+              }),
+          });
+        if (publicationPeer)
+          await publishFrame(
+            frame,
+            delivery,
+            accountDirectoryPublicationSources(directory),
+            undefined,
+            undefined,
+            { directory: true },
+          );
+        else await send(frame);
+        return directory;
+      }
+      function repairDirectory() {
+        directoryInvalidation++;
+        return (repairingDirectory ??= (async () => {
+          using budget = createLinkedAbortSignal([active], {
+            timeoutMs: 5_000,
+          });
+          const checking = budget.signal;
+          try {
+            for (;;) {
+              checking.throwIfAborted();
+              const mark = directoryInvalidation;
+              const fresh = await awaitAccountAuthorityRead(
+                checking,
+                (reading) => admitted.directory(initial, reading),
+              );
+              if (directoryInvalidation !== mark) continue;
+              try {
+                const published = await sendDirectory(fresh, checking);
+                if (directoryInvalidation === mark) return published;
+              } catch (error) {
+                if (!(error instanceof DEntryAccountPublicationUnavailable))
+                  throw error;
+                await delay(100, undefined, { signal: checking, ref: false });
+              }
+            }
+          } catch (error) {
+            if (
+              !active.aborted &&
+              (error instanceof AccountAuthorityReadDeadline ||
+                (checking.aborted &&
+                  (error === checking.reason ||
+                    (error instanceof Error &&
+                      error.cause === checking.reason))))
+            )
+              return null;
+            throw error;
+          }
+        })().finally(() => {
+          repairingDirectory = undefined;
+        }));
+      }
       async function publish(
         value: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
       ) {
-        async function sendDirectory(snapshot: DEntryAccountDirectory) {
-          const login = publicationPeer
-            ? initial
-            : await current(active, { observe: true });
-          const directory = accountDirectorySchema.parse(snapshot);
-          assertDirectory(directory, scope, login.actor.id, admitted.vmId);
-          const frame =
-            accountFramePrefix +
-            JSON.stringify({
-              type: 'directory',
-              directory,
-              ...(brandMediaConnectionId && { brandMediaConnectionId }),
-              ...(scope.displaySnapshots &&
-                captured.owner && {
-                  hostGeneration: captured.owner.host.generation,
-                }),
-            });
-          if (publicationPeer)
-            await publishFrame(
-              frame,
-              active,
-              accountDirectoryPublicationSources(directory),
-              undefined,
-              undefined,
-              { directory: true },
-            );
-          else await send(frame);
-        }
         try {
           const snapshot = await value;
+          if (repairingDirectory) return await repairDirectory();
           try {
-            await sendDirectory(snapshot);
+            return await sendDirectory(snapshot, active);
           } catch (error) {
             if (
               !publicationPeer ||
               active.aborted ||
-              !(error instanceof DEntryAccountPublicationSourceDenied)
+              !(
+                error instanceof DEntryAccountPublicationSourceDenied ||
+                error instanceof DEntryAccountPublicationUnavailable
+              )
             )
               throw error;
-            await sendDirectory(
-              await awaitAccountAuthorityRead(active, () =>
-                admitted.directory(initial, active),
-              ),
-            );
+            return await repairDirectory();
           }
         } catch (error) {
           const failure = needsBrowserDenialProof(error)
@@ -3484,8 +3581,8 @@ export function createDEntryAccountWorkbenchHandlers(
       if (admitted.revoked.aborted) onRevoke();
       try {
         await publish(
-          awaitAccountAuthorityRead(active, () =>
-            admitted.directory(initial, active),
+          awaitAccountAuthorityRead(active, (checking) =>
+            admitted.directory(initial, checking),
           ),
         );
         await admitted.mux({
@@ -3500,14 +3597,21 @@ export function createDEntryAccountWorkbenchHandlers(
             sendPinnedDelegation,
             finishFollow,
           }),
-          async send(frame, assertObserved, caller, publish, sources) {
+          async send(
+            frame,
+            assertObserved,
+            caller,
+            publish,
+            sources,
+            streamId,
+          ) {
             using deliveryLink = caller
               ? createLinkedAbortSignal([active, caller])
               : undefined;
             const delivery = deliveryLink?.signal ?? active;
             if (publicationPeer) {
               if (!sources || publish || assertObserved) throw denied();
-              await publishFrame(frame, delivery, sources);
+              await publishFrame(frame, delivery, sources, streamId);
               return;
             }
             if (!assertObserved)

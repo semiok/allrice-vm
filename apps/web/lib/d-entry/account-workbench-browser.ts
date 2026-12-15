@@ -1942,7 +1942,17 @@ export function createAccountWorkbenchBrowser(
       return { receipt, confirmed };
     }
     try {
-      let { receipt, confirmed } = await readSelection(selection, operationId);
+      let { receipt, confirmed } = await readSelection(
+        selection,
+        operationId,
+      ).catch((error: unknown) => {
+        active.throwIfAborted();
+        if (!operationId || !(error instanceof TemporarySelectionFailure))
+          throw error;
+        // The original UUID is also the persisted thread ID. A lost reply
+        // must read back this intent, never claim a second blank thread.
+        return readSelection(selection, operationId);
+      });
       active.throwIfAborted();
       if (receipt.directory.revision < directoryRevision) {
         // A newer catalog might omit an intervening withdrawal. Ask the Host
@@ -3502,7 +3512,17 @@ export function createAccountWorkbenchBrowser(
           // The deployed gateway uses this wire option to attest Host generation.
           displaySnapshots: '1',
         }).toString();
-        const follows = new Map<string, { address: string; opened: boolean }>();
+        const follows = new Map<
+          string,
+          {
+            address: string;
+            sessionId?: string;
+            open: string;
+            opened: boolean;
+            reopen?: true;
+          }
+        >();
+        let managedSeats = false;
         const frameHeader = z.object({
           type: z.string(),
           streamId: z.string().min(1).max(256),
@@ -3539,6 +3559,13 @@ export function createAccountWorkbenchBrowser(
                     : request.sessionId;
               }
               const { request } = frame.data.payload.args;
+              const teamThreadId =
+                teamSessions.size && nativeHistory(frame.data);
+              if (teamThreadId)
+                data = JSON.stringify({
+                  ...frame.data,
+                  payload: { ...frame.data.payload, teamThreadId },
+                });
               if (
                 request &&
                 typeof request === 'object' &&
@@ -3547,14 +3574,9 @@ export function createAccountWorkbenchBrowser(
               )
                 follows.set(streamId, {
                   address: JSON.stringify(request.address),
+                  sessionId,
+                  open: data,
                   opened: false,
-                });
-              const teamThreadId =
-                teamSessions.size && nativeHistory(frame.data);
-              if (teamThreadId)
-                data = JSON.stringify({
-                  ...frame.data,
-                  payload: { ...frame.data.payload, teamThreadId },
                 });
             }
             return seats.open(streamId, sessionId, data);
@@ -3597,8 +3619,21 @@ export function createAccountWorkbenchBrowser(
                   if (frame.type !== 'item') return;
                   const control = muxSeatControl.safeParse(frame.value);
                   if (control.success) {
-                    if (control.data.type === 'mux-seats') seats.admit();
-                    else seats.release(control.data.streamId);
+                    if (control.data.type === 'mux-seats') {
+                      managedSeats = true;
+                      seats.admit();
+                    } else {
+                      const { streamId } = control.data;
+                      seats.release(streamId);
+                      const retry = follows.get(streamId);
+                      if (
+                        retry?.reopen &&
+                        connecting.readyState === WebSocket.OPEN
+                      ) {
+                        delete retry.reopen;
+                        seats.open(streamId, retry.sessionId, retry.open);
+                      }
+                    }
                   }
                   return;
                 }
@@ -3611,7 +3646,6 @@ export function createAccountWorkbenchBrowser(
                 if (frame.type === 'item') {
                   follow.opened = true;
                 } else {
-                  follows.delete(frame.streamId);
                   if (
                     frame.type === 'error' &&
                     frame.error.code === 'gateway/unavailable' &&
@@ -3621,14 +3655,16 @@ export function createAccountWorkbenchBrowser(
                       'follow-claim-timeout',
                       'follow-pin-expired',
                       'follow-host-busy',
+                      'publication-read-unavailable',
                     ].includes(String(frame.error.details.stage)) &&
                     takeFollowRetry(follow.address)
                   ) {
                     event.stopImmediatePropagation();
                     // An established DSH journal repairs its own cursor on
-                    // stream loss. Before its baseline, use DSH's carrier
-                    // reconnect to get a fresh authenticated opening read.
-                    if (follow.opened)
+                    // stream loss. Before its baseline, wait for the Worker
+                    // to release this seat, then reopen the original read.
+                    if (follow.opened) {
+                      follows.delete(frame.streamId);
                       connecting.dispatchEvent(
                         new MessageEvent('message', {
                           data: JSON.stringify({
@@ -3637,9 +3673,15 @@ export function createAccountWorkbenchBrowser(
                           }),
                         }),
                       );
-                    else connecting.close(4000, 'follow reconnect');
+                    } else if (managedSeats) {
+                      follow.reopen = true;
+                    } else {
+                      follows.delete(frame.streamId);
+                      connecting.close(4000, 'follow reconnect');
+                    }
                     return;
                   }
+                  follows.delete(frame.streamId);
                 }
               }
             }

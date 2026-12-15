@@ -39,6 +39,7 @@ import {
   DEntryAccountModelPolicyBusy,
   DEntryAccountPublicationSourceDenied,
   DEntryAccountPublicationStale,
+  DEntryAccountPublicationUnavailable,
   type DEntryAccountPublicationSource,
   DEntryDelegationHistoryUnavailable,
   getDatabase,
@@ -794,9 +795,9 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
       nativeSessionIds?: readonly string[],
     ) {
-      return awaitAccountAuthorityRead(signal, () =>
+      return awaitAccountAuthorityRead(signal, (checking) =>
         withDatabaseShortRead(
-          signal,
+          checking,
           async (tx, active) => {
             await native.assertCurrent(context, active, tx);
             const value = await readDEntryAccountDirectory(
@@ -3812,6 +3813,7 @@ export function createProductionAccountCarrier(
                             browserCancel.signal,
                             publish,
                             socket.publication ? sources : undefined,
+                            value.type === 'item' ? streamId : undefined,
                           );
                   return delivery.catch((error: unknown) => {
                     if (!browserCancel.signal.aborted) throw error;
@@ -5377,6 +5379,28 @@ export function createProductionAccountCarrier(
                   ).finally(() => (authority ? authority.close() : undefined));
                 })()
                   .catch(async (error: unknown) => {
+                    if (
+                      error instanceof DEntryAccountPublicationUnavailable &&
+                      socket.finishFollow &&
+                      !browserCancel.signal.aborted
+                    ) {
+                      // No data from the failed operation reached the mux.
+                      // Send a source-free terminal through the existing exact
+                      // account fence so only this projection is reopened.
+                      await socket.finishFollow(
+                        JSON.stringify({
+                          type: 'error',
+                          streamId,
+                          error: {
+                            code: 'gateway/unavailable',
+                            message: error.message,
+                            details: { stage: 'publication-read-unavailable' },
+                          },
+                        }),
+                        browserCancel.signal,
+                      );
+                      return;
+                    }
                     if (
                       !child.aborted ||
                       (record.reportLoss && !signal.aborted)

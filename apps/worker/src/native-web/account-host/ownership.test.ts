@@ -1028,6 +1028,14 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
   void watch.catch(() => {});
   try {
     await vi.waitFor(() => expect(throughCommit).toHaveBeenCalledOnce());
+    expect(begin).not.toHaveBeenCalled();
+    expect(readEmployee).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    teamRead.mockResolvedValue(null);
+    changes[0]!();
+    expect(write).not.toHaveBeenCalled();
+    hold.resolve();
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
     expect(readEmployee).toHaveBeenCalledWith(
       sql,
       binding,
@@ -1038,12 +1046,6 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
     expect(readEmployee.mock.invocationCallOrder[0]!).toBeLessThan(
       assertOpen.mock.invocationCallOrder[0]!,
     );
-    expect(write).not.toHaveBeenCalled();
-    teamRead.mockResolvedValue(null);
-    changes[0]!();
-    expect(write).not.toHaveBeenCalled();
-    hold.resolve();
-    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
     expect(JSON.parse(String(write.mock.calls[0]![0]))).toMatchObject({
       type: 'snapshot',
       generation: owner.host.generation,
@@ -1156,15 +1158,24 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
 
     const sent = write.mock.calls.length;
     const passes = throughCommit.mock.calls.length;
-    throughCommit.mockReturnValueOnce(lateMarker.promise);
+    const queuedRead = deferred<void>();
+    readEmployee.mockImplementationOnce(async () => {
+      queuedRead.resolve();
+      await lateMarker.promise;
+      return {
+        workspaceId: binding.workspaceId,
+        employeeInstanceId: binding.employeeInstanceId,
+        employeeRevision: binding.preset.employeeRevision,
+        employeeVersionId: binding.preset.employeeVersionId,
+      };
+    });
     begin.mockImplementationOnce((read) =>
       Promise.race([read(sql), disconnected.promise]),
     );
     touchAccountToolGrants(owner, binding.nativeSessionId);
     changes[0]!();
-    await vi.waitFor(() =>
-      expect(throughCommit).toHaveBeenCalledTimes(passes + 1),
-    );
+    await queuedRead.promise;
+    expect(throughCommit).toHaveBeenCalledTimes(passes + 1);
     disconnected.reject(failure);
     await expect(watch).rejects.toBe(failure);
     lateMarker.resolve();
