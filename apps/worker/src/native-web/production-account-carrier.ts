@@ -2424,6 +2424,9 @@ export function createProductionAccountCarrier(
         for (const notify of selectionObservers) notify(catalogChanged);
         publishModelChange(next.nativeSessionId, false);
       },
+      publishedDirectoryRootIds() {
+        return [...publishedRoots.keys()];
+      },
       didPublishDirectory({ roots, revision, nextCursor }, cursor) {
         if (cursor !== undefined) {
           // Only extend the page chain the browser is currently viewing.

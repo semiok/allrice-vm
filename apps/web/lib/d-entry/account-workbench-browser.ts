@@ -816,7 +816,7 @@ export function createAccountWorkbenchBrowser(
   ) {
     const previous = directoryRevision;
     const before = directory.getDirectory();
-    if (!cursor)
+    if (!cursor && !snapshot.taskStatusFor)
       directoryRevision = renewed
         ? snapshot.revision
         : Math.max(previous, snapshot.revision);
@@ -824,7 +824,8 @@ export function createAccountWorkbenchBrowser(
       const published = directory.publish(snapshot, cursor, renewed);
       if (
         published &&
-        (directoryMateriallyChanged(before, snapshot) ||
+        ((!snapshot.taskStatusFor &&
+          directoryMateriallyChanged(before, snapshot)) ||
           (hostRoot && hostRoot !== knownRoot(hostRoot.target)))
       )
         invalidateStartupReadRpcs();

@@ -96,6 +96,7 @@ type NativeCarrier = Pick<
       selection: DEntryAccountWorkbenchRoot,
       directoryRevision?: number,
     ): void;
+    publishedDirectoryRootIds?(): string[];
     didPublishDirectory?(
       directory: DEntryAccountDirectory,
       cursor?: string,
@@ -1627,18 +1628,46 @@ export function createStageAAccountWorkbenchOwner(input: {
               publishDirectory,
               publishDirectory,
             );
-            // Reuse the account task feed. A burst of completions needs one
-            // fresh directory read, with a follow-up for changes during it.
+            const publishTaskStatus = AsyncResource.bind(async () => {
+              const roots = carrier.publishedDirectoryRootIds?.();
+              if (!roots) return publishDirectory();
+              if (!roots.length) return;
+              const current = await request.current(request.signal, {
+                observe: true,
+              });
+              const mark = revision;
+              for (
+                let start = 0;
+                start < roots.length && revision === mark;
+                start += 200
+              ) {
+                const nativeSessionIds = roots.slice(start, start + 200);
+                const snapshot = await awaitAccountAuthorityRead(
+                  request.signal,
+                  () =>
+                    directory(current, request.signal, { nativeSessionIds }),
+                );
+                if (revision !== mark || snapshot.revision !== mark) return;
+                await request.publish({
+                  ...snapshot,
+                  taskStatusFor: nativeSessionIds,
+                });
+              }
+            });
+            // A task wake refreshes the granted roots without replacing a
+            // paginated directory or changing the active cursor.
+            let directoryReady = false;
             let refreshAgain = false;
             let refreshing: Promise<void> | undefined;
             const refresh = () => {
               refreshAgain = true;
-              if (refreshing || request.signal.aborted) return;
+              if (!directoryReady || refreshing || request.signal.aborted)
+                return;
               refreshing = Promise.resolve()
                 .then(async () => {
                   while (refreshAgain && !request.signal.aborted) {
                     refreshAgain = false;
-                    await publishDirectory();
+                    await publishTaskStatus();
                   }
                 })
                 .catch(() => {
@@ -1662,6 +1691,8 @@ export function createStageAAccountWorkbenchOwner(input: {
               // A change between the upgrade snapshot and LISTEN is covered
               // by the first read after the subscription is live.
               await publishDirectory();
+              directoryReady = true;
+              if (refreshAgain) refresh();
               await carrier.mux(request);
             } finally {
               await stopTasks();

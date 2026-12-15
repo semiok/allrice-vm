@@ -105,7 +105,10 @@ import {
   assertAccountHostJobAttached,
   type AccountHostNative,
 } from './native.js';
-import { resolveAccountTeamReturn } from './delegation.js';
+import {
+  lockAccountTeamDelegationSender,
+  resolveAccountTeamReturn,
+} from './delegation.js';
 import { currentOrigin } from './sessions.js';
 import {
   address,
@@ -407,7 +410,7 @@ export function createAccountHostTaskRuntime(
       tx: EmployeeInboxTransaction,
       task: DEntryTaskClaim,
       signal: AbortSignal,
-      lock = false,
+      replayPreferenceVersion?: number,
     ) {
       const origin = DEntryDelegationOriginSchema.parse(task.input.delegation);
       const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
@@ -433,17 +436,27 @@ export function createAccountHostTaskRuntime(
               workspaceId: binding.workspaceId,
             },
             tx,
-            lock,
+            replayPreferenceVersion !== undefined,
           )
         )?.writable
       )
         throw denied();
-      if (
+      if (replayPreferenceVersion !== undefined) {
+        if (!authorization.success) throw denied();
+        await lockAccountTeamDelegationSender(
+          tx,
+          entry.host,
+          binding,
+          authorization.data.grantEpoch,
+          replayPreferenceVersion,
+        );
+      } else if (
         authorization.success &&
-        (await readTeamTaskPluginGrant(tx, binding, lock)) !==
+        (await readTeamTaskPluginGrant(tx, binding)) !==
           authorization.data.grantEpoch
-      )
+      ) {
         throw denied();
+      }
       return { binding, authorization: authorization.data };
     }
 
@@ -1155,14 +1168,13 @@ export function createAccountHostTaskRuntime(
                 tx: EmployeeInboxTransaction,
               ) => {
                 await assertEmployeeInboxClaim(tx, entry.host, task, active);
-                if (replay) {
-                  await currentDelegationGrant(tx, task, active, true);
-                  if (
-                    readTeamTaskEmployeeVersion(replay.binding) !==
-                    replayPreferenceVersion
-                  )
-                    throw denied();
-                }
+                if (replayPreferenceVersion !== undefined)
+                  await currentDelegationGrant(
+                    tx,
+                    task,
+                    active,
+                    replayPreferenceVersion,
+                  );
                 if (task.input.brandMediaAi)
                   await assertBrandMediaAiTicket(
                     tx,

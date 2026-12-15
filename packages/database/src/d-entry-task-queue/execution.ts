@@ -585,7 +585,7 @@ export function createExecutionMethods(
             notAcceptedReceiptId: proof.receiptId,
             ...(retry
               ? {
-                  input: { ...ticket.input, [dispatchReplayedKey]: true },
+                  markDispatchReplayed: true,
                   resetAttempt: true,
                   postpone: true,
                 }

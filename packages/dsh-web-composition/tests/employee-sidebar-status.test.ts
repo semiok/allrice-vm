@@ -1,3 +1,4 @@
+import { createAccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionListState } from '@deepseek-ai/dsh-api-session-controller/client';
 import { expect, it, vi } from 'vitest';
@@ -88,13 +89,19 @@ function fixture() {
     phase: 'ready',
   });
   const activity = source<Activity>(new Map());
+  const firstPrompt = createAccountFirstPromptTracker(
+    'sidebar-test',
+    new AbortController().signal,
+  );
   const sidebar = createEmployeeSidebarStatus(
     { list, activity },
     principal,
     () => directory,
+    firstPrompt,
   );
   return {
     sidebar,
+    firstPrompt,
     list,
     activity,
     revoke,
@@ -469,7 +476,7 @@ it.each([
           entries: [
             {
               type: 'event',
-              event: { type: 'turn/end', data: { reason: { kind } } },
+              event: { type: 'turn/end', data: { turn: 1, reason: { kind } } },
             },
           ],
         }),
@@ -484,3 +491,71 @@ it.each([
     controller.abort();
   },
 );
+
+it('discards confirmed completion when queue access is withdrawn before the directory changes', () => {
+  const f = fixture();
+  const directory = f.getDirectory();
+  const root = directory.roots[0]!;
+  const id = nativeId('a1');
+  const row = () => f.sidebar.getSnapshot().sessions[0];
+  f.activity.publish(
+    new Map([[id, { running: false, completionUnread: true }]]),
+  );
+  f.list.publish({
+    ...f.list.getSnapshot(),
+    projectionsBySession: {
+      [id]: {
+        state: 'ready',
+        error: null,
+        values: { turnOutline: [{ turn: 2 }] },
+      },
+    },
+  } as SessionListState);
+  const entries = source<{ entries: unknown[] }>({ entries: [] });
+  const notify = vi.fn();
+  f.sidebar.observeOutcome(
+    root,
+    { sessionId: id, eventSource: entries } as unknown as Parameters<
+      typeof f.sidebar.observeOutcome
+    >[1],
+    new AbortController().signal,
+    notify,
+  );
+  const end = (turn: number) => ({
+    type: 'event',
+    event: { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } },
+  });
+  entries.publish({ entries: [end(1)] });
+  expect(row()?.completionOutcome).toBe('unknown');
+  entries.publish({ entries: [end(2)] });
+  expect(row()?.completionOutcome).toBe('succeeded');
+  const withQueue = {
+    ...directory,
+    workspace: {
+      ...directory.workspace,
+      sessions: [
+        {
+          ...directory.workspace.sessions[0]!,
+          nativeTask: { state: 'succeeded' as const, terminalTurn: 2 },
+        },
+        ...directory.workspace.sessions.slice(1),
+      ],
+    },
+  };
+  f.setDirectory(withQueue);
+  expect(row()?.completed).toBe(true);
+  f.firstPrompt.withdraw(root);
+  expect(notify).toHaveBeenCalled();
+  expect(f.getDirectory()).toBe(withQueue);
+  expect(root.signal.aborted).toBe(false);
+  expect(row()).toMatchObject({
+    completed: false,
+    completionOutcome: undefined,
+  });
+  entries.publish({ entries: [end(2)] });
+  f.setDirectory({ ...withQueue });
+  expect(row()).toMatchObject({
+    completed: false,
+    completionOutcome: undefined,
+  });
+});

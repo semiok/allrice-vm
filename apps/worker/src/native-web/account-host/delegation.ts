@@ -62,6 +62,38 @@ import { denied, unavailable, type Entry } from './state.js';
 import { noteAccountTeamRosterVerified } from './team-lease.js';
 import { accountDelegationBatchLimit } from './wire.js';
 
+export async function lockAccountTeamDelegationSender(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  binding: DEntryEmployeeSessionBinding,
+  grantEpoch: string,
+  verifiedPreferenceVersion?: number,
+) {
+  // Hold the sender fence in the transaction that writes or sends the task.
+  // A lost database connection rolls back both the fence and the write.
+  if (!(await lockTeamTaskEmployee(tx, binding)))
+    throw new TeamTaskPluginConflict();
+  // Guest preference was verified outside PG against this monotonic seqlock
+  // version. Any committed in-process Team toggle invalidates preferenceRevision.
+  if (
+    verifiedPreferenceVersion !== undefined &&
+    ((verifiedPreferenceVersion & 1) !== 0 ||
+      readTeamTaskEmployeeVersion(binding) !== verifiedPreferenceVersion)
+  )
+    throw denied();
+  await assertDEntryAccountHostWriter(tx, host, true);
+  const sender = await readCurrentPersonVmWakeEmployee(
+    tx,
+    binding,
+    binding.employeeInstanceId,
+    'dispatch',
+  );
+  if (sender?.workspaceId !== binding.workspaceId) throw denied();
+  await assertDEntryA2WriteOpen(tx, binding);
+  if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
+    throw denied();
+}
+
 export function withAccountTeamDelegationAuthority<T>(
   input: {
     host: DEntryAccountHostKey;
@@ -91,28 +123,13 @@ export function withAccountTeamDelegationAuthority<T>(
     issuerLoginId: string,
     verifiedPreferenceVersion?: number,
   ) => {
-    // The same transaction that writes A4 holds the shared employee fence.
-    // A lost database connection rolls back both the fence and the write.
-    if (!(await lockTeamTaskEmployee(tx, binding)))
-      throw new TeamTaskPluginConflict();
-    // Guest preference was verified outside PG against this monotonic seqlock
-    // version. Any committed in-process Team toggle invalidates preferenceRevision.
-    if (
-      verifiedPreferenceVersion !== undefined &&
-      readTeamTaskEmployeeVersion(binding) !== verifiedPreferenceVersion
-    )
-      throw denied();
-    await assertDEntryAccountHostWriter(tx, host, true);
-    const sender = await readCurrentPersonVmWakeEmployee(
+    await lockAccountTeamDelegationSender(
       tx,
+      host,
       binding,
-      binding.employeeInstanceId,
-      'dispatch',
+      grantEpoch,
+      verifiedPreferenceVersion,
     );
-    if (sender?.workspaceId !== binding.workspaceId) throw denied();
-    await assertDEntryA2WriteOpen(tx, binding);
-    if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
-      throw denied();
     const history = input.history;
     if (
       history?.subagentEpoch &&

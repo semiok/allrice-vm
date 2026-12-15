@@ -544,6 +544,7 @@ export function employeeMemoryClient(
           // The page owns this write through panel navigation. If its HTTP
           // reply is lost, only the original receipt may be checked.
           method: 'DELETE',
+          keepalive: true,
           cache: 'no-store',
           headers: {
             ...headers,

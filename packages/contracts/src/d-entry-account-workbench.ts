@@ -100,6 +100,8 @@ export const accountDirectorySchema = z.strictObject({
   }),
   roots: z.array(DEntryAccountWorkbenchRootSchema),
   nextCursor: z.string().min(1).nullable().optional(),
+  // Same-revision refresh of already authorized roots. It does not advance pagination.
+  taskStatusFor: z.array(z.string().min(1).max(512)).min(1).max(200).optional(),
 });
 
 export const accountBootstrapSchema = z.strictObject({

@@ -127,7 +127,7 @@ export function createEmployeeSidebarStatus(
   },
   principal: AccountWorkbenchPrincipal,
   getDirectory: () => AccountWorkbenchDirectory | null,
-  prompt?: AccountFirstPromptTracker['read'],
+  prompt?: Pick<AccountFirstPromptTracker, 'read' | 'readAuthority'>,
 ) {
   let directory: AccountWorkbenchDirectory | null = null;
   let rows: Session[] = [];
@@ -137,6 +137,7 @@ export function createEmployeeSidebarStatus(
     {
       outcome: Session['completionOutcome'];
       activityAt: number | undefined;
+      turn: number;
     }
   >();
   let snapshot = {
@@ -186,15 +187,6 @@ export function createEmployeeSidebarStatus(
         pendingKind(live?.pendingInteraction?.kind) ??
         projectedQuestionKind(projections, nativeRow?.projectionValues) ??
         (live ? undefined : thread.pendingInteraction);
-      const outcome = root && id && outcomes.get(root.signal);
-      if (
-        root &&
-        outcome &&
-        (running || outcome.activityAt !== nativeRow?.updatedAt)
-      )
-        outcomes.delete(root.signal);
-      const verified = id && root && outcomes.get(root.signal)?.outcome;
-      const task = id ? thread.nativeTask : undefined;
       const outline =
         projections && 'turnOutline' in projections
           ? projections.turnOutline
@@ -205,6 +197,19 @@ export function createEmployeeSidebarStatus(
       const lastTurn = Array.isArray(outline)
         ? outline.at(-1)?.turn
         : undefined;
+      const queueReadable = id && root && !prompt?.readAuthority(root).aborted;
+      const observation = root && outcomes.get(root.signal);
+      if (
+        root &&
+        observation &&
+        (!queueReadable ||
+          running ||
+          observation.activityAt !== nativeRow?.updatedAt ||
+          (lastTurn !== undefined && observation.turn !== lastTurn))
+      )
+        outcomes.delete(root.signal);
+      const verified = queueReadable && outcomes.get(root.signal)?.outcome;
+      const task = queueReadable ? thread.nativeTask : undefined;
       const taskFailure =
         task?.state === 'failed' || task?.state === 'cancelled'
           ? task.state
@@ -215,13 +220,12 @@ export function createEmployeeSidebarStatus(
         task.terminalTurn !== undefined &&
         task.terminalTurn === lastTurn;
       const completionOutcome: Session['completionOutcome'] =
-        running || pendingInteraction
+        !queueReadable || running || pendingInteraction
           ? undefined
           : (taskFailure ??
             (verified && verified !== 'succeeded' ? verified : undefined) ??
-            (id &&
-            root &&
-            ['failed', 'rejected'].includes(prompt?.(root)?.phase ?? '')
+            (!taskSucceeded &&
+            ['failed', 'rejected'].includes(prompt?.read(root)?.phase ?? '')
               ? 'failed'
               : undefined) ??
             (live?.completionUnread
@@ -272,8 +276,13 @@ export function createEmployeeSidebarStatus(
       signal: AbortSignal,
       notify: () => void,
     ) {
+      const authority = prompt?.readAuthority(root);
+      const active = AbortSignal.any(
+        authority ? [signal, root.signal, authority] : [signal, root.signal],
+      );
+      if (active.aborted) return;
       const update = () => {
-        if (signal.aborted || root.signal.aborted) return;
+        if (active.aborted) return;
         const { entries } = binding.eventSource.getSnapshot();
         const boundary = entries.findLast(
           ({ type, event }) =>
@@ -297,13 +306,29 @@ export function createEmployeeSidebarStatus(
         const previous = outcomes.get(root.signal);
         const activityAt =
           native.list.getSnapshot().byId[binding.sessionId]?.updatedAt;
-        if (outcome === previous?.outcome && activityAt === previous.activityAt)
+        const turn = boundary.data.turn;
+        if (
+          outcome === previous?.outcome &&
+          activityAt === previous.activityAt &&
+          turn === previous.turn
+        )
           return;
-        outcomes.set(root.signal, { outcome, activityAt });
+        outcomes.set(root.signal, { outcome, activityAt, turn });
         notify();
       };
       const off = binding.eventSource.subscribe(update);
-      signal.addEventListener('abort', off, { once: true });
+      active.addEventListener(
+        'abort',
+        () => {
+          off();
+          if (
+            (authority?.aborted || root.signal.aborted) &&
+            outcomes.delete(root.signal)
+          )
+            notify();
+        },
+        { once: true },
+      );
       update();
     },
     refreshOnDirectoryChange(

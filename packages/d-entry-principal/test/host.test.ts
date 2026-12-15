@@ -1822,6 +1822,20 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
         },
       );
 
+    const emitLiveItem = deferred();
+    fixture.catalog.followFrames = async function* () {
+      await emitLiveItem.promise;
+      yield {
+        type: 'event',
+        event: {
+          type: 'fixture.event',
+          seq: 1,
+          time: 1,
+          data: {},
+          ignorable: true,
+        },
+      };
+    };
     // 1. Direct child subagent succeeds under allriceFollowPublication: true,
     //    and holds archive on BOTH child and root during the pin window.
     const directFollowId = randomUUID();
@@ -1891,7 +1905,32 @@ describe('public rc.2 Host issuer, generated faces and real in-process Node carr
         },
         claimSignal,
       );
+      // The native generator emits while the broad cache read is pending.
+      // Both offer and claim must take the attached chain's live path.
+      emitLiveItem.resolve();
+      const liveItem = await Promise.race([
+        directFrames.next(),
+        new Promise<never>((_, reject) => {
+          const limit = AbortSignal.timeout(500);
+          limit.addEventListener('abort', () => reject(limit.reason));
+        }),
+      ]);
+      expect(liveItem).toMatchObject({
+        value: {
+          type: 'page-item',
+          value: { allriceFollowFrame: expect.any(String) },
+        },
+      });
+      const liveFrameId = (
+        liveItem.value as { value: { allriceFollowFrame: string } }
+      ).value.allriceFollowFrame;
+      expect(await claim(directFollowId, liveFrameId)).toMatchObject({
+        ok: true,
+        value: { value: { value: { type: 'event' } } },
+      });
     } finally {
+      emitLiveItem.resolve();
+      fixture.catalog.followFrames = undefined;
       releaseCatalog.resolve();
       fixture.catalog.beforeList = undefined;
     }

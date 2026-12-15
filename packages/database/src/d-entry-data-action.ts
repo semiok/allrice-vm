@@ -72,7 +72,7 @@ export async function withDEntryDataAction<T>(
       digest: runtimePolicyDigest(run.execution_spec),
     },
   });
-  return authorize(
+  const result = await authorize(
     task,
     input.requestId,
     async ({ signal: authority, skills, readSkillAsset }) => {
@@ -85,4 +85,6 @@ export async function withDEntryDataAction<T>(
       return result;
     },
   );
+  signal.throwIfAborted();
+  return result;
 }

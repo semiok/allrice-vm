@@ -1,4 +1,4 @@
-import { terminalTurnKey } from './types.ts';
+import { dispatchReplayedKey, terminalTurnKey } from './types.ts';
 import type { TransactionSql } from 'postgres';
 import type { DEntryTaskQueueState, RequestContext } from '@allrice/contracts';
 import { deny } from './errors.ts';
@@ -177,6 +177,7 @@ export async function lockJoinedUncertainFence(tx: TransactionSql, task: Row) {
 
 export type TransitionOptions = {
   input?: Row['input'];
+  markDispatchReplayed?: true;
   arm?: DEntryQueuedNativeAttempt['operation'];
   resetAttempt?: true;
   receiptId?: string;
@@ -288,9 +289,11 @@ export async function writeTransitionRow(
       ${
         options.input
           ? tx`input=${tx.json(options.input)},`
-          : options.terminalTurn !== undefined
-            ? tx`input=jsonb_set(input, array[${terminalTurnKey}]::text[], to_jsonb(${options.terminalTurn}::bigint)),`
-            : tx``
+          : options.markDispatchReplayed
+            ? tx`input=jsonb_set(input, array[${dispatchReplayedKey}]::text[], 'true'::jsonb),`
+            : options.terminalTurn !== undefined
+              ? tx`input=jsonb_set(input, array[${terminalTurnKey}]::text[], to_jsonb(${options.terminalTurn}::bigint)),`
+              : tx``
       }
       ${postponedPosition !== null ? tx`dispatch_position=${postponedPosition},eligible_at=clock_timestamp()+interval '1 second',` : tx``}
       state=${to}, updated_at=clock_timestamp()

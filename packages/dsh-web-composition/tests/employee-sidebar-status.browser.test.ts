@@ -13,6 +13,7 @@ declare global {
     __setSidebarTaskOutcome: (
       state: 'succeeded' | 'failed' | 'cancelled' | 'uncertain',
     ) => void;
+    __withdrawSidebarQueue: () => void;
     __sidebarStatusFixture: {
       pending(sessionId: string, kind?: string): void;
       deleteSchedule(sessionId: string, id: string): Promise<boolean>;
@@ -165,6 +166,23 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           ),
         };
         const observers = new Set<() => void>();
+        const queueObservers = new Set<() => void>();
+        const bQueue = new AbortController();
+        const firstPrompt = {
+          read: () => undefined,
+          readAuthority: ({
+            target,
+          }: AccountWorkbenchDirectory['roots'][number]) =>
+            target.threadId === 'thread-b' ? bQueue.signal : control.signal,
+          subscribe(listener: () => void) {
+            queueObservers.add(listener);
+            return () => queueObservers.delete(listener);
+          },
+        } as typeof window.__a6Admission.firstPrompt;
+        window.__withdrawSidebarQueue = () => {
+          bQueue.abort();
+          queueObservers.forEach((notify) => notify());
+        };
         window.__setSidebarTaskOutcome = (state) => {
           directory = {
             ...directory,
@@ -182,6 +200,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         window.__a6Sockets = [];
         window.__a6Admission = {
           principal,
+          firstPrompt,
           signal: control.signal,
           initial: {
             workspaceId,
@@ -311,6 +330,12 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await bRow.locator(clock).waitFor({ state: 'hidden' });
       await aRow.locator(dot('ongoing')).waitFor();
       await capture('read');
+      await page.evaluate(() => window.__withdrawSidebarQueue());
+      await expect
+        .poll(() => bRow.locator('[data-session-outcome]').count())
+        .toBe(0);
+      await page.evaluate(() => window.__setSidebarTaskOutcome('succeeded'));
+      expect(await bRow.locator(dot('done')).count()).toBe(0);
 
       await writeFile(join(fixture, 'release-a'), '');
       await aRow.locator('[data-session-outcome="unknown"]').waitFor();

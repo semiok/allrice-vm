@@ -987,6 +987,15 @@ class Scope implements Projection {
       this.startFollowRead();
     return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
   }
+  private pendingPublicationRead(
+    chain: ReadonlyMap<SessionId, SessionSummary>,
+  ) {
+    // Keep pending page authorization ahead of the exact live-header check.
+    if (this.pendingPageRefresh) return this.pendingPageRefresh;
+    const live = this.host.liveFollowChain(chain);
+    if (live === false) throw followDenied();
+    return live ? undefined : this.pendingFollowRead();
+  }
   async claimFollowPublication(
     followId: string,
     frameId: string,
@@ -998,18 +1007,9 @@ class Scope implements Projection {
     const offer = publication.offer;
     if (!offer || offer.id !== frameId) throw followDenied();
     const active = AbortSignal.any([signal, follow.signal, this.abort.signal]);
-    // A follow already has its exact ancestry. For attached sessions read
-    // those live headers directly instead of joining an unrelated full list.
-    // A pending page authorization refresh still owns the scope.
     for (;;) {
       active.throwIfAborted();
-      if (this.pendingPageRefresh) {
-        await waitForRead(this.pendingPageRefresh, active);
-        continue;
-      }
-      const live = this.host.liveFollowChain(follow.chain);
-      if (live === false) throw followDenied();
-      const pending = live ? undefined : this.pendingFollowRead();
+      const pending = this.pendingPublicationRead(follow.chain);
       if (!pending) break;
       await waitForRead(pending, active);
     }
@@ -1080,6 +1080,10 @@ class Scope implements Projection {
         this.follows.add(follow);
         this.scheduleFollowRead(this.followObservedAt);
         return {
+          pendingRead: () =>
+            publication
+              ? this.pendingPublicationRead(chain)
+              : this.pendingFollowRead(),
           offer(value: JsonValue) {
             if (!publication) return { value };
             if (publication.offer) throw followDenied();
@@ -2558,7 +2562,7 @@ class PrincipalService extends TypertRemoteService {
         if (next.done) break;
         if (followWatch) {
           let checking;
-          while (!active.aborted && (checking = scope.pendingFollowRead())) {
+          while (!active.aborted && (checking = followWatch.pendingRead())) {
             try {
               await waitForRead(checking, active);
             } catch (error) {

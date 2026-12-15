@@ -375,7 +375,7 @@ export function bindEmployeeAccountWorkbench(
         },
         port.principal,
         port.getDirectory,
-        port.firstPrompt?.read,
+        port.firstPrompt,
       );
       function activeRoot() {
         if (!selected || selected.signal.aborted) return null;

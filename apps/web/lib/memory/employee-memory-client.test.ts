@@ -401,7 +401,7 @@ describe('native memory tab lifetime', () => {
       method: 'DELETE',
       headers: { accept: 'application/json' },
     });
-    expect(request.keepalive).toBeUndefined();
+    expect(request.keepalive).toBe(true);
     expect(request.signal).toBeUndefined();
     expect(JSON.parse(request.body as string)).toMatchObject({
       idempotencyKey: expect.any(String),

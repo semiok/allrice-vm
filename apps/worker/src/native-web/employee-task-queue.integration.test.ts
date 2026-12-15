@@ -1,4 +1,11 @@
-import { readAccountDelegationStatuses } from './account-host/delegation.js';
+import {
+  lockAccountTeamDelegationSender,
+  readAccountDelegationStatuses,
+} from './account-host/delegation.js';
+import {
+  readAccountTaskModelSelection,
+  recordAccountTaskModelSelection,
+} from './account-model-selection.js';
 import {
   changeTeamTaskPlugin,
   lockTeamTaskEmployee,
@@ -5461,6 +5468,58 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
+  it('preserves model synchronization committed after the original claim when requeuing the exact undelivered request', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    await f.prompt(f.a);
+    const armed = (await f.queue.arm(
+      f.initial,
+      (await f.queue.reserve(f.initial))!,
+      'dispatch',
+    ))!;
+    expect(readAccountTaskModelSelection(armed)).toBeNull();
+    const route = {
+      connectionId: randomUUID(),
+      pickerRevision: 1,
+      selected: {
+        provider: 'openai-codex',
+        model: 'gpt-6-sol',
+        reasoningEffort: 'high',
+      },
+    } as const;
+    await recordAccountTaskModelSelection(
+      isolated.db,
+      armed,
+      f.jobId,
+      route,
+      true,
+    );
+    expect(
+      await f.queue.requeueVerifiedDispatch(f.initial, armed, {
+        receiptId: armed.attempt!.attemptId,
+        retryable: true,
+      }),
+    ).toBe(true);
+    let requeued: DEntryTaskClaim | null = null;
+    await vi.waitFor(
+      async () => {
+        requeued = await f.queue.reserve(f.initial);
+        expect(requeued).toBeTruthy();
+      },
+      { timeout: 4_000 },
+    );
+    expect(requeued).toMatchObject({
+      id: armed.id,
+      requestId: armed.requestId,
+    });
+    expect(readAccountTaskModelSelection(requeued!)).toEqual({
+      attemptId: armed.attempt!.attemptId,
+      jobId: f.jobId,
+      route,
+      synced: true,
+    });
+  }, 30_000);
+
   it('uses the durable checkpoint and keeps the slot if a resume was not accepted', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 1);
@@ -6430,6 +6489,67 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await opening;
     test.signal.throwIfAborted();
   }
+
+  it('fences replay from a revoked sender preference between Guest readback and the native send', async (test) => {
+    const f = await setup({ productionFence: true });
+    await openModelGate(test);
+    const { db } = isolated;
+    const employee = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      test.signal,
+      db,
+    );
+    const epoch = (await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)))!;
+    const verified = readTeamTaskEmployeeVersion(f.a);
+    const send = vi.fn();
+    const transmit = (preference: number) =>
+      db.begin(async (tx) => {
+        await lockAccountTeamDelegationSender(
+          tx,
+          f.initial,
+          f.a,
+          epoch,
+          preference,
+        );
+        send();
+      });
+    await transmit(verified);
+    const entered = deferred();
+    const release = deferred();
+    const mutation = withTeamTaskEmployeeMutation(
+      f.a,
+      test.signal,
+      async () => {
+        entered.resolve();
+        await release.promise;
+      },
+    );
+    try {
+      await entered.promise;
+      await expect(transmit(verified)).rejects.toBeInstanceOf(
+        TeamTaskPluginConflict,
+      );
+    } finally {
+      release.resolve();
+      await mutation;
+    }
+    await expect(transmit(verified)).rejects.toBeDefined();
+    expect(send).toHaveBeenCalledOnce();
+  }, 30_000);
 
   it('joins a failed account observer before retirement without releasing either native attempt', async (test) => {
     const f = await setup();

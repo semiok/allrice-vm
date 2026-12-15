@@ -176,7 +176,8 @@ export class DEntryVocationalInputError extends HandlerError {
 function exportRejection(error: unknown) {
   if (
     error instanceof HandlerError &&
-    error.code === 'OFFICE_EXPORT_RENDER_FAILED'
+    (error.code === 'OFFICE_EXPORT_RENDER_FAILED' ||
+      error.code === 'EXPORT_RESULT_UNCONFIRMED')
   )
     return new DEntryVocationalInputError(error.message, error.code);
   const code =
@@ -333,6 +334,7 @@ export async function prepareDEntryVocationalBackend(
     db?: ReturnType<typeof getDatabase>;
     cloud?: CloudRunnerBackend;
     browser?: typeof startBrowserControlDriver;
+    exportReceiptOnly?: true;
   } = {},
 ): Promise<Dispatch> {
   const { claim, signal, storageRoot } = input;
@@ -530,6 +532,7 @@ export async function prepareDEntryVocationalBackend(
         input,
         storageRoot,
         db,
+        options.exportReceiptOnly,
       ).catch((error: unknown) => {
         signal.throwIfAborted();
         throw exportRejection(error) ?? error;

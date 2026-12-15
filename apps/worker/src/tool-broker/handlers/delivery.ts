@@ -11,12 +11,15 @@ import {
   ArtifactPublicationParentError,
   getDatabase,
   publishDEntryNativeData,
+  readDEntryWorkspaceExportReceipt,
+  runtimePolicyDigest,
   stageDEntryNativeData,
   withRetryableTransaction,
   type DEntryDataAction,
 } from '@allrice/database';
 import {
   ChangesetProposalSchema,
+  ChecksumSchema,
   DeliveryFormatSchema,
   NativeOfficeExportSchema,
   UuidSchema,
@@ -55,15 +58,44 @@ export const dEntryWorkspaceExportArguments = z.strictObject({
   ]),
   parentObjectId: UuidSchema.optional(),
   changeSummary: z.string().max(2_000).optional(),
+  receipt: ChecksumSchema.describe(
+    '核对原导出回执时同时传入原参数与这个回执编号。此操作只读。',
+  ).optional(),
 });
+
+function unconfirmedExportReceipt(receipt: string, cause?: unknown) {
+  return new HandlerError(
+    'EXPORT_RESULT_UNCONFIRMED',
+    `暂未查到原导出回执。请在当前操作中以原参数加 receipt="${receipt}" 核对，结果确认前请勿重新发布。`,
+    false,
+    { cause },
+  );
+}
 
 export async function exportDEntryWorkspaceData(
   authority: DEntryDataAction,
   storageRoot: string,
   db = getDatabase(),
+  receiptOnly = false,
 ) {
   const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
   authority.signal.throwIfAborted();
+  if (receiptOnly || args.receipt) {
+    const { receipt, ...original } = authority.arguments as z.input<
+      typeof dEntryWorkspaceExportArguments
+    >;
+    const result = await readDEntryWorkspaceExportReceipt(
+      authority,
+      db,
+      receipt
+        ? { callKey: receipt, argumentsDigest: runtimePolicyDigest(original) }
+        : undefined,
+    ).catch(() => undefined);
+    authority.signal.throwIfAborted();
+    if (!result)
+      throw unconfirmedExportReceipt(receipt ?? authority.claim.callKey);
+    return result;
+  }
   let rendered;
   try {
     rendered = await generateDeliverable(args);
@@ -94,11 +126,12 @@ export async function exportDEntryWorkspaceData(
     db,
   );
   if (previous) return previous;
+  let readyToCommit = false;
   const artifact = await withRetryableTransaction(
     db,
     async (tx) => {
       await tx`set local lock_timeout = '2000ms'`;
-      return publishDEntryNativeData(
+      const published = await publishDEntryNativeData(
         tx,
         authority,
         'workspace.export.create',
@@ -108,9 +141,36 @@ export async function exportDEntryWorkspaceData(
         undefined,
         true,
       );
+      authority.signal.throwIfAborted();
+      readyToCommit = true;
+      return published;
     },
-    { site: 'd_entry_export_publish', signal: authority.signal },
-  );
+    {
+      site: 'd_entry_export_publish',
+      signal: authority.signal,
+      beforeAttempt: async () => {
+        readyToCommit = false;
+      },
+    },
+  ).catch(async (cause: unknown) => {
+    const code =
+      cause && typeof cause === 'object' && 'code' in cause
+        ? cause.code
+        : undefined;
+    // A serialization failure during COMMIT still proves a rollback.
+    if (!readyToCommit || code === '40001' || code === '40P01') throw cause;
+    // The transaction callback completed. A failed COMMIT response alone
+    // cannot prove that a version is missing. Resolve the same witness first.
+    const result = await readDEntryWorkspaceExportReceipt(
+      {
+        ...authority,
+        signal: AbortSignal.any([authority.signal, AbortSignal.timeout(2_000)]),
+      },
+      db,
+    ).catch(() => undefined);
+    if (result) return result;
+    throw unconfirmedExportReceipt(authority.claim.callKey, cause);
+  });
   warmPublishedOfficePreview(
     artifact.version.fileName,
     artifact.object,

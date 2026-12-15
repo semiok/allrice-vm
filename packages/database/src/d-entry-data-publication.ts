@@ -39,16 +39,21 @@ export type RenderedDEntryData = {
 
 type PublicationPart = 'source' | 'report' | 'diff' | 'screenshot' | 'snapshot';
 
+type DataWitness = Pick<
+  DEntryDataAction['claim'],
+  'callKey' | 'witnessId' | 'argumentsDigest'
+>;
+
 function dataRequest(
-  authority: DEntryDataAction,
+  witness: DataWitness,
   tool: DEntryDataTool,
   publicationPart?: PublicationPart,
 ) {
-  const requestId = `d-entry-data:${authority.claim.callKey}${publicationPart ? ':' + publicationPart : ''}`;
+  const requestId = `d-entry-data:${witness.callKey}${publicationPart ? ':' + publicationPart : ''}`;
   const requestDigest = runtimePolicyDigest({
     tool,
-    witnessId: authority.claim.witnessId,
-    argumentsDigest: authority.claim.argumentsDigest,
+    witnessId: witness.witnessId,
+    argumentsDigest: witness.argumentsDigest,
     ...(publicationPart ? { projectDelivery: publicationPart } : {}),
   });
   return { requestId, requestDigest };
@@ -60,7 +65,7 @@ export function dEntryDataObjectId(
   part?: PublicationPart,
 ) {
   return cloudStableId(
-    `d-entry-data-object:${authority.runId}:${dataRequest(authority, tool, part).requestDigest}`,
+    `d-entry-data-object:${authority.runId}:${dataRequest(authority.claim, tool, part).requestDigest}`,
   );
 }
 
@@ -103,11 +108,12 @@ async function readPublishedData(
   authority: DEntryDataAction,
   tool: DEntryDataTool,
   publicationPart?: PublicationPart,
+  witness: DataWitness = authority.claim,
 ) {
   const { organizationId, workspaceId, threadId, personId } =
     authority.claim.session;
   const { requestId, requestDigest } = dataRequest(
-    authority,
+    witness,
     tool,
     publicationPart,
   );
@@ -131,6 +137,53 @@ async function readPublishedData(
     },
     threadId,
     previous.version_id,
+  );
+}
+
+/** Read an export by its original native witness after rechecking current
+ * access. An explicit receipt lookup never stages bytes or publishes a version. */
+export function readDEntryWorkspaceExportReceipt(
+  authority: DEntryDataAction,
+  db = getDatabase(),
+  original?: Pick<DataWitness, 'callKey' | 'argumentsDigest'>,
+) {
+  const tool = 'workspace.export.create';
+  return db.begin((tx) =>
+    withDEntryDataAction(
+      tx,
+      authority,
+      tool,
+      async () => {
+        if (!original) return readPublishedData(tx, authority, tool);
+        const { nativeSessionId, organizationId, workspaceId } =
+          authority.claim.session;
+        const matches = await tx<
+          { id: string; call_id: string; turn: number }[]
+        >`
+          select id, payload->>'callId' as call_id, (payload->>'turn')::integer as turn
+          from allrice_run_events
+          where run_id=${authority.runId} and organization_id=${organizationId}
+            and workspace_id=${workspaceId} and event_type='harness.native'
+            and payload @> ${tx.json({
+              source: 'dsh-native-tool-operation-v1',
+              kind: 'witness',
+              nativeSessionId,
+              tool,
+              argumentsDigest: original.argumentsDigest,
+            })}`;
+        const witness = matches.find(
+          ({ turn, call_id }) =>
+            runtimePolicyDigest([nativeSessionId, turn, call_id]) ===
+            original.callKey,
+        );
+        if (!witness) return;
+        return readPublishedData(tx, authority, tool, undefined, {
+          ...original,
+          witnessId: witness.id,
+        });
+      },
+      'read',
+    ),
   );
 }
 
@@ -179,7 +232,7 @@ export async function stageDEntryNativeData(
   const outputs = contents.map(({ content, part }) => ({
     object: dataObject(
       authority,
-      dataRequest(authority, tool, part).requestDigest,
+      dataRequest(authority.claim, tool, part).requestDigest,
       content,
     ),
     bytes: content.bytes,
@@ -253,7 +306,7 @@ export async function publishDEntryNativeData(
     tool,
     async () => {
       const { requestId, requestDigest } = dataRequest(
-        authority,
+        authority.claim,
         tool,
         publicationPart,
       );

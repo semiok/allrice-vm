@@ -225,6 +225,7 @@ const diagnosticCodes = new Set([
   'EXPORT_STORAGE_UNAVAILABLE',
   'EXPORT_AUTHORITY_UNAVAILABLE',
   'EXPORT_TEMPORARILY_BUSY',
+  'EXPORT_RESULT_UNCONFIRMED',
   '55P03',
   '57014',
   'CONNECTION_CLOSED',
@@ -640,9 +641,16 @@ export async function executeVocationalCall(input: {
       and owner_id=${run.ownerId} and state='running' and visibility='private'
       and execution_spec->>'generation'='4.0' for no key update`;
     if (!locked) throw unavailable();
-    const witnessId = randomUUID();
-    const [prior] =
-      await transaction`select 1 from allrice_run_events where run_id=${run.runId}
+    const witness = {
+      ...native,
+      kind: 'witness',
+      nativeSessionId: session.nativeSessionId,
+    };
+    const [prior] = await transaction<
+      { id: string; exact: boolean }[]
+    >`select id, payload=${transaction.json(witness)}::jsonb as exact
+      from allrice_run_events where run_id=${run.runId}
+      and organization_id=${run.organizationId} and workspace_id=${run.workspaceId}
       and event_type='harness.native' and payload @> ${transaction.json({
         source: native.source,
         kind: 'witness',
@@ -650,7 +658,9 @@ export async function executeVocationalCall(input: {
         turn: native.turn,
         callId: native.callId,
       })}`;
-    if (prior) throw unavailable();
+    if (prior && (tool.ref !== 'workspace.export.create' || !prior.exact))
+      throw unavailable();
+    const witnessId = prior?.id ?? randomUUID();
     const [unsettled] = await transaction<{ id: string; status: string }[]>`
       select op.id,case when cloud.operation_id is not null then 'unknown'
         else op.snapshot->>'status' end as status
@@ -706,9 +716,10 @@ export async function executeVocationalCall(input: {
       );
     }
     signal.throwIfAborted();
-    await transaction`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+    if (!prior)
+      await transaction`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
       select ${witnessId},${run.organizationId},${run.workspaceId},${run.runId},coalesce(max(sequence)+1,0),
-        'harness.native',${transaction.json({ ...native, kind: 'witness', nativeSessionId: session.nativeSessionId })}
+        'harness.native',${transaction.json(witness)}
       from allrice_run_events where run_id=${run.runId}`;
     if (draft || resource) {
       const { skills } = await readActiveOfficialSkills(
@@ -804,29 +815,32 @@ export async function executeVocationalCall(input: {
       return async () => ({ kind: 'allrice-employee-skill-draft-v1', draftId });
     }
     backendAdmissionStarted = true;
-    const execute = await prepareDEntryVocationalBackend({
-      runId: run.runId,
-      workerId,
-      requestId,
-      storageRoot,
-      signal,
-      transaction,
-      arguments: args,
-      claim: {
-        ...native,
-        kind: 'claim',
-        session,
-        ...admission.source,
-        callKey: runtimePolicyDigest([
-          session.nativeSessionId,
-          request.turn,
-          fact.callId,
-        ]),
-        witnessId,
-        skillPins,
-        expiresAt: new Date(Date.now() + 675_000).toISOString(),
+    const execute = await prepareDEntryVocationalBackend(
+      {
+        runId: run.runId,
+        workerId,
+        requestId,
+        storageRoot,
+        signal,
+        transaction,
+        arguments: args,
+        claim: {
+          ...native,
+          kind: 'claim',
+          session,
+          ...admission.source,
+          callKey: runtimePolicyDigest([
+            session.nativeSessionId,
+            request.turn,
+            fact.callId,
+          ]),
+          witnessId,
+          skillPins,
+          expiresAt: new Date(Date.now() + 675_000).toISOString(),
+        },
       },
-    });
+      prior ? { exportReceiptOnly: true } : undefined,
+    );
     return async () => {
       try {
         return await execute();
