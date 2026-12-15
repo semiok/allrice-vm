@@ -200,7 +200,7 @@ export function createDEntryNativeGateway({
         socket.destroy();
         return Promise.resolve();
       }
-      let worker, peer, response, workerClosed, closeDeadline;
+      let worker, peer, response, workerClosed, closeDeadline, stopKeepalive;
       const abort = new AbortController();
       const browserClosed = new Promise((resolve) =>
         socket.once('close', resolve),
@@ -228,6 +228,7 @@ export function createDEntryNativeGateway({
       owners.set(socket, {
         terminate,
         notify() {
+          stopKeepalive?.();
           if (!peer) terminate();
           else if (peer.readyState === WebSocket.OPEN) peer.close(1012);
         },
@@ -878,14 +879,14 @@ export function createDEntryNativeGateway({
                 }
               }, 25_000);
               keepalive.unref();
-              abort.signal.addEventListener(
-                'abort',
-                () => {
-                  clearInterval(keepalive);
-                  for (const [ws, pong] of listeners) ws.off('pong', pong);
-                },
-                { once: true },
-              );
+              const stopPings = () => {
+                clearInterval(keepalive);
+                for (const [ws, pong] of listeners) ws.off('pong', pong);
+                abort.signal.removeEventListener('abort', stopPings);
+                stopKeepalive = undefined;
+              };
+              stopKeepalive = stopPings;
+              abort.signal.addEventListener('abort', stopPings, { once: true });
               if (account) ping(peer);
             }
             const deniedStreams = new Set();

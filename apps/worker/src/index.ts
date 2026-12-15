@@ -599,8 +599,8 @@ const personVmDeleteHttp = createProductionPersonVmDeleteHttp({
 });
 const server = createServer(async (request, response) => {
   if (
-    stopping ||
-    (upgradeQuiescing() && !request.url?.startsWith('/health/'))
+    (stopping || upgradeQuiescing()) &&
+    !request.url?.startsWith('/health/')
   ) {
     response.writeHead(503, { connection: 'close' }).end();
     return;

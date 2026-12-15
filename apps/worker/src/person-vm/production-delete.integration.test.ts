@@ -5891,19 +5891,19 @@ suite(
         });
       });
       const published: string[][] = [];
-      const recordPublication: typeof publishDEntryAccountOutput = async (
-        proof,
-        token,
-        active,
-        write,
-      ) => {
-        published.push(
-          proof.sources.flatMap(({ nativeSessionId }) =>
-            nativeSessionId ? [nativeSessionId] : [],
-          ),
-        );
-        await publishDEntryAccountOutput(proof, token, active, write);
-      };
+      const publishedHttp: string[][] = [];
+      // The open account carrier can send directory updates during the HTTP
+      // RPC. Each assertion must see the publication for its own transport.
+      const recordPublication =
+        (destination: string[][]): typeof publishDEntryAccountOutput =>
+        async (proof, token, active, write) => {
+          destination.push(
+            proof.sources.flatMap(({ nativeSessionId }) =>
+              nativeSessionId ? [nativeSessionId] : [],
+            ),
+          );
+          await publishDEntryAccountOutput(proof, token, active, write);
+        };
       const loadNext = createRequire(
         new URL('../../../web/package.json', import.meta.url),
       );
@@ -6001,7 +6001,7 @@ suite(
             if (result.body) await pipeToNodeResponse(result.body, response);
             else response.end();
           },
-          recordPublication,
+          recordPublication(publishedHttp),
         ).catch(() => {
           response.destroy();
         });
@@ -6013,7 +6013,7 @@ suite(
       const webGateway = createDEntryNativeGateway({
         port: webPort,
         probe: async () => new Response(null, { status: 204 }),
-        publishAccount: recordPublication,
+        publishAccount: recordPublication(published),
       });
       webServer.dEntryNativeGateway = webGateway;
       webServer.on('upgrade', (_req, sock) => sock.destroy());
@@ -6180,6 +6180,7 @@ suite(
         for (const expected of [[], [sessions[1]!], sessions]) {
           scheduled = expected.length ? [...expected, foreign] : [];
           const count = catalogHeaders.length;
+          const publicationsBefore = publishedHttp.length;
           const response = await post('rpc', {
             endpoint: 'schedule/catalog',
             envelope: JSON.stringify({
@@ -6202,7 +6203,8 @@ suite(
           expect(result.scheduleDirectory.employees).toContainEqual(
             expect.objectContaining({ id: f.employee!.id }),
           );
-          expect(published.at(-1)?.toSorted()).toEqual(expected.toSorted());
+          expect(publishedHttp).toHaveLength(publicationsBefore + 1);
+          expect(publishedHttp.at(-1)?.toSorted()).toEqual(expected.toSorted());
           expect(catalogHeaders).toHaveLength(count + 1);
           expect(catalogHeaders.at(-1)).toBeLessThan(maxHeaderSize);
         }

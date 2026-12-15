@@ -4089,10 +4089,23 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           native_instance_id=null, native_epoch=null, native_generation=null,
           native_receipt_id=null, native_message_id=null, native_cursor=null
       where id=${ticket!.id}`;
-    await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
     expect(browser.peer.readyState).toBe(WebSocket.OPEN);
     expect(f.h.log).not.toContain('native:stop');
-    expect(f.h.mounts.has(host.vmId)).toBe(true);
+    await f.drain();
+    expect(f.h.log).toContain('native:stop');
+    expect(f.h.mounts.has(host.vmId)).toBe(false);
+    expect((await f.store.read(host.personId))?.phase).toBe('stopped');
+    expect(
+      await db`select state,position,claim_id,native_attempt_id
+        from allrice_d_entry_task_queue where id=${ticket!.id}`,
+    ).toEqual([
+      {
+        state: 'queued',
+        position: '1',
+        claim_id: null,
+        native_attempt_id: null,
+      },
+    ]);
   });
 
   it('keeps the retained disk attached when the native stop cannot prove join', async () => {
