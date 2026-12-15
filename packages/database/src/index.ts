@@ -296,6 +296,7 @@ export {
 export * from './platform-repository-merges.ts';
 export { repositoryMergeRequestGate } from './platform-repository-merge-authority.ts';
 export {
+  MAX_SERVICE_BUILD_MANIFEST_BYTES,
   readServiceBuildIdentity,
   readSealedPersonVmHostConfiguration,
   readServicePersonVmEmployeePortSlots,

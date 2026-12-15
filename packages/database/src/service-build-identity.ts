@@ -20,6 +20,8 @@ const serviceEntrypoints = {
 } as const;
 const personVmConfig = '.local/person-vm-host.json';
 const buildManifestPath = '.local/dev-build-identity.json';
+const MAX_MANIFEST_FILES = 25_000;
+export const MAX_SERVICE_BUILD_MANIFEST_BYTES = 8 * 1024 ** 2;
 const relativePath = z
   .string()
   .min(1)
@@ -68,7 +70,7 @@ const manifestBodySchema = z
         releaseAdmission: z.literal('disabled'),
       })
       .strict(),
-    files: z.array(fileSchema).min(4).max(10000),
+    files: z.array(fileSchema).min(4).max(MAX_MANIFEST_FILES),
     workspaceEdges: z.array(workspaceEdgeSchema).max(1000),
     nextExternalAliases: z
       .array(
@@ -337,7 +339,8 @@ async function walk(
   } else {
     const bytes = await bytesAt(root, path, observer);
     files.push({ path, scope, checksum: digest(bytes), bytes: bytes.length });
-    if (files.length > 10000) throw Error('DEV_BUILD_IDENTITY_INVALID');
+    if (files.length > MAX_MANIFEST_FILES)
+      throw Error('DEV_BUILD_IDENTITY_INVALID');
   }
 }
 
@@ -473,7 +476,7 @@ export async function verifyServiceBuildIdentity(input: {
     throw Error('DEV_BUILD_IDENTITY_INVALID');
   }
   try {
-    if (bytes.length > 4 * 1024 ** 2) throw Error('invalid');
+    if (bytes.length > MAX_SERVICE_BUILD_MANIFEST_BYTES) throw Error('invalid');
     const manifest = ServiceBuildManifestSchema.parse(
       JSON.parse(bytes.toString()),
     );
@@ -591,7 +594,7 @@ async function readSealedPersonVmHostFile(
     const root = entrypoint.slice(0, -ending.length);
     const manifestBytes = await bytesAt(root, buildManifestPath);
     signal?.throwIfAborted();
-    if (manifestBytes.length > 4 * 1024 ** 2)
+    if (manifestBytes.length > MAX_SERVICE_BUILD_MANIFEST_BYTES)
       throw Error('DEV_BUILD_IDENTITY_INVALID');
     const { manifestDigest, ...manifest } = ServiceBuildManifestSchema.parse(
       JSON.parse(manifestBytes.toString('utf8')),
