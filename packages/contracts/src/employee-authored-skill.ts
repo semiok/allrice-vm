@@ -1,6 +1,10 @@
 import { z } from 'zod';
-import { ChecksumSchema } from './runs.ts';
-import { TimestampSchema, UuidSchema } from './common.ts';
+import {
+  TimestampSchema,
+  UuidSchema,
+  ToolObjectIdSchema,
+  ToolChecksumSchema,
+} from './common.ts';
 import {
   PersonalSkillCardSchema,
   PersonalSkillItemSchema,
@@ -25,7 +29,7 @@ export const EmployeeSkillAuthorArgumentsSchema = z.strictObject({
   operation: z.enum(['create', 'update', 'read_resource']),
   skillMd: z.string().min(1).max(personalSkillLimits.sourceBytes).nullish(),
   /** The account-owned Skill target issued by the library, when known. */
-  installationId: UuidSchema.nullish(),
+  installationId: ToolObjectIdSchema.nullish(),
   files: z
     .array(
       z.strictObject({
@@ -42,7 +46,7 @@ export const EmployeeSkillAuthorArgumentsSchema = z.strictObject({
     .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/u)
     .nullish(),
   resourcePath: PersonalSkillResourcePathSchema.nullish(),
-  resourcePin: ChecksumSchema.nullish(),
+  resourcePin: ToolChecksumSchema.nullish(),
   offset: z
     .int()
     .nonnegative()

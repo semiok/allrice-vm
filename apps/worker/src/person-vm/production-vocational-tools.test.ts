@@ -1,3 +1,5 @@
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import { vocationalManagedToolNames } from '@allrice/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ArtifactReviewError,
@@ -11,6 +13,7 @@ import { HandlerError } from '../errors.js';
 import {
   logVocationalToolFailure,
   vocationalTools,
+  validateVocationalToolInput,
 } from './production-vocational-tools.js';
 
 describe('production vocational tool feature gates and diagnostics', () => {
@@ -211,4 +214,180 @@ describe('production vocational tool feature gates and diagnostics', () => {
       aborted: true,
     });
   });
+});
+
+it('fuzzes published and admitted arguments for all 13 managed vocational tools', () => {
+  const id = '882a9d77-ce63-4f46-89d1-631a41ee9f15';
+  const nil = '00000000-0000-0000-0000-000000000000';
+  const checksum = 'sha256:' + 'a'.repeat(64);
+  const zero = 'sha256:' + '0'.repeat(64);
+  const input = { path: 'input.csv', objectId: id, checksum };
+  type ToolRef = (typeof vocationalManagedToolNames)[number];
+  type FuzzCase = {
+    args: Record<string, unknown>;
+    path: string[];
+    accepted?: unknown[];
+  };
+  const cases: Record<ToolRef, FuzzCase> = {
+    'wechat.article.search': {
+      args: { query: 'public news' },
+      path: ['limit'],
+      accepted: [undefined],
+    },
+    'wechat.article.read': {
+      args: { url: 'https://mp.weixin.qq.com/s/fixture' },
+      path: ['url'],
+    },
+    'browser.workspace': {
+      args: { command: 'close', workspaceId: id, fence: 1 },
+      path: ['workspaceId'],
+    },
+    'browser.run': { args: { url: 'https://example.org' }, path: ['url'] },
+    'workspace.document.read': { args: { objectId: id }, path: ['objectId'] },
+    'workspace.skill.read': {
+      args: { skill: 'office', path: 'references/docx.md' },
+      path: ['path'],
+      accepted: [nil, zero],
+    },
+    'python.execute': {
+      args: { script: 'print(1)', inputs: [input] },
+      path: ['inputs', '0', 'objectId'],
+    },
+    'workspace.export.create': {
+      args: { fileName: 'report.txt', format: 'text', content: 'report' },
+      path: ['parentObjectId'],
+      accepted: [undefined, nil],
+    },
+    'cloud.process.execute': {
+      args: {
+        frozenScript: {
+          skill: 'business-reconciliation',
+          path: 'scripts/reconcile.mjs',
+        },
+        inputs: [input],
+      },
+      path: ['inputs', '0', 'checksum'],
+    },
+    'workspace.reconciliation.export': {
+      args: { artifactId: id, fileName: 'recon.xlsx' },
+      path: ['artifactId'],
+    },
+    'market.quote': { args: { symbol: 'SPY' }, path: ['symbol'] },
+    'market.history': {
+      args: { symbol: 'SPY' },
+      path: ['interval'],
+      accepted: [undefined],
+    },
+    'workspace.project': {
+      args: { action: 'service_stop', serviceId: id },
+      path: ['serviceId'],
+    },
+  };
+  const validator = new AjvJsonSchemaValidator();
+  function fuzz(ref: ToolRef, row: FuzzCase) {
+    const tool = vocationalTools.find((definition) => definition.ref === ref)!;
+    const published = validator.getValidator(tool.parameters);
+    expect(published(row.args).valid, ref).toBe(true);
+    expect(
+      () => validateVocationalToolInput(tool.name, row.args),
+      ref,
+    ).not.toThrow();
+    for (const value of [undefined, null, '', nil, zero]) {
+      const candidate = structuredClone(row.args);
+      const field = row.path.at(-1)!;
+      let entry = candidate;
+      for (const key of row.path.slice(0, -1))
+        entry = entry[key] as Record<string, unknown>;
+      if (value === undefined) delete entry[field];
+      else entry[field] = value;
+      const valid = row.accepted?.includes(value) ?? false;
+      expect(
+        published(candidate).valid,
+        `${ref} ${row.path.join('.')} ${String(value)}`,
+      ).toBe(valid);
+      const check = () => validateVocationalToolInput(tool.name, candidate);
+      if (valid) expect(check).not.toThrow();
+      else expect(check).toThrow(HandlerError);
+    }
+  }
+  for (const ref of vocationalManagedToolNames) fuzz(ref, cases[ref]);
+  const project = {
+    projectId: id,
+    snapshot: { kind: 'artifact', id, checksum },
+  };
+  const bundle = {
+    action: 'deliver',
+    project,
+    baseline: project,
+    parentObjectId: id,
+  };
+  for (const path of [
+    ['project', 'snapshot', 'id'],
+    ['baseline', 'snapshot', 'checksum'],
+    ['parentObjectId'],
+  ]) {
+    fuzz('workspace.project', {
+      args: bundle,
+      path,
+      accepted: path.length === 1 ? [undefined] : [],
+    });
+  }
+  const verification = {
+    command: 'verify',
+    artifact: { versionId: id, checksum },
+    plan: { version: 1, steps: [{ type: 'title_equals', expected: 'Report' }] },
+  };
+  for (const field of ['versionId', 'checksum'])
+    fuzz('browser.workspace', {
+      args: verification,
+      path: ['artifact', field],
+    });
+  fuzz('workspace.reconciliation.export', {
+    args: { artifactId: id, fileName: 'recon.xlsx', parentObjectId: id },
+    path: ['parentObjectId'],
+    accepted: [undefined, nil],
+  });
+  fuzz('python.execute', {
+    args: {
+      ...cases['python.execute'].args,
+      outputs: [
+        {
+          path: 'output.csv',
+          fileName: 'output.csv',
+          format: 'csv',
+          parentObjectId: id,
+        },
+      ],
+    },
+    path: ['outputs', '0', 'parentObjectId'],
+    accepted: [undefined],
+  });
+  fuzz('market.history', {
+    args: { symbol: 'SPY', range: '1mo' },
+    path: ['range'],
+    accepted: [undefined],
+  });
+  const exportTool = vocationalTools.find(
+    ({ ref }) => ref === 'workspace.export.create',
+  )!;
+  expect(exportTool.parameters).not.toHaveProperty('properties.receipt');
+  expect(() =>
+    validateVocationalToolInput(exportTool.name, {
+      ...cases['workspace.export.create'].args,
+      receipt: zero,
+    }),
+  ).toThrow(expect.objectContaining({ code: 'EXPORT_RECEIPT_NOT_ACCEPTED' }));
+  const author = vocationalTools.find(
+    ({ ref }) => ref === 'workspace.skill.author',
+  )!;
+  for (const [field, value] of [
+    ['installationId', nil],
+    ['resourcePin', zero],
+  ] as const) {
+    const args = { operation: 'update', [field]: value };
+    expect(validator.getValidator(author.parameters)(args).valid).toBe(false);
+    expect(() => validateVocationalToolInput(author.name, args)).toThrow(
+      HandlerError,
+    );
+  }
 });

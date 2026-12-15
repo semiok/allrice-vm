@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { UuidSchema } from '../common.ts';
+import { ToolObjectIdSchema, ToolChecksumSchema } from '../common.ts';
 import { ChecksumSchema } from '../runs.ts';
 import { isRuntimeRelativePath } from './policy.ts';
 import { cloudPlatform } from './cloud-platform.ts';
@@ -66,7 +66,11 @@ export const CloudCommandInputSchema = z
     inputs: z
       .array(
         z
-          .object({ path, objectId: UuidSchema, checksum: ChecksumSchema })
+          .object({
+            path,
+            objectId: ToolObjectIdSchema,
+            checksum: ToolChecksumSchema,
+          })
           .strict(),
       )
       .max(16)
@@ -90,7 +94,7 @@ export const CloudCommandInputSchema = z
               ),
             format: z.enum(['json', 'csv', 'txt', 'png']),
             // Server-side lineage only; omission preserves historical call digests.
-            parentObjectId: UuidSchema.optional(),
+            parentObjectId: ToolObjectIdSchema.optional(),
           })
           .strict(),
       )

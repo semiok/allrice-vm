@@ -29,7 +29,7 @@ import type {
   GoalService,
   GoalView,
 } from '@deepseek-ai/dsh-goal';
-import type { UserMessage } from '@deepseek-ai/dsh-llm';
+import type { HarnessError, UserMessage } from '@deepseek-ai/dsh-llm';
 import type { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import type {} from '@deepseek-ai/dsh-system-prompt';
@@ -499,16 +499,21 @@ function roundsInJournal(
 export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
   const cli = createRequire(cliPath);
   const base = createRequire(cli.resolve('@deepseek-ai/dsh-base/package.json'));
+  const goalPath = base.resolve('@deepseek-ai/dsh-tool-goal');
   const native: {
     apply(
       ctx: Context,
       config: { blockedAfterConsecutiveRounds: number },
     ): void;
-  } = await import(
-    pathToFileURL(base.resolve('@deepseek-ai/dsh-tool-goal')).href
-  );
+  } = await import(pathToFileURL(goalPath).href);
   const scopes: { createScope: typeof createScope } = await import(
     pathToFileURL(cli.resolve('@deepseek-ai/dsh-scope')).href
+  );
+  const tools = createRequire(
+    createRequire(goalPath).resolve('@deepseek-ai/dsh-tools'),
+  );
+  const llm: { HarnessError: typeof HarnessError } = await import(
+    pathToFileURL(tools.resolve('@deepseek-ai/dsh-llm')).href
   );
   const collected = new Map<string, ToolDefinition>();
   // Cordis isolate() changes the provider label but keeps the same fiber.
@@ -533,6 +538,7 @@ export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
   return {
     read,
     update,
+    HarnessError: llm.HarnessError,
     toolScope: (agent: Agent) => scopes.createScope(ctx, agent),
   };
 }
@@ -702,10 +708,14 @@ export function installAccountGoalGuest(
         signal.throwIfAborted();
         const current = currentToolGoal(state, exec);
         if (value.goal_id !== current.id)
-          throw Error('goal_id 与当前目标不匹配。请重读 get_goal 后再提交。');
+          throw new native.HarnessError(
+            'goal_id 与当前目标不匹配。请重读 get_goal 后再提交。',
+            'GOAL_ID_MISMATCH',
+          );
         if (value.revision !== current.revision)
-          throw Error(
+          throw new native.HarnessError(
             'revision 与当前目标版本不匹配。请重读 get_goal 后再提交。',
+            'GOAL_REVISION_MISMATCH',
           );
         const expected = { id: current.id, revision: current.revision };
         return withAsyncPermit(

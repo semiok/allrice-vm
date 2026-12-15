@@ -2,6 +2,7 @@ import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
+  DEntryAdmittedTeamIntent,
   DEntryEmployeeSessionBinding,
   DEntryTaskEnqueue,
   DEntryTaskSteer,
@@ -22,6 +23,7 @@ import {
   type DEntryAccountHostStore,
   type DEntryTeamReturn,
 } from '@allrice/database';
+import { withTeamTaskRootPreference } from '@allrice/database/team-task-plugin';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
 import {
   createLinkedAbortSignal,
@@ -214,6 +216,10 @@ export function createAccountTaskRuntime(input: {
     disclosedMemberIds: string[];
     confirmPreference: (signal: AbortSignal) => Promise<boolean>;
   } | null>;
+  readTeamIntent?(
+    binding: DEntryEmployeeSessionBinding,
+    signal: AbortSignal,
+  ): Promise<DEntryAdmittedTeamIntent>;
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -272,6 +278,19 @@ export function createAccountTaskRuntime(input: {
   const observationTickets = new Set<string>();
   const nativeReads = new Map<string, Promise<void>>();
   const nativeOffers = new Set<Promise<void>>();
+  let accepting = true;
+  const admissions = new Set<Promise<unknown>>();
+  async function admit<T>(work: () => Promise<T>) {
+    if (!accepting) throw Error('D_ENTRY_TASK_ADMISSION_CLOSED');
+    lifetime.throwIfAborted();
+    const pending = work();
+    admissions.add(pending);
+    try {
+      return await pending;
+    } finally {
+      admissions.delete(pending);
+    }
+  }
   const offerErrors: { cause: unknown }[] = [];
   let fullObservationAt = 0;
   let writes = Promise.resolve();
@@ -746,6 +765,13 @@ export function createAccountTaskRuntime(input: {
   return {
     done,
     revoked: lifetime,
+    stopAdmission() {
+      accepting = false;
+    },
+    async drainAdmissions(signal: AbortSignal) {
+      accepting = false;
+      await waitForPromptFact(Promise.allSettled([...admissions]), signal);
+    },
     business,
     finish: (...args: Parameters<typeof dispatcher.finish>) =>
       write(() => dispatcher.finish(...args)),
@@ -760,12 +786,14 @@ export function createAccountTaskRuntime(input: {
       >,
     ) {
       using active = createLinkedAbortSignal([signal, lifetime]);
-      return await queue.enqueueDelegation(
-        input.host,
-        address(sessionId),
-        command,
-        active.signal,
-        authorizeIssuer,
+      return await admit(() =>
+        queue.enqueueDelegation(
+          input.host,
+          address(sessionId),
+          command,
+          active.signal,
+          authorizeIssuer,
+        ),
       );
     },
     async close(caller?: AbortSignal) {
@@ -773,6 +801,7 @@ export function createAccountTaskRuntime(input: {
         ? undefined
         : createLinkedAbortSignal([], { timeoutMs: 10_000 });
       const signal = caller ?? cleanup!.signal;
+      accepting = false;
       closing.abort();
       releaseFeed[Symbol.dispose]();
       // Join the revoked dispatcher and observers before disposal.
@@ -787,6 +816,7 @@ export function createAccountTaskRuntime(input: {
           ]),
           signal,
         );
+        await waitForPromptFact(Promise.allSettled([...admissions]), signal);
         await waitForPromptFact(writes, signal);
         signal.throwIfAborted();
         await waitForPromptFact(
@@ -807,17 +837,19 @@ export function createAccountTaskRuntime(input: {
     ) {
       using operation = createLinkedAbortSignal([signal, lifetime]);
       const active = operation.signal;
-      return await queue.enqueueSchedule(
-        address(sessionId),
-        command,
-        (tx, binding, occurrenceId) =>
-          business.scheduleAuthority.authorizeQueuedSchedule(
-            tx,
-            binding,
-            occurrenceId,
-            active,
-          ),
-        active,
+      return await admit(() =>
+        queue.enqueueSchedule(
+          address(sessionId),
+          command,
+          (tx, binding, occurrenceId) =>
+            business.scheduleAuthority.authorizeQueuedSchedule(
+              tx,
+              binding,
+              occurrenceId,
+              active,
+            ),
+          active,
+        ),
       );
     },
     async steerQueued(
@@ -826,9 +858,12 @@ export function createAccountTaskRuntime(input: {
       threadId: string,
       signal: AbortSignal,
     ): Promise<DEntryTaskSteer> {
-      if (!input.steerQueued) throw denied();
+      const steer = input.steerQueued;
+      if (!steer) throw denied();
       using activeLink = createLinkedAbortSignal([signal, lifetime]);
-      return input.steerQueued(context, taskId, threadId, activeLink.signal);
+      return await admit(() =>
+        steer(context, taskId, threadId, activeLink.signal),
+      );
     },
     async prompt(
       context: RequestContext,
@@ -855,31 +890,52 @@ export function createAccountTaskRuntime(input: {
       const { requestId } = request;
       let taskId = options?.lookup?.taskId;
       if (!options?.lookup) {
-        const binding = await input.authorizePrompt(
-          context,
-          request.sessionId,
-          active,
-        );
-        if (
-          binding.organizationId !== target.organizationId ||
-          binding.personId !== target.personId ||
-          binding.vmId !== target.vmId ||
-          binding.nativeSessionId !== target.nativeSessionId ||
-          binding.parentNativeSessionId !== null
-        )
-          throw denied();
-        const submitted = DEntryTaskEnqueueSchema.parse({
-          requestId,
-          input: args,
+        const task = await admit(async () => {
+          const binding = await input.authorizePrompt(
+            context,
+            request.sessionId,
+            active,
+          );
+          if (
+            binding.organizationId !== target.organizationId ||
+            binding.personId !== target.personId ||
+            binding.vmId !== target.vmId ||
+            binding.nativeSessionId !== target.nativeSessionId ||
+            binding.parentNativeSessionId !== null
+          )
+            throw denied();
+          const submitted = DEntryTaskEnqueueSchema.parse({
+            requestId,
+            input: args,
+          });
+          const enqueue = (admittedTeamIntent?: DEntryAdmittedTeamIntent) =>
+            queue.enqueuePrompt(context, target, submitted, active, undefined, {
+              guardFirstPrompt: true,
+              admittedTeamIntent,
+            });
+          const read = input.readTeamIntent;
+          if (!read) return enqueue();
+          return withTeamTaskRootPreference(
+            binding,
+            'readback',
+            active,
+            async () => {
+              // Retrying an admitted request never depends on the new toggle
+              // or on another Guest preference read. The queue checks the body.
+              if (
+                await queue.readPromptAcceptance(
+                  context,
+                  target,
+                  undefined,
+                  requestId,
+                  active,
+                )
+              )
+                return enqueue();
+              return enqueue(await read(binding, active));
+            },
+          );
         });
-        const task = await queue.enqueuePrompt(
-          context,
-          target,
-          submitted,
-          active,
-          undefined,
-          { guardFirstPrompt: true },
-        );
         if (task.unresolvedFirstPrompt)
           return Response.json({
             type: 'server-response',

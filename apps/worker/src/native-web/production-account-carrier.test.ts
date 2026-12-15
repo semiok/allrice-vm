@@ -710,16 +710,21 @@ describe('account browser directory', () => {
         if (!stop.signal.aborted) throw error;
       });
     try {
-      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+      expect(JSON.parse(send.mock.calls[0]![0])).toEqual({
+        type: 'item',
+        streamId: 'allrice-account-mux-seats-v1',
+        value: { type: 'mux-seats', limit: 64 },
+      });
       expect(native.assertCurrent).toHaveBeenCalledWith(
         context,
         expect.any(AbortSignal),
         pinTransaction,
       );
       carrier.setSelection?.(focused);
-      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
-      update.resolve();
       await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+      update.resolve();
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(4));
       const [frame, , , , sources] = send.mock.lastCall!;
       expect(JSON.parse(frame).value).toEqual({
         type: 'upsert',
@@ -1452,7 +1457,9 @@ it('rejects an owned child Job catalog in the account mux before acquiring a Gue
     const reply = new Promise<void>((resolve) => {
       replied = resolve;
     });
-    const send = vi.fn<(frame: string) => Promise<void>>(async () => replied());
+    const send = vi.fn<(frame: string) => Promise<void>>(async (raw) => {
+      if (JSON.parse(raw).streamId === 'child-job-catalog') replied();
+    });
     await expect(
       carrier.mux({
         signal: stop.signal,
@@ -1475,11 +1482,13 @@ it('rejects an owned child Job catalog in the account mux before acquiring a Gue
     ).toEqual([childId]);
     expect(pin).toHaveBeenCalledOnce();
     expect(acquirePrincipal).not.toHaveBeenCalled();
-    expect(JSON.parse(send.mock.calls[0]![0])).toMatchObject({
-      type: 'error',
-      streamId: 'child-job-catalog',
-      error: { code: 'gateway/forbidden' },
-    });
+    expect(send.mock.calls.map(([raw]) => JSON.parse(raw))).toContainEqual(
+      expect.objectContaining({
+        type: 'error',
+        streamId: 'child-job-catalog',
+        error: expect.objectContaining({ code: 'gateway/forbidden' }),
+      }),
+    );
     await carrier.close();
   } finally {
     stop.abort();
@@ -2813,6 +2822,14 @@ describe('account command catalog, office preview, and publication terminal mux'
       });
       // Still the single terminalOwner principal scope (no duplicate acquirePrincipal).
       expect(f.acquirePrincipal).toHaveBeenCalledTimes(1);
+      expect(sent[0]).toEqual({
+        frame: {
+          type: 'item',
+          streamId: 'allrice-account-mux-seats-v1',
+          value: { type: 'mux-seats', limit: 64 },
+        },
+        sources: [],
+      });
 
       // Send write and resize uplink inputs and verify ack + echoed output.
       pushIncoming({
@@ -2850,6 +2867,18 @@ describe('account command catalog, office preview, and publication terminal mux'
       // Cancel streams and close mux cleanly.
       pushIncoming({ type: 'cancel', streamId: 'attach-1' });
       pushIncoming({ type: 'cancel', streamId: 'retain-1' });
+      await vi.waitFor(() => {
+        for (const streamId of ['attach-1', 'retain-1'])
+          expect(sent).toContainEqual(
+            expect.objectContaining({
+              frame: {
+                type: 'item',
+                streamId: 'allrice-account-mux-seats-v1',
+                value: { type: 'stream-released', streamId },
+              },
+            }),
+          );
+      });
       incomingDone = true;
       muxStop.abort();
       wakeIncoming?.();

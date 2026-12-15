@@ -1052,21 +1052,31 @@ export function createAccountHostCapabilityHandler(
       body.command === 'record-goal-mutation'
     ) {
       const owner = entry.owner;
-      if (
-        !owner ||
-        !entry.goalAvailable ||
-        (body.command !== 'record-goal-mutation' &&
-          !input.configuration.nativeGoalEnabled)
-      )
-        throw denied();
-      const goals = goalRuntime(entry, owner);
-      if (body.command === 'authorize-goal')
-        await goals.authorize(body.args.scope, body.args.mutation, active);
-      else if (body.command === 'authorize-goal-round')
-        await goals.authorizeRound(body.args.scope, active);
-      else
-        await goals.recordMutation(body.args.scope, body.args.receipt, active);
-      await verify(active);
+      try {
+        if (
+          !owner ||
+          !entry.goalAvailable ||
+          (body.command !== 'record-goal-mutation' &&
+            !input.configuration.nativeGoalEnabled)
+        )
+          throw denied();
+        const goals = goalRuntime(entry, owner);
+        if (body.command === 'authorize-goal')
+          await goals.authorize(body.args.scope, body.args.mutation, active);
+        else if (body.command === 'authorize-goal-round')
+          await goals.authorizeRound(body.args.scope, active);
+        else
+          await goals.recordMutation(
+            body.args.scope,
+            body.args.receipt,
+            active,
+          );
+        await verify(active);
+      } catch (error) {
+        throw body.command === 'authorize-goal-round'
+          ? guestReadFailure(error)
+          : error;
+      }
       response.writeHead(204).end();
       return;
     }

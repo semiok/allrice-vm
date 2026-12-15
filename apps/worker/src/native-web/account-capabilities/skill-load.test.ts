@@ -1,3 +1,5 @@
+import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
@@ -269,4 +271,70 @@ it('counts user-only failures against their exact current skill revision', async
     error: { info: { code: 'SKILL_LOAD_LIMIT' } },
   });
   expect(agent.cancel).toHaveBeenCalledOnce();
+});
+
+it('reacquires a lost read-only skill proof once without dropping protected history', async () => {
+  const ctx = new Context();
+  const guard = installSkillLoadGuard(ctx, () => '');
+  const id = SessionId('root');
+  const revision = 'sha256:' + 'a'.repeat(64);
+  const agent = {
+    id,
+    session: { snapshotEvents: () => [] },
+  } as unknown as Agent;
+  const gone = Object.assign(new Error('short read failed'), {
+    code: 'ECONNRESET',
+  });
+  const readCurrent = vi
+    .fn()
+    .mockRejectedValueOnce(gone)
+    .mockResolvedValueOnce({
+      entries: [{ name: 'office', revision, modelInvocable: true }],
+      changed: new AbortController().signal,
+      fence: 'fixture-fence',
+    })
+    .mockRejectedValue(gone);
+  ctx.provide('agents', { get: () => agent } as unknown as typeof ctx.agents);
+  ctx.provide('allricePrincipal', {
+    skills: { readCurrent },
+  } as unknown as typeof ctx.allricePrincipal);
+  const catalog = createUserMessage({
+    content: [
+      {
+        type: 'text',
+        text: '<available_skills>\n- `office`: Test\n</available_skills>',
+      },
+    ],
+    source: { kind: 'user' },
+  });
+  const message = {
+    ...catalog,
+    source: {
+      kind: 'skill-catalog',
+      form: 'catalog',
+      entries: [{ name: 'office', description: 'Test' }],
+      allriceCatalogRevisions: [revision],
+    },
+  } as unknown as typeof catalog;
+  const signal = new AbortController().signal;
+  const input = {
+    provider: 'fixture',
+    model: 'fixture',
+    messages: [message],
+    sessionId: id,
+  };
+  try {
+    const prepared = await guard.prepareHistory(input, signal);
+    expect(prepared.request.messages).toContainEqual(message);
+    expect(prepared.fence).toBe('fixture-fence');
+    expect(readCurrent).toHaveBeenCalledTimes(2);
+    await expect(guard.prepareHistory(input, signal)).rejects.toBe(gone);
+    expect(readCurrent).toHaveBeenCalledTimes(4);
+    const denied = Object.assign(new Error('denied'), { code: 'DENIED' });
+    readCurrent.mockRejectedValueOnce(denied);
+    await expect(guard.prepareHistory(input, signal)).rejects.toBe(denied);
+    expect(readCurrent).toHaveBeenCalledTimes(5);
+  } finally {
+    await ctx.fiber.dispose();
+  }
 });

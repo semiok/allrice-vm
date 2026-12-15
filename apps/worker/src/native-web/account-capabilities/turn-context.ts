@@ -444,7 +444,7 @@ export function createGuestTurnContext(input: {
           : undefined;
       const afterStep = staged ? pushed?.usedStep : undefined;
       const includePicker = staged?.authority.route ? true : undefined;
-      const receipt =
+      let receipt =
         afterStep !== undefined
           ? await input.readPrep(
               turn.session.id,
@@ -456,8 +456,37 @@ export function createGuestTurnContext(input: {
             (await input.readPrep(turn.session.id, turn.active, wantsModel)));
       assertAssembly(turn, context);
       assertPushed(turn, pushed);
+      let recoveredBinding: LegacyBinding | undefined;
+      if (
+        receipt !== accountTurnProtocolUnconfirmed &&
+        'status' in receipt &&
+        !pushed
+      ) {
+        recoveredBinding = await readCurrentBinding(turn);
+        assertAssembly(turn, context);
+        if (recoveredBinding.supportsTurnContext) {
+          receipt = await input.readPrep(
+            turn.session.id,
+            turn.active,
+            wantsModel,
+          );
+          assertAssembly(turn, context);
+          if (receipt === accountTurnProtocolUnconfirmed || 'status' in receipt)
+            throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+          if (
+            !isDeepStrictEqual(
+              receipt.sessionBinding.binding,
+              recoveredBinding.binding,
+            )
+          )
+            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        }
+      }
       const unconfirmed = receipt === accountTurnProtocolUnconfirmed;
-      const value = unconfirmed || 'status' in receipt ? undefined : receipt;
+      const value =
+        receipt === accountTurnProtocolUnconfirmed || 'status' in receipt
+          ? undefined
+          : receipt;
       if (pushed && afterStep !== undefined) {
         if (
           !value ||
@@ -472,7 +501,9 @@ export function createGuestTurnContext(input: {
       }
       legacyTurns.delete(signal);
       const current: LegacyBinding =
-        value?.sessionBinding ?? (await readCurrentBinding(turn));
+        value?.sessionBinding ??
+        recoveredBinding ??
+        (await readCurrentBinding(turn));
       const { binding } = current;
       assertAssembly(turn, context);
       if (unconfirmed) {

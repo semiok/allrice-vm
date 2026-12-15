@@ -8,6 +8,7 @@ import {
 } from '@allrice/database/team-task-plugin';
 import {
   DEntryDelegationOriginSchema,
+  readDEntryAdmittedTeamIntent,
   DEntryDelegationStatusSchema,
   type DEntryDelegationToolInputSchema,
   DEntryTeamReturnAuthorizationSchema,
@@ -57,7 +58,6 @@ import {
   type EmployeeInboxTransaction,
 } from '../employee-session-authority.js';
 import type { AccountHostInbox } from './inbox.js';
-import type { AccountHostNative } from './native.js';
 import { denied, unavailable, type Entry } from './state.js';
 import { noteAccountTeamRosterVerified } from './team-lease.js';
 import { accountDelegationBatchLimit } from './wire.js';
@@ -105,7 +105,7 @@ export function withAccountTeamDelegationAuthority<T>(
     history?: AccountTeamToolHistory;
   },
   signal: AbortSignal,
-  readPreference: (signal: AbortSignal) => Promise<unknown>,
+  readPreference: ((signal: AbortSignal) => Promise<unknown>) | undefined,
   issue: (
     issuer: Awaited<ReturnType<typeof requireDEntryDelegationIssuer>> & {
       proof: z.infer<typeof DEntryDelegationOriginSchema>;
@@ -157,22 +157,39 @@ export function withAccountTeamDelegationAuthority<T>(
       await tx`set local lock_timeout = '500ms'`;
       await tx`set local statement_timeout = '1500ms'`;
       await assertDEntryAccountHostWriter(tx, host, true);
-      const [running] = await tx<{ id: string }[]>`
-        select id from allrice_d_entry_task_queue
+      const [running] = await tx<
+        { id: string; input: Record<string, unknown> }[]
+      >`
+        select id,input from allrice_d_entry_task_queue
         where person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
           and native_message_id=${messageId}
           and state='running' and claim_generation=${host.generation}
         for share`;
       if (!running) throw denied();
+      const intent = readDEntryAdmittedTeamIntent(running.input, id);
+      if (
+        intent &&
+        (!intent.enabled ||
+          intent.grantEpoch !== grantEpoch ||
+          intent.preferenceRevision !== preferenceRevision)
+      )
+        throw denied();
       const proof = { runId: running.id, nativeSessionId: id, callId };
       const current = await requireDEntryDelegationIssuer(tx, host, proof);
       const issuerLoginId = current.context.sessionId;
       if (!issuerLoginId) throw denied();
       await requireGrant(tx, current.binding, issuerLoginId);
-      return { ...current, proof, issuerLoginId };
+      return { ...current, proof, issuerLoginId, intent };
     })
     .then(async (issuer) => {
+      if (issuer.intent)
+        return issue(issuer, (tx, binding) =>
+          requireGrant(tx, binding, issuer.issuerLoginId),
+        );
+      if (!readPreference) throw denied();
+      // Legacy authority adapter for callers that already issued the original
+      // delegation. The account Guest entry requires a Host-admitted intent.
       // Read the Guest preference strictly outside PostgreSQL so no PG tx or
       // Quotas/Host/Queue row lock ever waits on remote Guest RPC I/O.
       const verifiedPreferenceVersion = readTeamTaskEmployeeVersion(
@@ -678,11 +695,18 @@ export async function resolveAccountTeamReturn(
     getDatabase(),
     { repeatableRead: true },
   );
-  const confirmPreference = async (checking: AbortSignal) =>
-    teamReturnPreferenceMatches(
-      await readPreference(checking),
-      authorization.preferenceRevision,
-    );
+  const confirmPreference = async (checking: AbortSignal) => {
+    checking.throwIfAborted();
+    const admitted = delivery.admittedTeamIntent;
+    return admitted
+      ? admitted.enabled &&
+          admitted.grantEpoch === authorization.grantEpoch &&
+          admitted.preferenceRevision === authorization.preferenceRevision
+      : teamReturnPreferenceMatches(
+          await readPreference(checking),
+          authorization.preferenceRevision,
+        );
+  };
   if (!snapshot || !(await confirmPreference(signal))) return null;
   const authorized = new Map(
     members.flatMap((member) => {
@@ -721,7 +745,20 @@ export async function resolveAccountTeamReturn(
     const value = await readResults(
       { items: chunk.map(({ request }) => request) },
       signal,
-    );
+    ).catch((error: unknown) => {
+      signal.throwIfAborted();
+      if (
+        !(error instanceof DataAccessError) ||
+        error.code !== 'authorization_denied'
+      )
+        throw error;
+      return {
+        results: chunk.map(() => ({
+          ok: false,
+          error: 'D_ENTRY_DELEGATION_DENIED',
+        })),
+      };
+    });
     const { results } = batchDelegationResultsSchema(
       DEntryDelegationReturnTextLimit,
     ).parse(value);
@@ -774,7 +811,6 @@ export function runAccountTeamDelegation(
   },
   signal: AbortSignal,
   ports: {
-    readPreference: Parameters<typeof withAccountTeamDelegationAuthority>[2];
     receiver?: {
       enrollEmployee(
         context: RequestContext,
@@ -792,7 +828,7 @@ export function runAccountTeamDelegation(
   return withAccountTeamDelegationAuthority(
     input,
     signal,
-    ports.readPreference,
+    undefined,
     async (issuer, requireGrant) => {
       if (request.operation === 'list') {
         const roster = await readPersonAutomationRoster(issuer.context, signal);
@@ -947,10 +983,8 @@ export function runAccountTeamDelegation(
 
 export function createAccountHostDelegate(
   entries: ReadonlyMap<string, Entry>,
-  native: AccountHostNative,
   { taskRuntime }: Pick<AccountHostInbox, 'taskRuntime'>,
 ) {
-  const { call } = native;
   return async function delegate(
     entry: Entry,
     id: string,
@@ -963,7 +997,8 @@ export function createAccountHostDelegate(
     history?: AccountTeamToolHistory,
   ) {
     const { host, guest, owner } = entry;
-    if (!guest || !owner) throw unavailable();
+    if (entries.get(host.personId) !== entry || !guest || !owner)
+      throw unavailable();
     const enrollEmployee = guest.enrollEmployee;
     return runAccountTeamDelegation(
       {
@@ -980,23 +1015,6 @@ export function createAccountHostDelegate(
       {
         rosterVerified: (subjects) =>
           noteAccountTeamRosterVerified(entry, id, grantEpoch, subjects),
-        readPreference: (active) =>
-          call(
-            entry,
-            'read-ant-collab-preference',
-            { id, grantEpoch },
-            active,
-            owner,
-            async (checking) => {
-              checking.throwIfAborted();
-              if (
-                entries.get(host.personId) !== entry ||
-                entry.owner !== owner ||
-                entry.stop.signal.aborted
-              )
-                throw denied();
-            },
-          ),
         receiver: enrollEmployee && {
           enrollEmployee: (context, identity, signal) =>
             enrollEmployee.call(guest, context, identity, signal),

@@ -13,6 +13,14 @@ const { LlmAdapter, isAgentLoopRequest } = await import(
 );
 
 const fixture = dirname(fileURLToPath(import.meta.url));
+const teamIsolationLabel = (message) =>
+  message.content
+    .map(
+      (part) =>
+        part.type === 'text' &&
+        /^MET-308 (D[1-9]|R2-[1-4])$/.exec(part.text)?.[1],
+    )
+    .find(Boolean);
 export const inject = [
   'llm',
   'sessionController',
@@ -38,6 +46,29 @@ export function apply(
     keepaliveHistoryCount = 0,
   } = {},
 ) {
+  const isolationRuns = new Map();
+  ctx.on(
+    'session/event',
+    (session, event) => {
+      if (event.type === 'user/message') {
+        const label = teamIsolationLabel(event.data);
+        if (!label) return;
+        isolationRuns.set(session.id, label);
+        void publish('met308-' + label + '-inbox.json', {
+          messageId: event.data.id,
+          cursor: event.seq,
+        });
+      } else if (event.type === 'turn/end' && isolationRuns.has(session.id)) {
+        const label = isolationRuns.get(session.id);
+        isolationRuns.delete(session.id);
+        void publish('met308-' + label + '-end.json', {
+          reason: event.data.reason.kind,
+          turn: event.data.turn,
+        });
+      }
+    },
+    { global: true },
+  );
   ctx.skills.register({
     name: 'alphaear-stock',
     description:
@@ -112,6 +143,25 @@ export function apply(
 
     async *stream(request) {
       const { sessionId, signal } = request;
+      const isolationRun = isolationRuns.get(sessionId);
+      if (isolationRun && isAgentLoopRequest(request)) {
+        const text = 'MET-308 ' + isolationRun + ' started';
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text };
+        for (;;) {
+          try {
+            await access(join(fixture, 'release-met308'));
+            break;
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+          }
+          await setTimeout(25, undefined, { signal });
+        }
+        yield { type: 'block-end', index: 0, block: { type: 'text', text } };
+        yield { type: 'usage', usage: { inputTokens: 3, outputTokens: 4 } };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+        return;
+      }
       const employee = employeeBySession.get(sessionId);
       if (!isAgentLoopRequest(request) || !employee)
         throw Error('Unexpected model address in workbench fixture');

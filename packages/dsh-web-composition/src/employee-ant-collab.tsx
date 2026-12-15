@@ -55,6 +55,7 @@ export function bindEmployeeAntCollab(
 ): EmployeeTeamTaskDock & NonNullable<NewSessionGuideSources['teamTasks']> {
   type Preference = Awaited<ReturnType<typeof readOrWrite>>;
   type Verified = {
+    employeeId: string;
     installed: boolean;
     granted: boolean;
     enabled: boolean | undefined;
@@ -70,7 +71,9 @@ export function bindEmployeeAntCollab(
     receiptReadFailures: number;
     previewInvalidated: boolean;
   };
-  const employeeViews = new Map<string, Verified>();
+  const rootViews = new Map<string, Verified>();
+  const grantedEmployees = new Set<string>();
+  const invalidatedViews = new Set<string>();
   const composerIntents = new Map<string, ComposerIntent>();
   const composerFailures = new Map<
     string,
@@ -98,9 +101,9 @@ export function bindEmployeeAntCollab(
     listeners.add(listener);
     return () => listeners.delete(listener);
   };
-  const selectedEmployee = () => current?.root.target.employeeInstanceId;
+  const selectedRoot = () => current?.root.target.nativeSessionId;
   const selectedIntent = () => {
-    const id = selectedEmployee();
+    const id = selectedRoot();
     return id ? composerIntents.get(id) : undefined;
   };
   const snapshotOf = () => ({
@@ -115,7 +118,7 @@ export function bindEmployeeAntCollab(
   let snapshot = snapshotOf();
   const composerSnapshotOf = () => {
     const intent = selectedIntent();
-    const employee = selectedEmployee();
+    const rootId = selectedRoot();
     const viewDenied = current === deniedView;
     return {
       ...snapshot,
@@ -125,7 +128,7 @@ export function bindEmployeeAntCollab(
       pending: !!intent,
       viewDenied,
       preview: composerPreview,
-      failure: employee ? composerFailures.get(employee) : undefined,
+      failure: rootId ? composerFailures.get(rootId) : undefined,
     };
   };
   let composerSnapshot = composerSnapshotOf();
@@ -136,7 +139,7 @@ export function bindEmployeeAntCollab(
   }
 
   function clearComposerIntent(intent: ComposerIntent) {
-    const id = intent.root.target.employeeInstanceId;
+    const id = intent.root.target.nativeSessionId;
     if (composerIntents.get(id) !== intent) return;
     composerIntents.delete(id);
     intent.stop.abort();
@@ -151,28 +154,34 @@ export function bindEmployeeAntCollab(
   }
 
   function failComposerIntent(intent: ComposerIntent) {
-    composerFailures.set(intent.root.target.employeeInstanceId, {
+    composerFailures.set(intent.root.target.nativeSessionId, {
       root: intent.root,
       enabled: intent.enabled,
     });
     clearComposerIntent(intent);
   }
 
-  function forgetEmployee(id: string) {
+  function forgetRoot(id: string) {
     const intent = composerIntents.get(id);
     if (intent) clearComposerIntent(intent);
-    employeeViews.delete(id);
+    rootViews.delete(id);
     composerFailures.delete(id);
+    invalidatedViews.delete(id);
   }
 
-  function forgetEmployees() {
+  function forgetRoots() {
     for (const intent of composerIntents.values()) clearComposerIntent(intent);
-    employeeViews.clear();
+    rootViews.clear();
     composerFailures.clear();
+    grantedEmployees.clear();
+    invalidatedViews.clear();
   }
 
   function remember(owns: EmployeeAccountActiveRoot) {
-    employeeViews.set(owns.root.target.employeeInstanceId, {
+    const id = owns.root.target.nativeSessionId;
+    invalidatedViews.delete(id);
+    rootViews.set(id, {
+      employeeId: owns.root.target.employeeInstanceId,
       installed,
       granted,
       enabled: state?.enabled,
@@ -207,7 +216,8 @@ export function bindEmployeeAntCollab(
       retryEntitlement = false;
       installed = plugin.installed;
       if (!hasGrant(plugin, owns)) {
-        forgetEmployee(target.employeeInstanceId);
+        grantedEmployees.delete(target.employeeInstanceId);
+        forgetRoot(target.nativeSessionId);
         granted = false;
         retryable = false;
         state = undefined;
@@ -215,9 +225,10 @@ export function bindEmployeeAntCollab(
         remember(owns);
         return;
       }
+      grantedEmployees.add(target.employeeInstanceId);
       checkedGrant = true;
       // A dismissed guide can cancel an unissued write. Once sent, still
-      // reconcile with the server and publish the authoritative employee state.
+      // reconcile with the server and publish the authoritative root state.
       if (wanted && caller?.aborted) return;
       const observed = preferenceVersion;
       const response = await readOrWrite(target, wanted, request, caller);
@@ -242,7 +253,7 @@ export function bindEmployeeAntCollab(
         }
         composerPreview = undefined;
         remember(owns);
-        if (wanted) channel?.postMessage(target.employeeInstanceId);
+        if (wanted) channel?.postMessage(target.nativeSessionId);
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -253,7 +264,7 @@ export function bindEmployeeAntCollab(
       ) {
         // Navigation retires the read before publishing the next root.
         // A cancelled read says nothing about this employee's last proof.
-        composerPreview = employeeViews.get(target.employeeInstanceId);
+        composerPreview = rootViews.get(target.nativeSessionId);
         state = undefined;
         granted = false;
         retryable = false;
@@ -265,17 +276,16 @@ export function bindEmployeeAntCollab(
       retryable = checkedGrant && !denied;
       const origin =
         selectedIntent()?.root ??
-        composerFailures.get(target.employeeInstanceId)?.root;
-      // A session can retire while a different root of this employee is
-      // finishing a valid write. Only a denial of its own authority cancels it.
+        composerFailures.get(target.nativeSessionId)?.root;
+      // A navigation can replace the active proof while a write is pending.
       if (denied && (!checkedGrant || !origin || origin === owns.root))
-        forgetEmployee(target.employeeInstanceId);
+        forgetRoot(target.nativeSessionId);
       // Keep a previously verified preference for presentation while retrying
       // a failed read. It cannot authorize either entry until revalidated.
       composerPreview = retryable
-        ? employeeViews.get(target.employeeInstanceId)
+        ? rootViews.get(target.nativeSessionId)
         : undefined;
-      if (!composerPreview) employeeViews.delete(target.employeeInstanceId);
+      if (!composerPreview) rootViews.delete(target.nativeSessionId);
       state = undefined;
       granted = false;
       if (!checkedGrant) installed = false;
@@ -294,7 +304,7 @@ export function bindEmployeeAntCollab(
           retryable = false;
           state = restored;
           remember(owns);
-          channel?.postMessage(target.employeeInstanceId);
+          channel?.postMessage(target.nativeSessionId);
         }
       }
     } finally {
@@ -376,10 +386,10 @@ export function bindEmployeeAntCollab(
       if (error instanceof DOMException && error.name === 'AbortError') {
         // While the old root waits for a new selection, read the employee's
         // directory independently. Its actions stay closed until root RPCs resume.
-        reloadEntitlement(employeeViews.get(target.employeeInstanceId));
+        reloadEntitlement(rootViews.get(target.nativeSessionId));
         return;
       }
-      forgetEmployee(target.employeeInstanceId);
+      forgetRoot(target.nativeSessionId);
       reloadEntitlement();
     } finally {
       renewing = false;
@@ -423,15 +433,23 @@ export function bindEmployeeAntCollab(
       target.workspaceId,
     ]);
     if (workspace !== scope) {
-      forgetEmployees();
+      forgetRoots();
       workspace = scope;
       stopPluginChanges?.();
       stopPluginChanges = watchTeamTaskPluginChanges(
         target,
         (_affectsEmployee, employees) => {
           if (employees) {
-            for (const id of employees) forgetEmployee(id);
-          } else forgetEmployees();
+            const affected = new Set(employees);
+            for (const employee of affected) grantedEmployees.delete(employee);
+            for (const [id, view] of rootViews)
+              if (affected.has(view.employeeId)) forgetRoot(id);
+            for (const collection of [composerIntents, composerFailures]) {
+              for (const [id, { root }] of collection)
+                if (affected.has(root.target.employeeInstanceId))
+                  forgetRoot(id);
+            }
+          } else forgetRoots();
           const employee = current?.root.target.employeeInstanceId;
           if (employee && (!employees || employees.includes(employee)))
             reloadEntitlement();
@@ -440,19 +458,20 @@ export function bindEmployeeAntCollab(
       );
       preferenceEvents?.close();
       // Other open tabs receive an invalidation, then read their own authorized
-      // root. No preference values, session identifiers or credentials are sent.
+      // root. The broadcast carries only the root ID inside the account scope.
       preferenceEvents = new BroadcastChannel(
         `allrice.team-task-preference:${scope}`,
       );
       preferenceEvents.onmessage = ({ data }) => {
         if (typeof data !== 'string') return;
-        employeeViews.delete(data);
+        if (rootViews.delete(data) || data === selectedRoot())
+          invalidatedViews.add(data);
         const intent = composerIntents.get(data);
         if (intent) {
           if (composerIntentFinished(intent)) clearComposerIntent(intent);
           else intent.previewInvalidated = true;
         }
-        if (data !== current?.root.target.employeeInstanceId) return;
+        if (data !== current?.root.target.nativeSessionId) return;
         composerPreview = undefined;
         preferenceVersion++;
         preferenceInvalidated = true;
@@ -460,7 +479,19 @@ export function bindEmployeeAntCollab(
         void renewGrant();
       };
     }
-    reloadEntitlement(employeeViews.get(target.employeeInstanceId));
+    const cached = rootViews.get(target.nativeSessionId);
+    reloadEntitlement(
+      cached ??
+        (!invalidatedViews.has(target.nativeSessionId) &&
+        grantedEmployees.has(target.employeeInstanceId)
+          ? {
+              employeeId: target.employeeInstanceId,
+              installed: true,
+              granted: true,
+              enabled: undefined,
+            }
+          : undefined),
+    );
   }
 
   const stop = selection.subscribe(refresh);
@@ -490,7 +521,7 @@ export function bindEmployeeAntCollab(
   }
   function toggleComposer(owns: EmployeeAccountActiveRoot) {
     if (!ownsCurrent(owns) || !composerSnapshot.canToggle) return;
-    const id = owns.root.target.employeeInstanceId;
+    const id = owns.root.target.nativeSessionId;
     composerFailures.delete(id);
     let intent = composerIntents.get(id);
     if (intent) intent.enabled = !intent.enabled;
@@ -512,8 +543,8 @@ export function bindEmployeeAntCollab(
         'abort',
         () => {
           if (composerIntents.get(id) === pending) {
-            forgetEmployee(id);
-            if (selectedEmployee() === id) reloadEntitlement();
+            forgetRoot(id);
+            if (selectedRoot() === id) reloadEntitlement();
           }
         },
         { once: true },
@@ -526,7 +557,7 @@ export function bindEmployeeAntCollab(
 
   async function writeComposerIntent(intent: ComposerIntent) {
     const target = intent.root.target;
-    const id = target.employeeInstanceId;
+    const id = target.nativeSessionId;
     const { signal } = intent;
     if (intent.writing || signal.aborted) return;
     let reload = false;
@@ -562,7 +593,7 @@ export function bindEmployeeAntCollab(
         );
         if (signal.aborted) return;
         if (denied || (reply && reply.grantEpoch !== previous.grantEpoch)) {
-          forgetEmployee(id);
+          forgetRoot(id);
           reload = true;
           return;
         }
@@ -582,12 +613,13 @@ export function bindEmployeeAntCollab(
         intent.receiptReadFailures = 0;
         intent.preference = reply;
         const verified = {
+          employeeId: target.employeeInstanceId,
           installed: true,
           granted: true,
           enabled: reply.enabled,
         };
-        if (!intent.previewInvalidated) employeeViews.set(id, verified);
-        if (selectedEmployee() === id && !intent.previewInvalidated) {
+        if (!intent.previewInvalidated) rootViews.set(id, verified);
+        if (selectedRoot() === id && !intent.previewInvalidated) {
           if (granted && state?.grantEpoch === reply.grantEpoch) {
             if (state.revision <= reply.revision)
               state = { ...reply, rootProof: state.rootProof };
@@ -600,11 +632,11 @@ export function bindEmployeeAntCollab(
           failComposerIntent(intent);
         }
       }
-      if (selectedEmployee() !== id || granted) clearComposerIntent(intent);
+      if (selectedRoot() !== id || granted) clearComposerIntent(intent);
     } finally {
       intent.writing = false;
-      if (selectedEmployee() === id) {
-        if (reload) reloadEntitlement(employeeViews.get(id));
+      if (selectedRoot() === id) {
+        if (reload) reloadEntitlement(rootViews.get(id));
         else if (!granted && !busy && !retryEntitlement) void load();
         else {
           publish();
@@ -649,7 +681,7 @@ export function bindEmployeeAntCollab(
               >
                 <span>团队任务</span>
                 <Switch
-                  label="当前员工的团队任务"
+                  label="当前会话的团队任务"
                   className={styles.switch}
                   checked={active.enabled === true}
                   disabled={!active.canToggle}
@@ -665,7 +697,7 @@ export function bindEmployeeAntCollab(
                     : '暂时无法确认团队任务已关闭，请重试。'
                 }
                 onDone={() => {
-                  const id = owns.root.target.employeeInstanceId;
+                  const id = owns.root.target.nativeSessionId;
                   if (composerFailures.get(id) === active.failure) {
                     composerFailures.delete(id);
                     publish();
@@ -686,7 +718,7 @@ export function bindEmployeeAntCollab(
     document.removeEventListener('visibilitychange', onForeground);
     stopPluginChanges?.();
     preferenceEvents?.close();
-    forgetEmployees();
+    forgetRoots();
     read?.abort();
     current?.signal.removeEventListener('abort', refresh);
     current = null;
@@ -753,7 +785,7 @@ export function bindEmployeeAntCollab(
         return;
       if (request.aborted || !snapshot.granted || !plugin) return false;
       if (hasGrant(plugin, root)) return true;
-      forgetEmployee(root.root.target.employeeInstanceId);
+      forgetRoot(root.root.target.nativeSessionId);
       reloadEntitlement();
       return false;
     },

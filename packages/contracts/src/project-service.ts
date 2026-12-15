@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { TimestampSchema, UuidSchema } from './common.ts';
+import { TimestampSchema, UuidSchema, ToolObjectIdSchema } from './common.ts';
 import { ChecksumSchema } from './runs.ts';
 import {
   ProjectVersionRefSchema,
@@ -99,16 +99,22 @@ export const ProjectServiceViewSchema = z
 export type ProjectServiceView = z.infer<typeof ProjectServiceViewSchema>;
 export const ProjectServiceControlInputSchema = z.discriminatedUnion('action', [
   z
-    .object({ action: z.literal('service_status'), serviceId: UuidSchema })
+    .object({
+      action: z.literal('service_status'),
+      serviceId: ToolObjectIdSchema,
+    })
     .strict(),
   z
-    .object({ action: z.literal('service_stop'), serviceId: UuidSchema })
+    .object({
+      action: z.literal('service_stop'),
+      serviceId: ToolObjectIdSchema,
+    })
     .strict(),
   z
     .object({
       action: z.literal('service_renew'),
-      serviceId: UuidSchema,
-      requestId: UuidSchema,
+      serviceId: ToolObjectIdSchema,
+      requestId: ToolObjectIdSchema,
       leaseMs: z
         .number()
         .int()
@@ -119,8 +125,8 @@ export const ProjectServiceControlInputSchema = z.discriminatedUnion('action', [
   z
     .object({
       action: z.literal('service_sync'),
-      serviceId: UuidSchema,
-      requestId: UuidSchema,
+      serviceId: ToolObjectIdSchema,
+      requestId: ToolObjectIdSchema,
       expectedProject: ProjectVersionRefSchema,
       project: ProjectVersionRefSchema,
     })

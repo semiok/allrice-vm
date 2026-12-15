@@ -1,5 +1,6 @@
 import {
   memoryActionParameters,
+  ToolObjectIdSchema,
   brandMediaTools,
   ImageToolInputSchema,
   ReferenceSearchInputSchema,
@@ -30,12 +31,34 @@ import {
   type FrozenMcpTool,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { marketHistoryIntervals, marketHistoryRanges } from '../market-data.js';
 import { CloudToolInputSchema } from '../cloud-runner/tool-input.js';
 import { BrowserWorkspaceToolInputSchema } from '../browser-control/tool-input.js';
 import { LocalBrowserToolInputSchema } from '../browser-control/local-tool-input.js';
 import { LocalPreviewOpenInputSchema } from '@allrice/contracts';
 import { localFileToolDefinitions } from './local-file-definitions.js';
 
+const marketSymbol = z
+  .string()
+  .trim()
+  .min(1)
+  .max(32)
+  .regex(/^[A-Za-z0-9^.=-]+$/);
+export const researchToolArgumentSchemas = {
+  'wechat.article.search': z.strictObject({
+    query: z.string().trim().min(1).max(200),
+    limit: z.int().min(1).max(10).optional(),
+  }),
+  'wechat.article.read': z.strictObject({
+    url: z.url().regex(/^https:\/\/mp\.weixin\.qq\.com(?=[:/]|$)/i),
+  }),
+  'market.quote': z.strictObject({ symbol: marketSymbol }),
+  'market.history': z.strictObject({
+    symbol: marketSymbol,
+    range: z.enum(marketHistoryRanges).optional(),
+    interval: z.enum(marketHistoryIntervals).optional(),
+  }),
+};
 export type RiceToolRisk = AllRiceToolRisk;
 
 // Visibility is not authorization. Native DSH selects these adapters, but every
@@ -128,8 +151,8 @@ export const riceToolDefinitions = [
     inputSchema: {
       type: 'object',
       properties: {
-        artifactId: { type: 'string', format: 'uuid' },
-        fileName: { type: 'string' },
+        artifactId: z.toJSONSchema(ToolObjectIdSchema),
+        fileName: { type: 'string', minLength: 1, maxLength: 120 },
         parentObjectId: { type: 'string', format: 'uuid' },
       },
       required: ['artifactId', 'fileName'],
@@ -383,54 +406,35 @@ export const riceToolDefinitions = [
     name: 'wechat.article.search',
     description:
       '在云端搜索微信公众号公开文章，返回标题、公众号、发布日期、摘要和可读取的原文链接。不需要 AllRice 助手。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', minLength: 1, maxLength: 200 },
-        limit: { type: 'integer', minimum: 1, maximum: 10 },
-      },
-      required: ['query'],
-      additionalProperties: false,
-    },
+    inputSchema: z.toJSONSchema(
+      researchToolArgumentSchemas['wechat.article.search'],
+      { io: 'input' },
+    ),
   },
   {
     name: 'wechat.article.read',
     description:
       '在云端读取微信公众号公开文章正文与元数据。只接受 mp.weixin.qq.com 公开文章链接，不访问登录或私有内容。',
-    inputSchema: {
-      type: 'object',
-      properties: { url: { type: 'string', format: 'uri' } },
-      required: ['url'],
-      additionalProperties: false,
-    },
+    inputSchema: z.toJSONSchema(
+      researchToolArgumentSchemas['wechat.article.read'],
+      { io: 'input' },
+    ),
   },
   {
     name: 'market.quote',
     description:
       '查询股票、指数、ETF、汇率、加密货币或商品的公开最新行情、涨跌和 52 周区间。使用 Yahoo Finance 公开只读数据。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        symbol: { type: 'string', minLength: 1, maxLength: 32 },
-      },
-      required: ['symbol'],
-      additionalProperties: false,
-    },
+    inputSchema: z.toJSONSchema(researchToolArgumentSchemas['market.quote'], {
+      io: 'input',
+    }),
   },
   {
     name: 'market.history',
     description:
       '查询股票、指数、ETF、汇率、加密货币或商品的公开历史 OHLCV 行情。使用 Yahoo Finance 公开只读数据。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        symbol: { type: 'string', minLength: 1, maxLength: 32 },
-        range: { type: 'string', maxLength: 8 },
-        interval: { type: 'string', maxLength: 8 },
-      },
-      required: ['symbol'],
-      additionalProperties: false,
-    },
+    inputSchema: z.toJSONSchema(researchToolArgumentSchemas['market.history'], {
+      io: 'input',
+    }),
   },
   ...(['generate', 'edit'] as const).map((action) => ({
     name: `image.${action}` as const,
@@ -487,7 +491,8 @@ export const riceToolDefinitions = [
         parentObjectId: {
           type: 'string',
           format: 'uuid',
-          description: '修改既有交付物时传入上一版 objectId；新交付物不传。',
+          description:
+            '修改既有交付物时传入真实的上一版 objectId；新交付物省略。',
         },
         changeSummary: {
           type: 'string',
@@ -502,6 +507,35 @@ export const riceToolDefinitions = [
         { required: ['officePdf'] },
       ],
       allOf: [
+        {
+          if: { required: ['changeSummary', 'parentObjectId'] },
+          then: {
+            properties: { parentObjectId: z.toJSONSchema(ToolObjectIdSchema) },
+          },
+        },
+        {
+          if: {
+            required: ['python', 'parentObjectId'],
+            properties: {
+              python: {
+                type: 'object',
+                anyOf: [
+                  {
+                    required: ['changeSummary'],
+                    properties: { changeSummary: { type: 'string' } },
+                  },
+                  {
+                    required: ['sourceObjectId'],
+                    properties: { sourceObjectId: { type: 'string' } },
+                  },
+                ],
+              },
+            },
+          },
+          then: {
+            properties: { parentObjectId: z.toJSONSchema(ToolObjectIdSchema) },
+          },
+        },
         {
           if: { required: ['officePdf'] },
           then: { properties: { format: { const: 'pdf' } } },

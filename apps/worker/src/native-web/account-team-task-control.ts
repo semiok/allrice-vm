@@ -9,13 +9,11 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   isAccountBrandMediaAiRoot,
-  type DEntryAccountHostStore,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
 import {
   readTeamTaskPluginGrant,
-  withTeamTaskEmployeeMutation,
-  withTeamTaskEmployeeReadback,
+  withTeamTaskRootPreference,
 } from '@allrice/database/team-task-plugin';
 import type { z } from 'zod';
 import {
@@ -30,7 +28,6 @@ const storedPreference = accountAntCollabStateSchema
 
 export async function runAccountTeamTaskControl(input: {
   host: DEntryAccountHostKey;
-  store: Pick<DEntryAccountHostStore, 'withWriter'>;
   context: RequestContext;
   rootSessionId: string;
   state: AccountTeamTaskState | undefined;
@@ -48,15 +45,8 @@ export async function runAccountTeamTaskControl(input: {
     },
   ): Promise<unknown>;
 }) {
-  const {
-    host,
-    store,
-    context,
-    rootSessionId,
-    state,
-    signal,
-    readbackGrantEpoch,
-  } = input;
+  const { host, context, rootSessionId, state, signal, readbackGrantEpoch } =
+    input;
   const expectedGrant = state?.grantEpoch ?? readbackGrantEpoch;
   const denied = () => new DataAccessError('authorization_denied');
   const verify = () =>
@@ -89,10 +79,8 @@ export async function runAccountTeamTaskControl(input: {
         if (!grant) throw denied();
         return { epoch: grant, employee: origin.session };
       },
-      // The model holds a shared Host pin through its first provider write.
-      // A status read needs the current carrier and grant on both sides of the
-      // Guest call. Only a toggle needs the exclusive Host writer.
-      state ? (run) => store.withWriter(host, ({ tx }) => run(tx)) : undefined,
+      // Preference control never competes with a provider's Host writer.
+      // The exact carrier and grant are checked on both sides of Guest I/O.
     );
   const began = performance.now();
   let phase = 'authority-before';
@@ -115,10 +103,14 @@ export async function runAccountTeamTaskControl(input: {
         }),
       });
     phase = 'guest-control';
-    const reply = state
-      ? await withTeamTaskEmployeeMutation(employee, signal, invoke)
-      : readbackGrantEpoch
-        ? await withTeamTaskEmployeeReadback(employee, signal, invoke)
+    const reply =
+      state || readbackGrantEpoch
+        ? await withTeamTaskRootPreference(
+            employee,
+            state ? 'mutation' : 'readback',
+            signal,
+            invoke,
+          )
         : await invoke();
     phase = 'authority-after';
     if ((await verify()).epoch !== epoch) throw denied();

@@ -1,5 +1,6 @@
 import {
   UuidSchema,
+  readDEntryAdmittedTeamIntent,
   type DEntryEmployeeSessionBinding,
   type RequestContext,
 } from '@allrice/contracts';
@@ -106,9 +107,10 @@ export async function pushAccountTurnPreparation(input: {
             workspace_id: string;
             employee_instance_id: string;
             thread_id: string;
+            input: Record<string, unknown>;
           }[]
         >`
-          select id, login_session_id, workspace_id, employee_instance_id, thread_id
+          select id, login_session_id, workspace_id, employee_instance_id, thread_id, input
           from allrice_d_entry_task_queue
           where source='prompt'
             and person_id=${host.personId} and organization_id=${host.organizationId}
@@ -188,7 +190,12 @@ export async function pushAccountTurnPreparation(input: {
           tx,
           context,
         );
+        const teamIntent = readDEntryAdmittedTeamIntent(
+          armed.input ?? {},
+          binding.nativeSessionId,
+        );
         const preparation = {
+          ...(teamIntent && { teamIntent }),
           sessionBinding: {
             binding: { ...binding, parentNativeSessionId: null },
             peerEmployeeIds: [],
@@ -365,7 +372,7 @@ async function readPreparedVocational(
 }
 
 export function readAccountTurnContext(
-  entry: Pick<Entry, 'adapter' | 'stop'>,
+  entry: Pick<Entry, 'adapter' | 'stop' | 'host'>,
   binding: DEntryEmployeeSessionBinding,
   body: AccountTurnContextCommand,
   requestId: string,
@@ -384,15 +391,47 @@ export function readAccountTurnContext(
     async (active) => {
       const adapter = entry.adapter;
       const readBinding = turnBindingRead(binding, requestId);
-      const sessionBinding = await awaitAccountAuthorityRead(
+      const observed = await awaitAccountAuthorityRead(
         active,
-        () => probeAccountTurnBinding(active, readBinding, verifyCurrentHost),
+        () =>
+          probeAccountTurnBinding(
+            active,
+            async (tx, checking) => {
+              const sessionBinding = await readBinding(tx, checking);
+              if (body.command !== 'read-turn-prep') return { sessionBinding };
+              // A4 owns the single admitted native occurrence for this root.
+              // Rebuild the same intent after resume or when no push was staged.
+              const [task, conflicting] = await tx<
+                { input: Record<string, unknown> }[]
+              >`
+            select input from allrice_d_entry_task_queue
+            where person_id=${binding.personId} and organization_id=${binding.organizationId}
+              and vm_id=${binding.vmId} and workspace_id=${binding.workspaceId}
+              and employee_instance_id=${binding.employeeInstanceId}
+              and native_session_id=${binding.nativeSessionId} and thread_id=${binding.threadId}
+              and claim_generation=${entry.host.generation}
+              and state in ('dispatching','running','recovering') and source='prompt'
+            limit 2`;
+              if (conflicting) throw denied();
+              return {
+                sessionBinding,
+                teamIntent:
+                  task &&
+                  readDEntryAdmittedTeamIntent(
+                    task.input,
+                    binding.nativeSessionId,
+                  ),
+              };
+            },
+            verifyCurrentHost,
+          ),
         (error) =>
           !accountVmShortReadPoolBusy(error) &&
           accountAuthorityTemporarilyUnavailable(error),
       );
-      if (sessionBinding === accountTurnBindingBlocked)
+      if (observed === accountTurnBindingBlocked)
         return accountTurnBindingPending;
+      const { sessionBinding, teamIntent } = observed;
 
       const verifyBeforeModelRetry = async (
         active: AbortSignal,
@@ -470,6 +509,7 @@ export function readAccountTurnContext(
             }),
           },
           ...modelReceipt(selected),
+          ...(teamIntent && { teamIntent }),
           brandMediaGrant,
         };
       } catch (error) {

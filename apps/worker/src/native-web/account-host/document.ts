@@ -347,7 +347,6 @@ export function createAccountHostDocument(
       ) {
         return runAccountTeamTaskControl({
           host: entry.host,
-          store: input.store,
           context,
           rootSessionId,
           state,

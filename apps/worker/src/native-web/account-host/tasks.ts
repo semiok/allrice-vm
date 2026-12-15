@@ -1,7 +1,4 @@
-import {
-  readTeamTaskPluginGrant,
-  readTeamTaskEmployeeVersion,
-} from '@allrice/database/team-task-plugin';
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -16,6 +13,7 @@ import {
 import { reconcileAdoptedBrandMediaImage } from '../account-brand-media-image-meter.js';
 import {
   DEntryDelegationOriginSchema,
+  readDEntryAdmittedTeamIntent,
   DEntryTeamReturnAuthorizationSchema,
   BrandMediaAiTicketSchema,
   sameDEntryAccountVm,
@@ -410,7 +408,7 @@ export function createAccountHostTaskRuntime(
       tx: EmployeeInboxTransaction,
       task: DEntryTaskClaim,
       signal: AbortSignal,
-      replayPreferenceVersion?: number,
+      pin = false,
     ) {
       const origin = DEntryDelegationOriginSchema.parse(task.input.delegation);
       const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
@@ -436,20 +434,39 @@ export function createAccountHostTaskRuntime(
               workspaceId: binding.workspaceId,
             },
             tx,
-            replayPreferenceVersion !== undefined,
+            pin,
           )
         )?.writable
       )
         throw denied();
-      if (replayPreferenceVersion !== undefined) {
+      if (pin) {
         if (!authorization.success) throw denied();
         await lockAccountTeamDelegationSender(
           tx,
           entry.host,
           binding,
           authorization.data.grantEpoch,
-          replayPreferenceVersion,
         );
+        const [lead] = await tx<{ input: Record<string, unknown> }[]>`
+          select input from allrice_d_entry_task_queue
+          where id=${origin.runId} and source='prompt' and person_id=${task.personId}
+            and organization_id=${task.organizationId} and vm_id=${task.vmId}
+            and native_session_id=${origin.nativeSessionId} and thread_id=${binding.threadId}
+            and employee_instance_id=${binding.employeeInstanceId}
+            and workspace_id=${binding.workspaceId} and login_session_id=${task.loginSessionId}
+          for share nowait`;
+        if (!lead) throw denied();
+        const intent = readDEntryAdmittedTeamIntent(
+          lead.input,
+          origin.nativeSessionId,
+        );
+        if (
+          intent &&
+          (!intent.enabled ||
+            intent.grantEpoch !== authorization.data.grantEpoch ||
+            intent.preferenceRevision !== authorization.data.preferenceRevision)
+        )
+          throw denied();
       } else if (
         authorization.success &&
         (await readTeamTaskPluginGrant(tx, binding)) !==
@@ -995,37 +1012,10 @@ export function createAccountHostTaskRuntime(
             if (!staged) return noAcceptance(retryable);
           }
           const readTeamPreference = readStoredTeamPreference(entry, owner);
-          const replay =
-            source === 'delegation' && task.input[dispatchReplayedKey] === true
-              ? await withDatabaseShortRead(
-                  preparing,
-                  (tx, active) => currentDelegationGrant(tx, task, active),
-                  getDatabase(),
-                )
-              : undefined;
-          const replayPreferenceVersion =
-            replay && readTeamTaskEmployeeVersion(replay.binding);
-          if (replay) {
-            if (!replay.authorization || replayPreferenceVersion! % 2 !== 0)
-              throw denied();
-            const preference = z
-              .strictObject({
-                enabled: z.boolean(),
-                revision: z.int().nonnegative(),
-              })
-              .parse(
-                await readTeamPreference(
-                  replay.binding.nativeSessionId,
-                  replay.authorization.grantEpoch,
-                  preparing,
-                ),
-              );
-            if (
-              !preference.enabled ||
-              preference.revision !== replay.authorization.preferenceRevision
-            )
-              throw denied();
-          }
+          const replayDelegation =
+            source === 'delegation' &&
+            task.input[dispatchReplayedKey] === true &&
+            task.input.teamReturnToLead !== true;
           stage = 'team-return-preparation';
           const report =
             task.input.teamReturnToLead === true
@@ -1168,13 +1158,13 @@ export function createAccountHostTaskRuntime(
                 tx: EmployeeInboxTransaction,
               ) => {
                 await assertEmployeeInboxClaim(tx, entry.host, task, active);
-                if (replayPreferenceVersion !== undefined)
-                  await currentDelegationGrant(
-                    tx,
-                    task,
-                    active,
-                    replayPreferenceVersion,
-                  );
+                if (
+                  replayDelegation ||
+                  (source === 'delegation' &&
+                    task.input.teamReturnToLead !== true &&
+                    task.input.teamReturnAuthorization)
+                )
+                  await currentDelegationGrant(tx, task, active, true);
                 if (task.input.brandMediaAi)
                   await assertBrandMediaAiTicket(
                     tx,
@@ -2238,6 +2228,34 @@ export function createAccountHostTaskRuntime(
         async assertBuiltinModule() {
           throw denied();
         },
+      },
+      async readTeamIntent(binding, signal) {
+        const grantEpoch = await withDatabaseShortRead(
+          signal,
+          (tx) => readTeamTaskPluginGrant(tx, binding),
+          getDatabase(),
+        );
+        const rootSessionId = binding.nativeSessionId;
+        if (!grantEpoch)
+          return { rootSessionId, enabled: false, preferenceRevision: 0 };
+        const { enabled, revision } = z
+          .object({
+            enabled: z.boolean(),
+            revision: z.int().nonnegative(),
+          })
+          .parse(
+            await readStoredTeamPreference(entry, owner)(
+              rootSessionId,
+              grantEpoch,
+              signal,
+            ),
+          );
+        return {
+          rootSessionId,
+          enabled,
+          grantEpoch,
+          preferenceRevision: revision,
+        };
       },
       authorizePrompt: (context, id, signal) =>
         authority.authorizeEnqueue(context, entry.host, id, signal),

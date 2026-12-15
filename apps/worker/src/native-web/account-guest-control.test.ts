@@ -39,7 +39,7 @@ import {
 } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   assertAccountModelWriteDeadline,
@@ -58,7 +58,10 @@ import {
 } from './account-guest-control.js';
 import { accountModelAdapterForGuest } from './account-model-selection.js';
 import { accountModelSyncCapability } from './account-capabilities/model-wire.js';
-import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
+import {
+  createAccountGuestTurnReader,
+  readAccountGuestSessionProjection,
+} from './account-capabilities/guest-control.js';
 import {
   accountTurnBindingPending,
   accountTurnContextCommands,
@@ -566,7 +569,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   };
   const secret = 'a'.repeat(64);
   const seen: string[] = [];
-  let bindingPending = false;
+  let bindingPending: false | 'once' | 'persistent' = false;
   const reverse = createServer(async (request, reply) => {
     try {
       const chunks: Buffer[] = [];
@@ -601,12 +604,14 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
         sessionBinding: { binding, peerEmployeeIds: [] },
         modelRoute: route,
       };
+      const pending = body.command === 'read-turn-prep' && bindingPending;
+      if (pending === 'once') bindingPending = false;
       reply
         .writeHead(200, { 'content-type': 'application/json' })
         .end(
           JSON.stringify(
             body.command === 'read-turn-prep'
-              ? bindingPending
+              ? pending
                 ? accountTurnBindingPending
                 : { ...dispatch, brandMediaGrant: null }
               : dispatch,
@@ -641,6 +646,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       binding.preset.agentPreset,
     );
     const services = {
+      workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => binding.preset.agentPreset },
       agents: { get: (id: string) => (id === agent.id ? agent : undefined) },
       attachments: { publish() {} },
@@ -723,7 +729,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       ),
     ).resolves.toEqual({ config: 'configured', model: route });
     expect(seen).toEqual(['read-turn-prep', 'read-turn-dispatch']);
-    bindingPending = true;
+    bindingPending = 'persistent';
     seen.length = 0;
     const releaseVocational = await ready.setVocationalTools(
       [],
@@ -731,15 +737,29 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
     );
     const context = { agent, scope: agent, signal };
     try {
+      const assemble = vi.fn();
+      await expect(ready.withTurnPrep(context, assemble)).rejects.toThrow(
+        'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+      );
+      expect(assemble).not.toHaveBeenCalled();
+      expect(seen).toEqual([
+        'read-turn-prep',
+        'read-session',
+        'read-turn-prep',
+      ]);
+
+      bindingPending = 'once';
+      seen.length = 0;
       await expect(
         ready.withTurnPrep(context, async (model) => {
-          expect(model).toBeUndefined();
+          expect(model).toEqual(route);
           return ctx.systemPrompt.assemble(context);
         }),
       ).resolves.toHaveProperty('tools');
       expect(seen).toEqual([
         'read-turn-prep',
         'read-session',
+        'read-turn-prep',
         'read-session:projection',
       ]);
     } finally {
@@ -840,6 +860,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     await ctx.plugin(SkillRegistry, {});
     await ctx.plugin(ToolRuntime, {});
     const services = {
+      workspaceRegistry: { list: () => [] },
       agentPresets: {
         composedPreset: () => binding.preset.agentPreset,
         register: async (definition: PresetDefinition) => {
@@ -1007,7 +1028,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     );
     expect(proveResponse.status).toBe(200);
     await expect(proveResponse.json()).resolves.toMatchObject({
-      value: { toolPrompt: 'account-employee-tool-prompt-v22' },
+      value: { toolPrompt: 'account-employee-tool-prompt-v23' },
     });
   } finally {
     await ctx.fiber.dispose();
@@ -2579,6 +2600,7 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
   const deniedSession = SessionId('delegation-denied');
   const frozenSession = SessionId('delegation-frozen');
   const missingSession = SessionId('delegation-missing');
+  let rejectProjection = false;
   const reverse = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
@@ -2588,6 +2610,11 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
         args: { id?: string; ids?: string[] };
       };
       reverseCalls.push({ command: body.command, args: body.args });
+      if (rejectProjection) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'DENIED' }));
+        return;
+      }
       if (body.command === 'read-sessions') {
         const ids = body.args.ids ?? [];
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -2669,6 +2696,7 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
     await ctx.plugin(SkillRegistry, {});
     await ctx.plugin(ToolRuntime, {});
     const services = {
+      workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => 'fixture' },
       agents: { get: () => undefined },
       attachments: { publish() {} },
@@ -2820,6 +2848,20 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
     expect(legacy.status).toBe(200);
     expect(await legacy.json()).toEqual({ value: 'Batch delegation reply' });
     expect(reverseCalls.at(-1)?.command).toBe('read-session');
+    rejectProjection = true;
+    const item = {
+      id: allowedSession,
+      messageId: prompt.id,
+      requestId: original.requestId,
+    };
+    for (const [command, args] of [
+      ['read-delegation-result', item],
+      ['read-delegation-results', { items: [item] }],
+    ] as const) {
+      const rejected = await callControl(command, args);
+      expect(rejected.status).toBe(200);
+      expect(await rejected.json()).toEqual({ guestRead: 'DENIED' });
+    }
   } finally {
     await ctx.fiber.dispose();
     reverse.closeAllConnections();
@@ -2965,6 +3007,7 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
       binding.preset.agentPreset,
     );
     const services = {
+      workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => binding.preset.agentPreset },
       agents: {
         get: (id: string) =>
@@ -3504,7 +3547,7 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
           inputModalities: imageSupported ? ['text', 'image'] : ['text'],
         }),
       },
-      workspaceRegistry: { archivedSessionIds: [] },
+      workspaceRegistry: { archivedSessionIds: [], list: () => [] },
       attachments: {
         publish() {},
         admitPromptContent: async (parts: unknown[]) => parts,
@@ -3682,3 +3725,78 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+describe.each(['read-session', 'read-sessions'] as const)(
+  '%s error contract',
+  (command) => {
+    it.each([
+      [401, undefined, 'INVALID_RESPONSE'],
+      [403, undefined, 'INVALID_RESPONSE'],
+      [403, 'DENIED', 'DENIED'],
+      [404, undefined, 'INVALID_RESPONSE'],
+      [409, undefined, 'UNAVAILABLE'],
+      [429, undefined, 'UNAVAILABLE'],
+      [502, 'UNAVAILABLE', 'UNAVAILABLE'],
+    ])(
+      'classifies HTTP %s with domain code %s',
+      async (status, code, expected) => {
+        const send = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(async () =>
+            code
+              ? Response.json({ code }, { status })
+              : new Response(null, { status }),
+          );
+        const signal = new AbortController().signal;
+        try {
+          await expect(
+            readAccountGuestSessionProjection(
+              accountReverse,
+              command,
+              {},
+              signal,
+              signal,
+              (value) => value,
+            ),
+          ).rejects.toMatchObject({ code: expected });
+          expect(send).toHaveBeenCalledTimes(status === 502 ? 2 : 1);
+        } finally {
+          send.mockRestore();
+        }
+      },
+    );
+
+    it('recovers one connection reset and preserves later transport and cancellation failures', async () => {
+      const reset = Object.assign(new Error('reset'), { code: 'ECONNRESET' });
+      const send = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValueOnce(reset)
+        .mockResolvedValueOnce(Response.json({ valid: true }))
+        .mockRejectedValue(reset);
+      const caller = new AbortController();
+      const lifetime = new AbortController();
+      const read = () =>
+        readAccountGuestSessionProjection(
+          accountReverse,
+          command,
+          {},
+          caller.signal,
+          lifetime.signal,
+          (value) => value,
+        );
+      try {
+        await expect(read()).resolves.toMatchObject({ value: { valid: true } });
+        await expect(read()).rejects.toMatchObject({
+          code: 'UNAVAILABLE',
+          cause: reset,
+        });
+        expect(send).toHaveBeenCalledTimes(4);
+        caller.abort();
+        await expect(read()).rejects.toBe(caller.signal.reason);
+        expect(send).toHaveBeenCalledTimes(4);
+      } finally {
+        send.mockRestore();
+      }
+    });
+  },
+);

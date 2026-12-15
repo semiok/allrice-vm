@@ -724,3 +724,36 @@ it('wakes a sleeping reconnect in ready(), throws AccountToolLeaseUnconfirmedErr
     }
   }
 }, 45_000);
+
+it('keeps same-employee roots independently leased until each sees real grant withdrawal', async () => {
+  const a = fixture();
+  const b = fixture();
+  try {
+    await vi.waitFor(() => {
+      expect(a.open).toHaveBeenCalledOnce();
+      expect(b.open).toHaveBeenCalledOnce();
+    });
+    const epoch = a.snapshot.team;
+    const other = { ...b.snapshot, team: epoch };
+    a.send(a.snapshot);
+    b.send(other);
+    await Promise.all([
+      a.leases.ready(a.agent, AbortSignal.timeout(1000)),
+      b.leases.ready(b.agent, AbortSignal.timeout(1000)),
+    ]);
+    const first = a.leases.read(a.agent, 'team')!;
+    const second = b.leases.read(b.agent, 'team')!;
+    // A new local preference does not change a lease frame. A heartbeat
+    // on one socket must preserve both original grant signals.
+    a.send({ type: 'heartbeat' });
+    b.send(other);
+    expect(first.signal.aborted || second.signal.aborted).toBe(false);
+    a.send({ ...a.snapshot, team: null });
+    await vi.waitFor(() => expect(first.signal.aborted).toBe(true));
+    expect(second.signal.aborted).toBe(false);
+    b.send({ ...other, team: null });
+    await vi.waitFor(() => expect(second.signal.aborted).toBe(true));
+  } finally {
+    await Promise.all([a.leases.close(), b.leases.close()]);
+  }
+});

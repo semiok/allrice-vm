@@ -1169,7 +1169,7 @@ async function assertTeamRestored(
 
   // A write within the same grant must keep already-open history visible.
   const teamSwitch = page.getByRole('switch', {
-    name: '当前员工的团队任务',
+    name: '当前会话的团队任务',
     exact: true,
   });
   const beforeToggle = reads.sources.length;

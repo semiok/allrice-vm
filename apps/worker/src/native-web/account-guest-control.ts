@@ -69,12 +69,15 @@ import {
   logAccountAttachment,
 } from './attachment-diagnostics.js';
 import {
+  authorizeAccountGuestGoalRound,
   createAccountGuestBrandMedia,
   createAccountGuestDelegationTool,
   createAccountGuestTurnReader,
   postAccountGuestControl,
   readAccountAntCollabStatus,
   readAccountGuestSessionBinding,
+  readAccountGuestSessionProjection,
+  AccountGuestReadError,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
   readAccountGuestVocationalTools,
@@ -501,70 +504,24 @@ export async function apply(ctx: Context, config: Configuration) {
     signal: AbortSignal,
   ): Promise<{ allowed: Set<string>; frozen: Set<string> }> {
     if (!ids.length) return { allowed: new Set(), frozen: new Set() };
-    signal.throwIfAborted();
-    closing.signal.throwIfAborted();
-    const active = new AbortController();
-    const cancel = () => active.abort(signal.reason);
-    const revoke = () => active.abort(closing.signal.reason);
-    signal.addEventListener('abort', cancel, { once: true });
-    closing.signal.addEventListener('abort', revoke, { once: true });
-    try {
-      let retried = false;
-      for (;;) {
-        try {
-          const response = await postAccountGuestControl(
-            config,
-            'read-sessions',
-            { ids },
-            active.signal,
-          );
-          active.signal.throwIfAborted();
-          if (!response.ok) {
-            await response.body?.cancel().catch(() => {});
-            active.signal.throwIfAborted();
-            if (response.status === 502 && !retried) {
-              retried = true;
-              continue;
-            }
-            if (response.status >= 500)
-              throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
-            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-          }
-          const { allowedIds, frozenIds } = z
-            .strictObject({
-              allowedIds: z.array(z.string().min(1).max(256)),
-              frozenIds: z.array(z.string().min(1).max(256)).optional(),
-            })
-            .parse(await response.json());
-          active.signal.throwIfAborted();
-          return {
-            allowed: new Set(allowedIds),
-            frozen: new Set(frozenIds ?? []),
-          };
-        } catch (error) {
-          active.signal.throwIfAborted();
-          const cause = error instanceof TypeError ? error.cause : undefined;
-          const transportFailed =
-            (error instanceof DOMException && error.name === 'AbortError') ||
-            (cause instanceof Error &&
-              'code' in cause &&
-              typeof cause.code === 'string' &&
-              [
-                'ECONNREFUSED',
-                'ECONNRESET',
-                'EPIPE',
-                'ETIMEDOUT',
-                'UND_ERR_CONNECT_TIMEOUT',
-                'UND_ERR_SOCKET',
-              ].includes(cause.code));
-          if (retried || !transportFailed) throw error;
-          retried = true;
-        }
-      }
-    } finally {
-      signal.removeEventListener('abort', cancel);
-      closing.signal.removeEventListener('abort', revoke);
-    }
+    const { value } = await readAccountGuestSessionProjection(
+      config,
+      'read-sessions',
+      { ids },
+      signal,
+      closing.signal,
+      (reply) =>
+        z
+          .strictObject({
+            allowedIds: z.array(z.string().min(1).max(256)),
+            frozenIds: z.array(z.string().min(1).max(256)).optional(),
+          })
+          .parse(reply),
+    );
+    return {
+      allowed: new Set(value.allowedIds),
+      frozen: new Set(value.frozenIds ?? []),
+    };
   }
 
   function reverse(
@@ -573,7 +530,6 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'watch-tool-grants'
       | 'register-child'
       | 'authorize-goal'
-      | 'authorize-goal-round'
       | 'record-goal-mutation'
       | WriteCommand,
     args: object,
@@ -808,6 +764,7 @@ export async function apply(ctx: Context, config: Configuration) {
     const scope: typeof NativeScope = await import(
       pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-scope')).href
     );
+    const tools = await loadAccountGoalTools(ctx, config.cliPath);
     return installAccountGoalGuest(ctx, {
       host,
       lifetime: closing.signal,
@@ -815,12 +772,17 @@ export async function apply(ctx: Context, config: Configuration) {
       runLinux: guest.linux.run,
       parseCommand: commands.parseCommand,
       carrierKeyOf: scope.carrierKeyOf,
-      tools: await loadAccountGoalTools(ctx, config.cliPath),
+      tools,
       authorize(args, signal) {
         return goalControl('authorize-goal', args, signal);
       },
       authorizeRound(scope, signal) {
-        return goalControl('authorize-goal-round', { scope }, signal);
+        return authorizeAccountGuestGoalRound(
+          config,
+          scope,
+          AbortSignal.any([signal, closing.signal]),
+          tools.HarnessError,
+        );
       },
       recordMutation(receipt, signal) {
         return goalControl(
@@ -832,7 +794,7 @@ export async function apply(ctx: Context, config: Configuration) {
     });
   }
   async function goalControl(
-    command: 'authorize-goal' | 'authorize-goal-round' | 'record-goal-mutation',
+    command: 'authorize-goal' | 'record-goal-mutation',
     args: object,
     caller: AbortSignal,
   ) {
@@ -915,6 +877,7 @@ export async function apply(ctx: Context, config: Configuration) {
     preferences,
     {
       signal: closing.signal,
+      ...(turnContext && { admittedTurns: true }),
       readGrant: (id, signal, forExecution) =>
         readAccountGuestTeamGrant(
           config,
@@ -1048,6 +1011,10 @@ export async function apply(ctx: Context, config: Configuration) {
     brandMedia,
     ...(turnContext && {
       assemblyReadSignal: turnContext.assemblyReadSignal,
+      preparedTeamIntent: (context) => {
+        const prep = turnContext.prepFor(context);
+        if (prep && !('status' in prep)) return prep.teamIntent ?? null;
+      },
       preparedBrandMedia: (context) => {
         const prep = turnContext.prepFor(context);
         if (prep && !('status' in prep))
@@ -2302,6 +2269,18 @@ export async function apply(ctx: Context, config: Configuration) {
         signal.throwIfAborted();
         return Response.json({ value });
       } catch (error) {
+        if (
+          body.command === 'read-delegation-result' ||
+          body.command === 'read-delegation-results'
+        ) {
+          if (error instanceof AccountGuestReadError)
+            return Response.json({ guestRead: error.code });
+          if (
+            error instanceof Error &&
+            error.message === 'D_ENTRY_DELEGATION_DENIED'
+          )
+            return Response.json({ guestRead: 'DENIED' });
+        }
         if (error instanceof AccountDelegationBatchArgumentError)
           return Response.json(
             {

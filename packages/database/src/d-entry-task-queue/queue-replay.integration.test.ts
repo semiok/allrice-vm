@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import {
   DEntryTaskQueueStateSchema,
   dEntryEmployeeAgentPresetId,
+  readDEntryAdmittedTeamIntent,
   type DEntryTaskQueueState,
 } from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -332,6 +333,11 @@ suite('A4 replay of rows persisted before the queue split', () => {
       values (${login},${personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
     const context = { ...fixture.context, sessionId: login };
     const requestId = randomUUID();
+    const admittedTeamIntent = {
+      enabled: false as const,
+      rootSessionId: binding.nativeSessionId,
+      preferenceRevision: 7,
+    };
     const queued = await live.enqueuePrompt(
       context,
       binding,
@@ -345,6 +351,8 @@ suite('A4 replay of rows persisted before the queue split', () => {
         },
       },
       AbortSignal.timeout(5_000),
+      undefined,
+      { admittedTeamIntent },
     );
     expect(
       await live.readPromptReceipt(context, binding.threadId, requestId),
@@ -411,6 +419,9 @@ suite('A4 replay of rows persisted before the queue split', () => {
       evidenceId: 'resume-first-ack',
     });
     if (!resume) throw Error('fixture_resume_not_armed');
+    expect(
+      readDEntryAdmittedTeamIntent(resume.input, binding.nativeSessionId),
+    ).toEqual(admittedTeamIntent);
     expect(resume.attempt?.messageId).toBeNull();
     expect(
       await live.readPromptAcceptance(context, binding, queued.id, requestId),

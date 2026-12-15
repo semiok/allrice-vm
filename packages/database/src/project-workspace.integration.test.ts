@@ -314,11 +314,17 @@ suite('MET166 PR3a private project checkpoints', () => {
         files: [
           {
             ...command.files[0],
-            checksum: `sha256:${'0'.repeat(64)}`,
+            checksum: `sha256:${createHash('sha256').update('different snapshot contents').digest('hex')}`,
           },
         ],
       }),
     ).rejects.toThrow('source_changed');
+    await expect(
+      f.call({
+        action: 'open',
+        files: [{ ...command.files[0], checksum: `sha256:${'0'.repeat(64)}` }],
+      }),
+    ).rejects.toMatchObject({ name: 'ZodError' });
     const versions =
       await f.db`select id from allrice_deliverable_versions where session_id=${f.task.chatSessionId!}`;
     expect(versions).toHaveLength(2);

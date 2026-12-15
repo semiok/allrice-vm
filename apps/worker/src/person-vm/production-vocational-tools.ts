@@ -10,6 +10,7 @@ import {
 } from '@allrice/contracts';
 import {
   ArtifactReviewError,
+  readDEntryWorkspaceExportRecovery,
   browserControlEnabled,
   DataAccessError,
   getDatabase,
@@ -39,7 +40,10 @@ import type {
   NativeRequestObservation,
 } from '../native-web/prompt-observation.js';
 import { z } from 'zod';
-import { dEntryWorkspaceExportArguments } from '../tool-broker/handlers/delivery.js';
+import {
+  dEntryWorkspaceExportArguments,
+  ExportResultUnconfirmed,
+} from '../tool-broker/handlers/delivery.js';
 import {
   DEntryVocationalInputError,
   dEntryBrowserRunArguments,
@@ -52,8 +56,12 @@ import {
   prepareDEntryVocationalBackend,
   skillResourceRejection,
   vocationalOperationStatus,
+  VocationalOperationStatus,
 } from '../tool-broker/d-entry-vocational-backends.js';
-import { riceToolDefinitions } from '../tool-broker/definitions.js';
+import {
+  researchToolArgumentSchemas,
+  riceToolDefinitions,
+} from '../tool-broker/definitions.js';
 import { HandlerError } from '../errors.js';
 import { readResolvedSkillResource } from '../personal-skill-storage.js';
 import type { BusinessTransaction } from './production-dentry-business.js';
@@ -88,6 +96,12 @@ const vocationalToolSpecifications: Partial<
     { description?: string; schema: z.ZodType; publishSchema?: false }
   >
 > = {
+  ...Object.fromEntries(
+    Object.entries(researchToolArgumentSchemas).map(([name, schema]) => [
+      name,
+      { schema, publishSchema: false },
+    ]),
+  ),
   'workspace.export.create': {
     description:
       '将用户要求的内容发布为当前工作区的正式成果。支持文字、HTML、JSON、Word、Excel、PowerPoint 和 PDF。更新已有成果时提供原对象 ID 以创建新版本。',
@@ -100,15 +114,12 @@ const vocationalToolSpecifications: Partial<
   },
   'workspace.reconciliation.export': {
     schema: dEntryReconciliationExportArguments,
-    publishSchema: false,
   },
   'workspace.skill.read': {
     schema: dEntrySkillReadArguments,
-    publishSchema: false,
   },
   'browser.run': {
     schema: dEntryBrowserRunArguments,
-    publishSchema: false,
   },
   'cloud.process.execute': {
     description:
@@ -172,6 +183,54 @@ export const vocationalTools: NonNullable<
 ];
 
 const byName = new Map(vocationalTools.map((tool) => [tool.name, tool]));
+
+export function validateVocationalToolInput(name: string, args: unknown) {
+  const tool = byName.get(name);
+  if (!tool) throw unavailable();
+  if (
+    tool.ref === 'workspace.export.create' &&
+    args &&
+    typeof args === 'object' &&
+    Object.hasOwn(args, 'receipt')
+  )
+    throw new DEntryVocationalInputError(
+      'receipt 已从工具参数移除。请移除该字段；待核对的原导出由系统查回。',
+      'EXPORT_RECEIPT_NOT_ACCEPTED',
+    );
+  const inputSchema =
+    tool.ref === employeeSkillAuthorRef
+      ? EmployeeSkillAuthorArgumentsSchema
+      : vocationalToolSpecifications[
+          tool.ref as keyof typeof vocationalToolSpecifications
+        ]?.schema;
+  const parsed = inputSchema?.safeParse(args);
+  if (parsed && !parsed.success) {
+    // Zod fields are only reflected if they are in the published contract.
+    const fields = [
+      ...new Set(
+        parsed.error.issues.flatMap(({ path }) => {
+          const root = path[0];
+          return typeof root === 'string' &&
+            hasInputField(tool.parameters, root)
+            ? [
+                path
+                  .filter((part): part is string => typeof part === 'string')
+                  .join('.'),
+              ]
+            : [];
+        }),
+      ),
+    ];
+    throw new DEntryVocationalInputError(
+      fields.length
+        ? `请按工具声明修正参数 ${fields.join('、')} 的类型或取值。`
+        : '参数不符合工具声明。请核对必填字段、类型和值域。',
+      undefined,
+      undefined,
+      fields,
+    );
+  }
+}
 
 export function isVocationalNativeTool(name: string) {
   return byName.has(name);
@@ -534,8 +593,14 @@ export async function executeVocationalCall(input: {
     } catch (error) {
       if (!(error instanceof AuthoredSkillValidationError))
         return report('proof')(error);
+      const fields = [
+        ...(error.details.missingFields ?? []),
+        ...(error.details.invalidFields ?? []),
+      ];
       return {
-        outcome: 'result' as const,
+        outcome: 'rejected' as const,
+        code: 'SKILL_AUTHOR_' + error.code.toUpperCase(),
+        ...(fields.length && { fields }),
         text: JSON.stringify({
           kind: 'skill-validation-error',
           code: error.code,
@@ -570,8 +635,20 @@ export async function executeVocationalCall(input: {
     typeof args === 'object' &&
     'grantId' in args &&
     (args as { grantId?: unknown }).grantId != null;
+  const browserTool =
+    tool.ref === 'browser.run' || tool.ref === 'browser.workspace';
+  let invalidBrowserInput: DEntryVocationalInputError | undefined;
+  if (browserTool) {
+    try {
+      validateVocationalToolInput(fact.name, args);
+    } catch (error) {
+      if (!(error instanceof DEntryVocationalInputError)) throw error;
+      invalidBrowserInput = error;
+    }
+  }
   if (
     browserControlEnabled() &&
+    !invalidBrowserInput &&
     !explicitBrowserGrantId &&
     (tool.ref === 'browser.run' ||
       browserCommand === 'open' ||
@@ -628,6 +705,12 @@ export async function executeVocationalCall(input: {
     toolSchemaDigest: declaration.schemaDigest,
     argumentsDigest: runtimePolicyDigest(args),
   };
+  const workspaceExport = tool.ref === 'workspace.export.create';
+  const confirmedExportCallKeys = (
+    fact.confirmedWorkspaceExportCalls ?? []
+  ).map(({ turn, callId }) =>
+    runtimePolicyDigest([session.nativeSessionId, turn, callId]),
+  );
   let backendAdmissionStarted = false;
   let personalResourceSource: { name: string; revision: string } | undefined;
   const prepare = async (transaction: BusinessTransaction) => {
@@ -641,6 +724,7 @@ export async function executeVocationalCall(input: {
       and owner_id=${run.ownerId} and state='running' and visibility='private'
       and execution_spec->>'generation'='4.0' for no key update`;
     if (!locked) throw unavailable();
+    if (invalidBrowserInput) throw invalidBrowserInput;
     const witness = {
       ...native,
       kind: 'witness',
@@ -691,30 +775,7 @@ export async function executeVocationalCall(input: {
         Promise.resolve(
           vocationalOperationStatus(unsettled.id, unsettled.status),
         );
-    const inputSchema =
-      vocationalToolSpecifications[
-        tool.ref as keyof typeof vocationalToolSpecifications
-      ]?.schema;
-    const parsed = inputSchema?.safeParse(args);
-    if (parsed && !parsed.success) {
-      // Zod fields are only reflected if they are in the published contract.
-      const fields = [
-        ...new Set(
-          parsed.error.issues
-            .map(({ path }) => path[0])
-            .filter(
-              (field): field is string =>
-                typeof field === 'string' &&
-                hasInputField(tool.parameters, field),
-            ),
-        ),
-      ];
-      throw new DEntryVocationalInputError(
-        fields.length
-          ? `请按工具声明修正参数 ${fields.join('、')} 的类型或取值。`
-          : '参数不符合工具声明。请核对必填字段、类型和值域。',
-      );
-    }
+    if (!browserTool) validateVocationalToolInput(fact.name, args);
     signal.throwIfAborted();
     if (!prior)
       await transaction`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
@@ -761,7 +822,11 @@ export async function executeVocationalCall(input: {
         packageChecksum: selected.packageChecksum,
       });
       if (pin && pin !== resourcePin)
-        return async () => ({ kind: 'skill-resource-stale' });
+        return async () =>
+          new DEntryVocationalInputError(
+            JSON.stringify({ kind: 'skill-resource-stale' }),
+            'SKILL_AUTHOR_RESOURCE_STALE',
+          );
       return async () => {
         const value = await readResolvedSkillResource(
           selected,
@@ -814,37 +879,55 @@ export async function executeVocationalCall(input: {
       );
       return async () => ({ kind: 'allrice-employee-skill-draft-v1', draftId });
     }
+    const action = {
+      runId: run.runId,
+      workerId,
+      requestId,
+      storageRoot,
+      signal,
+      transaction,
+      arguments: args,
+      claim: {
+        ...native,
+        kind: 'claim' as const,
+        session,
+        ...admission.source,
+        callKey: runtimePolicyDigest([
+          session.nativeSessionId,
+          request.turn,
+          fact.callId,
+        ]),
+        witnessId,
+        skillPins,
+        expiresAt: new Date(Date.now() + 675_000).toISOString(),
+      },
+    };
+    const recovery = workspaceExport
+      ? await readDEntryWorkspaceExportRecovery(
+          transaction,
+          action,
+          confirmedExportCallKeys,
+          fact.priorUnconfirmedWorkspaceExportCalls,
+        )
+      : undefined;
     backendAdmissionStarted = true;
     const execute = await prepareDEntryVocationalBackend(
-      {
-        runId: run.runId,
-        workerId,
-        requestId,
-        storageRoot,
-        signal,
-        transaction,
-        arguments: args,
-        claim: {
-          ...native,
-          kind: 'claim',
-          session,
-          ...admission.source,
-          callKey: runtimePolicyDigest([
-            session.nativeSessionId,
-            request.turn,
-            fact.callId,
-          ]),
-          witnessId,
-          skillPins,
-          expiresAt: new Date(Date.now() + 675_000).toISOString(),
-        },
-      },
-      prior ? { exportReceiptOnly: true } : undefined,
+      action,
+      workspaceExport
+        ? {
+            workspaceExport: {
+              recovery,
+              confirmedCallKeys: confirmedExportCallKeys,
+              priorUnconfirmed: fact.priorUnconfirmedWorkspaceExportCalls,
+            },
+          }
+        : undefined,
     );
     return async () => {
       try {
         return await execute();
       } catch (error) {
+        if (error instanceof ExportResultUnconfirmed) return error;
         signal.throwIfAborted();
         if (error instanceof DEntryVocationalInputError) {
           if (tool.ref === 'workspace.export.create')
@@ -881,7 +964,11 @@ export async function executeVocationalCall(input: {
   const dispatch = await prepared.catch((error: unknown) => {
     if (error instanceof DEntryVocationalInputError) return async () => error;
     if (error instanceof EmployeeSkillDraftError)
-      return async () => ({ kind: 'skill-validation-error', code: error.code });
+      return async () =>
+        new DEntryVocationalInputError(
+          JSON.stringify({ kind: 'skill-validation-error', code: error.code }),
+          'SKILL_AUTHOR_DRAFT_' + error.code.toUpperCase(),
+        );
     if (backendAdmissionStarted && !signal.aborted) {
       const rejection = mapZeroSideEffectAdmissionRejection(error);
       if (rejection) {
@@ -947,6 +1034,10 @@ export async function executeVocationalCall(input: {
     throw unavailable();
   }
   signal.throwIfAborted();
+  if (result instanceof ExportResultUnconfirmed) {
+    logVocationalToolFailure(fact.name, 'dispatch', signal, result);
+    return { outcome: 'unknown' as const, text: result.message };
+  }
   if (rejected)
     return skillResourceRejection(
       result,
@@ -956,6 +1047,11 @@ export async function executeVocationalCall(input: {
       ),
     );
   const text = typeof result === 'string' ? result : JSON.stringify(result);
+  if (
+    result instanceof VocationalOperationStatus &&
+    result.status === 'unknown'
+  )
+    return { outcome: 'unknown' as const, text };
   if (typeof text !== 'string' || Buffer.byteLength(text) > 128_000)
     return {
       outcome: 'unknown' as const,

@@ -5,6 +5,7 @@ import {
 } from '@allrice/contracts';
 import {
   createDEntryTaskQueue,
+  DataAccessError,
   withDEntryBusinessAuthority,
 } from '@allrice/database';
 import {
@@ -21,6 +22,7 @@ import { z } from 'zod';
 import { nativeSessionActiveFailure } from '../../d-entry/session-change.js';
 import { AccountAuthorityLeaseBusy } from '../../d-entry/account-stream-authority.js';
 import type { NativeInboxLookup } from '../account-guest-control.js';
+import { AccountGuestReadError } from '../account-capabilities/guest-control.js';
 import {
   accountWorkbenchCarrierRead,
   hasPreparedAccountRoute,
@@ -312,6 +314,26 @@ export function createAccountHostNative(
       : send());
     const active = nativeSessionActiveFailure.safeParse(raw);
     if (active.success) throw active.data;
+    if (
+      command === 'read-delegation-result' ||
+      command === 'read-delegation-results'
+    ) {
+      const read = z
+        .strictObject({
+          guestRead: z.enum([
+            'DENIED',
+            'UNAVAILABLE',
+            'CANCELLED',
+            'INVALID_RESPONSE',
+          ]),
+        })
+        .safeParse(raw);
+      if (read.success) {
+        if (read.data.guestRead === 'DENIED')
+          throw new DataAccessError('authorization_denied');
+        throw new AccountGuestReadError(read.data.guestRead);
+      }
+    }
     // A retained Guest can still serve the original exact commands.
     if (
       raw === null &&

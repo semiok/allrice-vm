@@ -208,6 +208,9 @@ export {
   dEntryDataObjectId,
   publishDEntryNativeData,
   readDEntryWorkspaceExportReceipt,
+  readDEntryWorkspaceExportRecovery,
+  type DEntryWorkspaceExportCall,
+  type DEntryWorkspaceExportWitness,
   stageDEntryNativeData,
   type RenderedDEntryData,
 } from './d-entry-data-publication.ts';

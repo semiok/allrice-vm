@@ -17,7 +17,11 @@ import {
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import LlmRuntime from '@deepseek-ai/dsh-llm';
+import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import { GatewayLlmAdapter } from '@allrice/model-gateway';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { Context } from '@deepseek-ai/cordis';
 import { GoalId } from '@deepseek-ai/dsh-goal';
@@ -69,6 +73,8 @@ import {
   loadAccountEmployeeToolModules,
   type AccountToolTurn,
 } from './account-employee-tool-guard.js';
+import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
@@ -2236,6 +2242,7 @@ it.each([
   'account-employee-tool-prompt-v17',
   'account-employee-tool-prompt-v18',
   'account-employee-tool-prompt-v20',
+  'account-employee-tool-prompt-v22',
 ])(
   'joins a retained Guest that has current follow providers but old model tool prompts (%s)',
   async (oldToolPrompt) => {
@@ -4955,5 +4962,284 @@ it('isolates concurrent present calls across two employees and keeps slow presen
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();
+  }
+});
+
+it('stops the Bash turn on the third same exit code and releases the next turn', async () => {
+  const h = await managedFixture('read-only', undefined, undefined, true);
+  const run = h.shell.getMockImplementation()!;
+  h.shell.mockImplementation(async (...args) => {
+    const result = await run(...args);
+    return {
+      ...result,
+      done: result.done.then((exit) => ({ ...exit, code: 7 })),
+    };
+  });
+  try {
+    h.agent.session.append('turn/start', { turn: 1 });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const result = await h.call('bash', h.shellArgs);
+      expect(result).toMatchObject({ isError: false, value: { exitCode: 7 } });
+    }
+    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'hook', reason: 'ACCOUNT_TOOL_FAILURE_LIMIT' },
+      { keepInbox: true },
+    );
+    await expect(h.call('bash', h.shellArgs)).resolves.toMatchObject({
+      error: { info: { code: 'ACCOUNT_TOOL_FAILURE_LIMIT' } },
+    });
+    expect(h.shell).toHaveBeenCalledTimes(3);
+    h.agent.session.append('turn/start', { turn: 2 });
+    await h.call('bash', h.shellArgs);
+    expect(h.shell).toHaveBeenCalledTimes(4);
+  } finally {
+    await h.close();
+  }
+});
+
+it('counts final vocational and MCP results once, in dispatch order, and joins started siblings', async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolRuntime, {});
+  installAccountToolFailureBudget(ctx);
+  const a = {
+    id: SessionId('first'),
+    session: {},
+    cancel: vi.fn(),
+  } as unknown as Agent;
+  const b = {
+    id: SessionId('second'),
+    session: {},
+    cancel: vi.fn(),
+  } as unknown as Agent;
+  const vocational = 'mcp__allrice__vocational_workspace_export_create';
+  const mcp = 'mcp__fixture__read';
+  const slow = deferred();
+  const entered = deferred();
+  let unknown = false;
+  ctx.on('tools/execute', async (exec, next) => {
+    if (exec.name !== mcp && exec.name !== vocational) return next();
+    const id = String(exec.callId);
+    if (id === 'hold') {
+      entered.resolve();
+      await slow.promise;
+    }
+    if (id === 'success')
+      return {
+        isError: false,
+        value: 'done',
+        content: [{ type: 'text', text: 'done' }],
+      };
+    const message =
+      'Failure for ' + randomUUID() + ' at ' + new Date().toISOString();
+    return {
+      isError: true,
+      error: {
+        message,
+        ...(exec.name === vocational && {
+          info: {
+            name: 'Error',
+            code: unknown ? 'TOOL_OUTCOME_UNKNOWN' : 'TOOL_INPUT_INVALID',
+            ...(id.startsWith('field_') && {
+              reason: 'allrice-input-fields:' + id.split('-')[0]!.slice(6),
+            }),
+          },
+        }),
+      },
+      content: [{ type: 'text', text: message }],
+    };
+  });
+  let observed: Parameters<Context['tools']['execute']>[0] | undefined;
+  ctx.on('tools/result', (exec) => {
+    observed = exec;
+  });
+  const begin = (agent: Agent, turn: number) =>
+    ctx.emit('session/event', agent.session, {
+      type: 'turn/start',
+      data: { turn },
+    } as SessionEvent);
+  const call = (agent: Agent, name: string, id: string) =>
+    ctx.tools.execute({
+      agent,
+      name,
+      callId: ToolCallId(id),
+      signal: new AbortController().signal,
+      arguments: {},
+    });
+  try {
+    begin(a, 1);
+    begin(b, 1);
+    const first = await call(a, vocational, 'invalid-1');
+    for (let tokenReplay = 0; tokenReplay < 3; tokenReplay++)
+      ctx.emit('tools/result', observed as never, first);
+    await call(b, vocational, 'invalid-1');
+    await call(a, vocational, 'invalid-2');
+    await call(a, vocational, 'success');
+    for (const field of ['fileName', 'format', 'content'])
+      await call(a, vocational, `field_${field}-1`);
+    expect(a.cancel).not.toHaveBeenCalled();
+    await call(a, vocational, 'invalid-3');
+    await call(a, vocational, 'invalid-4');
+    expect(a.cancel).not.toHaveBeenCalled();
+    await call(a, vocational, 'invalid-5');
+    expect(a.cancel).toHaveBeenCalledTimes(1);
+    expect(b.cancel).not.toHaveBeenCalled();
+
+    const pending = call(b, mcp, 'hold');
+    await entered.promise;
+    await Promise.all([call(b, mcp, 'fast-1'), call(b, mcp, 'fast-2')]);
+    expect(b.cancel).not.toHaveBeenCalled();
+    slow.resolve();
+    await pending;
+    expect(b.cancel).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'hook', reason: 'ACCOUNT_TOOL_FAILURE_LIMIT' },
+      { keepInbox: true },
+    );
+    begin(b, 2);
+    unknown = true;
+    await call(b, vocational, 'unknown');
+    expect(b.cancel).toHaveBeenLastCalledWith(
+      { kind: 'hook', reason: 'TOOL_OUTCOME_UNKNOWN' },
+      { keepInbox: true },
+    );
+  } finally {
+    slow.resolve();
+    await ctx.fiber.dispose();
+  }
+});
+
+it('prevents the native DSH loop from making a fourth provider request and preserves queued inbox work', async () => {
+  const ctx = new Context();
+  const root = await mkdtemp(join(tmpdir(), 'allrice-tool-fuse-loop-'));
+  let attempts = 0;
+  let recovering = false;
+  const name = 'mcp__fixture__lookup';
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx.plugin(jsonl, { root, compression: 'none' });
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    installAccountToolFailureBudget(ctx);
+    ctx.tools.register(
+      defineTool({
+        name,
+        description: 'Fixture lookup',
+        parameters: {},
+        output: {
+          schema: { type: 'string' },
+          render: (_args, value) => [{ type: 'text', text: value }],
+        },
+        async execute() {
+          throw Error('No lookup result ' + randomUUID());
+        },
+      }),
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        attempts++;
+        const call = { id: ToolCallId(randomUUID()), name, arguments: '{}' };
+        const frames =
+          recovering || attempts > 5
+            ? [
+                { type: 'block-start', index: 0, blockType: 'text' },
+                { type: 'text-delta', index: 0, text: 'recovered' },
+                {
+                  type: 'block-end',
+                  index: 0,
+                  block: { type: 'text', text: 'recovered' },
+                },
+                { type: 'finish', reason: { kind: 'stop' } },
+              ]
+            : [
+                { type: 'block-start', index: 0, blockType: 'tool-call' },
+                {
+                  type: 'tool-call-delta',
+                  index: 0,
+                  id: call.id,
+                  name,
+                  argumentsDelta: call.arguments,
+                },
+                {
+                  type: 'block-end',
+                  index: 0,
+                  block: { type: 'tool-call', ...call },
+                },
+                { type: 'finish', reason: { kind: 'tool-calls' } },
+              ];
+        if (attempts === 3) queueNext();
+        return new Response(
+          frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n',
+        );
+      }),
+    );
+    ctx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
+        provider: 'fixture',
+        model: 'model',
+        modelInfo: {
+          provider: 'fixture',
+          id: 'model',
+          name: 'Fixture',
+          toolUpdate: 'in-history',
+          systemPromptUpdate: 'in-history',
+        },
+        resolveCallReference: async () => 'a'.repeat(43),
+      }),
+    );
+    const { agent } = await ctx.agents.create({
+      sessionId: SessionId(randomUUID()),
+      agentOptions: { provider: 'fixture', model: 'model' },
+    });
+    function queueNext() {
+      agent.send(
+        createUserMessage({
+          content: [{ type: 'text', text: 'next' }],
+          source: { kind: 'user' },
+        }),
+        'next-turn',
+        true,
+      );
+    }
+    ctx.on(
+      'session/event',
+      (_session, event) => {
+        if (event.type === 'turn/end' && event.data.turn === 1)
+          recovering = true;
+      },
+      { global: true },
+    );
+    agent.send(
+      createUserMessage({
+        content: [{ type: 'text', text: 'turn one' }],
+        source: { kind: 'user' },
+      }),
+      'next-turn',
+      true,
+    );
+    await agent.whenIdle();
+    const events = agent.session.snapshotEvents();
+    expect(events.filter((event) => event.type === 'tool/result')).toHaveLength(
+      3,
+    );
+    expect(events.filter((event) => event.type === 'turn/end')).toHaveLength(1);
+    expect(attempts).toBe(3);
+    expect(agent.inbox.nextTurn).toHaveLength(1);
+    queueNext();
+    await agent.whenIdle();
+    expect(agent.inbox.nextTurn).toHaveLength(0);
+    expect(attempts).toBe(5);
+    expect(JSON.stringify(agent.session.deriveMessages())).toContain(
+      'recovered',
+    );
+  } finally {
+    vi.unstubAllGlobals();
+    await ctx.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
   }
 });

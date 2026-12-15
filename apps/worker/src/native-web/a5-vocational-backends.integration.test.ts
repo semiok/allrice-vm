@@ -287,6 +287,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['project', 'completed'],
     ['project', 'preview'],
     ['export', 'completed'],
+    ['export', 'cross_run'],
+    ['export', 'legacy_cross_run'],
     ['export', 'native_ingress'],
   ] as const)(
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
@@ -742,6 +744,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         const execution = { runId, executionId };
         const nativeIngress =
           outcome === 'native_ingress' ||
+          outcome === 'cross_run' ||
+          outcome === 'legacy_cross_run' ||
           outcome === 'native_input_rejection' ||
           outcome === 'heartbeat_retry';
         const admission = nativeIngress
@@ -880,6 +884,186 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         };
         if (nativeIngress && kind !== 'workspace') {
           const call = nativeCall();
+          if (outcome === 'cross_run' || outcome === 'legacy_cross_run') {
+            const controller = new AbortController();
+            const begin = db.begin;
+            const interrupted = vi
+              .spyOn(db, 'begin')
+              .mockImplementationOnce((async (...args: unknown[]) => {
+                const committed = await Reflect.apply(begin, db, args);
+                controller.abort();
+                return committed;
+              }) as typeof db.begin);
+            try {
+              await expect(
+                executeVocationalCall({ ...call, signal: controller.signal }),
+              ).rejects.toMatchObject({ name: 'AbortError' });
+            } finally {
+              interrupted.mockRestore();
+            }
+            expect(
+              await db`select id from allrice_run_events where run_id=${runId}
+              and payload->>'callId'=${call.fact.callId}`,
+            ).toHaveLength(1);
+            expect(
+              await db`select version_id from allrice_workbench_artifacts where run_id=${runId}`,
+            ).toEqual([]);
+
+            const publishedCall = {
+              ...call,
+              fact: { ...call.fact, callId: randomUUID() },
+            };
+            const publication = await executeVocationalCall(publishedCall);
+            expect(publication.outcome).toBe('result');
+            const original = JSON.parse(publication.text);
+            if (outcome === 'legacy_cross_run')
+              await db`delete from allrice_run_events where run_id=${runId}
+                and payload @> ${db.json({ source: 'dsh-native-workspace-export-v1', state: 'pending' })}`;
+            await db`update allrice_runs set state='succeeded' where id=${runId}`;
+            expect(
+              await nativeQueue.terminal(
+                f.initial,
+                armed,
+                'succeeded',
+                randomUUID(),
+              ),
+            ).toBe(true);
+
+            const nextRequestId = randomUUID();
+            const next = await nativeQueue.enqueuePrompt(
+              f.context,
+              f.a,
+              {
+                requestId: nextRequestId,
+                input: {
+                  request: {
+                    sessionId: nativeSessionId,
+                    requestId: nextRequestId,
+                    mode: 'queue',
+                    content: [{ type: 'text', text: '核对原导出。' }],
+                  },
+                },
+              },
+              signal,
+            );
+            const nextArmed = (await nativeQueue.arm(
+              f.initial,
+              (await nativeQueue.reserve(f.initial))!,
+              'dispatch',
+            ))!;
+            expect(nextArmed.id).toBe(next.id);
+            const nextAcceptance = acceptance(nextArmed);
+            expect(
+              await nativeQueue.accepted(f.initial, nextArmed, nextAcceptance),
+            ).toBe(true);
+            const nextExecutionId = randomUUID();
+            const nextAttemptId = randomUUID();
+            const nextHuman = {
+              ...human,
+              sequence: nextAcceptance.cursor,
+              occurrence: {
+                ...human.occurrence,
+                requestId: nextRequestId,
+                messageId: nextAcceptance.messageId,
+                turn: 2,
+                scopeId: randomUUID(),
+              },
+            };
+            const request = {
+              ...call.receipt.request,
+              b: next.id,
+              executionId: nextExecutionId,
+              nativeAttemptId: nextAttemptId,
+              nativeCursor: nextAcceptance.cursor,
+              turn: 2,
+              human: nextHuman,
+              contributingRequestIds: [nextRequestId],
+            };
+            await withDEntryBusinessAuthority(
+              { address: f.a, host: f.initial, source },
+              signal,
+              async (scope, tx) => {
+                await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+                values(${next.id},${organizationId},${workspaceId},${personId},'running',${tx.json(spec)})`;
+                await recordDEntryBusinessRunOrigin(tx, scope, next.id, source);
+                const step = {
+                  source: 'dsh-native-attempt',
+                  sessionId: nativeSessionId,
+                  attemptId: nextAttemptId,
+                  kind: 'assistant',
+                  turn: 2,
+                  cursor: nextAcceptance.cursor,
+                  vmInstanceId: f.initial.instanceId,
+                  leaseEpoch: f.initial.leaseEpoch,
+                  contributingRequestIds: [nextRequestId],
+                };
+                await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+                values(${nextExecutionId},${organizationId},${workspaceId},${next.id},0,'step.started',${tx.json(step)}),
+                (${randomUUID()},${organizationId},${workspaceId},${next.id},1,'harness.native',${tx.json({ ...request, managedTools: call.admission.declarations })})`;
+              },
+            );
+            const readbackCall = {
+              ...call,
+              args:
+                outcome === 'legacy_cross_run'
+                  ? { ...call.args, fileName: 'retry-renamed.txt' }
+                  : call.args,
+              admission: {
+                ...call.admission,
+                account: {
+                  ...call.admission.account,
+                  execution: { runId: next.id, executionId: nextExecutionId },
+                },
+                source: {
+                  ...call.admission.source,
+                  taskId: next.id,
+                  taskClaimId: nextArmed.claimId,
+                },
+              },
+              receipt: {
+                run: { ...call.receipt.run, runId: next.id },
+                request,
+              },
+              fact: {
+                ...call.fact,
+                attemptId: nextAttemptId,
+                callId: publishedCall.fact.callId,
+                human: nextHuman,
+                assistantSequence: nextAcceptance.cursor + 2,
+                sequence: nextAcceptance.cursor + 3,
+                priorUnconfirmedWorkspaceExportCalls: [
+                  { turn: 1, callId: publishedCall.fact.callId },
+                ],
+              },
+            };
+            const readback = await executeVocationalCall(readbackCall);
+            expect(readback.outcome).toBe('result');
+            expect(JSON.parse(readback.text)).toMatchObject({
+              kind: 'workspace-export-reconciled',
+              original,
+            });
+            expect(
+              await db`select id from allrice_deliverable_versions where session_id=${threadId}`,
+            ).toEqual([{ id: original.versionId }]);
+            const repeat = await executeVocationalCall({
+              ...readbackCall,
+              fact: {
+                ...readbackCall.fact,
+                callId: randomUUID(),
+                confirmedWorkspaceExportCalls: [
+                  { turn: 2, callId: readbackCall.fact.callId },
+                ],
+              },
+            });
+            expect(repeat.outcome).toBe('result');
+            expect(JSON.parse(repeat.text).versionId).not.toBe(
+              original.versionId,
+            );
+            expect(
+              await db`select id from allrice_deliverable_versions where session_id=${threadId}`,
+            ).toHaveLength(2);
+            return;
+          }
           if (outcome === 'native_input_rejection') {
             await expect(
               executeVocationalCall({
@@ -906,6 +1090,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             fileName: 'summary.docx',
             objectId: expect.any(String),
           });
+          let confirmedExport = call.fact.callId;
           const callTool = (
             reference: string,
             args: Record<string, unknown>,
@@ -917,6 +1102,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               fact: {
                 ...call.fact,
                 callId: randomUUID(),
+                confirmedWorkspaceExportCalls: [
+                  { turn: call.receipt.request.turn, callId: confirmedExport },
+                ],
                 name: tool.name,
                 dispatch: {
                   kind: 'sealed-handler' as const,
@@ -969,9 +1157,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 await finishWrite.promise;
                 return put.apply(this, args);
               });
-            const publishing = executeVocationalCall(
-              callTool('workspace.export.create', slideArgs),
-            );
+            const slideCall = callTool('workspace.export.create', slideArgs);
+            const publishing = executeVocationalCall(slideCall);
             try {
               expect(await Promise.race([writing.promise, publishing])).toBe(
                 undefined,
@@ -1002,6 +1189,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             }
             const slide = await publishing;
             expect(slide.outcome).toBe('result');
+            confirmedExport = slideCall.fact.callId;
             const presentation = JSON.parse(slide.text);
             expect(presentation).toMatchObject({
               fileName: slideArgs.fileName,
@@ -1095,27 +1283,24 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               cancellation.storageWrite.mockRestore();
             }
 
+            let previousVersionId: string | undefined;
             for (const lostReceipt of [false, true]) {
               const originalArgs = {
                 ...slideArgs,
                 fileName: lostReceipt
                   ? 'receipt-later.pptx'
                   : 'receipt-now.pptx',
+                parentObjectId: '00000000-0000-0000-0000-000000000000',
               };
               const original = callTool(
                 'workspace.export.create',
                 originalArgs,
               );
-              const receipt = runtimePolicyDigest([
-                nativeSessionId,
-                1,
-                original.fact.callId,
-              ]);
               const lost = afterStaging(async (args) => {
                 await Reflect.apply(originalBegin, db, args);
                 if (lostReceipt) {
                   // The publication committed. Make the automatic read miss
-                  // its deadline too, then recover using the returned receipt.
+                  // its deadline too, then recover the private witness from a new call.
                   lost.transaction.mockRejectedValueOnce(
                     Object.assign(Error('receipt read offline'), {
                       code: 'CONNECTION_CLOSED',
@@ -1128,49 +1313,70 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               });
               try {
                 const outcome = await executeVocationalCall(original);
+                const readbackCall = callTool(
+                  'workspace.export.create',
+                  originalArgs,
+                );
                 if (lostReceipt) {
                   expect(outcome).toMatchObject({
-                    outcome: 'rejected',
-                    code: 'EXPORT_RESULT_UNCONFIRMED',
-                    text: expect.stringContaining(receipt),
+                    outcome: 'unknown',
+                    text: expect.stringContaining('成果和任务记录'),
                   });
+                  const recovered = await executeVocationalCall(readbackCall);
+                  expect(recovered.outcome).toBe('result');
+                  await expect(
+                    executeVocationalCall(original),
+                  ).resolves.toEqual(recovered);
                 } else {
                   expect(outcome.outcome).toBe('result');
+                  // The Host returned a result, but the native journal has no
+                  // successful receipt yet. A new call must recover it.
+                  await expect(
+                    executeVocationalCall(readbackCall),
+                  ).resolves.toEqual(outcome);
+                  await expect(
+                    executeVocationalCall(original),
+                  ).resolves.toEqual(outcome);
                 }
                 const recovered = await executeVocationalCall(original);
-                expect(recovered.outcome).toBe('result');
-                const checked = await executeVocationalCall(
-                  callTool('workspace.export.create', {
-                    ...originalArgs,
-                    receipt,
-                  }),
-                );
-                expect(checked).toMatchObject({
-                  outcome: 'result',
-                  text: recovered.text,
-                });
-                if (!lostReceipt) expect(outcome.text).toBe(recovered.text);
-                const wrong = await executeVocationalCall(
-                  callTool('workspace.export.create', {
-                    ...originalArgs,
-                    content: 'different',
-                    receipt,
-                  }),
-                );
-                expect(wrong).toMatchObject({
+                await expect(
+                  executeVocationalCall(
+                    callTool('workspace.export.create', {
+                      ...originalArgs,
+                      receipt: `sha256:${'0'.repeat(64)}`,
+                    }),
+                  ),
+                ).resolves.toMatchObject({
                   outcome: 'rejected',
-                  code: 'EXPORT_RESULT_UNCONFIRMED',
+                  code: 'EXPORT_RECEIPT_NOT_ACCEPTED',
                 });
                 expect(lost.storageWrite).toHaveBeenCalledOnce();
                 expect(
                   await db`select id from allrice_deliverable_versions
                   where session_id=${f.a.threadId} and file_name=${originalArgs.fileName}`,
                 ).toEqual([{ id: JSON.parse(recovered.text).versionId }]);
+                confirmedExport = readbackCall.fact.callId;
+                previousVersionId = JSON.parse(recovered.text).versionId;
               } finally {
                 lost.transaction.mockRestore();
                 lost.storageWrite.mockRestore();
               }
             }
+            const sameContent = await executeVocationalCall(
+              callTool('workspace.export.create', {
+                ...slideArgs,
+                fileName: 'receipt-later.pptx',
+                parentObjectId: '00000000-0000-0000-0000-000000000000',
+              }),
+            );
+            expect(sameContent.outcome).toBe('result');
+            const sameContentId = JSON.parse(sameContent.text).versionId;
+            expect(sameContentId).not.toBe(previousVersionId);
+            expect(
+              await db`select id from allrice_deliverable_versions
+              where session_id=${f.a.threadId}
+                and id in ${db([previousVersionId!, sameContentId])}`,
+            ).toHaveLength(2);
             for (const [objectId, file, text] of [
               [word.objectId, 'word/document.xml', '42'],
               [presentation.objectId, 'ppt/slides/slide1.xml', '季度交付'],
@@ -3713,6 +3919,42 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           ${db.json(['browser.navigate', 'artifacts.write'])},2,300,clock_timestamp(),
           ${db.json({ managedBy: 'allrice', browserProfile: managedBrowserProfile })}
         )`;
+      for (const invalid of [
+        { command: 'open', url: 'http://example.com/' },
+        {
+          command: 'verify',
+          artifact: {
+            versionId: '00000000-0000-0000-0000-000000000000',
+            checksum: foreignChecksum,
+          },
+          plan: verifyPlan,
+        },
+        {
+          command: 'verify',
+          artifact: {
+            versionId: randomUUID(),
+            checksum: 'sha256:' + '0'.repeat(64),
+          },
+          plan: verifyPlan,
+        },
+      ]) {
+        await expect(
+          invoke('browser.workspace', invalid),
+        ).resolves.toMatchObject({
+          outcome: 'rejected',
+          code: 'TOOL_INPUT_INVALID',
+        });
+      }
+      expect(
+        await db`select id from allrice_browser_control_grants where owner_id=${personId}`,
+      ).toEqual([]);
+      expect(
+        await db`select id from allrice_audit_events where organization_id=${organizationId}
+        and workspace_id=${workspaceId} and action='tenant.cloud.prepared'`,
+      ).toEqual([]);
+      expect(
+        await db`select id from allrice_runtime_operations where run_id=${runId}`,
+      ).toEqual([]);
       const profilesResult = await invoke('browser.workspace', {
         command: 'profiles',
       });

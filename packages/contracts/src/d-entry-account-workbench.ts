@@ -280,6 +280,9 @@ export const accountBundleSchema = z.strictObject({
   revision: z.string().min(1).max(160),
 });
 
+export const accountMuxSeatStream = 'allrice-account-mux-seats-v1';
+export const accountMuxStreamLimit = 64;
+
 /** In-band account projection on the single authenticated native WS. The
  * browser consumes these frames before passing rc.2 frames to DSH. */
 export const accountFramePrefix = 'allrice-account-v1 ';

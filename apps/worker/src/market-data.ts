@@ -255,7 +255,7 @@ export async function getMarketQuote(
   };
 }
 
-const supportedRanges = new Set([
+export const marketHistoryRanges = [
   '1d',
   '5d',
   '1mo',
@@ -267,8 +267,8 @@ const supportedRanges = new Set([
   '10y',
   'ytd',
   'max',
-]);
-const supportedIntervals = new Set([
+] as const;
+export const marketHistoryIntervals = [
   '1m',
   '2m',
   '5m',
@@ -282,7 +282,9 @@ const supportedIntervals = new Set([
   '1wk',
   '1mo',
   '3mo',
-]);
+] as const;
+const supportedRanges = new Set<string>(marketHistoryRanges);
+const supportedIntervals = new Set<string>(marketHistoryIntervals);
 
 export async function getMarketHistory(
   input: {

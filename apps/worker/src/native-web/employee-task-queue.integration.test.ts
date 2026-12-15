@@ -53,6 +53,7 @@ import {
   brandMediaRelease,
   DEntryGoalMutationSchema,
   DEntryGoalScopeSchema,
+  dEntryAdmittedTeamIntentKey,
   employeeSkillAuthorRef,
   employeeSkillAuthorTool,
   encodeEmployeeFileMention,
@@ -143,6 +144,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import { TYPERT_REMOTE as NativeSession } from '@deepseek-ai/dsh-api-session-controller/remote';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
+  LlmError,
   createAssistantMessage,
   createToolResultMessage,
   createUserMessage,
@@ -1231,13 +1233,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               });
             }
           } catch (error) {
+            const failure =
+              error instanceof LlmError && error.code === 'CONNECTION_CLOSED'
+                ? error.cause
+                : error;
             if (
               !revoked ||
-              !(error instanceof TypeError) ||
-              !error.cause ||
-              typeof error.cause !== 'object' ||
-              !('code' in error.cause) ||
-              error.cause.code !== 'UND_ERR_SOCKET'
+              !(failure instanceof TypeError) ||
+              !failure.cause ||
+              typeof failure.cause !== 'object' ||
+              !('code' in failure.cause) ||
+              failure.cause.code !== 'UND_ERR_SOCKET'
             )
               throw error;
             expect(frames).toEqual([]);
@@ -5745,16 +5751,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       signal,
       db,
     );
-    // Bound the original writer wait so the HTTP failure can be observed.
-    const writerDb = database.createDedicatedDatabase(db, {
-      max: 1,
-      lockTimeoutMs: 6_000,
-      statementTimeoutMs: 15_000,
-    });
-    t.onTestFinished(() => writerDb.end({ timeout: 1 }));
-    const store = createDEntryAccountHostStore(writerDb, undefined, {
-      requireCutover: true,
-    });
     const accountId = randomUUID();
     const endpoint = 'allrice-ant-collab/read';
     const native = vi.fn(async () => ({ enabled: false, revision: 2 }));
@@ -5785,7 +5781,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(request.endpoint).toBe(endpoint);
         const value = await runAccountTeamTaskControl({
           host,
-          store,
           context: login,
           rootSessionId: a.nativeSessionId,
           state: undefined,
@@ -15360,27 +15355,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     // Verify BOTH runAccountTeamDelegation('list') (delegation.ts:740) AND
     // runAccountTeamDelegation('delegate') -> openDEntryAccountThread (delegation.ts:811)
     // acquire Host BEFORE Queue (canonical VM -> Host -> Queue order):
-    // Pause in readPreference (right AFTER Tx #1 commits and right BEFORE Tx #2 starts),
-    // hold Host FOR UPDATE, release readPreference, wait until Tx #2 is actively blocked
+    // Pause after the first transaction has committed, hold Host FOR UPDATE,
+    // and wait until the second transaction is actively blocked
     // on Host via pg_blocking_pids, and assert ZERO locks on allrice_d_entry_task_queue
     // (both via pg_locks and via Queue FOR UPDATE NOWAIT). Reverting either line 740 or
     // line 811 causes Tx #2 to lock Queue FOR SHARE before blocking on Host and fails!
-    async function proveTx2LocksHostBeforeQueue(
-      runOp: (
-        readPreference: () => Promise<{ enabled: boolean; revision: number }>,
-      ) => Promise<unknown>,
-    ) {
-      const prefPaused = deferred();
-      const releasePref = deferred();
-      const pending = runOp(async () => {
-        prefPaused.resolve();
-        await releasePref.promise;
-        return { enabled: true, revision: 1 };
-      });
+    async function proveTx2LocksHostBeforeQueue(runOp: () => Promise<unknown>) {
+      const admitted = deferred();
+      const continueIssue = deferred();
+      const begin = db.begin.bind(db);
+      const pause = vi.spyOn(db, 'begin').mockImplementationOnce((async (
+        read: (tx: EmployeeInboxTransaction) => Promise<unknown>,
+      ) => {
+        const result = await begin(read);
+        admitted.resolve();
+        await continueIssue.promise;
+        return result;
+      }) as typeof db.begin);
+      const pending = runOp();
+      pause.mockRestore();
       await Promise.race([
-        prefPaused.promise,
+        admitted.promise,
         pending.then(() => {
-          throw Error('Delegation resolved before pausing in readPreference');
+          throw Error(
+            'Delegation resolved before leaving its first transaction',
+          );
         }),
       ]);
       const hostLockHeld = gatewayDeferred<number>();
@@ -15394,7 +15393,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await releaseHostLock.promise;
       });
       const hostWriterPid = await hostLockHeld.promise;
-      releasePref.resolve();
+      continueIssue.resolve();
       try {
         let blockedPid = 0;
         await vi.waitFor(
@@ -15427,7 +15426,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       return pending;
     }
 
-    const listed = await proveTx2LocksHostBeforeQueue((readPreference) =>
+    // Seed the Host metadata for the current dispatcher. The preceding legacy
+    // and subsequent replay cases still exercise their original stored input.
+    await db`update allrice_d_entry_task_queue set input=input || ${db.json({
+      [dEntryAdmittedTeamIntentKey]: {
+        rootSessionId: f.a.nativeSessionId,
+        enabled: true,
+        preferenceRevision: 1,
+        grantEpoch: grant,
+      },
+    })} where id=${leadPrompt.id}`;
+
+    const listed = await proveTx2LocksHostBeforeQueue(() =>
       runAccountTeamDelegation(
         {
           host,
@@ -15444,7 +15454,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
         active,
         {
-          readPreference,
           enqueue: async () => {
             throw Error('unused');
           },
@@ -15484,38 +15493,38 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         );
       },
     };
-    const delegatedViaOpenThread = await proveTx2LocksHostBeforeQueue(
-      (readPreference) =>
-        runAccountTeamDelegation(
-          {
-            host,
-            id: f.a.nativeSessionId,
-            callId: randomUUID(),
-            messageId: leadAccepted.messageId,
-            grantEpoch: grant,
-            preferenceRevision: 1,
-            request: {
-              operation: 'delegate',
-              employeeInstanceId: f.c!.employeeInstanceId,
-              instructions: '核对开放线程锁序',
-            },
+    const delegatedViaOpenThread = await proveTx2LocksHostBeforeQueue(() =>
+      runAccountTeamDelegation(
+        {
+          host,
+          id: f.a.nativeSessionId,
+          callId: randomUUID(),
+          messageId: leadAccepted.messageId,
+          grantEpoch: grant,
+          preferenceRevision: 1,
+          request: {
+            operation: 'delegate',
+            employeeInstanceId: f.c!.employeeInstanceId,
+            instructions: '核对开放线程锁序',
           },
-          active,
-          {
-            readPreference,
-            enqueue: async () => ({ id: randomUUID(), state: 'queued' }),
-            receiver: {
-              enrollEmployee: async () => f.c!.nativeWorkspaceId,
-              sessions: receiverSessions,
-              opening: new Set(),
-            },
+        },
+        active,
+        {
+          enqueue: async () => ({ id: randomUUID(), state: 'queued' }),
+          receiver: {
+            enrollEmployee: async () => f.c!.nativeWorkspaceId,
+            sessions: receiverSessions,
+            opening: new Set(),
           },
-        ),
+        },
+      ),
     );
     expect(delegatedViaOpenThread).toEqual({
       delegationId: expect.any(String),
       state: 'queued',
     });
+    await db`update allrice_d_entry_task_queue set input=input - ${dEntryAdmittedTeamIntentKey}::text
+      where id=${leadPrompt.id}`;
 
     // 4. PG-B01: enqueueTeamReturn, prepareAccountTeamReturn (seal + assertBeforeOffer),
     //    and createAccountRecoveryAuthority all keep Guest RPCs strictly outside PG.

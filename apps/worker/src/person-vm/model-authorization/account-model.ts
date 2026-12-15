@@ -8,6 +8,7 @@ import {
   DEntryDelegationOriginSchema,
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
+  readDEntryAdmittedTeamIntent,
   decodeEmployeeFileMention,
   isEmployeeMaterialHistoryProof,
   sameDEntryAccountHost,
@@ -29,6 +30,7 @@ import {
   createDEntryTaskQueue,
   DataAccessError,
   DEntryA2WriteFrozenError,
+  DEntryDelegationIssuerRevoked,
   getDatabase,
   getEmployeeInstance,
   MAX_ADMITTED_STEERS_PER_TURN,
@@ -587,28 +589,33 @@ export function createProductionAccountModel(
     const readAdmission = async (tx?: BusinessTransaction) => {
       if (goal)
         return queue.readGoalModelAdmission(key, root.binding, goal, tx);
-      return (
-        (await queue.readModelAdmission(
-          key,
-          root.binding,
-          sourceKind,
-          messageId,
-          acceptedCursor,
-          tx,
-          scheduleTurn,
-        )) ??
-        (sourceKind === 'prompt'
-          ? await queue.readModelAdmission(
-              key,
-              root.binding,
-              'delegation',
-              messageId,
-              acceptedCursor,
-              tx,
-              scheduleTurn,
-            )
-          : null)
-      );
+      try {
+        return (
+          (await queue.readModelAdmission(
+            key,
+            root.binding,
+            sourceKind,
+            messageId,
+            acceptedCursor,
+            tx,
+            scheduleTurn,
+          )) ??
+          (sourceKind === 'prompt'
+            ? await queue.readModelAdmission(
+                key,
+                root.binding,
+                'delegation',
+                messageId,
+                acceptedCursor,
+                tx,
+                scheduleTurn,
+              )
+            : null)
+        );
+      } catch (error) {
+        if (error instanceof DEntryDelegationIssuerRevoked) return denied();
+        throw error;
+      }
     };
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
@@ -720,6 +727,17 @@ export function createProductionAccountModel(
 
     markStage?.('account_authority');
     const acceptedTask = task;
+    const taskTeamIntent = readDEntryAdmittedTeamIntent(
+      task.input,
+      root.binding.nativeSessionId,
+    );
+    if (
+      (teamRelay || teamChild) &&
+      taskTeamIntent &&
+      (!taskTeamIntent.enabled ||
+        taskTeamIntent.grantEpoch !== wanted.teamGrantEpoch)
+    )
+      return denied();
     const { context, origin, runId, employee } = await withDatabaseShortRead(
       active,
       async (tx) => {
@@ -876,7 +894,8 @@ export function createProductionAccountModel(
       write: () => Promise<void>,
       warm = true,
     ) {
-      const needsTeamFence = Boolean(wanted.teamGrantEpoch || teamReturnTask);
+      const needsTeamFence =
+        !taskTeamIntent && Boolean(wanted.teamGrantEpoch || teamReturnTask);
       let teamMutationVersion: number | undefined;
       if (needsTeamFence) {
         teamMutationVersion = readTeamTaskEmployeeVersion(teamEmployee);
@@ -925,6 +944,13 @@ export function createProductionAccountModel(
         if (messages || wanted.managed || wanted.teamGrantEpoch)
           return denied();
         if (teamReturnTask) {
+          if (taskTeamIntent) {
+            using scope = createLinkedAbortSignal([signal]);
+            return firstWrite.run(
+              { attempt: attempt!, signal: scope.signal },
+              write,
+            );
+          }
           if (!readTeamReturnPreference) return denied();
           const proof = DEntryTeamReturnAuthorizationSchema.parse(
             teamReturnTask.input.teamReturnAuthorization,
@@ -979,7 +1005,7 @@ export function createProductionAccountModel(
       let teamGrantPreferencePinned = false;
       let teamReturnPreferencePinned = false;
       let teamReturnPreferenceSnapshot: unknown;
-      if (teamReturnTask) {
+      if (teamReturnTask && !taskTeamIntent) {
         const proof = DEntryTeamReturnAuthorizationSchema.parse(
           teamReturnTask.input.teamReturnAuthorization,
         );
@@ -998,7 +1024,11 @@ export function createProductionAccountModel(
           legacy: true,
         };
       }
-      if (wanted.teamGrantEpoch && readTeamReturnPreference?.checkReady) {
+      if (
+        !taskTeamIntent &&
+        wanted.teamGrantEpoch &&
+        readTeamReturnPreference?.checkReady
+      ) {
         const reuseReturnSnapshot =
           teamReturnPreferencePinned &&
           teamPreference?.grantEpoch === wanted.teamGrantEpoch;
@@ -1177,7 +1207,17 @@ export function createProductionAccountModel(
         return;
       }
       const current = await readAdmission(tx);
-      if (current?.id !== exactTaskId || current.claimId !== exactClaimId)
+      if (
+        current?.id !== exactTaskId ||
+        current.claimId !== exactClaimId ||
+        !isDeepStrictEqual(
+          taskTeamIntent,
+          readDEntryAdmittedTeamIntent(
+            current.input,
+            root.binding.nativeSessionId,
+          ),
+        )
+      )
         return denied();
       const recheckedSteerLogins = verifyAdmittedSteers(current);
       if (recheckedSteerLogins.length > 0) {
@@ -1193,6 +1233,10 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
+    const teamMemberTask =
+      task.source === 'delegation' &&
+      !teamReturnTask &&
+      task.input.teamReturnAuthorization !== undefined;
     let subagentGrantRetry: ModelDispatchRetryBudget | undefined;
     async function assertPluginGrants(
       signal: AbortSignal,
@@ -1305,12 +1349,12 @@ export function createProductionAccountModel(
           ? await assertTeamHistory(signal, tx)
           : undefined;
       if (teamReturnTask && tx) {
-        if (!readTeamReturnPreference) return denied();
         const pinned = firstWrite.getStore();
         if (
           pinned?.attempt !== attempt ||
-          !pinned.teamReturnPreferencePinned ||
-          pinned.teamMutationVersion === undefined
+          (!taskTeamIntent &&
+            (!pinned.teamReturnPreferencePinned ||
+              pinned.teamMutationVersion === undefined))
         )
           throw new AccountAuthorityLeaseBusy();
         try {
@@ -1320,11 +1364,13 @@ export function createProductionAccountModel(
             teamEmployee,
             teamReturnTask,
             signal,
-            {
-              snapshot: pinned.teamReturnPreferenceSnapshot,
-              mutationVersion: pinned.teamMutationVersion,
-              signal: pinned.signal,
-            },
+            pinned.teamMutationVersion === undefined
+              ? undefined
+              : {
+                  snapshot: pinned.teamReturnPreferenceSnapshot,
+                  mutationVersion: pinned.teamMutationVersion,
+                  signal: pinned.signal,
+                },
           );
           if (members && verifyTeamReturnHistory) {
             const { teamEpoch, runId } = accountTeamReturnHistoryProof(
@@ -1404,7 +1450,7 @@ export function createProductionAccountModel(
               // pins. Ordinary frames reuse the live stream authority checked
               // by the gateway at enqueue, then pin the exact disclosure rows.
               let assertCurrent: (() => void) | undefined;
-              if (teamReturnTask) {
+              if (teamReturnTask || teamMemberTask) {
                 if (
                   !(await readPersonVmWakeRoster(
                     tx,
@@ -1414,13 +1460,15 @@ export function createProductionAccountModel(
                   ))
                 )
                   return denied();
-                assertCurrent = await lockAdmission(
-                  active,
-                  tx,
-                  undefined,
-                  allowSucceeded,
-                  'delivery',
-                );
+                if (teamReturnTask)
+                  assertCurrent = await lockAdmission(
+                    active,
+                    tx,
+                    undefined,
+                    allowSucceeded,
+                    'delivery',
+                  );
+                else await lockTaskAdmission(active, tx, allowSucceeded);
               }
               const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
@@ -1465,14 +1513,16 @@ export function createProductionAccountModel(
       );
       if (grant !== wanted.teamGrantEpoch) return denied();
       if (tx) {
-        if (!(await lockTeamTaskEmployee(tx, teamEmployee))) return denied();
+        if (!taskTeamIntent && !(await lockTeamTaskEmployee(tx, teamEmployee)))
+          return denied();
         const pinned = firstWrite.getStore();
         // All Team first-writes (scheduled and interactive) verify the Guest
         // preference outside PG and hold the Guest pinWritePreference fence +
         // per-employee seqlock. Never issue a remote Guest RPC while holding PG locks.
         if (
           pinned?.attempt !== attempt ||
-          (readTeamReturnPreference?.checkReady &&
+          (!taskTeamIntent &&
+            readTeamReturnPreference?.checkReady &&
             !pinned.teamGrantPreferencePinned) ||
           (pinned.teamMutationVersion !== undefined &&
             readTeamTaskEmployeeVersion(teamEmployee) !==
@@ -1977,14 +2027,21 @@ export function createProductionAccountModel(
         wanted.managed ||
         brandMediaAi ||
         teamReturnTask ||
+        teamMemberTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
         wanted.brandMediaHistory ||
         wanted.subagentGrantEpoch ||
         wanted.skillHistoryFence
-          ? lockPluginModelDispatch
+          ? async (...args: Parameters<typeof lockPluginModelDispatch>) => {
+              if (teamMemberTask) await lockTaskAdmission(args[0], args[1]);
+              return lockPluginModelDispatch(...args);
+            }
           : undefined,
       withTeamReturnDelivery: teamReturnTask
+        ? withProtectedDelivery
+        : undefined,
+      withDelegationDelivery: teamMemberTask
         ? withProtectedDelivery
         : undefined,
       withSkillDelivery:

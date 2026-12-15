@@ -34,6 +34,7 @@ import {
   OfficialSkillViewSchema,
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
+  readDEntryAdmittedTeamIntent,
 } from '@allrice/contracts';
 import type {
   DEntryPageInput,
@@ -103,6 +104,7 @@ import {
 } from '../../../apps/worker/src/d-entry/account-workbench-http';
 import { routeDEntryAccountWorkbenchRpc } from '../../../apps/worker/src/d-entry/account-workbench-owner';
 import { createAccountTaskRuntime } from '../../../apps/worker/src/native-web/account-task-runtime';
+import type { DEntryTaskInboxReceipt } from '../../../apps/worker/src/native-web/employee-task-queue';
 import {
   buildManagedAccountAssets,
   routeManagedAccountEntry,
@@ -2300,7 +2302,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       process.env.ALLRICE_RUN_BRAND_MEDIA_BENCHMARK === '1';
     it(
       'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
-      { timeout: brandMediaBenchmark ? 360_000 : 240_000 },
+      { timeout: 360_000 },
       async ({ onTestFinished }) => {
         let hostOpening: ReturnType<typeof startInstalledProfile> | undefined;
         let browserOpening: ReturnType<typeof chromium.launch> | undefined;
@@ -2892,21 +2894,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             throw Error('An occupied account must not dispatch this fixture');
           });
           const observed = new Map<string, Set<string | undefined>>();
+          async function authorizeFixturePrompt(
+            next: typeof context,
+            sessionId: string,
+          ) {
+            if (next.sessionId !== context.sessionId)
+              throw Error('Mismatched browser login');
+            const origin = await readDEntryEmployeeSessionOrigin(
+              address(sessionId),
+              db,
+            );
+            if (!origin) throw Error('Missing fixture origin');
+            return origin.binding;
+          }
           assertOpen();
           const runtime = (taskRuntime = createAccountTaskRuntime({
             host: hostKey,
             lifetime: active,
             store: accountStore,
-            async authorizePrompt(next, sessionId) {
-              if (next.sessionId !== context.sessionId)
-                throw Error('Mismatched browser login');
-              const origin = await readDEntryEmployeeSessionOrigin(
-                address(sessionId),
-                db,
-              );
-              if (!origin) throw Error('Missing fixture origin');
-              return origin.binding;
-            },
+            authorizePrompt: authorizeFixturePrompt,
             businessProof: {
               assertSource: unexpected,
               assertBuiltinModule: unexpected,
@@ -2935,6 +2941,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             },
           }));
+          let taskForBrowserRpc = runtime;
           const stamp = 'a'.repeat(64);
           const state = {
             loginSessionId: context.sessionId,
@@ -3215,10 +3222,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (expected && expected !== epoch)
                       throw new DataAccessError('authorization_denied');
                     if (!epoch) throw Error('Team Task is unavailable');
-                    const employeeId = root.employeeInstanceId;
+                    const rootId = root.nativeSessionId;
                     const stored =
-                      antEpochs.get(employeeId) === epoch
-                        ? antPreferences.get(employeeId)
+                      antEpochs.get(rootId) === epoch
+                        ? antPreferences.get(rootId)
                         : undefined;
                     const current = stored ?? { enabled: false, revision: 0 };
                     if (!state) {
@@ -3234,8 +3241,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       enabled: state.enabled,
                       revision: state.revision + 1,
                     };
-                    antPreferences.set(employeeId, next);
-                    antEpochs.set(employeeId, epoch);
+                    antPreferences.set(rootId, next);
+                    antEpochs.set(rootId, epoch);
                     return { ...next, grantEpoch: epoch };
                   },
                   async listWorkspaceDirectory(
@@ -3700,7 +3707,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
             },
             rpc: routeDEntryAccountWorkbenchRpc({
-              task: runtime,
+              task: { prompt: (...args) => taskForBrowserRpc.prompt(...args) },
               async rpc(login, input, signal) {
                 return modelCarrier!.rpc(login, input, signal);
               },
@@ -4845,11 +4852,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             exact: true,
           });
           const composerTeam = page.getByRole('switch', {
-            name: '当前员工的团队任务',
+            name: '当前会话的团队任务',
             exact: true,
           });
           const composerBehindTeamGuide = page.getByRole('switch', {
-            name: '当前员工的团队任务',
+            name: '当前会话的团队任务',
             exact: true,
             includeHidden: true,
           });
@@ -5641,6 +5648,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '去对话使用', exact: true })
               .click();
             await openTeamGuide();
+            await teamGuide
+              .getByText('对当前会话生效，随时可以在这里或输入框下方关闭。')
+              .waitFor();
             const retry = teamGuide.getByRole('button', {
               name: '重新读取团队任务',
             });
@@ -5656,7 +5666,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await composerBehindTeamGuide
               .and(page.locator(':disabled'))
               .waitFor();
-            const pendingRetry = await holdTeamRpc(isTeamRead);
+            // Background renewal can start before the retry button receives
+            // the click. Park the first read after the actual user action.
+            let retryClicked = false;
+            await page.exposeFunction('markFixtureTeamRetryClick', () => {
+              retryClicked = true;
+            });
+            await teamGuide.evaluate((dialog) => {
+              dialog.addEventListener(
+                'click',
+                ({ target }) => {
+                  if (
+                    target instanceof Element &&
+                    target.closest('button')?.textContent?.trim() ===
+                      '重新读取团队任务'
+                  )
+                    void (
+                      window as Window & {
+                        markFixtureTeamRetryClick(): Promise<void>;
+                      }
+                    ).markFixtureTeamRetryClick();
+                },
+                { capture: true },
+              );
+            });
+            const pendingRetry = await holdTeamRpc(
+              (request) => retryClicked && isTeamRead(request),
+            );
             try {
               await retry.click();
               await pendingRetry.entered;
@@ -5908,7 +5944,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 path: join(pluginEvidence, 'team-composer-on.png'),
                 animations: 'disabled',
               });
-            expect(antPreferences.get(employeeInstanceId)).toEqual({
+            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: true,
               revision: 1,
             });
@@ -6020,17 +6056,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               try {
                 await clickComposerFirstFrame(false);
                 await failing.entered;
-                expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(
-                  true,
-                );
+                expect(
+                  antPreferences.get(roots[0]!.nativeSessionId)?.enabled,
+                ).toBe(true);
                 failing.release();
                 await page
                   .getByText('暂时无法确认团队任务已关闭，请重试。')
                   .waitFor();
                 await composerTeamState(true).waitFor();
-                expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(
-                  true,
-                );
+                expect(
+                  antPreferences.get(roots[0]!.nativeSessionId)?.enabled,
+                ).toBe(true);
               } finally {
                 await failing.dispose();
                 failTeamWrite = false;
@@ -6048,9 +6084,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(requestedWrites).toEqual([
                   { enabled: false, revision: 1 },
                 ]);
-                expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(
-                  true,
-                );
+                expect(
+                  antPreferences.get(roots[0]!.nativeSessionId)?.enabled,
+                ).toBe(true);
                 console.info(
                   'Team toggle optimistic first frame (ms):',
                   firstFrameMs,
@@ -6078,7 +6114,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(requestedWrites).toEqual([
                   { enabled: true, revision: 2 },
                 ]);
-                expect(antPreferences.get(employeeInstanceId)).toEqual({
+                expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
                   enabled: true,
                   revision: 3,
                 });
@@ -6164,7 +6200,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await openTeamGuide();
             expect(await antToggle.getAttribute('aria-checked')).toBe('false');
             await closeTeamGuide();
-            expect(antPreferences.get(employeeInstanceId)).toEqual({
+            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
               enabled: false,
               revision: 4,
             });
@@ -6208,7 +6244,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await composerBehindTeamGuide
                 .and(page.locator('[aria-checked="false"]:enabled'))
                 .waitFor();
-              expect(antPreferences.get(employeeInstanceId)?.revision).toBe(4);
+              expect(
+                antPreferences.get(roots[0]!.nativeSessionId)?.revision,
+              ).toBe(4);
               await page.keyboard.press('Escape');
               await teamGuide.waitFor({ state: 'hidden' });
               await closeDetails('产品策划');
@@ -6283,7 +6321,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await appsCard.waitFor({ state: 'visible' });
             expect(await composerTeam.count()).toBe(0);
             expect(await nativeTeam.count()).toBe(0);
-            expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(true);
+            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
+              true,
+            );
 
             await openTeamCatalog();
             await teamCard
@@ -10174,14 +10214,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await toggleTeamFromGuide('数据分析');
           await composerTeamState(true).waitFor();
           await nativeTeam.waitFor();
-          const beforeClose = antPreferences.get(pendingB.employeeInstanceId)!;
-          antPreferences.set(pendingB.employeeInstanceId, {
+          const beforeClose = antPreferences.get(pendingB.nativeSessionId)!;
+          antPreferences.set(pendingB.nativeSessionId, {
             enabled: false,
             revision: beforeClose.revision + 1,
           });
           await composerTeamState(false).waitFor();
           await nativeTeam.waitFor();
-          antPreferences.set(pendingB.employeeInstanceId, {
+          antPreferences.set(pendingB.nativeSessionId, {
             enabled: true,
             revision: beforeClose.revision + 2,
           });
@@ -10250,12 +10290,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '开启并填入示例' })
                 .click();
               expect(await enableCommitted.promise).toBe(200);
-              const stored = antPreferences.get(pendingB.employeeInstanceId)!;
+              const stored = antPreferences.get(pendingB.nativeSessionId)!;
               expect(stored.enabled).toBe(true);
               // An independent client invalidates the result after the
               // successful write but before Chromium receives its reply.
               if (invalidate === 'disable-mode') {
-                antPreferences.set(pendingB.employeeInstanceId, {
+                antPreferences.set(pendingB.nativeSessionId, {
                   enabled: false,
                   revision: stored.revision + 1,
                 });
@@ -10442,7 +10482,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             inSecondEmployee(request);
           const announceSecondEmployeePreference = () =>
             page.evaluate(
-              async ({ scope, employee }) => {
+              async ({ scope, nativeSessionId }) => {
                 const topic = `allrice.team-task-preference:${JSON.stringify(scope)}`;
                 const sender = new BroadcastChannel(topic);
                 const observer = new BroadcastChannel(topic);
@@ -10452,7 +10492,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       once: true,
                     }),
                   );
-                  sender.postMessage(employee);
+                  sender.postMessage(nativeSessionId);
                   await delivered;
                 } finally {
                   observer.close();
@@ -10461,7 +10501,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
               {
                 scope: [organizationId, viewerId, workspaceId],
-                employee: pendingB.employeeInstanceId,
+                nativeSessionId: pendingB.nativeSessionId,
               },
             );
           const issued = Promise.withResolvers<void>();
@@ -10509,7 +10549,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await editor(roots[0]!).waitFor();
             await composerTeamState(true).waitFor();
             await clickComposerAndWaitForSave(false);
-            expect(antPreferences.get(employeeInstanceId)?.enabled).toBe(false);
+            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
+              false,
+            );
             phase = 'team-retired-read';
             const readEndpoint = 'allrice-ant-collab/read';
             const retired = await page.request.post(accountRpcUrl, {
@@ -10534,7 +10576,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await saved.json()).toMatchObject({
               result: { ok: true, value: { enabled: true, revision: 1 } },
             });
-            expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual({
+            expect(antPreferences.get(pendingB.nativeSessionId)).toEqual({
               enabled: true,
               revision: 1,
             });
@@ -10578,7 +10620,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[1]!).waitFor();
           await composerTeamState(false).waitFor();
           await clickComposerAndWaitForSave(true);
-          const beforeLoss = antPreferences.get(pendingB.employeeInstanceId)!;
+          const beforeLoss = antPreferences.get(pendingB.nativeSessionId)!;
           const lostReceipt = await holdTeamRpc(
             isSecondEmployeeSave,
             'lose-reply',
@@ -10586,7 +10628,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           try {
             await clickComposerFirstFrame(false);
             const saved = await lostReceipt.entered;
-            expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual({
+            expect(antPreferences.get(pendingB.nativeSessionId)).toEqual({
               enabled: false,
               revision: beforeLoss.revision + 1,
             });
@@ -10715,7 +10757,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await delayedReceipt.dispose();
           }
 
-          const beforeRevoke = antPreferences.get(pendingB.employeeInstanceId);
+          const beforeRevoke = antPreferences.get(pendingB.nativeSessionId);
           const revokedSave = await holdTeamRpc(isSecondEmployeeSave);
           try {
             await clickComposerFirstFrame(false);
@@ -10771,7 +10813,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!).waitFor();
             await composerTeam.waitFor({ state: 'hidden' });
-            expect(antPreferences.get(pendingB.employeeInstanceId)).toEqual(
+            expect(antPreferences.get(pendingB.nativeSessionId)).toEqual(
               beforeRevoke,
             );
             await changeTeamTaskPlugin(
@@ -10879,7 +10921,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const id = pane.getAttribute('data-conversation-session')!;
                 if (firstComposerPaint[id]) continue;
                 const toggle = pane.querySelector(
-                  '[role="switch"][aria-label="当前员工的团队任务"]',
+                  '[role="switch"][aria-label="当前会话的团队任务"]',
                 );
                 firstComposerPaint[id] = {
                   checked: toggle?.getAttribute('aria-checked') ?? null,
@@ -11051,17 +11093,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .poll(() => editor(created).textContent())
               .toBe(openingDraft);
             await clearGuideDraft(editor(created));
-            // With the actual selected-root RPC held, the new composer must
-            // still render the employee's ON state in its first editable view.
+            // The sibling root's ON state must not leak into the first paint.
             await composerTeam
-              .and(page.locator('[aria-checked="true"]:disabled'))
+              .and(page.locator('[aria-checked="false"]:disabled'))
               .waitFor();
             expect(
               await page.evaluate(
                 (id) => window.__a6SlowSelection!.firstComposerPaint[id],
                 created.nativeSessionId,
               ),
-            ).toEqual({ checked: 'true', disabled: true });
+            ).toEqual({ checked: 'false', disabled: true });
             expect(await nativeTeam.count()).toBe(0);
             if (pluginEvidence)
               await page.screenshot({
@@ -11141,8 +11182,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             JSON.stringify(selectionEvents),
           );
           await closeTeamGuide();
-          await composerTeamState(true).waitFor();
-          await clickComposerAndWaitForSave(false);
+          await composerTeamState(false).waitFor();
+          expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
+            true,
+          );
+          await clickComposerAndWaitForSave(true);
           const [creationIntent, recheckIntent] = selections;
           const navigation = creationIntent?.navigation;
           expect(navigation).toEqual({
@@ -11454,7 +11498,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             await editor(roots[0]!).waitFor();
             await page.waitForURL(earlierUrl.href);
-            await composerTeamState(false).waitFor();
+            await composerTeamState(true).waitFor();
             if (pluginEvidence)
               await page.screenshot({
                 path: join(pluginEvidence, 'team-employee-original-off.png'),
@@ -11475,9 +11519,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await panel.release();
             hostSelection.mockRestore();
           }
+          await clickComposerAndWaitForSave(false);
           const heldPreference = await holdTeamRpc(isTeamSave, 'after');
+          let holdRenewal = false;
           const retiringView = await holdTeamRpc(
             (request) =>
+              holdRenewal &&
               request.method() === 'POST' &&
               request.postDataJSON()?.endpoint === 'allrice-ant-collab/read' &&
               JSON.parse(request.postDataJSON().envelope).payload.args
@@ -11487,29 +11534,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           try {
             await clickComposerFirstFrame(true);
             const issuedOnOriginal = await heldPreference.entered;
-            const saved = antPreferences.get(employeeInstanceId)!;
+            const saved = antPreferences.get(roots[0]!.nativeSessionId)!;
             expect(saved.enabled).toBe(true);
             await navigateTo(createdUrl);
             await createdEditor.waitFor();
             await composerTeamState(true).waitFor();
+            holdRenewal = true;
             heldPreference.release();
             const retiringRead = await retiringView.entered;
+            const createdPreference = antPreferences.get(
+              created.nativeSessionId,
+            )!;
+            expect(createdPreference).toEqual({ enabled: true, revision: 1 });
             // Same employee, active sibling and current revision. The
             // original root's proof still cannot authorize this address.
             const originalPut = issuedOnOriginal.postDataJSON();
             const crossRoot = JSON.parse(originalPut.envelope);
             crossRoot.rpcId = randomUUID();
             crossRoot.payload.args.sessionId = created.nativeSessionId;
-            crossRoot.payload.args.state.revision = saved.revision;
+            crossRoot.payload.args.state.revision = createdPreference.revision;
             crossRoot.payload.args.state.enabled = false;
             const refused = await page.request.post(accountRpcUrl, {
               headers: teamRpcHeaders,
               data: { ...originalPut, envelope: JSON.stringify(crossRoot) },
             });
             expect(refused.status()).toBe(404);
-            expect(antPreferences.get(employeeInstanceId)).toEqual(saved);
+            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual(
+              saved,
+            );
             const reversals = await holdTeamRpc(
-              (request) => isTeamSave(request) && inFirstRoot(request),
+              (request) =>
+                isTeamSave(request) &&
+                JSON.parse(request.postDataJSON().envelope).payload.args
+                  .sessionId === created.nativeSessionId,
             );
             try {
               await clickComposerFirstFrame(false);
@@ -11521,7 +11578,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const rejection = await retired;
               expect(rejection.status()).toBe(404);
               await rejection.finished();
-              await composerTeam.waitFor({ state: 'hidden' });
+              // This reply predates a write on the same root. Keep the newer
+              // optimistic state until its own acknowledgement arrives.
+              await composerTeamState(false).waitFor();
               expect(originalWrite.failure()).toBeNull();
               const applied = page.waitForResponse(
                 (reply) => reply.request() === originalWrite,
@@ -11530,9 +11589,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(await (await applied).json()).toMatchObject({
                 result: {
                   ok: true,
-                  value: { enabled: false, revision: saved.revision + 1 },
+                  value: {
+                    enabled: false,
+                    revision: createdPreference.revision + 1,
+                  },
                 },
               });
+              expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual(
+                saved,
+              );
             } finally {
               await reversals.dispose();
             }
@@ -11646,6 +11711,273 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             result: { ok: false },
           });
           expect(revokedThemeCalls).toEqual([]);
+          phase = 'team-isolation-concurrent';
+          const cohort = Array.from({ length: 13 }, (_, index) =>
+            index < 9 ? `D${index + 1}` : `R2-${index - 8}`,
+          );
+          const fixtureFiles = join(host.root, 'fixture-plugin');
+          const lead = directory.roots[0]!;
+          const leadOrigin = await readDEntryEmployeeSessionOrigin(lead, db);
+          if (!leadOrigin) throw Error('Missing fixture employee');
+          const cohortRoots = new Map<string, typeof lead>();
+          for (const label of cohort) {
+            const { sessionId } = z.object({ sessionId: z.string() }).parse(
+              await guestRpc('session/create', {
+                request: {
+                  workspaceId: lead.nativeWorkspaceId,
+                  agentPreset: 'standard',
+                },
+              }),
+            );
+            const { id } = await createChatSession(
+              context,
+              { workspaceId, employeeInstanceId, title: label },
+              { executionGeneration: '4.0', sessionId: randomUUID() },
+            );
+            const root = { ...lead, threadId: id, nativeSessionId: sessionId };
+            const { cwd, preset } = leadOrigin.binding;
+            await db.begin(async (tx) => {
+              expect(
+                await claimDEntryEmployeeSessionRoot(
+                  tx,
+                  { ...root, cwd },
+                  leadOrigin.preset,
+                ),
+              ).toBeTruthy();
+              await pinDEntryEmployeeSession(tx, {
+                ...root,
+                cwd,
+                preset,
+                parentNativeSessionId: null,
+              });
+            });
+            const entry = directory.workspace.sessions.find(
+              ({ id }) => id === lead.threadId,
+            )!;
+            directory.workspace.sessions.push({ ...entry, id, title: label });
+            directory.roots.push(root);
+            cohortRoots.set(label, root);
+          }
+          const labelByRoot = new Map(
+            [...cohortRoots].map(([label, root]) => [
+              root.nativeSessionId,
+              label,
+            ]),
+          );
+          const accepted = new Map<
+            string,
+            Extract<DEntryTaskInboxReceipt, { kind: 'accepted' }>
+          >();
+          const nativeEnd = z.object({
+            reason: z.string(),
+            turn: z.int().positive(),
+          });
+          await taskQueue.configureAccount(viewerId, cohort.length);
+          directory.revision++;
+          await publishFixtureDirectory!(browserDirectory());
+          taskForBrowserRpc = taskRuntime = createAccountTaskRuntime({
+            host: hostKey,
+            lifetime: active,
+            store: accountStore,
+            authorizePrompt: authorizeFixturePrompt,
+            async readTeamIntent(binding) {
+              const rootSessionId = binding.nativeSessionId;
+              const epoch = await db.begin((tx) =>
+                readTeamTaskPluginGrant(tx, binding),
+              );
+              const saved =
+                epoch && antEpochs.get(rootSessionId) === epoch
+                  ? antPreferences.get(rootSessionId)
+                  : undefined;
+              return saved?.enabled && epoch
+                ? {
+                    rootSessionId,
+                    enabled: true,
+                    preferenceRevision: saved.revision,
+                    grantEpoch: epoch,
+                  }
+                : {
+                    rootSessionId,
+                    enabled: false,
+                    preferenceRevision: saved?.revision ?? 0,
+                  };
+            },
+            businessProof: {
+              assertSource: unexpected,
+              assertBuiltinModule: unexpected,
+              assertScheduleAdmission: unexpected,
+            },
+            ports: {
+              sessionAuthority: {
+                async dispatch(login, _host, _target, id, signal, send) {
+                  const { preset } = await authorizeFixturePrompt(login, id);
+                  return send(id, signal, {
+                    current: preset,
+                    currentContext: async () => login,
+                  });
+                },
+              },
+              sessionNative: {
+                ensurePreset: unexpected,
+                create: unexpected,
+                inspect: unexpected,
+                selectBlankPreset: unexpected,
+              },
+              recoveryAuthority: { withCurrent: unexpected },
+              nativeInbox: {
+                async send(task, signal) {
+                  const label = labelByRoot.get(task.nativeSessionId);
+                  if (!label) throw Error('Unexpected cohort prompt');
+                  await expect(
+                    guestRpc('session/prompt', { request: task.input.request }),
+                  ).resolves.toEqual({ accepted: true });
+                  const read = z.object({
+                    messageId: z.string(),
+                    cursor: z.int().nonnegative(),
+                  });
+                  const fact = await vi.waitFor(
+                    async () =>
+                      read.parse(
+                        JSON.parse(
+                          await readFile(
+                            join(fixtureFiles, `met308-${label}-inbox.json`),
+                            'utf8',
+                          ),
+                        ),
+                      ),
+                    { timeout: 4_000 },
+                  );
+                  signal.throwIfAborted();
+                  const receipt = {
+                    kind: 'accepted' as const,
+                    executionId: task.id,
+                    attemptId: task.attempt!.attemptId,
+                    receiptId: fact.messageId,
+                    ...fact,
+                  };
+                  accepted.set(task.id, receipt);
+                  return receipt;
+                },
+                async observe(task) {
+                  const receipt = accepted.get(task.id);
+                  if (!receipt) return { kind: 'unknown' };
+                  const label = labelByRoot.get(task.nativeSessionId);
+                  let raw;
+                  try {
+                    raw = await readFile(
+                      join(fixtureFiles, `met308-${label}-end.json`),
+                      'utf8',
+                    );
+                  } catch (error) {
+                    if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+                      return receipt;
+                    throw error;
+                  }
+                  const end = nativeEnd.parse(JSON.parse(raw));
+                  return {
+                    ...receipt,
+                    kind: end.reason === 'completed' ? 'succeeded' : 'failed',
+                    acceptance: receipt,
+                    terminalTurn: end.turn,
+                  };
+                },
+                resume: unexpected,
+              },
+            },
+          });
+          try {
+            for (const [label, root] of cohortRoots) {
+              const next = new URL(createdUrl);
+              next.searchParams.set('threadId', root.threadId);
+              await navigateTo(next.href);
+              await editor(root).waitFor();
+              if (label === 'D1' || label === 'D9')
+                await clickComposerAndWaitForSave(true);
+              const result = await page.evaluate(
+                async ({ sessionId, label }) => {
+                  const transport = (
+                    window as Window & {
+                      __DSH_TRANSPORT__?: {
+                        fetch(
+                          input: string,
+                          options: RequestInit,
+                        ): Promise<Response>;
+                      };
+                    }
+                  ).__DSH_TRANSPORT__;
+                  if (!transport) throw Error('Missing account transport');
+                  const reply = await transport.fetch('api/session/prompt', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      type: 'client-request',
+                      method: 'session/prompt',
+                      rpcId: crypto.randomUUID(),
+                      payload: {
+                        args: {
+                          request: {
+                            sessionId,
+                            requestId: crypto.randomUUID(),
+                            mode: 'queue',
+                            content: [
+                              { type: 'text', text: 'MET-308 ' + label },
+                            ],
+                          },
+                        },
+                      },
+                    }),
+                  });
+                  return (await reply.json()).result;
+                },
+                { sessionId: root.nativeSessionId, label },
+              );
+              expect(result, label).toEqual({
+                ok: true,
+                value: { accepted: true },
+              });
+              if (label === 'D9') await clickComposerAndWaitForSave(false);
+            }
+            expect(
+              antPreferences.get(cohortRoots.get('D1')!.nativeSessionId)
+                ?.enabled,
+            ).toBe(true);
+            const statuses = () => db<
+              {
+                native_session_id: string;
+                input: Record<string, unknown>;
+                state: string;
+              }[]
+            >`
+              select native_session_id,input,state from allrice_d_entry_task_queue
+              where native_session_id=any(${db.array([...labelByRoot.keys()])}::text[])
+                and employee_instance_id=${employeeInstanceId} and login_session_id=${login.id}`;
+            const running = await statuses();
+            expect(running).toHaveLength(13);
+            for (const row of running) {
+              expect(row.state).toBe('running');
+              const label = labelByRoot.get(row.native_session_id);
+              expect(
+                readDEntryAdmittedTeamIntent(row.input, row.native_session_id),
+              ).toMatchObject({
+                enabled: ['D1', 'D9'].includes(label!),
+              });
+            }
+            await writeFile(join(fixtureFiles, 'release-met308'), '');
+            await vi.waitFor(
+              async () => {
+                const rows = await statuses();
+                expect(rows.map(({ state }) => state)).toEqual(
+                  Array.from({ length: 13 }, () => 'succeeded'),
+                );
+              },
+              { timeout: 16_000 },
+            );
+            console.info('MET-308 Chromium Team cohort completed', cohort);
+          } finally {
+            await writeFile(join(fixtureFiles, 'release-met308'), '');
+            await taskForBrowserRpc.close();
+          }
+          await navigateTo(createdUrl);
+          await createdEditor.waitFor();
           // Record the retired document's shield before the normal navigation.
           const retirementPrefix = 'A8 account retirement ';
           await page.evaluate((prefix) => {

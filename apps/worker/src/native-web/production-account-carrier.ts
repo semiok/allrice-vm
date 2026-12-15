@@ -14,6 +14,8 @@ import {
   accountAntCollabEndpointSchema,
   accountAntCollabRootProofSchema,
   accountAntCollabStateSchema,
+  accountMuxSeatStream,
+  accountMuxStreamLimit,
   DEntryPageRpcRequestSchema,
   sameDEntryIdentity,
   type DEntryAccountDirectory,
@@ -3657,7 +3659,29 @@ export function createProductionAccountCarrier(
               reportLoss?: boolean;
             };
             const streams = new Map<string, Stream>();
+            const releaseFrames = new Set<Promise<void>>();
+            // Older DSH clients ignore a valid item on an unallocated stream.
+            const sendSeatReceipt = (
+              value:
+                | { type: 'mux-seats'; limit: typeof accountMuxStreamLimit }
+                | { type: 'stream-released'; streamId: string },
+            ) =>
+              socket.send(
+                JSON.stringify({
+                  type: 'item',
+                  streamId: accountMuxSeatStream,
+                  value,
+                }),
+                undefined,
+                signal,
+                undefined,
+                socket.publication ? [] : undefined,
+              );
             try {
+              await sendSeatReceipt({
+                type: 'mux-seats',
+                limit: accountMuxStreamLimit,
+              });
               for await (const frame of socket.incoming) {
                 signal.throwIfAborted();
                 if (frame.type !== 'open') {
@@ -3700,7 +3724,12 @@ export function createProductionAccountCarrier(
                   continue;
                 }
                 const { streamId, endpoint } = frame;
-                if (streams.has(streamId) || streams.size >= 64) throw denied();
+                if (
+                  streamId === accountMuxSeatStream ||
+                  streams.has(streamId) ||
+                  streams.size >= accountMuxStreamLimit
+                )
+                  throw denied();
                 const streamStop = new AbortController();
                 const browserCancel = new AbortController();
                 const childLink = createLinkedAbortSignal([
@@ -5314,18 +5343,29 @@ export function createProductionAccountCarrier(
                   });
                 record.joined = joined;
                 streams.set(streamId, record);
-                const done = () => {
-                  streams.delete(streamId);
+                const release = () => {
+                  if (!streams.delete(streamId) || signal.aborted) return;
+                  const acknowledgment = sendSeatReceipt({
+                    type: 'stream-released',
+                    streamId,
+                  })
+                    .catch((error: unknown) => {
+                      if (!signal.aborted) stop.abort(error);
+                    })
+                    .finally(() => releaseFrames.delete(acknowledgment));
+                  releaseFrames.add(acknowledgment);
                 };
-                void joined.then(done, (error: unknown) => {
-                  done();
+                void joined.then(release, (error: unknown) => {
                   stop.abort(error);
+                  release();
                 });
               }
             } finally {
               stop.abort();
               await Promise.allSettled(
-                [...streams.values()].map(({ joined }) => joined),
+                [...streams.values()]
+                  .map(({ joined }) => joined)
+                  .concat([...releaseFrames]),
               );
             }
             signal.throwIfAborted();

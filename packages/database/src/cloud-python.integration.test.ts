@@ -766,11 +766,23 @@ suite(
             {
               path: 'data.csv',
               objectId: f.object.id,
-              checksum: `sha256:${'0'.repeat(64)}`,
+              checksum: sha(Buffer.from('different Python input contents')),
             },
           ],
         }),
       ).rejects.toThrow('cloud_input_changed');
+      await expect(
+        f.create('placeholder-checksum', {
+          ...args,
+          inputs: [
+            {
+              path: 'data.csv',
+              objectId: f.object.id,
+              checksum: `sha256:${'0'.repeat(64)}`,
+            },
+          ],
+        }),
+      ).rejects.toMatchObject({ name: 'ZodError' });
     });
   },
 );

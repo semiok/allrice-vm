@@ -211,6 +211,7 @@ const connectionDiagnosticCodes = new Set([
   'EAI_AGAIN',
   'ECONNREFUSED',
   'ECONNRESET',
+  'UND_ERR_SOCKET',
   'ENOTFOUND',
   'EPIPE',
   'ETIMEDOUT',
@@ -360,6 +361,7 @@ export function createModelTurnHandler(
         | 'call-authorization'
         | RequestStage,
       error: unknown,
+      checkpoint?: Parameters<ModelPredispatchFailure>[2],
     ) => {
       if (
         error instanceof ModelGatewayError &&
@@ -371,12 +373,24 @@ export function createModelTurnHandler(
       try {
         const code = diagnosticCode(error);
         const sqlState = diagnosticSqlState(error);
+        const causeCode =
+          stage === 'dispatch-authorization' &&
+          error instanceof Error &&
+          error.cause !== undefined
+            ? diagnosticCode(error.cause)
+            : undefined;
         console.warn('[model-gateway] request checkpoint failed', {
           stage,
           code,
           ...(sqlState && sqlState !== code && { sqlState }),
           errorName: diagnosticErrorName(error),
           ...(sealPhase && { sealPhase }),
+          ...(checkpoint?.phase && { dispatchPhase: checkpoint.phase }),
+          ...(causeCode && { causeCode }),
+          ...(checkpoint &&
+            'cancellation' in checkpoint && {
+              cancellation: diagnosticCode(checkpoint.cancellation),
+            }),
           ...(callId && { callId }),
           ...(!callId && { nativeCallId: binding.native.callId }),
         });

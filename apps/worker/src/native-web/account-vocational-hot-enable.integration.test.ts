@@ -48,7 +48,10 @@ import {
 } from '@allrice/database';
 import type { DEntryPrincipalIssue } from '@allrice/d-entry-principal/types';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
-import type { ModelCallBinding } from '@allrice/model-gateway';
+import {
+  ModelGatewayError,
+  type ModelCallBinding,
+} from '@allrice/model-gateway';
 import { parsePersonalSkill } from '@allrice/skill-import';
 import {
   changeTeamTaskPlugin,
@@ -461,6 +464,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         runtimeDispatch?: true;
         stopSkillLoopAfter?: number;
         beforeTool?: () => Promise<void>;
+        beforeReference?: (frames: number) => Promise<void>;
+        issuerRevoked?: true;
+        issuerDenial?: 'AUTHORIZATION_DENIED';
         nativeCalls: NativeCall[];
         nativeResults: { isError: boolean; text: string }[];
         reply?: (messages: unknown) => string | Promise<string>;
@@ -545,13 +551,32 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             if (!resolveReference)
               throw Error('Missing production model reference route');
+            await turn.beforeReference?.(turn.frames);
             const input = Object.assign(Readable.from([bytes]), {
               headers: request.headers,
               method: request.method,
               url: request.url,
             }) as IncomingMessage;
-            const resolved = await resolveReference(input, binding, signal);
-            if (!resolved) throw Error('Production model reference denied');
+            const resolved = await resolveReference(
+              input,
+              binding,
+              signal,
+            ).catch((error: unknown) => {
+              if (
+                turn.issuerRevoked &&
+                error instanceof ModelGatewayError &&
+                error.code === 'AUTHORIZATION_DENIED'
+              ) {
+                turn.issuerDenial = error.code;
+                response.writeHead(403).end();
+                return null;
+              }
+              throw error;
+            });
+            if (!resolved) {
+              if (turn.issuerDenial) return;
+              throw Error('Production model reference denied');
+            }
             await referenceSkillFence.run(skillHistoryFence, () =>
               resolved.dispatch(response, signal),
             );
@@ -610,12 +635,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
                   signal,
                   {
-                    readPreference: (active) =>
-                      nativeTeamControl(
-                        'read-ant-collab-preference',
-                        { id, grantEpoch },
-                        active,
-                      ),
                     receiver: receiverNative,
                     async enqueue(
                       nativeSessionId,
@@ -823,6 +842,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(Boolean(pluginDispatch)).toBe(
               !withoutSubagents ||
                 turn.armed?.input.teamReturnToLead === true ||
+                (turn.delegated === true &&
+                  turn.armed.input.teamReturnAuthorization !== undefined) ||
                 Boolean(admission?.skillHistoryFence),
             );
             if (pluginDispatch) {
@@ -981,7 +1002,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               if (turn.upstreamUnavailable) {
                 expect(result.content[0].text).toBe(
-                  'Error: 暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。',
+                  'Error: 本次只读工具暂不可用。',
                 );
               } else {
                 expect(JSON.parse(result.content[0].text)).toMatchObject({
@@ -1577,6 +1598,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'expected'
           | 'upstreamUnavailable'
           | 'beforeTool'
+          | 'beforeReference'
           | 'nativeCalls'
           | 'reply'
           | 'runtimeDispatch'
@@ -1823,6 +1845,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ],
           },
         };
+        const preference = teamEnabled
+          ? await teamControl(undefined, root.nativeSessionId)
+          : undefined;
         const ticketId =
           options?.queuedTicketId ??
           (
@@ -1831,6 +1856,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               root,
               { requestId, input },
               signal,
+              undefined,
+              {
+                admittedTeamIntent: preference?.enabled
+                  ? {
+                      rootSessionId: root.nativeSessionId,
+                      enabled: true,
+                      preferenceRevision: preference.revision,
+                      grantEpoch: preference.grantEpoch,
+                    }
+                  : {
+                      rootSessionId: root.nativeSessionId,
+                      enabled: false,
+                      preferenceRevision: preference?.revision ?? 0,
+                      ...(preference && { grantEpoch: preference.grantEpoch }),
+                    },
+              },
             )
           ).id;
         const armed = await claim(ticketId);
@@ -1923,7 +1964,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
         return runAccountTeamTaskControl({
           host,
-          store: createDEntryAccountHostStore(db),
           context,
           rootSessionId: id,
           state,
@@ -2907,8 +2947,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         files: null,
         skillMd: `---\nname: ${name}\ndescription: 核对报告。\n---\n\n核对摘要。\n`,
       });
-      expect(missing.result?.isError).toBe(false);
-      expect(JSON.parse(missing.result!.text)).toMatchObject({
+      expect(missing.result?.isError).toBe(true);
+      expect(
+        JSON.parse(missing.result!.text.replace(/^Error: /, '')),
+      ).toMatchObject({
         code: 'invalid_frontmatter',
         missingFields: ['title', 'version', 'examples'],
       });
@@ -3002,6 +3044,95 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       let revokedTeam:
         Awaited<ReturnType<typeof changeTeamTaskPlugin>> | undefined;
+      await queue.configureAccount(user, 3);
+      await change('enable', secondColleague.id);
+      const revokeWithMembers = await prompt(
+        false,
+        false,
+        delegate(colleague.id),
+        {
+          prompt: '请两位同事分别核对当前数字。',
+          moreCalls: [delegate(secondColleague.id)],
+        },
+      );
+      const memberGate = deferred<void>();
+      cleanup.push(async () => {
+        memberGate.resolve();
+      });
+      const memberTurns: Awaited<ReturnType<typeof beginTurn>>[] = [];
+      const memberReceipts = new Map<
+        string,
+        NonNullable<Awaited<ReturnType<typeof readAccountDispatchReceipt>>>
+      >();
+      for (const [index, result] of revokeWithMembers.results.entries()) {
+        const delivery = deliveries.get(JSON.parse(result.text).delegationId)!;
+        const waiting = deferred<void>();
+        const task = await claim(delivery.id);
+        const member = await beginTurn(
+          task,
+          delivery.root,
+          {
+            expected: false,
+            upstreamUnavailable: false,
+            runtimeDispatch: true,
+            stopSkillLoopAfter: index,
+            nativeCalls: index
+              ? [{ name: 'skill', args: { name: market.name } }]
+              : [],
+            async beforeReference(frames) {
+              if (frames !== index) return;
+              waiting.resolve();
+              await memberGate.promise;
+            },
+          },
+          signal,
+        );
+        const receipt = await readAccountDispatchReceipt(
+          readRecipientInbox,
+          task,
+          signal,
+          member.ack.messageId,
+        );
+        if (!receipt)
+          throw Error('Missing member acceptance before issuer revocation');
+        expect(await queue.accepted(host, task, receipt)).toBe(true);
+        memberReceipts.set(task.id, receipt);
+        await waitForPromptFact(
+          Promise.race([waiting.promise, firstError.promise]),
+          AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+        ).catch((cause: unknown) => {
+          throw Error(
+            `Member ${index} did not reach the revocation gate after ${member.turn.frames} model requests`,
+            { cause },
+          );
+        });
+        memberTurns.push(member);
+      }
+      expect(memberTurns.map(({ turn }) => turn.frames)).toEqual([0, 1]);
+      await db.begin(async (tx) => {
+        const assignmentProbeComplete = Error(
+          'Rollback test setup for the separate plugin revocation',
+        );
+        await expect(
+          tx.savepoint(async (probe) => {
+            await probe`update allrice_employee_assignments set active=false where id=${employee.assignmentId}`;
+            for (const { root, turn } of memberTurns) {
+              const receipt = memberReceipts.get(turn.armed.id)!;
+              await expect(
+                queue.readModelAdmission(
+                  host,
+                  root,
+                  'delegation',
+                  receipt.messageId,
+                  receipt.cursor,
+                  probe,
+                ),
+              ).rejects.toMatchObject({ code: 'authorization_denied' });
+            }
+            throw assignmentProbeComplete;
+          }),
+        ).rejects.toBe(assignmentProbeComplete);
+      });
       const earlier = await openDraft(
         'create',
         '1.0.0',
@@ -3023,6 +3154,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect.arrayContaining([colleague.id, secondColleague.id]),
           );
           teamEnabled = false;
+          for (const { turn } of memberTurns) turn.issuerRevoked = true;
+          memberGate.resolve();
+          for (const member of memberTurns) {
+            const { root, turn, ack } = member;
+            if (turn.frames) await finishTurn(member);
+            else
+              expect(await waitForPromptFact(ack.settled, signal)).toBe(
+                'ended',
+              );
+            expect(turn.issuerDenial).toBe('AUTHORIZATION_DENIED');
+            expect(
+              await queue.terminal(host, turn.armed, 'failed', randomUUID()),
+            ).toBe(true);
+            turns.delete(root.nativeSessionId);
+          }
+          expect(memberTurns.map(({ turn }) => turn.frames)).toEqual([0, 1]);
         },
       );
       expect(revokedTeam).toBeDefined();
@@ -3409,7 +3556,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         offset: resourceStart.nextOffset,
         resourcePin: resourceStart.resourcePin,
       });
-      expect(JSON.parse(stale.result!.text)).toEqual({
+      expect(stale.result?.isError).toBe(true);
+      expect(JSON.parse(stale.result!.text.replace(/^Error: /, ''))).toEqual({
         kind: 'skill-resource-stale',
       });
       const final = await prompt(false, false, {
@@ -3426,7 +3574,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         resourcePath: 'templates/check.txt',
         offset: 40,
       });
-      expect(JSON.parse(missingPin.result!.text)).toMatchObject({
+      expect(missingPin.result?.isError).toBe(true);
+      expect(
+        JSON.parse(missingPin.result!.text.replace(/^Error: /, '')),
+      ).toMatchObject({
         code: 'invalid_arguments',
         missingFields: ['resourcePin'],
       });
@@ -3508,19 +3659,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         db,
       );
       const fresh = await teamControl();
-      expect(fresh).toMatchObject({ enabled: false, revision: 0 });
-      expect(await teamControl(undefined, siblingId)).toEqual(fresh);
+      expect(fresh).toMatchObject({ enabled: false, revision: 1 });
+      const freshSibling = await teamControl(undefined, siblingId);
+      expect(freshSibling).toEqual({ ...fresh, revision: 0 });
       const switchedOn = await teamControl({ ...fresh, enabled: true });
-      expect(await teamControl(undefined, siblingId)).toEqual(switchedOn);
-      await expect(
-        teamControl({ ...fresh, enabled: false }, siblingId),
-      ).rejects.toThrow();
+      expect(await teamControl(undefined, siblingId)).toEqual(freshSibling);
+      await expect(teamControl({ ...fresh, enabled: false })).rejects.toThrow();
+      const siblingOn = await teamControl(
+        { ...freshSibling, enabled: true },
+        siblingId,
+      );
       const switchedOff = await teamControl(
-        { ...switchedOn, enabled: false },
+        { ...siblingOn, enabled: false },
         siblingId,
       );
       expect(switchedOff).toMatchObject({ enabled: false, revision: 2 });
-      expect(await teamControl()).toEqual(switchedOff);
+      expect(await teamControl()).toEqual(switchedOn);
       expect(
         await teamControl(undefined, receiver.root.nativeSessionId),
       ).toMatchObject({
@@ -3595,7 +3749,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       const readback = await teamControl(
         undefined,
-        sessionId,
+        siblingId,
         lead.grantEpoch,
         async () => {
           // The model admission fence in a second root can join a readback.
@@ -3622,7 +3776,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await expect(
         teamControl(undefined, siblingId, lead.grantEpoch),
       ).rejects.toMatchObject({ code: 'authorization_denied' });
-      expect(await teamControl()).toEqual(lead);
+      expect(await teamControl()).toEqual(switchedOn);
       expect(fixture.child.pid).toBe(originalPid);
       expect(fixture.child.exitCode).toBeNull();
       await fixture.owner.close();

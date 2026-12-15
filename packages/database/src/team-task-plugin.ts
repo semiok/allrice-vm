@@ -90,7 +90,7 @@ function teamTaskEmployeeLockKey(employee: Employee) {
 }
 
 type TeamTaskEmployeeFence = {
-  version: number;
+  version?: number;
   writing: boolean;
   readbacks: number;
   writers: {
@@ -133,7 +133,8 @@ function pumpTeamTaskEmployeeFence(key: string, fence: TeamTaskEmployeeFence) {
   if (fence.readbacks === 0 && fence.writers.length > 0) {
     const next = fence.writers.shift()!;
     fence.writing = true;
-    fence.version = (globalTeamTaskMutationSeq += 2) - 1;
+    if (fence.version !== undefined)
+      fence.version = (globalTeamTaskMutationSeq += 2) - 1;
     next.grant();
     return;
   }
@@ -156,12 +157,13 @@ async function acquireTeamTaskEmployeeFence(
   key: string,
   mode: 'mutation' | 'readback',
   signal: AbortSignal,
+  versioned = true,
 ) {
   signal.throwIfAborted();
   let fence = activeTeamTaskEmployeeFences.get(key);
   if (!fence) {
     fence = {
-      version: readTeamTaskEmployeeVersionByKey(key),
+      ...(versioned && { version: readTeamTaskEmployeeVersionByKey(key) }),
       writing: false,
       readbacks: 0,
       writers: [],
@@ -176,7 +178,8 @@ async function acquireTeamTaskEmployeeFence(
   if (acquiredImmediately) {
     if (mode === 'mutation') {
       fence.writing = true;
-      fence.version = (globalTeamTaskMutationSeq += 2) - 1;
+      if (fence.version !== undefined)
+        fence.version = (globalTeamTaskMutationSeq += 2) - 1;
     } else {
       fence.readbacks += 1;
     }
@@ -211,9 +214,11 @@ async function acquireTeamTaskEmployeeFence(
     released = true;
     if (mode === 'mutation') {
       fence!.writing = false;
-      const finished = (globalTeamTaskMutationSeq += 2);
-      fence!.version = finished;
-      recordCompletedTeamTaskVersion(key, finished);
+      if (fence!.version !== undefined) {
+        const finished = (globalTeamTaskMutationSeq += 2);
+        fence!.version = finished;
+        recordCompletedTeamTaskVersion(key, finished);
+      }
     } else {
       fence!.readbacks -= 1;
     }
@@ -310,6 +315,26 @@ export async function withTeamTaskEmployeeReadback<T>(
   const release = await acquireTeamTaskEmployeeFence(key, 'readback', signal);
   try {
     return await invoke();
+  } finally {
+    release();
+  }
+}
+
+/** Coordinate the root's durable Guest preference with new prompt admission.
+ * The real plugin grant remains a SQL row lock; no PG lock spans Guest I/O. */
+export async function withTeamTaskRootPreference<T>(
+  employee: Employee & { nativeSessionId: string },
+  mode: 'mutation' | 'readback',
+  signal: AbortSignal,
+  use: () => Promise<T>,
+) {
+  const key = JSON.stringify([
+    teamTaskEmployeeLockKey(employee),
+    employee.nativeSessionId,
+  ]);
+  const release = await acquireTeamTaskEmployeeFence(key, mode, signal, false);
+  try {
+    return await use();
   } finally {
     release();
   }

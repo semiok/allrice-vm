@@ -6,6 +6,8 @@ import {
   RuntimeTaskRefSchema,
   StorageObjectSchema,
   UuidSchema,
+  ToolObjectIdSchema,
+  NewExportParentSchema,
   makeObjectKey,
   runtimeContractEqual,
   type RuntimeActionBinding,
@@ -48,9 +50,9 @@ import {
 } from './runtime-policy.ts';
 
 const exportInput = z.strictObject({
-  artifactId: UuidSchema,
+  artifactId: ToolObjectIdSchema,
   fileName: z.string().trim().min(1).max(120),
-  parentObjectId: UuidSchema.optional(),
+  parentObjectId: NewExportParentSchema,
 });
 const publishedArtifacts = z.array(
   z.strictObject({

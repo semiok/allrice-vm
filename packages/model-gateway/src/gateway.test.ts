@@ -2548,7 +2548,10 @@ it('joins a backpressured terminal write when its new observation is revoked', a
     revoked.abort(new ModelGatewayError('AUTHORIZATION_DENIED'));
     await closed;
     await collected.catch((error: unknown) => {
-      expect(error).toMatchObject({ cause: { code: 'UND_ERR_SOCKET' } });
+      expect(error).toBeInstanceOf(Error);
+      const failure = (error as Error).cause;
+      const socket = failure instanceof TypeError ? failure.cause : failure;
+      expect(socket).toMatchObject({ code: 'UND_ERR_SOCKET' });
     });
     expect(terminalWrites).toBe(1);
     expect(f.admission.finished).toHaveLength(1);
@@ -2667,6 +2670,9 @@ it.each([
           stage,
           code,
           errorName,
+          ...(stage === 'dispatch-authorization' && {
+            dispatchPhase: 'credential',
+          }),
           callId: store.calls.keys().next().value,
         },
       );

@@ -1,5 +1,6 @@
 import {
   DEntryDelegationOriginSchema,
+  readDEntryAdmittedTeamIntent,
   DEntryTeamReturnAuthorizationSchema,
   hasDEntryPersonRelease,
   type DEntryAccountHostKey,
@@ -98,7 +99,11 @@ export async function warmAccountTeamReturnPreference(
   signal: AbortSignal,
   readPreference?: ReadTeamReturnPreference,
 ) {
-  if (task.input.teamReturnToLead !== true || !readPreference?.checkReady)
+  if (
+    task.input.teamReturnToLead !== true ||
+    !readPreference?.checkReady ||
+    readDEntryAdmittedTeamIntent(task.input, binding.nativeSessionId)
+  )
     return;
   const { grantEpoch } = DEntryTeamReturnAuthorizationSchema.parse(
     task.input.teamReturnAuthorization,
@@ -118,7 +123,11 @@ export async function prepareAccountTeamReturnPreference(
   readPreference?: ReadTeamReturnPreference,
   options: { warm?: boolean } = {},
 ): Promise<VerifiedTeamReturnPreference | undefined> {
-  if (task.input.teamReturnToLead !== true) return undefined;
+  if (
+    task.input.teamReturnToLead !== true ||
+    readDEntryAdmittedTeamIntent(task.input, binding.nativeSessionId)
+  )
+    return undefined;
   if (!readPreference) throw new DataAccessError('authorization_denied');
   const proof = DEntryTeamReturnAuthorizationSchema.parse(
     task.input.teamReturnAuthorization,
@@ -259,24 +268,42 @@ export async function assertAccountTeamReturn(
 ) {
   if (task.input.teamReturnToLead !== true) return;
   const denied = () => new DataAccessError('authorization_denied');
-  if (!preference) throw denied();
+  const admitted = readDEntryAdmittedTeamIntent(
+    task.input,
+    binding.nativeSessionId,
+  );
   const proof = DEntryTeamReturnAuthorizationSchema.parse(
     task.input.teamReturnAuthorization,
   );
   await tx`set local lock_timeout = '500ms'`;
   await tx`set local statement_timeout = '1500ms'`;
-  if (!(await lockTeamTaskEmployee(tx, binding)))
-    throw new NativePromptReprepare();
-  preference.signal?.throwIfAborted();
-  if (readTeamTaskEmployeeVersion(binding) !== preference.mutationVersion)
-    throw new NativePromptReprepare();
+  if (admitted) {
+    if (
+      !admitted.enabled ||
+      admitted.grantEpoch !== proof.grantEpoch ||
+      admitted.preferenceRevision !== proof.preferenceRevision
+    )
+      throw denied();
+  } else {
+    if (!preference) throw denied();
+    if (!(await lockTeamTaskEmployee(tx, binding)))
+      throw new NativePromptReprepare();
+    preference.signal?.throwIfAborted();
+    if (
+      readTeamTaskEmployeeVersion(binding) !== preference.mutationVersion ||
+      preference.snapshot === null
+    )
+      throw new NativePromptReprepare();
+    if (
+      !teamReturnPreferenceMatches(
+        preference.snapshot,
+        proof.preferenceRevision,
+      )
+    )
+      throw new AccountTeamReturnRevoked();
+  }
   await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true, signal });
   if ((await readTeamTaskPluginGrant(tx, binding, true)) !== proof.grantEpoch)
-    throw new AccountTeamReturnRevoked();
-  if (preference.snapshot === null) throw new NativePromptReprepare();
-  if (
-    !teamReturnPreferenceMatches(preference.snapshot, proof.preferenceRevision)
-  )
     throw new AccountTeamReturnRevoked();
 
   const issuer = DEntryDelegationOriginSchema.parse(task.input.delegation);
@@ -285,6 +312,7 @@ export async function assertAccountTeamReturn(
     !delivery ||
     delivery.nativeSessionId !== task.nativeSessionId ||
     delivery.loginSessionId !== task.loginSessionId ||
+    !isDeepStrictEqual(delivery.admittedTeamIntent ?? undefined, admitted) ||
     delivery.authorization.grantEpoch !== proof.grantEpoch ||
     delivery.authorization.preferenceRevision !== proof.preferenceRevision
   )
@@ -690,7 +718,7 @@ export async function prepareAccountTeamReturn(
     readPreference,
     { warm: Boolean(preparing && readPreference.checkReady) },
   );
-  if (!verified) return;
+  if (task.input.teamReturnToLead !== true) return;
   const report = await withInboxAuthority((signal, tx) =>
     sealAccountTeamReturn(tx, host, binding, task, signal, verified),
   );
@@ -779,7 +807,7 @@ async function sealAccountTeamReturn(
   binding: DEntryEmployeeSessionBinding,
   task: DEntryTaskClaim,
   signal: AbortSignal,
-  preference: VerifiedTeamReturnPreference,
+  preference: VerifiedTeamReturnPreference | undefined,
 ) {
   const authorized = await assertAccountTeamReturn(
     tx,

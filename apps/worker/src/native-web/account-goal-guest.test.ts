@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { GoalService } from '@deepseek-ai/dsh-goal';
-import { createUserMessage } from '@deepseek-ai/dsh-llm';
+import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm';
 import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
@@ -27,7 +27,7 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
   const f = await fixture(
     {
       async authorizeRound() {
-        if (!loginCurrent) throw Error('login revoked');
+        if (!loginCurrent) throw new HarnessError('login revoked', 'DENIED');
       },
     },
     true,
@@ -155,17 +155,23 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
       );
     loginCurrent = false;
     const revoked = await finish();
-    expect(revoked).toMatchObject({ isError: true });
-    expect(await finish(randomUUID(), value.revision + 1)).toEqual(revoked);
+    expect(revoked).toMatchObject({
+      isError: true,
+      error: { info: { code: 'DENIED' } },
+    });
+    for (let repeat = 0; repeat < 3; repeat++)
+      expect(await finish(randomUUID(), value.revision + 1)).toEqual(revoked);
     expect(ctx.goals.get(agent)?.phase).toBe('active');
     loginCurrent = true;
-    for (const [goalId, revision, field] of [
-      [randomUUID(), value.revision, 'goal_id'],
-      [value.id, value.revision + 1, 'revision'],
+    for (const [goalId, revision, field, code] of [
+      [randomUUID(), value.revision, 'goal_id', 'GOAL_ID_MISMATCH'],
+      [value.id, value.revision + 1, 'revision', 'GOAL_REVISION_MISMATCH'],
+      [randomUUID(), value.revision, 'goal_id', 'GOAL_ID_MISMATCH'],
     ] as const) {
       expect(await finish(goalId, revision)).toMatchObject({
         isError: true,
         error: {
+          info: { code },
           message: expect.stringMatching(new RegExp(field + '.*get_goal')),
         },
       });
@@ -174,6 +180,7 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
         phase: 'active',
       });
     }
+    expect(agent.cancel).not.toHaveBeenCalled();
     const finished = await finish();
     if (finished.isError) throw finished.error;
     expect(ctx.goals.get(agent)).toMatchObject({

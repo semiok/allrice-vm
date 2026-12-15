@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import type { Sql, TransactionSql } from 'postgres';
 import {
   dEntryEmployeeAgentPresetId,
+  readDEntryAdmittedTeamIntent,
+  type DEntryAdmittedTeamIntent,
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   type RequestContext,
 } from '@allrice/contracts';
@@ -21,6 +23,10 @@ import {
 import { ensureGeneralEmployeeInstance } from '../employees/employee-instances.ts';
 import { createRunAuthorityFixture } from '../run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import {
+  teamTaskPluginSettingKey,
+  withTeamTaskRootPreference,
+} from '../team-task-plugin.ts';
 import { lockTransitionRow } from './sql.ts';
 
 const suite =
@@ -443,6 +449,7 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     async function startRunningIssuer(
       leadBinding: Awaited<ReturnType<typeof createThread>>,
       text = '请安排同事协助核对报表',
+      admittedTeamIntent?: DEntryAdmittedTeamIntent,
     ) {
       const reqId = randomUUID();
       const enqueued = await queue.enqueuePrompt(
@@ -453,6 +460,8 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
           input: promptInput(leadBinding.nativeSessionId, reqId, text),
         },
         AbortSignal.timeout(5_000),
+        undefined,
+        { admittedTeamIntent },
       );
       const reserved = (await queue.reserve(host))!;
       expect(reserved.id).toBe(enqueued.id);
@@ -511,12 +520,81 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     expect((await other.readQuota()).activeLimit).toBe(7);
     await a.queue.configureAccount(a.host.personId, 13);
 
-    // Keep every committed native acceptance alive while the other tickets
-    // are issued and reserved. All 13 are running at the same DB snapshot.
+    const first = await a.createThread();
+    const epoch = randomUUID();
+    await a.db`insert into allrice_settings(scope_type,scope_id,key,value)
+      values('user',${a.host.personId},${teamTaskPluginSettingKey(a.host)},${a.db.json(
+        {
+          schemaVersion: 1,
+          revision: 1,
+          installed: true,
+          grants: [
+            {
+              employeeInstanceId: first.employeeInstanceId,
+              workspaceId: first.workspaceId,
+              epoch,
+            },
+          ],
+        },
+      )})`;
+    // All roots use the same employee and login. Each earlier native receipt
+    // stays in running while the later requests are accepted.
     const leads = [];
-    for (let i = 0; i < 13; i++) {
-      const root = await a.createThread();
-      leads.push({ root, issuer: await a.startRunningIssuer(root) });
+    const names = Array.from({ length: 13 }, (_, index) =>
+      index < 9 ? `D${index + 1}` : `R2-${index - 8}`,
+    );
+    let enabled = true;
+    for (const [index, name] of names.entries()) {
+      const root = index === 0 ? first : await a.createThread();
+      const intent: DEntryAdmittedTeamIntent =
+        name === 'D9'
+          ? {
+              rootSessionId: root.nativeSessionId,
+              enabled,
+              grantEpoch: epoch,
+              preferenceRevision: 1,
+            }
+          : {
+              rootSessionId: root.nativeSessionId,
+              enabled: false,
+              preferenceRevision: 0,
+            };
+      const issuer = await a.startRunningIssuer(root, name, intent);
+      leads.push({ root, issuer });
+      if (name !== 'D9') continue;
+      // The OFF request runs after the original inbox receipt. Its new
+      // revision must not be substituted on request replay or Host restart.
+      const signal = AbortSignal.timeout(5_000);
+      await withTeamTaskRootPreference(root, 'mutation', signal, async () => {
+        enabled = false;
+      });
+      const restarted = createDEntryTaskQueue(
+        a.db,
+        createDEntryAccountHostStore(a.db),
+      );
+      const retried = await restarted.enqueuePrompt(
+        a.context,
+        root,
+        {
+          requestId: issuer.reqId,
+          input: a.promptInput(root.nativeSessionId, issuer.reqId, name),
+        },
+        signal,
+        undefined,
+        {
+          admittedTeamIntent: {
+            ...intent,
+            enabled: false,
+            preferenceRevision: 2,
+          },
+        },
+      );
+      expect(retried).toMatchObject({ id: issuer.id, state: 'running' });
+      const [stored] = await a.db<{ input: Record<string, unknown> }[]>`
+        select input from allrice_d_entry_task_queue where id=${issuer.id}`;
+      expect(
+        readDEntryAdmittedTeamIntent(stored!.input, root.nativeSessionId),
+      ).toEqual(intent);
     }
     async function enqueue(root: Awaited<ReturnType<typeof a.createThread>>) {
       const requestId = randomUUID();
@@ -596,6 +674,74 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     ).toHaveLength(2);
     expect(await other.queue.reserve(other.host)).toBeNull();
   }, 30_000);
+
+  it('serializes a preference write against prompt admission only for the same native root', async () => {
+    const a = await setupAccount();
+    const root = await a.createThread();
+    const sibling = await a.createThread();
+    const deadline = AbortSignal.timeout(8_000);
+    const gate = deferred();
+    const entered = deferred();
+    let preference = { enabled: false as const, preferenceRevision: 0 };
+    const mutation = withTeamTaskRootPreference(
+      root,
+      'mutation',
+      deadline,
+      async () => {
+        entered.resolve();
+        await gate.promise;
+        preference = { enabled: false, preferenceRevision: 1 };
+      },
+    );
+    await entered.promise;
+    const enqueue = (binding: typeof root) =>
+      withTeamTaskRootPreference(binding, 'readback', deadline, () => {
+        const requestId = randomUUID();
+        return a.queue.enqueuePrompt(
+          a.context,
+          binding,
+          {
+            requestId,
+            input: a.promptInput(
+              binding.nativeSessionId,
+              requestId,
+              'new prompt',
+            ),
+          },
+          deadline,
+          undefined,
+          {
+            admittedTeamIntent: {
+              ...(binding === root
+                ? preference
+                : { enabled: false, preferenceRevision: 0 }),
+              rootSessionId: binding.nativeSessionId,
+            },
+          },
+        );
+      });
+    const blocked = enqueue(root);
+    try {
+      const other = await enqueue(sibling);
+      const [only] = await a.db<{ id: string }[]>`
+        select id from allrice_d_entry_task_queue where person_id=${a.host.personId}`;
+      expect(only?.id).toBe(other.id);
+      gate.resolve();
+      const own = await blocked;
+      const [stored] = await a.db<{ input: Record<string, unknown> }[]>`
+        select input from allrice_d_entry_task_queue where id=${own.id}`;
+      expect(
+        readDEntryAdmittedTeamIntent(stored!.input, root.nativeSessionId),
+      ).toEqual({
+        enabled: false,
+        rootSessionId: root.nativeSessionId,
+        preferenceRevision: 1,
+      });
+    } finally {
+      gate.resolve();
+      await Promise.allSettled([blocked, mutation]);
+    }
+  });
 
   it('linearizes enqueueDelegation x editQueued without 40P01 in both lock arrival orders', async () => {
     const a = await setupAccount();

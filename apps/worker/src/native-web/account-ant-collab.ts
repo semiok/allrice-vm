@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { addAbortListener } from 'node:events';
+import type { DEntryAdmittedTeamIntent } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
@@ -39,6 +40,12 @@ export function openAccountAntCollabPreferences(
           grantEpoch: z.uuid().optional(),
         }),
       },
+      roots: {
+        valueSchema: preference.strict().extend({ grantEpoch: z.uuid() }),
+      },
+      legacy_membership: {
+        valueSchema: z.array(z.tuple([z.string(), z.string()])),
+      },
       employees: {
         valueSchema: preference.strict().extend({
           nativeWorkspaceId: z.string().min(1).max(256),
@@ -64,6 +71,7 @@ type ToolAuthority = Readonly<{
     grantEpoch: string,
   ): Promise<{ signal: AbortSignal; finish(): Promise<void> }>;
   signal: AbortSignal;
+  admittedTurns?: true;
 }>;
 
 type TeamRelay = {
@@ -105,13 +113,13 @@ export function isAccountAntCollabTool(name: string) {
 }
 
 export type AntCollabStore = {
-  get(epoch: string): AntCollabPreference | undefined;
+  get(rootId: string, epoch: string): AntCollabPreference | undefined;
   hasEnabled(rootId: string, exceptEpoch?: string): boolean;
   available(): boolean;
   ensureAvailable(): Promise<void>;
-  isUnconfirmed(epoch: string): boolean;
+  isUnconfirmed(rootId: string, epoch: string): boolean;
   legacyRevision?(rootId: string, epoch: string): number | undefined;
-  reconcile(epoch: string): Promise<void>;
+  reconcile(rootId: string, epoch: string): Promise<void>;
   compareAndSet(
     rootId: string,
     epoch: string,
@@ -126,74 +134,27 @@ export function createAccountAntCollabPreferenceStore(
 ) {
   const open = () => openAccountAntCollabPreferences(ctx, z);
   type Domain = Awaited<ReturnType<typeof open>>;
-  const confirmed = new Map<string, EmployeePreference>();
-  const unconfirmed = new Map<string, string>();
-  const legacyPreferences = new Map<
-    string,
-    AntCollabPreference & { grantEpoch?: string }
-  >();
-  let initial: AntCollabPreference | undefined;
+  type RootPreference = AntCollabPreference & { grantEpoch?: string };
+  const confirmed = new Map<string, RootPreference>();
+  const unconfirmed = new Set<string>();
+  const employees = new Map<string, EmployeePreference>();
+  const legacy = new Map<string, RootPreference>();
+  const startupRoots = ctx.workspaceRegistry
+    .list()
+    .flatMap((workspace) =>
+      workspace.sessionIds.map((id): [string, string] => [id, workspace.id]),
+    );
+  let legacyWorkspaceByRoot = new Map<string, string>();
   let domain: Domain | undefined;
+  let hasOpened = false;
   let requiresReadback = false;
+  // StorageDomain writes one file. Serialize handle recovery with native
+  // storage writes; revisions, reservations and lost receipts are per root.
   let writes = Promise.resolve();
   function update(write: () => Promise<void>) {
     const result = writes.then(write);
     writes = result.catch(() => {});
     return result;
-  }
-
-  async function importLegacy(opened: Domain) {
-    const legacy = opened.table('sessions');
-    const employees = opened.table('employees');
-    const legacyRows = [...legacy.entries()];
-    // Legacy OFF rows lack an epoch. Reserve all previously issued revisions
-    // for unimported grants so an OFF followed by ON cannot revive old receipts.
-    const baseline = {
-      enabled: false,
-      revision: legacyRows.reduce(
-        (max, [, { revision }]) => Math.max(max, revision),
-        0,
-      ),
-    };
-    // The Host issues one unique grant epoch for a specific employee. Legacy
-    // enabled rows carry that epoch. Disabled rows have no epoch, so use the
-    // native employee workspace's root membership to find conflicting choices.
-    // Session revisions cannot order changes made in different conversations.
-    if (legacyRows.length) {
-      const imported = new Map<string, EmployeePreference>();
-      for (const workspace of ctx.workspaceRegistry.list()) {
-        const rows = workspace.sessionIds
-          .map((id) => legacy.get(id))
-          .filter((row) => row !== undefined);
-        const epochs = new Set(
-          rows.flatMap((row) =>
-            row.enabled && row.grantEpoch ? [row.grantEpoch] : [],
-          ),
-        );
-        for (const epoch of epochs) {
-          if (employees.get(epoch)) continue;
-          const current = rows.filter(
-            (row) =>
-              row.grantEpoch === epoch || (!row.enabled && !row.grantEpoch),
-          );
-          const singleWorkspace = !imported.has(epoch);
-          imported.set(epoch, {
-            enabled: singleWorkspace && current.every((row) => row.enabled),
-            revision: baseline.revision + 1,
-            nativeWorkspaceId: workspace.id,
-            ...(singleWorkspace && { imported: true }),
-          });
-        }
-      }
-      for (const [epoch, preference] of imported)
-        await employees.put(epoch, preference);
-    }
-
-    for (const [epoch, preference] of employees.entries())
-      confirmed.set(epoch, preference);
-    for (const [id, preference] of legacyRows)
-      legacyPreferences.set(id, preference);
-    return baseline;
   }
 
   async function currentDomain() {
@@ -202,14 +163,35 @@ export function createAccountAntCollabPreferenceStore(
     domain = undefined;
     const reopened = await open();
     try {
-      if (!initial) initial = await importLegacy(reopened);
-      const stored = reopened.table('employees');
-      if ([...confirmed.keys()].some((epoch) => !stored.get(epoch))) {
-        // An acknowledged record cannot disappear during ordinary readback.
-        throw unavailable();
+      const stored = reopened.table('roots');
+      for (const [id, known] of confirmed) {
+        const current = stored.get(id);
+        if (!current || current.revision < known.revision) throw unavailable();
       }
+      for (const [id, row] of stored.entries()) {
+        if (!unconfirmed.has(id)) confirmed.set(id, row);
+      }
+      for (const [id, row] of reopened.table('sessions').entries())
+        legacy.set(id, row);
+      for (const [epoch, row] of reopened.table('employees').entries())
+        employees.set(epoch, row);
+      const membership = reopened.table('legacy_membership');
+      let legacyRoots = membership.get('roots');
+      if (!legacyRoots) {
+        const workspaces = new Set(
+          [...employees.values()].map(
+            ({ nativeWorkspaceId }) => nativeWorkspaceId,
+          ),
+        );
+        legacyRoots = startupRoots.filter(([, workspaceId]) =>
+          workspaces.has(workspaceId),
+        );
+        await membership.put('roots', legacyRoots);
+      }
+      legacyWorkspaceByRoot = new Map(legacyRoots);
       domain = reopened;
       requiresReadback = false;
+      hasOpened = true;
       return reopened;
     } catch (error) {
       await reopened.close();
@@ -217,27 +199,7 @@ export function createAccountAntCollabPreferenceStore(
     }
   }
 
-  async function put(
-    opened: Domain,
-    epoch: string,
-    preference: EmployeePreference,
-  ) {
-    try {
-      await opened.table('employees').put(epoch, preference);
-    } catch (error) {
-      // rc.2 can fail after replacing the shared JSON file and roll back only
-      // its in-memory image. No queued write may use that handle again.
-      requiresReadback = true;
-      unconfirmed.set(epoch, preference.nativeWorkspaceId);
-      throw error;
-    }
-    confirmed.set(epoch, preference);
-    unconfirmed.delete(epoch);
-  }
-
   function workspaceFor(id: string) {
-    // Workspace metadata selects candidates for restoration. Only the Host's
-    // exact root grant (rechecked at mount) can authorize an actual tool.
     const root = id as SessionId;
     const cwd = ctx.agents.get(root)?.session.header.cwd;
     return ctx.workspaceRegistry
@@ -247,65 +209,101 @@ export function createAccountAntCollabPreferenceStore(
       );
   }
 
+  function preference(rootId: string, epoch: string): AntCollabPreference {
+    const current = confirmed.get(rootId);
+    if (current)
+      return {
+        enabled: current.enabled && current.grantEpoch === epoch,
+        revision: current.revision,
+      };
+    // The upgrade preserves the choice only for roots that already existed.
+    const employee = employees.get(epoch);
+    if (
+      employee &&
+      legacyWorkspaceByRoot.get(rootId) === employee.nativeWorkspaceId &&
+      workspaceFor(rootId)?.id === employee.nativeWorkspaceId
+    )
+      return { enabled: employee.enabled, revision: employee.revision };
+    const old = legacy.get(rootId);
+    if (old && workspaceFor(rootId))
+      return {
+        enabled: old.enabled && old.grantEpoch === epoch,
+        revision: old.revision,
+      };
+    return defaultPreference;
+  }
+
   return {
-    available: () => initial !== undefined,
-    get: (epoch) =>
-      unconfirmed.has(epoch) ? undefined : (confirmed.get(epoch) ?? initial),
-    isUnconfirmed: (epoch) => unconfirmed.has(epoch),
+    available: () => hasOpened,
+    get: (rootId, epoch) =>
+      unconfirmed.has(rootId) ? undefined : preference(rootId, epoch),
+    isUnconfirmed: (rootId) => unconfirmed.has(rootId),
     legacyRevision(rootId, epoch) {
-      const current = confirmed.get(epoch);
-      const legacy = legacyPreferences.get(rootId);
+      const old = legacy.get(rootId);
       if (
-        !unconfirmed.has(epoch) &&
-        current?.imported &&
-        legacy?.enabled &&
-        legacy.grantEpoch === epoch &&
-        workspaceFor(rootId)?.id === current.nativeWorkspaceId
+        !confirmed.has(rootId) &&
+        old?.enabled &&
+        old.grantEpoch === epoch &&
+        workspaceFor(rootId)?.id === employees.get(epoch)?.nativeWorkspaceId
       )
-        return legacy.revision;
+        return old.revision;
     },
-    hasEnabled(rootId, exceptEpoch?: string) {
-      // When startup storage is transiently unavailable, the next caller can
-      // retry opening it without restarting the Workbench.
-      if (!initial) return true;
-      const candidates = [...confirmed].filter(
-        ([epoch, row]) => row.enabled && epoch !== exceptEpoch,
-      );
-      if (!candidates.length && !unconfirmed.size) return false;
-      const id = workspaceFor(rootId)?.id;
+    hasEnabled(rootId, exceptEpoch) {
+      if (!hasOpened || unconfirmed.has(rootId)) return true;
+      const own = confirmed.get(rootId);
+      if (own) return own.enabled && own.grantEpoch !== exceptEpoch;
+      const workspace = workspaceFor(rootId)?.id;
+      const old = legacy.get(rootId);
+      if (
+        workspace &&
+        old?.enabled &&
+        old.grantEpoch &&
+        old.grantEpoch !== exceptEpoch &&
+        !employees.has(old.grantEpoch)
+      )
+        return true;
       return (
-        id !== undefined &&
-        (candidates.some(([, row]) => row.nativeWorkspaceId === id) ||
-          [...unconfirmed.values()].includes(id))
+        !!workspace &&
+        legacyWorkspaceByRoot.get(rootId) === workspace &&
+        [...employees].some(
+          ([epoch, row]) =>
+            row.enabled &&
+            epoch !== exceptEpoch &&
+            row.nativeWorkspaceId === workspace,
+        )
       );
     },
-    async ensureAvailable() {
-      if (domain && !requiresReadback) return;
-      await update(async () => {
+    ensureAvailable: () =>
+      update(async () => {
         await currentDomain();
-      });
-    },
-    compareAndSet: (rootId, epoch, expected, preference) =>
+      }),
+    compareAndSet: (rootId, epoch, expected, wanted) =>
       update(async () => {
         const opened = await currentDomain();
         if (
-          unconfirmed.has(epoch) ||
-          (confirmed.get(epoch)?.revision ?? initial?.revision) !== expected
+          unconfirmed.has(rootId) ||
+          preference(rootId, epoch).revision !== expected
         )
           throw Error('ANT_COLLAB_REVISION_CHANGED');
-        const workspace = workspaceFor(rootId);
-        if (!workspace) throw unavailable();
-        await put(opened, epoch, {
-          ...preference,
-          nativeWorkspaceId: workspace.id,
-        });
+        if (!workspaceFor(rootId)) throw unavailable();
+        const record = { ...wanted, grantEpoch: epoch };
+        try {
+          await opened.table('roots').put(rootId, record);
+        } catch (error) {
+          // A native write can fail after the file replacement. Reopen it
+          // before trusting the image, and quarantine only this receipt.
+          requiresReadback = true;
+          unconfirmed.add(rootId);
+          throw error;
+        }
+        confirmed.set(rootId, record);
       }),
-    reconcile: (epoch) =>
+    reconcile: (rootId) =>
       update(async () => {
         const opened = await currentDomain();
-        const preference = opened.table('employees').get(epoch);
-        if (preference) await put(opened, epoch, preference);
-        else unconfirmed.delete(epoch);
+        const preference = opened.table('roots').get(rootId);
+        if (preference) confirmed.set(rootId, preference);
+        unconfirmed.delete(rootId);
       }),
     close: () => update(async () => domain?.close()),
   } satisfies AntCollabStore & { close(): Promise<void> };
@@ -519,7 +517,10 @@ function attachAntTools(
 
 type DelegationToolScope = {
   createScope: typeof createScope;
-  delegationTool(epoch: string, revision: number): ToolDefinition;
+  delegationTool(
+    epoch: string,
+    revision: number | (() => number | undefined),
+  ): ToolDefinition;
 };
 
 function attachDelegationTool(
@@ -527,7 +528,7 @@ function attachDelegationTool(
   mode: DelegationToolScope,
   rootId: string,
   epoch: string,
-  revision: number,
+  revision: number | (() => number | undefined),
   caller: AbortSignal,
   isEnabled: () => boolean,
 ) {
@@ -653,12 +654,24 @@ export function createAccountAntCollab(
     string,
     { count: number; done: Promise<void>; finish(): void }
   >();
-  function isUnknown(epoch: string) {
-    return unknown.has(epoch) || store?.isUnconfirmed(epoch);
+  const admitted = new Map<string, DEntryAdmittedTeamIntent>();
+  if (active.admittedTurns) {
+    ctx.on(
+      'session/event',
+      (session, event) => {
+        if (event.type === 'turn/end' || event.type === 'turn/start')
+          admitted.delete(session.id);
+      },
+      { global: true },
+    );
   }
-  function preference(epoch: string): AntCollabPreference {
-    if (isUnknown(epoch)) throw unavailable();
-    return store?.get(epoch) ?? defaultPreference;
+
+  function isUnknown(rootId: string, epoch: string) {
+    return unknown.has(rootId) || store?.isUnconfirmed(rootId, epoch);
+  }
+  function preference(rootId: string, epoch: string): AntCollabPreference {
+    if (isUnknown(rootId, epoch)) throw unavailable();
+    return store?.get(rootId, epoch) ?? defaultPreference;
   }
 
   function read(
@@ -668,7 +681,7 @@ export function createAccountAntCollab(
   ): AntCollabPreference {
     const owner = mounted.get(rootId);
     const epoch = requiredEpoch ?? owner?.epoch;
-    const stored = epoch ? preference(epoch) : defaultPreference;
+    const stored = epoch ? preference(rootId, epoch) : defaultPreference;
     return {
       enabled: stored.enabled && (storedOnly || owner?.epoch === epoch),
       revision: stored.revision,
@@ -690,7 +703,7 @@ export function createAccountAntCollab(
     signal: AbortSignal,
   ) {
     AbortSignal.any([active.signal, signal]).throwIfAborted();
-    if (!store?.available() || isUnknown(epoch) || saving.has(epoch))
+    if (!store?.available() || isUnknown(rootId, epoch) || saving.has(rootId))
       return null;
     return returnPreference(rootId, epoch);
   }
@@ -701,28 +714,28 @@ export function createAccountAntCollab(
     revision: number,
     legacy: boolean,
   ) {
-    const preference = checkReadyReturnPreference(rootId, epoch, active.signal);
-    if (preference === null) return null;
+    const current = checkReadyReturnPreference(rootId, epoch, active.signal);
+    if (current === null) return null;
     if (
       legacy
-        ? !matchesTeamReturnPreference(preference, revision)
-        : !preference.enabled || preference.revision !== revision
+        ? !matchesTeamReturnPreference(current, revision)
+        : !current.enabled || current.revision !== revision
     )
       return false;
-    let entry = writers.get(epoch);
+    let entry = writers.get(rootId);
     if (!entry) {
       let finish!: () => void;
       const done = new Promise<void>((resolve) => {
         finish = resolve;
       });
       entry = { count: 0, done, finish };
-      writers.set(epoch, entry);
+      writers.set(rootId, entry);
     }
     const held = entry;
     held.count++;
     return () => {
       if (--held.count !== 0) return;
-      writers.delete(epoch);
+      writers.delete(rootId);
       held.finish();
     };
   }
@@ -730,20 +743,16 @@ export function createAccountAntCollab(
   async function readReturnPreference(
     rootId: string,
     epoch: string,
-    signal: AbortSignal,
+    caller: AbortSignal,
   ) {
-    const checking = AbortSignal.any([active.signal, signal]);
-    checking.throwIfAborted();
+    const signal = AbortSignal.any([active.signal, caller]);
+    signal.throwIfAborted();
     if (!store) throw unavailable();
     if (!store.available()) await store.ensureAvailable();
-    if (isUnknown(epoch))
-      await serialize(`grant:${epoch}`, () => reconcile(epoch, checking));
-    checking.throwIfAborted();
-    // The control socket can close while the durable put is still running.
-    // Report an unavailable receipt until the previous value is settled.
-    if (saving.has(epoch)) throw unavailable();
-    // A conservative OFF import may still have a previously authorized
-    // return on one old root. Writes and new tools read only the employee row.
+    if (isUnknown(rootId, epoch))
+      await serialize(rootId, () => reconcile(rootId, epoch, signal));
+    signal.throwIfAborted();
+    if (saving.has(rootId)) throw unavailable();
     return returnPreference(rootId, epoch);
   }
 
@@ -760,11 +769,11 @@ export function createAccountAntCollab(
     }
   }
 
-  async function reconcile(epoch: string, signal: AbortSignal) {
+  async function reconcile(rootId: string, epoch: string, signal: AbortSignal) {
     signal.throwIfAborted();
-    if (store && isUnknown(epoch)) {
-      await store.reconcile(epoch);
-      unknown.delete(epoch);
+    if (store && isUnknown(rootId, epoch)) {
+      await store.reconcile(rootId, epoch);
+      unknown.delete(rootId);
     }
     signal.throwIfAborted();
   }
@@ -785,17 +794,6 @@ export function createAccountAntCollab(
     return retirement;
   }
 
-  async function retireGrant(epoch: string) {
-    for (const [rootId, owner] of mounted) {
-      if (owner.epoch === epoch) retire(rootId, owner);
-    }
-    await Promise.all(
-      [...draining.values()]
-        .filter((retirement) => retirement.epoch === epoch)
-        .map(({ joined }) => joined),
-    );
-  }
-
   async function mount(
     rootId: string,
     epoch: string,
@@ -810,11 +808,19 @@ export function createAccountAntCollab(
       : await active.readGrant(rootId, signal);
     if (current !== epoch) throw unavailable();
     signal.throwIfAborted();
-    const revision = preference(epoch).revision;
+    const revision = active.admittedTurns
+      ? () => {
+          const intent = admitted.get(rootId);
+          return intent?.enabled && intent.grantEpoch === epoch
+            ? intent.preferenceRevision
+            : undefined;
+        }
+      : preference(rootId, epoch).revision;
     const isEnabled = () => {
-      const stored = store?.get(epoch);
+      if (active.admittedTurns) return true;
+      const stored = store?.get(rootId, epoch);
       return (
-        !unknown.has(epoch) &&
+        !unknown.has(rootId) &&
         stored?.enabled === true &&
         stored.revision === revision
       );
@@ -874,16 +880,20 @@ export function createAccountAntCollab(
     if (!store) return;
     const signal = AbortSignal.any([active.signal, caller]);
     signal.throwIfAborted();
-    if (!expectedEpoch && !mounted.has(rootId) && !store.hasEnabled(rootId))
+    if (
+      !active.admittedTurns &&
+      !expectedEpoch &&
+      !mounted.has(rootId) &&
+      !store.hasEnabled(rootId)
+    )
       return;
-    if (!store.available()) await store.ensureAvailable();
-    signal.throwIfAborted();
-    const mayBeEnabled = expectedEpoch
-      ? isUnknown(expectedEpoch) || store.get(expectedEpoch)?.enabled
-      : store.hasEnabled(rootId);
-    if (!mounted.has(rootId) && !mayBeEnabled) return;
-    return serialize(`root:${rootId}`, async () => {
+    return serialize(rootId, async () => {
       signal.throwIfAborted();
+      if (active.admittedTurns && expectedEpoch) {
+        if (!store.available()) await store.ensureAvailable();
+        await reconcile(rootId, expectedEpoch, signal);
+        return;
+      }
       const grant = leasedEpoch
         ? leasedEpoch()
         : await presentGrant(rootId, signal);
@@ -892,11 +902,15 @@ export function createAccountAntCollab(
       if (grant === undefined) return;
       if (owner && grant !== owner.epoch) await retire(rootId, owner)?.removed;
       if (!grant) return;
-      await serialize(`grant:${grant}`, async () => {
-        await reconcile(grant, signal);
-        if (preference(grant).enabled && !mounted.has(rootId))
-          await mount(rootId, grant, signal, leasedEpoch);
-      });
+      if (!active.admittedTurns) {
+        if (!store.available()) await store.ensureAvailable();
+        await reconcile(rootId, grant, signal);
+      }
+      if (
+        (active.admittedTurns || preference(rootId, grant).enabled) &&
+        !mounted.has(rootId)
+      )
+        await mount(rootId, grant, signal, leasedEpoch);
     });
   }
 
@@ -907,67 +921,62 @@ export function createAccountAntCollab(
     caller: AbortSignal = active.signal,
   ) {
     if (!store) throw unavailable();
-    return serialize(`root:${rootId}`, async () => {
+    return serialize(rootId, async () => {
       const signal = AbortSignal.any([active.signal, caller]);
       signal.throwIfAborted();
       const grant = await presentGrant(rootId, signal);
       signal.throwIfAborted();
       const owner = mounted.get(rootId);
-      if (owner && grant !== undefined && owner.epoch !== grant) {
+      if (owner && grant !== undefined && owner.epoch !== grant)
         retire(rootId, owner);
-      }
       if (!grant || grant !== permittedEpoch) throw unavailable();
-      return serialize(`grant:${grant}`, async () => {
-        signal.throwIfAborted();
-        if (!store.available()) await store.ensureAvailable();
-        signal.throwIfAborted();
-        const current = preference(grant);
-        if (current.revision !== wanted.revision) throw unavailable();
-        if (current.enabled !== wanted.enabled) {
-          saving.add(grant);
-          let offered = false;
-          try {
-            const writer = writers.get(grant);
-            if (writer) {
-              let stop!: (reason: unknown) => void;
-              const canceled = new Promise<never>((_, reject) => {
-                stop = reject;
-              });
-              const listening = addAbortListener(signal, () =>
-                stop(signal.reason),
-              );
-              try {
-                await Promise.race([writer.done, canceled]);
-              } finally {
-                listening[Symbol.dispose]();
-              }
-            }
-            signal.throwIfAborted();
-            offered = true;
-            await store.compareAndSet(rootId, grant, current.revision, {
-              enabled: wanted.enabled,
-              revision: current.revision + 1,
+      if (!store.available()) await store.ensureAvailable();
+      signal.throwIfAborted();
+      const current = preference(rootId, grant);
+      if (current.revision !== wanted.revision) throw unavailable();
+      if (current.enabled !== wanted.enabled) {
+        saving.add(rootId);
+        let offered = false;
+        try {
+          const writer = writers.get(rootId);
+          if (writer) {
+            let stop!: (reason: unknown) => void;
+            const canceled = new Promise<never>((_, reject) => {
+              stop = reject;
             });
-          } catch (error) {
-            // A lost acknowledgement fences all the employee's roots until
-            // a fresh native-domain read confirms the durable value.
-            if (offered) {
-              unknown.add(grant);
-              await retireGrant(grant);
+            const listening = addAbortListener(signal, () =>
+              stop(signal.reason),
+            );
+            try {
+              await Promise.race([writer.done, canceled]);
+            } finally {
+              listening[Symbol.dispose]();
             }
-            throw error;
-          } finally {
-            saving.delete(grant);
           }
+          signal.throwIfAborted();
+          offered = true;
+          await store.compareAndSet(rootId, grant, current.revision, {
+            enabled: wanted.enabled,
+            revision: current.revision + 1,
+          });
+        } catch (error) {
+          if (offered) {
+            unknown.add(rootId);
+            if (!active.admittedTurns && owner)
+              await retire(rootId, owner)?.joined;
+          }
+          throw error;
+        } finally {
+          saving.delete(rootId);
         }
-        if (wanted.enabled) {
-          if (!mounted.has(rootId)) await mount(rootId, grant, signal);
-        } else {
-          await retireGrant(grant);
-        }
-        signal.throwIfAborted();
-        return read(rootId, grant);
-      });
+      }
+      if (!active.admittedTurns) {
+        if (wanted.enabled && !mounted.has(rootId))
+          await mount(rootId, grant, signal);
+        else if (!wanted.enabled && owner) await retire(rootId, owner)?.joined;
+      }
+      signal.throwIfAborted();
+      return read(rootId, grant, true);
     });
   }
 
@@ -1030,6 +1039,19 @@ export function createAccountAntCollab(
 
   return {
     read,
+    setTurnIntent(agent: Agent, intent: DEntryAdmittedTeamIntent | undefined) {
+      if (!active.admittedTurns) return;
+      const root = rootOf(agent);
+      if (!root || root !== agent) return;
+      if (intent?.rootSessionId === root.id) admitted.set(root.id, intent);
+      else admitted.delete(root.id);
+    },
+    permitsTurnTools(agent: Agent, epoch: string) {
+      if (!active.admittedTurns) return true;
+      const root = rootOf(agent);
+      const intent = root && admitted.get(root.id);
+      return intent?.enabled === true && intent.grantEpoch === epoch;
+    },
     readReturnPreference,
     checkReadyReturnPreference,
     pinWritePreference,
@@ -1037,10 +1059,15 @@ export function createAccountAntCollab(
       const root = rootOf(agent);
       return (
         !!root &&
-        !!store?.available() &&
-        !isUnknown(epoch) &&
-        !saving.has(epoch) &&
-        matchesTeamReturnPreference(returnPreference(root.id, epoch), revision)
+        (active.admittedTurns
+          ? mounted.get(root.id)?.epoch === epoch
+          : !!store?.available() &&
+            !isUnknown(root.id, epoch) &&
+            !saving.has(root.id) &&
+            matchesTeamReturnPreference(
+              returnPreference(root.id, epoch),
+              revision,
+            ))
       );
     },
     set,
@@ -1058,7 +1085,11 @@ export function createAccountAntCollab(
     async restoreAfterReadFailure(agent: Agent, signal: AbortSignal) {
       if (!store) return false;
       const root = rootOf(agent);
-      if (!root || !store.hasEnabled(root.id, mounted.get(root.id)?.epoch))
+      if (
+        !root ||
+        (!active.admittedTurns &&
+          !store.hasEnabled(root.id, mounted.get(root.id)?.epoch))
+      )
         return false;
       const previous = definitions(agent);
       try {
@@ -1117,6 +1148,7 @@ export function createAccountAntCollab(
       await Promise.allSettled([...pending.values()]);
       const owned = [...mounted.values()];
       mounted.clear();
+      admitted.clear();
       await Promise.all([
         ...owned.map(({ scope }) => scope.close().joined),
         ...[...draining.values()].map(({ joined }) => joined),

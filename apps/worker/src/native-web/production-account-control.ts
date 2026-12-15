@@ -32,7 +32,7 @@ export function createProductionStageAAccountControl(input: AccountHostInput) {
   const state = { entries, uploads };
   const native = createAccountHostNative(input, entries);
   const inbox = createAccountHostInbox(input, entries, native);
-  const delegate = createAccountHostDelegate(entries, native, inbox);
+  const delegate = createAccountHostDelegate(entries, inbox);
   const {
     control,
     currentModel,

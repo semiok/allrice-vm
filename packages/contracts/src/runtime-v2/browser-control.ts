@@ -30,6 +30,7 @@ const text = z
 export const BrowserUrlSchema = z
   .string()
   .max(2048)
+  .regex(/^https:\/\/[^/\s]/i)
   .superRefine((s, ctx) => {
     try {
       const u = new URL(s);
@@ -68,6 +69,7 @@ export function browserPrivateSiteAddress(host: string) {
 export const LocalBrowserSiteUrlSchema = z
   .string()
   .max(2048)
+  .regex(/^https?:\/\/[^/\s]/i)
   .refine((value) => {
     try {
       const u = new URL(value);

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Sql, TransactionSql } from 'postgres';
+import { assertDEntryMemberDelegationGrant } from '../d-entry-delegation.ts';
 import {
   DEntryTeamReturnAuthorizationSchema,
   D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
@@ -59,6 +60,13 @@ export async function readLockedDEntryTaskModelAdmission(
     if ((await readTeamTaskPluginGrant(tx, binding)) !== proof.data.grantEpoch)
       return null;
   }
+  if (row?.source === 'delegation')
+    await assertDEntryMemberDelegationGrant(
+      tx,
+      binding,
+      row.input,
+      row.login_session_id,
+    );
   return row ?? null;
 }
 
@@ -122,6 +130,13 @@ export async function readLockedDEntryTaskSucceededTerminal(
     if ((await readTeamTaskPluginGrant(tx, binding)) !== proof.data.grantEpoch)
       return null;
   }
+  if (row.source === 'delegation')
+    await assertDEntryMemberDelegationGrant(
+      tx,
+      binding,
+      row.input,
+      row.login_session_id,
+    );
   return row;
 }
 

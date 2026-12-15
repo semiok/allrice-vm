@@ -669,6 +669,17 @@ const publishedMemoryTools = new WeakMap();
 const hostMemoryTools = new WeakSet();
 const publishedVocationalTools = new WeakMap();
 const isVocationalTool = (name) => name.startsWith('mcp__allrice__vocational_');
+const workspaceExportTool = 'mcp__allrice__vocational_workspace_export_create';
+const readOnlyVocationalTools = new Set(
+  [
+    'workspace_document_read',
+    'workspace_skill_read',
+    'market_quote',
+    'market_history',
+    'wechat_article_read',
+    'wechat_article_search',
+  ].map((name) => 'mcp__allrice__vocational_' + name),
+);
 const scheduleMutationTools = new Set([
   'schedule_create',
   'schedule_update',
@@ -676,6 +687,42 @@ const scheduleMutationTools = new Set([
 ]);
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
+
+const workspaceExportCallHistoryLimit = 512;
+
+export function workspaceExportJournal(session, currentTurn, currentCallId) {
+  const confirmed = [];
+  const unconfirmed = [];
+  const keys = new Map();
+  const events = session.snapshotEvents();
+  for (let index = events.length - 1; index >= 0; index--) {
+    const { type, data } = events[index];
+    if (type === 'turn/start') keys.delete(data.turn);
+    if (type !== 'tool/result' && type !== 'tool/call') continue;
+    let turn = keys.get(data.turn);
+    if (!turn) keys.set(data.turn, (turn = new Set()));
+    if (type === 'tool/result' && !data.message.isError)
+      turn.add(data.message.toolCallId);
+    if (type === 'tool/call') {
+      const delivered = turn.delete(data.callId);
+      if (data.name !== workspaceExportTool) continue;
+      if (data.turn !== currentTurn || data.callId !== currentCallId) {
+        const calls = delivered ? confirmed : unconfirmed;
+        if (calls.length < workspaceExportCallHistoryLimit)
+          calls.push({ turn: data.turn, callId: data.callId });
+      }
+      if (
+        confirmed.length === workspaceExportCallHistoryLimit &&
+        unconfirmed.length === workspaceExportCallHistoryLimit
+      )
+        break;
+    }
+  }
+  return {
+    confirmedWorkspaceExportCalls: confirmed,
+    priorUnconfirmedWorkspaceExportCalls: unconfirmed,
+  };
+}
 const unknownMemoryText =
   'Memory outcome is unknown. Do not retry. Check current entries in 员工记忆';
 const unknownMemoryCandidate = Object.freeze({
@@ -1501,6 +1548,7 @@ export function observeNativePrompts(
       attempt.dispatched.add(exec.callId);
       let sealedVersion;
       let vocationalDispatched = false;
+      let vocationalReadOnly = readOnlyVocationalTools.has(exec.name);
       if (nativeToolBodyClaims.has(exec.token)) return next();
       const vocational = publishedVocationalTools.has(definition);
       let inputRejection;
@@ -1515,6 +1563,10 @@ export function observeNativePrompts(
           /^sha256:[a-f0-9]{64}$/.test(reply.skillSource.revision)
         )
           resourceReceipt = reply;
+        if (reply?.outcome === 'unknown') {
+          inputRejection = { code: 'TOOL_OUTCOME_UNKNOWN', text: reply.text };
+          return null;
+        }
         if (reply?.outcome !== 'rejected') return reply;
         inputRejection = reply;
         // Hold details until this exact invocation reaches DSH's result seam.
@@ -1543,6 +1595,11 @@ export function observeNativePrompts(
           )
             return false;
           if (!matchesCommittedToolArguments(call, args)) return false;
+          if (
+            exec.name === 'mcp__allrice__vocational_author_personal_skill' &&
+            args?.operation === 'read_resource'
+          )
+            vocationalReadOnly = true;
           vocationalDispatched = true;
           return observer
             .publishMemoryCall(
@@ -1556,6 +1613,8 @@ export function observeNativePrompts(
                 executionSessionRef: session.id,
                 executionParentRef: null,
                 dispatch: { kind: 'sealed-handler', version },
+                ...(call.name === workspaceExportTool &&
+                  workspaceExportJournal(session, attempt.turn, call.callId)),
               },
               exec.signal,
               { value: args },
@@ -1648,8 +1707,8 @@ export function observeNativePrompts(
                 currentMemoryTools(attempt.memoryToolWitness)
               ) {
                 if (remember && isUnknownMemoryResult(ref))
-                  return (
-                    observer.rememberOutcomeUnknown ?? unknownMemoryReply(ref)
+                  return acceptReply(
+                    observer.rememberOutcomeUnknown ?? unknownMemoryReply(ref),
                   );
                 return inHost ? acceptReply(ref) : ref;
               }
@@ -1695,16 +1754,44 @@ export function observeNativePrompts(
         (vocational || currentMemoryTools(attempt.memoryToolWitness))
       ) {
         if (!inputRejection) {
-          const text = vocationalDispatched
+          const unknownOutcome = vocationalDispatched && !vocationalReadOnly;
+          const text = unknownOutcome
             ? '暂时无法确认本次职业工具调用的结果。请先核对原调用记录，避免重复执行。'
-            : '本次职业工具调用未通过执行前校验，请核对后再试。';
+            : vocationalDispatched
+              ? '本次只读工具暂不可用。'
+              : '本次职业工具调用未通过执行前校验，请核对后再试。';
           return {
             ...result,
-            error: { ...result.error, message: text },
+            error: {
+              ...result.error,
+              message: text,
+              info: {
+                name: 'Error',
+                code: unknownOutcome
+                  ? 'TOOL_OUTCOME_UNKNOWN'
+                  : vocationalDispatched
+                    ? 'TOOL_RESULT_UNAVAILABLE'
+                    : 'TOOL_ADMISSION_FAILED',
+              },
+            },
             content: [{ type: 'text', text: 'Error: ' + text }],
           };
         }
-        const { code, text } = inputRejection;
+        const { code, text, fields } = inputRejection;
+        const names = Array.isArray(fields)
+          ? [
+              ...new Set(
+                fields.filter(
+                  (value) =>
+                    typeof value === 'string' &&
+                    value.length <= 64 &&
+                    /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){0,4}$/i.test(value),
+                ),
+              ),
+            ]
+              .sort()
+              .slice(0, 16)
+          : [];
         const content = [{ type: 'text', text: 'Error: ' + text }];
         if (resourceReceipt === inputRejection)
           recordSkillResource?.(
@@ -1716,7 +1803,16 @@ export function observeNativePrompts(
           );
         return {
           ...result,
-          error: { message: text, info: { name: 'Error', code } },
+          error: {
+            message: text,
+            info: {
+              name: 'Error',
+              code,
+              ...(names.length && {
+                reason: 'allrice-input-fields:' + names.join(','),
+              }),
+            },
+          },
           content,
         };
       }

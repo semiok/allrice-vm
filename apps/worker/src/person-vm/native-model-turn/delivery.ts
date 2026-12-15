@@ -119,8 +119,10 @@ export function createTurnDelivery(dependencies: {
         write: (guard: () => void, authority?: AbortSignal) => Promise<void>,
         allowSucceededTerminal = false,
       ) => {
-        if (account.withTeamReturnDelivery) {
-          return account.withTeamReturnDelivery(
+        const teamDelivery =
+          account.withTeamReturnDelivery ?? account.withDelegationDelivery;
+        if (teamDelivery) {
+          return teamDelivery(
             active,
             // Team's freshly locked disclosures pair with its Host proof.
             (authority) => write(() => guard(true), authority),
@@ -140,7 +142,9 @@ export function createTurnDelivery(dependencies: {
         Boolean(entry.dispatched);
       return {
         signal: entry.delivery,
-        ...(account.withSkillDelivery && { coalescePayload: true as const }),
+        ...((account.withSkillDelivery || account.withDelegationDelivery) && {
+          coalescePayload: true as const,
+        }),
         canDispatch() {
           if (calls.get(call.native.callId) !== entry) return reject();
           return entry.canDispatchDelivery?.() ?? false;

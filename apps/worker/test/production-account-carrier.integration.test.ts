@@ -6,6 +6,8 @@ import {
   type ServerResponse,
 } from 'node:http';
 import {
+  accountMuxSeatStream,
+  accountMuxStreamLimit,
   dEntryEmployeeAgentPresetId,
   sameDEntryAccountHost,
   type DEntryAccountHostKey,
@@ -1237,7 +1239,23 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         .catch((error) => {
           if (!stop.signal.aborted) throw error;
         });
-      await expect.poll(() => frames.length).toBe(3);
+      await expect
+        .poll(() =>
+          frames
+            .slice(1)
+            .map(({ streamId, type }) => ({ streamId, type }))
+            .sort((a, b) => a.streamId.localeCompare(b.streamId)),
+        )
+        .toEqual([
+          { type: 'item', streamId: '$events' },
+          { type: 'item', streamId: 'session/control' },
+          { type: 'item', streamId: 'workspace/follow' },
+        ]);
+      expect(frames[0]).toEqual({
+        type: 'item',
+        streamId: accountMuxSeatStream,
+        value: { type: 'mux-seats', limit: accountMuxStreamLimit },
+      });
 
       // The browser has selected its new admitted root while the last
       // published directory still contains just the original root.
