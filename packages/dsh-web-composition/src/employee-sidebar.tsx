@@ -10,7 +10,10 @@ import {
 } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
-import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  IconChevronLeftOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   MainPanelId,
   SidebarOwnerProps,
@@ -47,22 +50,9 @@ const subscribeCompact = (listener: () => void) => {
 
 function MobileMenuGlyph() {
   return (
-    <svg
-      className={mobileCss.menuIcon}
-      width="18"
-      height="18"
-      viewBox="0 0 18 18"
-      fill="none"
-      aria-hidden="true"
-    >
-      <path
-        d="M7 3 2.75 7.25 7 11.5M3 7.25h6.75a5.5 5.5 0 0 1 5.5 5.5V14"
-        stroke="currentColor"
-        strokeWidth="1.75"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
+    <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>
+      <IconChevronLeftOutlineRegular className={mobileCss.menuIcon} size={15} />
+    </span>
   );
 }
 

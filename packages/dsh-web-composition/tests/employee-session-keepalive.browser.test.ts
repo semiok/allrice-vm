@@ -1025,6 +1025,29 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await history(8);
         await show(9);
         await history(9);
+
+        await page.setViewportSize({ width: 390, height: 844 });
+        const mobileHeader = page.locator('header[data-window-drag="true"]');
+        const back = mobileHeader.getByRole('button', {
+          name: '展开侧边栏',
+          exact: true,
+        });
+        const backGlyph = back.locator('svg');
+        const panelGlyph = mobileHeader.locator(
+          '[data-sidebar-right-expand] svg',
+        );
+        const glyphStyle = (glyph: typeof backGlyph) =>
+          glyph.evaluate((node) => {
+            const { width, height, strokeWidth, color } =
+              getComputedStyle(node);
+            return { width, height, strokeWidth, color };
+          });
+        await expect
+          .poll(() => glyphStyle(backGlyph))
+          .toEqual(await glyphStyle(panelGlyph));
+        expect(await backGlyph.getAttribute('viewBox')).toBe('0 0 16 16');
+        await back.click();
+        await page.getByRole('dialog', { name: '任务与历史' }).waitFor();
         expect(
           await page.evaluate(() => {
             window.__sessionKeepaliveFixture.logout();
