@@ -16,6 +16,7 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountBrowserRelease,
+  assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
   authenticateSession,
   createChatSession,
@@ -96,7 +97,10 @@ import {
 } from '../native-web/account-runtime.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import * as upgradeFence from './production-upgrade-fence.js';
-import { createAccountCrashRecovery } from './host-lifecycle/account-crash-recovery.js';
+import {
+  createAccountCrashRecovery,
+  type AccountCrashStopAuthority,
+} from './host-lifecycle/account-crash-recovery.js';
 import { createProductionPersonVmAuthority } from './production-authority.js';
 import { createProductionEgressAuthority } from './model-authorization/egress-authority.js';
 import { bindProductionAccountControl } from './production-sources.js';
@@ -3233,6 +3237,10 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       vi.mocked(upgradeFence.assertNoPreviousWorker).mockRestore(),
     );
 
+    const authorizeCrash: AccountCrashStopAuthority = async (signal, tx) => {
+      await assertDEntryCutoverAdmission(tx, 'account', signal);
+    };
+
     async function crashed() {
       const listener = createTcpServer();
       const ready = once(listener, 'listening');
@@ -3268,11 +3276,38 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       const recoverForDrain: NonNullable<
         Parameters<typeof stopAccountForUpgrade>[0]['recoverDetachedVm']
       > = (requestId, signal, authorize) =>
-        recover(f.binding, requestId, signal, authorize);
+        recover(
+          f.binding,
+          requestId,
+          signal,
+          async (active, tx, deferAudit) => {
+            await authorizeCrash(active, tx, deferAudit);
+            await authorize(active, tx, deferAudit);
+          },
+        );
       return { ...f, disk, ps, recover, recoverForDrain };
     }
 
-    async function assertCrashStop(f: Awaited<ReturnType<typeof crashed>>) {
+    async function recordPriorHostJoin(f: Awaited<ReturnType<typeof crashed>>) {
+      const receiptId = randomUUID();
+      await expect(
+        f.account.confirmStopped({
+          kind: 'job-joined',
+          host: f.host,
+          jobId: f.jobId,
+          receiptId,
+        }),
+      ).resolves.toBe(true);
+      expect(await f.store.read(f.host.personId)).toMatchObject({
+        phase: 'running',
+      });
+      return receiptId;
+    }
+
+    async function assertCrashStop(
+      f: Awaited<ReturnType<typeof crashed>>,
+      priorReceipt?: string,
+    ) {
       expect(await f.store.read(f.host.personId)).toMatchObject({
         ...f.binding,
         phase: 'stopped',
@@ -3289,13 +3324,16 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       });
       const [receipt] =
         await f.db`select stop_receipt from allrice_d_entry_account_hosts where person_id=${f.host.personId}`;
-      expect(receipt?.stop_receipt).toEqual(expect.any(String));
-      expect(
+      const audits =
         await f.db`select request_id, action, result from person_vm_audit
-        where vm_id=${f.host.vmId} and action in ('stop','stop.crash-detached') order by id`,
-      ).toEqual(
+        where vm_id=${f.host.vmId} and action in ('stop','stop.crash-detached') order by id`;
+      const crashRequest = audits[0]?.request_id;
+      expect(crashRequest).toEqual(expect.any(String));
+      expect(receipt?.stop_receipt).toEqual(priorReceipt ?? crashRequest);
+      if (priorReceipt) expect(crashRequest).not.toBe(priorReceipt);
+      expect(audits).toEqual(
         ['stop', 'stop.crash-detached'].map((action) => ({
-          request_id: receipt!.stop_receipt,
+          request_id: crashRequest,
           action,
           result: 'succeeded',
         })),
@@ -3308,67 +3346,83 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       });
     }
 
-    it('records an audited crash and cold starts the retained account on a fresh epoch', async () => {
-      const f = await crashed();
-      await expect(
-        f.recover(f.binding, randomUUID(), vmSignal(), async () => {}),
-      ).resolves.toBe(true);
-      await assertCrashStop(f);
-      const expectedEpoch = f.binding.leaseEpoch + 1;
-      await expect(
-        f.vm.start(f.context, vmSignal(), {
-          vmId: f.binding.vmId,
-          instanceId: null,
+    it.each([false, true])(
+      'records an audited crash and cold starts on a fresh epoch (prior Host join: %s)',
+      async (priorJoin) => {
+        const f = await crashed();
+        const priorReceipt = priorJoin
+          ? await recordPriorHostJoin(f)
+          : undefined;
+        await expect(
+          f.recover(f.binding, randomUUID(), vmSignal(), authorizeCrash),
+        ).resolves.toBe(true);
+        await assertCrashStop(f, priorReceipt);
+        const expectedEpoch = f.binding.leaseEpoch + 1;
+        await expect(
+          f.vm.start(f.context, vmSignal(), {
+            vmId: f.binding.vmId,
+            instanceId: null,
+            leaseEpoch: expectedEpoch,
+            assertAuthority: async () => {},
+          }),
+        ).resolves.toMatchObject({ phase: 'running' });
+        const binding = await f.vm.resolve(f.context, vmSignal());
+        expect(binding).toMatchObject({
+          vmId: f.host.vmId,
           leaseEpoch: expectedEpoch,
-          assertAuthority: async () => {},
-        }),
-      ).resolves.toMatchObject({ phase: 'running' });
-      const binding = await f.vm.resolve(f.context, vmSignal());
-      expect(binding).toMatchObject({
-        vmId: f.host.vmId,
-        leaseEpoch: expectedEpoch,
-      });
-      expect(binding.instanceId).not.toEqual(f.host.instanceId);
-      expect(f.h.log).toContain('native:start');
-      expect(f.h.log).not.toContain('native:create');
-      const { kind, record } = await f.account.reserve(binding);
-      expect(kind).toBe('launch');
-      expect(record.key.generation).not.toBe(f.host.generation);
-      await f.account.registerJob(record.key, randomUUID());
-      await f.account.publishReady(record.key);
-      expect(await f.account.read(f.host.personId)).toMatchObject({
-        key: record.key,
-        phase: 'running',
-      });
-    });
+        });
+        expect(binding.instanceId).not.toEqual(f.host.instanceId);
+        expect(f.h.log).toContain('native:start');
+        expect(f.h.log).not.toContain('native:create');
+        const { kind, record } = await f.account.reserve(binding);
+        expect(kind).toBe('launch');
+        expect(record.key.generation).not.toBe(f.host.generation);
+        await f.account.registerJob(record.key, randomUUID());
+        await f.account.publishReady(record.key);
+        expect(await f.account.read(f.host.personId)).toMatchObject({
+          key: record.key,
+          phase: 'running',
+        });
+      },
+    );
 
-    it('drains the crash-stopped account for upgrade without attaching or dispatching a native stop', async () => {
-      const f = await crashed();
-      await f.drain({ recoverDetachedVm: f.recoverForDrain });
-      await assertCrashStop(f);
-      await expect(
-        f.store.listUpgradeCandidates(vmSignal()),
-      ).resolves.not.toContainEqual(
-        expect.objectContaining({ vmId: f.host.vmId }),
-      );
-    });
+    it.each([false, true])(
+      'drains without attaching or dispatching a native stop (prior Host join: %s)',
+      async (priorJoin) => {
+        const f = await crashed();
+        const priorReceipt = priorJoin
+          ? await recordPriorHostJoin(f)
+          : undefined;
+        await f.drain({ recoverDetachedVm: f.recoverForDrain });
+        await assertCrashStop(f, priorReceipt);
+        await expect(
+          f.store.listUpgradeCandidates(vmSignal()),
+        ).resolves.not.toContainEqual(
+          expect.objectContaining({ vmId: f.host.vmId }),
+        );
+      },
+    );
 
     it.each([
-      'mounted',
-      'unknown',
-      'live VM',
-      'old Worker',
-      'lease owner',
-      'A2 write',
-      'active task',
-      'tool operation',
+      ['mounted', false],
+      ['unknown', false],
+      ['live VM', false],
+      ['old Worker', false],
+      ['lease owner', false],
+      ['A2 write', false],
+      ['active task', false],
+      ['tool operation', false],
+      ['A2 write', true],
+      ['active task', true],
+      ['tool operation', true],
     ] as const)(
-      'keeps both predecessor rows running with %s',
-      async (blocker) => {
+      'refuses to stop the predecessor VM with %s (prior Host join: %s)',
+      async (blocker, priorJoin) => {
         const f = await crashed();
         const { db, host } = f;
+        let priorReceipt: string | undefined;
         const check = () =>
-          f.recover(f.binding, randomUUID(), vmSignal(), async () => {});
+          f.recover(f.binding, randomUUID(), vmSignal(), authorizeCrash);
         if (blocker === 'mounted') {
           f.h.mounts.add(host.vmId);
           f.h.states.set(host.vmId, 'running');
@@ -3394,11 +3448,13 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           }
           if (blocker === 'A2 write') {
             const employee = randomUUID();
+            const instanceId = priorJoin ? randomUUID() : host.instanceId;
+            const epoch = priorJoin ? host.leaseEpoch - 1 : host.leaseEpoch;
             await db`insert into allrice_d_entry_a2_write_operations
               (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
                 vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
               values (${randomUUID()},${host.organizationId},${f.tenant.workspace},${host.personId},${employee},${employee},
-              ${host.vmId},${host.instanceId},${host.leaseEpoch},${host.generation},${f.jobId},${randomUUID()})`;
+              ${host.vmId},${instanceId},${epoch},${host.generation},${f.jobId},${randomUUID()})`;
           }
           if (blocker === 'active task') {
             await db`insert into allrice_d_entry_task_quotas (person_id) values (${host.personId})`;
@@ -3425,6 +3481,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
               values (${randomUUID()},${f.task.runId},${host.organizationId},${f.tenant.workspace},
                 ${f.worker.workerId},${claim},${claim},${operationId},'executing','none')`;
           }
+          if (priorJoin) priorReceipt = await recordPriorHostJoin(f);
           await expect(check()).rejects.toMatchObject({ code });
         }
         expect(await f.store.read(host.personId)).toMatchObject({
@@ -3433,12 +3490,12 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         });
         expect(await f.account.read(host.personId)).toMatchObject({
           key: host,
-          phase: 'running',
-          stopReason: null,
+          phase: priorJoin ? 'stopped' : 'running',
+          stopReason: priorJoin ? 'crash' : null,
         });
         expect(
           await db`select stop_receipt from allrice_d_entry_account_hosts where person_id=${host.personId}`,
-        ).toEqual([{ stop_receipt: null }]);
+        ).toEqual([{ stop_receipt: priorReceipt ?? null }]);
         expect(
           await db`select id from person_vm_audit where vm_id=${host.vmId} and action='stop.crash-detached'`,
         ).toEqual([]);
@@ -3456,7 +3513,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       });
       void writer.catch(() => {});
       const recover = () =>
-        f.recover(f.binding, randomUUID(), vmSignal(), async () => {});
+        f.recover(f.binding, randomUUID(), vmSignal(), authorizeCrash);
       try {
         await Promise.race([writerLocked.promise, writer]);
         await expect(recover()).rejects.toMatchObject({

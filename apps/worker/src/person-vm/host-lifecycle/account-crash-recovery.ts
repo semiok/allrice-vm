@@ -1,6 +1,7 @@
 import {
-  assertDEntryCutoverAdmission,
+  dEntryHostToolOperationOrigins,
   readDEntryUpgradeBatch,
+  readDEntryUpgradeQueue,
 } from '@allrice/database';
 import {
   PersonVmError,
@@ -16,6 +17,7 @@ import {
   withPreviousGatewayFenced,
 } from '../production-upgrade-fence.js';
 
+/** Pin current caller authority and cutover on the crash publication transaction. */
 export type AccountCrashStopAuthority = (
   signal: AbortSignal,
   tx: BusinessTransaction,
@@ -96,25 +98,46 @@ export function createAccountCrashRecovery(input: {
                 throw new PersonVmError('ACTIVITY_UNKNOWN');
               await scope.recordDetachedCrash(
                 requestId,
-                async (tx) => {
-                  await assertDEntryCutoverAdmission(
-                    tx,
-                    'account',
-                    scope.signal,
-                  );
-                  await authorize(scope.signal, tx, (record) =>
+                (tx) =>
+                  authorize(scope.signal, tx, (record) =>
                     denialAudits.push(record),
-                  );
-                },
+                  ),
                 async (tx) => {
                   const [host] = await tx<
-                    { generation: string }[]
-                  >`select generation
+                    { generation: string; phase: 'running' | 'stopped' }[]
+                  >`select generation, phase
                     from allrice_d_entry_account_hosts where person_id=${binding.personId}
                       and organization_id=${binding.organizationId} and vm_id=${binding.vmId}
                       and instance_id=${binding.instanceId} and lease_epoch=${binding.leaseEpoch}
-                      and phase='running' for update nowait`;
+                      and (phase='running' or (phase='stopped' and stop_receipt is not null))
+                    for update nowait`;
                   if (!host) throw new PersonVmError('ACTIVITY_UNKNOWN');
+                  if (host.phase === 'stopped') {
+                    // A prior Guest join can stop A3 before physical cleanup.
+                    // Keep its receipt and check work across the retained VM,
+                    // including writes and tools from older Host generations.
+                    const [effect] = await tx`
+                      select 1 from allrice_d_entry_a2_write_operations
+                      where organization_id=${binding.organizationId} and person_id=${binding.personId}
+                        and vm_id=${binding.vmId} and finished_at is null
+                      union all
+                      select 1 ${dEntryHostToolOperationOrigins(tx, binding)}
+                      limit 1`;
+                    if (effect) throw new PersonVmError('ACTIVITY_UNKNOWN');
+                    const { tasks } = await readDEntryUpgradeQueue(tx, {
+                      ...binding,
+                      generation: host.generation,
+                    });
+                    if (
+                      tasks.some(
+                        ({ disposition }) =>
+                          disposition === 'active' ||
+                          disposition === 'unconfirmed',
+                      )
+                    )
+                      throw new PersonVmError('ACTIVITY_UNKNOWN');
+                    return;
+                  }
                   const { blocker } = await readDEntryUpgradeBatch(tx, [
                     binding,
                   ]);
