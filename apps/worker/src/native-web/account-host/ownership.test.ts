@@ -1146,15 +1146,9 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
     const sent = write.mock.calls.length;
     const passes = throughCommit.mock.calls.length;
     const queuedRead = deferred<void>();
-    readEmployee.mockImplementationOnce(async () => {
+    assertOpen.mockImplementationOnce(async () => {
       queuedRead.resolve();
       await lateMarker.promise;
-      return {
-        workspaceId: binding.workspaceId,
-        employeeInstanceId: binding.employeeInstanceId,
-        employeeRevision: binding.preset.employeeRevision,
-        employeeVersionId: binding.preset.employeeVersionId,
-      };
     });
     begin.mockImplementationOnce((read) =>
       Promise.race([read(sql), disconnected.promise]),
