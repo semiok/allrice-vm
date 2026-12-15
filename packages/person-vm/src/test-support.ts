@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { lstat } from 'node:fs/promises';
 import type { RequestContext } from '@allrice/contracts';
 import {
   PersonVmError,
@@ -14,6 +15,40 @@ import type { PersonVmNativePort } from './microsandbox.ts';
 import { PersonVmService } from './person-vm.ts';
 import type { PersonVmStore, VmAudit, VmRecord } from './store.ts';
 import type { DiskPoolOwner } from './disk-pool-platform.ts';
+import type { CommandRunner } from './process.ts';
+
+export const fixtureVolumeUuid = '7196ec79-3602-4c8a-bc2f-b63125c97dc4';
+
+/** Only for runners that emulate hdiutil across macOS and Linux test hosts. */
+export function syntheticApfsRunner(
+  hdiutil: CommandRunner,
+  volumeUuid: (path: string) => string = () => fixtureVolumeUuid,
+): CommandRunner {
+  return async (command) => {
+    const { executable, args, env } = command;
+    if (executable === '/usr/bin/stat') {
+      const { dev } = await lstat(args.at(-1)!, { bigint: true });
+      return `${dev} disk1s1`;
+    }
+    if (executable === '/usr/sbin/diskutil') return volumeUuid(env.HOME!);
+    if (executable === '/usr/bin/plutil' && args[0] === '-extract')
+      return Buffer.from(command.input!).toString();
+    if (executable === '/usr/bin/findmnt') {
+      const { dev } = await lstat(args.at(-1)!, { bigint: true });
+      const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
+      const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+      return JSON.stringify({
+        filesystems: [
+          { uuid: volumeUuid(env.HOME!), 'maj:min': `${major}:${minor}` },
+        ],
+      });
+    }
+    const result = await hdiutil(command);
+    if (executable === '/usr/bin/hdiutil' && args[0] === 'imageinfo' && !result)
+      return JSON.stringify({ Properties: { Encrypted: true } });
+    return result;
+  };
+}
 
 export function context(
   organizationId: string = randomUUID(),

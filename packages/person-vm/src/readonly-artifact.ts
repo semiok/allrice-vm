@@ -27,6 +27,7 @@ import {
 import type {
   PersonVmDiskIdentity,
   PersonVmDiskPort,
+  VerifiedDiskImage,
 } from './encrypted-disk.ts';
 import { createLinkedAbortSignal } from './linked-abort-signal.ts';
 import { LINUX_EMPLOYEE_GUEST } from './linux-employee-layout.ts';
@@ -76,6 +77,7 @@ type WorkDiskIdentity = Readonly<{
   device: string;
   inode: string;
   accountImage: PersonVmDiskIdentity;
+  accountImageReceipt?: VerifiedDiskImage;
 }>;
 export type PersonVmWorkDiskReceipt = Readonly<{
   binding: PersonVmBinding;
@@ -466,7 +468,12 @@ async function workDiskIdentity(
   )
     invalid();
   const { device, inode } = attached.image;
-  if (!/^\d+$/.test(device) || !/^\d+$/.test(inode)) invalid();
+  if (
+    !/^\d+$/.test(device) ||
+    !/^\d+$/.test(inode) ||
+    (attached.imageReceipt && attached.imageReceipt.inode !== inode)
+  )
+    invalid();
   const hostPath = join(mount, ACCOUNT_WORK_DISK_NAME);
   if (
     !isAbsolute(hostPath) ||
@@ -506,6 +513,9 @@ async function workDiskIdentity(
         device: String(opened.dev),
         inode: String(opened.ino),
         accountImage: Object.freeze({ device, inode }),
+        ...(attached.imageReceipt && {
+          accountImageReceipt: attached.imageReceipt,
+        }),
       });
     } finally {
       await file.close();
@@ -1089,13 +1099,16 @@ export async function readonlyArtifactReference(
   // The mounted filesystem's device number can change across detach/attach.
   // Keep it in live custody checks, and persist the stable backing identities.
   const work = launch?.workDisk;
+  const backing = work?.accountImageReceipt;
   const savedLaunch = work
     ? {
         ...launch,
         workDisk: {
           hostPath: work.hostPath,
           inode: work.inode,
-          accountImage: work.accountImage,
+          accountImage: backing
+            ? { volumeUuid: backing.volumeUuid, inode: backing.inode }
+            : work.accountImage,
         },
       }
     : launch;
@@ -1128,8 +1141,26 @@ export async function readonlyArtifactReference(
   async function check(expected: Reference) {
     const raw = await metadataFile(path, MANIFEST_BYTES, signal);
     const saved = parseReadonlyReference(raw);
-    if (!isDeepStrictEqual(saved, expected))
-      throw new PersonVmAccountAttestationFailed();
+    if (isDeepStrictEqual(saved, expected)) return;
+    if (backing?.legacyDevice !== undefined && savedLaunch?.workDisk) {
+      // The attached backing receipt itself proves the exact pre-upgrade
+      // device and inode. All other sealed fields still compare byte-for-byte.
+      const legacy = {
+        ...expected,
+        launch: {
+          ...savedLaunch,
+          workDisk: {
+            ...savedLaunch.workDisk,
+            accountImage: {
+              device: backing.legacyDevice,
+              inode: backing.inode,
+            },
+          },
+        },
+      };
+      if (isDeepStrictEqual(saved, legacy)) return;
+    }
+    throw new PersonVmAccountAttestationFailed();
   }
   async function write(
     target: string,

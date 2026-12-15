@@ -40,6 +40,7 @@ import {
 import { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 import type { CommandRunner } from './process.ts';
+import { syntheticApfsRunner } from './test-support.ts';
 
 const faults = vi.hoisted(() => ({
   cacheWrite: undefined as Error | undefined,
@@ -643,21 +644,23 @@ it('refreshes a verified older bound disk before first native create, resumes cu
   const root = join(old.root, 'pool');
   const keyRoot = join(old.root, 'keys');
   const attachments = new Map<string, string>();
-  const diskRunner: CommandRunner = async ({ args, executable, input }) => {
-    if (executable.endsWith('/plutil')) return Buffer.from(input!).toString();
-    if (args[0] === 'info')
-      return JSON.stringify({
-        images: [...attachments].map(([path, mount]) => ({
-          'image-path': path,
-          'system-entities': [{ 'mount-point': mount }],
-        })),
-      });
-    if (args[0] === 'create')
-      await writeFile(args.at(-1)!, 'synthetic encrypted disk payload');
-    if (args[0] === 'attach')
-      attachments.set(args[1]!, args[args.indexOf('-mountpoint') + 1]!);
-    return '';
-  };
+  const diskRunner: CommandRunner = syntheticApfsRunner(
+    async ({ args, executable, input }) => {
+      if (executable.endsWith('/plutil')) return Buffer.from(input!).toString();
+      if (args[0] === 'info')
+        return JSON.stringify({
+          images: [...attachments].map(([path, mount]) => ({
+            'image-path': path,
+            'system-entities': [{ 'mount-point': mount }],
+          })),
+        });
+      if (args[0] === 'create')
+        await writeFile(args.at(-1)!, 'synthetic encrypted disk payload');
+      if (args[0] === 'attach')
+        attachments.set(args[1]!, args[args.indexOf('-mountpoint') + 1]!);
+      return '';
+    },
+  );
   const keys = new FilePersonVmKeyStore(keyRoot);
   const disk = new ApfsPersonVmDisk({
     root,
@@ -1144,6 +1147,114 @@ it.skipIf(
       expect(refilled.slots[0]?.entry?.ref).not.toBe(claim.ref);
       expect(refilled.slots.slice(1)).toEqual(initial.slice(1));
       expect(refilled.bound.get(owner.vmId)).toEqual(claim);
+    } finally {
+      await verifyCleanup();
+    }
+  },
+);
+
+it.skipIf(
+  process.platform !== 'darwin' ||
+    process.env.ALLRICE_RUN_APFS_DISK_POOL !== '1',
+)(
+  'opens a real encrypted v1 account disk and retires a real encrypted v1 stock after device-number drift',
+  { tags: ['manual:ALLRICE_RUN_APFS_DISK_POOL'], timeout: 60_000 },
+  async () => {
+    const f = await fixture();
+    const root = join(f.root, 'disks');
+    const keyRoot = join(f.root, 'keys');
+    const keys = new FilePersonVmKeyStore(keyRoot);
+    const options = { root, keyRoot, capacityGiB: 1 };
+    const disk = new ApfsPersonVmDisk({ ...options, keys });
+    const platform = new MacosPersonVmDiskPool({
+      ...options,
+      disk,
+      keys,
+      image: f.image,
+      imageCache: f.source,
+    });
+    const ref = { vmId: randomUUID(), tier: 'warm' as const };
+    const stock = { ref: randomUUID(), source: platform.source };
+    const signal = AbortSignal.timeout(45_000);
+    await disk.create(ref, signal);
+    const actual = await lstat(disk.poolFiles(ref).image, { bigint: true });
+    const device = actual.dev === 16777234n ? '16777229' : '16777234';
+    await writeFile(
+      disk.poolFiles(ref).manifest,
+      JSON.stringify({
+        version: 1,
+        vmId: ref.vmId,
+        device,
+        inode: String(actual.ino),
+      }),
+    );
+    const restarted = new ApfsPersonVmDisk({ ...options, keys });
+    async function verifyCleanup() {
+      try {
+        const cleanup = AbortSignal.timeout(10_000);
+        await restarted.detach(ref, cleanup);
+        await restarted.verifyOffline(ref, cleanup);
+      } catch (error) {
+        roots.splice(roots.indexOf(f.root), 1);
+        throw new Error('Isolated APFS cleanup unconfirmed: ' + f.root, {
+          cause: error,
+        });
+      }
+    }
+    try {
+      expect((await restarted.inspect(ref.vmId, signal)).state).toBe('ready');
+      const mount = await restarted.attach(ref, signal);
+      const bytes = join(mount, 'pr9d-persisted');
+      await writeFile(bytes, 'encrypted APFS after reboot');
+      expect(await restarted.verifyAttachedMount(ref, signal)).toBe(mount);
+      await restarted.detach(ref, signal);
+      await restarted.attach(ref, signal);
+      expect(await readFile(bytes, 'utf8')).toBe('encrypted APFS after reboot');
+      await restarted.detach(ref, signal);
+
+      const keyPath = keys.filePath(ref.vmId);
+      const original = await readFile(keyPath);
+      try {
+        await writeFile(keyPath, 'x'.repeat(96));
+        expect((await restarted.inspect(ref.vmId, signal)).state).toBe(
+          'unknown',
+        );
+      } finally {
+        await writeFile(keyPath, original);
+        original.fill(0);
+      }
+
+      await platform.createEncryptedDisk(stock.ref, signal);
+      const observed = JSON.parse(await platform.inspectStock(stock, signal));
+      const image = { device, inode: observed.image.inode };
+      const key = { device, inode: observed.key.inode };
+      const stockRoot = join(root, '.preprovision-images');
+      await writeFile(
+        join(stockRoot, 'manifests', `${stock.ref}.json`),
+        JSON.stringify({
+          version: 1,
+          vmId: stock.ref,
+          ...image,
+        }),
+      );
+      const proof = JSON.stringify({ image, key });
+      expect(
+        await MacosPersonVmDiskPool.verifyStockInventory(
+          options,
+          [
+            {
+              index: 0,
+              revision: 2,
+              entry: { ...stock, state: 'ready', proof },
+            },
+          ],
+          signal,
+        ),
+      ).toBe(true);
+      await platform.destroyStock({ ...stock, proof }, signal);
+      await expect(
+        lstat(join(stockRoot, 'warm', `${stock.ref}.sparseimage`)),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       await verifyCleanup();
     }

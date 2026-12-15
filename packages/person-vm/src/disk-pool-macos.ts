@@ -15,12 +15,24 @@ import {
   unlink,
 } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import {
   constants as zlibConstants,
   deflateRawSync,
   inflateRawSync,
 } from 'node:zlib';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
+import {
+  DiskStorageVolume,
+  DiskVolumeUnavailable,
+  matchesDiskFile,
+  matchesStockManifest,
+  readDiskManifest,
+  readStockFileReceipts,
+  type DiskFileReceipt,
+  type DiskManifest,
+  type StorageVolume,
+} from './disk-file-identity.ts';
 import {
   DiskPoolLedger,
   missing,
@@ -44,6 +56,7 @@ import {
   FilePersonVmKeyStore,
   privateDirectory,
   type PersonDisk,
+  type PersonVmDiskIdentity,
 } from './encrypted-disk.ts';
 import {
   checkedPublicImageCache,
@@ -59,9 +72,8 @@ import {
   type PublicImageCacheSeedDirectory,
   type PublicImageCacheSeedFile,
 } from './image-cache.ts';
-import type { CommandRunner } from './process.ts';
+import { runCommand, type CommandRunner } from './process.ts';
 
-type Inode = Readonly<{ device: string; inode: string }>;
 /** Offline stock proof sealed in DiskPoolLedger (Cold-Start Wave 2 PR6).
  *
  * Approval basis: User explicit approval on 2026-12-10 ("A / 干都干了，那就干到底")
@@ -77,10 +89,12 @@ type Inode = Readonly<{ device: string; inode: string }>;
 type StockProof = Readonly<{
   work?: AccountWorkDiskSeed;
   cache?: string;
-  image: Inode;
-  key: Inode;
+  image: DiskFileReceipt;
+  key: DiskFileReceipt;
 }>;
-type FileIdentity = Inode & Readonly<{ links: bigint; bytes: bigint }>;
+type FileIdentity = PersonVmDiskIdentity &
+  Readonly<{ links: bigint; bytes: bigint }>;
+type StockVolumes = Readonly<{ image: StorageVolume; key: StorageVolume }>;
 
 // Must match DiskPoolLedger's proof string limit (validText(entry.proof, 4096)).
 const MAX_STOCK_PROOF_CHARS = 4096;
@@ -114,17 +128,6 @@ function stockStorage(options: StockStorageOptions) {
   return { root, keyRoot, keys, disk };
 }
 
-const sameInode = (file: Inode, expected: Inode) =>
-  file.device === expected.device && file.inode === expected.inode;
-function checkedInode(value: Inode) {
-  return (
-    value &&
-    typeof value.device === 'string' &&
-    typeof value.inode === 'string' &&
-    /^\d+$/.test(value.device) &&
-    /^\d+$/.test(value.inode)
-  );
-}
 function encodePublicImageCacheSeed(seed: PublicImageCacheSeed): string {
   const payload = {
     v: seed.version,
@@ -254,13 +257,8 @@ function checkedStockProof(value: string) {
   } catch {
     return invalid();
   }
-  if (
-    !proof ||
-    !checkedInode(proof.image) ||
-    !checkedInode(proof.key) ||
-    (proof.cache !== undefined && typeof proof.cache !== 'string')
-  )
-    invalid();
+  readStockFileReceipts(proof);
+  if (proof.cache !== undefined && typeof proof.cache !== 'string') invalid();
   return proof;
 }
 async function identity(
@@ -331,53 +329,200 @@ async function syncFile(path: string) {
   }
   await syncDiskPoolDirectory(dirname(path));
 }
-async function manifest(path: string, requireSingleLink = false) {
-  const file = await open(
-    path,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  ).catch((error: unknown) => {
-    if (!missing(error)) throw error;
-    return null;
-  });
-  if (!file) return null;
-  try {
-    const stat = await file.stat();
-    if (
-      !stat.isFile() ||
-      stat.uid !== process.getuid?.() ||
-      (stat.mode & 0o7777) !== 0o600 ||
-      (requireSingleLink && stat.nlink !== 1) ||
-      stat.size > 1024
-    )
-      invalid();
-    const bytes = Buffer.alloc(1025);
-    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-    if (bytesRead !== stat.size) invalid();
-    return JSON.parse(bytes.toString('utf8', 0, bytesRead)) as Inode & {
-      version: 1;
-      vmId: string;
-      poolClaimId?: string;
-      poolSource?: string;
-    };
-  } finally {
-    await file.close();
-  }
-}
 function placement(
   before: FileIdentity | null,
   after: FileIdentity | null,
-  expected: Inode,
+  expected: DiskFileReceipt,
+  volume: StorageVolume,
 ) {
   const count = before && after ? 2n : 1n;
   if (
     (!before && !after) ||
     [before, after].some(
       (entry) =>
-        entry && (!sameInode(entry, expected) || entry.links !== count),
+        entry &&
+        (!matchesDiskFile(entry, expected, volume) || entry.links !== count),
     )
   )
     invalid();
   return before ? (after ? 'linked' : 'stock') : 'formal';
+}
+
+async function verifyAnonymousStock(
+  disk: ApfsPersonVmDisk,
+  keys: FilePersonVmKeyStore,
+  ref: string,
+  volumes: StockVolumes,
+  signal: AbortSignal,
+  proof?: StockProof,
+) {
+  const stock = warm(ref);
+  const paths = disk.poolFiles(stock);
+  const keyPath = keys.filePath(ref);
+  const image = await identity(paths.image);
+  const key = await identity(keyPath);
+  const manifest = await readDiskManifest(
+    paths.manifest,
+    volumes.image.device,
+    {
+      singleLink: true,
+    },
+  );
+  const receipt = manifest?.receipt;
+  if (
+    !receipt ||
+    receipt.vmId !== ref ||
+    receipt.poolClaimId !== undefined ||
+    receipt.poolSource !== undefined ||
+    receipt.erasingKey !== undefined ||
+    !image ||
+    image.links !== 1n ||
+    !matchesDiskFile(image, receipt, volumes.image) ||
+    !key ||
+    key.links !== 1n ||
+    key.device !== volumes.key.device ||
+    (proof &&
+      (!matchesStockManifest(receipt, proof.image) ||
+        !matchesDiskFile(key, proof.key, volumes.key))) ||
+    (await identity(disk.poolFiles({ ...stock, tier: 'cold' }).image))
+  )
+    invalid();
+  try {
+    await disk.verifyOffline(stock, signal);
+    await disk.verifyImageKey(stock, signal);
+  } catch {
+    signal.throwIfAborted();
+    invalid();
+  }
+  // Recheck both files after the external commands. A changed pathname or
+  // link count cannot vouch for the bytes the verifier just read.
+  const imageAfter = await identity(paths.image);
+  const keyAfter = await identity(keyPath);
+  if (
+    !imageAfter ||
+    imageAfter.links !== 1n ||
+    !matchesDiskFile(imageAfter, receipt, volumes.image) ||
+    !keyAfter ||
+    keyAfter.links !== 1n ||
+    !matchesDiskFile(keyAfter, key, volumes.key)
+  )
+    invalid();
+  if (
+    !isDeepStrictEqual(
+      manifest,
+      await readDiskManifest(paths.manifest, volumes.image.device, {
+        singleLink: true,
+      }),
+    )
+  )
+    invalid();
+  return { manifest, receipt, image, key };
+}
+
+function bindingFiles(
+  claim: DiskPoolClaim,
+  stockDisk: ApfsPersonVmDisk,
+  stockKeys: FilePersonVmKeyStore,
+  formalDisk: ApfsPersonVmDisk,
+  formalKeys: FilePersonVmKeyStore,
+  volumes: StockVolumes,
+) {
+  const proof = checkedStockProof(claim.proof);
+  const stock = warm(claim.ref);
+  const formal = warm(claim.intent.owner.vmId);
+  const from = {
+    ...stockDisk.poolFiles(stock),
+    key: stockKeys.filePath(stock.vmId),
+  };
+  const to = {
+    ...formalDisk.poolFiles(formal),
+    key: formalKeys.filePath(formal.vmId),
+  };
+
+  async function read() {
+    if (
+      (await identity(
+        formalDisk.poolFiles({ ...formal, tier: 'cold' }).image,
+      )) ||
+      (await identity(stockDisk.poolFiles({ ...stock, tier: 'cold' }).image))
+    )
+      invalid();
+    const image = placement(
+      await identity(from.image),
+      await identity(to.image),
+      proof.image,
+      volumes.image,
+    );
+    const key = placement(
+      await identity(from.key),
+      await identity(to.key),
+      proof.key,
+      volumes.key,
+    );
+    const oldFile = await readDiskManifest(
+      from.manifest,
+      volumes.image.device,
+      { singleLink: true },
+    );
+    const currentFile = await readDiskManifest(
+      to.manifest,
+      volumes.image.device,
+    );
+    const old = oldFile?.receipt;
+    const current = currentFile?.receipt;
+    const allFormal = image === 'formal' && key === 'formal';
+    if (
+      (old &&
+        (old.vmId !== stock.vmId ||
+          old.poolClaimId !== undefined ||
+          old.poolSource !== undefined ||
+          old.erasingKey !== undefined ||
+          !matchesStockManifest(old, proof.image))) ||
+      (current &&
+        (current.vmId !== formal.vmId ||
+          current.poolClaimId !== claim.intent.id ||
+          current.poolSource !== claim.source ||
+          current.erasingKey !== undefined ||
+          !matchesStockManifest(current, proof.image, true) ||
+          (current.volumeUuid !== undefined &&
+            current.volumeUuid !== volumes.image.volumeUuid) ||
+          !allFormal ||
+          old)) ||
+      (!old && !allFormal) ||
+      (image === 'stock' && key !== 'stock') ||
+      (image === 'linked' && key === 'formal') ||
+      (image === 'formal' && key === 'stock')
+    )
+      invalid();
+    return { image, key, old: oldFile, current: currentFile };
+  }
+
+  async function offline(signal: AbortSignal) {
+    await stockDisk.verifyOffline(stock, signal);
+    await formalDisk.verifyOffline(formal, signal);
+  }
+
+  async function verify(signal: AbortSignal) {
+    await offline(signal);
+    const state = await read();
+    const links = state.key === 'linked' ? 2n : 1n;
+    if (state.image === 'formal')
+      await formalDisk.verifyImageKey(formal, signal, links);
+    else await stockDisk.verifyImageKey(stock, signal, links);
+    if (!isDeepStrictEqual(state, await read())) invalid();
+    return state;
+  }
+
+  return {
+    from,
+    to,
+    formal,
+    proof,
+    volumeUuid: volumes.image.volumeUuid,
+    read,
+    offline,
+    verify,
+  };
 }
 
 /** APFS images and keys move by preserving their inodes. The normal VM
@@ -388,6 +533,8 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
   private readonly stockKeyRoot: string;
   private readonly stockKeys: FilePersonVmKeyStore;
   private readonly stockDisk: ApfsPersonVmDisk;
+  private readonly imageVolume: DiskStorageVolume;
+  private readonly keyVolume: DiskStorageVolume;
   private readonly imageCache: PublicImageCache;
   private readonly ledger: DiskPoolLedger;
   private workSeedBytes?: bigint;
@@ -414,6 +561,8 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     this.stockKeyRoot = stock.keyRoot;
     this.stockKeys = stock.keys;
     this.stockDisk = stock.disk;
+    this.imageVolume = new DiskStorageVolume(options.root, options.runner);
+    this.keyVolume = new DiskStorageVolume(options.keyRoot, options.runner);
     this.imageCache = checkedPublicImageCache(
       options.imageCache,
       options.image,
@@ -469,36 +618,52 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       )
         return false;
     }
-    for (const { entry } of slots) {
-      if (entry?.state !== 'ready') continue;
-      signal.throwIfAborted();
-      const stock = warm(entry.ref);
-      const paths = disk.poolFiles(stock);
-      const proof = checkedStockProof(entry.proof);
-      const present = await identity(paths.image);
-      const key = await identity(keys.filePath(entry.ref));
-      if (
-        !present ||
-        present.links !== 1n ||
-        !sameInode(present, proof.image) ||
-        !key ||
-        key.links !== 1n ||
-        !sameInode(key, proof.key)
-      )
-        return false;
+    if (images.size) {
       try {
-        const receipt = await manifest(paths.manifest, true);
+        const volumes = {
+          image: await new DiskStorageVolume(options.root, options.runner).read(
+            signal,
+          ),
+          key: await new DiskStorageVolume(
+            options.keyRoot,
+            options.runner,
+          ).read(signal),
+        };
         if (
-          !receipt ||
-          receipt.version !== 1 ||
-          receipt.vmId !== entry.ref ||
-          receipt.poolClaimId !== undefined ||
-          receipt.poolSource !== undefined ||
-          !sameInode(receipt, proof.image)
+          String((await lstat(root, { bigint: true })).dev) !==
+            volumes.image.device ||
+          String((await lstat(keyRoot, { bigint: true })).dev) !==
+            volumes.key.device
         )
           return false;
-        await disk.verifyOffline(stock, signal);
-        await disk.verifyImageKey(stock, signal);
+        const formalKeys = new FilePersonVmKeyStore(options.keyRoot);
+        const formalDisk = new ApfsPersonVmDisk({
+          ...options,
+          keys: formalKeys,
+        });
+        for (const { entry } of slots) {
+          if (entry?.state === 'ready')
+            await verifyAnonymousStock(
+              disk,
+              keys,
+              entry.ref,
+              volumes,
+              signal,
+              checkedStockProof(entry.proof),
+            );
+          if (
+            entry?.state === 'claiming' ||
+            entry?.state === 'claim-quarantined'
+          )
+            await bindingFiles(
+              entry,
+              disk,
+              keys,
+              formalDisk,
+              formalKeys,
+              volumes,
+            ).verify(signal);
+        }
       } catch {
         signal.throwIfAborted();
         return false;
@@ -526,11 +691,21 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     return diskDevice;
   }
 
+  private async volumes(signal: AbortSignal): Promise<StockVolumes> {
+    return {
+      image: await this.imageVolume.read(signal),
+      key: await this.keyVolume.read(signal),
+    };
+  }
+
   async readCapacity(
     inventory: readonly Readonly<{ ref: string; vmId?: string }>[],
     signal: AbortSignal,
   ) {
     const diskDevice = String(await this.layout(signal));
+    // Resolve storage volumes before a refill can reserve or retire stock.
+    await this.volumes(signal);
+    await this.stockDisk.verifyStorageVolume(signal);
     const warmRoot = join(this.stockRoot, 'warm');
     const names = await readdir(warmRoot);
     const files = new Map<string, string>();
@@ -735,9 +910,26 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     seed?: DiskPoolSeed,
   ) {
     if (stock.source !== this.source) invalid();
-    const proof = await this.identifyStock(stock.ref, signal);
+    const { ref } = stock;
+    const paths = this.stockDisk.poolFiles(warm(ref));
+    const volumes = await this.volumes(signal);
+    const { receipt, key } = await verifyAnonymousStock(
+      this.stockDisk,
+      this.stockKeys,
+      ref,
+      volumes,
+      signal,
+    );
+    if (receipt.version !== 2) invalid();
+    for (const path of [
+      paths.image,
+      this.stockKeys.filePath(ref),
+      paths.manifest,
+    ])
+      await syncFile(path);
     const base: StockProof = {
-      ...proof,
+      image: { volumeUuid: receipt.volumeUuid, inode: receipt.inode },
+      key: { volumeUuid: volumes.key.volumeUuid, inode: key.inode },
       ...(seed?.work ? { work: seed.work } : {}),
     };
     if (
@@ -755,57 +947,72 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     return JSON.stringify(base);
   }
 
-  private async identifyStock(ref: string, signal: AbortSignal) {
-    const disk = warm(ref);
-    await this.stockDisk.verifyOffline(disk, signal);
-    const { image, manifest: receipt } = this.stockDisk.poolFiles(disk);
-    const key = this.stockKeys.filePath(ref);
-    for (const file of [image, key, receipt]) await syncFile(file);
-    const original = await this.stockDisk.inspect(ref, signal);
-    if (original.state !== 'ready' || original.disk.tier !== 'warm') invalid();
-    const diskIdentity = await identity(image);
-    const keyIdentity = await identity(key);
-    if (
-      !diskIdentity ||
-      !keyIdentity ||
-      diskIdentity.links !== 1n ||
-      keyIdentity.links !== 1n
-    )
-      invalid();
-    return {
-      image: { device: diskIdentity.device, inode: diskIdentity.inode },
-      key: { device: keyIdentity.device, inode: keyIdentity.inode },
-    } satisfies StockProof;
+  async destroyStock(stock: PreparedDiskPoolStock, signal: AbortSignal) {
+    const remove = await this.prepareStockRetirement(stock, signal);
+    await remove(signal);
   }
 
-  async destroyStock(stock: PreparedDiskPoolStock, signal: AbortSignal) {
+  async prepareStockRetirement(
+    stock: PreparedDiskPoolStock,
+    signal: AbortSignal,
+  ) {
     await this.layout(signal);
-    const actual = await this.identifyStock(stock.ref, signal);
-    const expected = checkedStockProof(stock.proof);
+    const volumes = await this.volumes(signal);
+    await this.stockDisk.verifyStorageVolume(signal);
+    const keyIdentity = await this.stockKeys.fileIdentity(
+      stock.ref,
+      signal,
+      this.options.runner ?? runCommand,
+    );
+    const { image, manifest, key } = await verifyAnonymousStock(
+      this.stockDisk,
+      this.stockKeys,
+      stock.ref,
+      volumes,
+      signal,
+      checkedStockProof(stock.proof),
+    );
     if (
-      !sameInode(actual.image, expected.image) ||
-      !sameInode(actual.key, expected.key)
+      !manifest ||
+      !keyIdentity ||
+      keyIdentity.inode !== key.inode ||
+      keyIdentity.volume.volumeUuid !== volumes.key.volumeUuid
     )
       invalid();
-    signal.throwIfAborted();
-    await this.stockDisk.delete(warm(stock.ref), signal);
-    if (!(await this.stockDisk.confirmAbsence(stock.ref, signal))) invalid();
+    return async (active: AbortSignal) => {
+      await this.stockDisk.delete(warm(stock.ref), active, undefined, {
+        image: { device: image.device, inode: image.inode },
+        manifest,
+        key: { device: key.device, inode: key.inode },
+        imageVolumeUuid: volumes.image.volumeUuid,
+        keyVolumeUuid: volumes.key.volumeUuid,
+      });
+      if (!(await this.stockDisk.confirmAbsence(stock.ref, active))) invalid();
+    };
   }
 
   /** Only the normal VM start provider consumes this readback, after the
    * Person VM owner has checked the journal and identified the disk. */
   async hasSeededPublicCache(vmId: string, signal: AbortSignal) {
     signal.throwIfAborted();
-    const receipt = await manifest(
-      this.options.disk.poolFiles(warm(vmId)).manifest,
-    );
+    const receipt = await this.formalManifest(vmId);
     signal.throwIfAborted();
     return (
-      receipt?.version === 1 &&
-      receipt.vmId === vmId &&
+      receipt?.vmId === vmId &&
       typeof receipt.poolClaimId === 'string' &&
       receipt.poolSource === this.source
     );
+  }
+
+  private async formalManifest(vmId: string) {
+    const root = await privatePersonVmDirectory(this.options.root);
+    if (!root) return null;
+    return (
+      await readDiskManifest(
+        this.options.disk.poolFiles(warm(vmId)).manifest,
+        String((await lstat(root, { bigint: true })).dev),
+      )
+    )?.receipt;
   }
 
   private async readBoundStockProof(
@@ -813,8 +1020,8 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     signal: AbortSignal,
   ) {
     const disk = warm(binding.vmId);
-    const { image, manifest: receiptPath } = this.options.disk.poolFiles(disk);
-    const receipt = await manifest(receiptPath);
+    const { image } = this.options.disk.poolFiles(disk);
+    const receipt = await this.formalManifest(binding.vmId);
     if (!receipt?.poolClaimId) return null;
     const claim = (await this.ledger.read(signal)).bound.get(binding.vmId);
     if (
@@ -822,11 +1029,12 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       !sameDiskPoolOwner(claim.intent.owner, binding) ||
       claim.intent.id !== receipt.poolClaimId ||
       claim.source !== receipt.poolSource ||
-      receipt.version !== 1 ||
+      receipt.erasingKey !== undefined ||
       receipt.vmId !== binding.vmId
     )
       invalid();
     const proof = checkedStockProof(claim.proof);
+    const volumes = await this.volumes(signal);
     const diskIdentity = await identity(image);
     const keyIdentity = await identity(
       this.options.keys.filePath(binding.vmId),
@@ -836,13 +1044,13 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       !keyIdentity ||
       diskIdentity.links !== 1n ||
       keyIdentity.links !== 1n ||
-      !sameInode(receipt, proof.image) ||
-      !sameInode(diskIdentity, proof.image) ||
-      !sameInode(keyIdentity, proof.key)
+      !matchesStockManifest(receipt, proof.image, true) ||
+      !matchesDiskFile(diskIdentity, receipt, volumes.image) ||
+      !matchesDiskFile(keyIdentity, proof.key, volumes.key)
     )
       invalid();
     signal.throwIfAborted();
-    return { disk, receipt, claim, proof };
+    return { disk, receipt, claim, proof, image: diskIdentity };
   }
 
   /** The caller holds the Work disk's current startup fence. Anonymous
@@ -872,7 +1080,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     const attached = await this.options.disk.inspectAttachedMount(
       binding.vmId,
       signal,
-      { tier: 'warm', image: bound.proof.image },
+      { tier: 'warm', image: bound.image },
     );
     if (attached.state !== 'attached' || attached.mount !== mount) invalid();
     signal.throwIfAborted();
@@ -888,9 +1096,7 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     resumeOnly = false,
   ) {
     signal.throwIfAborted();
-    const disk = warm(binding.vmId);
-    const { manifest: receiptPath } = this.options.disk.poolFiles(disk);
-    const receipt = await manifest(receiptPath);
+    const receipt = await this.formalManifest(binding.vmId);
     if (!receipt?.poolClaimId || receipt.poolSource === this.source)
       return false;
     const nativeRoot = join(mount, 'microsandbox');
@@ -922,86 +1128,47 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
   }
 
   private async binding(claim: DiskPoolClaim, signal: AbortSignal) {
-    const proof = checkedStockProof(claim.proof);
     await this.layout(signal);
-    const stock = warm(claim.ref);
-    const formal = warm(claim.intent.owner.vmId);
-    const from = {
-      ...this.stockDisk.poolFiles(stock),
-      key: this.stockKeys.filePath(stock.vmId),
-    };
-    const to = {
-      ...this.options.disk.poolFiles(formal),
-      key: this.options.keys.filePath(formal.vmId),
-    };
-    await this.stockDisk.verifyOffline(stock, signal);
-    await this.options.disk.verifyOffline(formal, signal);
-    if (
-      (await identity(
-        this.options.disk.poolFiles({ ...formal, tier: 'cold' }).image,
-      )) ||
-      (await identity(
-        this.stockDisk.poolFiles({ ...stock, tier: 'cold' }).image,
-      ))
-    )
-      invalid();
-    const image = placement(
-      await identity(from.image),
-      await identity(to.image),
-      proof.image,
+    return bindingFiles(
+      claim,
+      this.stockDisk,
+      this.stockKeys,
+      this.options.disk,
+      this.options.keys,
+      await this.volumes(signal),
     );
-    const key = placement(
-      await identity(from.key),
-      await identity(to.key),
-      proof.key,
-    );
-    const old = await manifest(from.manifest);
-    const current = await manifest(to.manifest);
-    const allFormal = image === 'formal' && key === 'formal';
-    if (
-      old &&
-      (old.version !== 1 ||
-        old.vmId !== stock.vmId ||
-        old.poolClaimId !== undefined ||
-        !sameInode(old, proof.image))
-    )
-      invalid();
-    if (
-      current &&
-      (current.version !== 1 ||
-        current.vmId !== formal.vmId ||
-        current.poolClaimId !== claim.intent.id ||
-        current.poolSource !== claim.source ||
-        !sameInode(current, proof.image) ||
-        !allFormal ||
-        old)
-    )
-      invalid();
-    if (
-      (!old && !allFormal) ||
-      (image === 'stock' && key !== 'stock') ||
-      (image === 'linked' && key === 'formal') ||
-      (image === 'formal' && key === 'stock')
-    )
-      invalid();
-    signal.throwIfAborted();
-    return { from, to, formal, proof, image, key, old, current };
   }
 
   async inspectBinding(claim: DiskPoolClaim, signal: AbortSignal) {
     try {
-      const state = await this.binding(claim, signal);
-      if (state.image === 'formal')
-        await this.options.disk.verifyImageKey(state.formal, signal);
-      else await this.stockDisk.verifyImageKey(warm(claim.ref), signal);
+      const files = await this.binding(claim, signal);
+      const state = await files.verify(signal);
       if (state.current) {
         // A dead writer can leave the published link visible before fsync.
-        await syncFile(state.to.manifest);
+        await syncFile(files.to.manifest);
         return 'bound' as const;
       }
       return 'pending' as const;
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      // A failed read cannot issue a terminal quarantine for a durable claim.
+      if (
+        error instanceof DiskVolumeUnavailable ||
+        (error instanceof PersonVmError && error.code === 'PROVIDER_FAILED') ||
+        (error instanceof Error &&
+          'code' in error &&
+          [
+            'EIO',
+            'EAGAIN',
+            'EBUSY',
+            'EACCES',
+            'EPERM',
+            'EMFILE',
+            'ENFILE',
+            'ESTALE',
+          ].includes(String(error.code)))
+      )
+        throw error;
       return 'unknown' as const;
     }
   }
@@ -1011,9 +1178,15 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
     signal: AbortSignal,
     beforeManifestLink?: () => Promise<void>,
   ) {
-    const state = await this.binding(claim, signal);
-    if (state.current) return;
-    const { from, to } = state;
+    const files = await this.binding(claim, signal);
+    await files.offline(signal);
+    const state = await files.read();
+    if (state.current) {
+      await this.options.disk.verifyImageKey(files.formal, signal);
+      if (!isDeepStrictEqual(state, await files.read())) invalid();
+      return;
+    }
+    const { from, to } = files;
     if (state.image === 'stock') {
       signal.throwIfAborted();
       await link(from.image, to.image);
@@ -1024,27 +1197,52 @@ export class MacosPersonVmDiskPool implements DiskPoolPlatform {
       await link(from.key, to.key);
     }
     await syncDiskPoolDirectory(dirname(to.key));
-    await this.options.disk.verifyImageKey(state.formal, signal);
-    for (const [path, exists] of [
-      [from.image, state.image !== 'formal'],
-      [from.key, state.key !== 'formal'],
-      [from.manifest, Boolean(state.old)],
+    await this.options.disk.verifyImageKey(
+      files.formal,
+      signal,
+      state.key === 'formal' ? 1n : 2n,
+    );
+    let expected = {
+      ...state,
+      image: state.image === 'formal' ? 'formal' : 'linked',
+      key: state.key === 'formal' ? 'formal' : 'linked',
+    };
+    const assertPlacement = async () => {
+      if (!isDeepStrictEqual(expected, await files.read())) invalid();
+    };
+    for (const [part, next] of [
+      ['image', 'formal'],
+      ['key', 'formal'],
+      ['old', null],
     ] as const) {
+      await assertPlacement();
       signal.throwIfAborted();
-      if (exists) await unlink(path);
+      const path = part === 'old' ? from.manifest : from[part];
+      if (expected[part] !== next) await unlink(path);
+      expected = { ...expected, [part]: next };
       // Persist both a just-completed unlink and one observed on recovery.
       await syncDiskPoolDirectory(dirname(path));
     }
     await publishDiskPoolRecord(
       to.manifest,
       {
-        version: 1,
-        vmId: state.formal.vmId,
-        ...state.proof.image,
+        version: 2,
+        vmId: files.formal.vmId,
+        volumeUuid: files.volumeUuid,
+        inode: files.proof.image.inode,
+        ...(files.proof.image.device === undefined
+          ? {}
+          : { legacyDevice: files.proof.image.device }),
         poolClaimId: claim.intent.id,
         poolSource: claim.source,
+      } satisfies DiskManifest,
+      {
+        signal,
+        async beforeLink() {
+          await beforeManifestLink?.();
+          await assertPlacement();
+        },
       },
-      { signal, beforeLink: beforeManifestLink },
     );
   }
 }

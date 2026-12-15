@@ -1025,6 +1025,12 @@ export class PersonVmService
                   this.options.disk.create(
                     { vmId: row.vmId, tier: row.diskTier },
                     signal,
+                    async () => {
+                      await input.assertCurrent();
+                      await ownerGuard.assertOwner();
+                      if (assertTicket) await assertTicket(signal);
+                      signal.throwIfAborted();
+                    },
                   ),
                 (durationMs) => ({ phase: 'diskCreate', durationMs }),
                 this.options.onStartupTiming,
@@ -1197,6 +1203,7 @@ export class PersonVmService
     beforeAttach?: () => void,
     recordAttachTiming = false,
     reconciled = false,
+    assertReceiptUpgrade?: (signal: AbortSignal) => Promise<void>,
   ) {
     const mountWork = async () => {
       if (
@@ -1210,6 +1217,10 @@ export class PersonVmService
         { vmId: row.vmId, tier: row.diskTier },
         signal,
         beforeAttach,
+        async () => {
+          await lease.guard();
+          await assertReceiptUpgrade?.(signal);
+        },
       );
       await this.options.native.prepare(binding, mount, signal);
       return mount;
@@ -1692,7 +1703,15 @@ export class PersonVmService
       if (this.options.diskPool && assertAuthority)
         await assertAuthority(signal);
       emitPreMountReconcile();
-      await this.mounted(row, signal, lease, undefined, true);
+      await this.mounted(
+        row,
+        signal,
+        lease,
+        undefined,
+        true,
+        false,
+        assertAuthority,
+      );
       // The account Host enrolls employees over its existing control port.
       // Its page reload must not require rewriting an older port-slot census.
       const accountRuntime = this.options.runtime.afterAccountPhysicalStart;
@@ -1901,6 +1920,8 @@ export class PersonVmService
             }
           : undefined,
         true,
+        false,
+        assertAuthority,
       );
       const egressStartedAt = trackTiming ? performance.now() : 0;
       let receipt!: PersonVmEgressReceipt;
@@ -3019,10 +3040,15 @@ export class PersonVmService
     });
     let failure: { cause: unknown } | undefined;
     try {
-      const mount = await disk.attach(owned.disk, signal, () => {
-        if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
-        this.retainedStartupMounts.set(binding.personId, owned);
-      });
+      const mount = await disk.attach(
+        owned.disk,
+        signal,
+        () => {
+          if (this.workerDrain) throw new PersonVmError('RUNTIME_NOT_READY');
+          this.retainedStartupMounts.set(binding.personId, owned);
+        },
+        () => lease.guard(),
+      );
       await native.assertRetainedStartup(binding, mount, signal);
     } catch (cause) {
       failure = { cause };
@@ -3403,6 +3429,11 @@ export class PersonVmService
         mount = await this.options.disk.attach(
           { vmId: row.vmId, tier: row.diskTier },
           signal,
+          undefined,
+          async () => {
+            await lease.guard();
+            await authorize(signal);
+          },
         );
       }
       const unknownControl = (cause?: unknown) =>
@@ -4578,7 +4609,9 @@ export class PersonVmService
         if (!mount) {
           if ((await this.reconcileDisk(row, signal, lease)).state !== 'ready')
             throw new PersonVmError('PROVIDER_FAILED');
-          mount = await this.options.disk.attach(disk, signal);
+          mount = await this.options.disk.attach(disk, signal, undefined, () =>
+            lease.guard(),
+          );
         }
         // The durable join authorizes reading the old configuration and
         // restoring its alias after a lost detach acknowledgement.
