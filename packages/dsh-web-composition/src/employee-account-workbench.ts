@@ -145,6 +145,9 @@ export interface EmployeeWorkbenchQueryHub {
   ): WorkbenchQueryScope | undefined;
 }
 
+type BlankCreationPhase =
+  'empty' | 'draft' | 'sending' | 'accepted' | 'retired';
+
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
@@ -154,8 +157,9 @@ export interface EmployeeAccountWorkbenchPort {
   readonly firstPrompt?: AccountFirstPromptTracker;
   blankCreationIntent?(
     root: AccountWorkbenchRoot,
-  ): Promise<'empty' | 'draft' | 'sending' | undefined>;
+  ): Promise<BlankCreationPhase | undefined>;
   protectBlankDraft?(root: AccountWorkbenchRoot, occupied: boolean): void;
+  retireBlankCreation?(root: AccountWorkbenchRoot): void;
   retireSessionAuthority?(root: AccountWorkbenchRoot): void;
   replaceNativeDocument?(target?: DEntrySelectionInput): void;
   readonly accountId?: string;
@@ -189,6 +193,7 @@ export interface EmployeeAccountWorkbenchPort {
       readonly create: boolean;
       readonly independent?: boolean;
       readonly historicalThreadId?: string;
+      readonly onCreationClaimed?: (threadId: string) => void;
       readonly signal: AbortSignal;
     },
   ): Promise<string>;
@@ -318,7 +323,6 @@ export function bindEmployeeAccountWorkbench(
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
       let selected: EmployeeAccountActiveRoot | null = null;
-      const createdHere = new WeakSet<AccountWorkbenchRoot>();
       const reauthorize = new Set<string>();
       const revokedBindings = new WeakSet<
         NonNullable<ReturnType<Context['sessions']['binding']>>
@@ -332,6 +336,7 @@ export function bindEmployeeAccountWorkbench(
             signal: AbortSignal;
             preview?: DEntrySelectionInput;
             creating?: DEntrySelectionInput;
+            creatingThreadId?: string;
             creationReceipt?: Promise<string | undefined>;
             draft: string;
             measure: ReturnType<typeof beginAccountViewTiming>;
@@ -726,8 +731,9 @@ export function bindEmployeeAccountWorkbench(
         const creating = request?.signal.aborted
           ? undefined
           : request?.creating;
+        const creatingThreadId = creating && request?.creatingThreadId;
         const activeId = creating
-          ? ''
+          ? (sessions.find(({ id }) => id === creatingThreadId)?.id ?? '')
           : expired?.threadId || getSelected()?.root.target.threadId || '';
         sidebarSnapshot =
           active.aborted ||
@@ -744,7 +750,12 @@ export function bindEmployeeAccountWorkbench(
                   sessions,
                   activeId,
                   pendingEmployeeAssignmentId: creating?.employeeInstanceId,
+                  ...(creatingThreadId && {
+                    pendingThreadId: creatingThreadId,
+                  }),
                   onSelectSession(threadId) {
+                    if (threadId === creatingThreadId)
+                      return Promise.resolve(false);
                     const thread = sessions.find(
                       (thread) => thread.id === threadId,
                     );
@@ -767,7 +778,24 @@ export function bindEmployeeAccountWorkbench(
                     if (thread) choose(employeeInstanceId, thread.id, false);
                   },
                   onNewSession(employeeInstanceId) {
-                    choose(employeeInstanceId, undefined, true);
+                    void choose(employeeInstanceId, undefined, true)?.then(
+                      (view) => {
+                        if (!view) return;
+                        requestAnimationFrame(() => {
+                          if (
+                            getSelected() !== view ||
+                            native.layout.panelInfo.getSnapshot()
+                              .activePanelId !== null
+                          )
+                            return;
+                          const id = view.root.target
+                            .nativeSessionId as SessionReference['sessionId'];
+                          const binding = native.sessions.binding(id);
+                          if (binding)
+                            native.conversation.input.for(binding.ctx).focus();
+                        });
+                      },
+                    );
                   },
                 },
               };
@@ -1105,6 +1133,7 @@ export function bindEmployeeAccountWorkbench(
             measure?.('native-open');
           }
           if (current.openState !== 'error' || retried) return;
+          if (!ready) port.retireBlankCreation?.(root);
           retried = true;
           timer = setTimeout(() => {
             if (
@@ -1305,7 +1334,6 @@ export function bindEmployeeAccountWorkbench(
           keepalive.finishHandoff(root, previous.selected?.root);
           committingSelection = false;
         }
-        if (request?.creating) createdHere.add(root);
         publish();
         observeNativeOpen(root, signal);
         return 'committed';
@@ -1322,7 +1350,7 @@ export function bindEmployeeAccountWorkbench(
           restoreAddress?: string;
           draft?: string;
           created?: boolean;
-          blank?: { phase: 'empty' | 'draft' | 'sending' | undefined };
+          blank?: { phase: BlankCreationPhase | undefined };
           brandMedia?: {
             calendar: BrandMediaCalendar;
             accept(seed: BrandMediaOpeningSeed): void;
@@ -1340,7 +1368,7 @@ export function bindEmployeeAccountWorkbench(
           !request.signal.aborted
         )
           return;
-        let independent = Boolean(options.draft);
+        const independent = Boolean(options.draft);
         let historicalThreadId: string | undefined;
         if (create && source === 'user' && !independent) {
           const view = getSelected();
@@ -1362,43 +1390,44 @@ export function bindEmployeeAccountWorkbench(
             };
             const input = readInput();
             const session = native.sessions.binding(id)?.session.getSnapshot();
-            if (
-              port.firstPrompt?.wasAccepted(root) ||
-              (session?.openState === 'open' && !session.blank)
-            )
-              historicalThreadId = root.target.threadId;
             const task = port
               .getDirectory()
               ?.workspace.sessions.find(
                 ({ id }) => id === root.target.threadId,
               )?.nativeTask;
             if (
-              prompt?.phase === 'sending' ||
-              prompt?.phase === 'checking' ||
-              (session?.blank &&
-                (input?.phase === 'submitting' ||
-                  input?.phase === 'adjudicating'))
+              prompt ||
+              port.firstPrompt?.wasAccepted(root) ||
+              task ||
+              session?.running ||
+              session?.awaitingFirstTurn ||
+              session?.openState === 'error' ||
+              (session?.openState === 'open' && !session.blank) ||
+              input?.phase === 'submitting' ||
+              input?.phase === 'adjudicating' ||
+              options.blank?.phase === 'sending' ||
+              options.blank?.phase === 'accepted' ||
+              options.blank?.phase === 'retired'
             )
-              return Promise.resolve(view);
+              historicalThreadId = root.target.threadId;
+            const occupied = (value: typeof input) =>
+              Boolean(
+                value?.draft ||
+                value?.attachmentIds.length ||
+                value?.occurrences.length ||
+                value?.queue.length,
+              );
+            const reusable =
+              !historicalThreadId &&
+              session?.openState === 'open' &&
+              session.blank &&
+              port.isHostSelectionCurrent?.(root.target) !== false &&
+              !occupied(input);
             if (
               port.blankCreationIntent &&
               !options.blank &&
               !historicalThreadId
             ) {
-              const occupied = (value: typeof input) =>
-                Boolean(
-                  value?.draft ||
-                  value?.attachmentIds.length ||
-                  value?.occurrences.length ||
-                  value?.queue.length,
-                );
-              const reuseIfEdited =
-                session?.openState === 'open' &&
-                session.blank &&
-                !session.running &&
-                !session.awaitingFirstTurn &&
-                !task &&
-                !occupied(input);
               const order = selectionOrder;
               const panel = native.layout.panelInfo.getSnapshot().activePanelId;
               const navigation = native.layout.beginNavigation();
@@ -1413,7 +1442,7 @@ export function bindEmployeeAccountWorkbench(
                   return null;
                 // Input that arrived while checking the prior click owns this view.
                 if (
-                  reuseIfEdited &&
+                  reusable &&
                   native.sessions.binding(id)?.session.getSnapshot().blank &&
                   occupied(readInput())
                 )
@@ -1426,39 +1455,12 @@ export function bindEmployeeAccountWorkbench(
                 );
               });
             }
-            const intent = port.blankCreationIntent
-              ? options.blank?.phase
-              : createdHere.has(root)
-                ? 'empty'
-                : undefined;
             if (
-              !historicalThreadId &&
-              intent === 'sending' &&
-              (session?.openState !== 'open' || session.blank)
+              reusable &&
+              options.blank?.phase !== 'draft' &&
+              native.layout.panelInfo.getSnapshot().activePanelId === null
             )
               return Promise.resolve(view);
-            // A definite rejection restores the attempted draft. The catalog
-            // can still attest blank while the local submission settles.
-            const restored =
-              prompt?.phase === 'rejected' &&
-              native.sessions.list.getSnapshot().byId[id]?.blank === true &&
-              input?.draft.trim() === prompt.text.trim();
-            if (
-              !port.firstPrompt?.wasAccepted(root) &&
-              !session?.running &&
-              !task &&
-              input &&
-              (restored ||
-                (session?.blank &&
-                  intent === 'empty' &&
-                  !session.awaitingFirstTurn &&
-                  !input.draft)) &&
-              !input.attachmentIds.length &&
-              !input.occurrences.length &&
-              !input.queue.length
-            )
-              return Promise.resolve(view);
-            independent = Boolean(intent || prompt?.phase === 'rejected');
           }
         }
         const { admission, expectedRoot, restoreAddress, brandMedia } = options;
@@ -1817,6 +1819,10 @@ export function bindEmployeeAccountWorkbench(
         const failed = (reason?: unknown) => {
           if (signal.aborted) return;
           const root = admittedRoot ?? prepare;
+          // A failed receipt can hide a committed create. Keep its operation
+          // ID for readback. A failed native open has an admitted exact root.
+          if ((create || options.created) && root)
+            port.retireBlankCreation?.(root);
           const denied = sessionHistoryDenied(reason);
           if (denied && root) {
             keepalive.withdraw(root);
@@ -2045,6 +2051,14 @@ export function bindEmployeeAccountWorkbench(
                   signal,
                   ...(independent && { independent }),
                   ...(historicalThreadId && { historicalThreadId }),
+                  ...(create && {
+                    onCreationClaimed(threadId) {
+                      if (request?.controller !== current || signal.aborted)
+                        return;
+                      request.creatingThreadId = threadId;
+                      publish();
+                    },
+                  }),
                 });
           void selectedThread
             .then((receipt) => {
@@ -2052,6 +2066,14 @@ export function bindEmployeeAccountWorkbench(
                 typeof receipt === 'string' ? receipt : receipt.root.threadId;
               resolveCreation?.(threadId);
               if (signal.aborted) return;
+              if (
+                create &&
+                request?.controller === current &&
+                !request.creatingThreadId
+              ) {
+                request.creatingThreadId = threadId;
+                publish();
+              }
               const target = { ...selection, threadId };
               const root = rootFor(target);
               if (

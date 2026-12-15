@@ -18,18 +18,11 @@ export function FirstPromptDisplay({
   phase,
   children,
 }: {
-  phase: 'checking' | 'accepted' | 'failed';
+  phase: 'checking' | 'accepted' | 'failed' | 'rejected';
   children: React.ReactNode;
 }) {
   return (
-    <div
-      data-allrice-first-prompt={phase}
-      className={
-        phase === 'checking'
-          ? `${css.firstPrompt} ${css.firstPromptCheck}`
-          : css.firstPrompt
-      }
-    >
+    <div data-allrice-first-prompt={phase} className={css.firstPrompt}>
       {children}
     </div>
   );
@@ -41,6 +34,30 @@ export function bindEmployeeSessionDisplay(
   selection: EmployeeAccountSelection,
   reopen: (root: AccountWorkbenchRoot) => void,
 ) {
+  // The rc.2 right sidebar logs every rejection of its independently owned
+  // opening reference. Releasing that reference on navigation is expected.
+  ctx.effect(() => {
+    const previous = console.error;
+    const report = (...args: unknown[]) => {
+      const [message, reason] = args;
+      const released =
+        args.length === 2 &&
+        message === 'Sidebar Session opening failed:' &&
+        reason instanceof Error &&
+        /^Session reference "([^"]+)" is released$/.exec(reason.message)?.[1];
+      if (
+        released &&
+        ctx.uiSession.adapter.current.getSnapshot().key !== released
+      )
+        return;
+      previous.apply(console, args);
+    };
+    console.error = report;
+    return () => {
+      if (console.error === report) console.error = previous;
+    };
+  }, 'allrice: sidebar opening diagnostics');
+
   ctx.slots.inject('conversation.input.dock', () =>
     ctx.slots.register(
       { name: 'conversation.input.dock', id: 'allrice-session-display' },

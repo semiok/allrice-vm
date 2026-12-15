@@ -62,7 +62,7 @@ export function useSessionArchive({
   selectedSession?: Session;
   workspace: Workspace | null;
   headers: Record<string, string>;
-  onUpdated: (session: Session) => void;
+  onUpdated: (session: Session) => void | Promise<void>;
   onActivities: (sessions: SessionActivity[], scope: string) => void;
   initialFilter?: ArchivedFilter;
   includeArchivedEmployeeHistory?: boolean;
@@ -506,10 +506,12 @@ export function useSessionArchive({
       confirmed =
         result.session?.id === sessionId &&
         Boolean(result.session.archivedAt) === archived;
+      if (!confirmed) throw new Error('工作记录响应无效，请重试');
       if (handedOff || lifetime?.aborted || currentScope.current !== scope)
         return;
       generation.current++;
-      onUpdated(result.session);
+      await onUpdated(result.session);
+      if (lifetime?.aborted || currentScope.current !== scope) return;
       setPage((old) =>
         old
           ? {
@@ -583,9 +585,11 @@ export function useSessionArchive({
         (update.title === undefined || result.session.title === update.title) &&
         (update.pinned === undefined ||
           Boolean(result.session.pinnedAt) === update.pinned);
+      if (!confirmed) throw new Error('工作记录响应无效，请重试');
       if (lifetime?.aborted || currentScope.current !== scope) return false;
       generation.current++;
-      onUpdated(result.session);
+      await onUpdated(result.session);
+      if (lifetime?.aborted || currentScope.current !== scope) return false;
       setPage((old) =>
         old?.scope === scope
           ? {

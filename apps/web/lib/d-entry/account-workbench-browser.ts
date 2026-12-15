@@ -135,7 +135,11 @@ export function createAccountBlankIntents() {
     return entries.filter((intent) => {
       const latest = !anchors.has(intent.anchor);
       anchors.add(intent.anchor);
-      return latest || !!activeBlankIntent(intent);
+      // A newer creation can share this anchor while the original prompt
+      // settles. Keep its request ID so a late transition cannot revive it.
+      return (
+        latest || !!activeBlankIntent(intent) || intent.requestId !== undefined
+      );
     });
   }
 
@@ -230,55 +234,76 @@ export function createAccountBlankIntents() {
       anchor: string | undefined,
       independent: boolean,
       signal: AbortSignal,
-      usable: (id: string, sending: boolean) => boolean,
+      usable: (id: string) => boolean,
       historicalThreadId?: string,
     ) {
       const key = storageKey(scope);
       return access(key, signal, (entries, replace) => {
-        const exact =
-          anchor === historicalThreadId
-            ? undefined
-            : activeBlankIntent(entries.find((intent) => intent.id === anchor));
-        const current =
-          exact ??
-          activeBlankIntent(
-            entries.find(
-              (intent) =>
-                intent.anchor === anchor && intent.id !== historicalThreadId,
-            ),
+        if (!independent) {
+          const exact = entries.find(({ id }) => id === anchor);
+          const latest = entries.find(
+            (intent) =>
+              intent.anchor === anchor && intent.id !== historicalThreadId,
           );
-        if (
-          !independent &&
-          current &&
-          (current.phase === 'empty' || current.phase === 'sending') &&
-          usable(current.id, current.phase === 'sending')
-        )
-          return current.id;
+          for (const intent of [exact, latest]) {
+            if (
+              intent?.phase === 'empty' &&
+              intent.id !== historicalThreadId &&
+              usable(intent.id)
+            )
+              return intent.id;
+          }
+        }
         const id = crypto.randomUUID();
         replace([{ id, anchor, phase: 'empty' }, ...entries]);
         return id;
       });
     },
-    readIntent(scope: string, id: string, signal: AbortSignal) {
-      return access(storageKey(scope), signal, (entries) =>
-        activeBlankIntent(entries.find((intent) => intent.id === id)),
-      );
+    readIntent(
+      scope: string,
+      id: string,
+      signal: AbortSignal,
+      includeAttemptedPrompt = false,
+    ) {
+      return access(storageKey(scope), signal, (entries) => {
+        const saved = entries.find((intent) => intent.id === id);
+        return (
+          activeBlankIntent(saved) ??
+          (includeAttemptedPrompt && saved?.requestId ? saved : undefined)
+        );
+      });
     },
     change(
       scope: string,
       id: string,
-      next: 'draft' | 'clear' | 'sending' | 'accepted' | 'rejected' | 'retired',
+      next:
+        | 'draft'
+        | 'clear'
+        | 'sending'
+        | 'checking'
+        | 'accepted'
+        | 'retired'
+        | 'retire-empty',
       signal: AbortSignal,
       requestId?: string,
+      replacedRequestId?: string,
     ) {
       const key = storageKey(scope);
       const persisted = access(key, signal, (entries, replace) => {
         const index = entries.findIndex((intent) => intent.id === id);
         const saved = entries[index];
-        if (!saved && next === 'sending' && requestId) {
+        if (
+          !saved &&
+          (next === 'sending' || next === 'checking') &&
+          requestId &&
+          !replacedRequestId
+        ) {
           // Only the authenticated first-prompt tracker calls this transition.
           // Protect the exact session if its old creation anchor was reused.
-          replace([{ id, anchor: id, phase: next, requestId }, ...entries]);
+          replace([
+            { id, anchor: id, phase: 'sending', requestId },
+            ...entries,
+          ]);
           return;
         }
         const retry =
@@ -287,26 +312,47 @@ export function createAccountBlankIntents() {
           requestId &&
           requestId !== saved.requestId;
         const current = retry ? saved : activeBlankIntent(saved);
-        if (!current) return;
+        if (!current || (next === 'retire-empty' && current.phase !== 'empty'))
+          return;
+        if (
+          next === 'sending' &&
+          current.phase === 'sending' &&
+          current.requestId &&
+          current.requestId !== requestId
+        )
+          throw new DOMException(
+            'Another first prompt is pending',
+            'InvalidStateError',
+          );
         if (
           requestId &&
           current.requestId &&
-          current.requestId !== requestId &&
+          current.requestId !== (replacedRequestId ?? requestId) &&
           next !== 'sending'
         )
           return;
+        if (
+          replacedRequestId &&
+          (current.phase !== 'sending' ||
+            current.requestId !== replacedRequestId)
+        )
+          return;
         let updated: BlankIntent;
-        if (next === 'accepted' || next === 'retired')
+        if (
+          next === 'accepted' ||
+          next === 'retired' ||
+          next === 'retire-empty'
+        )
           updated = {
             id,
             anchor: current.anchor,
-            phase: next,
+            phase: next === 'accepted' ? 'accepted' : 'retired',
             requestId: requestId ?? current.requestId,
           };
-        else if (next === 'sending')
+        else if (next === 'sending' || next === 'checking')
           updated = {
             ...current,
-            phase: next,
+            phase: 'sending',
             requestId: requestId ?? current.requestId,
           };
         else {
@@ -314,10 +360,7 @@ export function createAccountBlankIntents() {
             current.draftOwners ??
               (current.draftOwner ? [current.draftOwner] : []),
           );
-          if (
-            next === 'rejected' ||
-            (next === 'draft' && current.phase !== 'sending')
-          )
+          if (next === 'draft' && current.phase !== 'sending')
             owners.add(writer);
           else if (next === 'clear' && current.phase === 'draft')
             owners.delete(writer);
@@ -1746,6 +1789,7 @@ export function createAccountWorkbenchBrowser(
     root: AccountWorkbenchRoot,
     next: Parameters<typeof blankIntents.change>[2],
     requestId?: string,
+    replacedRequestId?: string,
   ) {
     const scope = blankScope(root.target);
     if (scope && knownRoot(root.target) === root)
@@ -1755,11 +1799,21 @@ export function createAccountWorkbenchBrowser(
         next,
         root.signal,
         requestId,
+        replacedRequestId,
       );
     if (next === 'sending')
       return Promise.reject(
         new DOMException('First prompt scope unavailable', 'InvalidStateError'),
       );
+  }
+
+  function retireArchivedCreation(
+    employeeInstanceId: string,
+    threadId: string,
+  ) {
+    const scope = blankScope({ workspaceId, employeeInstanceId, threadId });
+    if (scope)
+      return blankIntents.change(scope, threadId, 'retire-empty', signal);
   }
 
   const selectThread: EmployeeAccountWorkbenchPort['openThread'] = async (
@@ -1782,7 +1836,7 @@ export function createAccountWorkbenchBrowser(
           anchor,
           options.independent === true,
           active,
-          (id, sending) => {
+          (id) => {
             const row = directory
               .getDirectory()
               ?.workspace.sessions.find((session) => session.id === id);
@@ -1791,13 +1845,18 @@ export function createAccountWorkbenchBrowser(
               (!row.archivedAt &&
                 row.ownerId === viewerId &&
                 row.visibility === 'private' &&
-                (sending || (!row.nativeTask && !row.running)) &&
+                !row.nativeTask &&
+                !row.running &&
                 sessionEmployeeKey(row) === selection.employeeInstanceId)
             );
           },
           options.historicalThreadId,
         )
       : undefined;
+    if (operationId) {
+      active.throwIfAborted();
+      options.onCreationClaimed?.(operationId);
+    }
     const threadId = selection.threadId ?? operationId;
     const observed = observeSelection(selection, threadId);
     const selectTiming = timing.onSelectStart(
@@ -2636,7 +2695,7 @@ export function createAccountWorkbenchBrowser(
       const scope = blankScope(root.target);
       if (!scope || knownRoot(root.target) !== root) return;
       const intent = await blankIntents
-        .readIntent(scope, root.target.threadId, root.signal)
+        .readIntent(scope, root.target.threadId, root.signal, true)
         .catch(() => undefined);
       if (knownRoot(root.target) !== root || blankScope(root.target) !== scope)
         return;
@@ -2646,6 +2705,9 @@ export function createAccountWorkbenchBrowser(
     },
     protectBlankDraft: (root, occupied) =>
       updateBlankIntent(root, occupied ? 'draft' : 'clear'),
+    retireBlankCreation: (root) => {
+      void updateBlankIntent(root, 'retire-empty');
+    },
     retireSessionAuthority: directory.retire,
     replaceNativeDocument,
     sessionMuxBudget: {
@@ -2712,7 +2774,16 @@ export function createAccountWorkbenchBrowser(
         },
         lifetime: signal,
         acceptSessionChangeReply: (reply) => acceptAccountReply(reply, signal),
-        onSessionChanged: () => {
+        async onSessionChanged(session) {
+          if (
+            session.archivedAt &&
+            session.ownerId === viewerId &&
+            session.visibility === 'private'
+          )
+            await retireArchivedCreation(
+              sessionEmployeeKey(session),
+              session.id,
+            );
           invalidateStartupReadRpcs();
           void refreshDirectory();
         },
@@ -2756,6 +2827,10 @@ export function createAccountWorkbenchBrowser(
       };
       if (session?.id !== selection.threadId || !session.archivedAt)
         throw Error('Session unavailable');
+      await retireArchivedCreation(
+        selection.employeeInstanceId,
+        selection.threadId,
+      );
       void refreshDirectory();
     },
     openBrandMedia,

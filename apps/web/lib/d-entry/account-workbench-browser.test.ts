@@ -191,6 +191,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     operationId?: string;
     signal: AbortSignal;
     deny(): void;
+    loseReceipt(): void;
     acknowledge(
       threadId?: string,
       revision?: number,
@@ -307,6 +308,9 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
           signal: init.signal!,
           deny() {
             resolve(new Response(null, { status: 403 }));
+          },
+          loseReceipt() {
+            resolve(new Response(null, { status: 503 }));
           },
           acknowledge(
             confirmed = threadId,
@@ -1425,6 +1429,47 @@ describe('account workbench browser focus', () => {
     pending[1]!.acknowledge();
     await expect(second).resolves.toBe(next.threadId);
     navigation.abort();
+  });
+
+  it('reuses an unknown creation until its exact archive receipt retires the ID', async () => {
+    const {
+      first,
+      next,
+      pending,
+      create,
+      publishDirectory,
+      workbench,
+      bootstrap,
+    } = fixture();
+    const attempt = () => create(new AbortController().signal);
+    const firstTry = expect(attempt()).rejects.toThrow('Session unavailable');
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    const created = { ...next, threadId: pending[0]!.operationId! };
+    await publishDirectory([first, created]);
+    pending[0]!.loseReceipt();
+    await firstTry;
+
+    const secondTry = expect(attempt()).rejects.toThrow('Session unavailable');
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    expect(pending[1]!.operationId).toBe(created.threadId);
+    pending[1]!.loseReceipt();
+    await secondTry;
+    await workbench.sidebar.management!.onSessionChanged({
+      ...bootstrap.directory.workspace.sessions[0]!,
+      id: created.threadId,
+      archivedAt: '2026-12-04T01:00:00Z',
+    });
+    await publishDirectory([first]);
+
+    const thirdTry = attempt();
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    const replacement = pending[2]!.operationId!;
+    expect(replacement).not.toBe(created.threadId);
+    pending[2]!.acknowledge(replacement, 100, [
+      first,
+      { ...next, threadId: replacement },
+    ]);
+    await expect(thirdTry).resolves.toBe(replacement);
   });
 
   it('lets a second caller finish when a sibling waiting for the same focus times out', async () => {
@@ -4770,22 +4815,7 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   const other = await b.claim(scope, 'other-anchor', false, signal, () => true);
   expect(other).not.toBe(first[0]);
   expect((await read())?.requestId).toBe(originalRequest);
-  expect(
-    await refreshedTab.claim(
-      scope,
-      'prior',
-      false,
-      signal,
-      (_id, sending) => sending,
-    ),
-  ).toBe(first[0]);
-  await a.change(scope, first[0], 'retired', signal, 'unrelated-request');
-  expect((await read())?.phase).toBe('sending');
-  await a.change(scope, first[0], 'retired', signal, originalRequest);
-  expect(await read()).toBeUndefined();
-  await a.change(scope, first[0], 'sending', signal, originalRequest);
-  expect(await read()).toBeUndefined();
-  const nextFromSameAnchor = await b.claim(
+  const nextFromSameAnchor = await refreshedTab.claim(
     scope,
     'prior',
     false,
@@ -4793,6 +4823,22 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
     () => true,
   );
   expect(nextFromSameAnchor).not.toBe(first[0]);
+  expect((await read())?.requestId).toBe(originalRequest);
+  await a.change(scope, first[0], 'retired', signal, 'unrelated-request');
+  expect((await read())?.phase).toBe('sending');
+  await a.change(scope, first[0], 'retired', signal, originalRequest);
+  expect(await read()).toBeUndefined();
+  expect(
+    await refreshedTab.readIntent(scope, first[0], signal, true),
+  ).toMatchObject({
+    phase: 'retired',
+    requestId: originalRequest,
+  });
+  await a.change(scope, first[0], 'sending', signal, originalRequest);
+  expect(await read()).toBeUndefined();
+  expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
+    nextFromSameAnchor,
+  );
   const retryRequest = 'retry-request';
   await a.change(scope, first[0], 'sending', signal, retryRequest);
   await a.change(scope, first[0], 'retired', signal, originalRequest);
@@ -4802,7 +4848,7 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   });
   expect(
     await refreshedTab.claim(scope, first[0], false, signal, () => true),
-  ).toBe(first[0]);
+  ).toBe(afterHistory[0]);
   await a.change(scope, first[0], 'accepted', signal, retryRequest);
   expect((await read(other))?.phase).toBe('empty');
   expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
@@ -4817,6 +4863,50 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       () => true,
     ),
   ).not.toBe(first[0]);
+});
+
+it('retires the exact unused creation after open fails and preserves in-flight prompts', async () => {
+  const registry = createAccountBlankIntents();
+  const otherTab = createAccountBlankIntents();
+  const scope = 'account';
+  const signal = new AbortController().signal;
+  const claim = (anchor: string) =>
+    registry.claim(scope, anchor, false, signal, () => true);
+  const failed = await claim('history');
+  const other = await claim('other-history');
+  await registry.change(scope, failed, 'retire-empty', signal);
+  expect(await otherTab.readIntent(scope, failed, signal)).toBeUndefined();
+  const retried = await claim('history');
+  expect(retried).not.toBe(failed);
+  expect(
+    await otherTab.claim(scope, 'history', false, signal, () => true),
+  ).toBe(retried);
+  await otherTab.change(scope, retried, 'sending', signal, 'original-request');
+  await expect(
+    registry.change(scope, retried, 'sending', signal, 'different-request'),
+  ).rejects.toMatchObject({ name: 'InvalidStateError' });
+  await registry.change(
+    scope,
+    retried,
+    'checking',
+    signal,
+    'different-request',
+  );
+  await registry.change(scope, retried, 'retired', signal, 'different-request');
+  await registry.change(scope, retried, 'retire-empty', signal);
+  expect(await registry.readIntent(scope, retried, signal)).toMatchObject({
+    phase: 'sending',
+    requestId: 'original-request',
+  });
+  await otherTab.change(scope, retried, 'retired', signal, 'original-request');
+  await registry.change(scope, retried, 'sending', signal, 'different-request');
+  await otherTab.change(scope, retried, 'checking', signal, 'original-request');
+  await otherTab.change(scope, retried, 'accepted', signal, 'original-request');
+  expect(await registry.readIntent(scope, retried, signal)).toMatchObject({
+    phase: 'sending',
+    requestId: 'different-request',
+  });
+  expect(await claim('other-history')).toBe(other);
 });
 
 it('requires transactional storage before claiming a blank creation ID', async () => {

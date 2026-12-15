@@ -17,7 +17,7 @@ import { useNativeTaskQueue } from '../../../apps/web/lib/d-entry/use-native-tas
 import type { EmployeeAccountSelection } from './employee-account-workbench';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
-import { Button } from '@allrice/ui/workbench';
+import { Button, StatusNotice } from '@allrice/ui/workbench';
 import css from './employee-session-display.module.css';
 import { FirstPromptDisplay } from './employee-session-display';
 import { bindEmployeeTurnContinuation } from './employee-turn-continuation';
@@ -607,45 +607,50 @@ export function bindEmployeeAccountTaskQueue(
 
     return target ? (
       <>
-        {phase === 'rejected' && (
-          <div role="status" className={css.snapshot}>
-            首条消息未接收。若原消息带有附件，请重新添加后发送。
-          </div>
-        )}
-        {(phase === 'failed' ||
-          phase === 'checking' ||
-          (phase === 'accepted' && !received)) && (
+        {!received && phase === 'rejected' && (
           <FirstPromptDisplay phase={phase}>
-            {!received &&
-              !pendingSubmissions.some(
+            <StatusNotice className={css.promptNotice} tone="danger">
+              首条消息未接收。若原消息带有附件，请重新添加后发送。
+            </StatusNotice>
+          </FirstPromptDisplay>
+        )}
+        {!received &&
+          (phase === 'failed' ||
+            phase === 'checking' ||
+            phase === 'accepted') && (
+            <FirstPromptDisplay phase={phase}>
+              {!pendingSubmissions.some(
                 (row) => row.requestId === requestId,
               ) && (
                 <p data-role="user">
                   {localPrompt?.text || durablePrompt?.text || '含附件的消息'}
                 </p>
               )}
-            <div role="status">
-              {phase === 'failed'
-                ? '首条消息处理失败。'
-                : phase === 'checking'
-                  ? '正在核对首条消息…'
-                  : '消息已接收。'}
-              {phase === 'checking' && (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    if (active && firstPrompt)
-                      void firstPrompt.reconcile(active.root, active.signal);
-                    void refreshNow();
-                  }}
-                >
-                  核对状态
-                </Button>
-              )}
-            </div>
-          </FirstPromptDisplay>
-        )}
+              <StatusNotice
+                className={css.promptNotice}
+                tone={phase === 'failed' ? 'danger' : 'neutral'}
+              >
+                {phase === 'failed'
+                  ? '首条消息处理失败。'
+                  : phase === 'checking'
+                    ? '正在核对首条消息…'
+                    : '消息已接收。'}
+                {phase === 'checking' && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      if (active && firstPrompt)
+                        void firstPrompt.reconcile(active.root, active.signal);
+                      void refreshNow();
+                    }}
+                  >
+                    核对状态
+                  </Button>
+                )}
+              </StatusNotice>
+            </FirstPromptDisplay>
+          )}
         <NativeTaskQueueStatus
           queue={queue}
           threadId={target.threadId}

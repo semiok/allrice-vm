@@ -78,7 +78,9 @@ import {
   DEntryAccountHostFenceError,
   DEntryAccountHostLeaseBusy,
   DEntryAccountBrowserRevoked,
+  DEntryAccountModelPolicyBusy,
   DEntryAccountPublicationSourceDenied,
+  DEntryAccountPublicationStale,
   explainDEntryAccountBrowserDenial,
   observeAccountRead,
   publishDEntryAccountOutput,
@@ -3151,6 +3153,7 @@ export function createDEntryAccountWorkbenchHandlers(
         },
         options?: {
           activity?: true;
+          directory?: true;
           followTerminal?: true;
         },
       ) {
@@ -3274,13 +3277,25 @@ export function createDEntryAccountWorkbenchHandlers(
           const remote = remoteErrorOf(error);
           const guestStreamFailure =
             stage === 'follow-claim' && (remote || error instanceof z.ZodError);
+          const staleModel =
+            (error instanceof DEntryAccountPublicationStale ||
+              error instanceof DEntryAccountModelPolicyBusy) &&
+            sources.some(
+              ({ modelSelectionRevision }) =>
+                modelSelectionRevision !== undefined,
+            );
           const isolatedStreamLoss =
             Boolean(streamId) &&
             sent === undefined &&
             (error instanceof DEntryAccountPublicationSourceDenied ||
               error instanceof DEntryA2WriteFrozenError ||
               error instanceof FollowPublicationUnavailable ||
+              staleModel ||
               Boolean(guestStreamFailure));
+          const staleDirectory =
+            options?.directory === true &&
+            sent === undefined &&
+            error instanceof DEntryAccountPublicationSourceDenied;
           if (!delivery.aborted) {
             console.info('[d-entry] account publication failed', {
               hop: 'worker',
@@ -3300,7 +3315,7 @@ export function createDEntryAccountWorkbenchHandlers(
               ...(error instanceof FollowPublicationUnavailable &&
                 error.claimTiming && { claimTiming: error.claimTiming }),
               enqueued: sent !== undefined,
-              isolated: isolatedStreamLoss,
+              isolated: isolatedStreamLoss || staleDirectory,
               status: muxFailureStatus(error),
             });
           }
@@ -3310,11 +3325,11 @@ export function createDEntryAccountWorkbenchHandlers(
             (!guestStreamFailure || remote?.code === 'remote-access/denied')
           )
             return;
-          // A rejected or uncertain send terminates this delivery unless a
-          // single isolated stream lost only its own source before any bytes
-          // were written to the shared account socket.
+          // Only unsent source observations can be retried while the account
+          // socket continues. The caller must obtain a fresh projection.
           if (
             !isolatedStreamLoss &&
+            !staleDirectory &&
             !delivery.aborted &&
             ws.readyState === WebSocket.OPEN
           ) {
@@ -3395,47 +3410,63 @@ export function createDEntryAccountWorkbenchHandlers(
       async function publish(
         value: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
       ) {
-        const snapshot = await Promise.resolve(value).catch(
-          async (error: unknown) => {
-            const failure = needsBrowserDenialProof(error)
-              ? await admission!
-                  .explainAuthorityDenial(active)
-                  .catch((cause: unknown) => cause)
-              : error;
-            if (!active.aborted && ws.readyState === WebSocket.OPEN) {
-              closeMux(
-                'directory',
-                muxFailureStatus(failure),
-                admitted.revoked,
-              );
-              stop.abort(failure);
-            }
-            throw failure;
-          },
-        );
-        const login = publicationPeer
-          ? initial
-          : await current(active, { observe: true });
-        const directory = accountDirectorySchema.parse(snapshot);
-        assertDirectory(directory, scope, login.actor.id, admitted.vmId);
-        const frame =
-          accountFramePrefix +
-          JSON.stringify({
-            type: 'directory',
-            directory,
-            ...(brandMediaConnectionId && { brandMediaConnectionId }),
-            ...(scope.displaySnapshots &&
-              captured.owner && {
-                hostGeneration: captured.owner.host.generation,
-              }),
-          });
-        if (publicationPeer)
-          await publishFrame(
-            frame,
-            active,
-            accountDirectoryPublicationSources(directory),
-          );
-        else await send(frame);
+        async function sendDirectory(snapshot: DEntryAccountDirectory) {
+          const login = publicationPeer
+            ? initial
+            : await current(active, { observe: true });
+          const directory = accountDirectorySchema.parse(snapshot);
+          assertDirectory(directory, scope, login.actor.id, admitted.vmId);
+          const frame =
+            accountFramePrefix +
+            JSON.stringify({
+              type: 'directory',
+              directory,
+              ...(brandMediaConnectionId && { brandMediaConnectionId }),
+              ...(scope.displaySnapshots &&
+                captured.owner && {
+                  hostGeneration: captured.owner.host.generation,
+                }),
+            });
+          if (publicationPeer)
+            await publishFrame(
+              frame,
+              active,
+              accountDirectoryPublicationSources(directory),
+              undefined,
+              undefined,
+              { directory: true },
+            );
+          else await send(frame);
+        }
+        try {
+          const snapshot = await value;
+          try {
+            await sendDirectory(snapshot);
+          } catch (error) {
+            if (
+              !publicationPeer ||
+              active.aborted ||
+              !(error instanceof DEntryAccountPublicationSourceDenied)
+            )
+              throw error;
+            await sendDirectory(
+              await awaitAccountAuthorityRead(active, () =>
+                admitted.directory(initial, active),
+              ),
+            );
+          }
+        } catch (error) {
+          const failure = needsBrowserDenialProof(error)
+            ? await admission!
+                .explainAuthorityDenial(active)
+                .catch((cause: unknown) => cause)
+            : error;
+          if (!active.aborted && ws.readyState === WebSocket.OPEN) {
+            closeMux('directory', muxFailureStatus(failure), admitted.revoked);
+            stop.abort(failure);
+          }
+          throw failure;
+        }
       }
       const incoming = (async function* () {
         for await (const [data, binary] of stream) {

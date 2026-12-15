@@ -5,22 +5,21 @@
   display: none;
 }
 
-/* The task queue uses this class for its rejected first-prompt notice. */
-.snapshot,
+/* The local receipt notice aligns with the native input card. */
 .firstPrompt {
   box-sizing: border-box;
   order: -1;
-  width: min(100%, var(--ar-content-max, 760px));
-  margin-inline: auto;
-  padding: var(--ar-space-4, 16px);
-}
-
-/* The receipt check sits in the same dock stack as the queue and composer. */
-.firstPrompt.firstPromptCheck {
-  box-sizing: border-box;
   width: calc(100% - var(--dsh-composer-side-clearance, 16px) * 2);
   max-width: var(--dsh-composer-card-max-width, 100%);
   margin-inline: auto;
+}
+
+.firstPrompt .promptNotice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ar-space-2);
+  padding: var(--ar-space-2) var(--ar-space-3);
 }
 
 .openNotice {

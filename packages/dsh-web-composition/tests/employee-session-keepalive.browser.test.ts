@@ -15,6 +15,7 @@ type Seed = {
   workspaceId: string;
   title: string;
   text: string;
+  requestId?: string;
 };
 
 declare global {
@@ -325,12 +326,39 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           write: false,
         });
         const accountIds = Array.from({ length: 6 }, () => randomUUID());
+        const threadIds = seeds.map(() => randomUUID());
         await context.addInitScript({
           content: `(${installFixture.toString()})(${JSON.stringify({
             seeds,
             ids: accountIds,
-            threadIds: seeds.map(() => randomUUID()),
+            threadIds,
           })});\n${storage.outputFiles[0]!.text}`,
+        });
+        const queueUrl = (url: URL) =>
+          url.pathname === '/api/v1/me/native-task-queue';
+        await page.route(queueUrl, (route) => {
+          const id = new URL(route.request().url()).searchParams.get(
+            'threadId',
+          );
+          const firstPrompt =
+            id === threadIds[3]
+              ? {
+                  requestId: seeds[3]!.requestId,
+                  text: seeds[3]!.text,
+                  state: 'failed',
+                  nativeAccepted: true,
+                }
+              : id === threadIds[0]
+                ? {
+                    requestId: 'isolated-first-prompt',
+                    text: '提交失败的首问',
+                    state: 'failed',
+                    nativeAccepted: false,
+                  }
+                : undefined;
+          return route.fulfill({
+            json: { activeLimit: 16, tasks: [], nextCursor: null, firstPrompt },
+          });
         });
         await page.route(/\/team-task-plugin\?/, (route) =>
           route.fulfill({
@@ -492,6 +520,35 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const background = () =>
           page.evaluate(() => window.__sessionKeepalive.background());
         await history(0);
+        const localFailure = page.locator(
+          '[data-allrice-first-prompt="failed"] [role="alert"]',
+        );
+        await localFailure
+          .getByText('首条消息处理失败。', { exact: true })
+          .waitFor();
+        expect(
+          await localFailure.evaluate((node) => {
+            const { borderRadius, paddingInlineStart, backgroundColor } =
+              getComputedStyle(node);
+            const notice = node.getBoundingClientRect();
+            const composer = document
+              .querySelector('[data-composer-card]')!
+              .getBoundingClientRect();
+            return {
+              aligned:
+                Math.abs(composer.left - notice.left) <= 0.5 &&
+                Math.abs(composer.width - notice.width) <= 0.5,
+              padded: parseFloat(paddingInlineStart) > 0,
+              rounded: parseFloat(borderRadius) > 0,
+              colored: backgroundColor !== 'rgba(0, 0, 0, 0)',
+            };
+          }),
+        ).toEqual({
+          aligned: true,
+          padded: true,
+          rounded: true,
+          colored: true,
+        });
         await page.getByRole('button', { name: '展开其余 12 个会话' }).click();
         await show(1);
         const nativeHeader = page
@@ -541,6 +598,12 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await history(1);
         await show(2);
         await history(2);
+        const nativeFailureReceipt = page.waitForResponse((response) => {
+          const url = new URL(response.url());
+          return (
+            queueUrl(url) && url.searchParams.get('threadId') === threadIds[3]
+          );
+        });
         await show(3);
         await history(3);
         await page
@@ -553,6 +616,24 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               cause: error,
             });
           });
+        expect(await (await nativeFailureReceipt).json()).toMatchObject({
+          firstPrompt: {
+            state: 'failed',
+            requestId: seeds[3]!.requestId,
+            nativeAccepted: true,
+          },
+        });
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              ),
+            ),
+        );
+        expect(
+          await page.getByText('首条消息处理失败。', { exact: true }).count(),
+        ).toBe(0);
         await expect.poll(background).toEqual([0, 1, 2]);
         expect(
           await page.evaluate(() => window.__sessionKeepalive.live()),
@@ -843,7 +924,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           );
           expect(await claim(second, 'other-anchor')).not.toBe(first);
           await second.reload();
-          expect(await claim(second, first)).toBe(first);
+          const afterSend = await claim(second, first);
+          expect(afterSend).not.toBe(first);
           const transition = (
             phase: 'sending' | 'retired' | 'accepted',
             requestId: string,
@@ -865,7 +947,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await transition('sending', 'fixture-retry-request');
           await transition('retired', 'fixture-first-request');
           await second.reload();
-          expect(await claim(second, first)).toBe(first);
+          expect(await claim(second, first)).toBe(afterSend);
           await transition('accepted', 'fixture-retry-request');
           expect(await claim(second, 'original-anchor')).toBe(
             nextFromSameAnchor,
@@ -1169,14 +1251,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             return window.__sessionKeepalive.background();
           }),
         ).toEqual([]);
-        // The native sidebar rejects its opening waiter if we leave a cold
-        // Session or its follow is denied. Keep hot handoffs out of this set.
-        const abandoned = [delayedId, seeds[5]!.sessionId].map(
-          (id) =>
-            `Sidebar Session opening failed: Error: Session reference "${id}" is released`,
-        );
         expect(
-          referenceErrors.filter((error) => !abandoned.includes(error)),
+          referenceErrors,
           JSON.stringify(
             seeds.map(({ sessionId, title }) => ({ sessionId, title })),
           ),

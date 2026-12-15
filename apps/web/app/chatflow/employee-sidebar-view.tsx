@@ -62,6 +62,7 @@ export function EmployeeSidebarView({
   activeId,
   showSelection = true,
   pendingEmployeeAssignmentId,
+  pendingThreadId,
   onNewSession,
   nativeReads = {},
   onVisibleSessionsChange,
@@ -84,6 +85,7 @@ export function EmployeeSidebarView({
   activeId: string | null;
   showSelection?: boolean;
   pendingEmployeeAssignmentId?: string | null;
+  pendingThreadId?: string;
   onNewSession?: (assignmentId: string) => void;
   nativeReads?: Record<string, NativeSubagentRead>;
   onVisibleSessionsChange?: (ids: string[]) => void;
@@ -342,6 +344,10 @@ export function EmployeeSidebarView({
         }
         const preview = employeeSessionPreview(group.sessions, activeId);
         const rows = all[group.key] ? group.sessions : preview.rows;
+        const showPending =
+          pendingThreadId &&
+          !activeId &&
+          pendingEmployeeAssignmentId === group.key;
         const pagination = archive?.employeePages?.[group.key];
         const needsPreview =
           !!archive &&
@@ -442,7 +448,7 @@ export function EmployeeSidebarView({
                 aria-label={`${group.label}的会话`}
                 className={`${workspaceCss.flatList} ${css.sessions}`}
               >
-                {!activeId && pendingEmployeeAssignmentId === group.key && (
+                {showPending && (
                   <div>
                     <div
                       className={`${rowCss.sessionRow} ${showSelection ? rowCss.selected : ''}`}

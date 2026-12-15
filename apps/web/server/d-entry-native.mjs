@@ -4,13 +4,21 @@ import console from 'node:console';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { addAbortListener, EventEmitter, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import process from 'node:process';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { WebSocket, WebSocketServer } from 'ws';
-import { parseRemoteStreamServerMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
+import {
+  parseRemoteStreamClientMessage,
+  parseRemoteStreamServerMessage,
+} from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   accountBrowserPresencePing,
+  accountDirectorySchema,
   accountFramePrefix,
+  accountFrameSchema,
+  accountMuxSeatStream,
+  accountMuxStreamLimit,
   accountPortalDeadlineHeader,
   DEntryMountSchema,
   DEntryIdentityResultSchema,
@@ -28,14 +36,18 @@ import {
   accountNavigationReleasePrefix,
   accountPublicationClaimMaxMs,
   accountPublicationClaimPrefix,
+  accountPublicationHeader,
   accountPublicationKindHeader,
   accountPublicationPinMaxMs,
   accountPublicationPeerHeader,
+  accountDirectoryPublicationSources,
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryAccountHostLeaseBusy,
+  DEntryAccountModelPolicyBusy,
   DEntryAccountPublicationSchema,
   DEntryAccountPublicationSourceDenied,
+  DEntryAccountPublicationStale,
   publishDEntryAccountOutput,
   publishDEntryAccountSocketOutput,
 } from '@allrice/database';
@@ -55,6 +67,12 @@ const followFailureStages = new Set([
   'follow-host-busy',
 ]);
 const followControlPrefix = '{"type":"follow-publication-';
+const sharedAccountStreams = new Set([
+  '$events',
+  'session/control',
+  'workspace/follow',
+  'remoteAccess/follow',
+]);
 // Small terminal bursts must fit while the downstream is ahead by one write.
 const accountDownlinkMaxQueuedFrames = 512;
 const accountDownlinkMaxQueuedBytes = 16 * 1024 * 1024;
@@ -464,7 +482,8 @@ export function createDEntryNativeGateway({
             claimTiming,
             frameLog = downlinkFrame,
           ) => {
-            const { streamId, enqueued, sentBytes, started } = frameLog ?? {};
+            const { streamId, enqueued, sentBytes, started, seatReceipt } =
+              frameLog ?? {};
             const sqlState = error?.code ?? error?.cause?.code;
             const failure = {
               phase: stage ?? frameLog?.phase ?? 'read',
@@ -476,6 +495,7 @@ export function createDEntryNativeGateway({
                   .digest('hex')
                   .slice(0, 16),
               singleStream: Boolean(streamId),
+              ...(seatReceipt && { seatReceipt }),
               isolated,
               enqueued: Boolean(enqueued),
               sentBytes: sentBytes === true ? true : enqueued ? null : false,
@@ -890,18 +910,129 @@ export function createDEntryNativeGateway({
               if (account) ping(peer);
             }
             const deniedStreams = new Set();
-            async function finishStream(frame, proof, send, cancelWorker) {
-              const { streamId } = frame;
-              if (deniedStreams.has(streamId)) return;
-              if (deniedStreams.size >= 256)
-                deniedStreams.delete(deniedStreams.values().next().value);
-              deniedStreams.add(streamId);
-              if (cancelWorker && worker.readyState === WebSocket.OPEN)
+            const sharedStreams = new Map();
+            let managedSeats = false;
+            let publishedDirectory;
+            const cancelStream = (streamId) => {
+              if (worker.readyState === WebSocket.OPEN)
                 worker.send(
                   JSON.stringify({ type: 'cancel', streamId }),
                   { binary: false },
                   () => {},
                 );
+            };
+            function denyStream(streamId) {
+              if (deniedStreams.size >= 256)
+                deniedStreams.delete(deniedStreams.values().next().value);
+              deniedStreams.add(streamId);
+            }
+            function trackSharedStream(message) {
+              try {
+                const frame = parseRemoteStreamClientMessage(
+                  message.toString(),
+                );
+                if (frame.type === 'open') {
+                  deniedStreams.delete(frame.streamId);
+                  if (
+                    sharedStreams.size < accountMuxStreamLimit &&
+                    sharedAccountStreams.has(frame.endpoint)
+                  )
+                    sharedStreams.set(frame.streamId, {
+                      open: message,
+                      endpoint: frame.endpoint,
+                      opened: false,
+                      reopening: false,
+                      retried: false,
+                    });
+                } else if (frame.type === 'cancel')
+                  sharedStreams.delete(frame.streamId);
+              } catch {
+                // Worker still owns validation of uplink frames.
+              }
+            }
+            async function refreshPublishedDirectory(proof, previous, send) {
+              const active = globalThis.AbortSignal.any([
+                publicationSignal,
+                globalThis.AbortSignal.timeout(1500),
+              ]);
+              const reply = await fetch(
+                new URL('/internal/d-entry/account/status', base),
+                {
+                  method: 'POST',
+                  redirect: 'error',
+                  signal: active,
+                  headers: {
+                    authorization: `Bearer ${token}`,
+                    'content-type': 'application/json',
+                    'x-allrice-workspace-id': proof.workspaceId,
+                    [accountPublicationHeader]: '1',
+                    ...(accountKind && {
+                      [accountPublicationKindHeader]: accountKind,
+                    }),
+                    ...(portalDeadline && {
+                      [accountPortalDeadlineHeader]: portalDeadline,
+                    }),
+                  },
+                  body: JSON.stringify(accountSelectors),
+                },
+              );
+              try {
+                if (reply.status === 401)
+                  throw new DataAccessError('authentication_required');
+                if (!reply.ok) throw Error('D_ENTRY_DIRECTORY_REFRESH');
+                const received = DEntryAccountPublicationSchema.parse(
+                  JSON.parse(
+                    Buffer.from(
+                      reply.headers.get(accountPublicationHeader) ?? '',
+                      'base64url',
+                    ).toString('utf8'),
+                  ),
+                );
+                const expected = { ...proof, sources: [] };
+                const directory = accountDirectorySchema.parse(
+                  await reply.json(),
+                );
+                if (
+                  !isDeepStrictEqual(received, expected) ||
+                  directory.revision < previous.directory.revision ||
+                  directory.workspace.organizationId !== proof.organizationId ||
+                  directory.workspace.workspaceId !== proof.workspaceId ||
+                  directory.workspace.viewerId !== proof.personId
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                const frame = { ...previous, directory };
+                let sent;
+                await publishDEntryAccountSocketOutput(
+                  publish,
+                  {
+                    ...expected,
+                    sources: accountDirectoryPublicationSources(directory),
+                  },
+                  token,
+                  active,
+                  () => {
+                    active.throwIfAborted();
+                    if (
+                      peer.readyState !== WebSocket.OPEN ||
+                      accountCloseCode !== 1000
+                    )
+                      throw Error('D_ENTRY_PUBLICATION_CLOSED');
+                    sent = send(accountFramePrefix + JSON.stringify(frame));
+                    void sent.catch(() => {});
+                  },
+                );
+                await sent;
+                publishedDirectory = frame;
+              } finally {
+                if (!reply.bodyUsed) await reply.body?.cancel();
+              }
+            }
+            async function finishStream(frame, proof, send, cancelWorker) {
+              const { streamId } = frame;
+              if (deniedStreams.has(streamId)) return;
+              denyStream(streamId);
+              sharedStreams.delete(streamId);
+              if (cancelWorker) cancelStream(streamId);
               // The terminal receipt contains no source bytes. It still
               // requires the exact login, account and Host to be current.
               const accountProof = { ...proof, sources: [] };
@@ -924,10 +1055,12 @@ export function createDEntryNativeGateway({
               );
               await sent;
             }
-            const newFrameLog = () => ({
+            const newFrameLog = (streamId) => ({
               phase: 'decode',
               started: globalThis.performance.now(),
-              streamId: undefined,
+              streamId:
+                streamId === accountMuxSeatStream ? undefined : streamId,
+              seatReceipt: streamId === accountMuxSeatStream,
               enqueued: false,
               sentBytes: false,
             });
@@ -976,18 +1109,8 @@ export function createDEntryNativeGateway({
                   !publicationPeer ||
                   isAccountRevocation(message, binary)
                 ) {
-                  if (to === worker && deniedStreams.size > 0) {
-                    try {
-                      const incoming = JSON.parse(message.toString());
-                      if (
-                        incoming?.type === 'open' &&
-                        typeof incoming.streamId === 'string'
-                      )
-                        deniedStreams.delete(incoming.streamId);
-                    } catch {
-                      // Non-JSON or malformed browser frames follow normal Worker validation.
-                    }
-                  }
+                  if (to === worker && publicationPeer)
+                    trackSharedStream(message);
                   await send(message);
                   continue;
                 }
@@ -1069,7 +1192,6 @@ export function createDEntryNativeGateway({
                   (singleFrame === undefined && !batchFrames)
                 )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                frameLog.streamId = streamId;
                 frameLog.phase = 'publication';
                 const values = batchFrames ?? [singleFrame];
                 let deadline = Infinity;
@@ -1124,7 +1246,34 @@ export function createDEntryNativeGateway({
                       ? 0
                       : started + observedMs + remainingMs;
                 }
-                const isolatedStreamId = pinnedStreamId ?? streamId;
+                // The ordinary Worker envelope carries a single serialized
+                // DSH frame. Its inner stream ID also owns publication failure.
+                const isolatedStreamId =
+                  pinnedStreamId ?? streamId ?? frameLog.streamId;
+                const shared = sharedStreams.get(isolatedStreamId);
+                const streamFrames =
+                  shared || streamId
+                    ? values.map((value) =>
+                        parseRemoteStreamServerMessage(value),
+                      )
+                    : undefined;
+                if (
+                  streamFrames?.some(
+                    (frame) => frame.streamId !== isolatedStreamId,
+                  )
+                )
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                const accountFrame = singleFrame?.startsWith(accountFramePrefix)
+                  ? accountFrameSchema.parse(
+                      JSON.parse(singleFrame.slice(accountFramePrefix.length)),
+                    )
+                  : undefined;
+                const control = !proof.sources.length
+                  ? frameLog.seatControl
+                  : undefined;
+                const reopening =
+                  control?.type === 'stream-released' &&
+                  sharedStreams.get(control.streamId);
                 if (isolatedStreamId && deniedStreams.has(isolatedStreamId))
                   continue;
                 // Legacy single-frame terminals can still be queued behind a
@@ -1148,6 +1297,22 @@ export function createDEntryNativeGateway({
                     throw Error('D_ENTRY_PUBLICATION_CLOSED');
                   if (globalThis.performance.now() >= deadline)
                     throw new FollowPinExpired();
+                  if (
+                    reopening?.reopening &&
+                    sharedStreams.get(control.streamId) === reopening
+                  ) {
+                    reopening.reopening = false;
+                    deniedStreams.delete(control.streamId);
+                    // The protected seat acknowledgement proves the previous
+                    // Worker stream ended. Keep the browser's logical seat.
+                    sent = new Promise((resolve, reject) =>
+                      worker.send(reopening.open, { binary: false }, (error) =>
+                        error ? reject(error) : resolve(),
+                      ),
+                    );
+                    void sent.catch(() => {});
+                    return;
+                  }
                   sent = Promise.all(values.map(send));
                   void sent.catch(() => {});
                 };
@@ -1178,38 +1343,104 @@ export function createDEntryNativeGateway({
                   const sourceLost =
                     error instanceof DEntryAccountPublicationSourceDenied ||
                     error instanceof DEntryA2WriteFrozenError;
+                  const observationStale =
+                    error instanceof DEntryAccountPublicationStale ||
+                    error instanceof DEntryAccountModelPolicyBusy;
                   const temporary =
                     error instanceof FollowPinExpired ||
-                    (Boolean(pinnedStreamId) &&
-                      error instanceof DEntryAccountHostLeaseBusy);
+                    error instanceof DEntryAccountHostLeaseBusy ||
+                    (observationStale && proof.sources.length > 0);
+                  if (
+                    sent === undefined &&
+                    sourceLost &&
+                    proof.sources.length &&
+                    accountFrame?.type === 'directory'
+                  ) {
+                    noteDownlinkFailure(
+                      error,
+                      true,
+                      'directory-source',
+                      undefined,
+                      frameLog,
+                    );
+                    await refreshPublishedDirectory(proof, accountFrame, send);
+                    continue;
+                  }
                   if (
                     sent !== undefined ||
                     !isolatedStreamId ||
+                    isolatedStreamId === accountMuxSeatStream ||
                     (!temporary && (!sourceLost || !proof.sources.length))
                   )
                     throw error;
+                  if (singleFrame !== undefined && !pinnedStreamId) {
+                    // An opaque or malformed frame must not cancel a stream
+                    // just because JSON happened to have a streamId field.
+                    if (
+                      parseRemoteStreamServerMessage(singleFrame).streamId !==
+                      isolatedStreamId
+                    )
+                      throw error;
+                  }
                   const stage = sourceLost
-                    ? 'follow-source'
-                    : error instanceof FollowPinExpired
-                      ? 'follow-pin-expired'
-                      : 'follow-host-busy';
+                    ? pinnedStreamId
+                      ? 'follow-source'
+                      : 'stream-source'
+                    : observationStale
+                      ? 'stream-observation-stale'
+                      : error instanceof FollowPinExpired
+                        ? 'follow-pin-expired'
+                        : pinnedStreamId
+                          ? 'follow-host-busy'
+                          : 'stream-host-busy';
                   noteDownlinkFailure(error, true, stage, undefined, frameLog);
                   // Child activity rides a shared native event/control stream.
                   // Drop an unqueued stale update without cancelling that stream.
                   if (activity) continue;
+                  if (
+                    shared &&
+                    publishedDirectory &&
+                    (sourceLost || shared.endpoint === '$events')
+                  ) {
+                    // Both peers discard the withdrawn root before the next
+                    // native snapshot or event uses the shared catalog.
+                    await refreshPublishedDirectory(
+                      proof,
+                      publishedDirectory,
+                      send,
+                    );
+                  }
+                  if (shared?.endpoint === '$events' && shared.opened) {
+                    // The event consumer lives as long as the carrier.
+                    continue;
+                  }
+                  if (
+                    shared &&
+                    !shared.opened &&
+                    managedSeats &&
+                    !shared.retried
+                  ) {
+                    shared.reopening = true;
+                    shared.retried = true;
+                    denyStream(isolatedStreamId);
+                    cancelStream(isolatedStreamId);
+                    continue;
+                  }
                   frameLog.phase = 'stream-terminal';
                   await finishStream(
-                    {
-                      type: 'error',
-                      streamId: isolatedStreamId,
-                      error: {
-                        code: sourceLost
-                          ? 'gateway/forbidden'
-                          : 'gateway/unavailable',
-                        message: 'ENTRY_ACTION_UNAVAILABLE',
-                        details: sourceLost ? {} : { stage },
-                      },
-                    },
+                    shared?.opened
+                      ? { type: 'end', streamId: isolatedStreamId }
+                      : {
+                          type: 'error',
+                          streamId: isolatedStreamId,
+                          error: {
+                            code: sourceLost
+                              ? 'gateway/forbidden'
+                              : 'gateway/unavailable',
+                            message: 'ENTRY_ACTION_UNAVAILABLE',
+                            details: sourceLost ? {} : { stage },
+                          },
+                        },
                     proof,
                     send,
                     true,
@@ -1218,6 +1449,24 @@ export function createDEntryNativeGateway({
                 }
                 frameLog.phase = 'browser-send';
                 await sent;
+                if (
+                  control?.type === 'mux-seats' &&
+                  control.limit === accountMuxStreamLimit
+                )
+                  managedSeats = true;
+                if (
+                  accountFrame?.type === 'directory' &&
+                  (!publishedDirectory ||
+                    accountFrame.directory.revision >=
+                      publishedDirectory.directory.revision)
+                )
+                  publishedDirectory = accountFrame;
+                if (shared && streamFrames) {
+                  for (const item of streamFrames) {
+                    if (item.type === 'item') shared.opened = true;
+                    else sharedStreams.delete(isolatedStreamId);
+                  }
+                }
               }
             };
             async function forwardAccount() {
@@ -1240,7 +1489,15 @@ export function createDEntryNativeGateway({
                   streamId,
                   revoked,
                 ] of accountDownlink) {
-                  const log = newFrameLog();
+                  const log = newFrameLog(streamId);
+                  if (log.seatReceipt && typeof frame?.frame === 'string') {
+                    const seat = parseRemoteStreamServerMessage(frame.frame);
+                    if (seat.type === 'item') log.seatControl = seat.value;
+                  }
+                  const released =
+                    log.seatControl?.type === 'stream-released'
+                      ? streamDeliveries.get(log.seatControl.streamId)
+                      : undefined;
                   const live = Boolean(
                     frame?.pin || frame?.type === 'follow-publication-terminal',
                   );
@@ -1249,6 +1506,9 @@ export function createDEntryNativeGateway({
                   const delivery = Promise.all([
                     previous,
                     history && historyDelivery,
+                    // Drain any older pinned writes for this logical stream
+                    // before acknowledging a release or reopening its seat.
+                    released,
                   ])
                     .then(async () => {
                       queuedFrames--;

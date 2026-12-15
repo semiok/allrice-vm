@@ -171,7 +171,7 @@ export function EmployeeArchiveDialog({
 }: {
   archive: Archive;
   headers: Record<string, string>;
-  onSessionUpdated: (session: Session) => void;
+  onSessionUpdated: (session: Session) => void | Promise<void>;
   onSessionActivities: (sessions: SessionActivity[], scope: string) => void;
   workspace: Workspace;
   activeId: string | null;

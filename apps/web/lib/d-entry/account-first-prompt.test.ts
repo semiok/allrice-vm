@@ -30,7 +30,8 @@ function fixture(
 afterEach(() => vi.unstubAllGlobals());
 
 it('returns a definitively rejected first question to the draft and permits another attempt', async () => {
-  const { tracker, root } = fixture();
+  const blankState = vi.fn();
+  const { tracker, root } = fixture(blankState);
   tracker.begin(root, 'original', '第一次提问');
   await tracker.dispatch(
     root,
@@ -43,6 +44,7 @@ it('returns a definitively rejected first question to the draft and permits anot
     phase: 'rejected',
     text: '第一次提问',
   });
+  expect(blankState).toHaveBeenLastCalledWith(root, 'retired', 'original');
   expect(tracker.begin(root, 'another', '修改后提问')).toBe(true);
 });
 
@@ -170,6 +172,77 @@ it('restores an asynchronously confirmed no-effect response as a rejected draft'
     phase: 'rejected',
     text: '原问题仍可编辑',
   });
+});
+
+it('reconciles the Worker-confirmed earlier prompt and keeps the later draft', async () => {
+  const mark = vi.fn();
+  const { tracker, root } = fixture(mark);
+  const fetch = vi.fn(async () =>
+    Response.json({
+      receipt: {
+        requestId: 'original',
+        state: 'succeeded',
+        nativeAccepted: true,
+      },
+    }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  expect(tracker.begin(root, 'later', '另一页的草稿')).toBe(true);
+  await tracker.dispatch(root, 'later', 'rpc', async () =>
+    Response.json({
+      type: 'server-response',
+      rpcId: 'rpc',
+      result: {
+        ok: false,
+        error: {
+          message: 'ENTRY_INITIAL_PROMPT_UNRESOLVED',
+          details: { requestId: 'original' },
+        },
+      },
+    }),
+  );
+  expect(tracker.finish(root, 'later')).toBe(false);
+  expect(tracker.read(root)).toEqual({
+    phase: 'rejected',
+    requestId: 'later',
+    text: '另一页的草稿',
+  });
+  expect(mark).toHaveBeenCalledWith(root, 'checking', 'original', 'later');
+  await vi.waitFor(() =>
+    expect(mark).toHaveBeenLastCalledWith(root, 'accepted', 'original'),
+  );
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(fetch).toHaveBeenCalledWith(
+    '/api/v1/me/native-task-queue?threadId=thread&requestId=original',
+    expect.anything(),
+  );
+});
+
+it('preserves the draft when an earlier prompt belongs to another login', async () => {
+  const mark = vi.fn();
+  const { tracker, root } = fixture(mark);
+  const fetch = vi.fn();
+  vi.stubGlobal('fetch', fetch);
+  expect(tracker.begin(root, 'later', '另一个登录会话的草稿')).toBe(true);
+  await tracker.dispatch(root, 'later', 'rpc', async () =>
+    Response.json({
+      type: 'server-response',
+      rpcId: 'rpc',
+      result: {
+        ok: false,
+        error: { message: 'ENTRY_INITIAL_PROMPT_UNRESOLVED', details: {} },
+      },
+    }),
+  );
+  expect(tracker.finish(root, 'later')).toBe(false);
+  expect(tracker.read(root)).toMatchObject({
+    phase: 'rejected',
+    text: '另一个登录会话的草稿',
+  });
+  expect(mark).toHaveBeenLastCalledWith(root, 'retired', 'later');
+  await tracker.reconcile(root, new AbortController().signal);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(tracker.begin(root, 'retry', '另一个登录会话的草稿')).toBe(true);
 });
 
 it('ends the shared intent on direct cancellation or recovery of the exact durable receipt', async () => {
