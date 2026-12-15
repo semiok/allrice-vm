@@ -1110,34 +1110,30 @@ export function createStageAAccountWorkbenchOwner(input: {
             ? undefined
             : reserveDirectoryRevision();
         const mark = reservedMark ?? reserved?.mark ?? publishedRevision;
-        const options = {
-          ...query,
-          retainThreadId: query ? undefined : creationSourceThread,
-          allowArchivedAnchor: true,
-        };
+        const read = (active: AbortSignal, transaction?: BusinessTransaction) =>
+          readDEntryAccountDirectory(
+            next,
+            activeSelection,
+            binding.vmId,
+            active,
+            {
+              ...query,
+              retainThreadId: query ? undefined : creationSourceThread,
+              allowArchivedAnchor: true,
+              transaction,
+            },
+          );
         if (runtime.checkWorkbenchRoute) {
           let result:
             Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
           await assertCurrent(next, signal, undefined, async (tx, active) => {
-            result = await readDEntryAccountDirectory(
-              next,
-              activeSelection,
-              binding.vmId,
-              active,
-              { ...options, transaction: tx },
-            );
+            result = await read(active, tx);
           });
           if (!result) throw denied();
           return { revision: mark, ...result };
         }
         await assertCurrent(next, signal);
-        const result = await readDEntryAccountDirectory(
-          next,
-          activeSelection,
-          binding.vmId,
-          signal,
-          options,
-        );
+        const result = await read(signal);
         await assertCurrent(next, signal);
         return { revision: mark, ...result };
       }

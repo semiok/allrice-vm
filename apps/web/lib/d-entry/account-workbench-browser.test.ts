@@ -4727,6 +4727,14 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
   await a.change(scope, first[0], 'sending', signal, originalRequest);
   expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
+  const nextFromSameAnchor = await b.claim(
+    scope,
+    'prior',
+    false,
+    signal,
+    () => true,
+  );
+  expect(nextFromSameAnchor).not.toBe(first[0]);
   const retryRequest = 'retry-request';
   await a.change(scope, first[0], 'sending', signal, retryRequest);
   await a.change(scope, first[0], 'retired', signal, originalRequest);
@@ -4739,15 +4747,9 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   ).toBe(first[0]);
   await a.change(scope, first[0], 'accepted', signal, retryRequest);
   expect(refreshedTab.readPhase(scope, other)).toBe('empty');
-  expect(
-    await b.claim(
-      'same-login/workspace/employee/version',
-      'prior',
-      false,
-      signal,
-      () => true,
-    ),
-  ).not.toBe(first[0]);
+  expect(await b.claim(scope, 'prior', false, signal, () => true)).toBe(
+    nextFromSameAnchor,
+  );
   expect(
     await b.claim(
       'same-login/other-workspace/employee/version',

@@ -46,6 +46,10 @@ vi.mock('@allrice/database', async (original) => ({
   writeDEntryAccountSessionMetadata: vi.fn(),
 }));
 
+type WorkbenchOwnerRuntime = Parameters<
+  typeof createStageAAccountWorkbenchOwner
+>[0]['runtime'];
+
 async function fixture(
   waitForStartupMemory?: VmStartupMemoryWait,
   resumeRunningVm?: Parameters<
@@ -62,6 +66,7 @@ async function fixture(
     >[0]['startVm'];
     mux?: DEntryAccountDocument['mux'];
     publishedDirectoryRootIds?: () => string[];
+    checkWorkbenchRoute?: WorkbenchOwnerRuntime['checkWorkbenchRoute'];
   },
 ) {
   const root: DEntryAccountWorkbenchRoot = {
@@ -118,9 +123,6 @@ async function fixture(
     directory,
   );
   const jobId = randomUUID();
-  type Runtime = Parameters<
-    typeof createStageAAccountWorkbenchOwner
-  >[0]['runtime'];
   const start = vi.fn<
     (
       context: RequestContext,
@@ -133,7 +135,7 @@ async function fixture(
     phase: 'running',
   }));
   const runningControl = vi.fn(async () => ({ host, jobId }));
-  const openWorkbenchRoot = vi.fn<Runtime['openWorkbenchRoot']>(
+  const openWorkbenchRoot = vi.fn<WorkbenchOwnerRuntime['openWorkbenchRoot']>(
     async () => root,
   );
   const setSelection =
@@ -148,10 +150,12 @@ async function fixture(
       resolve,
       read,
       async assertCurrentBinding() {},
+      async assertCurrentBindingInTransaction() {},
     },
     runningControl,
     openWorkbenchRoot,
-  } as unknown as Runtime;
+    checkWorkbenchRoute: options?.checkWorkbenchRoute,
+  } as unknown as WorkbenchOwnerRuntime;
   const reply = deferred<Response>();
   const rpc = vi.fn(() => reply.promise);
   const close = vi.fn(async () => {});
@@ -961,6 +965,94 @@ it('checks the creation source again on every full refresh during native handoff
     await f.owner.close();
   }
 });
+
+it.each(['transactional', 'standard'] as const)(
+  'reads the creation anchor and active selection together after %s authority waits',
+  async (branch) => {
+    const held = deferred<void>();
+    const releaseRead = deferred<void>();
+    const beforeCommit = deferred<void>();
+    const releaseCommit = deferred<void>();
+    let holdNextCheck = false;
+    async function holdStatus() {
+      if (!holdNextCheck) return;
+      holdNextCheck = false;
+      held.resolve();
+      await releaseRead.promise;
+    }
+    const transactional = branch === 'transactional';
+    const f = await fixture(undefined, undefined, {
+      checkWorkbenchRoute: transactional
+        ? async (_expected, _binding, active, _check, _observe, read) => {
+            await holdStatus();
+            if (read) await read({} as Parameters<typeof read>[0], active);
+          }
+        : undefined,
+    });
+    if (!transactional)
+      f.runningControl.mockImplementation(async () => {
+        await holdStatus();
+        return { host: f.host, jobId: f.jobId };
+      });
+    const { workspaceId, employeeInstanceId } = f.root;
+    const created = {
+      ...f.root,
+      threadId: randomUUID(),
+      nativeSessionId: 'created-while-refresh-held',
+    };
+    const read = vi.mocked(database.readDEntryAccountDirectory);
+    vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+      chosen: created,
+      identity: { ...f.identity, threadId: created.threadId },
+    });
+    f.openWorkbenchRoot.mockResolvedValueOnce(created);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [f.root, created] });
+    read.mockImplementationOnce(
+      async (_context, target, _vm, _active, options) => {
+        expect(target.threadId).toBe(created.threadId);
+        return {
+          ...f.directory,
+          roots:
+            options?.retainThreadId === f.root.threadId
+              ? [f.root, created]
+              : [created],
+        };
+      },
+    );
+    const creating = f.document.select(
+      f.context,
+      {
+        accountId: f.accountId,
+        selection: { workspaceId, employeeInstanceId },
+        operationId: created.threadId,
+      },
+      f.lifetime,
+      async (_receipt, commit) => {
+        beforeCommit.resolve();
+        await releaseCommit.promise;
+        commit();
+      },
+    );
+    let refreshing: Promise<DEntryAccountDirectory> | undefined;
+    try {
+      await beforeCommit.promise;
+      holdNextCheck = true;
+      refreshing = f.document.directory(f.context, f.lifetime);
+      await held.promise;
+      releaseCommit.resolve();
+      const receipt = await creating;
+      releaseRead.resolve();
+      const status = await refreshing;
+      expect(status.revision).toBeGreaterThan(receipt.directory.revision);
+      expect(status.roots).toEqual([f.root, created]);
+    } finally {
+      releaseCommit.resolve();
+      releaseRead.resolve();
+      await Promise.allSettled([creating, refreshing]);
+      await f.owner.close();
+    }
+  },
+);
 
 it('waits for an older in-flight directory after the newest reservation fails', async () => {
   const connected = deferred<void>();

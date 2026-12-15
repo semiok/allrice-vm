@@ -840,16 +840,31 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           expect(await claim(second, 'other-anchor')).not.toBe(first);
           await second.reload();
           expect(await claim(second, first)).toBe(first);
-          await page.evaluate(
-            ({ scope, first }) =>
-              window.__blankCreationIntents.change(
-                scope,
-                first,
-                'accepted',
-                new AbortController().signal,
-                'fixture-first-request',
-              ),
-            { scope: intentScope, first },
+          const transition = (
+            phase: 'sending' | 'retired' | 'accepted',
+            requestId: string,
+          ) =>
+            page.evaluate(
+              ({ scope, first, phase, requestId }) =>
+                window.__blankCreationIntents.change(
+                  scope,
+                  first,
+                  phase,
+                  new AbortController().signal,
+                  requestId,
+                ),
+              { scope: intentScope, first, phase, requestId },
+            );
+          await transition('retired', 'fixture-first-request');
+          const nextFromSameAnchor = await claim(second, 'original-anchor');
+          expect(nextFromSameAnchor).not.toBe(first);
+          await transition('sending', 'fixture-retry-request');
+          await transition('retired', 'fixture-first-request');
+          await second.reload();
+          expect(await claim(second, first)).toBe(first);
+          await transition('accepted', 'fixture-retry-request');
+          expect(await claim(second, 'original-anchor')).toBe(
+            nextFromSameAnchor,
           );
           expect(await claim(second, first)).not.toBe(first);
         } finally {

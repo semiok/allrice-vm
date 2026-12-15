@@ -198,6 +198,12 @@ export function createAccountBlankIntents() {
         const entries = read(key);
         const index = entries.findIndex((intent) => intent.id === id);
         const saved = entries[index];
+        if (!saved && next === 'sending' && requestId) {
+          // Only the authenticated first-prompt tracker calls this transition.
+          // Protect the exact session if its old creation anchor was reused.
+          write(key, [{ id, anchor: id, phase: next, requestId }, ...entries]);
+          return;
+        }
         const retry =
           saved?.phase === 'retired' &&
           next === 'sending' &&
