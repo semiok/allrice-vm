@@ -32,6 +32,12 @@ import {
 } from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 
+export class DEntryDelegationIssuerRevoked extends DataAccessError {
+  constructor() {
+    super('authorization_denied');
+  }
+}
+
 /** The accepted member keeps the lead's original intent and needs the same
  * live grant when it resumes, writes to the provider, or discloses a result. */
 export async function assertDEntryMemberDelegationGrant(
@@ -50,7 +56,7 @@ export async function assertDEntryMemberDelegationGrant(
   );
   const issuer = DEntryDelegationOriginSchema.safeParse(input.delegation);
   const deny = () => {
-    throw new DataAccessError('authorization_denied');
+    throw new DEntryDelegationIssuerRevoked();
   };
   if (!proof.success || !issuer.success || !loginSessionId) return deny();
   const { personId, organizationId, vmId } = recipient;

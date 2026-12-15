@@ -30,6 +30,7 @@ import {
   createDEntryTaskQueue,
   DataAccessError,
   DEntryA2WriteFrozenError,
+  DEntryDelegationIssuerRevoked,
   getDatabase,
   getEmployeeInstance,
   MAX_ADMITTED_STEERS_PER_TURN,
@@ -612,11 +613,7 @@ export function createProductionAccountModel(
             : null)
         );
       } catch (error) {
-        if (
-          error instanceof DataAccessError &&
-          error.code === 'authorization_denied'
-        )
-          return denied();
+        if (error instanceof DEntryDelegationIssuerRevoked) return denied();
         throw error;
       }
     };

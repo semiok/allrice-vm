@@ -2106,6 +2106,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await guestCtx.plugin(SkillRegistry, {});
       await guestCtx.plugin(ToolRuntime, {});
       const guestServices = {
+        workspaceRegistry: { list: () => [] },
         agentPresets: { composedPreset: () => 'fixture' },
         agents: { get: () => undefined },
         attachments: { publish() {} },
