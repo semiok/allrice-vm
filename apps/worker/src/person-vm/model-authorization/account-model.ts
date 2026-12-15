@@ -1463,13 +1463,15 @@ export function createProductionAccountModel(
                   ))
                 )
                   return denied();
-                assertCurrent = await lockAdmission(
-                  active,
-                  tx,
-                  undefined,
-                  allowSucceeded,
-                  'delivery',
-                );
+                if (teamReturnTask)
+                  assertCurrent = await lockAdmission(
+                    active,
+                    tx,
+                    undefined,
+                    allowSucceeded,
+                    'delivery',
+                  );
+                else await lockTaskAdmission(active, tx, allowSucceeded);
               }
               const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
