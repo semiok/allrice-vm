@@ -288,7 +288,12 @@ async function assertTeamSidebar(
   const menu = page.getByRole('dialog', { name: '智能体团队' });
   const show = async () => {
     await trigger.click();
-    await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
+    await menu
+      .getByRole('button', { name: /^产品策划/ })
+      .waitFor()
+      .catch(async (cause: unknown) => {
+        throw Error(await page.locator('body').ariaSnapshot(), { cause });
+      });
     expect(await trigger.getAttribute('aria-expanded')).toBe('true');
   };
   const theme = async (mode: 'light' | 'dark') => {
@@ -594,6 +599,9 @@ async function assertTeamSidebar(
     }
     await pane.getByText('A6-b-start', { exact: true }).waitFor();
     await confirmMain();
+    const viewport = page.viewportSize()!;
+    await page.mouse.move(viewport.width - 1, viewport.height - 1);
+    await menu.waitFor({ state: 'hidden' });
     await show();
     await otherTask().click();
     await pane

@@ -285,6 +285,12 @@ suite('sidebar, create-employee dialog and workbench badge labels', () => {
             overflow: 'ellipsis',
           });
           expect((await titleState()).range).toBeGreaterThan(8);
+          expect(
+            await title.evaluate((node) => {
+              node.scrollLeft = node.scrollWidth;
+              return node.scrollLeft;
+            }),
+          ).toBe(0);
           const unbroken = tree(page).getByText(/^QuarterlyRevenueAndCustomer/);
           expect(
             await unbroken.evaluate(

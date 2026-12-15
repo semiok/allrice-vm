@@ -3758,6 +3758,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 incoming: ownedFrames,
                 async send(text, assertObserved) {
                   const frame = JSON.parse(text);
+                  // This bridge sends some streams directly to the stock Host.
+                  // The Worker's release receipts cover only its own streams.
+                  if (frame.streamId === 'allrice-account-mux-seats-v1') return;
                   const value = frame.value;
                   const hold = holdNewWorkspace;
                   if (
@@ -8786,6 +8789,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await clickSidebarSession(/产品策划.*个工作/, threadId);
                 await waitForFocusedRoot(directory.roots[0]!);
                 await unloadBrandThread();
+                // Focus commits before cold history finishes. Start the
+                // held-receipt case with an already visible native composer.
+                if (stage === 'before-receipt')
+                  await editor(directory.roots[0]!).waitFor();
                 const historyB = await delayHostSelection(pendingB.threadId);
                 const dispatchedBrand = Promise.withResolvers<number>();
                 const lateBrand = Promise.withResolvers<void>();

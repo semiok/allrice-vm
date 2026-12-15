@@ -158,8 +158,10 @@
 .sessions [data-row-key^='session:'] > span:nth-child(2) {
   min-inline-size: 0;
 }
-.sessions [data-row-key^='session:'][aria-selected='true'] > span:nth-child(2) {
-  /* Keep the selected title's first character at the edge of its cell. */
+.sessions
+  [data-row-key^='session:']:is([aria-selected='true'], :not(:hover))
+  > span:nth-child(2) {
+  /* Keep resting and selected titles anchored even after a native marquee. */
   overflow: clip;
   mask-image: none;
   text-overflow: ellipsis;
