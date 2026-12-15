@@ -145,6 +145,10 @@ import {
   createProductionStoppedEntryReconciliation,
 } from './production-prewarm.js';
 import {
+  accountGatewayReceipt,
+  createAccountCrashRecovery,
+} from './host-lifecycle/account-crash-recovery.js';
+import {
   assertNoPreviousWorker,
   withPreviousGatewayFenced,
 } from './production-upgrade-fence.js';
@@ -1148,6 +1152,18 @@ export function createProductionPersonVmHost(input: {
         },
         ...providers.configuration.lifecycle,
       } satisfies ConstructorParameters<typeof PersonVmService>[0];
+      const recoverDetachedVm = createAccountCrashRecovery({
+        store,
+        disk: accountDisk,
+        diskRoot,
+        nativeBinary: providers.configuration.native.binary,
+        listenAddress: providers.configuration.egress?.listenAddress,
+        hasLocalOwner: (binding) =>
+          ownedVms.has(binding.personId) ||
+          ownsRunningBinding(binding) ||
+          requireStartup().hasLocalOwner(binding) ||
+          vmOptions.hasUnconfirmedEgress(binding),
+      });
       async function restoreAccountEgress(
         binding: PersonVmBinding,
         signal: AbortSignal,
@@ -1162,26 +1178,8 @@ export function createProductionPersonVmHost(input: {
         await runDEntryCutoverWrite('account', caller, (assertRelease) =>
           store.withRunningGatewayFence(binding, caller, async (row, scope) => {
             const active = scope.signal;
-            if (!row.egressReceipt)
-              throw new PersonVmError('EGRESS_BINDING_INVALID');
             if (hasGateway()) return;
-            const receipt = row.egressReceipt;
-            const [port] = row.gatewayPorts;
-            if (
-              !receipt.binding ||
-              !sameVmBinding(binding, receipt.binding) ||
-              typeof receipt.bindingId !== 'string' ||
-              !receipt.bindingId ||
-              row.gatewayPorts.length !== 1 ||
-              !Number.isInteger(port) ||
-              port === undefined ||
-              port < 1 ||
-              port > 65535 ||
-              !Array.isArray(receipt.gatewayPorts) ||
-              receipt.gatewayPorts.length !== 1 ||
-              receipt.gatewayPorts[0] !== port
-            )
-              throw new PersonVmError('EGRESS_BINDING_INVALID');
+            const receipt = accountGatewayReceipt(binding, row);
             await assertNoPreviousWorker(diskRoot, active);
             const native = providers!.native;
             const mount = await providers!.disk.verifyAttachedMount(
@@ -1255,6 +1253,7 @@ export function createProductionPersonVmHost(input: {
           recover: accountControl.recover,
           recoverPromptAcceptance: accountControl.recoverPromptAcceptance,
           restoreEgress: restoreAccountEgress,
+          recoverDetachedVm,
           upgradeInProgress: () =>
             upgradeDraining || upgradeDrained !== undefined,
           idle: {
@@ -2370,6 +2369,8 @@ export function createProductionPersonVmHost(input: {
                         dispatch,
                         tx,
                       ),
+                    recoverDetachedVm: (requestId, active, authorize) =>
+                      recoverDetachedVm(binding, requestId, active, authorize),
                     assertNoCommittedWake,
                   });
                 const startup = requireStartup();

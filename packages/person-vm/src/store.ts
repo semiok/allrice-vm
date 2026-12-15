@@ -1024,12 +1024,21 @@ export class PostgresPersonVmStore implements PersonVmStore {
     }
   }
 
-  /** Restoring a host-local listener uses the lifecycle mutex but never
-   * writes a durable physical lease. Losing this Worker cannot strand one. */
+  /** Restoring a host-local listener or confirming a detached crash uses
+   * the lifecycle mutex without publishing a durable physical lease. */
   async withRunningGatewayFence<T>(
     binding: PersonVmBinding,
     signal: AbortSignal,
-    work: (row: VmRecord, scope: PersonVmStartingScope) => Promise<T>,
+    work: (
+      row: VmRecord,
+      scope: PersonVmStartingScope & {
+        recordDetachedCrash(
+          requestId: string,
+          authorize: (tx: postgres.TransactionSql) => Promise<void>,
+          stopAccountHost: (tx: postgres.TransactionSql) => Promise<void>,
+        ): Promise<void>;
+      },
+    ) => Promise<T>,
   ): Promise<T> {
     signal.throwIfAborted();
     const session = new VmSqlSession(this.openSql());
@@ -1037,11 +1046,12 @@ export class PostgresPersonVmStore implements PersonVmStore {
     const active = activeLink.signal;
     const sql = session.client;
     const personId = binding.personId.toLowerCase();
-    const read = async () => {
+    const read = async (tx?: postgres.TransactionSql) => {
       active.throwIfAborted();
+      const reader = tx ?? sql;
       const [stored] = await session.query(
-        () =>
-          sql`select * from person_virtual_machines where person_id=${personId}`,
+        () => reader`select * from person_virtual_machines where person_id=${personId}
+          ${tx ? tx`for update nowait` : sql``}`,
       );
       assertAdmissionStateOpen(stored);
       const row = stored && fromRow(stored);
@@ -1067,18 +1077,62 @@ export class PostgresPersonVmStore implements PersonVmStore {
       );
       if (!lock?.locked) throw new PersonVmError('LEASE_CONFLICT');
       const before = await read();
+      const assertCurrent = async (tx?: postgres.TransactionSql) => {
+        const current = await read(tx);
+        if (
+          current.diskTier !== before.diskTier ||
+          !isDeepStrictEqual(current.egressReceipt, before.egressReceipt) ||
+          !isDeepStrictEqual(current.gatewayPorts, before.gatewayPorts)
+        )
+          throw new PersonVmError('LEASE_LOST');
+        return current;
+      };
       return await PostgresPersonVmStore.withDedicatedReads(() =>
         work(before, {
           binding: bindingOf(before),
           signal: active,
           async assertCurrent() {
-            const current = await read();
-            if (
-              current.diskTier !== before.diskTier ||
-              !isDeepStrictEqual(current.egressReceipt, before.egressReceipt) ||
-              !isDeepStrictEqual(current.gatewayPorts, before.gatewayPorts)
-            )
-              throw new PersonVmError('LEASE_LOST');
+            await assertCurrent();
+          },
+          recordDetachedCrash: async (
+            requestId,
+            authorize,
+            stopAccountHost,
+          ) => {
+            // The caller has joined the disk and process observations under
+            // this mutex. Lock physical VM then A3, in the same order as
+            // admissions, so the blocker reads and both stops commit together.
+            await session.query(() =>
+              sql.begin('isolation level read committed', async (tx) => {
+                await tx`select set_config('lock_timeout', '400ms', true),
+                  set_config('statement_timeout', '1500ms', true),
+                  set_config('transaction_timeout', '5000ms', true)`;
+                await authorize(tx);
+                const current = await assertCurrent(tx);
+                const [permit] =
+                  await tx`select 1 from person_vm_admission_permits
+                  where person_id=${personId} limit 1`;
+                if (current.holds.length || permit)
+                  throw new PersonVmError('ACTIVITY_UNKNOWN');
+                await stopAccountHost(tx);
+                const [saved] = await stateWithAudit(
+                  tx,
+                  tx`update person_virtual_machines set phase='stopped',
+                    egress_receipt=null,stopped_at=clock_timestamp(),updated_at=now()
+                    where person_id=${personId} and lease_owner is null
+                    returning vm_id,person_id,organization_id,lease_epoch`,
+                  { requestId, action: 'stop', result: 'succeeded' },
+                  this.capacity !== undefined,
+                );
+                if (!saved) throw new PersonVmError('LEASE_LOST');
+                await insertVmAudit(tx, current, {
+                  requestId,
+                  action: 'stop.crash-detached',
+                  result: 'succeeded',
+                });
+                active.throwIfAborted();
+              }),
+            );
           },
         }),
       );

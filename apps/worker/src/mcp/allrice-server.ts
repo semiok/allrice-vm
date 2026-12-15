@@ -30,12 +30,13 @@ import {
   WorkspaceDocumentReadArgsSchema,
   type DeliveryFormat,
   type ExecutionGeneration,
-  type NativeOfficeExportSchema,
-  type OfficePdfExportSchema,
+  NativeOfficeExportSchema,
+  OfficePdfExportSchema,
   type ReferenceReadInput,
   type RequestContext,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { toToolJsonSchema } from '../tool-broker/tool-json-schema.js';
 import { riceToolDefinitions } from '../tool-broker/definitions.js';
 
 /** Host API version, not a guest-supplied authorization or business schema. */
@@ -242,8 +243,8 @@ const deliverableRead = DeliverableReadInputProjectionSchema.extend({
 const deliverySourceSchema = riceToolDefinitions.find(
   (tool) => tool.name === 'workspace.export.create',
 )!.inputSchema;
-// Preserve the complete wire JSON, including nested oneOf/allOf/defaults and
-// refinements. SDK parsing checks its MCP shape without projecting a subset.
+// Preserve the complete wire JSON, including nested oneOf/allOf/defaults.
+// The call handler also runs refinements that JSON Schema cannot represent.
 // This also removes undefined-only implementation properties that have no
 // representation on the wire and reconciles the schema libraries' TS types.
 const deliveryWireSchema: unknown = JSON.parse(
@@ -264,7 +265,7 @@ const rememberSchema = ToolSchema.shape.inputSchema.parse(rememberWireSchema);
 // The strict text/image branches remain intact; MCP requires an object root
 // even when the source contract is a discriminated union.
 const archiveReadSchema = ToolSchema.shape.inputSchema.parse({
-  ...z.toJSONSchema(referenceArchiveRead, { io: 'input' }),
+  ...toToolJsonSchema(referenceArchiveRead, { io: 'input' }),
   type: 'object',
 });
 const tools: Tool[] = [
@@ -272,14 +273,14 @@ const tools: Tool[] = [
     name: 'identity_read',
     description: 'Read the current non-secret AllRice identity display.',
     inputSchema: ToolSchema.shape.inputSchema.parse(
-      z.toJSONSchema(identityInput),
+      toToolJsonSchema(identityInput),
     ),
     annotations: { readOnlyHint: true },
   },
   {
     name: 'reference_read',
     description: 'Read an authorized exact enterprise-material revision.',
-    inputSchema: z.toJSONSchema(referenceRead, {
+    inputSchema: toToolJsonSchema(referenceRead, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -287,7 +288,7 @@ const tools: Tool[] = [
   {
     name: 'memory_read',
     description: 'Read the issued confirmed-memory ordinal for this execution.',
-    inputSchema: z.toJSONSchema(
+    inputSchema: toToolJsonSchema(
       MemoryOrdinalInputSchema,
     ) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -301,7 +302,7 @@ const tools: Tool[] = [
   {
     name: 'reference_search',
     description: 'Search currently authorized enterprise materials.',
-    inputSchema: z.toJSONSchema(ReferenceSearchInputSchema, {
+    inputSchema: toToolJsonSchema(ReferenceSearchInputSchema, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -309,7 +310,7 @@ const tools: Tool[] = [
   {
     name: 'reference_read_image',
     description: 'Read an authorized exact enterprise-material image.',
-    inputSchema: z.toJSONSchema(referenceImage, {
+    inputSchema: toToolJsonSchema(referenceImage, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -317,7 +318,7 @@ const tools: Tool[] = [
   {
     name: 'reference_archive_list',
     description: 'List the directory of an authorized exact reference archive.',
-    inputSchema: z.toJSONSchema(referenceArchiveList, {
+    inputSchema: toToolJsonSchema(referenceArchiveList, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -331,7 +332,7 @@ const tools: Tool[] = [
   {
     name: 'deliverable_document_read',
     description: 'Read a currently authorized deliverable document.',
-    inputSchema: z.toJSONSchema(deliverableDocumentRead, {
+    inputSchema: toToolJsonSchema(deliverableDocumentRead, {
       io: 'input',
     }) as Tool['inputSchema'],
     annotations: { readOnlyHint: true },
@@ -346,7 +347,7 @@ const tools: Tool[] = [
     name: 'deliverable_read',
     description: 'Read an authorized exact deliverable object and checksum.',
     inputSchema: ToolSchema.shape.inputSchema.parse(
-      z.toJSONSchema(deliverableRead, { io: 'input' }),
+      toToolJsonSchema(deliverableRead, { io: 'input' }),
     ),
     annotations: { readOnlyHint: true },
   },
@@ -632,6 +633,17 @@ export function createAllriceMcpServer(
               'Invalid deliverable arguments',
             );
           const { parentObjectId, ...delivery } = validated.data;
+          if (delivery.python !== undefined)
+            NativeOfficeExportSchema.parse(delivery.python);
+          if (delivery.officePdf !== undefined)
+            OfficePdfExportSchema.parse(delivery.officePdf);
+          if (
+            parentObjectId === nilObjectId &&
+            (delivery.changeSummary !== undefined ||
+              typeof delivery.python?.changeSummary === 'string' ||
+              typeof delivery.python?.sourceObjectId === 'string')
+          )
+            ToolObjectIdSchema.parse(parentObjectId);
           result = await services!.deliverableCreate!(
             scope,
             parentObjectId === nilObjectId ? delivery : validated.data,

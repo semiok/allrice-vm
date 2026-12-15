@@ -19,7 +19,17 @@ import {
   ReferenceSelectionErrorSchema,
 } from '@allrice/contracts';
 import { z } from 'zod';
-import { riceToolDefinitions } from '../tool-broker/definitions.js';
+import {
+  researchToolArgumentSchemas,
+  riceToolDefinitions,
+} from '../tool-broker/definitions.js';
+import { platformRepairToolDefinition } from '../jobs/platform-repair.js';
+import { platformRepositoryReviewToolDefinition } from '../jobs/platform-repository-review.js';
+import { platformTechnicalToolDefinition } from '../jobs/platform-technical.js';
+import { accountBrandMediaDescriptor } from '../native-web/account-guest-artifacts.js';
+import { createAccountGuestDelegationTool } from '../native-web/account-capabilities/guest-control.js';
+import { productionNativeMemoryToolDefinitions } from '../person-vm/production-native-memory.js';
+import { vocationalTools } from '../person-vm/production-vocational-tools.js';
 import {
   ALLRICE_MCP_CONTRACT_VERSION,
   createAllriceMcpServer,
@@ -1684,6 +1694,117 @@ describe('AllRice native SDK MCP managed boundary (contract fixtures, no product
   });
 });
 
+/** Require ordinary groups, portable escapes and RE2's repetition bounds. */
+function assertToolPatterns(node: unknown, path: string) {
+  if (!node || typeof node !== 'object') return;
+  function check(pattern: unknown, at: string) {
+    expect(typeof pattern, at).toBe('string');
+    if (typeof pattern !== 'string') return;
+    expect(pattern, at).not.toContain('(?');
+    expect(pattern, at).not.toMatch(/\[\^?\]/);
+    expect(pattern, at).toMatch(
+      /^(?:[\x20-\x5b\x5d-\x7e]|\\[dDsSwWnrt.^$|?*+()[\]{}\\/-])*$/,
+    );
+    for (const [, min, max] of pattern.matchAll(/\{(\d+)(?:,(\d*))?\}/g))
+      expect(Math.max(Number(min), Number(max || 0)), at).toBeLessThanOrEqual(
+        1000,
+      );
+    expect(() => new RegExp(pattern, 'u'), at).not.toThrow();
+  }
+  for (const [key, value] of Object.entries(node)) {
+    const at = `${path}.${key}`;
+    if (key === 'pattern') check(value, at);
+    if (key === 'patternProperties' && value && typeof value === 'object')
+      for (const pattern of Object.keys(value)) check(pattern, at);
+    assertToolPatterns(value, at);
+  }
+}
+
+it('keeps the complete built-in model and MCP tool catalogs in the portable pattern subset', async () => {
+  const f = extensionFixture();
+  const { client } = await connect({
+    ...f,
+    services: { ...f.services, deliverableRead: async () => ({ content: [] }) },
+  });
+  const { tools } = await client.listTools();
+  expect(tools).toHaveLength(11);
+  const nativeOwnerPath = '../../dsh/allrice-native-web-owner.mjs';
+  const { observeScienceProxyCalls } = await import(nativeOwnerPath);
+  let scienceTool: { name: string; parameters: unknown } | undefined;
+  const science = observeScienceProxyCalls(
+    {
+      tools: {
+        register(tool: NonNullable<typeof scienceTool>) {
+          scienceTool = tool;
+          return () => {};
+        },
+      },
+    },
+    'fixture',
+    new AbortController().signal,
+    () => null,
+    {
+      enabled: true,
+      origin: 'http://127.0.0.1',
+      capability: 'fixture',
+    },
+  );
+  expect(scienceTool?.name).toBe('materials_project_query');
+  assertToolPatterns(scienceTool?.parameters, 'materials_project_query');
+  science.dispose();
+  const teamTool = createAccountGuestDelegationTool(
+    {} as Parameters<typeof createAccountGuestDelegationTool>[0],
+    {} as Parameters<typeof createAccountGuestDelegationTool>[1],
+    new AbortController().signal,
+    z,
+    { readOrigin: () => null, assertAgent: () => {} },
+  )('fixture', 1);
+  for (const tool of [
+    ...tools,
+    ...riceToolDefinitions,
+    platformRepairToolDefinition,
+    platformRepositoryReviewToolDefinition,
+    platformTechnicalToolDefinition,
+  ])
+    assertToolPatterns(tool.inputSchema, tool.name);
+  for (const tool of [
+    ...vocationalTools,
+    ...productionNativeMemoryToolDefinitions(),
+    teamTool,
+    accountBrandMediaDescriptor.readTool,
+    accountBrandMediaDescriptor.writeTool,
+  ])
+    assertToolPatterns(tool.parameters, 'name' in tool ? tool.name : tool.id);
+});
+
+it('rejects reserved tool identities in Zod while publishing portable wire formats', () => {
+  expect(
+    ToolObjectIdSchema.safeParse('00000000-0000-0000-0000-000000000000')
+      .success,
+  ).toBe(false);
+  expect(ToolChecksumSchema.safeParse('sha256:' + '0'.repeat(64)).success).toBe(
+    false,
+  );
+  expect(ToolObjectIdSchema.safeParse(id(1)).success).toBe(true);
+  expect(ToolChecksumSchema.safeParse(pin.checksum).success).toBe(true);
+  expect(z.toJSONSchema(ToolObjectIdSchema)).toMatchObject({ format: 'uuid' });
+  expect(z.toJSONSchema(ToolChecksumSchema)).toMatchObject({
+    pattern: '^sha256:[a-f0-9]{64}$',
+  });
+});
+
+it('preserves the exact WeChat host validation after projecting its URL schema', () => {
+  const schema = researchToolArgumentSchemas['wechat.article.read'];
+  expect(
+    schema.safeParse({ url: 'HTTPS://MP.WEIXIN.QQ.COM:443/s/a' }).success,
+  ).toBe(true);
+  for (const url of [
+    'https://mp.weixin.qq.com.evil.example/s/a',
+    'http://mp.weixin.qq.com/s/a',
+  ])
+    expect(schema.safeParse({ url }).success).toBe(false);
+});
+
 it('fuzzes all 11 independently registered MCP schemas and SDK dispatch paths', async () => {
   const f = extensionFixture();
   const deliverableRead = vi.fn<AllriceMcpDeliverableRead>(async () => ({
@@ -1703,6 +1824,7 @@ it('fuzzes all 11 independently registered MCP schemas and SDK dispatch paths', 
       input: Record<string, unknown>;
       field: string;
       accepted?: unknown[];
+      runtimeOnly?: unknown[];
     }
   > = {
     identity_read: { input: {}, field: 'objectId', accepted: [undefined] },
@@ -1711,9 +1833,17 @@ it('fuzzes all 11 independently registered MCP schemas and SDK dispatch paths', 
       input: { action: 'remember', summary: 'user fact' },
       field: 'action',
     },
-    reference_read: { input: pin, field: 'revisionId' },
-    reference_read_image: { input: pin, field: 'checksum' },
-    reference_archive_list: { input: pin, field: 'digest' },
+    reference_read: { input: pin, field: 'revisionId', runtimeOnly: [nil] },
+    reference_read_image: {
+      input: pin,
+      field: 'checksum',
+      runtimeOnly: [zero],
+    },
+    reference_archive_list: {
+      input: pin,
+      field: 'digest',
+      runtimeOnly: [zero],
+    },
     reference_archive_read: {
       input: extensionCases[3].input,
       field: 'entryId',
@@ -1726,10 +1856,12 @@ it('fuzzes all 11 independently registered MCP schemas and SDK dispatch paths', 
     deliverable_document_read: {
       input: { objectId: id(30) },
       field: 'objectId',
+      runtimeOnly: [nil],
     },
     deliverable_read: {
       input: { objectId: id(30), checksum: pin.checksum },
       field: 'checksum',
+      runtimeOnly: [zero],
     },
     deliverable_create: {
       input: { fileName: 'result.txt', format: 'text', content: 'result' },
@@ -1750,7 +1882,7 @@ it('fuzzes all 11 independently registered MCP schemas and SDK dispatch paths', 
       expect(
         validate(input).valid,
         `${name} ${row.field} ${String(value)}`,
-      ).toBe(accepted);
+      ).toBe(accepted || row.runtimeOnly?.includes(value) === true);
       const result = client.callTool({ name, arguments: input });
       if (accepted)
         await expect(result).resolves.toMatchObject({
@@ -1789,5 +1921,26 @@ it('fuzzes all 11 independently registered MCP schemas and SDK dispatch paths', 
       },
     }),
   ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+
+  for (const args of [
+    {
+      fileName: 'pdf',
+      format: 'pdf',
+      officePdf: { objectId: nil, checksum: pin.checksum },
+    },
+    {
+      fileName: 'pdf',
+      format: 'pdf',
+      officePdf: { objectId: id(30), checksum: zero },
+    },
+    {
+      fileName: 'xlsx',
+      format: 'xlsx',
+      python: { script: 'print(1)', inputs: [], sourceObjectId: nil },
+    },
+  ])
+    await expect(
+      client.callTool({ name: 'deliverable_create', arguments: args }),
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
   expect(f.services.deliverableCreate).toHaveBeenCalledTimes(2);
 });

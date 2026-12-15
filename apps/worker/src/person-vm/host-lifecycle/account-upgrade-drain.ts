@@ -26,6 +26,7 @@ import {
 } from '@allrice/person-vm';
 import type { StageAAccountControlPort } from '../../native-web/account-runtime.js';
 import type { BusinessTransaction } from '../production-dentry-business.js';
+import type { AccountCrashStopAuthority } from './account-crash-recovery.js';
 import {
   joinAccountUpgradeReads,
   withAccountUpgradeDatabase,
@@ -341,8 +342,14 @@ export function stopAccountForUpgrade(input: {
     tx?: BusinessTransaction,
   ): Promise<void>;
   assertNoCommittedWake(signal: AbortSignal): Promise<void>;
+  recoverDetachedVm?(
+    requestId: string,
+    signal: AbortSignal,
+    authorize: AccountCrashStopAuthority,
+  ): Promise<boolean>;
 }) {
   const requestId = randomUUID();
+  const { recoverDetachedVm } = input;
   const authorize = (active: AbortSignal, transaction?: BusinessTransaction) =>
     withAccountUpgradeCutover(
       getDatabase,
@@ -408,6 +415,20 @@ export function stopAccountForUpgrade(input: {
             },
           };
         },
+        recoverDetachedVm &&
+          (async (signal, row) => {
+            if (
+              row.phase === 'running' &&
+              !row.leaseOwner &&
+              row.egressReceipt &&
+              (await recoverDetachedVm(requestId, signal, (active, tx) =>
+                input.withDispatchAuthority(active, async () => {}, tx),
+              ))
+            ) {
+              closeBrowsers();
+              return 'stopped';
+            }
+          }),
       );
     }),
   );

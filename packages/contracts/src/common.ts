@@ -3,12 +3,17 @@ import { z } from 'zod';
 export const UuidSchema = z.string().uuid();
 export const nilObjectId = '00000000-0000-0000-0000-000000000000';
 // Exact tool references cannot use reserved placeholder identities.
-export const ToolObjectIdSchema = UuidSchema.regex(
-  /^(?!00000000-0000-0000-0000-000000000000$)/,
+export const ToolObjectIdSchema = UuidSchema.refine(
+  (id) => id !== nilObjectId,
+  'An existing object ID is required',
 );
 export const ToolChecksumSchema = z
   .string()
-  .regex(/^sha256:(?!0{64}$)[a-f0-9]{64}$/);
+  .regex(/^sha256:[a-f0-9]{64}$/)
+  .refine(
+    (checksum) => checksum !== `sha256:${'0'.repeat(64)}`,
+    'A nonzero SHA-256 checksum is required',
+  );
 // Only a create contract can accept the former NIL-as-omitted spelling.
 export const NewExportParentSchema = UuidSchema.optional().transform((id) =>
   id === nilObjectId ? undefined : id,

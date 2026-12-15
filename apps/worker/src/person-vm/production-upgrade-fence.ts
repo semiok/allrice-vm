@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFile, realpath } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 import { PersonVmError } from '@allrice/person-vm';
 
@@ -53,6 +53,7 @@ async function listenerCount(port: number, signal: AbortSignal) {
 export async function assertNoPreviousWorker(
   diskRoot: string,
   signal: AbortSignal,
+  offlineVm?: { vmId: string; nativeBinary: string },
 ) {
   if (process.platform !== 'darwin')
     throw new PersonVmError('ACTIVITY_UNKNOWN');
@@ -77,15 +78,34 @@ export async function assertNoPreviousWorker(
   const current = await realpath(diskRoot);
   const legacy = join(homedir(), 'allrice-dev-releases') + '/';
   for (const entry of processes) {
+    if (!entry) continue;
+    const command = entry[4] ?? '';
+    const executable = entry[3];
     if (
-      !entry ||
+      offlineVm &&
+      (executable === 'msb' || executable === basename(offlineVm.nativeBinary))
+    ) {
+      // The pinned macOS runtime is `msb machine --name <sandbox>`.
+      // Only a positively identified, different AllRice VM can be ignored.
+      const name =
+        /\smachine\s+--name\s+(allrice-[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}(-web)?)(\s|$)/.exec(
+          command,
+        )?.[1];
+      if (
+        !name ||
+        name === `allrice-${offlineVm.vmId}` ||
+        name === `allrice-${offlineVm.vmId}-web`
+      )
+        throw new PersonVmError('ACTIVITY_UNKNOWN');
+    }
+    if (
       Number(entry[1]) !== ourUid ||
       Number(entry[2]) === process.pid ||
       !/^node(?:js)?$/i.test(entry[3] ?? '')
     )
       continue;
     const release = /(?:^|\s)(\S+)\/apps\/worker\/dist\/index\.js(?:\s|$)/.exec(
-      entry[4] ?? '',
+      command,
     )?.[1];
     if (!release || release.startsWith(legacy)) continue;
     const other = await (async () => {

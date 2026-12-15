@@ -46,7 +46,7 @@ const modelPair = PersonalMemoryPairSchema.extend({
       // The writer measures the normalized summary, excluding outer space.
       {
         type: 'string',
-        pattern: `^\\s*\\S(?:[\\s\\S]{0,${personalMemorySummaryMaximum - 2}}\\S)?\\s*$`,
+        pattern: `^\\s*\\S([\\s\\S]{0,${personalMemorySummaryMaximum - 2}}\\S)?\\s*$`,
       },
     ],
   }),
