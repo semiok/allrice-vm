@@ -28,7 +28,8 @@ function failureCategory(exec: ToolExecution, result: ToolExecutionResult) {
     const category =
       code && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'TOOL_ERROR';
     const fields = result.error.info?.reason;
-    return fields &&
+    return exec.name.startsWith('mcp__allrice__vocational_') &&
+      fields &&
       /^allrice-input-fields:[a-z][a-z0-9_]{0,63}(,[a-z][a-z0-9_]{0,63}){0,15}$/i.test(
         fields,
       )

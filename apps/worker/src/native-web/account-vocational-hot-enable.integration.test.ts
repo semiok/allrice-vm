@@ -3029,6 +3029,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let revokedTeam:
         Awaited<ReturnType<typeof changeTeamTaskPlugin>> | undefined;
       await queue.configureAccount(user, 3);
+      await change('enable', secondColleague.id);
       const revokeWithMembers = await prompt(
         false,
         false,
@@ -3074,7 +3075,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         if (!receipt)
           throw Error('Missing member acceptance before issuer revocation');
         expect(await queue.accepted(host, task, receipt)).toBe(true);
-        await waitForPromptFact(waiting.promise, signal);
+        await waitForPromptFact(
+          Promise.race([waiting.promise, firstError.promise]),
+          AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+        ).catch((cause: unknown) => {
+          throw Error(
+            `Member ${index} did not reach the revocation gate after ${member.turn.frames} model requests`,
+            { cause },
+          );
+        });
         memberTurns.push(member);
       }
       expect(memberTurns.map(({ turn }) => turn.frames)).toEqual([0, 1]);

@@ -5040,6 +5040,9 @@ it('counts final vocational and MCP results once, in dispatch order, and joins s
           info: {
             name: 'Error',
             code: unknown ? 'TOOL_OUTCOME_UNKNOWN' : 'TOOL_INPUT_INVALID',
+            ...(id.startsWith('field_') && {
+              reason: 'allrice-input-fields:' + id.split('-')[0]!.slice(6),
+            }),
           },
         }),
       },
@@ -5072,6 +5075,9 @@ it('counts final vocational and MCP results once, in dispatch order, and joins s
     await call(b, vocational, 'invalid-1');
     await call(a, vocational, 'invalid-2');
     await call(a, vocational, 'success');
+    for (const field of ['fileName', 'format', 'content'])
+      await call(a, vocational, `field_${field}-1`);
+    expect(a.cancel).not.toHaveBeenCalled();
     await call(a, vocational, 'invalid-3');
     await call(a, vocational, 'invalid-4');
     expect(a.cancel).not.toHaveBeenCalled();
