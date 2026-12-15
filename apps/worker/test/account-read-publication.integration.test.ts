@@ -1773,7 +1773,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         for (const [command, epoch] of [
           ['read-ant-collab-grant', f.epoch],
           ['read-subagent-grant', '00000000-0000-4000-8000-000000000001'],
-        ]) {
+        ] as const) {
           const response = await postAccountGuestControl(
             reverse.config,
             command,
