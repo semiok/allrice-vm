@@ -5648,6 +5648,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '去对话使用', exact: true })
               .click();
             await openTeamGuide();
+            await teamGuide
+              .getByText('对当前会话生效，随时可以在这里或输入框下方关闭。')
+              .waitFor();
             const retry = teamGuide.getByRole('button', {
               name: '重新读取团队任务',
             });
@@ -5663,7 +5666,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await composerBehindTeamGuide
               .and(page.locator(':disabled'))
               .waitFor();
-            const pendingRetry = await holdTeamRpc(isTeamRead);
+            // Background renewal can start before the retry button receives
+            // the click. Park the first read after the actual user action.
+            let retryClicked = false;
+            await page.exposeFunction('markFixtureTeamRetryClick', () => {
+              retryClicked = true;
+            });
+            await teamGuide.evaluate((dialog) => {
+              dialog.addEventListener(
+                'click',
+                ({ target }) => {
+                  if (
+                    target instanceof Element &&
+                    target.closest('button')?.textContent?.trim() ===
+                      '重新读取团队任务'
+                  )
+                    void (
+                      window as Window & {
+                        markFixtureTeamRetryClick(): Promise<void>;
+                      }
+                    ).markFixtureTeamRetryClick();
+                },
+                { capture: true },
+              );
+            });
+            const pendingRetry = await holdTeamRpc(
+              (request) => retryClicked && isTeamRead(request),
+            );
             try {
               await retry.click();
               await pendingRetry.entered;

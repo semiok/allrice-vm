@@ -44,7 +44,7 @@ export function EmployeeTeamTaskGuide({
             onCheckedChange={change}
           />
         </div>
-        <p>对当前员工的所有会话生效，随时可以在这里或输入框下方关闭。</p>
+        <p>对当前会话生效，随时可以在这里或输入框下方关闭。</p>
         <blockquote>{example}</blockquote>
         {error && <StatusNotice tone="danger">{error}</StatusNotice>}
       </div>
