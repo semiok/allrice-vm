@@ -12,6 +12,7 @@ import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
+  ServiceBuildManifestSchema,
   prepareServiceBuildManifest,
   readSealedPersonVmHostConfiguration,
   readServicePersonVmEmployeePortSlots,
@@ -121,6 +122,39 @@ it('measures actual service files and transitive compiled packages; roles share 
   expect(web?.pid).toBe(process.pid);
   expect(worker?.protocols.releaseAdmission).toBe('disabled');
 });
+it('seals and verifies 25,000 files and rejects a 25,001st file', async () => {
+  const f = await fixture();
+  const { sourceSha, sourceTree } = f.manifest;
+  const source = { root: f.root, sourceSha, sourceTree };
+  const path = (index: number) => `apps/web/.next/static/chunk-${index}.js`;
+  const extraFiles = 25_000 - f.manifest.files.length;
+  for (let index = 0; index < extraFiles; index += 64) {
+    await Promise.all(
+      Array.from({ length: Math.min(64, extraFiles - index) }, (_, offset) =>
+        writeFile(join(f.root, path(index + offset)), ''),
+      ),
+    );
+  }
+
+  const manifest = await prepareServiceBuildManifest(source);
+  expect(manifest.files).toHaveLength(25_000);
+  const json = JSON.stringify(manifest, null, 2) + '\n';
+  expect(Buffer.byteLength(json)).toBeGreaterThan(4 * 1024 ** 2);
+  await writeFile(join(f.root, '.local/dev-build-identity.json'), json);
+  expect((await f.verify('web'))?.manifestDigest).toBe(manifest.manifestDigest);
+
+  const overflow = path(extraFiles);
+  expect(
+    ServiceBuildManifestSchema.safeParse({
+      ...manifest,
+      files: [...manifest.files, { ...manifest.files[0]!, path: overflow }],
+    }).error?.issues,
+  ).toMatchObject([{ code: 'too_big', path: ['files'], maximum: 25_000 }]);
+  await writeFile(join(f.root, overflow), '');
+  await expect(prepareServiceBuildManifest(source)).rejects.toThrow(
+    'DEV_BUILD_IDENTITY_INVALID',
+  );
+}, 60_000);
 it('cannot obtain verified identity from a correct release env SHA with an absent or swapped manifest', async () => {
   const f = await fixture();
   await expect(f.verify('web', 'c'.repeat(40))).rejects.toThrow(

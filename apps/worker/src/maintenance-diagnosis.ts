@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { LocalCommandOutputFilter } from '@allrice/project-runtime';
 import {
   DataAccessError,
+  MAX_SERVICE_BUILD_MANIFEST_BYTES,
   repositoryDigest,
   technicalDigest,
   repositoryCatalog,
@@ -70,7 +71,7 @@ export async function captureMaintenanceDiagnosticRuntime(
     const manifestBytes = await readFile(
       root + '/.local/dev-build-identity.json',
     );
-    if (manifestBytes.length > 4 * 1024 ** 2) return null;
+    if (manifestBytes.length > MAX_SERVICE_BUILD_MANIFEST_BYTES) return null;
     const manifest = ServiceBuildManifestSchema.parse(
       JSON.parse(manifestBytes.toString('utf8')),
     );
