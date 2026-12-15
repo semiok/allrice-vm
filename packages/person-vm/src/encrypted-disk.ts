@@ -17,10 +17,15 @@ import { PersonVmError } from './contract.ts';
 import {
   DiskStorageVolume,
   matchesDiskFile,
+  matchesStockManifest,
   readDiskManifest,
+  readStockFileReceipts,
   type DiskManifest,
+  type StorageVolume,
+  type VolumeFileReceipt,
 } from './disk-file-identity.ts';
 import {
+  DiskPoolLedger,
   missing,
   privatePersonVmDirectory,
   syncDiskPoolDirectory,
@@ -33,6 +38,13 @@ type EraseOptions = Readonly<{
   identitySha256: string | null;
   beforeErase(mount: string): Promise<void>;
 }>;
+type StockDeletionProof = Readonly<{
+  image: PersonVmDiskIdentity;
+  manifest: NonNullable<Awaited<ReturnType<typeof readDiskManifest>>>;
+  key: PersonVmDiskIdentity;
+  imageVolumeUuid: string;
+  keyVolumeUuid: string;
+}>;
 export type PersonVmDiskInspection =
   | Readonly<{ state: 'absent' | 'unknown' }>
   | Readonly<{ state: 'ready'; disk: PersonDisk; identitySha256?: string }>;
@@ -43,6 +55,7 @@ type DiskImageInfo = {
   }[];
 };
 export type PersonVmDiskIdentity = Readonly<{ device: string; inode: string }>;
+export type VerifiedDiskImage = VolumeFileReceipt & { legacyDevice?: string };
 type MountState =
   | Readonly<{ state: 'unknown' }>
   | Readonly<{ state: 'absent' }>
@@ -50,11 +63,18 @@ type MountState =
 type PersonVmMountInspection =
   | Readonly<{ state: 'unknown' }>
   | (Exclude<MountState, { state: 'unknown' }> &
-      Readonly<{ image: PersonVmDiskIdentity }>);
+      Readonly<{
+        image: PersonVmDiskIdentity;
+        imageReceipt?: VerifiedDiskImage;
+      }>);
 export type PersonVmAttachedMountInspection =
   | Readonly<{ state: 'unknown' }>
   | (Exclude<MountState, { state: 'unknown' }> &
-      Readonly<{ disk: PersonDisk; image: PersonVmDiskIdentity }>);
+      Readonly<{
+        disk: PersonDisk;
+        image: PersonVmDiskIdentity;
+        imageReceipt?: VerifiedDiskImage;
+      }>);
 export type PersonVmAttachedMountExpected =
   | Readonly<{
       tier?: PersonDisk['tier'];
@@ -96,11 +116,13 @@ export interface PersonVmDiskPort {
   create(
     disk: PersonDisk,
     signal: AbortSignal,
+    beforeKeyWrite?: () => Promise<void>,
   ): Promise<PersonVmDiskIdentity | void>;
   attach(
     disk: PersonDisk,
     signal: AbortSignal,
     beforeDispatch?: () => void,
+    beforeReceiptUpgrade?: () => Promise<void>,
   ): Promise<string>;
   verifyAttachedMount?(
     disk: PersonDisk,
@@ -172,6 +194,8 @@ async function privateFileIds(
 
 /** Dedicated host directory only. Never use a DSH plugin storageDir or guest path. */
 export class FilePersonVmKeyStore implements PersonVmKeyStore {
+  private volume?: DiskStorageVolume;
+
   constructor(private readonly root: string) {}
   filePath(id: string) {
     return join(this.root, `${checkedId(id)}.key`);
@@ -228,6 +252,30 @@ export class FilePersonVmKeyStore implements PersonVmKeyStore {
   async delete(id: string) {
     await rm(this.filePath(id), { force: true });
   }
+  async fileIdentity(id: string, signal: AbortSignal, run: CommandRunner) {
+    const info = await lstat(this.filePath(id), { bigint: true }).catch(
+      (error: unknown) => {
+        if (!missing(error)) throw error;
+        return null;
+      },
+    );
+    if (!info) return null;
+    const volume = await this.storageVolume(signal, run);
+    if (
+      !info.isFile() ||
+      info.nlink !== 1n ||
+      String(info.dev) !== volume.device ||
+      info.uid !== BigInt(process.getuid!()) ||
+      (info.mode & 0o7777n) !== 0o600n ||
+      info.size !== 96n
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    return { volume, inode: String(info.ino) };
+  }
+  storageVolume(signal: AbortSignal, run: CommandRunner) {
+    this.volume ??= new DiskStorageVolume(this.root, run);
+    return this.volume.read(signal);
+  }
   async confirmAbsence(id: string) {
     const root = await privatePersonVmDirectory(this.root);
     if (!root) return false;
@@ -249,6 +297,7 @@ export class FilePersonVmKeyStore implements PersonVmKeyStore {
 export class ApfsPersonVmDisk implements PersonVmDiskPort {
   private readonly run: CommandRunner;
   private readonly volume: DiskStorageVolume;
+  private readonly ledger: DiskPoolLedger;
   constructor(
     private readonly options: {
       root: string;
@@ -259,6 +308,7 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
   ) {
     this.run = options.runner ?? runCommand;
     this.volume = new DiskStorageVolume(options.root, this.run);
+    this.ledger = new DiskPoolLedger(options.root);
     if (!Number.isInteger(options.capacityGiB) || options.capacityGiB <= 0)
       throw new PersonVmError('PROVIDER_FAILED');
   }
@@ -278,6 +328,9 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
   /** Trusted adapter only. Transferring ownership requires these exact paths. */
   poolFiles(disk: PersonDisk) {
     return { image: this.image(disk), manifest: this.manifest(disk.vmId) };
+  }
+  verifyStorageVolume(signal: AbortSignal) {
+    return this.volume.read(signal);
   }
   private async command(
     args: string[],
@@ -551,6 +604,40 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     return Object.freeze({ device, inode: String(stat.ino) });
   }
+
+  private keyIdentity(vmId: string, signal: AbortSignal) {
+    if (!(this.options.keys instanceof FilePersonVmKeyStore))
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    return this.options.keys.fileIdentity(vmId, signal, this.run);
+  }
+
+  private async verifyBoundStock(
+    receipt: DiskManifest,
+    hasImage: boolean,
+    signal: AbortSignal,
+  ) {
+    if (receipt.poolClaimId === undefined) return;
+    const claim = (await this.ledger.read(signal)).bound.get(receipt.vmId);
+    if (
+      !claim ||
+      claim.intent.id !== receipt.poolClaimId ||
+      claim.source !== receipt.poolSource
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const proof = readStockFileReceipts(JSON.parse(claim.proof));
+    const key = await this.keyIdentity(receipt.vmId, signal);
+    if (
+      !matchesStockManifest(receipt, proof.image, true) ||
+      (key
+        ? !matchesDiskFile(
+            { device: key.volume.device, inode: key.inode },
+            proof.key,
+            key.volume,
+          )
+        : hasImage)
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+  }
   private async inspectExisting(
     vmId: string,
     signal: AbortSignal,
@@ -562,6 +649,7 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
         state: 'ready';
         disk: PersonDisk;
         image: PersonVmDiskIdentity;
+        imageReceipt: VerifiedDiskImage;
         identitySha256?: string;
         legacyUpgrade?: {
           receipt: DiskManifest & { version: 1 };
@@ -579,7 +667,8 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
       const warm = await this.imageIdentity({ vmId, tier: 'warm' }, device);
       const cold = await this.imageIdentity({ vmId, tier: 'cold' }, device);
       const image = warm ?? cold;
-      const receipt = await readDiskManifest(this.manifest(vmId), device);
+      const receipt = (await readDiskManifest(this.manifest(vmId), device))
+        ?.receipt;
       if (!receipt) return { state: image ? 'unknown' : 'absent' };
       if (receipt.vmId !== vmId || (warm && cold)) return { state: 'unknown' };
 
@@ -589,10 +678,11 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
         (receipt.volumeUuid && receipt.volumeUuid !== volume.volumeUuid)
       )
         return { state: 'unknown' };
+      await this.verifyBoundStock(receipt, !!image, signal);
+      const legacyDevice = receipt.device ?? receipt.legacyDevice;
       const identitySha256 = () => {
         // Keep existing deletion reviews and in-flight erasures valid after
         // upgrading the same receipt. The live volume was checked above.
-        const legacyDevice = receipt.device ?? receipt.legacyDevice;
         return createHash('sha256')
           .update(
             JSON.stringify([
@@ -604,10 +694,27 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
           )
           .digest('hex');
       };
-      if (!image)
-        return {
-          state: erasingIdentity === identitySha256() ? 'absent' : 'unknown',
-        };
+      if (!image) {
+        if (erasingIdentity !== identitySha256()) return { state: 'unknown' };
+        const key = await this.keyIdentity(vmId, signal);
+        if (key && !this.matchesErasingKey(receipt, key))
+          return { state: 'unknown' };
+        if (
+          !key &&
+          receipt.erasingKey &&
+          this.options.keys instanceof FilePersonVmKeyStore &&
+          (await this.options.keys.storageVolume(signal, this.run))
+            .volumeUuid !== receipt.erasingKey.volumeUuid
+        )
+          return { state: 'unknown' };
+        return { state: 'absent' };
+      }
+      if (receipt.erasingKey !== undefined) {
+        if (erasingIdentity !== identitySha256()) return { state: 'unknown' };
+        const key = await this.keyIdentity(vmId, signal);
+        if (!key || !this.matchesErasingKey(receipt, key))
+          return { state: 'unknown' };
+      }
       if (!matchesDiskFile(image, receipt, volume)) return { state: 'unknown' };
 
       const disk: PersonDisk = { vmId, tier: warm ? 'warm' : 'cold' };
@@ -623,6 +730,11 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
         state: 'ready',
         disk,
         image,
+        imageReceipt: Object.freeze({
+          volumeUuid: volume.volumeUuid,
+          inode: image.inode,
+          ...(legacyDevice !== undefined && { legacyDevice }),
+        }),
         ...(legacyUpgrade && { legacyUpgrade }),
         ...(includeIdentity && { identitySha256: identitySha256() }),
       };
@@ -650,7 +762,11 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     const mounted = await this.mountState(observed.disk, signal, disk);
     return mounted.state === 'unknown'
       ? mounted
-      : { ...mounted, image: observed.image };
+      : {
+          ...mounted,
+          image: observed.image,
+          imageReceipt: observed.imageReceipt,
+        };
   }
   /** Single-pass root check, container key/tier inspection, and mount state.
    * Equivalent to inspect() + inspectMount() without double hdiutil imageinfo. */
@@ -679,7 +795,12 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     const mounted = await this.mountState(observed.disk, signal, previous);
     return mounted.state === 'unknown'
       ? mounted
-      : { ...mounted, disk: observed.disk, image: observed.image };
+      : {
+          ...mounted,
+          disk: observed.disk,
+          image: observed.image,
+          imageReceipt: observed.imageReceipt,
+        };
   }
   async verifyAttachedMount(disk: PersonDisk, signal: AbortSignal) {
     const match = await this.inspectMount(disk, signal);
@@ -719,7 +840,10 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
           signal,
           key,
         ),
-      beforeKeyWrite,
+      async () => {
+        await beforeKeyWrite?.();
+        signal.throwIfAborted();
+      },
     );
     await chmod(this.image(disk), 0o600);
     const identity = await this.imageIdentity(disk, volume.device);
@@ -753,41 +877,57 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     legacy: DiskManifest & { version: 1 },
     volumeUuid: string,
     signal: AbortSignal,
+    assertCurrent?: () => Promise<void>,
   ) {
     // The physical lease covers the upgrade and attach. Keep observations
     // read-only and publish the stable receipt before the first writable mount.
     const path = this.manifest(disk.vmId);
+    const previous = await readDiskManifest(path, image.device);
+    if (!isDeepStrictEqual(legacy, previous?.receipt))
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const { device: legacyDevice, ...receipt } = legacy;
+    await assertCurrent?.();
+    await this.replaceManifest(
+      path,
+      { ...receipt, version: 2, volumeUuid, legacyDevice },
+      signal,
+      async () => {
+        const current = await this.volume.read(signal);
+        if (
+          current.device !== image.device ||
+          current.volumeUuid !== volumeUuid ||
+          !isDeepStrictEqual(
+            previous,
+            await readDiskManifest(path, current.device),
+          ) ||
+          !isDeepStrictEqual(
+            image,
+            await this.imageIdentity(disk, current.device),
+          )
+        )
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        await assertCurrent?.();
+      },
+    );
+  }
+
+  private async replaceManifest(
+    path: string,
+    receipt: DiskManifest,
+    signal: AbortSignal,
+    beforeReplace: () => Promise<void>,
+  ) {
+    signal.throwIfAborted();
     const staging = join(dirname(path), `.stage-${randomUUID()}`);
     const file = await open(staging, 'wx', 0o600);
     try {
       try {
-        const { device: legacyDevice, ...receipt } = legacy;
-        await file.writeFile(
-          JSON.stringify({
-            ...receipt,
-            version: 2,
-            volumeUuid,
-            legacyDevice,
-          } satisfies DiskManifest),
-        );
+        await file.writeFile(JSON.stringify(receipt));
         await file.sync();
       } finally {
         await file.close();
       }
-      const current = await this.volume.read(signal);
-      if (
-        current.device !== image.device ||
-        current.volumeUuid !== volumeUuid ||
-        !isDeepStrictEqual(
-          legacy,
-          await readDiskManifest(path, current.device),
-        ) ||
-        !isDeepStrictEqual(
-          image,
-          await this.imageIdentity(disk, current.device),
-        )
-      )
-        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await beforeReplace();
       signal.throwIfAborted();
       await rename(staging, path);
       await syncDiskPoolDirectory(dirname(path));
@@ -799,6 +939,7 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     disk: PersonDisk,
     signal: AbortSignal,
     beforeDispatch?: () => void,
+    beforeReceiptUpgrade?: () => Promise<void>,
   ) {
     await this.prepareDirectories(signal);
     const inspected = await this.inspectExisting(disk.vmId, signal);
@@ -812,6 +953,7 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
         receipt,
         volumeUuid,
         signal,
+        beforeReceiptUpgrade,
       );
     }
     if (!(await this.isAttached(disk, signal))) {
@@ -882,8 +1024,30 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     }
     return next;
   }
-  async delete(disk: PersonDisk, signal: AbortSignal, erase?: EraseOptions) {
+  private matchesErasingKey(
+    receipt: DiskManifest,
+    key: { volume: StorageVolume; inode: string },
+  ) {
+    return (
+      receipt.erasingKey?.volumeUuid === key.volume.volumeUuid &&
+      receipt.erasingKey.inode === key.inode
+    );
+  }
+
+  async delete(
+    disk: PersonDisk,
+    signal: AbortSignal,
+    erase?: EraseOptions,
+    stock?: StockDeletionProof,
+  ) {
     if (!erase) await this.prepareDirectories(signal);
+    const path = this.manifest(disk.vmId);
+    const root = await privatePersonVmDirectory(this.options.root);
+    const device = root && String((await lstat(root, { bigint: true })).dev);
+    const readManifest = () =>
+      device ? readDiskManifest(path, device) : Promise.resolve(null);
+    let manifest = await readManifest();
+    const key = await this.keyIdentity(disk.vmId, signal);
     const inspected = await this.inspectExisting(
       disk.vmId,
       signal,
@@ -899,6 +1063,24 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
         inspected.disk.tier !== disk.tier)
     )
       throw new PersonVmError('LEASE_LOST');
+    if (
+      stock &&
+      (inspected.state !== 'ready' ||
+        !isDeepStrictEqual(inspected.image, stock.image) ||
+        inspected.imageReceipt.volumeUuid !== stock.imageVolumeUuid ||
+        !isDeepStrictEqual(manifest, stock.manifest) ||
+        key?.volume.device !== stock.key.device ||
+        key.inode !== stock.key.inode ||
+        key.volume.volumeUuid !== stock.keyVolumeUuid)
+    )
+      throw new PersonVmError('LEASE_LOST');
+    if (
+      inspected.state === 'absent' &&
+      key &&
+      erase?.identitySha256 &&
+      (!manifest || !this.matchesErasingKey(manifest.receipt, key))
+    )
+      throw new PersonVmError('LEASE_LOST');
     const actual = inspected.state === 'ready' ? inspected.disk : disk;
     if (erase) {
       const mount = await this.verifyDeletionDetached(disk, signal);
@@ -911,16 +1093,49 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     } else if (await this.isAttached(actual, signal)) {
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     }
-    if (inspected.state === 'ready') {
+    const assertFiles = async () => {
+      if (
+        !isDeepStrictEqual(key, await this.keyIdentity(disk.vmId, signal)) ||
+        !isDeepStrictEqual(manifest, await readManifest())
+      )
+        throw new PersonVmError('LEASE_LOST');
+    };
+    const assertImage = async (image: PersonVmDiskIdentity) => {
       if (
         !isDeepStrictEqual(
-          inspected.image,
-          await this.imageIdentity(actual, inspected.image.device),
+          image,
+          await this.imageIdentity(actual, image.device),
         )
       )
         throw new PersonVmError('LEASE_LOST');
+    };
+    await assertFiles();
+    if (inspected.state === 'ready') {
+      if (!manifest || !key) throw new PersonVmError('LEASE_LOST');
+      if (erase && manifest.receipt.erasingKey === undefined) {
+        const { device: savedDevice, ...original } = manifest.receipt;
+        const receipt = {
+          ...original,
+          version: 2,
+          volumeUuid: inspected.imageReceipt.volumeUuid,
+          ...(savedDevice !== undefined && { legacyDevice: savedDevice }),
+          erasingKey: { volumeUuid: key.volume.volumeUuid, inode: key.inode },
+        } satisfies DiskManifest;
+        await this.replaceManifest(path, receipt, signal, async () => {
+          await assertFiles();
+          await assertImage(inspected.image);
+        });
+        manifest = await readManifest();
+        if (!manifest || !isDeepStrictEqual(receipt, manifest.receipt))
+          throw new PersonVmError('LEASE_LOST');
+      }
+      if (erase && !this.matchesErasingKey(manifest.receipt, key))
+        throw new PersonVmError('LEASE_LOST');
+      await assertImage(inspected.image);
+      await assertFiles();
       signal.throwIfAborted();
       await rm(this.image(actual), { force: true });
+      await syncDiskPoolDirectory(dirname(this.image(actual)));
     }
     // Never erase the completion receipt/key while either owned image remains,
     // including when the caller's persisted tier lagged a committed rename.
@@ -932,8 +1147,19 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
       }
     }
+    await assertFiles();
+    if (key) {
+      signal.throwIfAborted();
+      await this.options.keys.delete(disk.vmId);
+      if (!(await this.options.keys.confirmAbsence?.(disk.vmId)))
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+    }
+    if (
+      !isDeepStrictEqual(manifest, await readManifest()) ||
+      (await this.keyIdentity(disk.vmId, signal))
+    )
+      throw new PersonVmError('LEASE_LOST');
     signal.throwIfAborted();
-    await rm(this.manifest(disk.vmId), { force: true });
-    await this.options.keys.delete(disk.vmId);
+    if (manifest) await rm(path, { force: true });
   }
 }

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { PersonVmError } from './contract.ts';
+import { DiskVolumeUnavailable } from './disk-file-identity.ts';
 import {
   DiskPoolLedger,
   diskPoolSize,
@@ -679,6 +680,10 @@ export class PersonVmDiskPool {
     signal.throwIfAborted();
     const { ref, source } = slot.entry!;
     const stock = { ref, source, proof };
+    const remove = await options.platform.prepareStockRetirement?.(
+      stock,
+      signal,
+    );
     const retiring = await this.advanceStock(
       slot,
       { ...stock, state: 'retiring', reason },
@@ -695,13 +700,12 @@ export class PersonVmDiskPool {
     try {
       // A later owner cannot reissue a retiring slot whose actual deletion did
       // not settle. Even during shutdown, join this exact physical operation.
-      await options.platform.destroyStock(
-        stock,
-        AbortSignal.any([
-          fill.ownerSignal,
-          AbortSignal.timeout(options.cleanupTimeoutMs),
-        ]),
-      );
+      const cleanup = AbortSignal.any([
+        fill.ownerSignal,
+        AbortSignal.timeout(options.cleanupTimeoutMs),
+      ]);
+      if (remove) await remove(cleanup);
+      else await options.platform.destroyStock(stock, cleanup);
       await this.advanceStock(
         retiring,
         { ...stock, state: 'retired', reason },
@@ -801,6 +805,7 @@ export class PersonVmDiskPool {
         if (!mayHaveStorage)
           mayHaveStorage = !(
             (active.aborted && error === active.reason) ||
+            error instanceof DiskVolumeUnavailable ||
             (rejectedBeforeKey && error === rejectedBeforeKey.error)
           );
         problem = { error };

@@ -837,6 +837,75 @@ it('keeps the retained mount seal valid when the same attached filesystem is ren
       selected,
     );
   await reference(true, launch);
+  const stable = {
+    ...launch,
+    workDisk: {
+      ...workDisk,
+      accountImage: { ...workDisk.accountImage, device: '16777229' },
+      accountImageReceipt: {
+        volumeUuid: '7196ec79-3602-4c8a-bc2f-b63125c97dc4',
+        inode: workDisk.accountImage.inode,
+        legacyDevice: workDisk.accountImage.device,
+      },
+    },
+  };
+  await expect(reference(false, stable)).resolves.toBeUndefined();
+  await expect(
+    reference(false, {
+      ...stable,
+      workDisk: {
+        ...stable.workDisk,
+        accountImageReceipt: {
+          ...stable.workDisk.accountImageReceipt,
+          legacyDevice: '16777235',
+        },
+      },
+    }),
+  ).rejects.toMatchObject(failure);
+  const stableHome = join(f.dir, 'stable-home');
+  await mkdir(stableHome, { mode: 0o700 });
+  await readonlyArtifactReference(
+    stableHome,
+    binding,
+    undefined,
+    true,
+    signal,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    stable,
+  );
+  const stableReference = JSON.parse(
+    await readFile(join(stableHome, 'allrice-readonly-dsh.json'), 'utf8'),
+  );
+  expect(stableReference.launch.workDisk.accountImage).toEqual({
+    volumeUuid: stable.workDisk.accountImageReceipt.volumeUuid,
+    inode: workDisk.accountImage.inode,
+  });
+  await expect(
+    readonlyArtifactReference(
+      stableHome,
+      binding,
+      undefined,
+      false,
+      signal,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        ...stable,
+        workDisk: {
+          ...stable.workDisk,
+          accountImageReceipt: {
+            ...stable.workDisk.accountImageReceipt,
+            volumeUuid: randomUUID(),
+          },
+        },
+      },
+    ),
+  ).rejects.toMatchObject(failure);
   await expect(
     reference(false, {
       ...launch,

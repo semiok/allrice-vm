@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { RequestContext } from '@allrice/contracts';
 import { PersonVmError } from './contract.ts';
+import { DiskVolumeUnavailable } from './disk-file-identity.ts';
 import { DiskPoolLedger } from './disk-pool-ledger.ts';
 import {
   DiskPoolBudgetExceeded,
@@ -2026,6 +2027,23 @@ it('releases a known empty election when the foreground starts during platform p
     event: 'foreground-deferred',
     at: expect.any(String),
   });
+});
+
+it('releases a filling slot when volume lookup fails before writing the key', async () => {
+  const f = await fixture();
+  const failure = new DiskVolumeUnavailable();
+  f.platform.onCreatePreflight = vi.fn().mockRejectedValueOnce(failure);
+  const unmount = vi.spyOn(f.platform, 'unmountDisk');
+  await expect(f.pool.refill(signal(), { lane: 'account' })).resolves.toBe(
+    'retry',
+  );
+  expect(unmount).not.toHaveBeenCalled();
+  expect(f.platform.disks.size).toBe(0);
+  expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe(
+    'released-before-write',
+  );
+  await f.pool.refill(signal(), { lane: 'account' });
+  expect((await f.ledger.read(signal())).slots[0]?.entry?.state).toBe('ready');
 });
 
 it.each([false, true])(

@@ -1,13 +1,13 @@
 import { constants, type BigIntStats } from 'node:fs';
-import { lstat, open } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { lstat, open, readdir } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { PersonVmError } from './contract.ts';
 import { missing, privatePersonVmDirectory } from './disk-pool-ledger.ts';
 import type { PersonVmDiskIdentity } from './encrypted-disk.ts';
 import { hostEnvironment, runCommand, type CommandRunner } from './process.ts';
 
 type LegacyFileReceipt = PersonVmDiskIdentity & { volumeUuid?: never };
-type VolumeFileReceipt = Readonly<{
+export type VolumeFileReceipt = Readonly<{
   volumeUuid: string;
   inode: string;
   device?: never;
@@ -17,12 +17,19 @@ export type DiskManifest = Readonly<{
   vmId: string;
   poolClaimId?: string;
   poolSource?: string;
+  erasingKey?: VolumeFileReceipt;
 }> &
   (
     | (LegacyFileReceipt & { version: 1; legacyDevice?: never })
     | (VolumeFileReceipt & { version: 2; legacyDevice?: string })
   );
 export type StorageVolume = Readonly<{ device: string; volumeUuid: string }>;
+
+export class DiskVolumeUnavailable extends PersonVmError {
+  constructor(cause?: unknown) {
+    super('PROVIDER_FAILED', { cause });
+  }
+}
 
 const decimal = (value: unknown): value is string =>
   typeof value === 'string' && /^\d+$/.test(value);
@@ -46,6 +53,34 @@ export function isDiskFileReceipt(value: unknown): value is DiskFileReceipt {
   );
 }
 
+export function readStockFileReceipts(
+  proof: { image?: unknown; key?: unknown } | null,
+) {
+  if (
+    !proof ||
+    !isDiskFileReceipt(proof.image) ||
+    !isDiskFileReceipt(proof.key) ||
+    (proof.image.volumeUuid === undefined) !==
+      (proof.key.volumeUuid === undefined)
+  )
+    invalid();
+  return { image: proof.image, key: proof.key };
+}
+
+export function matchesStockManifest(
+  receipt: DiskManifest,
+  proof: DiskFileReceipt,
+  bound = false,
+) {
+  if (receipt.inode !== proof.inode) return false;
+  if (proof.volumeUuid !== undefined)
+    return receipt.volumeUuid === proof.volumeUuid;
+  return (
+    proof.device ===
+    (bound ? (receipt.device ?? receipt.legacyDevice) : receipt.device)
+  );
+}
+
 /** A legacy match still needs the caller's key, link and offline checks. */
 export function matchesDiskFile(
   file: PersonVmDiskIdentity,
@@ -64,7 +99,7 @@ export async function readDiskManifest(
   path: string,
   device: string,
   { singleLink = false }: { singleLink?: boolean } = {},
-): Promise<DiskManifest | null> {
+) {
   const directory = await privatePersonVmDirectory(dirname(path));
   if (!directory) return null;
   if (String((await lstat(directory, { bigint: true })).dev) !== device)
@@ -100,6 +135,9 @@ export async function readDiskManifest(
         typeof receipt.poolClaimId !== 'string') ||
       (receipt.poolSource !== undefined &&
         typeof receipt.poolSource !== 'string') ||
+      (receipt.erasingKey !== undefined &&
+        (!isDiskFileReceipt(receipt.erasingKey) ||
+          receipt.erasingKey.volumeUuid === undefined)) ||
       (receipt.volumeUuid === undefined
         ? receipt.version !== 1 || receipt.legacyDevice !== undefined
         : receipt.version !== 2 ||
@@ -107,7 +145,33 @@ export async function readDiskManifest(
             !decimal(receipt.legacyDevice)))
     )
       invalid();
-    return receipt;
+    if (stat.nlink !== 1n) {
+      // A dead pool publisher can leave exactly its original staging alias.
+      if (stat.nlink !== 2n || !receipt.poolClaimId) invalid();
+      const staged = await readdir(directory);
+      let found = false;
+      for (const name of staged) {
+        if (!/^\.stage-[a-f0-9-]{36}$/.test(name)) continue;
+        const alias = await lstat(join(directory, name), {
+          bigint: true,
+        }).catch((error: unknown) => {
+          if (!missing(error)) throw error;
+          return null;
+        });
+        if (
+          alias?.isFile() &&
+          alias.dev === stat.dev &&
+          alias.ino === stat.ino &&
+          alias.nlink === 2n
+        ) {
+          found = true;
+          break;
+        }
+      }
+      // A live publisher may finish removing the staging name during readback.
+      if (!found && (await file.stat({ bigint: true })).nlink !== 1n) invalid();
+    }
+    return { receipt, file: { device, inode: String(stat.ino) } };
   } finally {
     await file.close();
   }
@@ -140,6 +204,25 @@ export class DiskStorageVolume {
       return this.cached.volume;
 
     const env = hostEnvironment(path);
+    const volumeUuid = await this.resolve(path, root, env, signal).catch(
+      (cause: unknown) => {
+        signal.throwIfAborted();
+        throw new DiskVolumeUnavailable(cause);
+      },
+    );
+    signal.throwIfAborted();
+    if (!sameDirectory(root, await lstat(path, { bigint: true }))) invalid();
+    const volume = Object.freeze({ device: String(root.dev), volumeUuid });
+    this.cached = { root, volume };
+    return volume;
+  }
+
+  private async resolve(
+    path: string,
+    root: BigIntStats,
+    env: Record<string, string>,
+    signal: AbortSignal,
+  ) {
     let volumeUuid: unknown;
     if (process.platform === 'darwin') {
       // diskutil accepts mountpoints and device nodes, not arbitrary paths.
@@ -203,14 +286,7 @@ export class DiskStorageVolume {
       const id = filesystems[0].uuid;
       volumeUuid = typeof id === 'string' ? id.toLowerCase() : id;
     }
-    signal.throwIfAborted();
-    if (
-      !uuid(volumeUuid) ||
-      !sameDirectory(root, await lstat(path, { bigint: true }))
-    )
-      invalid();
-    const volume = Object.freeze({ device: String(root.dev), volumeUuid });
-    this.cached = { root, volume };
-    return volume;
+    if (!uuid(volumeUuid)) invalid();
+    return volumeUuid;
   }
 }

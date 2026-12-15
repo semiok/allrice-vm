@@ -9,7 +9,6 @@ import {
   rename,
   rm,
   symlink,
-  unlink,
   writeFile,
 } from 'node:fs/promises';
 import type * as fs from 'node:fs/promises';
@@ -146,6 +145,7 @@ async function rebootFixture(version: 1 | 2) {
     ref,
     image,
     key: keys.filePath(ref.vmId),
+    keys,
     manifest,
     receipt,
     reviewed,
@@ -181,6 +181,11 @@ it.each([1, 2] as const)(
     expect(observed).toEqual({
       state: 'absent',
       image: { device: '16777229', inode: f.receipt.inode },
+      imageReceipt: {
+        volumeUuid: fixtureVolumeUuid,
+        inode: f.receipt.inode,
+        ...(version === 1 && { legacyDevice: '16777234' }),
+      },
     });
     const mount = await after.attach(f.ref, signal());
     const stable = JSON.parse(await readFile(f.manifest, 'utf8'));
@@ -201,7 +206,21 @@ it.each([1, 2] as const)(
     const erasing = f.reviewed.identitySha256!;
     // Simulate interruption after the authorized image unlink and before the
     // manifest and key are removed, then resume using the pre-reboot audit hash.
-    await unlink(f.image);
+    const originalDelete = f.keys.delete.bind(f.keys);
+    f.keys.delete = async () => {
+      throw Error('synthetic interrupted key unlink');
+    };
+    try {
+      await expect(
+        after.delete(f.ref, signal(), {
+          identitySha256: erasing,
+          beforeErase: async () => {},
+        }),
+      ).rejects.toThrow('synthetic interrupted key unlink');
+    } finally {
+      f.keys.delete = originalDelete;
+    }
+    await expect(lstat(f.image)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(
       await after.inspectDeletionTarget(f.ref.vmId, signal(), erasing),
     ).toEqual({ state: 'absent' });
@@ -267,6 +286,51 @@ it('re-resolves the volume when the live device changes and rejects a different 
   expect(await disk.inspectDeletionTarget(f.ref.vmId, signal())).toEqual({
     state: 'unknown',
   });
+});
+
+it('does not publish a legacy upgrade or mount after authorization is revoked', async () => {
+  const f = await rebootFixture(1);
+  const check = vi.fn(async () => {});
+  check
+    .mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(Error('authority revoked'));
+  const dispatch = vi.fn();
+  const disk = f.provider();
+  await expect(disk.attach(f.ref, signal(), dispatch, check)).rejects.toThrow(
+    'authority revoked',
+  );
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(dispatch).not.toHaveBeenCalled();
+  expect(await readFile(f.manifest, 'utf8')).toBe(JSON.stringify(f.receipt));
+  expect(await disk.verifyAttachedMount(f.ref, signal())).toBeNull();
+});
+
+it('refuses erase resumption if a replacement key occupies the old key path', async () => {
+  const f = await rebootFixture(2);
+  if (f.reviewed.state !== 'ready') throw Error('missing reviewed disk');
+  const disk = f.provider();
+  const erasingIdentity = f.reviewed.identitySha256!;
+  const erase = {
+    identitySha256: erasingIdentity,
+    beforeErase: async () => {},
+  };
+  f.keys.delete = async () => {
+    throw Error('synthetic interrupted key unlink');
+  };
+  await expect(disk.delete(f.ref, signal(), erase)).rejects.toThrow(
+    'synthetic interrupted key unlink',
+  );
+  const original = join(f.root, 'original-key');
+  await rename(f.key, original);
+  await copyFile(original, f.key);
+  expect(
+    await disk.inspectDeletionTarget(f.ref.vmId, signal(), erasingIdentity),
+  ).toEqual({ state: 'unknown' });
+  await expect(disk.delete(f.ref, signal(), erase)).rejects.toMatchObject({
+    code: 'PROVIDER_FAILED',
+  });
+  expect((await lstat(f.key)).isFile()).toBe(true);
+  expect((await lstat(f.manifest)).isFile()).toBe(true);
 });
 
 it('retains both files when the reviewed image is replaced at the erase checkpoint', async () => {
@@ -470,6 +534,10 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       {
         state: 'absent',
         image: originalImage,
+        imageReceipt: {
+          volumeUuid: fixtureVolumeUuid,
+          inode: originalImage.inode,
+        },
       },
     );
     await expect(
@@ -493,6 +561,10 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
         state: 'attached',
         mount,
         image: originalImage,
+        imageReceipt: {
+          volumeUuid: fixtureVolumeUuid,
+          inode: originalImage.inode,
+        },
       },
     );
     await disk.detach(cold, signal());
@@ -672,6 +744,10 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       state: 'absent',
       disk: ref,
       image: createdImage,
+      imageReceipt: {
+        volumeUuid: fixtureVolumeUuid,
+        inode: createdImage!.inode,
+      },
     });
     expect(
       calls
@@ -690,6 +766,10 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       mount,
       disk: ref,
       image: createdImage,
+      imageReceipt: {
+        volumeUuid: fixtureVolumeUuid,
+        inode: createdImage!.inode,
+      },
     });
     expect(
       calls
@@ -713,6 +793,10 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       mount,
       disk: ref,
       image: createdImage,
+      imageReceipt: {
+        volumeUuid: fixtureVolumeUuid,
+        inode: createdImage!.inode,
+      },
     });
     await expect(
       disk.inspectAttachedMount(ref.vmId, signal(), {

@@ -89,6 +89,11 @@ export interface DiskPoolPlatform {
     stock: PreparedDiskPoolStock,
     signal: AbortSignal,
   ): Promise<void>;
+  /** Authenticate the exact files before the ledger crosses into retirement. */
+  prepareStockRetirement?(
+    stock: PreparedDiskPoolStock,
+    signal: AbortSignal,
+  ): Promise<(active: AbortSignal) => Promise<void>>;
   inspectBinding(
     claim: DiskPoolClaim,
     signal: AbortSignal,

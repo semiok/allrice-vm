@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 import { DiskPoolLedger } from './disk-pool-ledger.ts';
 import { MacosPersonVmDiskPool } from './disk-pool-macos.ts';
+import { PersonVmDiskPool } from './disk-pool.ts';
 import {
   DiskPoolForegroundDeferred,
   type DiskPoolClaim,
@@ -94,6 +95,8 @@ async function fixture() {
   const manifestSha256 = '1'.repeat(64);
   const attachments = new Map<string, string>();
   let afterInfo: (() => void) | undefined;
+  let afterKeyVerified: (() => Promise<void>) | undefined;
+  let unavailable = false;
   const keyByInode = new Map<bigint, string>();
   const runner: CommandRunner = syntheticApfsRunner(
     async ({ executable, args, input }) => {
@@ -125,8 +128,10 @@ async function fixture() {
           createHash('sha256').update(input!).digest('hex'),
         );
       }
-      if (args[0] === 'imageinfo' || args[0] === 'attach')
+      if (args[0] === 'imageinfo' || args[0] === 'attach') {
         await verify(args[1]!);
+        await afterKeyVerified?.();
+      }
       if (args[0] === 'attach')
         attachments.set(args[1]!, args[args.indexOf('-mountpoint') + 1]!);
       if (args[0] === 'detach') {
@@ -134,6 +139,10 @@ async function fixture() {
           if (mount === args[1]) attachments.delete(image);
       }
       return '';
+    },
+    () => {
+      if (unavailable) throw Error('transient volume inventory outage');
+      return fixtureVolumeUuid;
     },
   );
   const keys = new FilePersonVmKeyStore(keyRoot);
@@ -168,6 +177,12 @@ async function fixture() {
     adapter,
     onInfo(callback: () => void) {
       afterInfo = callback;
+    },
+    onKeyVerified(callback: () => Promise<void>) {
+      afterKeyVerified = callback;
+    },
+    setUnavailable(value: boolean) {
+      unavailable = value;
     },
   };
 }
@@ -508,6 +523,20 @@ async function legacyStock(s: Awaited<ReturnType<typeof stock>>) {
   return { ...s.claim, proof: JSON.stringify({ image, key }) };
 }
 
+async function recordStock(ledger: DiskPoolLedger, claim: DiskPoolClaim) {
+  const stock = { ref: claim.ref, source: claim.source };
+  await ledger.append(
+    (await ledger.read(signal())).slots[0]!,
+    { ...stock, state: 'filling' },
+    signal(),
+  );
+  await ledger.append(
+    (await ledger.read(signal())).slots[0]!,
+    { ...stock, proof: claim.proof, state: 'ready' },
+    signal(),
+  );
+}
+
 function verifyReady(
   f: Awaited<ReturnType<typeof fixture>>,
   stock: DiskPoolClaim,
@@ -637,6 +666,13 @@ it.each(
     const f = await fixture();
     const s = await stock(f);
     if (version === 1) s.claim = await legacyStock(s);
+    const ledger = new DiskPoolLedger(f.diskRoot);
+    await recordStock(ledger, s.claim);
+    await ledger.append(
+      (await ledger.read(signal())).slots[0]!,
+      { ...s.claim, state: 'claiming' },
+      signal(),
+    );
     const original = Error(`synthetic interruption at ${stage}`);
     actions.afterLink = (_from, to) => {
       if (
@@ -663,6 +699,11 @@ it.each(
     );
     await after.bindDisk(s.claim, signal());
     expect(await after.inspectBinding(s.claim, signal())).toBe('bound');
+    await ledger.append(
+      (await ledger.read(signal())).slots[0]!,
+      { ...s.claim, state: 'bound' },
+      signal(),
+    );
     expect(await after.hasSeededPublicCache(s.vmId, signal())).toBe(true);
     expect(await fs.lstat(s.newImage, { bigint: true })).toMatchObject({
       ino: s.oldProof.image,
@@ -679,6 +720,108 @@ it.each(
       state: 'ready',
       disk: { vmId: s.vmId, tier: 'warm' },
     });
+  },
+);
+
+it('keeps the original claiming intent when a fresh volume lookup fails transiently', async () => {
+  const f = await fixture();
+  const s = await stock(f);
+  const ledger = new DiskPoolLedger(f.diskRoot);
+  await recordStock(ledger, s.claim);
+  const platform = f.adapter();
+  const pool = new PersonVmDiskPool(
+    f.diskRoot,
+    {
+      withLock: (_kind, active, work) =>
+        work({
+          signal: active,
+          ownerSignal: active,
+          assertOwned: async () => {},
+          foregroundStarting: async () => false,
+        }),
+    },
+    () => {},
+    {
+      platform,
+      source: platform.source,
+      minimumFreeBytes: 0n,
+      reserveBytes: 512n * 1024n ** 2n,
+      targetReadyDisks: 1,
+      cleanupTimeoutMs: 5_000,
+    },
+  );
+  const claim = () =>
+    pool.claim(s.claim.intent.owner, s.claim.intent.requestId, 'foreground', {
+      signal: signal(),
+      assertCurrent: async () => {},
+      assertOwner: async () => {},
+    });
+  f.setUnavailable(true);
+  await expect(
+    pool.refill(signal(), { lane: 'account' }),
+  ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  expect((await ledger.read(signal())).slots[0]?.entry?.state).toBe('ready');
+  await expect(claim()).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+  const pending = (await ledger.read(signal())).slots[0]?.entry;
+  expect(pending?.state).toBe('claiming');
+  f.setUnavailable(false);
+  await expect(claim()).resolves.toBe(true);
+  expect((await ledger.read(signal())).slots[0]?.entry).toEqual({
+    ...pending,
+    state: 'bound',
+  });
+});
+
+it('retains the original links when a formal path is removed after decrypting the linked image', async () => {
+  const f = await fixture();
+  const s = await stock(f);
+  f.onKeyVerified(() => fs.unlink(s.newImage));
+  await expect(s.platform.bindDisk(s.claim, signal())).rejects.toMatchObject({
+    code: 'CLEANUP_INCOMPLETE',
+  });
+  expect((await fs.lstat(s.oldImage, { bigint: true })).ino).toBe(
+    s.oldProof.image,
+  );
+  expect((await fs.lstat(s.oldKey, { bigint: true })).ino).toBe(s.oldProof.key);
+  expect((await fs.lstat(s.oldManifest)).isFile()).toBe(true);
+});
+
+it('refuses retirement if verified stock was replaced before the destructive operation', async () => {
+  const f = await fixture();
+  const s = await stock(f);
+  const remove = await s.platform.prepareStockRetirement(s.claim, signal());
+  for (const path of [s.oldImage, s.oldKey, s.oldManifest])
+    await fs.rename(path, join(f.root, path.split('/').at(-1)!));
+  await s.platform.createEncryptedDisk(s.ref, signal());
+  await expect(remove(signal())).rejects.toMatchObject({ code: 'LEASE_LOST' });
+  expect((await fs.lstat(s.oldImage, { bigint: true })).ino).not.toBe(
+    s.oldProof.image,
+  );
+  expect((await fs.lstat(s.oldKey, { bigint: true })).ino).not.toBe(
+    s.oldProof.key,
+  );
+});
+
+it.each(['claiming', 'claim-quarantined'] as const)(
+  'requires offline custody before accepting drain with a %s slot',
+  async (state) => {
+    const f = await fixture();
+    const s = await stock(f);
+    const verify = () =>
+      MacosPersonVmDiskPool.verifyStockInventory(
+        {
+          root: f.diskRoot,
+          keyRoot: f.keyRoot,
+          capacityGiB: 8,
+          runner: f.runner,
+        },
+        [{ index: 0, revision: 3, entry: { ...s.claim, state } }],
+        signal(),
+      );
+    f.attachments.set(s.oldImage, join(f.root, 'unexpected-attachment'));
+    await expect(verify()).resolves.toBe(false);
+    f.attachments.clear();
+    await expect(verify()).resolves.toBe(true);
   },
 );
 
@@ -1003,6 +1146,7 @@ it('binds PublicImageCacheSeed into StockProof within the 4096-char ledger limit
       leaseEpoch: 1,
     };
     const legacyRef = randomUUID();
+    actions.device = () => 16777229n;
     await platform.createEncryptedDisk(legacyRef, signal());
     const legacyStock = { ref: legacyRef, source: platform.source };
     const saved = JSON.parse(
@@ -1093,6 +1237,12 @@ it('binds PublicImageCacheSeed into StockProof within the 4096-char ledger limit
         signal(),
       ),
     ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    expect(await f.disk.inspect(legacyBinding.vmId, signal())).toEqual({
+      state: 'unknown',
+    });
+    expect(
+      await f.disk.inspectDeletionTarget(legacyBinding.vmId, signal()),
+    ).toEqual({ state: 'unknown' });
 
     // Corrupted `cache` string inside StockProof returns null (triggers invalid-receipt fallback).
     const corruptBinding = {
