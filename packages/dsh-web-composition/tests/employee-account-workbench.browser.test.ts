@@ -11317,16 +11317,48 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const plus = page.getByRole('button', {
               name: /和 产品策划 开新会话/,
             });
-            await plus.click();
-            await plus.click();
-            await waitForThreadAddress(created.threadId);
-            expect(explicitCreates).toHaveLength(1);
             const openingDraft = '会话就绪后写下这条草稿';
-            await editor(created).fill(openingDraft);
+            const pendingIntentReads = await page.evaluateHandle((threadId) => {
+              const port = window.__ALLRICE_ACCOUNT_WORKBENCH__!;
+              const original = port.blankCreationIntent!;
+              const hold = Promise.withResolvers<void>();
+              let reads = 0;
+              port.blankCreationIntent = async (root) => {
+                const phase = await original.call(port, root);
+                if (root.target.threadId === threadId) {
+                  reads++;
+                  await hold.promise;
+                  // The entry route can prepare an empty native root before it
+                  // has a browser-side creation intent.
+                  return undefined;
+                }
+                return phase;
+              };
+              return {
+                reads: () => reads,
+                release() {
+                  port.blankCreationIntent = original;
+                  hold.resolve();
+                },
+              };
+            }, created.threadId);
+            try {
+              await plus.click();
+              await plus.click();
+              await expect
+                .poll(() => pendingIntentReads.evaluate((gate) => gate.reads()))
+                .toBe(2);
+              await editor(created).fill(openingDraft);
+            } finally {
+              await pendingIntentReads.evaluate((gate) => gate.release());
+              await pendingIntentReads.dispose();
+            }
+            await waitForThreadAddress(created.threadId);
             await expect
               .poll(() => editor(created).textContent())
               .toBe(openingDraft);
             await clearGuideDraft(editor(created));
+            expect(explicitCreates).toHaveLength(1);
             // The sibling root's ON state must not leak into the first paint.
             await composerTeam
               .and(page.locator('[aria-checked="false"]:disabled'))
