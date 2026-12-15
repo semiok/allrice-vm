@@ -906,10 +906,12 @@ export class PersonVmAdmissionHost
       checking = (async () => {
         while (dirty && !closing) {
           dirty = false;
-          await this.readGatewayBinding(binding, source, active.signal);
+          await this.readGatewayBinding(binding, source, reading);
         }
       })()
-        .catch((error: unknown) => failed.abort(error))
+        .catch((error: unknown) => {
+          if (!closing) failed.abort(error);
+        })
         .finally(() => {
           checking = undefined;
           if (dirty) check();
@@ -922,8 +924,10 @@ export class PersonVmAdmissionHost
       signal,
       listener.signal,
       failed.signal,
-      closed.signal,
     ]);
+    // A clean listener join only cancels its probe. It must not revoke a
+    // result returned by a queued callback that used the live permit signal.
+    const reading = AbortSignal.any([active.signal, closed.signal]);
     return {
       signal: active.signal,
       follow(value) {

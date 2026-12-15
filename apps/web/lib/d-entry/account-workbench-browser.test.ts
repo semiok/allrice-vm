@@ -649,11 +649,11 @@ it('reopens an unsent opening follow on its released seat and leaves its sibling
   failure(opening.streamId);
   socket.send(JSON.stringify({ type: 'cancel', streamId: opening.streamId }));
   control({ type: 'stream-released', streamId: opening.streamId });
-  expect(f.frames.map(({ type }) => type)).toEqual([
-    'open',
-    'open',
-    'open',
-    'cancel',
+  expect(f.frames).toEqual([
+    opening,
+    sibling,
+    opening,
+    { type: 'cancel', streamId: opening.streamId },
   ]);
   receive({
     type: 'item',
