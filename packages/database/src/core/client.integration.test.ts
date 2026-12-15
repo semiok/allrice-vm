@@ -2133,14 +2133,40 @@ suite('short reads on real PostgreSQL', () => {
       );
       const signal = new AbortController().signal;
       const project = getDatabase().shortRead!.project!;
+      const observer = postgres(fixtureUrl().href, { max: 1 });
       try {
         const readPid = (sql: postgres.ISql) =>
           sql`select pg_backend_pid() as pid, pg_sleep(0.05)`;
-        const primary = (
-          await Promise.all(
-            Array.from({ length: slots }, () => project(signal, readPid)),
-          )
-        ).map(([row]) => row!.pid);
+        // Hold each warm-up read until every slot reaches the database, so an
+        // early read cannot return its backend to a later warm-up read.
+        const { reads } = await observer.begin(async (tx) => {
+          const lock = randomUUID();
+          await tx`select pg_advisory_xact_lock(hashtext(${lock}))`;
+          const warmRead = (sql: postgres.ISql) => sql`
+            select pg_backend_pid() as pid,
+              pg_advisory_xact_lock_shared(hashtext(${lock}))
+          `;
+          const reads = Promise.all(
+            Array.from({ length: slots }, () => project(signal, warmRead)),
+          );
+          void reads.catch(() => undefined);
+          await expect
+            .poll(
+              async () => {
+                const [row] = await tx`
+                select count(*)::int as waiting
+                from pg_locks
+                where locktype = 'advisory' and not granted
+                  and pg_backend_pid() = any(pg_blocking_pids(pid))
+              `;
+                return row?.waiting;
+              },
+              { timeout: 5_000 },
+            )
+            .toBe(slots);
+          return { reads };
+        });
+        const primary = (await reads).map(([row]) => row!.pid);
         expect(new Set(primary).size).toBe(slots);
         expect(proxy.accepted).toHaveBeenCalledTimes(slots);
         if (slots === 4) {
@@ -2162,8 +2188,12 @@ suite('short reads on real PostgreSQL', () => {
           project(signal, (sql) => sql`select 1 as ready, pg_sleep(1.8)`),
         ).resolves.toMatchObject([{ ready: 1 }]);
       } finally {
-        await proxy.close();
-        await closeDatabase();
+        try {
+          await proxy.close();
+          await closeDatabase();
+        } finally {
+          await observer.end({ timeout: 2 });
+        }
       }
     },
     16_000,
