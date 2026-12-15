@@ -1436,7 +1436,7 @@ it('frozen gateway grants no reference and durable issuance waits for real activ
 const finish = (chunks: StreamChunk[]) =>
   chunks.findLast((chunk) => chunk.type === 'finish');
 
-it.each(['completed', 'truncated', 'canceled'] as const)(
+it.each(['completed', 'truncated', 'canceled', 'failed-cr'] as const)(
   'runs buffered Responses deltas through the real PiAi gateway path (%s)',
   async (mode) => {
     const sse = (type: string, data: object) =>
@@ -1485,6 +1485,18 @@ it.each(['completed', 'truncated', 'canceled'] as const)(
         res.setHeader('Content-Type', 'text/event-stream');
         res.write(buffer);
         if (mode === 'canceled') return;
+        if (mode === 'failed-cr') {
+          res.write(
+            sse('response.failed', {
+              response: {
+                status: 'failed',
+                error: { code: 'fixture_error', message: 'fixture failure' },
+              },
+            }).replaceAll('\r\n', '\r'),
+          );
+          // Keep the socket open so only delivery of the error can end the stream.
+          return;
+        }
         if (mode === 'truncated') {
           res.end('data: {"type":"response.completed"');
           return;
@@ -1529,9 +1541,14 @@ it.each(['completed', 'truncated', 'canceled'] as const)(
     const f = await gatewayFixture({ provider: native.provider });
     cleanup.push(f.close);
     const stop = new AbortController();
+    const deadline =
+      mode === 'failed-cr' ? AbortSignal.timeout(3_000) : undefined;
+    const signal = deadline
+      ? AbortSignal.any([stop.signal, deadline])
+      : stop.signal;
     const output: StreamChunk[] = [];
     const consume = async () => {
-      for await (const chunk of f.adapter.stream(f.input(stop.signal))) {
+      for await (const chunk of f.adapter.stream(f.input(signal))) {
         output.push(chunk);
         if (mode === 'canceled' && chunk.type === 'tool-call-delta')
           stop.abort();
@@ -1547,6 +1564,10 @@ it.each(['completed', 'truncated', 'canceled'] as const)(
       expect(finish(output)?.reason.kind).not.toBe('tool-calls');
     } else {
       await consume();
+      if (deadline) {
+        expect(deadline.aborted).toBe(false);
+        await closed.promise;
+      }
       const deltas = output.filter((chunk) => chunk.type === 'tool-call-delta');
       expect(deltas.length).toBeLessThan(pieces[0]!.length / 2);
       expect(
@@ -1567,7 +1588,12 @@ it.each(['completed', 'truncated', 'canceled'] as const)(
       {
         dispatchObserved: true,
         httpStatus: 200,
-        terminal: mode === 'completed' ? 'completed' : null,
+        terminal:
+          mode === 'completed'
+            ? 'completed'
+            : mode === 'failed-cr'
+              ? 'failed'
+              : null,
         outcome: mode === 'canceled' ? 'canceled' : 'closed',
         usage:
           mode === 'completed'

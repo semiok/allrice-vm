@@ -498,6 +498,60 @@ it('shares a macrotask budget across active pulls without reading ahead', async 
   }
 });
 
+it('yields and flushes an expired batch during consecutive partial reads', async () => {
+  await nextTurn();
+  vi.useFakeTimers({ toFake: ['performance'] });
+  const first = delta('first');
+  const second = delta('second');
+  const fragmented = frame({
+    type: 'response.output_text.delta',
+    delta: 'a'.repeat(64 * 1024),
+  });
+  let offset = 0;
+  let offsetAtIo = 0;
+  setImmediate(() => {
+    offsetAtIo = offset;
+  });
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce({
+      done: false,
+      value: Buffer.concat([first, second]),
+    })
+    .mockImplementation(async () => {
+      if (offset >= fragmented.length) return { done: true, value: undefined };
+      const value = fragmented.subarray(offset, (offset += 1024));
+      vi.advanceTimersByTime(1);
+      return { done: false, value };
+    });
+  const stream = projectOpenAiResponsesSse(
+    read,
+    new AbortController().signal,
+    false,
+  );
+  try {
+    expect((await stream.next()).value).toEqual(first);
+    expect((await stream.next()).value).toEqual(second);
+    expect(offsetAtIo).toBeGreaterThan(0);
+    expect(offsetAtIo).toBeLessThan(offset);
+    expect(offset).toBeLessThan(fragmented.length);
+    expect((await stream.next()).value).toEqual(fragmented);
+  } finally {
+    await stream.return();
+    vi.useRealTimers();
+  }
+});
+
+it('keeps the LF of a split CRLF in the original SSE bytes', async () => {
+  const first = frame({ type: 'fixture.first' });
+  const second = frame({ type: 'fixture.second' });
+  expect(
+    Buffer.concat(
+      await project([first.subarray(0, -1), first.subarray(-1), second]),
+    ),
+  ).toEqual(Buffer.concat([first, second]));
+});
+
 it.each(['deadline', 'error', 'abort'] as const)(
   'handles a parked read on %s with at most one read ahead of SDK demand',
   async (mode) => {

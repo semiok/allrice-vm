@@ -359,7 +359,7 @@ function linkText(
 }
 
 const emptyBytes = Buffer.alloc(0);
-type SseFrame = { bytes: Buffer; inspect: boolean };
+type SseFrame = { bytes: Buffer; inspect: boolean; completesCrlf?: true };
 
 /** Scan each byte once, keeping at most one partial frame. Larger records
  * stream through in order, even when a transport read contains many records. */
@@ -373,28 +373,37 @@ class ResponsesSseFrames {
   *push(input: Buffer, eof: boolean): Generator<SseFrame | undefined> {
     let start = 0;
     let checkpoint = 16 * 1024;
-    for (let offset = 0; offset < input.length || (eof && this.afterCR);) {
-      if (offset === checkpoint) {
+    for (let offset = 0; offset < input.length;) {
+      if (offset >= checkpoint) {
         // A single large record also needs to give the caller a yield point.
         yield this.keep(input.subarray(start, offset), false);
         start = offset;
-        checkpoint += 16 * 1024;
+        checkpoint = offset + 16 * 1024;
       }
-      const byte = input[offset];
-      if (this.afterCR) {
-        // Wait for the next byte before deciding between CR and CRLF.
-        this.afterCR = false;
-        if (byte === 10) offset++;
-      } else {
-        offset++;
-        if (byte === 13) {
-          this.afterCR = true;
-          continue;
+      const byte = input[offset++];
+      const continuation = this.afterCR && byte === 10;
+      this.afterCR = false;
+      if (continuation) {
+        if (!this.lineEnded) {
+          // The preceding frame was already complete at CR. Keep its LF out
+          // of the next frame, whose citation or delta may be rewritten.
+          start = offset;
+          yield {
+            bytes: input.subarray(offset - 1, offset),
+            inspect: false,
+            completesCrlf: true,
+          };
         }
-        if (byte !== 10) {
-          this.lineEnded = false;
-          continue;
-        }
+        continue;
+      }
+      if (byte === 13) {
+        // CR already ends the line. A following LF belongs to that ending,
+        // even across a read boundary, and must never count as a blank line.
+        if (input[offset] === 10) offset++;
+        else this.afterCR = offset === input.length;
+      } else if (byte !== 10) {
+        this.lineEnded = false;
+        continue;
       }
       this.lineEnded = !this.lineEnded;
       if (this.lineEnded) continue;
@@ -405,8 +414,9 @@ class ResponsesSseFrames {
       start = offset;
       if (bytes.length) yield { bytes, inspect };
     }
-    const tail = this.keep(input.subarray(start), eof);
-    if (tail) yield tail;
+    // Consecutive short reads may never reach the per-read byte checkpoint.
+    // Check time between reads even when we have no complete event to emit.
+    yield this.keep(input.subarray(start), eof);
   }
 
   private keep(bytes: Buffer, eof: boolean): SseFrame | undefined {
@@ -734,6 +744,12 @@ export async function* projectOpenAiResponsesSse(
         if (batch && performance.now() >= batch.deadline) yield flush(batch);
         signal.throwIfAborted();
         if (!frame) continue;
+        if (frame.completesCrlf) {
+          if (!batch) yield frame.bytes;
+          else if (batch.parts.length === 1)
+            batch.original = Buffer.concat([batch.original, frame.bytes]);
+          continue;
+        }
         const parsed =
           frame.inspect &&
           (citations || stats || frame.bytes.length <= maxArgumentFrameBytes)
