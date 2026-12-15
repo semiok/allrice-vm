@@ -1436,6 +1436,228 @@ it('frozen gateway grants no reference and durable issuance waits for real activ
 const finish = (chunks: StreamChunk[]) =>
   chunks.findLast((chunk) => chunk.type === 'finish');
 
+it.each(['completed', 'truncated', 'canceled', 'failed-cr'] as const)(
+  'runs buffered Responses deltas through the real PiAi gateway path (%s)',
+  async (mode) => {
+    const sse = (type: string, data: object) =>
+      'data: ' + JSON.stringify({ type, ...data }) + '\r\n\r\n';
+    const streamed = [{ q: '中文🙂\\\r\n'.repeat(700) }, { q: '上海🙂' }];
+    const canonical = [streamed[0]!, { q: '上海市' }];
+    const item = (index: number, args: string) => ({
+      type: 'function_call',
+      id: 'fc_' + index,
+      call_id: 'call_' + index,
+      name: 'lookup',
+      arguments: args,
+    });
+    const pieces = streamed.map(({ q }, output_index) =>
+      JSON.stringify({ q })
+        .match(/[\s\S]{1,8}/g)!
+        .map((delta, index) =>
+          sse('response.function_call_arguments.delta', {
+            output_index,
+            item_id: 'fc_' + output_index,
+            delta,
+            obfuscation: 'fixture-padding-' + index,
+          }),
+        ),
+    );
+    const buffer =
+      canonical
+        .map((_, index) =>
+          sse('response.output_item.added', {
+            output_index: index,
+            item: item(index, ''),
+          }),
+        )
+        .join('') +
+      [...pieces[0]!.slice(0, 5), ...pieces[1]!, ...pieces[0]!.slice(5)].join(
+        '',
+      );
+    const requests: { input: object[] }[] = [];
+    const closed = deferred();
+    const upstream = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        res.once('close', closed.resolve);
+        res.setHeader('Content-Type', 'text/event-stream');
+        res.write(buffer);
+        if (mode === 'canceled') return;
+        if (mode === 'failed-cr') {
+          res.write(
+            sse('response.failed', {
+              response: {
+                status: 'failed',
+                error: { code: 'fixture_error', message: 'fixture failure' },
+              },
+            }).replaceAll('\r\n', '\r'),
+          );
+          // Keep the socket open so only delivery of the error can end the stream.
+          return;
+        }
+        if (mode === 'truncated') {
+          res.end('data: {"type":"response.completed"');
+          return;
+        }
+        for (const [index, args] of canonical.entries()) {
+          const value = JSON.stringify(args);
+          res.write(
+            sse('response.function_call_arguments.done', {
+              output_index: index,
+              item_id: 'fc_' + index,
+              arguments: value,
+            }),
+          );
+          res.write(
+            sse('response.output_item.done', {
+              output_index: index,
+              item: item(index, value),
+            }),
+          );
+        }
+        res.end(
+          sse('response.completed', {
+            response: {
+              id: 'resp_fixture',
+              status: 'completed',
+              usage: {
+                input_tokens: 12,
+                output_tokens: 3,
+                total_tokens: 15,
+                input_tokens_details: { cached_tokens: 4 },
+              },
+            },
+          }),
+        );
+      });
+    });
+    cleanup.push(() => closeServer(upstream));
+    const native = await nativeProviderFixture(await listen(upstream), {
+      api: 'openai-responses',
+    });
+    cleanup.push(native.close);
+    const f = await gatewayFixture({ provider: native.provider });
+    cleanup.push(f.close);
+    const stop = new AbortController();
+    const deadline =
+      mode === 'failed-cr' ? AbortSignal.timeout(3_000) : undefined;
+    const signal = deadline
+      ? AbortSignal.any([stop.signal, deadline])
+      : stop.signal;
+    const output: StreamChunk[] = [];
+    const consume = async () => {
+      for await (const chunk of f.adapter.stream(f.input(signal))) {
+        output.push(chunk);
+        if (mode === 'canceled' && chunk.type === 'tool-call-delta')
+          stop.abort();
+      }
+    };
+    if (mode === 'canceled') {
+      await consume().catch((error: unknown) => {
+        if (!stop.signal.aborted) throw error;
+      });
+      expect(stop.signal.aborted).toBe(true);
+      await closed.promise;
+      await f.gateway.revoke(f.binding.vm);
+      expect(finish(output)?.reason.kind).not.toBe('tool-calls');
+    } else {
+      await consume();
+      if (deadline) {
+        expect(deadline.aborted).toBe(false);
+        await closed.promise;
+      }
+      const deltas = output.filter((chunk) => chunk.type === 'tool-call-delta');
+      expect(deltas.length).toBeLessThan(pieces[0]!.length / 2);
+      expect(
+        streamed.map((_, index) =>
+          deltas
+            .filter((chunk) => chunk.index === index)
+            .map((chunk) => chunk.argumentsDelta)
+            .join(''),
+        ),
+      ).toEqual(streamed.map((value) => JSON.stringify(value)));
+      expect(finish(output)?.reason.kind).toBe(
+        mode === 'completed' ? 'tool-calls' : 'error',
+      );
+    }
+    expect(requests).toHaveLength(1);
+    expect(f.admission.records.size).toBe(0);
+    expect([...f.store.rows.values()]).toMatchObject([
+      {
+        dispatchObserved: true,
+        httpStatus: 200,
+        terminal:
+          mode === 'completed'
+            ? 'completed'
+            : mode === 'failed-cr'
+              ? 'failed'
+              : null,
+        outcome: mode === 'canceled' ? 'canceled' : 'closed',
+        usage:
+          mode === 'completed'
+            ? {
+                inputTokens: 12,
+                outputTokens: 3,
+                totalTokens: 15,
+                cachedInputTokens: 4,
+                usageComplete: true,
+              }
+            : { totalTokens: null, usageComplete: false },
+      },
+    ]);
+    const tools = output.flatMap((chunk) =>
+      chunk.type === 'block-end' && chunk.block.type === 'tool-call'
+        ? [chunk.block]
+        : [],
+    );
+    if (mode !== 'completed') {
+      expect(tools).toEqual([]);
+      return;
+    }
+    expect(tools.map((tool) => JSON.parse(tool.arguments))).toEqual(canonical);
+    await f.collect({
+      ...f.input(),
+      messages: [
+        ...f.input().messages,
+        createAssistantMessage({
+          content: tools,
+          source: { provider: 'host-gateway', model: 'fixture-model' },
+        }),
+        ...tools.map((tool) =>
+          createToolResultMessage({
+            callId: tool.id,
+            content: [{ type: 'text', text: '结果' }],
+            isError: false,
+          }),
+        ),
+      ],
+    });
+    expect(requests[1]!.input).toEqual(
+      expect.arrayContaining(
+        canonical.map((args, index) =>
+          expect.objectContaining({
+            type: 'function_call',
+            call_id: `call_${index}_fc_${index}`,
+            arguments: JSON.stringify(args),
+          }),
+        ),
+      ),
+    );
+    expect(requests[1]!.input).toEqual(
+      expect.arrayContaining(
+        tools.map((_, index) =>
+          expect.objectContaining({
+            type: 'function_call_output',
+            call_id: `call_${index}_fc_${index}`,
+          }),
+        ),
+      ),
+    );
+  },
+);
+
 describe.sequential(
   'host model gateway: actual HTTP + native public DSH provider',
   () => {

@@ -1,5 +1,6 @@
 import { promisify } from 'node:util';
 import { zstdCompress, zstdDecompress } from 'node:zlib';
+import { channel } from 'node:diagnostics_channel';
 import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
 import {
   ModelGatewayError,
@@ -357,59 +358,124 @@ function linkText(
   };
 }
 
-/** One projection per physical HTTP attempt. The native SDK keeps its own SSE
- * parsing and the gateway meter still sees the original bytes. Only message
- * text on output_item.done is projected into already supported DSH blocks. */
-export class OpenAiCitationProjection {
-  private buffer: Buffer = Buffer.alloc(0);
-  private skippingOversize = false;
+const emptyBytes = Buffer.alloc(0);
+type SseFrame = { bytes: Buffer; inspect: boolean; completesCrlf?: true };
+
+/** Scan each byte once, keeping at most one partial frame. Larger records
+ * stream through in order, even when a transport read contains many records. */
+class ResponsesSseFrames {
+  private partial = emptyBytes;
+  private size = 0;
+  private afterCR = false;
+  private lineEnded = false;
+  private oversized = false;
+
+  *push(input: Buffer, eof: boolean): Generator<SseFrame | undefined> {
+    let start = 0;
+    let checkpoint = 16 * 1024;
+    for (let offset = 0; offset < input.length;) {
+      if (offset >= checkpoint) {
+        // A single large record also needs to give the caller a yield point.
+        yield this.keep(input.subarray(start, offset), false);
+        start = offset;
+        checkpoint = offset + 16 * 1024;
+      }
+      const byte = input[offset++];
+      const continuation = this.afterCR && byte === 10;
+      this.afterCR = false;
+      if (continuation) {
+        if (!this.lineEnded) {
+          // The preceding frame was already complete at CR. Keep its LF out
+          // of the next frame, whose citation or delta may be rewritten.
+          start = offset;
+          yield {
+            bytes: input.subarray(offset - 1, offset),
+            inspect: false,
+            completesCrlf: true,
+          };
+        }
+        continue;
+      }
+      if (byte === 13) {
+        // CR already ends the line. A following LF belongs to that ending,
+        // even across a read boundary, and must never count as a blank line.
+        if (input[offset] === 10) offset++;
+        else this.afterCR = offset === input.length;
+      } else if (byte !== 10) {
+        this.lineEnded = false;
+        continue;
+      }
+      this.lineEnded = !this.lineEnded;
+      if (this.lineEnded) continue;
+      const inspect =
+        !this.oversized && this.size + offset - start <= maxEventBytes;
+      this.oversized = false;
+      const bytes = this.take(input.subarray(start, offset));
+      start = offset;
+      if (bytes.length) yield { bytes, inspect };
+    }
+    // Consecutive short reads may never reach the per-read byte checkpoint.
+    // Check time between reads even when we have no complete event to emit.
+    yield this.keep(input.subarray(start), eof);
+  }
+
+  private keep(bytes: Buffer, eof: boolean): SseFrame | undefined {
+    const size = this.size + bytes.length;
+    if (size === 0) return;
+    if (eof || this.oversized || size > maxEventBytes) {
+      this.oversized = true;
+      return { bytes: this.take(bytes), inspect: false };
+    }
+    if (this.partial.length < size) {
+      const buffer = Buffer.allocUnsafe(
+        Math.min(maxEventBytes, Math.max(size, 256, this.partial.length * 2)),
+      );
+      this.partial.copy(buffer, 0, 0, this.size);
+      this.partial = buffer;
+    }
+    bytes.copy(this.partial, this.size);
+    this.size = size;
+  }
+
+  private take(suffix: Buffer): Buffer {
+    if (!this.size) return suffix;
+    const prefix = this.partial.subarray(0, this.size);
+    this.partial = emptyBytes;
+    this.size = 0;
+    return suffix.length ? Buffer.concat([prefix, suffix]) : prefix;
+  }
+}
+
+function readSseFrame(bytes: Buffer, decoder: TextDecoder) {
+  try {
+    const data: string[] = [];
+    const fields: string[] = [];
+    for (const line of decoder.decode(bytes).split(/\r\n|[\r\n]/)) {
+      if (line.startsWith('data:')) data.push(line.slice(5));
+      else if (line) fields.push(line);
+    }
+    // Strip only the SSE field separator space from each data line.
+    const event = record(
+      JSON.parse(data.map((line) => line.replace(/^ /, '')).join('\n')),
+    );
+    return { event, fields, singleDataLine: data.length === 1 };
+  } catch {
+    // Let the native SDK handle malformed or non-JSON event data.
+    return;
+  }
+}
+
+function writeSseFrame(fields: string[], event: Record<string, unknown>) {
+  return Buffer.from(
+    [...fields, 'data: ' + JSON.stringify(event), '', ''].join('\n'),
+  );
+}
+
+/** Only message text on output_item.done is projected into a DSH block. */
+class OpenAiCitationProjection {
   private count = 0;
   private rendered = 0;
   private citations = new Map<string, Map<number, Citation[]>>();
-
-  push(bytes: Uint8Array): Uint8Array {
-    return this.consume(bytes, false);
-  }
-
-  private consume(bytes: Uint8Array, eof: boolean): Uint8Array {
-    const buffer = Buffer.concat([this.buffer, bytes]);
-    const frames: Buffer[] = [];
-    let offset = 0;
-    // A CRLF token may not backtrack into two independent line endings.
-    const blankLine = /(?:\r\n|\r(?!\n)|(?<!\r)\n){2}/g;
-    const input = buffer.toString('latin1');
-    // At a transport boundary, a trailing CR may still belong to CRLF.
-    const scan = !eof && input.endsWith('\r') ? input.slice(0, -1) : input;
-    for (const match of scan.matchAll(blankLine)) {
-      const end = match.index + match[0].length;
-      const frame = buffer.subarray(offset, end);
-      frames.push(
-        this.skippingOversize || frame.length > maxEventBytes
-          ? frame
-          : this.project(frame),
-      );
-      this.skippingOversize = false;
-      offset = end;
-    }
-    this.buffer = buffer.subarray(offset);
-    if (this.skippingOversize || this.buffer.length > maxEventBytes) {
-      this.skippingOversize = true;
-      // Pass an oversized frame through, keeping only enough bytes to
-      // recognize a delimiter split across transport reads.
-      const flush = Math.max(0, this.buffer.length - 3);
-      frames.push(this.buffer.subarray(0, flush));
-      this.buffer = Buffer.from(this.buffer.subarray(flush));
-    }
-    return Buffer.concat(frames);
-  }
-
-  finish(): Uint8Array {
-    const framed = this.consume(new Uint8Array(0), true);
-    const remaining = Buffer.concat([framed, this.buffer]);
-    this.buffer = Buffer.alloc(0);
-    this.citations.clear();
-    return remaining;
-  }
 
   private add(itemId: unknown, part: unknown, values: readonly unknown[]) {
     if (
@@ -442,21 +508,10 @@ export class OpenAiCitationProjection {
     }
   }
 
-  private project(frame: Buffer): Buffer {
-    let lines: string[];
-    let event: Record<string, unknown>;
-    try {
-      lines = new TextDecoder('utf-8', { fatal: true })
-        .decode(frame)
-        .split(/\r\n|[\r\n]/);
-      const data = lines
-        .filter((line) => line.startsWith('data:'))
-        .map((line) => line.slice(5).replace(/^ /, ''))
-        .join('\n');
-      event = record(JSON.parse(data));
-    } catch {
-      return frame;
-    }
+  project(
+    frame: Buffer,
+    { event, fields }: NonNullable<ReturnType<typeof readSseFrame>>,
+  ): Buffer {
     if (event.type === 'response.output_text.annotation.added') {
       this.add(event.item_id, event.content_index, [event.annotation]);
       return frame;
@@ -505,9 +560,264 @@ export class OpenAiCitationProjection {
       this.count -= citations.length;
     if (!changed) return frame;
     event.item = { ...item, content };
-    const fields = lines.filter((line) => line && !line.startsWith('data:'));
-    return Buffer.from(
-      [...fields, 'data: ' + JSON.stringify(event), '', ''].join('\n'),
-    );
+    return writeSseFrame(fields, event);
+  }
+}
+
+const maxArgumentBatchBytes = 4 * 1024;
+// JSON can encode one argument byte as a six-character Unicode escape.
+const maxArgumentFrameBytes = 6 * maxArgumentBatchBytes + 1024;
+const maxArgumentWaitMs = 16;
+const responsesBurstBudgetMs = 6;
+const responsesSseTiming = channel('allrice:model-gateway:responses-sse');
+let responsesTurn: { deadline: number; ready: Promise<void> } | undefined;
+
+function responsesYield(now: number) {
+  if (responsesTurn)
+    return now >= responsesTurn.deadline ? responsesTurn : undefined;
+  // All concurrent Responses streams share the same turn budget.
+  responsesTurn = {
+    deadline: now + responsesBurstBudgetMs,
+    ready: new Promise<void>((resolve) =>
+      setImmediate(() => {
+        responsesTurn = undefined;
+        resolve();
+      }),
+    ),
+  };
+}
+
+const deltaFields = new Set([
+  'type',
+  'delta',
+  'item_id',
+  'output_index',
+  'response_id',
+  'sequence_number',
+  'obfuscation',
+]);
+
+function argumentDelta(frame: NonNullable<ReturnType<typeof readSseFrame>>) {
+  const { event, fields, singleDataLine } = frame;
+  const {
+    type,
+    delta,
+    item_id,
+    output_index,
+    response_id,
+    sequence_number,
+    obfuscation,
+  } = event;
+  if (
+    (type !== 'response.function_call_arguments.delta' &&
+      type !== 'response.custom_tool_call_input.delta') ||
+    typeof delta !== 'string' ||
+    delta.length === 0 ||
+    typeof item_id !== 'string' ||
+    item_id.length === 0 ||
+    !index(output_index) ||
+    (response_id !== undefined &&
+      (typeof response_id !== 'string' || !response_id)) ||
+    (sequence_number !== undefined && !index(sequence_number)) ||
+    (obfuscation !== undefined && typeof obfuscation !== 'string') ||
+    !singleDataLine ||
+    fields.length > 1 ||
+    (fields.length === 1 &&
+      fields[0] !== `event: ${type}` &&
+      fields[0] !== `event:${type}`) ||
+    Object.keys(event).some((field) => !deltaFields.has(field))
+  )
+    return;
+  // The standard deltas omit response_id. Such events are scoped to this
+  // physical stream, and every response lifecycle event is a batch boundary.
+  return {
+    type,
+    delta,
+    item_id,
+    output_index,
+    response_id,
+    sequence_number,
+    obfuscation,
+  };
+}
+
+type ArgumentBatch = {
+  last: NonNullable<ReturnType<typeof argumentDelta>>;
+  original: Buffer;
+  fields: string[];
+  parts: string[];
+  bytes: number;
+  deadline: number;
+};
+
+type WireRead = Promise<ReadableStreamReadResult<Uint8Array>>;
+
+async function readBefore(read: WireRead, deadline: number) {
+  let timer: NodeJS.Timeout | number | undefined;
+  try {
+    return await Promise.race([
+      read,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(resolve, Math.max(0, deadline - performance.now()));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Pull only on SDK demand. A timed flush can leave one raw read in flight,
+ * which the next pull reuses. The caller owns observation and physical close. */
+export async function* projectOpenAiResponsesSse(
+  read: () => WireRead,
+  signal: AbortSignal,
+  hostedSearch: boolean,
+  ids?: { nativeCallId: string; attemptId: string },
+): AsyncGenerator<Uint8Array, void> {
+  const framing = new ResponsesSseFrames();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const citations = hostedSearch ? new OpenAiCitationProjection() : undefined;
+  const stats =
+    ids && responsesSseTiming.hasSubscribers
+      ? {
+          inputDeltas: 0,
+          outputDeltas: 0,
+          argumentBytes: 0,
+          yields: 0,
+          maxLoopLagMs: 0,
+        }
+      : undefined;
+  let firstDelta = true;
+  let batch: ArgumentBatch | undefined;
+  let pending: WireRead | undefined;
+  function flush(value: ArgumentBatch) {
+    batch = undefined;
+    if (stats) stats.outputDeltas++;
+    return value.parts.length === 1
+      ? value.original
+      : writeSseFrame(value.fields, {
+          // Keep the last sequence number and optional padding on this in-process stream.
+          ...value.last,
+          delta: value.parts.join(''),
+        });
+  }
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      let result: ReadableStreamReadResult<Uint8Array> | undefined;
+      try {
+        pending ??= read();
+        result = batch
+          ? await readBefore(pending, batch.deadline)
+          : await pending;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (batch) yield flush(batch);
+        throw error;
+      }
+      signal.throwIfAborted();
+      if (!result) {
+        if (batch) yield flush(batch);
+        continue;
+      }
+      pending = undefined;
+      const input = result.done
+        ? emptyBytes
+        : Buffer.from(
+            result.value.buffer,
+            result.value.byteOffset,
+            result.value.byteLength,
+          );
+      for (const frame of framing.push(input, result.done === true)) {
+        const turn = responsesYield(performance.now());
+        if (turn) {
+          await turn.ready;
+          if (stats) {
+            stats.yields++;
+            stats.maxLoopLagMs = Math.max(
+              stats.maxLoopLagMs,
+              performance.now() - turn.deadline,
+            );
+          }
+        }
+        signal.throwIfAborted();
+        if (batch && performance.now() >= batch.deadline) yield flush(batch);
+        signal.throwIfAborted();
+        if (!frame) continue;
+        if (frame.completesCrlf) {
+          if (!batch) yield frame.bytes;
+          else if (batch.parts.length === 1)
+            batch.original = Buffer.concat([batch.original, frame.bytes]);
+          continue;
+        }
+        const parsed =
+          frame.inspect &&
+          (citations || stats || frame.bytes.length <= maxArgumentFrameBytes)
+            ? readSseFrame(frame.bytes, decoder)
+            : undefined;
+        const delta = parsed && argumentDelta(parsed);
+        const bytes = delta ? Buffer.byteLength(delta.delta) : 0;
+        const batchable =
+          delta &&
+          bytes < maxArgumentBatchBytes &&
+          frame.bytes.length <= maxArgumentFrameBytes;
+        if (stats && delta) {
+          stats.inputDeltas++;
+          stats.argumentBytes += bytes;
+        }
+        if (
+          batch &&
+          (!batchable ||
+            batch.last.type !== delta.type ||
+            batch.last.item_id !== delta.item_id ||
+            batch.last.output_index !== delta.output_index ||
+            batch.last.response_id !== delta.response_id ||
+            (batch.last.sequence_number === undefined
+              ? delta.sequence_number !== undefined
+              : delta.sequence_number !== batch.last.sequence_number + 1) ||
+            batch.fields[0] !== parsed?.fields[0] ||
+            batch.bytes + bytes > maxArgumentBatchBytes)
+        )
+          yield flush(batch);
+        signal.throwIfAborted();
+        if (!batchable || firstDelta) {
+          if (delta) {
+            firstDelta = false;
+            if (stats) stats.outputDeltas++;
+          }
+          yield citations && parsed
+            ? citations.project(frame.bytes, parsed)
+            : frame.bytes;
+          continue;
+        }
+        if (batch) {
+          batch.parts.push(delta.delta);
+          batch.bytes += bytes;
+          batch.last = delta;
+          if (batch.bytes === maxArgumentBatchBytes) yield flush(batch);
+        } else {
+          batch = {
+            last: delta,
+            original: Buffer.from(frame.bytes),
+            fields: parsed!.fields,
+            parts: [delta.delta],
+            bytes,
+            deadline: performance.now() + maxArgumentWaitMs,
+          };
+        }
+      }
+      if (result.done) {
+        signal.throwIfAborted();
+        if (batch) yield flush(batch);
+        return;
+      }
+    }
+  } finally {
+    if (
+      stats &&
+      (stats.argumentBytes >= maxArgumentBatchBytes ||
+        stats.inputDeltas > stats.outputDeltas)
+    )
+      responsesSseTiming.publish({ ...ids, ...stats });
   }
 }
