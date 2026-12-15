@@ -894,6 +894,74 @@ it('updates the carrier for a committed selection and a current status directory
   }
 });
 
+it('checks the creation source again on every full refresh during native handoff', async () => {
+  const f = await fixture();
+  const created = {
+    ...f.root,
+    threadId: randomUUID(),
+    nativeSessionId: 'created',
+  };
+  const { workspaceId, employeeInstanceId } = f.root;
+  const selection = { workspaceId, employeeInstanceId };
+  const read = vi.mocked(database.readDEntryAccountDirectory);
+  const prepare = (root: DEntryAccountWorkbenchRoot) => {
+    vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+      chosen: root,
+      identity: { ...f.identity, threadId: root.threadId },
+    });
+    f.openWorkbenchRoot.mockResolvedValueOnce(root);
+  };
+  try {
+    prepare(created);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [f.root, created] });
+    await f.document.select(
+      f.context,
+      {
+        accountId: f.accountId,
+        selection,
+        operationId: created.threadId,
+      },
+      f.lifetime,
+    );
+    read.mockResolvedValueOnce({ ...f.directory, roots: [f.root, created] });
+    const refresh = () => f.document.directory(f.context, f.lifetime);
+    expect((await refresh()).roots).toEqual([f.root, created]);
+    expect(read.mock.lastCall?.[4]?.retainThreadId).toBe(f.root.threadId);
+    prepare(created);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [f.root, created] });
+    await f.document.select(
+      f.context,
+      {
+        accountId: f.accountId,
+        selection,
+        operationId: created.threadId,
+      },
+      f.lifetime,
+    );
+    expect(read.mock.lastCall?.[4]?.retainThreadId).toBe(f.root.threadId);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [created] });
+    expect((await refresh()).roots).toEqual([created]);
+    expect(read.mock.lastCall?.[4]?.retainThreadId).toBe(f.root.threadId);
+    const next = {
+      ...created,
+      threadId: randomUUID(),
+      nativeSessionId: 'next',
+    };
+    prepare(next);
+    read.mockResolvedValueOnce({ ...f.directory, roots: [created, next] });
+    await f.document.select(
+      f.context,
+      { accountId: f.accountId, selection: next },
+      f.lifetime,
+    );
+    read.mockResolvedValueOnce({ ...f.directory, roots: [next] });
+    expect((await refresh()).roots).toEqual([next]);
+    expect(read.mock.lastCall?.[4]?.retainThreadId).toBeUndefined();
+  } finally {
+    await f.owner.close();
+  }
+});
+
 it('waits for an older in-flight directory after the newest reservation fails', async () => {
   const connected = deferred<void>();
   const disconnected = deferred<void>();

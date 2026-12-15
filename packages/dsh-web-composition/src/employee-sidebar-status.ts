@@ -139,21 +139,17 @@ export function createEmployeeSidebarStatus(
       outcome: Session['completionOutcome'];
       seq: number;
       turn: number;
-      taskAtEvent?: Session['nativeTask'];
     }
   >();
   const runs = new WeakMap<
     AccountWorkbenchRoot,
     {
       busy: boolean;
-      sawQueue: boolean;
       settledTurn: number;
       idleOutlineTurn: number;
       previousTurn: number;
       previousProvenTurn: number;
       startTurn?: number;
-      startingTask?: Session['nativeTask'];
-      lastTask?: Session['nativeTask'];
     }
   >();
   let snapshot = {
@@ -243,7 +239,6 @@ export function createEmployeeSidebarStatus(
         );
       const busy = running === true || Boolean(queueBusy);
       const began = busy && !run?.busy;
-      const sawQueue = Boolean(queueBusy || (!began && run?.sawQueue));
       const previousProvenTurn = began
         ? (run?.settledTurn ?? candidate?.terminalTurn ?? 0)
         : (run?.previousProvenTurn ?? 0);
@@ -258,9 +253,6 @@ export function createEmployeeSidebarStatus(
           : began
             ? undefined
             : run?.startTurn;
-      const startingTask = began
-        ? (run?.lastTask ?? candidate)
-        : run?.startingTask;
       const verified =
         queueReadable &&
         observation &&
@@ -280,20 +272,14 @@ export function createEmployeeSidebarStatus(
         observation.outcome === undefined &&
         observation.turn === lastTurn;
       const task =
-        (candidate?.terminalTurn !== undefined &&
-          (candidate.terminalTurn <= previousProvenTurn ||
-            (lastTurn !== undefined && candidate.terminalTurn < lastTurn))) ||
-        (candidate?.terminalTurn === undefined &&
-          (candidate?.state === 'failed' || candidate?.state === 'cancelled') &&
-          verified === 'succeeded' &&
-          ((!sawQueue && candidate === observation?.taskAtEvent) ||
-            candidate === startingTask))
+        candidate?.terminalTurn !== undefined &&
+        (candidate.terminalTurn <= previousProvenTurn ||
+          (lastTurn !== undefined && candidate.terminalTurn < lastTurn))
           ? undefined
           : candidate;
       if (root) {
         runs.set(root, {
           busy,
-          sawQueue,
           previousTurn,
           previousProvenTurn,
           startTurn,
@@ -301,8 +287,6 @@ export function createEmployeeSidebarStatus(
             !busy && !starting
               ? (projectedTurn ?? 0)
               : (run?.idleOutlineTurn ?? 0),
-          startingTask,
-          lastTask: candidate,
           settledTurn: Math.max(
             run?.settledTurn ?? 0,
             observation?.outcome ? observation.turn : 0,
@@ -410,10 +394,7 @@ export function createEmployeeSidebarStatus(
                 : boundary.type === 'turn/end'
                   ? 'unknown'
                   : undefined;
-        const taskAtEvent = getDirectory()?.workspace.sessions.find(
-          ({ id }) => id === root.target.threadId,
-        )?.nativeTask;
-        outcomes.set(root, { outcome, seq: boundary.seq, turn, taskAtEvent });
+        outcomes.set(root, { outcome, seq: boundary.seq, turn });
         notify();
         if (boundary.type === 'turn/end' && previous) reconcileCompletion();
       };

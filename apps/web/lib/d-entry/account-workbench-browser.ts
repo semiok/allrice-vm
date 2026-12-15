@@ -197,7 +197,13 @@ export function createAccountBlankIntents() {
         if (signal.aborted) return;
         const entries = read(key);
         const index = entries.findIndex((intent) => intent.id === id);
-        const current = activeBlankIntent(entries[index]);
+        const saved = entries[index];
+        const retry =
+          saved?.phase === 'retired' &&
+          next === 'sending' &&
+          requestId &&
+          requestId !== saved.requestId;
+        const current = retry ? saved : activeBlankIntent(saved);
         if (!current) return;
         if (
           requestId &&
@@ -208,7 +214,12 @@ export function createAccountBlankIntents() {
           return;
         let updated: BlankIntent;
         if (next === 'accepted' || next === 'retired')
-          updated = { id, anchor: current.anchor, phase: next };
+          updated = {
+            id,
+            anchor: current.anchor,
+            phase: next,
+            requestId: requestId ?? current.requestId,
+          };
         else if (next === 'sending')
           updated = {
             ...current,
@@ -1333,12 +1344,13 @@ export function createAccountWorkbenchBrowser(
     peer.taskRecoveryRevision = Math.max(peer.taskRecoveryRevision, revision);
     if (peer.recoveringTaskDirectory) return;
     peer.recoveringTaskDirectory = true;
+    let requested = -1;
     void (async () => {
       let tried = 0;
       let attemptedRevision = 0;
       while (!signal.aborted && !active.aborted) {
-        const requested = peer.taskRecoveryRevision;
         await openingThread;
+        requested = peer.taskRecoveryRevision;
         if (active.aborted || signal.aborted || directoryRevision >= requested)
           return;
         if (attemptedRevision !== requested) {
@@ -1350,6 +1362,12 @@ export function createAccountWorkbenchBrowser(
       }
     })().finally(() => {
       peer.recoveringTaskDirectory = false;
+      if (
+        !signal.aborted &&
+        !active.aborted &&
+        peer.taskRecoveryRevision > Math.max(requested, directoryRevision)
+      )
+        recoverTaskDirectory(peer.taskRecoveryRevision);
     });
   }
 
@@ -1418,6 +1436,9 @@ export function createAccountWorkbenchBrowser(
 
   function renewAccount() {
     if (signal.aborted) return;
+    // A mounted, attested Host owns all native bindings in this document.
+    // An expired carrier must restart from a fresh native entry.
+    if (lastHostGeneration) return replaceNativeDocument(catalogSelection);
     needsRenewal = true;
     if (renewal) return renewal;
     const selection = catalogSelection;
@@ -1683,11 +1704,7 @@ export function createAccountWorkbenchBrowser(
               return (
                 !row ||
                 (!row.archivedAt &&
-                  ((sending &&
-                    !['succeeded', 'failed', 'cancelled'].includes(
-                      row.nativeTask?.state ?? '',
-                    )) ||
-                    (!row.nativeTask && !row.running)) &&
+                  (sending || (!row.nativeTask && !row.running)) &&
                   sessionEmployeeKey(row) === selection.employeeInstanceId)
               );
             },

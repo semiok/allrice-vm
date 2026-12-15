@@ -529,7 +529,10 @@ it('does not reuse an earlier green result when an evicted session starts and st
     workspace: {
       ...initial.workspace,
       sessions: [
-        { ...initial.workspace.sessions[0]!, nativeTask: { state: 'failed' } },
+        {
+          ...initial.workspace.sessions[0]!,
+          nativeTask: { state: 'failed', terminalTurn: 1 },
+        },
         ...initial.workspace.sessions.slice(1),
       ],
     },
@@ -543,6 +546,70 @@ it('does not reuse an earlier green result when an evicted session starts and st
   );
   expect(outcome()).toBe('succeeded');
 });
+
+it.each(['failed', 'cancelled'] as const)(
+  'holds the latest unnumbered %s after a previous successful end arrives late',
+  (state) => {
+    const f = fixture();
+    const directory = f.getDirectory();
+    const root = directory.roots[0]!;
+    const id = nativeId('a1');
+    const entries = source<{ entries: unknown[] }>({ entries: [] });
+    const view = new AbortController();
+    const outcome = () =>
+      f.sidebar.getSnapshot().sessions[0]?.completionOutcome;
+    const activity = (running: boolean) =>
+      f.activity.publish(
+        new Map([[id, { running, completionUnread: !running }]]),
+      );
+    const task = (nativeTask: Session['nativeTask']) =>
+      f.setDirectory({
+        ...directory,
+        workspace: {
+          ...directory.workspace,
+          sessions: [
+            { ...directory.workspace.sessions[0]!, nativeTask },
+            ...directory.workspace.sessions.slice(1),
+          ],
+        },
+      });
+    f.sidebar.observeOutcome(
+      root,
+      { eventSource: entries } as unknown as Parameters<
+        typeof f.sidebar.observeOutcome
+      >[1],
+      view.signal,
+      outcome,
+    );
+    activity(true);
+    entries.publish({
+      entries: [
+        {
+          type: 'event',
+          event: { seq: 1, type: 'turn/start', data: { turn: 1 } },
+        },
+      ],
+    });
+    activity(false);
+    task({ state: 'succeeded', terminalTurn: 1 });
+    task({ state });
+    expect(outcome()).toBe(state);
+    entries.publish({
+      entries: [
+        {
+          type: 'event',
+          event: {
+            seq: 2,
+            type: 'turn/end',
+            data: { turn: 1, reason: { kind: 'completed' } },
+          },
+        },
+      ],
+    });
+    expect(outcome()).toBe(state);
+    view.abort();
+  },
+);
 
 it('rejects a late end event for the outline already present before a new run', () => {
   const f = fixture();

@@ -1368,13 +1368,10 @@ export function bindEmployeeAccountWorkbench(
                 ({ id }) => id === root.target.threadId,
               )?.nativeTask;
             if (
-              (!['succeeded', 'failed', 'cancelled'].includes(
-                task?.state ?? '',
-              ) &&
-                (prompt?.phase === 'sending' ||
-                  prompt?.phase === 'checking' ||
-                  (intent === 'sending' &&
-                    (session?.openState !== 'open' || session.blank)))) ||
+              prompt?.phase === 'sending' ||
+              prompt?.phase === 'checking' ||
+              (intent === 'sending' &&
+                (session?.openState !== 'open' || session.blank)) ||
               (session?.blank &&
                 (input?.phase === 'submitting' ||
                   input?.phase === 'adjudicating'))

@@ -1097,6 +1097,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       let selectionOrder = 0;
       let activeSelection: DEntrySelectionInput = initial;
       let activeRoot = root;
+      let creationSourceThread: string | undefined;
       async function directory(
         next: RequestContext,
         signal: AbortSignal,
@@ -1109,6 +1110,11 @@ export function createStageAAccountWorkbenchOwner(input: {
             ? undefined
             : reserveDirectoryRevision();
         const mark = reservedMark ?? reserved?.mark ?? publishedRevision;
+        const options = {
+          ...query,
+          retainThreadId: query ? undefined : creationSourceThread,
+          allowArchivedAnchor: true,
+        };
         if (runtime.checkWorkbenchRoute) {
           let result:
             Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
@@ -1118,7 +1124,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               activeSelection,
               binding.vmId,
               active,
-              { ...query, allowArchivedAnchor: true, transaction: tx },
+              { ...options, transaction: tx },
             );
           });
           if (!result) throw denied();
@@ -1130,7 +1136,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           activeSelection,
           binding.vmId,
           signal,
-          { ...query, allowArchivedAnchor: true },
+          options,
         );
         await assertCurrent(next, signal);
         return { revision: mark, ...result };
@@ -1172,7 +1178,10 @@ export function createStageAAccountWorkbenchOwner(input: {
       function selectPrepared(
         prepared: Awaited<ReturnType<typeof prepareRoot>>,
         mark = publishedRevision,
+        retainThreadId?: string,
       ) {
+        if (prepared.chosen.threadId !== activeSelection.threadId)
+          creationSourceThread = retainThreadId;
         activeSelection = prepared.chosen;
         activeRoot = prepared.root;
         carrier.setSelection?.(prepared.root, mark);
@@ -1339,9 +1348,14 @@ export function createStageAAccountWorkbenchOwner(input: {
             // Reserve before reading so a newer directory publication wins.
             using reserved = reserveDirectoryRevision();
             const { mark } = reserved;
-            const retainThreadId = operationId
-              ? activeSelection.threadId
-              : undefined;
+            // Keep the source of a creation in first-page refreshes. The
+            // browser can still be handing off the previous native view.
+            const retainThreadId =
+              prepared.chosen.threadId === activeSelection.threadId
+                ? creationSourceThread
+                : operationId
+                  ? activeSelection.threadId
+                  : undefined;
             const read = (
               active: AbortSignal,
               transaction?: BusinessTransaction,
@@ -1386,7 +1400,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             const commit = () => {
               signal.throwIfAborted();
               if (retiring || order !== selectionOrder) throw denied();
-              selectPrepared(prepared, mark);
+              selectPrepared(prepared, mark, retainThreadId);
             };
             if (publish) await publish(receipt, commit);
             else commit();

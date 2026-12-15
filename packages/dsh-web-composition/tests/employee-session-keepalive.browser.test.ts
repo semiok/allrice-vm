@@ -124,7 +124,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           threadIds,
         }: {
           seeds: Seed[];
-          ids: readonly [string, string, string, string, string];
+          ids: readonly [string, string, string, string, string, string];
           threadIds: string[];
         }) {
           const [
@@ -133,6 +133,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             vmId,
             workspaceId,
             employeeInstanceId,
+            loginSessionId,
           ] = ids;
 
           const principal = { organizationId, personId, vmId };
@@ -190,6 +191,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           };
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
             principal,
+            loginSessionId,
             signal: owner.signal,
             queryReadAuthority: () => authority.signal,
             sessionMuxBudget: {
@@ -200,7 +202,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               },
             },
             sessionDisplayAuthority: () => ({
-              login: 'fixture-login',
+              login: loginSessionId,
               hostGeneration: 'fixture-host',
               signal: owner.signal,
             }),
@@ -210,6 +212,28 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               threadId: first.threadId,
             },
             sidebar: { openEmployeeSettings() {} },
+            async antCollab(root, _wanted, signal) {
+              signal.throwIfAborted();
+              if (root.nativeSessionId !== seeds[15]!.sessionId)
+                throw new DOMException(
+                  'No fixture team grant',
+                  'NotAllowedError',
+                );
+              return {
+                enabled: true,
+                revision: 1,
+                grantEpoch: version,
+                rootProof: 'A'.repeat(43),
+              };
+            },
+            async readDelegationTeam(root, signal) {
+              signal.throwIfAborted();
+              return {
+                lead: { ...root, employeeName: '验收员工' },
+                leadRunning: false,
+                tasks: [],
+              };
+            },
             getDirectory: () => directory,
             subscribeDirectory(listener) {
               listeners.add(listener);
@@ -293,20 +317,35 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const storage = await build({
           stdin: {
             contents: `import { installAccountWorkbenchDraftStorage } from ${JSON.stringify(storageAdapter)};
-              installAccountWorkbenchDraftStorage({ ...window.__ALLRICE_ACCOUNT_WORKBENCH__, loginSessionId: 'fixture-login' });`,
+              installAccountWorkbenchDraftStorage(window.__ALLRICE_ACCOUNT_WORKBENCH__);`,
             resolveDir: process.cwd(),
           },
           bundle: true,
           format: 'iife',
           write: false,
         });
+        const accountIds = Array.from({ length: 6 }, () => randomUUID());
         await context.addInitScript({
           content: `(${installFixture.toString()})(${JSON.stringify({
             seeds,
-            ids: Array.from({ length: 5 }, () => randomUUID()),
+            ids: accountIds,
             threadIds: seeds.map(() => randomUUID()),
           })});\n${storage.outputFiles[0]!.text}`,
         });
+        await page.route(/\/team-task-plugin\?/, (route) =>
+          route.fulfill({
+            json: {
+              installed: true,
+              revision: 1,
+              enabledEmployeeIds: [
+                new URL(route.request().url()).pathname.split('/').at(-2),
+              ],
+            },
+          }),
+        );
+        await page.route(/\/deliverables\?.*projection=unread/, (route) =>
+          route.fulfill({ json: { viewerId: accountIds[1], objectIds: [] } }),
+        );
 
         let hiddenFromCatalog: string | undefined;
         await page.route('**/api/session/list', async (route) => {
@@ -326,6 +365,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         let delaySession: string | undefined;
         const cold = Promise.withResolvers<void>();
         const delayedHistory = Promise.withResolvers<void>();
+        const teamHistory = Promise.withResolvers<void>();
         const childId = 'session-00000000-0000-4000-8000-000000000037';
         let childTimeouts = 0;
         let failChildOnce = true;
@@ -399,6 +439,10 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               void cold.promise.then(() => {
                 if (streams.has(streamId)) socket.send(data);
               });
+            else if (streams.get(streamId) === seeds[15]!.sessionId)
+              void teamHistory.promise.then(() => {
+                if (streams.has(streamId)) socket.send(data);
+              });
             else socket.send(data);
           });
         });
@@ -462,19 +506,29 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .locator('[data-chat-flow]')
           .getByText('载入历史…', { exact: true });
         await loading.waitFor();
-        expect(
-          await loading.evaluate((node) => {
-            const container = node
-              .closest('[data-conversation-scroll]')!
-              .getBoundingClientRect();
-            const text = document.createRange();
-            text.selectNodeContents(node);
-            const hint = text.getBoundingClientRect();
-            return Math.abs(
-              (hint.top + hint.bottom - container.top - container.bottom) / 2,
-            );
-          }),
-        ).toBeLessThan(1);
+        const placement = await loading.evaluate((node) => {
+          const flow = node.closest('[data-chat-flow]')!;
+          const scroll = flow.parentElement!;
+          const column = flow.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          const text = range.getBoundingClientRect();
+          return {
+            flowTop: column.top - scroll.getBoundingClientRect().top,
+            nativePadding: Number.parseFloat(
+              getComputedStyle(scroll).paddingBlockStart,
+            ),
+            textStart: text.left - column.left,
+            textTop: text.top - column.top,
+            blockSize: node.getBoundingClientRect().height,
+            lineHeight: Number.parseFloat(getComputedStyle(node).lineHeight),
+          };
+        });
+        expect(placement.flowTop).toBeCloseTo(placement.nativePadding, 0);
+        expect(placement.textStart).toBeCloseTo(0, 0);
+        expect(placement.textTop).toBeGreaterThanOrEqual(0);
+        expect(placement.textTop).toBeLessThan(placement.lineHeight);
+        expect(placement.blockSize).toBeCloseTo(placement.lineHeight, 0);
         expect(await page.locator('[data-composer-card]:visible').count()).toBe(
           0,
         );
@@ -832,10 +886,50 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .innerText(),
         ).not.toContain('abcdefab-1234-4123-a123-abcdefabcdef');
         await show(15);
+        await loading.waitFor();
+        const teamHeader = page
+          .locator('[data-slot="main.conversation"]')
+          .filter({
+            has: page.locator(
+              `[data-conversation-content][data-conversation-session="${seeds[15]!.sessionId}"]`,
+            ),
+          })
+          .locator('header[data-window-drag="true"]');
+        const teamAction = teamHeader.getByRole('button', {
+          name: '智能体团队',
+          exact: true,
+        });
+        const childAction = teamHeader.getByRole('button', {
+          name: '1 个子智能体',
+          exact: true,
+        });
+        const filesAction = teamHeader.getByRole('button', {
+          name: '交付成果',
+          exact: true,
+        });
+        const materialsAction = teamHeader.getByRole('button', {
+          name: '企业资料',
+          exact: true,
+        });
+        const cornerAction = teamHeader
+          .locator('[data-conversation-header-corner] button')
+          .first();
+        const headerActions = [
+          teamAction,
+          childAction,
+          filesAction,
+          materialsAction,
+          cornerAction,
+        ];
+        await Promise.all(headerActions.map((action) => action.waitFor()));
+        const actionPositions = () =>
+          Promise.all(headerActions.map((action) => action.boundingBox()));
+        const coldActions = await actionPositions();
+        expect(await loading.isVisible()).toBe(true);
+        teamHistory.resolve();
         await history(15);
-        await page
-          .getByRole('button', { name: '1 个子智能体', exact: true })
-          .click();
+        expect(await actionPositions()).toEqual(coldActions);
+        await childAction.click();
         await page
           .getByRole('tree', { name: '子智能体会话' })
           .getByRole('treeitem')

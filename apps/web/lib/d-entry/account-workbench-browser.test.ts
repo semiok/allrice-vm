@@ -2273,20 +2273,20 @@ describe('BrandMedia account navigation', () => {
   });
 });
 
-describe('startup read-only RPC deduplication and post-nav client timing', () => {
-  function rpcEnvelope(
-    method: string,
-    rpcId: string,
-    args: Record<string, unknown> = {},
-  ) {
-    return JSON.stringify({
-      type: 'client-request',
-      method,
-      rpcId,
-      payload: { args },
-    });
-  }
+function rpcEnvelope(
+  method: string,
+  rpcId: string,
+  args: Record<string, unknown> = {},
+) {
+  return JSON.stringify({
+    type: 'client-request',
+    method,
+    rpcId,
+    payload: { args },
+  });
+}
 
+describe('startup read-only RPC deduplication and post-nav client timing', () => {
   function serverOk(
     rpcId: string,
     value: unknown,
@@ -4725,6 +4725,19 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
   expect(refreshedTab.readPhase(scope, first[0])).toBe('sending');
   await a.change(scope, first[0], 'retired', signal, originalRequest);
   expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
+  await a.change(scope, first[0], 'sending', signal, originalRequest);
+  expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
+  const retryRequest = 'retry-request';
+  await a.change(scope, first[0], 'sending', signal, retryRequest);
+  await a.change(scope, first[0], 'retired', signal, originalRequest);
+  expect(refreshedTab.readIntent(scope, first[0])).toMatchObject({
+    phase: 'sending',
+    requestId: retryRequest,
+  });
+  expect(
+    await refreshedTab.claim(scope, first[0], false, signal, () => true),
+  ).toBe(first[0]);
+  await a.change(scope, first[0], 'accepted', signal, retryRequest);
   expect(refreshedTab.readPhase(scope, other)).toBe('empty');
   expect(
     await b.claim(
@@ -4744,6 +4757,95 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       () => true,
     ),
   ).not.toBe(first[0]);
+});
+
+it('recovers the newest terminal revision after a blocked navigation releases', async () => {
+  const account = fixture(true, true, false);
+  const socket = account.mux();
+  const navigation = new AbortController();
+  const { nativeSessionId, threadId } = account.first;
+  const snapshot = (
+    revision: number,
+    state: 'failed' | 'running',
+    delta = false,
+  ): AccountBootstrap['directory'] => ({
+    ...account.initialProjection,
+    revision,
+    ...(delta && { taskStatusFor: [nativeSessionId] }),
+    workspace: {
+      ...account.initialProjection.workspace,
+      sessions: account.initialProjection.workspace.sessions.map((row) =>
+        row.id === threadId ? { ...row, nativeTask: { state } } : row,
+      ),
+    },
+  });
+  const original = fetch;
+  const status = vi.fn(async () => Response.json(snapshot(5, 'failed')));
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+    path.endsWith('/status') ? status() : original(path, init),
+  );
+  try {
+    account.publishMux(socket);
+    account.start(navigation.signal);
+    account.publishMux(
+      socket,
+      account.connectionId,
+      snapshot(2, 'failed', true),
+    );
+    await Promise.resolve();
+    account.publishMux(
+      socket,
+      account.connectionId,
+      snapshot(4, 'failed', true),
+    );
+    account.publishMux(socket, account.connectionId, snapshot(2, 'running'));
+    expect(status).not.toHaveBeenCalled();
+    navigation.abort();
+    await vi.waitFor(() => expect(status).toHaveBeenCalledOnce());
+    await vi.waitFor(() =>
+      expect(
+        account.workbench
+          .getDirectory()
+          ?.workspace.sessions.find(({ id }) => id === threadId)?.nativeTask,
+      ).toEqual({ state: 'failed' }),
+    );
+  } finally {
+    navigation.abort();
+    account.cancel();
+  }
+});
+
+it('ends an attested document before a retired physical carrier can renew', async () => {
+  const account = fixture(true, true, false);
+  const socket = account.mux();
+  const replace = vi.fn();
+  Object.assign(location, { replace });
+  socket.dispatchEvent(
+    new MessageEvent('message', {
+      data:
+        accountFramePrefix +
+        JSON.stringify({
+          type: 'directory',
+          directory: account.initialProjection,
+          brandMediaConnectionId: account.connectionId,
+          hostGeneration: crypto.randomUUID(),
+        }),
+    }),
+  );
+  const oldRoot = account.workbench.getDirectory()!.roots[0]!;
+  socket.close(1012);
+  expect(oldRoot.signal.aborted).toBe(true);
+  expect(replace).toHaveBeenCalledOnce();
+  const prompt = await account.transport.fetch('api/session/prompt', {
+    method: 'POST',
+    body: rpcEnvelope('session/prompt', 'retired-host', {
+      request: { sessionId: account.first.nativeSessionId },
+    }),
+  });
+  expect(prompt.status).toBe(409);
+  expect(
+    account.requests.filter(({ path }) => /\/(renew|rpc)$/.test(path)),
+  ).toHaveLength(0);
 });
 
 it('withdraws the native document when a replacement mux attests a different Host', () => {

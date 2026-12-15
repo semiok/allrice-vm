@@ -1,21 +1,8 @@
-.historyOpening :global([data-conversation-scroll]) {
-  container-type: size;
-}
-
+/* Keep the account composer unavailable while native history is opening. */
 .historyOpening
   :global([data-conversation-scroll])
   > :global([data-composer-seat]) {
   display: none;
-}
-
-/* The native ChatView gives its loading hint a 16px block inset. */
-.historyOpening
-  :global([data-conversation-scroll])
-  :global([data-chat-flow])
-  > :first-child {
-  display: grid;
-  place-items: center;
-  min-block-size: calc(100cqb - 32px);
 }
 
 /* The task queue uses this class for its rejected first-prompt notice. */
