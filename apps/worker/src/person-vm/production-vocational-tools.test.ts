@@ -227,6 +227,7 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
     args: Record<string, unknown>;
     path: string[];
     accepted?: unknown[];
+    runtimeOnly?: string;
   };
   const cases: Record<ToolRef, FuzzCase> = {
     'wechat.article.search': {
@@ -241,9 +242,14 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
     'browser.workspace': {
       args: { command: 'close', workspaceId: id, fence: 1 },
       path: ['workspaceId'],
+      runtimeOnly: nil,
     },
     'browser.run': { args: { url: 'https://example.org' }, path: ['url'] },
-    'workspace.document.read': { args: { objectId: id }, path: ['objectId'] },
+    'workspace.document.read': {
+      args: { objectId: id },
+      path: ['objectId'],
+      runtimeOnly: nil,
+    },
     'workspace.skill.read': {
       args: { skill: 'office', path: 'references/docx.md' },
       path: ['path'],
@@ -252,6 +258,7 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
     'python.execute': {
       args: { script: 'print(1)', inputs: [input] },
       path: ['inputs', '0', 'objectId'],
+      runtimeOnly: nil,
     },
     'workspace.export.create': {
       args: { fileName: 'report.txt', format: 'text', content: 'report' },
@@ -267,10 +274,12 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
         inputs: [input],
       },
       path: ['inputs', '0', 'checksum'],
+      runtimeOnly: zero,
     },
     'workspace.reconciliation.export': {
       args: { artifactId: id, fileName: 'recon.xlsx' },
       path: ['artifactId'],
+      runtimeOnly: nil,
     },
     'market.quote': { args: { symbol: 'SPY' }, path: ['symbol'] },
     'market.history': {
@@ -281,6 +290,7 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
     'workspace.project': {
       args: { action: 'service_stop', serviceId: id },
       path: ['serviceId'],
+      runtimeOnly: nil,
     },
   };
   const validator = new AjvJsonSchemaValidator();
@@ -304,7 +314,9 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
       expect(
         published(candidate).valid,
         `${ref} ${row.path.join('.')} ${String(value)}`,
-      ).toBe(valid);
+      ).toBe(
+        valid || (row.runtimeOnly !== undefined && row.runtimeOnly === value),
+      );
       const check = () => validateVocationalToolInput(tool.name, candidate);
       if (valid) expect(check).not.toThrow();
       else expect(check).toThrow(HandlerError);
@@ -330,6 +342,7 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
       args: bundle,
       path,
       accepted: path.length === 1 ? [undefined] : [],
+      runtimeOnly: path.at(-1) === 'checksum' ? zero : nil,
     });
   }
   const verification = {
@@ -341,6 +354,7 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
     fuzz('browser.workspace', {
       args: verification,
       path: ['artifact', field],
+      runtimeOnly: field === 'checksum' ? zero : nil,
     });
   fuzz('workspace.reconciliation.export', {
     args: { artifactId: id, fileName: 'recon.xlsx', parentObjectId: id },
@@ -361,6 +375,7 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
     },
     path: ['outputs', '0', 'parentObjectId'],
     accepted: [undefined],
+    runtimeOnly: nil,
   });
   fuzz('market.history', {
     args: { symbol: 'SPY', range: '1mo' },
@@ -385,7 +400,7 @@ it('fuzzes published and admitted arguments for all 13 managed vocational tools'
     ['resourcePin', zero],
   ] as const) {
     const args = { operation: 'update', [field]: value };
-    expect(validator.getValidator(author.parameters)(args).valid).toBe(false);
+    expect(validator.getValidator(author.parameters)(args).valid).toBe(true);
     expect(() => validateVocationalToolInput(author.name, args)).toThrow(
       HandlerError,
     );

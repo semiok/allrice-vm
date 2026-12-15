@@ -48,6 +48,7 @@ import {
   sampleActiveAccountUpgrade,
 } from './host-lifecycle/account-upgrade-drain.js';
 import { withAccountUpgradeDatabase } from './host-lifecycle/account-upgrade-read.js';
+import type { createAccountCrashRecovery } from './host-lifecycle/account-crash-recovery.js';
 import {
   isAccountUpgradeStop,
   withAccountUpgradeDetachReceipt,
@@ -76,6 +77,7 @@ export function createProductionAccountWorkbench(input: {
   recover?: RuntimeOptions['recover'];
   recoverPromptAcceptance?: RuntimeOptions['recoverPromptAcceptance'];
   restoreEgress?: RuntimeOptions['restoreEgress'];
+  recoverDetachedVm?: ReturnType<typeof createAccountCrashRecovery>;
   upgradeInProgress?: () => boolean;
   idle: {
     idleMs: number;
@@ -298,11 +300,12 @@ export function createProductionAccountWorkbench(input: {
     assertAuthority: (
       signal: AbortSignal,
       transaction?: BusinessTransaction,
+      deferCrashDenialAudit?: (record: () => Promise<void>) => void,
     ) => Promise<void>,
     retainedOnly?: true,
     attempt?: object,
   ) {
-    const row = await input.vm.store.read(context.actor.id, signal);
+    let row = await input.vm.store.read(context.actor.id, signal);
     if (row && row.organizationId !== context.organizationId)
       throw new PersonVmError('AUTHORIZATION_DENIED');
     let fence = attempt ? openFences.get(attempt) : undefined;
@@ -312,7 +315,29 @@ export function createProductionAccountWorkbench(input: {
       fence = captureOpenAttemptFence(row);
       if (attempt) openFences.set(attempt, fence);
     }
-    const restoreEgress = input.restoreEgress;
+    const { restoreEgress, recoverDetachedVm } = input;
+    if (
+      row?.phase === 'running' &&
+      row.instanceId &&
+      row.egressReceipt &&
+      !row.leaseOwner &&
+      recoverDetachedVm
+    ) {
+      const binding = { ...row, instanceId: row.instanceId };
+      const recover = () =>
+        recoverDetachedVm(binding, context.requestId, signal, assertAuthority);
+      const stopped = await (input.vm.diskPool
+        ? input.vm.diskPool.inForeground(recover)
+        : recover());
+      if (stopped) {
+        // The retained probe runs before the Workbench memory admission.
+        // Let the ordinary cold path reserve a new epoch under the same fence.
+        if (retainedOnly) return false;
+        row = await input.vm.store.read(context.actor.id, signal);
+        assertOpenAttemptFence(row, fence!);
+        if (row?.phase !== 'stopped') throw new PersonVmError('LEASE_LOST');
+      }
+    }
     if (row?.phase === 'running' && row.instanceId && restoreEgress) {
       const binding = { ...row, instanceId: row.instanceId };
       const activate = runtime.runtime.afterAccountPhysicalStart;
@@ -456,7 +481,11 @@ export function createProductionAccountWorkbench(input: {
     context: RequestContext,
     identity: DEntryIdentity,
   ) {
-    return async (active: AbortSignal, transaction?: BusinessTransaction) => {
+    return async (
+      active: AbortSignal,
+      transaction?: BusinessTransaction,
+      deferCrashDenialAudit?: (record: () => Promise<void>) => void,
+    ) => {
       if (transaction)
         await assertDEntryCutoverAdmission(transaction, 'account', active);
       else await assertDEntryCutoverOpen('account', active);
@@ -473,15 +502,17 @@ export function createProductionAccountWorkbench(input: {
           transaction
             ? {
                 tx: transaction,
-                deferDenialAudit: (record: () => Promise<void>) => {
-                  if (
-                    !PostgresPersonVmStore.deferAfterActiveLease(
-                      context.actor.id,
-                      record,
+                deferDenialAudit:
+                  deferCrashDenialAudit ??
+                  ((record: () => Promise<void>) => {
+                    if (
+                      !PostgresPersonVmStore.deferAfterActiveLease(
+                        context.actor.id,
+                        record,
+                      )
                     )
-                  )
-                    fallbackAudits.push(record);
-                },
+                      fallbackAudits.push(record);
+                  }),
               }
             : undefined,
         );

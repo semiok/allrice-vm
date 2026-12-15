@@ -39,7 +39,8 @@ import type {
   NativeMemoryToolResult,
   NativeRequestObservation,
 } from '../native-web/prompt-observation.js';
-import { z } from 'zod';
+import type { z } from 'zod';
+import { toToolJsonSchema } from '../tool-broker/tool-json-schema.js';
 import {
   dEntryWorkspaceExportArguments,
   ExportResultUnconfirmed,
@@ -148,7 +149,7 @@ const authorDeclaration = {
   name: employeeSkillAuthorTool,
   description:
     '新建或升级当前员工自写的通用技能。先用原生 skill 查看 skill-creator。create/update 只生成待本人确认的预览。skillMd 的 YAML 必填 name（英文 kebab-case）、title（中文）、description（一句话）、version（三段数字）、examples（1 至 2 条），可选 category。正文写适用条件、做法、交付和检查。files 只接受 references/、templates/、assets/、scripts/ 下的 UTF-8 文件内容。update 保留 slug、提高版本并写明 changeSummary，installationId 未知时传 null。遇到 missingFields/invalidFields 请自修后重新提交。让用户在卡片确认。使用已启用的自写技能时，可用 read_resource 按 skillName 和 resourcePath 读取包内文字；分段结果用 nextOffset 和同一 resourcePin 续读。资源不会自动运行。',
-  parameters: z.toJSONSchema(EmployeeSkillAuthorArgumentsSchema, {
+  parameters: toToolJsonSchema(EmployeeSkillAuthorArgumentsSchema, {
     io: 'input',
   }),
 };
@@ -174,7 +175,10 @@ export const vocationalTools: NonNullable<
       description: spec?.description ?? definition.description,
       parameters:
         spec && spec.publishSchema !== false
-          ? z.toJSONSchema(spec.schema, { io: 'input', unrepresentable: 'any' })
+          ? toToolJsonSchema(spec.schema, {
+              io: 'input',
+              unrepresentable: 'any',
+            })
           : definition.inputSchema,
     };
     return { ...declaration, version: runtimePolicyDigest(declaration) };

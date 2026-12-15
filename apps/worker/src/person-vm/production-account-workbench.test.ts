@@ -79,6 +79,9 @@ function workbench(
     typeof createProductionAccountWorkbench
   >[0]['restoreEgress'],
   idleMs = 1_200_000,
+  recoverDetachedVm?: Parameters<
+    typeof createProductionAccountWorkbench
+  >[0]['recoverDetachedVm'],
 ) {
   return createProductionAccountWorkbench({
     providers: { native: { requireAccountLaunchProfile: vi.fn() }, disk: {} },
@@ -89,6 +92,7 @@ function workbench(
     },
     idle: { idleMs, sampleIntervalMs: 60_000, enabled: () => false },
     restoreEgress,
+    recoverDetachedVm,
     store: {
       read: fixture.readHost,
       readPhysicalStop: fixture.readPhysicalStop,
@@ -128,6 +132,60 @@ describe('production account workbench physical startup', () => {
     fixture.withFirstAccount.mockImplementation(
       (_context, _signal, work: () => Promise<unknown>) => work(),
     );
+  });
+
+  it('repairs the detached generation during retained preparation and uses the next epoch on cold start', async () => {
+    const signal = new AbortController().signal;
+    const restore = vi.fn();
+    const running = {
+      vmId: 'vm',
+      personId: identity.personId,
+      organizationId: identity.organizationId,
+      instanceId: 'previous',
+      leaseEpoch: 3,
+      phase: 'running',
+      diskRetained: true,
+      leaseOwner: null,
+      egressReceipt: { bindingId: 'old' },
+      nativeCreated: true,
+      prewarmDeletionFence: 'prior-fence',
+    };
+    fixture.read.mockResolvedValue(running);
+    const recover = vi.fn(async () => {
+      fixture.read.mockResolvedValue({
+        ...running,
+        phase: 'stopped',
+        egressReceipt: null,
+      });
+      return true;
+    });
+    fixture.start.mockResolvedValue({ phase: 'running' });
+    workbench(signal, undefined, restore, 1_200_000, recover);
+    const { admitAttempt, resumeRunningVm, startVm } =
+      fixture.owner.mock.calls[0]![0];
+    const attempt = {};
+    await admitAttempt(context, signal, attempt, identity);
+    await expect(
+      resumeRunningVm(context, signal, identity, attempt),
+    ).resolves.toBe(false);
+    expect(fixture.start).not.toHaveBeenCalled();
+    expect(restore).not.toHaveBeenCalled();
+    await expect(startVm(context, identity, signal, attempt)).resolves.toEqual({
+      phase: 'running',
+    });
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(fixture.start).toHaveBeenCalledWith(
+      context,
+      signal,
+      expect.objectContaining({
+        vmId: 'vm',
+        instanceId: null,
+        leaseEpoch: 4,
+        deletionFence: 'prior-fence',
+      }),
+    );
+    expect(fixture.create).not.toHaveBeenCalled();
+    expect(fixture.activate).not.toHaveBeenCalled();
   });
 
   it('preserves BrandMedia and legacy proof options through the published production carrier', async () => {

@@ -3802,7 +3802,10 @@ export class PersonVmService
     signal: AbortSignal,
     assertAuthority: PersonVmPrewarmFence['assertAuthority'],
     prepareWake: PrepareUpgradeWake,
-    preflight?: (signal: AbortSignal) => Promise<void>,
+    preflight?: (
+      signal: AbortSignal,
+      row: Readonly<VmRecord>,
+    ) => Promise<void | 'stopped'>,
   ) {
     if (!this.workerDrain) throw new PersonVmError('AUTHORIZATION_DENIED');
     if (
@@ -3846,7 +3849,11 @@ export class PersonVmService
         assertAuthority,
       );
     }
-    if (!recoveredEntryStop) await preflight?.(signal);
+    if (
+      !recoveredEntryStop &&
+      (await preflight?.(signal, snapshot)) === 'stopped'
+    )
+      return;
     const drain = (
       heldPredecessorFence?: PersonVmEgressReceipt,
       permitId?: string,

@@ -16,6 +16,7 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryAccountBrowserRelease,
+  assertDEntryCutoverAdmission,
   assertDEntryCutoverOpen,
   authenticateSession,
   createChatSession,
@@ -37,7 +38,15 @@ import {
   PersonVmService,
   PostgresPersonVmStore,
 } from '@allrice/person-vm';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { WebSocket } from 'ws';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -87,6 +96,11 @@ import {
   type StageAAccountGuestControl,
 } from '../native-web/account-runtime.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
+import * as upgradeFence from './production-upgrade-fence.js';
+import {
+  createAccountCrashRecovery,
+  type AccountCrashStopAuthority,
+} from './host-lifecycle/account-crash-recovery.js';
 import { createProductionPersonVmAuthority } from './production-authority.js';
 import { createProductionEgressAuthority } from './model-authorization/egress-authority.js';
 import { bindProductionAccountControl } from './production-sources.js';
@@ -3007,6 +3021,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
   async function setup(options?: {
     confirmHost?: false;
     predecessor?: true;
+    gatewayPort?: number;
     verifyDetached?: Parameters<typeof createAccountUpgradeLeaseFence>[1];
   }) {
     const { db } = fixture;
@@ -3023,6 +3038,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         createAccountUpgradeLeaseFence(db, options.verifyDetached),
     );
     const h = harness(store);
+    if (options?.gatewayPort) h.setPorts([options.gatewayPort]);
     h.advance(Date.now() - h.now().getTime());
     const { binding } = await running(h, vmContext(tenant.org, tenant.user));
     const account = createDEntryAccountHostStore(db, undefined, {
@@ -3155,6 +3171,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       withDispatchAuthority?: Parameters<
         typeof stopAccountForUpgrade
       >[0]['withDispatchAuthority'];
+      recoverDetachedVm?: Parameters<
+        typeof stopAccountForUpgrade
+      >[0]['recoverDetachedVm'];
     }) {
       const reopen = vm.fenceWorkerStartup();
       try {
@@ -3164,6 +3183,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           signal: options?.signal ?? vmSignal(),
           withBrowserFence: idle.withUpgradeBrowserFence,
           authorize: options?.authorize ?? (async () => {}),
+          ...(options?.recoverDetachedVm && {
+            recoverDetachedVm: options.recoverDetachedVm,
+          }),
           withDispatchAuthority:
             options?.withDispatchAuthority ?? ((signal, work) => work(signal)),
           async assertNoCommittedWake() {
@@ -3179,6 +3201,8 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       h,
       account,
       context: principal.context,
+      task: principal.task,
+      worker: principal.worker,
       host,
       jobId,
       binding,
@@ -3207,6 +3231,304 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       },
     };
   }
+
+  describe('crash before physical stop with a detached retained image', () => {
+    afterEach(() =>
+      vi.mocked(upgradeFence.assertNoPreviousWorker).mockRestore(),
+    );
+
+    const authorizeCrash: AccountCrashStopAuthority = async (signal, tx) => {
+      await assertDEntryCutoverAdmission(tx, 'account', signal);
+    };
+
+    async function crashed() {
+      const listener = createTcpServer();
+      const ready = once(listener, 'listening');
+      listener.listen(0, '127.0.0.1');
+      await ready;
+      const { port } = listener.address() as AddressInfo;
+      await new Promise<void>((resolve, reject) =>
+        listener.close((error) => (error ? reject(error) : resolve())),
+      );
+      const f = await setup({ predecessor: true, gatewayPort: port });
+      f.h.mounts.delete(f.binding.vmId);
+      f.h.states.set(f.binding.vmId, 'stopped');
+      f.h.active.clear();
+      f.h.log.length = 0;
+      const ps = vi
+        .spyOn(upgradeFence, 'assertNoPreviousWorker')
+        .mockResolvedValue(undefined);
+      const disk = {
+        inspectMount: vi.fn(f.h.disk.inspectMount!),
+        verifyDeletionDetached: vi.fn(async ({ vmId }: { vmId: string }) => {
+          expect(f.h.mounts.has(vmId)).toBe(false);
+          return '/synthetic/' + vmId;
+        }),
+      };
+      const recover = createAccountCrashRecovery({
+        store: f.store,
+        disk,
+        diskRoot: '/synthetic',
+        nativeBinary: '/synthetic/msb',
+        listenAddress: '127.0.0.1',
+        hasLocalOwner: () => false,
+      });
+      const recoverForDrain: NonNullable<
+        Parameters<typeof stopAccountForUpgrade>[0]['recoverDetachedVm']
+      > = (requestId, signal, authorize) =>
+        recover(
+          f.binding,
+          requestId,
+          signal,
+          async (active, tx, deferAudit) => {
+            await authorizeCrash(active, tx, deferAudit);
+            await authorize(active, tx, deferAudit);
+          },
+        );
+      return { ...f, disk, ps, recover, recoverForDrain };
+    }
+
+    async function recordPriorHostJoin(f: Awaited<ReturnType<typeof crashed>>) {
+      const receiptId = randomUUID();
+      await expect(
+        f.account.confirmStopped({
+          kind: 'job-joined',
+          host: f.host,
+          jobId: f.jobId,
+          receiptId,
+        }),
+      ).resolves.toBe(true);
+      expect(await f.store.read(f.host.personId)).toMatchObject({
+        phase: 'running',
+      });
+      return receiptId;
+    }
+
+    async function assertCrashStop(
+      f: Awaited<ReturnType<typeof crashed>>,
+      priorReceipt?: string,
+    ) {
+      expect(await f.store.read(f.host.personId)).toMatchObject({
+        ...f.binding,
+        phase: 'stopped',
+        leaseOwner: null,
+        egressReceipt: null,
+        diskRetained: true,
+        stoppedAt: expect.any(String),
+      });
+      const stopped = await f.account.read(f.host.personId);
+      expect(stopped).toMatchObject({
+        key: f.host,
+        phase: 'stopped',
+        stopReason: 'crash',
+      });
+      const [receipt] =
+        await f.db`select stop_receipt from allrice_d_entry_account_hosts where person_id=${f.host.personId}`;
+      const audits =
+        await f.db`select request_id, action, result from person_vm_audit
+        where vm_id=${f.host.vmId} and action in ('stop','stop.crash-detached') order by id`;
+      const crashRequest = audits[0]?.request_id;
+      expect(crashRequest).toEqual(expect.any(String));
+      expect(receipt?.stop_receipt).toEqual(priorReceipt ?? crashRequest);
+      if (priorReceipt) expect(crashRequest).not.toBe(priorReceipt);
+      expect(audits).toEqual(
+        ['stop', 'stop.crash-detached'].map((action) => ({
+          request_id: crashRequest,
+          action,
+          result: 'succeeded',
+        })),
+      );
+      expect(f.h.log).toEqual([]);
+      expect(f.disk.verifyDeletionDetached).toHaveBeenCalledOnce();
+      expect(f.ps).toHaveBeenCalledWith('/synthetic', expect.any(AbortSignal), {
+        vmId: f.host.vmId,
+        nativeBinary: '/synthetic/msb',
+      });
+    }
+
+    it.each([false, true])(
+      'records an audited crash and cold starts on a fresh epoch (prior Host join: %s)',
+      async (priorJoin) => {
+        const f = await crashed();
+        const priorReceipt = priorJoin
+          ? await recordPriorHostJoin(f)
+          : undefined;
+        await expect(
+          f.recover(f.binding, randomUUID(), vmSignal(), authorizeCrash),
+        ).resolves.toBe(true);
+        await assertCrashStop(f, priorReceipt);
+        const expectedEpoch = f.binding.leaseEpoch + 1;
+        await expect(
+          f.vm.start(f.context, vmSignal(), {
+            vmId: f.binding.vmId,
+            instanceId: null,
+            leaseEpoch: expectedEpoch,
+            assertAuthority: async () => {},
+          }),
+        ).resolves.toMatchObject({ phase: 'running' });
+        const binding = await f.vm.resolve(f.context, vmSignal());
+        expect(binding).toMatchObject({
+          vmId: f.host.vmId,
+          leaseEpoch: expectedEpoch,
+        });
+        expect(binding.instanceId).not.toEqual(f.host.instanceId);
+        expect(f.h.log).toContain('native:start');
+        expect(f.h.log).not.toContain('native:create');
+        const { kind, record } = await f.account.reserve(binding);
+        expect(kind).toBe('launch');
+        expect(record.key.generation).not.toBe(f.host.generation);
+        await f.account.registerJob(record.key, randomUUID());
+        await f.account.publishReady(record.key);
+        expect(await f.account.read(f.host.personId)).toMatchObject({
+          key: record.key,
+          phase: 'running',
+        });
+      },
+    );
+
+    it.each([false, true])(
+      'drains without attaching or dispatching a native stop (prior Host join: %s)',
+      async (priorJoin) => {
+        const f = await crashed();
+        const priorReceipt = priorJoin
+          ? await recordPriorHostJoin(f)
+          : undefined;
+        await f.drain({ recoverDetachedVm: f.recoverForDrain });
+        await assertCrashStop(f, priorReceipt);
+        await expect(
+          f.store.listUpgradeCandidates(vmSignal()),
+        ).resolves.not.toContainEqual(
+          expect.objectContaining({ vmId: f.host.vmId }),
+        );
+      },
+    );
+
+    it.each([
+      ['mounted', false],
+      ['unknown', false],
+      ['live VM', false],
+      ['old Worker', false],
+      ['lease owner', false],
+      ['A2 write', false],
+      ['active task', false],
+      ['tool operation', false],
+      ['A2 write', true],
+      ['active task', true],
+      ['tool operation', true],
+    ] as const)(
+      'refuses to stop the predecessor VM with %s (prior Host join: %s)',
+      async (blocker, priorJoin) => {
+        const f = await crashed();
+        const { db, host } = f;
+        let priorReceipt: string | undefined;
+        const check = () =>
+          f.recover(f.binding, randomUUID(), vmSignal(), authorizeCrash);
+        if (blocker === 'mounted') {
+          f.h.mounts.add(host.vmId);
+          f.h.states.set(host.vmId, 'running');
+          f.holdOldGuest();
+          await expect(check()).resolves.toBe(false);
+          await expect(
+            f.drain({ recoverDetachedVm: f.recoverForDrain }),
+          ).rejects.toMatchObject({ code: 'ACTIVITY_UNKNOWN' });
+        } else {
+          let code = 'ACTIVITY_UNKNOWN';
+          if (blocker === 'unknown')
+            f.disk.inspectMount.mockResolvedValue({ state: 'unknown' });
+          if (blocker === 'live VM')
+            f.ps.mockRejectedValue(new PersonVmError('ACTIVITY_UNKNOWN'));
+          if (blocker === 'old Worker') {
+            code = 'LEASE_CONFLICT';
+            f.ps.mockRejectedValue(new PersonVmError('LEASE_CONFLICT'));
+          }
+          if (blocker === 'lease owner') {
+            code = 'LEASE_LOST';
+            await db`update person_virtual_machines set lease_owner=${randomUUID()},
+              lease_expires_at=clock_timestamp()+interval '5 minutes' where person_id=${host.personId}`;
+          }
+          if (blocker === 'A2 write') {
+            const employee = randomUUID();
+            const instanceId = priorJoin ? randomUUID() : host.instanceId;
+            const epoch = priorJoin ? host.leaseEpoch - 1 : host.leaseEpoch;
+            await db`insert into allrice_d_entry_a2_write_operations
+              (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
+                vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
+              values (${randomUUID()},${host.organizationId},${f.tenant.workspace},${host.personId},${employee},${employee},
+              ${host.vmId},${instanceId},${epoch},${host.generation},${f.jobId},${randomUUID()})`;
+          }
+          if (blocker === 'active task') {
+            await db`insert into allrice_d_entry_task_quotas (person_id) values (${host.personId})`;
+            await db`insert into allrice_d_entry_task_queue
+              (position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,
+                vm_id,native_session_id,source,request_id,login_session_id,input,state,claim_id,claim_instance_id,
+                claim_epoch,claim_generation,native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation)
+              values (1,1,${host.personId},${host.organizationId},${f.tenant.workspace},${randomUUID()},${randomUUID()},
+                ${host.vmId},${randomUUID()},'prompt',${randomUUID()},${randomUUID()},'{}','dispatching',${randomUUID()},
+                ${host.instanceId},${host.leaseEpoch},${host.generation},${randomUUID()},'dispatch',${host.instanceId},
+                ${host.leaseEpoch},${host.generation})`;
+          }
+          if (blocker === 'tool operation') {
+            const claim = randomUUID();
+            const operationId = randomUUID();
+            await db`update allrice_runs set execution_spec='{"generation":"4.0"}' where id=${f.task.runId}`;
+            await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+              values (${f.task.runId},${db.json({ employee: { session: host } })})`;
+            await db`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+              values (${claim},${host.organizationId},${f.tenant.workspace},${f.task.runId},0,'harness.native',
+                ${db.json({ source: 'dsh-native-tool-operation-v1', kind: 'claim', callKey: 'sha256:' + 'a'.repeat(64), operationId })})`;
+            await db`insert into allrice_task_resource_waits
+              (id,run_id,organization_id,workspace_id,worker_id,call_id,a5_call_id,operation_id,state,reason)
+              values (${randomUUID()},${f.task.runId},${host.organizationId},${f.tenant.workspace},
+                ${f.worker.workerId},${claim},${claim},${operationId},'executing','none')`;
+          }
+          if (priorJoin) priorReceipt = await recordPriorHostJoin(f);
+          await expect(check()).rejects.toMatchObject({ code });
+        }
+        expect(await f.store.read(host.personId)).toMatchObject({
+          phase: 'running',
+          egressReceipt: expect.any(Object),
+        });
+        expect(await f.account.read(host.personId)).toMatchObject({
+          key: host,
+          phase: priorJoin ? 'stopped' : 'running',
+          stopReason: priorJoin ? 'crash' : null,
+        });
+        expect(
+          await db`select stop_receipt from allrice_d_entry_account_hosts where person_id=${host.personId}`,
+        ).toEqual([{ stop_receipt: priorReceipt ?? null }]);
+        expect(
+          await db`select id from person_vm_audit where vm_id=${host.vmId} and action='stop.crash-detached'`,
+        ).toEqual([]);
+        expect(f.h.log).toEqual([]);
+      },
+    );
+
+    it('refuses a concurrent account writer at the VM row fence and releases its lifecycle mutex', async () => {
+      const f = await crashed();
+      const writerLocked = deferred<void>();
+      const release = deferred<void>();
+      const writer = f.account.withWriter(f.host, async () => {
+        writerLocked.resolve();
+        await release.promise;
+      });
+      void writer.catch(() => {});
+      const recover = () =>
+        f.recover(f.binding, randomUUID(), vmSignal(), authorizeCrash);
+      try {
+        await Promise.race([writerLocked.promise, writer]);
+        await expect(recover()).rejects.toMatchObject({
+          code: 'ACTIVITY_UNKNOWN',
+        });
+        expect(await f.account.read(f.host.personId)).toMatchObject({
+          phase: 'running',
+        });
+      } finally {
+        release.resolve();
+        await writer;
+      }
+      await expect(recover()).resolves.toBe(true);
+    });
+  });
 
   it('declines enabled schedules and a changed proof, then retains the disk without an idle window', async () => {
     const f = await setup();
@@ -3881,7 +4203,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       failReadback.mockRestore();
     }
     f.h.advance(f.h.options.leaseTtlMs + 1);
-    await expect(f.drain()).resolves.toBeUndefined();
+    const recoverDetachedVm = vi.fn(async () => false);
+    await expect(f.drain({ recoverDetachedVm })).resolves.toBeUndefined();
+    expect(recoverDetachedVm).not.toHaveBeenCalled();
     expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
     expect(await f.store.read(f.host.personId)).toMatchObject({
       phase: 'stopped',
