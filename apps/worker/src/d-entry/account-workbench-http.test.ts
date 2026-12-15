@@ -2423,6 +2423,8 @@ it('publishes batched mux frames through one publishAccount transaction and reje
     },
   );
   let capturedSocket: Parameters<DEntryAccountDocument['mux']>[0] | undefined;
+  const didPublishDirectory = vi.fn();
+  const setConnected = vi.fn();
   const doc: DEntryAccountDocument = {
     scope: f.scope,
     personId: f.original.actor.id,
@@ -2431,6 +2433,9 @@ it('publishes batched mux frames through one publishAccount transaction and reje
     revoked: f.revoke.signal,
     assertCurrent: f.assertCurrent,
     directory: f.readDirectory,
+    projectDirectory: f.readDirectory,
+    didPublishDirectory,
+    setConnected,
     select: async () => {
       throw Error('Unexpected select');
     },
@@ -2576,9 +2581,11 @@ it('publishes batched mux frames through one publishAccount transaction and reje
   f.readDirectory.mockReturnValueOnce(read.promise);
   f.readDirectory.mockResolvedValue(fresh);
   f.readDirectory.mockClear();
+  didPublishDirectory.mockClear();
   publishSpy.mockRejectedValueOnce(lockTimeout);
   const repairing = capturedSocket!.publish(f.directory);
   await vi.waitFor(() => expect(f.readDirectory).toHaveBeenCalledOnce());
+  expect(didPublishDirectory).not.toHaveBeenCalled();
   const peerRepair = capturedSocket!.publish({
     ...f.directory,
     revision: f.directory.revision + 1,
@@ -2588,6 +2595,7 @@ it('publishes batched mux frames through one publishAccount transaction and reje
   await expect(repairing).resolves.toEqual(fresh);
   await expect(peerRepair).resolves.toEqual(fresh);
   expect(f.readDirectory).toHaveBeenCalledTimes(2);
+  expect(didPublishDirectory).toHaveBeenCalledExactlyOnceWith(fresh);
   await vi.waitFor(() => {
     const directories = received
       .map((value) => JSON.parse(value).frame)
@@ -2632,7 +2640,27 @@ it('publishes batched mux frames through one publishAccount transaction and reje
     ),
   ).rejects.toBe(lockTimeout);
   expect((await failureAfterEnqueue)[0]).toBe(1011);
-});
+
+  // A bounded opening failure has no directory or navigation ticket. It
+  // asks the browser to reconnect before admitting any logical stream.
+  await vi.waitFor(() => expect(setConnected).toHaveBeenLastCalledWith(false));
+  capturedSocket = undefined;
+  didPublishDirectory.mockClear();
+  publishSpy.mockRejectedValue(lockTimeout);
+  const unopened = new WebSocket(ws.url, {
+    headers: {
+      authorization: f.bearer,
+      [database.accountPublicationPeerHeader]: randomUUID(),
+    },
+  });
+  onTestFinished(() => unopened.terminate());
+  const frameBeforeAdmission = vi.fn();
+  unopened.on('message', frameBeforeAdmission);
+  expect((await once(unopened, 'close'))[0]).toBe(1012);
+  expect(capturedSocket).toBeUndefined();
+  expect(frameBeforeAdmission).not.toHaveBeenCalled();
+  expect(didPublishDirectory).not.toHaveBeenCalled();
+}, 15_000);
 
 it.each(['session/page', 'session/attachment'] as const)(
   'publishes %s Team read-only downstream history under captured delegation receipt and fails closed without a2WriteOpen',

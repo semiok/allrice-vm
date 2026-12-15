@@ -8,7 +8,6 @@ import {
   createDEntryAccountReadBudget,
   getDatabase,
   isDEntryAccountReadConflict,
-  readCurrentPersonVmWakeEmployee,
   subscribeDEntryScopedChanges,
   withDEntryAccountReadPublication,
 } from '@allrice/database';
@@ -311,18 +310,11 @@ export async function streamAccountToolGrants(
             job.jobId,
             locked,
           );
-          // Pin the rows the A2 revokers lock before publishing a freeze:
-          // employee instance, deployment, and organization membership.
-          const employee = await readCurrentPersonVmWakeEmployee(
-            tx,
-            binding,
-            binding.employeeInstanceId,
-            'publication',
-            locked,
-          );
-          if (employee?.workspaceId !== binding.workspaceId) throw denied();
+          // Pin the employee, exact root and A2 scope keys through send. A
+          // revoker can publish a pending freeze before changing roster rows.
           await assertDEntryA2WriteOpen(tx, binding, {
             pinRoot: true,
+            publication: true,
             signal: locked,
           });
           const delegation = await readActiveDelegationState(tx, binding);

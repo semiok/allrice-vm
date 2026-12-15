@@ -2662,6 +2662,14 @@ export function createAccountWorkbenchBrowser(
       payload: z.object({ args: z.looseObject({}) }),
     })
     .loose();
+  const projectionStream = z.object({
+    endpoint: z.enum([
+      '$events',
+      'workspace/follow',
+      'session/control',
+      'remoteAccess/follow',
+    ]),
+  });
 
   // Shared across the physical socket replacement for an opening follow.
   const followRetries = new Map<string, { until: number; attempts: number }>();
@@ -3512,12 +3520,13 @@ export function createAccountWorkbenchBrowser(
           // The deployed gateway uses this wire option to attest Host generation.
           displaySnapshots: '1',
         }).toString();
-        const follows = new Map<
+        const recoverableStreams = new Map<
           string,
           {
             address: string;
             sessionId?: string;
             open: string;
+            journal?: true;
             opened: boolean;
             reopen?: true;
           }
@@ -3544,7 +3553,7 @@ export function createAccountWorkbenchBrowser(
             if (!header.success) return super.send(data);
             const { type, streamId } = header.data;
             if (type !== 'open') {
-              if (type === 'cancel') follows.delete(streamId);
+              if (type === 'cancel') recoverableStreams.delete(streamId);
               return seats.forward(streamId, type, data);
             }
             let sessionId: string | undefined;
@@ -3572,9 +3581,18 @@ export function createAccountWorkbenchBrowser(
                 'address' in request &&
                 request.address
               )
-                follows.set(streamId, {
+                recoverableStreams.set(streamId, {
                   address: JSON.stringify(request.address),
                   sessionId,
+                  open: data,
+                  journal: true,
+                  opened: false,
+                });
+            } else {
+              const projection = projectionStream.safeParse(decoded);
+              if (projection.success)
+                recoverableStreams.set(streamId, {
+                  address: projection.data.endpoint,
                   open: data,
                   opened: false,
                 });
@@ -3625,7 +3643,7 @@ export function createAccountWorkbenchBrowser(
                     } else {
                       const { streamId } = control.data;
                       seats.release(streamId);
-                      const retry = follows.get(streamId);
+                      const retry = recoverableStreams.get(streamId);
                       if (
                         retry?.reopen &&
                         connecting.readyState === WebSocket.OPEN
@@ -3641,7 +3659,7 @@ export function createAccountWorkbenchBrowser(
               } catch {
                 // DSH still owns carrier protocol failures.
               }
-              const follow = frame && follows.get(frame.streamId);
+              const follow = frame && recoverableStreams.get(frame.streamId);
               if (follow && frame) {
                 if (frame.type === 'item') {
                   follow.opened = true;
@@ -3651,20 +3669,21 @@ export function createAccountWorkbenchBrowser(
                     frame.error.code === 'gateway/unavailable' &&
                     frame.error.message === 'ENTRY_ACTION_UNAVAILABLE' &&
                     'stage' in frame.error.details &&
-                    [
-                      'follow-claim-timeout',
-                      'follow-pin-expired',
-                      'follow-host-busy',
-                      'publication-read-unavailable',
-                    ].includes(String(frame.error.details.stage)) &&
+                    (frame.error.details.stage ===
+                      'publication-read-unavailable' ||
+                      (follow.journal &&
+                        [
+                          'follow-claim-timeout',
+                          'follow-pin-expired',
+                          'follow-host-busy',
+                        ].includes(String(frame.error.details.stage)))) &&
                     takeFollowRetry(follow.address)
                   ) {
                     event.stopImmediatePropagation();
-                    // An established DSH journal repairs its own cursor on
-                    // stream loss. Before its baseline, wait for the Worker
-                    // to release this seat, then reopen the original read.
-                    if (follow.opened) {
-                      follows.delete(frame.streamId);
+                    // A live journal repairs its cursor. Shared projections
+                    // must keep their DSH consumer, including after baseline.
+                    if (follow.journal && follow.opened) {
+                      recoverableStreams.delete(frame.streamId);
                       connecting.dispatchEvent(
                         new MessageEvent('message', {
                           data: JSON.stringify({
@@ -3676,12 +3695,12 @@ export function createAccountWorkbenchBrowser(
                     } else if (managedSeats) {
                       follow.reopen = true;
                     } else {
-                      follows.delete(frame.streamId);
+                      recoverableStreams.delete(frame.streamId);
                       connecting.close(4000, 'follow reconnect');
                     }
                     return;
                   }
-                  follows.delete(frame.streamId);
+                  recoverableStreams.delete(frame.streamId);
                 }
               }
             }

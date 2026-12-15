@@ -361,8 +361,8 @@ async function writeObservedSessionList(
       parents.add(row.sessionId);
   }
   if (!parents.size) return false;
-  const { roots } = await awaitAccountAuthorityRead(signal, () =>
-    readDirectory(signal, [...parents]),
+  const { roots } = await awaitAccountAuthorityRead(signal, (reading) =>
+    readDirectory(reading, [...parents]),
   );
   const candidates = roots.filter((root) => parents.has(root.nativeSessionId));
   let visible = new Set<string>();
@@ -564,6 +564,11 @@ export interface DEntryAccountDocument {
     signal: AbortSignal,
     query?: { cursor?: string; nativeSessionIds?: readonly string[] },
   ): Promise<DEntryAccountDirectory>;
+  projectDirectory?(
+    context: RequestContext,
+    signal: AbortSignal,
+  ): Promise<DEntryAccountDirectory>;
+  didPublishDirectory?(snapshot: DEntryAccountDirectory): void;
   delegationStatus?(
     context: RequestContext,
     request: AccountDelegationStatusRead,
@@ -1884,11 +1889,10 @@ export function createDEntryAccountWorkbenchHandlers(
         const input = inputs.status.parse(body);
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
         const result = directory(
-          await document.directory(
-            login,
-            active,
-            input.cursor ? { cursor: input.cursor } : undefined,
-          ),
+          await (input.cursor
+            ? document.directory(login, active, { cursor: input.cursor })
+            : (document.projectDirectory?.(login, active) ??
+              document.directory(login, active))),
         );
         await current(active);
         active.throwIfAborted();
@@ -1896,6 +1900,7 @@ export function createDEntryAccountWorkbenchHandlers(
           sources: [],
           bodySources: accountDirectoryPublicationSources(result),
         });
+        if (!input.cursor) document.didPublishDirectory?.(result);
       } else if (delegation) {
         const input = delegation;
         if (input.workspaceId !== document.scope.workspaceId) throw denied();
@@ -2219,7 +2224,7 @@ export function createDEntryAccountWorkbenchHandlers(
         const result = DEntrySessionChangeResultSchema.parse(
           await document.changeSession(login, input, active),
         );
-        await awaitAccountAuthorityRead(active, () => current(active));
+        await awaitAccountAuthorityRead(active, (reading) => current(reading));
         active.throwIfAborted();
         if (!response.destroyed) {
           const archived = result.state === 'employee_archived';
@@ -2257,7 +2262,9 @@ export function createDEntryAccountWorkbenchHandlers(
           const result = DEntryTaskSteerSchema.parse(
             await document.steerQueued(login, input, active),
           );
-          await awaitAccountAuthorityRead(active, () => current(active));
+          await awaitAccountAuthorityRead(active, (reading) =>
+            current(reading),
+          );
           active.throwIfAborted();
           if (!response.destroyed) {
             if (!capture.owner && !requestedPublication) {
@@ -2394,8 +2401,8 @@ export function createDEntryAccountWorkbenchHandlers(
           )
             throw unavailable();
           const bytes = Buffer.from(await reply.arrayBuffer());
-          const checked = await awaitAccountAuthorityRead(active, () =>
-            current(active),
+          const checked = await awaitAccountAuthorityRead(active, (reading) =>
+            current(reading),
           );
           const skillGuard =
             rpc.endpoint === 'skills/list' && guard && 'skillFence' in guard
@@ -2821,8 +2828,8 @@ export function createDEntryAccountWorkbenchHandlers(
       if (peers.has(scope.accountId)) throw denied();
       const captured: CapturedPublication = { sources: [] };
       const initial = await publicationCapture.run(captured, () =>
-        awaitAccountAuthorityRead(active, () =>
-          admission!.current(active, { observe: true }),
+        awaitAccountAuthorityRead(active, (reading) =>
+          admission!.current(reading, { observe: true }),
         ),
       );
       if (publicationPeer && !captured.owner) throw unavailable();
@@ -2979,6 +2986,16 @@ export function createDEntryAccountWorkbenchHandlers(
         void proof.then(join, join);
         checkingPresence = browserPresence
           .track(presence, checking, proof)
+          .then(() => {
+            // A failed refresh retains its invalidation. Retry on a fresh
+            // browser heartbeat without tying up the presence proof.
+            if (
+              directoryNeedsRepair &&
+              !repairingDirectory &&
+              !checking.aborted
+            )
+              void repairDirectory().catch(directoryFailure);
+          })
           .catch((error: unknown) => {
             if (checking.aborted) return;
             const { status } = dEntryHttpProblem(error);
@@ -3459,6 +3476,10 @@ export function createDEntryAccountWorkbenchHandlers(
       let repairingDirectory:
         Promise<DEntryAccountDirectory | null> | undefined;
       let directoryInvalidation = 0;
+      let directoryNeedsRepair = false;
+      const readDirectory = (reading: AbortSignal) =>
+        admitted.projectDirectory?.(initial, reading) ??
+        admitted.directory(initial, reading);
       async function sendDirectory(
         snapshot: DEntryAccountDirectory,
         delivery: AbortSignal,
@@ -3489,10 +3510,12 @@ export function createDEntryAccountWorkbenchHandlers(
             { directory: true },
           );
         else await send(frame);
+        if (!directory.taskStatusFor) admitted.didPublishDirectory?.(directory);
         return directory;
       }
       function repairDirectory() {
         directoryInvalidation++;
+        directoryNeedsRepair = true;
         return (repairingDirectory ??= (async () => {
           using budget = createLinkedAbortSignal([active], {
             timeoutMs: 5_000,
@@ -3504,12 +3527,15 @@ export function createDEntryAccountWorkbenchHandlers(
               const mark = directoryInvalidation;
               const fresh = await awaitAccountAuthorityRead(
                 checking,
-                (reading) => admitted.directory(initial, reading),
+                readDirectory,
               );
               if (directoryInvalidation !== mark) continue;
               try {
                 const published = await sendDirectory(fresh, checking);
-                if (directoryInvalidation === mark) return published;
+                if (directoryInvalidation === mark) {
+                  directoryNeedsRepair = false;
+                  return published;
+                }
               } catch (error) {
                 if (!(error instanceof DEntryAccountPublicationUnavailable))
                   throw error;
@@ -3532,12 +3558,24 @@ export function createDEntryAccountWorkbenchHandlers(
           repairingDirectory = undefined;
         }));
       }
+      async function directoryFailure(error: unknown) {
+        const failure = needsBrowserDenialProof(error)
+          ? await admission!
+              .explainAuthorityDenial(active)
+              .catch((cause: unknown) => cause)
+          : error;
+        if (!active.aborted && ws.readyState === WebSocket.OPEN) {
+          closeMux('directory', muxFailureStatus(failure), admitted.revoked);
+          stop.abort(failure);
+        }
+        return failure;
+      }
       async function publish(
         value: DEntryAccountDirectory | Promise<DEntryAccountDirectory>,
       ) {
         try {
           const snapshot = await value;
-          if (repairingDirectory) return await repairDirectory();
+          if (directoryNeedsRepair) return await repairDirectory();
           try {
             return await sendDirectory(snapshot, active);
           } catch (error) {
@@ -3553,16 +3591,7 @@ export function createDEntryAccountWorkbenchHandlers(
             return await repairDirectory();
           }
         } catch (error) {
-          const failure = needsBrowserDenialProof(error)
-            ? await admission!
-                .explainAuthorityDenial(active)
-                .catch((cause: unknown) => cause)
-            : error;
-          if (!active.aborted && ws.readyState === WebSocket.OPEN) {
-            closeMux('directory', muxFailureStatus(failure), admitted.revoked);
-            stop.abort(failure);
-          }
-          throw failure;
+          throw await directoryFailure(error);
         }
       }
       const incoming = (async function* () {
@@ -3580,11 +3609,16 @@ export function createDEntryAccountWorkbenchHandlers(
       admitted.revoked.addEventListener('abort', onRevoke, { once: true });
       if (admitted.revoked.aborted) onRevoke();
       try {
-        await publish(
-          awaitAccountAuthorityRead(active, (checking) =>
-            admitted.directory(initial, checking),
-          ),
+        const firstDirectory = await publish(
+          awaitAccountAuthorityRead(active, readDirectory),
         );
+        if (!firstDirectory) {
+          // No navigation ticket reached Web. A half-open mux cannot admit
+          // any selection, so let the browser recover the opening connection.
+          firstCloseCause ??= 'directory-admission-unavailable';
+          if (ws.readyState === WebSocket.OPEN) ws.close(1012);
+          return;
+        }
         await admitted.mux({
           signal: active,
           current: currentOrClose,
@@ -3636,6 +3670,7 @@ export function createDEntryAccountWorkbenchHandlers(
           },
         });
       } finally {
+        stop.abort();
         ws.off('ping', onPing);
         ws.off('ping', onClaim);
         pendingClaims.clear();
@@ -3643,6 +3678,7 @@ export function createDEntryAccountWorkbenchHandlers(
         service.removeEventListener('abort', onStop);
         admitted.revoked.removeEventListener('abort', onRevoke);
         await checkingPresence;
+        await repairingDirectory?.catch(() => {});
         await stream.return?.();
       }
     } catch (error) {

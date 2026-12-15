@@ -137,18 +137,71 @@ function denied(): never {
   throw new DEntryAccountHostFenceError();
 }
 
-/** Keep the server in charge even when the Worker cannot run its timers.
- * Preserve tighter role and caller limits, including an existing read budget. */
+type WriteTimeouts = { lifetime: string; idle: string };
+const shortWriteTimeouts = new WeakMap<
+  ISql,
+  { before: WriteTimeouts; applied: WriteTimeouts }
+>();
+
+/** Keep pure SQL writes bounded even when the Worker cannot run its timers. */
 export async function capDEntryAccountWriteTransaction(tx: ISql) {
-  await tx`with caps as (
-    select least(nullif(setting::int, 0), 5000) as lifetime,
-           (select least(nullif(setting::int, 0), 1000)
-            from pg_catalog.pg_settings where name='idle_in_transaction_session_timeout') as idle
-    from pg_catalog.pg_settings where name='transaction_timeout'
-  ) select set_config('transaction_timeout', lifetime::text, true),
+  const [limits] = await tx<
+    (WriteTimeouts & { originalLifetime: string; originalIdle: string })[]
+  >`with settings as materialized (
+    select (select setting from pg_catalog.pg_settings
+            where name='transaction_timeout') as lifetime,
+           (select setting from pg_catalog.pg_settings
+            where name='idle_in_transaction_session_timeout') as idle
+  ), caps as (
+    select lifetime, idle, least(nullif(lifetime::int, 0), 5000) as short_lifetime,
+           least(nullif(idle::int, 0), 1000) as short_idle from settings
+  ) select lifetime as "originalLifetime", idle as "originalIdle",
+           set_config('transaction_timeout', short_lifetime::text, true) as lifetime,
            set_config('idle_in_transaction_session_timeout',
-             greatest(1, least(idle, lifetime - 1))::text, true)
+             greatest(1, least(short_idle, short_lifetime - 1))::text, true) as idle
     from caps`;
+  if (!limits) denied();
+  if (!shortWriteTimeouts.has(tx))
+    shortWriteTimeouts.set(tx, {
+      before: {
+        lifetime: limits.originalLifetime,
+        idle: limits.originalIdle,
+      },
+      applied: { lifetime: limits.lifetime, idle: limits.idle },
+    });
+}
+
+/** The dispatch callback owns the physical request body until flush or close.
+ * Restore the original server policy for that window. A Worker timer cannot
+ * guarantee that an idle backend will still hold revocation locks at join. */
+export async function withDEntryAccountDispatchPin(
+  tx: ISql,
+  write: () => Promise<void>,
+) {
+  const caps = shortWriteTimeouts.get(tx);
+  if (!caps) return write();
+  const [previous] = await tx<WriteTimeouts[]>`
+    with settings as materialized (
+      select current_setting('transaction_timeout') as lifetime,
+             current_setting('idle_in_transaction_session_timeout') as idle
+    ) select lifetime, idle,
+      set_config('transaction_timeout',
+        case when lifetime=${caps.applied.lifetime} then ${caps.before.lifetime} else lifetime end, true),
+      set_config('idle_in_transaction_session_timeout',
+        case when idle=${caps.applied.idle} then ${caps.before.idle} else idle end, true)
+    from settings`;
+  if (!previous) denied();
+  const restore = async () => {
+    await tx`select set_config('transaction_timeout', ${previous.lifetime}, true),
+      set_config('idle_in_transaction_session_timeout', ${previous.idle}, true)`;
+  };
+  try {
+    await write();
+  } catch (error) {
+    await restore().catch(() => {});
+    throw error;
+  }
+  await restore();
 }
 
 async function lockCurrentVm(

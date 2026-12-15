@@ -972,6 +972,80 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
     await expect(target.start(blocked)).rejects.toMatchObject(denied);
   }, 30_000);
 
+  it('orders Tool Grant publication before an assignment freeze even without a LISTEN hint', async () => {
+    const { db, f, employeeSession } = await setup();
+    const a = await employeeSession('Tool Grant assignment revocation');
+    const operationId = randomUUID();
+    await a.start(operationId);
+    const fenced = Promise.withResolvers<number>();
+    const publish = Promise.withResolvers<void>();
+    const enqueue = vi.fn();
+    const grant = db.begin(async (tx) => {
+      await assertDEntryA2WriteOpen(tx, a.binding, {
+        pinRoot: true,
+        publication: true,
+      });
+      const [backend] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      fenced.resolve(backend!.pid);
+      await publish.promise;
+      expect(
+        await tx`select 1 from allrice_d_entry_a2_revocation_freezes
+        where organization_id=${f.org}`,
+      ).toHaveLength(0);
+      enqueue();
+    });
+    void grant.catch(fenced.reject);
+    let withdrawal: Promise<unknown> | undefined;
+    try {
+      const publisher = await fenced.promise;
+      withdrawal = withDEntryA2RevocationDrain(
+        (run) => db.begin(run),
+        async (tx) => {
+          // The initial freeze transaction acquires the assignment ordering
+          // key before it changes any of the tenant rows pinned by the grant.
+          await requireDEntryA2RevocationDrain(tx, {
+            kind: 'assignment',
+            organizationId: f.org,
+            workspaceId: f.workspace,
+            employeeId: a.employeeId,
+          });
+          await tx`update allrice_employee_assignments set active=false where id=${a.assignmentId}`;
+        },
+      );
+      void withdrawal.catch(() => {});
+      await vi.waitFor(async () => {
+        expect(
+          await db`select pid from pg_stat_activity where ${publisher}=any(pg_blocking_pids(pid))
+          and query like '%pg_advisory_xact_lock%'`,
+        ).toHaveLength(1);
+      });
+      publish.resolve();
+      await grant;
+      await vi.waitFor(async () => {
+        expect(
+          await db`select 1 from allrice_d_entry_a2_revocation_freezes
+          where organization_id=${f.org} and subject_id=${a.employeeId}`,
+        ).toHaveLength(1);
+      });
+      await expect(
+        db.begin((tx) =>
+          assertDEntryA2WriteOpen(tx, a.binding, {
+            pinRoot: true,
+            publication: true,
+          }),
+        ),
+      ).rejects.toMatchObject(denied);
+      expect(enqueue).toHaveBeenCalledOnce();
+    } finally {
+      publish.resolve();
+      await Promise.allSettled([grant]);
+      await a.finish(operationId);
+      await withdrawal;
+    }
+  });
+
   it('releases an assignment freeze after a joined write and a confirmed competing revision', async () => {
     const { db, f, employeeSession } = await setup();
     const a = await employeeSession('A2 assignment revocation');

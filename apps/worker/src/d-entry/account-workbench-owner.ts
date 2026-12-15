@@ -34,6 +34,7 @@ import {
   requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
   subscribeDEntryTaskWakeups,
+  waitForDEntryAccountRead,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
@@ -1410,6 +1411,8 @@ export function createStageAAccountWorkbenchOwner(input: {
           async assertCurrent(next, signal, observe, read) {
             await assertCurrent(next, signal, observe, read);
           },
+          projectDirectory: directory,
+          didPublishDirectory: notePublished,
           async directory(next, signal, query) {
             using reserved = query ? undefined : reserveDirectoryRevision();
             const snapshot = await directory(
@@ -1787,8 +1790,8 @@ export function createStageAAccountWorkbenchOwner(input: {
               const reserved = revision;
               // A reserved revision is not ready for incremental refresh
               // until its full directory has finished reading.
-              await awaitAccountAuthorityRead(request.signal, () =>
-                Promise.all(directoryReads),
+              await awaitAccountAuthorityRead(request.signal, (reading) =>
+                waitForDEntryAccountRead(Promise.all(directoryReads), reading),
               );
               if (revision !== reserved) return true;
               const mark = publishedRevision;
@@ -1807,8 +1810,8 @@ export function createStageAAccountWorkbenchOwner(input: {
                 const nativeSessionIds = roots.slice(start, start + 200);
                 const snapshot = await awaitAccountAuthorityRead(
                   request.signal,
-                  () =>
-                    directory(current, request.signal, { nativeSessionIds }),
+                  (reading) =>
+                    directory(current, reading, { nativeSessionIds }),
                 );
                 if (
                   revision !== reserved ||

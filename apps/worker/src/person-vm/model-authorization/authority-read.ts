@@ -104,7 +104,9 @@ export function awaitAccountAuthorityRead<T>(
         assertCurrent();
         try {
           const result = await read(waiting);
-          assertCurrent();
+          // The owner must check the budget before publishing. A commit
+          // witness can settle later and still describes the original result.
+          signal.throwIfAborted();
           return result;
         } catch (error) {
           signal.throwIfAborted();

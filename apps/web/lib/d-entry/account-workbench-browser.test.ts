@@ -603,66 +603,78 @@ it('silently repairs two transient history follows and keeps the next failure re
   expect(socket.readyState).toBe(WebSocket.OPEN);
 });
 
-it('reopens an unsent opening follow on its released seat and leaves its sibling open', () => {
-  const f = fixture();
-  const socket = f.socket();
-  const visible = vi.fn();
-  socket.addEventListener('message', visible);
-  const receive = (frame: object) =>
-    socket.dispatchEvent(
-      new MessageEvent('message', { data: JSON.stringify(frame) }),
-    );
-  const control = (value: object) =>
-    receive({ type: 'item', streamId: accountMuxSeatStream, value });
-  control({ type: 'mux-seats', limit: 64 });
-  const open = (streamId: string) => ({
-    type: 'open',
-    endpoint: 'session/follow',
-    streamId,
-    payload: {
-      args: {
-        request: {
-          address: { kind: 'session', sessionId: f.first.nativeSessionId },
+it.each(['session/follow', '$events'])(
+  'reopens the %s read on its released seat and leaves its sibling open',
+  (endpoint) => {
+    const f = fixture();
+    const socket = f.socket();
+    const visible = vi.fn();
+    socket.addEventListener('message', visible);
+    const receive = (frame: object) =>
+      socket.dispatchEvent(
+        new MessageEvent('message', { data: JSON.stringify(frame) }),
+      );
+    const control = (value: object) =>
+      receive({ type: 'item', streamId: accountMuxSeatStream, value });
+    control({ type: 'mux-seats', limit: 64 });
+    const open = (streamId: string) => ({
+      type: 'open',
+      endpoint: 'session/follow',
+      streamId,
+      payload: {
+        args: {
+          request: {
+            address: { kind: 'session', sessionId: f.first.nativeSessionId },
+          },
         },
       },
-    },
-  });
-  const opening = open('opening');
-  const sibling = open('sibling');
-  socket.send(JSON.stringify(opening));
-  socket.send(JSON.stringify(sibling));
-  const failure = (streamId: string) =>
-    receive({
-      type: 'error',
-      streamId,
-      error: {
-        code: 'gateway/unavailable',
-        message: 'ENTRY_ACTION_UNAVAILABLE',
-        details: { stage: 'publication-read-unavailable' },
-      },
     });
-  failure(opening.streamId);
-  expect(visible).not.toHaveBeenCalled();
-  expect(f.frames).toEqual([opening, sibling]);
-  control({ type: 'stream-released', streamId: opening.streamId });
-  expect(f.frames).toEqual([opening, sibling, opening]);
-  failure(opening.streamId);
-  socket.send(JSON.stringify({ type: 'cancel', streamId: opening.streamId }));
-  control({ type: 'stream-released', streamId: opening.streamId });
-  expect(f.frames).toEqual([
-    opening,
-    sibling,
-    opening,
-    { type: 'cancel', streamId: opening.streamId },
-  ]);
-  receive({
-    type: 'item',
-    streamId: sibling.streamId,
-    value: { stillOpen: true },
-  });
-  expect(visible).toHaveBeenCalledOnce();
-  expect(socket.readyState).toBe(WebSocket.OPEN);
-});
+    const opening = { ...open('opening'), endpoint };
+    const sibling = open('sibling');
+    socket.send(JSON.stringify(opening));
+    socket.send(JSON.stringify(sibling));
+    if (endpoint === '$events') {
+      receive({
+        type: 'item',
+        streamId: opening.streamId,
+        value: { type: 'ready' },
+      });
+      expect(visible).toHaveBeenCalledOnce();
+      visible.mockClear();
+    }
+    const failure = (streamId: string) =>
+      receive({
+        type: 'error',
+        streamId,
+        error: {
+          code: 'gateway/unavailable',
+          message: 'ENTRY_ACTION_UNAVAILABLE',
+          details: { stage: 'publication-read-unavailable' },
+        },
+      });
+    failure(opening.streamId);
+    expect(visible).not.toHaveBeenCalled();
+    expect(f.frames).toEqual([opening, sibling]);
+    control({ type: 'stream-released', streamId: opening.streamId });
+    expect(f.frames).toEqual([opening, sibling, opening]);
+    failure(opening.streamId);
+    socket.send(JSON.stringify({ type: 'cancel', streamId: opening.streamId }));
+    control({ type: 'stream-released', streamId: opening.streamId });
+    expect(f.frames).toEqual([
+      opening,
+      sibling,
+      opening,
+      { type: 'cancel', streamId: opening.streamId },
+    ]);
+    receive({
+      type: 'item',
+      streamId: sibling.streamId,
+      value: { stillOpen: true },
+    });
+    expect(visible).toHaveBeenCalledOnce();
+    expect(socket.readyState).toBe(WebSocket.OPEN);
+  },
+);
 
 it('retries an unavailable settings refresh after the first read and returns authority errors directly', async () => {
   vi.useFakeTimers();

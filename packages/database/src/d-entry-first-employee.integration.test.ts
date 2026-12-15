@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createConnection, createServer, type Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
@@ -182,29 +184,55 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           'authorization_denied',
         );
       });
-      // A transport waiting on its own writes must stop before the database
-      // can end the idle pin. The operative login is still live at this point.
-      const afterPin = vi.fn();
-      await expect(
-        withDEntryAccountFirstModelDispatch(
+      // A legacy sender can be backpressured after handing bytes to its
+      // socket. Keep the login row pinned through the actual flush.
+      const listener = createServer({ pauseOnConnect: true });
+      listener.listen(0, '127.0.0.1');
+      await once(listener, 'listening');
+      const listenerAddress = listener.address();
+      if (!listenerAddress || typeof listenerAddress === 'string')
+        throw Error('Missing port');
+      const accepted = once(listener, 'connection') as Promise<[Socket]>;
+      const wire = createConnection(listenerAddress.port, '127.0.0.1');
+      const [receiver] = await accepted;
+      const queued = Promise.withResolvers<void>();
+      let flushed = false;
+      try {
+        const dispatch = withDEntryAccountFirstModelDispatch(
           two,
           target,
           signal,
-          async (assertCurrent, active) => {
+          async (assertCurrent) => {
             expect(assertCurrent).toBeTypeOf('function');
-            expect(active).toBeDefined();
-            await expect(
-              db`select id from allrice_sessions where id=${two.sessionId} for update nowait`,
-            ).rejects.toMatchObject({ code: '55P03' });
-            expect(assertCurrent).not.toThrow();
-            await delay(10_000, undefined, { signal: active }).catch(() =>
-              active!.throwIfAborted(),
-            );
-            afterPin();
+            assertCurrent!();
+            await new Promise<void>((resolve, reject) => {
+              wire.write(Buffer.alloc(16 * 1024 * 1024), (error) => {
+                if (error) reject(error);
+                else resolve();
+              });
+              queued.resolve();
+            });
+            flushed = true;
           },
-        ),
-      ).rejects.toMatchObject({ name: 'TimeoutError' });
-      expect(afterPin).not.toHaveBeenCalled();
+        );
+        void dispatch.catch(queued.reject);
+        try {
+          await queued.promise;
+          await delay(1_200);
+          expect(flushed).toBe(false);
+          await expect(
+            db`select id from allrice_sessions where id=${two.sessionId} for update nowait`,
+          ).rejects.toMatchObject({ code: '55P03' });
+        } finally {
+          receiver.resume();
+          await dispatch;
+        }
+        expect(flushed).toBe(true);
+      } finally {
+        wire.destroy();
+        receiver.destroy();
+        await new Promise<void>((resolve) => listener.close(() => resolve()));
+      }
       await db`select id from allrice_sessions where id=${two.sessionId} for update nowait`;
       await revokeSession(logins[0]!.token);
       await expect(

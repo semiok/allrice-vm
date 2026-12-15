@@ -987,14 +987,6 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
   vi.spyOn(database, 'assertDEntryAccountHostReader').mockResolvedValue(
     undefined,
   );
-  const readEmployee = vi
-    .spyOn(database, 'readCurrentPersonVmWakeEmployee')
-    .mockResolvedValue({
-      workspaceId: binding.workspaceId,
-      employeeInstanceId: binding.employeeInstanceId,
-      employeeRevision: binding.preset.employeeRevision,
-      employeeVersionId: binding.preset.employeeVersionId,
-    });
   const assertOpen = vi
     .spyOn(database, 'assertDEntryA2WriteOpen')
     .mockResolvedValue(undefined);
@@ -1029,23 +1021,18 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
   try {
     await vi.waitFor(() => expect(throughCommit).toHaveBeenCalledOnce());
     expect(begin).not.toHaveBeenCalled();
-    expect(readEmployee).not.toHaveBeenCalled();
+    expect(assertOpen).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
     teamRead.mockResolvedValue(null);
     changes[0]!();
     expect(write).not.toHaveBeenCalled();
     hold.resolve();
     await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
-    expect(readEmployee).toHaveBeenCalledWith(
-      sql,
-      binding,
-      binding.employeeInstanceId,
-      'publication',
-      expect.any(AbortSignal),
-    );
-    expect(readEmployee.mock.invocationCallOrder[0]!).toBeLessThan(
-      assertOpen.mock.invocationCallOrder[0]!,
-    );
+    expect(assertOpen).toHaveBeenCalledWith(sql, binding, {
+      pinRoot: true,
+      publication: true,
+      signal: expect.any(AbortSignal),
+    });
     expect(JSON.parse(String(write.mock.calls[0]![0]))).toMatchObject({
       type: 'snapshot',
       generation: owner.host.generation,

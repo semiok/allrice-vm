@@ -36,6 +36,24 @@ it('spends one elapsed budget across transient row-lock retries', async () => {
   }
 });
 
+it('keeps a joined publication receipt that settles after its read budget', async () => {
+  const now = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+  try {
+    await expect(
+      awaitAccountAuthorityRead(
+        new AbortController().signal,
+        async (active) => {
+          active.throwIfAborted();
+          now.mockReturnValue(15_001);
+          return 'published';
+        },
+      ),
+    ).resolves.toBe('published');
+  } finally {
+    now.mockRestore();
+  }
+});
+
 it('shares one reconnect across the gateway and Worker authorization readers', async () => {
   const signal = new AbortController().signal;
   const closed = Object.assign(Error('terminated'), {

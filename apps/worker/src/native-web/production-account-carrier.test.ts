@@ -614,6 +614,8 @@ describe('account browser directory', () => {
     const stop = new AbortController();
     const update = deferred<void>();
     const finish = deferred<void>();
+    const openTransient = deferred<void>();
+    const terminalWaiting = deferred<void>();
     let streams = 0;
     type Open = Parameters<typeof createProductionAccountCarrier>[0];
     const native = {
@@ -688,7 +690,25 @@ describe('account browser directory', () => {
     } as DEntryAccountDirectory);
     const send = vi
       .fn<Parameters<typeof carrier.mux>[0]['send']>()
-      .mockResolvedValue(undefined);
+      .mockImplementation(async (raw) => {
+        const frame = JSON.parse(raw);
+        if (frame.streamId === 'transient' && frame.type === 'item')
+          throw new database.DEntryAccountPublicationUnavailable(
+            'pg-contention',
+            Error('fixture before enqueue'),
+          );
+      });
+    const finishFollow = vi.fn<
+      NonNullable<Parameters<typeof carrier.mux>[0]['finishFollow']>
+    >(async (_raw, caller) => {
+      caller.throwIfAborted();
+      await new Promise<never>((_, reject) => {
+        caller.addEventListener('abort', () => reject(caller.reason), {
+          once: true,
+        });
+        terminalWaiting.resolve();
+      });
+    });
     const mux = carrier
       .mux({
         signal: stop.signal,
@@ -696,6 +716,7 @@ describe('account browser directory', () => {
         publication: true,
         publish: vi.fn(),
         send,
+        finishFollow,
         incoming: (async function* () {
           yield {
             type: 'open' as const,
@@ -703,6 +724,16 @@ describe('account browser directory', () => {
             endpoint: 'workspace/follow',
             payload: { args: {} },
           };
+          await openTransient.promise;
+          if (stop.signal.aborted) return;
+          yield {
+            type: 'open' as const,
+            streamId: 'transient',
+            endpoint: 'workspace/follow',
+            payload: { args: {} },
+          };
+          await terminalWaiting.promise;
+          yield { type: 'cancel' as const, streamId: 'transient' };
           await finish.promise;
         })(),
       })
@@ -736,9 +767,29 @@ describe('account browser directory', () => {
       expect(sources).toContainEqual(
         expect.objectContaining({ nativeSessionId: focused.nativeSessionId }),
       );
+      openTransient.resolve();
+      await vi.waitFor(() => expect(finishFollow).toHaveBeenCalledOnce());
+      await vi.waitFor(() =>
+        expect(send.mock.calls.map(([raw]) => JSON.parse(raw))).toContainEqual(
+          expect.objectContaining({
+            value: { type: 'stream-released', streamId: 'transient' },
+          }),
+        ),
+      );
+      const sent = send.mock.calls.length;
+      carrier.setSelection?.(root);
+      await vi.waitFor(() =>
+        expect(
+          send.mock.calls.slice(sent).map(([raw]) => JSON.parse(raw)),
+        ).toContainEqual(
+          expect.objectContaining({ type: 'item', streamId: 'workspace' }),
+        ),
+      );
     } finally {
       stop.abort();
       update.resolve();
+      openTransient.resolve();
+      terminalWaiting.resolve();
       finish.resolve();
       await mux;
       await carrier.close();
