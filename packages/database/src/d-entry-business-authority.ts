@@ -1,7 +1,7 @@
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { Fragment, TransactionSql } from 'postgres';
+import type { Fragment, ISql, TransactionSql } from 'postgres';
 import {
   DEntryGoalModelReceiptSchema,
   UuidSchema,
@@ -337,9 +337,9 @@ export function unsettledDEntryModelAttempts(
 /** Native turn end does not prove that a separately leased backend operation
  * has settled. Unknown outcomes remain fenced across Host replacement. */
 export function unsettledDEntryToolOperations(
-  tx: TransactionSql,
+  tx: ISql,
   scope: {
-    organizationId: string;
+    organizationId: string | Fragment;
     workspaceId: string | Fragment;
     runId: string | Fragment;
   },
@@ -372,24 +372,32 @@ export function unsettledDEntryToolOperations(
 
 /** A Host generation change does not settle an older physical operation
  * belonging to the same retained VM. */
-export async function hasUnfinishedDEntryHostToolOperations(
-  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
-  sql = getDatabase(),
+export function dEntryHostToolOperationOrigins(
+  sql: ISql,
+  host: {
+    organizationId: string | Fragment;
+    personId: string | Fragment;
+    vmId: string | Fragment;
+  },
 ) {
-  return sql.begin(async (tx) => {
-    const [pending] = await tx`
-      select r.id from allrice_d_entry_business_run_origins o
+  return sql`from allrice_d_entry_business_run_origins o
       join allrice_runs r on r.id=o.run_id
       where r.organization_id=${host.organizationId} and r.owner_id=${host.personId}
-        and o.origin->'employee'->'session'->>'vmId'=${host.vmId}
-        and ${unsettledDEntryToolOperations(tx, {
+        and o.origin->'employee'->'session'->>'vmId'=${host.vmId}::text
+        and ${unsettledDEntryToolOperations(sql, {
           organizationId: host.organizationId,
-          workspaceId: tx`r.workspace_id`,
-          runId: tx`r.id`,
-        })}
-      limit 1`;
-    return Boolean(pending);
-  });
+          workspaceId: sql`r.workspace_id`,
+          runId: sql`r.id`,
+        })}`;
+}
+
+export async function hasUnfinishedDEntryHostToolOperations(
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const [pending] =
+    await sql`select 1 ${dEntryHostToolOperationOrigins(sql, host)} limit 1`;
+  return Boolean(pending);
 }
 
 /** Call under the account writer before advancing an A4 terminal or accepting

@@ -1,6 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { getEventListeners, once } from 'node:events';
+import { existsSync } from 'node:fs';
 import {
   mkdir,
   mkdtemp,
@@ -4594,6 +4595,190 @@ suite('short reads on real PostgreSQL', () => {
         await rm(storage, { recursive: true, force: true });
       }
     },
+  );
+
+  const postgresBin = (() => {
+    if (process.env.ALLRICE_RUN_DB_INTEGRATION !== '1') return undefined;
+    try {
+      const bin = execFileSync('pg_config', ['--bindir'], {
+        encoding: 'utf8',
+      }).trim();
+      return existsSync(join(bin, 'pg_ctl')) && existsSync(join(bin, 'initdb'))
+        ? bin
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+
+  it.runIf(Boolean(postgresBin))(
+    'retires the exact loopback reader ledger after a real postmaster restart',
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), 'reader-postmaster-'));
+      const data = join(root, 'pg');
+      const storage = join(root, 'storage');
+      const owner = randomUUID();
+      const directory = join(storage, '.account-pg-readers');
+      const receiptPath = join(directory, `${owner}.json`);
+      const port = await unusedLoopbackPort();
+      const url = `postgres://allrice@127.0.0.1:${port}/postgres`;
+      const pg = (tool: string, ...args: string[]) =>
+        execFileSync(join(postgresBin!, tool), args, {
+          timeout: 12_000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+      const start = () =>
+        pg('pg_ctl', 'start', '-D', data, '-l', join(root, 'pg.log'), '-w');
+      const stop = () => pg('pg_ctl', 'stop', '-D', data, '-m', 'fast', '-w');
+      const name = `allrice-${owner}-admission-binding`;
+      const old = postgres(url, {
+        max: 1,
+        connection: { application_name: name },
+      });
+      const inspector = postgres(url, { max: 1 });
+      const probe = (db: typeof inspector) => db<
+        {
+          origin: string;
+          principal: string;
+          pid: number;
+          started: string;
+        }[]
+      >`select
+      json_build_array(inet_server_addr()::text,current_setting('port'),extract(epoch from pg_postmaster_start_time()))::text as origin,
+      json_build_array((select oid from pg_database where datname=current_database()),
+        (select oid from pg_roles where rolname=session_user))::text as principal,
+      pid, extract(epoch from backend_start)::text as started
+      from pg_stat_activity where pid=pg_backend_pid()`;
+      const check = () =>
+        initializeAccountPgReaders(AbortSignal.timeout(7_500));
+      try {
+        pg(
+          'initdb',
+          '-D',
+          data,
+          '-A',
+          'trust',
+          '-U',
+          'allrice',
+          '--no-locale',
+          '--encoding=UTF8',
+        );
+        await writeFile(
+          join(data, 'postgresql.auto.conf'),
+          `listen_addresses='127.0.0.1'\nport=${port}\nunix_socket_directories=''\n`,
+        );
+        start();
+        const [prior] = await probe(old);
+        expect(prior?.pid).toBeGreaterThan(0);
+        const { origin, principal, pid, started } = prior!;
+        const scope = createHash('sha256')
+          .update(
+            JSON.stringify({
+              endpoints: [JSON.stringify(['127.0.0.1', port])],
+              database: 'postgres',
+              user: 'allrice',
+              roster: owner,
+            }),
+          )
+          .digest('hex');
+        const receipt = {
+          version: 2,
+          scope,
+          origin,
+          principal,
+          opening: 2,
+          servers: [origin],
+          backends: [{ pid, started }],
+          pendingBackends: [],
+        };
+        const original = JSON.stringify(receipt);
+        await mkdir(directory, { recursive: true });
+        await writeFile(receiptPath, original);
+        vi.stubEnv('DATABASE_URL', url);
+        vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+        vi.stubEnv('ALLRICE_STORAGE_ROOT', storage);
+        vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_OWNER', owner);
+        vi.stubEnv('ALLRICE_ACCOUNT_PG_READER_WORKERS', owner);
+
+        await expect(check()).rejects.toMatchObject({
+          code: 'ACCOUNT_PG_READER_PREDECESSOR_ACTIVE',
+        });
+        expect(await readFile(receiptPath, 'utf8')).toBe(original);
+        await old.end({ timeout: 1 });
+        await expect
+          .poll(
+            () => inspector`select 1 from pg_stat_activity where pid=${pid}
+            and extract(epoch from backend_start)::text=${started}`,
+          )
+          .toHaveLength(0);
+        const samePostmaster = JSON.stringify({
+          ...receipt,
+          opening: 1,
+          backends: [],
+          pendingBackends: [{ pid, started }],
+        });
+        await writeFile(receiptPath, samePostmaster);
+        await expect(check()).rejects.toMatchObject({
+          code: 'ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED',
+        });
+        expect(await readFile(receiptPath, 'utf8')).toBe(samePostmaster);
+        await writeFile(receiptPath, original);
+        stop();
+        await expect(check()).rejects.toMatchObject({ code: 'ECONNREFUSED' });
+        expect(await readFile(receiptPath, 'utf8')).toBe(original);
+        start();
+        const [current] = await probe(inspector);
+        expect(JSON.parse(current!.origin)[2]).toBeGreaterThan(
+          JSON.parse(origin)[2],
+        );
+        expect(current!.principal).toBe(principal);
+        await expect(inspector`select 1 from pg_stat_activity where pid=${pid}
+        and extract(epoch from backend_start)::text=${started}`).resolves.toHaveLength(
+          0,
+        );
+        await check();
+        expect(JSON.parse(await readFile(receiptPath, 'utf8'))).toMatchObject({
+          opening: 0,
+          origin: current!.origin,
+          backends: [],
+          pendingBackends: [],
+          servers: [],
+        });
+        const archives = (await readdir(directory)).filter((name) =>
+          name.includes('.retired-'),
+        );
+        expect(archives).toHaveLength(1);
+        expect(await readFile(join(directory, archives[0]!), 'utf8')).toBe(
+          original,
+        );
+        await expect(
+          withDatabaseShortRead(AbortSignal.timeout(5_000), readOnlyProbe),
+        ).resolves.toEqual({ ready: 1, mode: 'on' });
+        await closeDatabase();
+
+        const future = JSON.parse(current!.origin);
+        future[2] += 60;
+        const rollback = JSON.stringify({
+          ...receipt,
+          origin: JSON.stringify(future),
+          servers: [JSON.stringify(future)],
+        });
+        await writeFile(receiptPath, rollback);
+        await expect(check()).rejects.toMatchObject({
+          code: 'ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED',
+        });
+        expect(await readFile(receiptPath, 'utf8')).toBe(rollback);
+      } finally {
+        await Promise.allSettled([
+          closeDatabase(),
+          old.end({ timeout: 1 }),
+          inspector.end({ timeout: 1 }),
+        ]);
+        if (existsSync(join(data, 'postmaster.pid'))) stop();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    35_000,
   );
 
   it.runIf(process.platform === 'darwin').each([1, 2, 4])(

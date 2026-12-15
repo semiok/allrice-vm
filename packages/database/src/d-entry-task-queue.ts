@@ -8,7 +8,10 @@ import { createQueueTransactions } from './d-entry-task-queue/transactions.ts';
 import type { DEntryTaskHostAuthority } from './d-entry-task-queue/types.ts';
 
 export { dispatchReplayedKey } from './d-entry-task-queue/types.ts';
-export { subscribeDEntryTaskWakeups } from './d-entry-task-queue/wakeups.ts';
+export {
+  readDEntryBacklogWakeBatch,
+  subscribeDEntryTaskWakeups,
+} from './d-entry-task-queue/wakeups.ts';
 export {
   readLockedDEntryTaskModelAdmission,
   readLockedDEntryTaskSucceededTerminal,
@@ -70,3 +73,5 @@ export function createDEntryTaskQueue(
 }
 
 export type DEntryTaskQueue = ReturnType<typeof createDEntryTaskQueue>;
+
+export * from './d-entry-task-queue/upgrade.ts';

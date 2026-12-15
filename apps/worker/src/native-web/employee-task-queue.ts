@@ -1,3 +1,4 @@
+import { accountUpgradeAdmission } from '../person-vm/host-lifecycle/account-upgrade-drain.js';
 import { sameDEntryAccountHost } from '@allrice/contracts';
 import type {
   DEntryEmployeeSessionBinding,
@@ -653,7 +654,9 @@ export function createEmployeeTaskDispatcher(input: {
     checkpoint?: DEntryTaskCheckpoint,
     notAcceptedReceiptId?: string,
   ): Promise<boolean> {
-    const armed = await arm(task, checkpoint, notAcceptedReceiptId);
+    const armed = await accountUpgradeAdmission.run(() =>
+      arm(task, checkpoint, notAcceptedReceiptId),
+    );
     return armed ? offer(armed, signal, checkpoint) : false;
   }
 
@@ -1060,6 +1063,11 @@ export function createEmployeeTaskDispatcher(input: {
   return {
     hasUnoffered() {
       return unoffered.size > 0;
+    },
+    async settleUnoffered() {
+      for (const { ticket, proof } of unoffered.values())
+        if (!(await persistUnoffered(ticket, proof))) return false;
+      return true;
     },
     async dispatchOne(
       signal: AbortSignal,

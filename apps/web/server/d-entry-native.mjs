@@ -5,6 +5,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { addAbortListener, EventEmitter, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
+import { clearTimeout, setTimeout } from 'node:timers';
 import { WebSocket, WebSocketServer } from 'ws';
 import { parseRemoteStreamServerMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
@@ -184,7 +185,7 @@ export function createDEntryNativeGateway({
       : undefined);
   const wss = new WebSocketServer({ noServer: true });
   const work = createPendingWork(),
-    owners = new Set();
+    owners = new Map();
   const cleanupErrors = [];
   let stopping = false,
     closing;
@@ -195,6 +196,11 @@ export function createDEntryNativeGateway({
   return {
     matches,
     upgrade(request, socket, head) {
+      if (stopping) {
+        socket.destroy();
+        return Promise.resolve();
+      }
+      let worker, peer, response, workerClosed, closeDeadline, stopKeepalive;
       const abort = new AbortController();
       const browserClosed = new Promise((resolve) =>
         socket.once('close', resolve),
@@ -213,9 +219,21 @@ export function createDEntryNativeGateway({
         abort.abort(reason instanceof Error ? reason : undefined);
       socket.once('close', stop);
       socket.on('error', stop);
-      owners.add(abort);
+      const terminate = () => {
+        abort.abort();
+        peer?.terminate();
+        worker?.terminate();
+        socket.destroy();
+      };
+      owners.set(socket, {
+        terminate,
+        notify() {
+          stopKeepalive?.();
+          if (!peer) terminate();
+          else if (peer.readyState === WebSocket.OPEN) peer.close(1012);
+        },
+      });
       return work.run(async () => {
-        let worker, peer, response, workerClosed;
         let closingBrowserForWorkerFailure = false;
         let rejection = 403;
         try {
@@ -435,6 +453,9 @@ export function createDEntryNativeGateway({
             if (peer.readyState !== WebSocket.OPEN) return;
             requestedCloseCode = code;
             peer.close(code);
+            // A paused browser can indefinitely hold a pending send or a
+            // close handshake. Retire both hops when the grace expires.
+            closeDeadline ??= setTimeout(terminate, 500).unref();
           };
           const noteDownlinkFailure = (
             error,
@@ -700,11 +721,14 @@ export function createDEntryNativeGateway({
               else if (account && code === 1006 && accountCloseCode === 1000)
                 accountCloseCode = 1011;
               if (accountCloseCode !== 1000) publicationStop.abort();
+              if (accountCloseCode === 1012 && peer) closeAccountPeer(1012);
               resolve();
             }),
           );
-          const terminate = () => worker.terminate();
-          abort.signal.addEventListener('abort', terminate, { once: true });
+          const terminateWorker = () => worker.terminate();
+          abort.signal.addEventListener('abort', terminateWorker, {
+            once: true,
+          });
           function loseWorker(reason, cause = 'worker-error') {
             if (
               account &&
@@ -855,14 +879,14 @@ export function createDEntryNativeGateway({
                 }
               }, 25_000);
               keepalive.unref();
-              abort.signal.addEventListener(
-                'abort',
-                () => {
-                  clearInterval(keepalive);
-                  for (const [ws, pong] of listeners) ws.off('pong', pong);
-                },
-                { once: true },
-              );
+              const stopPings = () => {
+                clearInterval(keepalive);
+                for (const [ws, pong] of listeners) ws.off('pong', pong);
+                abort.signal.removeEventListener('abort', stopPings);
+                stopKeepalive = undefined;
+              };
+              stopKeepalive = stopPings;
+              abort.signal.addEventListener('abort', stopPings, { once: true });
               if (account) ping(peer);
             }
             const deniedStreams = new Set();
@@ -1327,7 +1351,7 @@ export function createDEntryNativeGateway({
             worker.off('message', receiveAccountFrame);
             worker.off('close', closeAccountFrames);
             await accountDownlink?.return();
-            abort.signal.removeEventListener('abort', terminate);
+            abort.signal.removeEventListener('abort', terminateWorker);
           }
         } catch {
           if (!peer && !socket.destroyed && !socket.writableEnded)
@@ -1352,14 +1376,18 @@ export function createDEntryNativeGateway({
           );
           socket.off('close', stop);
           socket.off('error', stop);
-          owners.delete(abort);
+          clearTimeout(closeDeadline);
+          owners.delete(socket);
         }
       });
     },
     close() {
       if (closing) return closing;
       stopping = true;
-      for (const owner of owners) owner.abort();
+      for (const owner of owners.values()) owner.notify();
+      const cleanup = setTimeout(() => {
+        for (const owner of owners.values()) owner.terminate();
+      }, 500).unref();
       closing = (async () => {
         await work.drain();
         await new Promise((resolve, reject) =>
@@ -1370,7 +1398,7 @@ export function createDEntryNativeGateway({
             cleanupErrors,
             'D entry Web transport close is unknown',
           );
-      })();
+      })().finally(() => clearTimeout(cleanup));
       return closing;
     },
   };

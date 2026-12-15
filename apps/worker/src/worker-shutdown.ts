@@ -1,3 +1,59 @@
+import type { Server } from 'node:http';
+import type { Socket } from 'node:net';
+import type { Duplex } from 'node:stream';
+import { WebSocket, type WebSocketServer } from 'ws';
+import { stopDEntryBrowserWorkspaces } from './browser-control/d-entry-workspace.js';
+
+/** Node's HTTP close does not own sockets after an upgrade. Keep custody
+ * from accept through the handshake and give protocol owners time to close. */
+export function ownWorkerHttpSockets(server: Server, graceMs = 750) {
+  const sockets = new Set<Socket>();
+  server.on('connection', (socket: Socket) => {
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
+  });
+  return {
+    get remaining() {
+      return sockets.size;
+    },
+    close() {
+      const joined = Promise.all(
+        [...sockets].map(
+          (socket) =>
+            new Promise<void>((resolve) => socket.once('close', resolve)),
+        ),
+      );
+      const cleanup = setTimeout(() => {
+        for (const socket of sockets) socket.destroy();
+      }, graceMs);
+      return new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeIdleConnections();
+      })
+        .then(() => joined)
+        .then(() => {})
+        .finally(() => clearTimeout(cleanup));
+    },
+  };
+}
+
+/** Notify attached peers before retiring half-handshakes and consumers that
+ * cannot read a close frame. The caller still has to join its owners. */
+export function closeUpgradeTransports(
+  server: WebSocketServer,
+  sockets: ReadonlySet<Duplex>,
+) {
+  for (const peer of server.clients)
+    if (peer.readyState === WebSocket.OPEN) peer.close(1012);
+  const cleanup = setTimeout(() => {
+    for (const socket of sockets) socket.destroy();
+    for (const peer of server.clients) peer.terminate();
+  }, 500);
+  return () => clearTimeout(cleanup);
+}
+
+export const workerShutdownBudgetMs = 35_000;
+
 export interface WorkerShutdownTask {
   name: string;
   run(): unknown | Promise<unknown>;
@@ -49,39 +105,67 @@ export async function closeWorkerResources(input: {
   verifyRuntimeClosure(): Promise<unknown>;
   removeCapabilities(): Promise<unknown>;
   closeDatabase(failedStages: readonly string[]): Promise<unknown>;
+  timeoutMs?: number;
+  observe?(event: {
+    phase: 'started' | 'finished' | 'failed' | 'timeout';
+    stage: string;
+    remaining: number;
+  }): void;
 }) {
   const failures: { name: string; error: unknown }[] = [];
+  const outstanding = new Set<string>();
+  const report = (
+    stage: string,
+    phase: 'started' | 'finished' | 'failed' | 'timeout',
+  ) => input.observe?.({ stage, phase, remaining: outstanding.size });
   async function settle(tasks: readonly WorkerShutdownTask[]) {
-    const results = await Promise.allSettled(
-      tasks.map(({ run }) => startWorkerShutdownTask(run)),
+    for (const { name } of tasks) outstanding.add(name);
+    await Promise.all(
+      tasks.map(async ({ name, run }) => {
+        report(name, 'started');
+        try {
+          await startWorkerShutdownTask(run);
+        } catch (error) {
+          outstanding.delete(name);
+          failures.push({ name, error });
+          report(name, 'failed');
+          return;
+        }
+        outstanding.delete(name);
+        report(name, 'finished');
+      }),
     );
-    results.forEach((result, i) => {
-      if (result.status === 'rejected')
-        failures.push({ name: tasks[i]!.name, error: result.reason });
-    });
   }
-  await settle([
-    ...input.drainTasks,
-    { name: 'd_entry_browser_workspaces', run: stopDEntryBrowserWorkspaces },
-  ]);
-  // In-flight claim/admission/retained children must settle before pool close.
-  await settle([{ name: 'producer_roots', run: input.waitForProducerRoots }]);
-  await settle([{ name: 'cloud_services', run: input.stopCloudProjects }]);
-  await settle([{ name: 'harness', run: input.closeHarness }]);
-  // A previously started heartbeat must not overwrite the final physical view.
-  await settle([{ name: 'inventory_drain', run: input.waitForInventory }]);
-  await settle([
-    { name: 'runtime_close_readback', run: input.verifyRuntimeClosure },
-  ]);
-  await settle([
-    { name: 'worker_capabilities', run: input.removeCapabilities },
-  ]);
-  await settle([
-    {
-      name: 'database',
-      run: () => input.closeDatabase(failures.map(({ name }) => name)),
-    },
-  ]);
-  if (failures.length) throw new WorkerShutdownError(failures);
+  // Keep the actual join after reporting a missed deadline. The original
+  // authorized shutdown can finish once the delayed owner settles.
+  const alarm = setTimeout(() => {
+    for (const name of outstanding) report(name, 'timeout');
+  }, input.timeoutMs ?? workerShutdownBudgetMs);
+  try {
+    await settle([
+      ...input.drainTasks,
+      { name: 'd_entry_browser_workspaces', run: stopDEntryBrowserWorkspaces },
+    ]);
+    // In-flight claim/admission/retained children must settle before pool close.
+    await settle([{ name: 'producer_roots', run: input.waitForProducerRoots }]);
+    await settle([{ name: 'cloud_services', run: input.stopCloudProjects }]);
+    await settle([{ name: 'harness', run: input.closeHarness }]);
+    // A previously started heartbeat must not overwrite the final physical view.
+    await settle([{ name: 'inventory_drain', run: input.waitForInventory }]);
+    await settle([
+      { name: 'runtime_close_readback', run: input.verifyRuntimeClosure },
+    ]);
+    await settle([
+      { name: 'worker_capabilities', run: input.removeCapabilities },
+    ]);
+    await settle([
+      {
+        name: 'database',
+        run: () => input.closeDatabase(failures.map(({ name }) => name)),
+      },
+    ]);
+    if (failures.length) throw new WorkerShutdownError(failures);
+  } finally {
+    clearTimeout(alarm);
+  }
 }
-import { stopDEntryBrowserWorkspaces } from './browser-control/d-entry-workspace.js';

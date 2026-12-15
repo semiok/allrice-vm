@@ -500,3 +500,120 @@ it('keeps the consumed release handoff when the private client disconnects', asy
     await socket.close();
   }
 });
+
+it('binds upgrade maintenance to the authenticated operator, Worker boot and exact Host, and refuses force', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const context = modelBinding().context;
+  const bootId = randomUUID();
+  const target = {
+    personId: randomUUID(),
+    vmId: randomUUID(),
+    generation: randomUUID(),
+  };
+  const published: AbortSignal[] = [];
+  const maintain = vi.fn(
+    async (
+      _context: unknown,
+      _target: unknown,
+      signal: AbortSignal,
+      publish: (result: object) => void,
+    ) => {
+      publish({ before: 'uncertain', after: 'uncertain' });
+      published.push(signal);
+    },
+  );
+  const socket = await openProductionRecoverySocket({
+    authenticate: async (token) => (token === 'operator' ? context : null),
+    recover: async () => 0,
+    pending: () => true,
+    upgrade: {
+      bootId,
+      authenticate: async (token) => (token === 'operator' ? context : null),
+      drain: async () => {
+        throw Error('unexpected drain');
+      },
+      maintain,
+    },
+  });
+  const call = (path: string, headers = {}) =>
+    new Promise<{ status?: number; body?: Record<string, unknown> }>(
+      (resolve, reject) => {
+        const outgoing = request(
+          {
+            socketPath: socket.path,
+            method: 'POST',
+            path,
+            headers: {
+              authorization: 'Bearer operator',
+              'x-allrice-worker-boot': bootId,
+              'x-allrice-person-id': target.personId,
+              'x-allrice-vm-id': target.vmId,
+              'x-allrice-host-generation': target.generation,
+              ...headers,
+            },
+          },
+          (reply) => {
+            let body = '';
+            reply.on('data', (chunk) => {
+              body += String(chunk);
+            });
+            reply.on('end', () =>
+              resolve({
+                status: reply.statusCode,
+                body: body ? JSON.parse(body) : undefined,
+              }),
+            );
+          },
+        );
+        outgoing.on('error', reject);
+        outgoing.end();
+      },
+    );
+  try {
+    expect(
+      (
+        await call('/inspect-upgrade-blockers', {
+          authorization: 'Bearer employee',
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await call('/inspect-upgrade-blockers', {
+          'x-allrice-worker-boot': randomUUID(),
+        })
+      ).status,
+    ).toBe(409);
+    expect(
+      (await call('/handoff-confirmed-inactive', { 'x-allrice-force': 'true' }))
+        .status,
+    ).toBe(400);
+    expect((await call('/handoff-confirmed-inactive?force=true')).status).toBe(
+      404,
+    );
+    expect(maintain).not.toHaveBeenCalled();
+    for (const operation of [
+      'inspect-upgrade-blockers',
+      'reconcile-upgrade-blockers',
+      'handoff-confirmed-inactive',
+    ]) {
+      expect(await call('/' + operation)).toMatchObject({
+        status: 200,
+        body: { bootId, requestId: context.requestId, after: 'uncertain' },
+      });
+      expect(maintain).toHaveBeenLastCalledWith(
+        context,
+        { ...target, bootId, operation },
+        expect.any(AbortSignal),
+        expect.any(Function),
+      );
+    }
+  } finally {
+    await socket.close();
+  }
+  expect(published.map((signal) => signal.aborted)).toEqual([
+    false,
+    false,
+    false,
+  ]);
+});

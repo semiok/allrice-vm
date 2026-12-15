@@ -71,6 +71,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     process,
     makeHealthResponse,
     personVmRecovery: () => 'wake-ready',
+    upgradeQuiescing: vi.fn(() => false),
     personVmDeleteHttp: { handle: async () => false },
     dEntryProfile: { handle: async () => false },
     dEntryPageRpc: { handle: async () => false },
@@ -139,7 +140,11 @@ it('serves ready only after the actual configured platform images pass the shipp
     service: 'worker',
     status: 'ready',
     identity: { sourceSha: 'a'.repeat(40) },
-    personVmRecovery: { pid: process.pid, state: 'wake-ready' },
+    personVmRecovery: {
+      pid: process.pid,
+      state: 'wake-ready',
+      upgradeQuiescing: false,
+    },
     nativeArtifact: { artifactId: `sha256:${'b'.repeat(64)}` },
     maintenance: { state: 'open' },
   });
@@ -151,6 +156,13 @@ it('serves ready only after the actual configured platform images pass the shipp
     Object.values(cloudPlatform.images).map((image) => [image]),
   );
   expect(h.onReady).toHaveBeenCalledOnce();
+  h.context.upgradeQuiescing.mockReturnValue(true);
+  expect((await h.request('/other')).status).toBe(503);
+  const quiescing = await h.request();
+  expect(quiescing.status).toBe(200);
+  expect(await quiescing.json()).toMatchObject({
+    personVmRecovery: { upgradeQuiescing: true },
+  });
 });
 
 it('returns 503 on a Docker failure and detects recovery without retaining the failure or leaking its message', async () => {

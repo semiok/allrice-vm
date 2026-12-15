@@ -207,7 +207,7 @@ class DeployDevMigrations(unittest.TestCase):
         plist['KeepAlive'] = {'SuccessfulExit': False}
         with open(self.live_plist('worker'), 'wb') as f:
             plistlib.dump(plist, f)
-        for mode in ('missing', 'stale', 'expired', 'deferred', 'wake-before', 'wake-during', 'wake-after', 'success'):
+        for mode in ('missing', 'still-quiescing', 'stale', 'expired', 'deferred', 'wake-before', 'wake-during', 'wake-after', 'success'):
             with self.subTest(mode=mode):
                 p = self.run_dd(r"""
                   M1_LAUNCHCTL=test_launchctl
@@ -232,7 +232,7 @@ class DeployDevMigrations(unittest.TestCase):
                   DRAIN_SOCKET=/test/owner
                   DRAIN_TOKEN=fixture
                   read_drain_receipt() {
-                    [ "$MODE" != missing ] || return 1
+                    [[ "$MODE" != missing && "$MODE" != still-quiescing ]] || return 1
                     local valid='661e00de-c0fc-45e6-a1db-bfd158aedad8' year=2099
                     [ "$MODE" != stale ] || valid='144d2c90-65c5-44a7-b3e2-54589ab0eb79'
                     [ "$MODE" != expired ] || year=2020
@@ -245,7 +245,10 @@ class DeployDevMigrations(unittest.TestCase):
                   }
                   wait_for_drained_worker_exit() { [ "$MODE" != deferred ]; }
                   port_closed() { return 0; }
-                  stop_job() { echo "stop-web $1"; }
+                  stop_job() { echo "stop-web"; }
+                  resume_restored_web() { echo "restore-web"; }
+                  worker_admission_open() { [ "$MODE" != still-quiescing ]; }
+                  sleep() { :; }
                   mkdir -p "$STATE"
                   rm -f "$STATE/fixture-wake"
                   stop_both release
@@ -253,13 +256,16 @@ class DeployDevMigrations(unittest.TestCase):
                 lines = p.stdout.splitlines()
                 if mode == 'success':
                     self.assertEqual(p.returncode, 0, (p.stdout, p.stderr))
-                    self.assertEqual(lines[:2], ['claim', 'bootout'])
+                    self.assertEqual(lines[:3], ['stop-web', 'claim', 'bootout'])
                     self.assertIn('Person VM drain consumed:', p.stdout)
                     self.assertIn('stop-web', p.stdout)
                 else:
                     self.assertNotEqual(p.returncode, 0)
                     self.assertEqual('bootout' in lines, mode == 'wake-after')
-                    self.assertNotIn('stop-web', p.stdout)
+                    self.assertEqual('stop-web' in lines, mode != 'wake-before')
+                    self.assertEqual('restore-web' in lines, mode in ('missing', 'still-quiescing', 'stale', 'expired', 'wake-during'))
+                    if mode == 'still-quiescing':
+                        self.assertNotIn('original Web and Worker are serving', p.stdout)
                     self.assertEqual('claim' in lines, mode in ('deferred', 'wake-after'))
                     if mode.startswith('wake-'):
                         self.assertIn('outstanding Person VM wake', p.stdout)
@@ -297,6 +303,8 @@ class DeployDevMigrations(unittest.TestCase):
                     if [ -f "$STATE/fixture-loaded" ]; then echo loaded; else echo 'running 73001'; fi
                   }
                   worker_boot() { echo '661e00de-c0fc-45e6-a1db-bfd158aedad8'; }
+                  stop_job() { [ "$1" = "$WEB_LABEL" ]; }
+                  resume_restored_web() { return 1; }
                   read_drain_receipt() {
                     test -s "$INFLIGHT/worker-exit" || return 1
                     if [ "$MODE" = late ]; then return 1; fi
@@ -949,7 +957,7 @@ class DeployDevMigrations(unittest.TestCase):
                     p = self.run_dd('take_lock() { :; }; stop_job() { echo STOPPED:$2; }; '
                                     'start_both_on() { echo STARTED; }; ' + entry, FILES + ARCHIVED, CONTRACT=row, **extra)
                     self.assertNotEqual(p.returncode, 0)
-                    self.assertIn('STOPPED:3312\nSTOPPED:3311', p.stdout)
+                    self.assertIn('STOPPED:3311\nSTOPPED:3312', p.stdout)
                     self.assertNotIn('STARTED', p.stdout)
                     self.assert_parked()
                     with open(log) as f:
@@ -976,7 +984,7 @@ class DeployDevMigrations(unittest.TestCase):
             self.assert_parked()
         p = self.run_dd(script, FILES[:-1] + ARCHIVED, CONTRACT='row:1')
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertIn('STOPPED:3312\nSTOPPED:3311', p.stdout)
+        self.assertIn('STOPPED:3311\nSTOPPED:3312', p.stdout)
         self.assertIn('READY:' + 'a' * 40, p.stdout)
         for role in ('web', 'worker'):
             self.assertEqual(self.read_plist(self.live_plist(role)), self.plist(role, old))
@@ -1013,7 +1021,22 @@ class DeployDevMigrations(unittest.TestCase):
     def successful_deploy_stubs(self):
         write(os.path.join(self.stubs, 'pnpm'), '#!/bin/sh\necho "DB_PREPARE:$*"\n', 0o755)
         smoke = os.path.join(self.tmp, 'smoke-tools')
-        write(os.path.join(smoke, 'smoke-test'), '#!/bin/sh\necho "SMOKE:$*"\n', 0o755)
+        write(os.path.join(smoke, 'smoke-test'), '''#!/bin/sh
+echo "SMOKE:$*"
+while [ "$1" != --out ]; do shift; done
+mkdir -p "$2"
+printf '{"status":"%s"}' "${SMOKE_STATUS:-PASSED}" > "$2/result.json"
+[ "${SMOKE_STATUS:-PASSED}" = PASSED ]
+''', 0o755)
+        write(os.path.join(smoke, 'smoke-test.mjs'), '''
+import fs from 'node:fs';
+if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
+  const out = process.argv[process.argv.indexOf('--out') + 1];
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(out + '/result.json', JSON.stringify({status:'NOT_RUN',reason:'MISSING_CREDENTIALS'}));
+  process.exitCode = 2;
+}
+''')
         os.symlink(os.path.join(HERE, 'with-env'), os.path.join(smoke, 'with-env'))
         os.symlink(os.path.join(HERE, 'lib.sh'), os.path.join(smoke, 'lib.sh'))
         os.symlink(os.path.join(HERE, 'service_target.py'), os.path.join(smoke, 'service_target.py'))
@@ -1160,7 +1183,7 @@ class DeployDevMigrations(unittest.TestCase):
                 with open(os.path.join(self.home, 'allrice40-dev/qa/deploys.jsonl')) as f:
                     records = [json.loads(line) for line in f]
                 self.assertEqual([r['kind'] for r in records[-2:]], ['deploy', 'smoke'])
-                self.assertEqual(records[-1]['result'], 'passed')
+                self.assertEqual(records[-1]['result'], 'PASSED')
                 self.assertEqual(records[-2]['toSha'], 'b' * 40)
                 self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
                 self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-disabled')))
@@ -1206,7 +1229,6 @@ class DeployDevMigrations(unittest.TestCase):
 
     def test_failed_smoke_only_offers_default_rollback_when_one_is_recorded(self):
         stubs, smoke = self.successful_deploy_stubs()
-        write(os.path.join(smoke, 'smoke-test'), '#!/bin/sh\nexit 1\n', 0o755)
         for forward in (False, True):
             with self.subTest(forward=forward):
                 self.seed_legacy_plists()
@@ -1214,7 +1236,7 @@ class DeployDevMigrations(unittest.TestCase):
                     p = self.run_dd('park_plists', [])
                     self.assertEqual(p.returncode, 0, p.stderr)
                 p = self.run_dd(stubs + 'deploy', FILES + ARCHIVED, CONTRACT='row:1',
-                                CANDIDATE=self.release(sha='b' * 40), ART='sha256:' + 'c' * 64, SMOKE=smoke)
+                                CANDIDATE=self.release(sha='b' * 40), ART='sha256:' + 'c' * 64, SMOKE=smoke, SMOKE_STATUS='FAILED')
                 self.assertEqual(p.returncode, 5, p.stdout + p.stderr)
                 self.assertIn('smoke test failed on bbbbbbbb', p.stderr)
                 default = self.run_dd('previous_release', [])
@@ -1228,8 +1250,23 @@ class DeployDevMigrations(unittest.TestCase):
                     self.assertIn('to switch back run: ~/allrice40-dev/bin/deploy-dev --release-manager --rollback', p.stderr)
                     self.assertNotIn('<release-dir>', p.stderr)
                 with open(os.path.join(self.home, 'allrice40-dev/qa/deploys.jsonl')) as f:
-                    self.assertEqual(json.loads(f.readlines()[-1])['result'], 'failed')
+                    self.assertEqual(json.loads(f.readlines()[-1])['result'], 'FAILED')
                 self.remove_deploy_build()
+
+    def test_required_smoke_preflight_stops_before_either_service(self):
+        stubs, smoke = self.successful_deploy_stubs()
+        result = self.run_dd(stubs + 'deploy', FILES + ARCHIVED, CONTRACT='row:1',
+                             CANDIDATE=self.release(sha='b' * 40), ART='sha256:' + 'a' * 64,
+                             SMOKE=smoke, FAIL_SMOKE_PREFLIGHT='1')
+        self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+        self.assertNotIn('STOPPED:', result.stdout)
+        self.assertNotIn('STARTED:', result.stdout)
+        log = os.path.join(self.home, 'allrice40-dev/qa/deploys.jsonl')
+        with open(log) as f:
+            outcome = json.loads(f.readlines()[-1])
+        self.assertEqual((outcome['kind'], outcome['result'], outcome['phase']), ('smoke', 'NOT_RUN', 'precheck'))
+        with open(os.path.join(outcome['out'], 'result.json')) as f:
+            self.assertEqual(json.load(f)['reason'], 'MISSING_CREDENTIALS')
 
     def test_deploy_with_parked_plists_and_inflight_state_refuses_before_build(self):
         self.saved_release(self.release(files=FILES[:-1]))

@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import {
   canFinishWorkerAfterModelRecovery,
@@ -183,4 +185,59 @@ describe('Worker shutdown ownership and dependency drain', () => {
     await task;
     expect(settled).toBe(true);
   });
+});
+
+it('reports a delayed owner and finishes the same shutdown after that owner joins', async () => {
+  const p = plan();
+  const owner = deferred();
+  const timeout = deferred();
+  const observe = vi.fn(({ phase }) => {
+    if (phase === 'timeout') timeout.resolve();
+  });
+  const run = vi.fn(() => owner.promise);
+  const closing = closeWorkerResources({
+    ...p.input,
+    drainTasks: [{ name: 'account-mux', run }],
+    timeoutMs: 25,
+    observe,
+  });
+  await timeout.promise;
+  expect(observe).toHaveBeenCalledWith({
+    stage: 'account-mux',
+    phase: 'timeout',
+    remaining: 1,
+  });
+  expect(p.input.closeDatabase).not.toHaveBeenCalled();
+  expect(p.input.closeHarness).not.toHaveBeenCalled();
+  owner.resolve();
+  await closing;
+  expect(run).toHaveBeenCalledOnce();
+  expect(p.input.closeHarness).toHaveBeenCalledOnce();
+  expect(p.input.closeDatabase).toHaveBeenCalledOnce();
+});
+
+it('joins idle keep-alive and an orphan upgrade socket before releasing the listen port', async () => {
+  const { createServer } = await import('node:http');
+  const { connect } = await import('node:net');
+  const { ownWorkerHttpSockets } = await import('./worker-shutdown.js');
+  const server = createServer((_request, reply) => reply.end('owned'));
+  const owned = ownWorkerHttpSockets(server, 25);
+  const upgraded = once(server, 'upgrade');
+  server.on('upgrade', () => {}); // Simulate an authentication/upgrade handler that never replies.
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const { port } = server.address() as AddressInfo;
+  await fetch(`http://127.0.0.1:${port}`).then((reply) => reply.text());
+  const orphan = connect(port, '127.0.0.1');
+  const closed = once(orphan, 'close');
+  await once(orphan, 'connect');
+  orphan.write(
+    'GET /mux HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n',
+  );
+  await upgraded;
+  expect(owned.remaining).toBe(2);
+  await owned.close();
+  await closed;
+  expect(owned.remaining).toBe(0);
+  await expect(fetch(`http://127.0.0.1:${port}`)).rejects.toThrow();
 });

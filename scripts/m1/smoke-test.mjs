@@ -47,14 +47,12 @@ for (const c of only)
     console.error(`unknown check: ${c}`);
     process.exit(2);
   }
-if (!args.url || !args.creds) {
-  console.error(
-    'usage: smoke-test.mjs --url <base> [--worker-url <base>] --creds <file> [--only a,b] [--out dir] [--expect-sha <sha>] [--continue-session <id>]',
-  );
+const preflight = Object.hasOwn(args, 'preflight');
+if (!preflight && !args.url) {
+  console.error('smoke-test.mjs requires --url unless running --preflight');
   process.exit(2);
 }
-const base = args.url.replace(/\/$/, '');
-const creds = JSON.parse(fs.readFileSync(args.creds, 'utf8'));
+const base = args.url?.replace(/\/$/, '') ?? null;
 const out =
   args.out ??
   path.join(
@@ -63,35 +61,94 @@ const out =
     '_smoke',
     new Date().toISOString().replace(/[:.]/g, '-'),
   );
-fs.mkdirSync(out, { recursive: true, mode: 0o700 });
 
-// playwright-core from the shared Dev release (any AllRice release has it).
-const releases = path.join(os.homedir(), 'allrice40-dev-releases');
-const pwDir = fs
-  .readdirSync(releases)
-  .map((r) => path.join(releases, r, 'node_modules/.pnpm'))
-  .filter((p) => fs.existsSync(p))
-  .flatMap((p) =>
-    fs
-      .readdirSync(p)
-      .filter((d) => d.startsWith('playwright-core@'))
-      .map((d) => path.join(p, d, 'node_modules/playwright-core')),
-  )[0];
-if (!pwDir) {
-  console.error('playwright-core not found under ~/allrice40-dev-releases');
+function writeResult(result) {
+  fs.mkdirSync(out, { recursive: true, mode: 0o700 });
+  const temporary = path.join(out, `result.${process.pid}.tmp`);
+  fs.writeFileSync(temporary, JSON.stringify(result, null, 1), { mode: 0o600 });
+  fs.renameSync(temporary, path.join(out, 'result.json'));
+}
+
+function notRun(reason) {
+  writeResult({
+    status: 'NOT_RUN',
+    reason,
+    url: base,
+    at: new Date().toISOString(),
+    expectedSha: args['expect-sha'] ?? null,
+    passed: 0,
+    failed: 0,
+    results: [],
+    out,
+  });
+  console.error(`[smoke-test] NOT_RUN / ${reason} (${out}/result.json)`);
   process.exit(2);
 }
+
+let creds;
+try {
+  if (!args.creds) notRun('MISSING_CREDENTIALS');
+  creds = JSON.parse(fs.readFileSync(args.creds, 'utf8'));
+} catch (error) {
+  notRun(
+    error.code === 'ENOENT' ? 'MISSING_CREDENTIALS' : 'INVALID_CREDENTIALS',
+  );
+}
+if (
+  !creds ||
+  typeof creds.username !== 'string' ||
+  !creds.username.trim() ||
+  typeof creds.password !== 'string' ||
+  !creds.password.trim()
+)
+  notRun('INVALID_CREDENTIALS');
+
+const chrome = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+let pwDir;
+try {
+  fs.accessSync(chrome, fs.constants.X_OK);
+  // Installed M1 tools have no workspace node_modules. During preflight the
+  // staged release must provide the browser client that smoke will need.
+  const releases = path.join(os.homedir(), 'allrice40-dev-releases');
+  const roots = args['release-root']
+    ? [args['release-root']]
+    : fs.readdirSync(releases).map((release) => path.join(releases, release));
+  const require = createRequire(import.meta.url);
+  pwDir = roots
+    .map((root) => path.join(root, 'node_modules/.pnpm'))
+    .filter((dir) => fs.existsSync(dir))
+    .flatMap((dir) =>
+      fs
+        .readdirSync(dir)
+        .filter((pkg) => pkg.startsWith('playwright-core@'))
+        .map((pkg) => path.join(dir, pkg, 'node_modules/playwright-core')),
+    )
+    .find((dir) => {
+      try {
+        return Boolean(require.resolve(dir));
+      } catch {
+        return false;
+      }
+    });
+} catch {
+  notRun('BROWSER_UNAVAILABLE');
+}
+if (!pwDir) notRun('BROWSER_UNAVAILABLE');
+if (preflight) process.exit(0);
+fs.mkdirSync(out, { recursive: true, mode: 0o700 });
+
 const { chromium } = createRequire(import.meta.url)(pwDir);
 
 const tag = Date.now().toString(36);
 const t0 = Date.now();
 const log = (...a) =>
   console.log(`[${((Date.now() - t0) / 1000).toFixed(0).padStart(4)}s]`, ...a);
-const browser = await chromium.launch({
-  executablePath:
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  headless: true,
-});
+const browser = await chromium
+  .launch({
+    executablePath: chrome,
+    headless: true,
+  })
+  .catch(() => notRun('BROWSER_UNAVAILABLE'));
 const ctx = await browser.newContext({
   viewport: { width: 1440, height: 900 },
   locale: 'zh-CN',
@@ -403,6 +460,7 @@ const versionEnd = await versions();
 }
 const failed = results.filter((r) => !r.pass);
 const summary = {
+  status: failed.length ? 'FAILED' : 'PASSED',
   url: base,
   account: creds.username,
   at: new Date().toISOString(),
@@ -414,9 +472,6 @@ const summary = {
   results,
   out,
 };
-fs.writeFileSync(
-  path.join(out, 'result.json'),
-  JSON.stringify(summary, null, 1),
-);
+writeResult(summary);
 log(`${summary.passed}/${results.length} passed — ${out}`);
 process.exit(failed.length ? 1 : 0);

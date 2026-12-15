@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import {
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
+  type DEntryAccountVm,
   type RequestContext,
 } from '@allrice/contracts';
 import {
   assertDEntryCutoverAdmission,
-  createDEntryTaskQueue,
+  readDEntryUpgradeQueue,
+  readDEntryUpgradeBatch,
   getDatabase,
   hasUnfinishedDEntryA2Writes,
   hasUnfinishedDEntryHostToolOperations,
@@ -34,37 +36,106 @@ import {
   rememberAccountUpgradeLease,
 } from './account-upgrade-receipt.js';
 
+/** This Worker owns every account dispatcher installed by its Person VM Host.
+ * Fence new claims synchronously, then join admissions that crossed the gate.
+ * Existing native offers and observers retain their original attempt and can
+ * settle while the gate is closed. */
+const claims = new Set<Promise<unknown>>();
+let frozen = false;
+
+export const accountUpgradeAdmission = {
+  get frozen() {
+    return frozen;
+  },
+  run<T>(start: () => Promise<T>): Promise<T | undefined> {
+    if (frozen) return Promise.resolve(undefined);
+    const admission = Promise.resolve().then(start);
+    claims.add(admission);
+    const settle = () => claims.delete(admission);
+    void admission.then(settle, settle);
+    return admission;
+  },
+  freeze() {
+    if (frozen) throw Error('ACCOUNT_UPGRADE_ADMISSION_ALREADY_FROZEN');
+    frozen = true;
+    return {
+      joined: Promise.allSettled([...claims]),
+      resume() {
+        frozen = false;
+      },
+    };
+  },
+};
+
 const unknown = () => new PersonVmError('ACTIVITY_UNKNOWN');
 
-async function readActivity(
+export function readAccountUpgradeBlockers(
+  database: ReturnType<typeof getDatabase>,
   host: DEntryAccountHostKey,
-  owner: string,
+  signal: AbortSignal,
+  evidence: { owner?: string; joined?: boolean } = {},
+) {
+  return withAccountUpgradeDatabase(database, signal, (sql) =>
+    sql.begin('isolation level repeatable read read only', async (tx) => {
+      if (evidence.owner) {
+        const [lease] = await tx`select 1 from person_virtual_machines
+          where person_id=${host.personId} and organization_id=${host.organizationId}
+            and vm_id=${host.vmId} and instance_id=${host.instanceId}
+            and lease_epoch=${host.leaseEpoch} and phase='running' and disk_retained
+            and lease_owner=${evidence.owner} and lease_expires_at>clock_timestamp()`;
+        if (!lease) throw unknown();
+      }
+      const queue = await readDEntryUpgradeQueue(tx, host, evidence.joined);
+      const writes = await hasUnfinishedDEntryA2Writes(host, tx);
+      const tools = await hasUnfinishedDEntryHostToolOperations(host, tx);
+      return { ...queue, writes, tools };
+    }),
+  );
+}
+
+function assertQueueCanDrain(
+  activity: Awaited<ReturnType<typeof readAccountUpgradeBlockers>>,
+  phase: 'CURRENT_ACTIVE' | 'PREDECESSOR_ACTIVE' = 'CURRENT_ACTIVE',
+) {
+  if (activity.tasks.some(({ disposition }) => disposition === 'unconfirmed'))
+    throw new PersonVmUpgradeBlocked('ACTIVITY_UNKNOWN', 'PENDING_DELIVERY');
+  if (activity.tasks.some(({ disposition }) => disposition === 'active'))
+    throw new PersonVmUpgradeBlocked('VM_ACTIVE', phase);
+  if (activity.writes || activity.tools)
+    throw new PersonVmUpgradeBlocked('VM_ACTIVE', phase);
+}
+
+/** Sample the whole durable roster before asking each exact Guest to prove
+ * physical quiet. Neither this scan nor the wait owns a physical stop lease. */
+export async function readAccountUpgradeBatch(
+  database: ReturnType<typeof getDatabase>,
+  signal: AbortSignal,
+  running: readonly DEntryAccountVm[] | null,
+) {
+  const { blocker, hosts } = await withAccountUpgradeDatabase(
+    database,
+    signal,
+    (sql) =>
+      sql.begin('read only', async (tx) => readDEntryUpgradeBatch(tx, running)),
+  );
+  if (blocker === 'unconfirmed')
+    throw new PersonVmUpgradeBlocked('ACTIVITY_UNKNOWN', 'PENDING_DELIVERY');
+  if (blocker === 'active')
+    throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
+  return hosts;
+}
+
+export function sampleActiveAccountUpgrade(
+  native: Pick<StageAAccountControlPort, 'readIdleSample'>,
+  host: DEntryAccountHostKey,
   signal: AbortSignal,
 ) {
-  await withAccountUpgradeDatabase(
-    getDatabase(),
-    signal,
-    async (sql) => {
-      const [tasks, unfinished, tools] = await joinAccountUpgradeReads([
-        createDEntryTaskQueue(sql).readHostActivity(host, owner),
-        sql.begin('read only', async (tx) => {
-          if (await hasUnfinishedDEntryA2Writes(host, tx)) return true;
-          const [pending] =
-            await tx`select 1 from allrice_d_entry_account_execution_fences
-        where person_id=${host.personId} and organization_id=${host.organizationId}
-          and vm_id=${host.vmId} and stage<>'finished' and superseded_by is null
-          and (generation=${host.generation} or recovery is distinct from 'finished') limit 1`;
-          return Boolean(pending);
-        }),
-        hasUnfinishedDEntryHostToolOperations(host, sql),
-      ] as const);
-      if (!tasks || tasks.uncertain) throw unknown();
-      if (unfinished || tools)
-        throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'PENDING_DELIVERY');
-      if (tasks.active || tasks.queued) throw new PersonVmError('VM_ACTIVE');
-    },
-    3,
-  );
+  return sampleAccountUpgrade(signal, async () => {
+    const sample = await native.readIdleSample?.(host, signal);
+    if (sample?.busy)
+      throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
+    if (!sample?.quiet) throw unknown();
+  });
 }
 
 /** Adapt the exact Account Host observation to the existing physical upgrade
@@ -107,7 +178,13 @@ export function createAccountUpgradeActivity(input: {
             mount,
           );
           if (job.state !== 'exited' || !joined) throw unknown();
-          await readActivity(host, owner, signal);
+          assertQueueCanDrain(
+            await readAccountUpgradeBlockers(getDatabase(), host, signal, {
+              owner,
+              joined: true,
+            }),
+            'PREDECESSOR_ACTIVE',
+          );
           await scope.assertCurrent();
           rememberAccountUpgradeLease(binding, owner);
           return {
@@ -149,11 +226,17 @@ export function createAccountUpgradeActivity(input: {
         const { key: host } = record;
 
         const owner = physical.leaseOwner;
-        await readActivity(host, owner, signal);
+        assertQueueCanDrain(
+          await readAccountUpgradeBlockers(getDatabase(), host, signal, {
+            owner,
+          }),
+        );
 
         // The native control reads the exact job's sessions, PTYs, team work and
         // schedule catalog using its read-only physical-lease authority.
         const census = await readNative(host, signal, { owner });
+        if (census.busy)
+          throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
         if (!census.quiet) throw unknown();
         // Native reads activity before the catalog. A once schedule may leave
         // that catalog inactive just after delivering into a native session.

@@ -152,3 +152,27 @@ class SmokeContinue(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SmokeCredentials(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), 'Node is required for smoke preflight')
+    def test_structured_not_run_before_browser_or_readiness(self):
+        start = time.time() - 2
+        for reason, raw in [('MISSING_CREDENTIALS', None), ('INVALID_CREDENTIALS', '{"username":"test"}')]:
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                creds = os.path.join(directory, 'creds.json')
+                if raw is not None:
+                    with open(creds, 'w') as f:
+                        f.write(raw)
+                for switch in (['--preflight'], ['--url', 'http://127.0.0.1:1']):
+                    result = subprocess.run(['node', os.path.join(HERE, 'smoke-test.mjs'), *switch,
+                                             '--creds', creds, '--out', directory],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    with open(os.path.join(directory, 'result.json')) as f:
+                        receipt = json.load(f)
+                    self.assertEqual((receipt['status'], receipt['reason']), ('NOT_RUN', reason))
+                    self.assertEqual((receipt['passed'], receipt['failed'], receipt['results']), (0, 0, []))
+                    result = subprocess.run([sys.executable, '-c', SMOKE_PY, 'verify', directory, '', '', str(start), '2'],
+                                            capture_output=True, text=True, timeout=15)
+                    self.assertEqual(result.returncode, 2, result.stderr)

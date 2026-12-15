@@ -1,6 +1,7 @@
 import { createProductionNativeModelExecution } from './person-vm/production-native-model-execution.js';
 import { createProductionPersonVmSources } from './person-vm/production-sources.js';
 import { createProductionPersonVmDeleteHttp } from './person-vm/production-delete-http.js';
+import { accountUpgradeAdmission } from './person-vm/host-lifecycle/account-upgrade-drain.js';
 import {
   openProductionRecoverySocket,
   productionMaintenanceFailureCode,
@@ -105,6 +106,7 @@ import { closeHarnessAdapters, getHarnessRouter } from './harness/router.js';
 import {
   canFinishWorkerAfterModelRecovery,
   closeWorkerResources,
+  ownWorkerHttpSockets,
   startWorkerShutdownTask,
   WorkerShutdownError,
 } from './worker-shutdown.js';
@@ -475,6 +477,7 @@ const personVmHost = startCurrentDEntryPersonVmHost(
     return createProductionPersonVmHost({
       lifetime: httpAborter.signal,
       sources: createProductionPersonVmSources(execution),
+      workerUpgradeActive: () => activeExecutions.size > 0,
       ...(lane === 'account' && {
         account: {
           prepareGuestModelAdapter: execution.prepareGuestModelAdapter,
@@ -520,6 +523,7 @@ export async function recoverProductionPersonVmModelOwner(
   if (
     stopping &&
     receipt?.state === 'drain-failed' &&
+    receipt.reason !== 'WORKER_SHUTDOWN_TIMEOUT' &&
     !result.host.modelOwnerMaintenancePending() &&
     canFinishWorkerAfterModelRecovery(
       await shutdownTask?.catch((error: unknown) => error),
@@ -534,7 +538,7 @@ export async function recoverProductionPersonVmModelOwner(
         if (endpoint) await (await endpoint).close();
         if (recoveryEndpoint === endpoint) recoveryEndpoint = undefined;
         await closeDatabase();
-        process.exit(0);
+        process.exitCode = 0;
       } catch {
         shutdownStatus = receipt;
         if (recoveryEndpoint === endpoint) recoveryEndpoint = undefined;
@@ -594,6 +598,13 @@ const personVmDeleteHttp = createProductionPersonVmDeleteHttp({
   },
 });
 const server = createServer(async (request, response) => {
+  if (
+    (stopping || upgradeQuiescing()) &&
+    !request.url?.startsWith('/health/')
+  ) {
+    response.writeHead(503, { connection: 'close' }).end();
+    return;
+  }
   if (await personVmDeleteHttp.handle(request, response)) return;
   if (await dEntryProfile.handle(request, response)) return;
   if (await dEntryPageRpc.handle(request, response)) return;
@@ -681,7 +692,11 @@ const server = createServer(async (request, response) => {
             ...(['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
               request.socket.remoteAddress ?? '',
             ) && {
-              personVmRecovery: { pid: process.pid, state: personVmRecovery() },
+              personVmRecovery: {
+                pid: process.pid,
+                state: personVmRecovery(),
+                upgradeQuiescing: upgradeQuiescing(),
+              },
             }),
             nativeCloseIdentity,
             nativeArtifact,
@@ -733,8 +748,10 @@ async function runClaimed(jobId: string, leaseToken: string) {
 }
 
 const queueTicks = createCoalescedTick(
-  runQueueTick,
-  () => !stopping && readiness.ready,
+  async () => {
+    await accountUpgradeAdmission.run(runQueueTick);
+  },
+  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready,
 );
 function tick() {
   return queueTicks.tick();
@@ -750,7 +767,7 @@ async function runQueueTick() {
           gate: memoryGate,
           concurrency,
           active: () => activeExecutions.size,
-          stopping: () => stopping,
+          stopping: () => stopping || accountUpgradeAdmission.frozen,
           claim: () => claimNextJob(workerId, leaseMs),
           start(job, leaseToken) {
             const execution = scope
@@ -778,8 +795,10 @@ async function runQueueTick() {
 }
 
 const automationTicks = createCoalescedTick(
-  runAutomationTick,
-  () => !stopping && readiness.ready,
+  async () => {
+    await accountUpgradeAdmission.run(runAutomationTick);
+  },
+  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready,
 );
 function automationTick() {
   return automationTicks.tick();
@@ -875,11 +894,18 @@ function maintenanceReportingTick() {
 }
 
 function platformEmployeeTestTick() {
-  if (platformEmployeeTestTask || stopping || !readiness.ready)
+  if (
+    platformEmployeeTestTask ||
+    stopping ||
+    accountUpgradeAdmission.frozen ||
+    !readiness.ready
+  )
     return platformEmployeeTestTask;
-  platformEmployeeTestTask = runPlatformEmployeeTestTick().finally(() => {
-    platformEmployeeTestTask = null;
-  });
+  platformEmployeeTestTask = accountUpgradeAdmission
+    .run(runPlatformEmployeeTestTick)
+    .finally(() => {
+      platformEmployeeTestTask = null;
+    });
   return platformEmployeeTestTask;
 }
 async function runPlatformEmployeeTestTick() {
@@ -980,17 +1006,34 @@ const cloudPreviewTransport = process.env.ALLRICE_CLOUD_PREVIEW_SOCKET
     )
   : null;
 const httpListenObservation = startup.start('http_listen');
+const httpSockets = ownWorkerHttpSockets(server);
+let upgradeQuiescing = () => false;
 server.on('upgrade', (request, socket, head) => {
-  if (dEntryAccount.matches(request)) {
-    void dEntryAccount.upgrade(request, socket, head, stopping).catch(() => {});
-  } else if (dEntryPageMux.matches(request)) {
-    void dEntryPageMux.upgrade(request, socket, head).catch(() => {});
-  } else if (dEntryMux.matches(request)) {
-    void dEntryMux.upgrade(request, socket, head).catch(() => {});
-  } else
+  const reject = (status: string) => {
+    socket.once('error', () => socket.destroy());
     socket.end(
-      'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+      `HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+      () => socket.destroy(),
     );
+  };
+  if (stopping || upgradeQuiescing()) return reject('503 Service Unavailable');
+  const endpoint = [dEntryAccount, dEntryPageMux, dEntryMux].find((candidate) =>
+    candidate.matches(request),
+  );
+  if (!endpoint) return reject('404 Not Found');
+  // Each endpoint takes ownership synchronously. A failed upgrade may leave
+  // the HTTP parser detached, so it cannot fall back to the HTTP server.
+  try {
+    void endpoint.upgrade(request, socket, head).catch((error: unknown) => {
+      if (!socket.destroyed) socket.destroy();
+      if (stopping) return;
+      console.warn('[worker] upgrade closed', {
+        errorType: error instanceof Error ? error.name : 'Error',
+      });
+    });
+  } catch {
+    socket.destroy();
+  }
 });
 server.listen(port, listenHost, () => {
   httpListenObservation.complete();
@@ -1044,11 +1087,10 @@ function shutdown(signal: string) {
       },
       {
         name: 'http_server',
-        run: () =>
-          new Promise<void>((resolve, reject) => {
-            httpAborter.abort();
-            server.close((error) => (error ? reject(error) : resolve()));
-          }),
+        run: () => {
+          httpAborter.abort();
+          return httpSockets.close();
+        },
       },
       ...[...activeAborters].map((abort, index) => ({
         name: `execution_abort_${index}`,
@@ -1066,7 +1108,43 @@ function shutdown(signal: string) {
     clearInterval(automationTimer);
     clearInterval(platformEmployeeTestTimer);
     clearInterval(codexAuthorizationTimer);
+    const pendingStages = new Set<string>();
+    let overdueShutdown = false;
     await closeWorkerResources({
+      observe(event) {
+        if (event.phase === 'timeout') {
+          overdueShutdown = true;
+          process.exitCode = 1;
+        }
+        if (event.phase === 'started') pendingStages.add(event.stage);
+        if (event.phase === 'finished' || event.phase === 'failed')
+          pendingStages.delete(event.stage);
+        if (
+          shutdownStatus?.state === 'draining' ||
+          (shutdownStatus?.state === 'drain-failed' &&
+            shutdownStatus.reason === 'WORKER_SHUTDOWN_TIMEOUT')
+        ) {
+          const overdue =
+            event.phase === 'timeout' ||
+            shutdownStatus.state === 'drain-failed';
+          shutdownStatus = {
+            ...shutdownStatus,
+            ...(overdue
+              ? {
+                  state: 'drain-failed' as const,
+                  reason: 'WORKER_SHUTDOWN_TIMEOUT',
+                }
+              : { state: 'draining' as const }),
+            stage: event.stage,
+            pendingStages: [...pendingStages],
+            sockets: httpSockets.remaining,
+          };
+        }
+        console.info('[MET-273] worker shutdown stage', {
+          ...event,
+          sockets: httpSockets.remaining,
+        });
+      },
       drainTasks: [
         ...fenceTasks.map(({ name, task }) => ({ name, run: () => task })),
         {
@@ -1165,7 +1243,7 @@ function shutdown(signal: string) {
         await closeDatabase();
       },
     });
-    process.exit(0);
+    if (overdueShutdown) process.exitCode = 0;
   })();
   return shutdownTask;
 }
@@ -1187,6 +1265,7 @@ async function keepLocalShutdownMaintenance(host: ProductionPersonVmHost) {
       bootId: startup.bootId,
       authenticate: authenticatePlatformSession,
       drainTimeoutMs: host.upgradeDrainTimeoutMs,
+      maintain: host.upgradeMaintenance,
       drain: (context, signal, onAuthorized) => {
         if (shutdownProbe || stopping)
           throw new PersonVmError('LEASE_CONFLICT');
@@ -1277,8 +1356,10 @@ const stopWorker = (signal: string) => {
     });
 };
 void personVmHost.then((result) => {
-  if (!stopping && result.state === 'installed')
+  if (!stopping && result.state === 'installed') {
+    upgradeQuiescing = result.host.isUpgradeQuiescing ?? upgradeQuiescing;
     return keepLocalShutdownMaintenance(result.host);
+  }
 });
 process.on('SIGINT', () => stopWorker('SIGINT'));
 process.on('SIGTERM', () => stopWorker('SIGTERM'));

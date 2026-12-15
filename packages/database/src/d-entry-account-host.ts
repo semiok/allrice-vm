@@ -1415,12 +1415,20 @@ export function createDEntryAccountHostStore(
       return proof?.terminal === true;
     },
 
-    async confirmStopped(proof: DEntryAccountHostStop) {
+    async confirmStopped(
+      proof: DEntryAccountHostStop,
+      maintenance?: {
+        authorize(tx: TransactionSql): Promise<unknown>;
+        verify(tx: TransactionSql): Promise<void>;
+        confirm(tx: TransactionSql): Promise<void>;
+      },
+    ) {
       return withRetryableTransaction(
         sql,
         async (tx) => {
           await tx`set local lock_timeout='500ms'`;
           await tx`set local statement_timeout='1500ms'`;
+          await maintenance?.authorize(tx);
           const key = proof.host;
           let physical:
             | {
@@ -1474,6 +1482,7 @@ export function createDEntryAccountHostStore(
             (row.stopReason === 'idle' && proof.kind !== 'vm-stopped')
           )
             return false;
+          await maintenance?.verify(tx);
           if (proof.kind === 'vm-stopped' && physical) {
             // Starting another native instance advances the epoch, and a
             // completed platform purge permanently destroys the prior VM. The
@@ -1516,10 +1525,11 @@ export function createDEntryAccountHostStore(
               proof.receiptId,
             );
           }
-          if (row.phase === 'stopped') return true;
-          await tx`update allrice_d_entry_account_hosts set phase='stopped',
-            stop_reason=${row.stopReason ?? 'crash'},stop_receipt=${proof.receiptId}
-            where person_id=${proof.host.personId} and generation=${proof.host.generation}`;
+          if (row.phase !== 'stopped')
+            await tx`update allrice_d_entry_account_hosts set phase='stopped',
+              stop_reason=${row.stopReason ?? 'crash'},stop_receipt=${proof.receiptId}
+              where person_id=${proof.host.personId} and generation=${proof.host.generation}`;
+          await maintenance?.confirm(tx);
           return true;
         },
         { site: 'account_host_confirm_stopped' },

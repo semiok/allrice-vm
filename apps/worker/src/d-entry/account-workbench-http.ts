@@ -1,3 +1,4 @@
+import { closeUpgradeTransports } from '../worker-shutdown.js';
 import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { on } from 'node:events';
@@ -850,6 +851,7 @@ export function createDEntryAccountWorkbenchHandlers(
   const closing = new AbortController();
   const service = AbortSignal.any([closing.signal, lifetime]);
   const pending = new Set<Promise<unknown>>();
+  const sockets = new Set<Duplex>();
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: D_ENTRY_PAGE_UPLINK_BYTES,
@@ -2725,6 +2727,12 @@ export function createDEntryAccountWorkbenchHandlers(
     head: Buffer,
     stopping: boolean,
   ) {
+    if (service.aborted) {
+      socket.destroy();
+      return;
+    }
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
     const stop = new AbortController();
     const joined = () => stop.abort();
     socket.once('close', joined).on('error', joined);
@@ -2874,7 +2882,7 @@ export function createDEntryAccountWorkbenchHandlers(
         );
       const onStop = () => {
         firstCloseCause ??= 'service-stop';
-        ws.terminate();
+        if (ws.readyState === WebSocket.OPEN) ws.close(1012);
       };
       const stream = on(ws, 'message', {
         signal: active,
@@ -3549,10 +3557,16 @@ export function createDEntryAccountWorkbenchHandlers(
       stopping = false,
     ) => track(upgrade(request, socket, head, stopping)),
     async close() {
+      const clear = closeUpgradeTransports(wss, sockets);
       closing.abort();
-      for (const peer of wss.clients) peer.terminate();
-      await Promise.allSettled([...pending]);
-      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      try {
+        await Promise.allSettled([...pending]);
+        await new Promise<void>((resolve) => wss.close(() => resolve()));
+        // Pending handshakes never entered wss.clients.
+        for (const socket of sockets) socket.destroy();
+      } finally {
+        clear();
+      }
     },
   };
 }

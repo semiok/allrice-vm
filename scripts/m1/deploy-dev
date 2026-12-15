@@ -88,9 +88,36 @@ worker_boot() { # prints the bootId the ready Worker reports, or nothing; never 
 try: b=str(json.load(sys.stdin)["identity"]["bootId"])
 except Exception: b=""
 print(b if re.fullmatch("[0-9a-f-]{36}",b) else "")' ; }
+worker_admission_open() { # exact boot, exact PID
+  curl -q --noproxy '*' -fsS -m 2 "http://127.0.0.1:$(worker_port)/health/ready" 2>/dev/null |
+    "$M1_PY" -c 'import json,sys
+try:
+    doc=json.load(sys.stdin)
+    proof=doc["personVmRecovery"]
+    quiescing=proof.get("upgradeQuiescing")
+    opened=quiescing is False or (quiescing is None and proof.get("state") in ("host-ready","wake-ready"))
+    ok=doc["status"]=="ready" and doc["identity"]["bootId"]==sys.argv[1] and proof["pid"]==int(sys.argv[2]) and opened
+except (KeyError, ValueError, TypeError): ok=False
+sys.exit(not ok)' "$1" "$2"
+}
+wait_for_worker_admission() {
+  local i
+  for i in $(seq 1 35); do
+    worker_admission_open "$1" "$2" && return 0
+    sleep 1
+  done
+  return 1
+}
 wait_ready() { # url sha seconds role release
   local i; for i in $(seq 1 "$3"); do [ "$(ready_sha "$1" "$4" "$5")" = "$2" ] && return 0; sleep 1; done; return 1; }
 dev_sql() { "$BIN/with-env" worker sh -c 'psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -At -F " " -c "$1"' sh "$1"; }
+preflight_smoke() { # staged release, sha, result directory
+  local release=$1 sha=$2 out=$3
+  node "$BIN/smoke-test.mjs" --preflight \
+    --creds "$STATE/smoke-cred.json" --release-root "$release" \
+    --expect-sha "$sha" --out "$out"
+}
+
 log_deploy() { "$M1_PY" - "$LOG" "$@" <<'PY'
 import json,sys,time
 p,*kv=sys.argv[1:]; d=dict(zip(kv[::2],kv[1::2])); d['at']=time.strftime('%Y-%m-%dT%H:%M:%S%z')
@@ -203,6 +230,13 @@ record_worker_exit_intent() {
     mv "$INFLIGHT/worker-exit.tmp" "$INFLIGHT/worker-exit"
 }
 
+stop_release_web() {
+  [ -z "$WEB_STOPPED" ] || return 0
+  WEB_STOP_REQUESTED=1
+  stop_job "$WEB_LABEL" "$(web_port)" || return 1
+  WEB_STOPPED=1
+}
+
 stop_release_worker() {
   local plist rel port process boot receipt count target status i pid expire owner
   local mode=${1:-release}
@@ -231,7 +265,9 @@ PYTHON
       return 1
     }
     verify_no_committed_vm_wakes || return 1
+    stop_release_web || return 1
     RELEASE_STOP_ATTEMPTED=1
+    WEB_SAFE_TO_REOPEN=""
     stop_job "$WORKER_LABEL" "$port" "$plist" "$rel"
     return
   fi
@@ -291,7 +327,9 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
   if [ -n "$boot" ] && [ "$owner" = "$boot uninstalled" ]; then
     # The identical sealed boot proved that its Host never installed and
     # constructor cleanup has joined. Request graceful exit of that PID.
+    stop_release_web || return 1
     RELEASE_STOP_UNCONFIRMED=1
+    WEB_SAFE_TO_REOPEN=""
     [ "$(job_state "$WORKER_LABEL" "$plist" "$rel")" = "$process" ] &&
       [ "$(worker_vm_recovery "$rel" "$pid")" = "$owner" ] &&
       kill -TERM "$pid" &&
@@ -306,7 +344,15 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
     return 1
   fi
   verify_no_committed_vm_wakes || return 1
-  if [ -z "$boot" ] || [ -z "$DRAIN_TOKEN" ] || ! receipt=$(read_drain_receipt "$boot" "$pid"); then
+  if [ -z "$boot" ] || [ -z "$DRAIN_TOKEN" ]; then
+    say "A current Worker boot and maintenance login are required. Release blocked."
+    return 1
+  fi
+  # No new Web connections may reach the old Worker during its drain.
+  stop_release_web || return 1
+  if [ "$(job_state "$WORKER_LABEL" "$plist" "$rel")" != "$process" ] ||
+    [ "$(worker_boot)" != "$boot" ]; then return 1; fi
+  if ! receipt=$(read_drain_receipt "$boot" "$pid"); then
     if [ "$(job_state "$WORKER_LABEL" "$plist" "$rel")" != "$process" ]; then
       RELEASE_STOP_UNCONFIRMED=1
     fi
@@ -328,6 +374,7 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
   target="gui/$M1_UID/$WORKER_LABEL"
   expire=$("$M1_PY" -c 'import json,sys; print(json.load(sys.stdin)["expiresAt"])' <<<"$receipt") || return 1
   RELEASE_STOP_UNCONFIRMED=1
+  WEB_SAFE_TO_REOPEN=""
   if ! claim_drained_worker "$boot" "$pid" "$expire" ||
     ! wait_for_drained_worker_exit "$pid" "$plist" "$rel" "$port"; then
     say "Worker graceful exit is unconfirmed. Release blocked. Check shutdown-status on its maintenance socket."
@@ -347,17 +394,41 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
 }
 
 stop_both() {
-  local mode=${1:-release}
+  local mode=${1:-release} rel sha worker_before boot_before
+  local WEB_STOPPED="" WEB_STOP_REQUESTED="" WEB_SAFE_TO_REOPEN=1
   if [ "$mode" = release ] && ! verify_no_committed_vm_wakes; then
     # The old protocol can exit on a concurrent signal before its first
     # launchd read. Keep the original pair even on a wake-gate refusal.
     RELEASE_STOP_UNCONFIRMED=1
     return 1
   fi
-  stop_release_worker "$mode" || return 1
-  if [ "$mode" = release ]; then verify_no_committed_vm_wakes || return 1; fi
-  RELEASE_STOP_ATTEMPTED=1
-  stop_job "$WEB_LABEL" "$(web_port)"
+  rel=$(release_of) && sha=$(penv "$(dev_plist worker)" ALLRICE_RELEASE_SHA) || return 1
+  worker_before=$(job_state "$WORKER_LABEL" "$(dev_plist worker)" "$rel") || return 1
+  boot_before=$(worker_boot) || boot_before=""
+  if stop_release_worker "$mode" && stop_release_web; then
+    RELEASE_STOP_ATTEMPTED=1
+    RELEASE_STOP_UNCONFIRMED=""
+    if [ "$mode" = release ]; then verify_no_committed_vm_wakes || return 1; fi
+    return 0
+  fi
+  if [ -n "$WEB_STOP_REQUESTED" ] && [ -n "$WEB_SAFE_TO_REOPEN" ] &&
+    [[ "$worker_before" == running\ * ]] &&
+    [ "$(job_state "$WORKER_LABEL" "$(dev_plist worker)" "$rel")" = "$worker_before" ] &&
+    { [ -z "$boot_before" ] || [ "$(worker_boot)" = "$boot_before" ]; } &&
+    resume_restored_web "$sha" "$rel" &&
+    [ "$(job_state "$WORKER_LABEL" "$(dev_plist worker)" "$rel")" = "$worker_before" ] &&
+    [ -n "$boot_before" ] &&
+    wait_for_worker_admission "$boot_before" "${worker_before#running }" &&
+    [ "$(job_state "$WORKER_LABEL" "$(dev_plist worker)" "$rel")" = "$worker_before" ]; then
+    # Before the exit claim, the exact old Worker remains the owner. Its
+    # drain handler releases admission on refusal or on receipt expiry.
+    RELEASE_STOP_UNCONFIRMED=""
+    rm -f -- "$INFLIGHT/worker-exit"
+    say "upgrade stopped before Worker exit; original Web and Worker are serving"
+  elif [ -n "$WEB_STOP_REQUESTED" ]; then
+    RELEASE_STOP_UNCONFIRMED=1
+  fi
+  return 1
 }
 # Diagnostic only, never a gate (MET-221 D13): what the stopped Worker boot left behind.
 report_after_stop() { # boot of the stopped Worker, or ""
@@ -891,6 +962,11 @@ deploy() {
     die "not starting ${sha:0:8}: $pending; build kept at $rel (Dev untouched)."; }
   why=$(check_contract_known "$rel") || {
     log_deploy kind failed phase contract sha "$sha" reason "$why" log "$BLOG"; die "$why; build kept at $rel (Dev untouched)."; }
+  local smoke_out="$STATE/smoke/$(date +%Y%m%d-%H%M%S)-${sha:0:8}"
+  if [ "$smoke" = 1 ] && ! preflight_smoke "$rel" "$sha" "$smoke_out"; then
+    log_deploy kind smoke sha "$sha" result NOT_RUN phase precheck out "$smoke_out"
+    die "smoke preflight declined while the old release is still running. See $smoke_out/result.json" 4
+  fi
   local down_at boot; down_at=$(date +%s); boot=$(worker_boot)
   inflight_begin "$cur_sha"
   say "stopping web and worker"
@@ -913,18 +989,24 @@ deploy() {
   say "Dev now runs ${sha:0:8} (downtime ${downtime}s); lock released"
   prune_releases
 
-  if [ $smoke = 1 ]; then
-    local out; out="$STATE/smoke/$(date +%Y%m%d-%H%M%S)-${sha:0:8}"
+  if [ "$smoke" = 1 ]; then
     say "running the smoke test against ${sha:0:8}"
-    local ok=0; "$BIN/smoke-test" --dev --expect-sha "$sha" --out "$out" && ok=1
-    log_deploy kind smoke sha "$sha" result "$([ $ok = 1 ] && echo passed || echo failed)" out "$out"
-    if [ $ok != 1 ]; then
+    local rc=0 outcome
+    "$BIN/smoke-test" --dev --expect-sha "$sha" --out "$smoke_out" --release-root "$rel" || rc=$?
+    outcome=$("$M1_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["status"])' "$smoke_out/result.json" 2>/dev/null) || outcome=UNCONFIRMED
+    log_deploy kind smoke sha "$sha" result "$outcome" out "$smoke_out"
+    if [ "$outcome" = NOT_RUN ]; then
+      die "login smoke was not run on ${sha:0:8}. See $smoke_out/result.json" 4
+    fi
+    if [ "$rc" != 0 ] || [ "$outcome" != PASSED ]; then
       local hint
       if previous_release >/dev/null; then hint="to switch back run: $DEPLOY_COMMAND --release-manager --rollback"
       else hint="no default rollback target is recorded; fix forward or choose a compatible target: $DEPLOY_COMMAND --release-manager --rollback <release-dir>"; fi
-      die "smoke test failed on ${sha:0:8}. Inspect $out/result.json; $hint" 5
+      die "smoke test failed on ${sha:0:8}. Inspect $smoke_out/result.json; $hint" 5
     fi
     say "smoke passed"
+  else
+    log_deploy kind smoke sha "$sha" result NOT_RUN reason SKIPPED_BY_OPERATOR
   fi
   say "done in $(( $(date +%s) - t0 ))s"
 }

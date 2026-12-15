@@ -1,3 +1,4 @@
+import { accountUpgradeAdmission } from '../person-vm/host-lifecycle/account-upgrade-drain.js';
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
@@ -407,6 +408,13 @@ export function createAccountTaskRuntime(input: {
           if (failure) throw failure.cause;
           const started = performance.now();
           readingHint = true;
+          if (accountUpgradeAdmission.frozen) {
+            // The receipt/terminal observer remains live independently.
+            if (dispatcher.hasUnoffered())
+              await write(() => dispatcher.settleUnoffered());
+            await dispatchWake.wait(revision, 200, lifetime);
+            continue;
+          }
           const hint = await queue.readDispatchHint(input.host, lifetime);
           readingHint = false;
           let deadline =
@@ -414,15 +422,19 @@ export function createAccountTaskRuntime(input: {
           const progressed =
             (hint.recover &&
               (await write(() =>
-                dispatcher.recoverOne(lifetime, observeTicket),
+                accountUpgradeAdmission.run(() =>
+                  dispatcher.recoverOne(lifetime, observeTicket),
+                ),
               ))) ||
             ((hint.dispatch || dispatcher.hasUnoffered()) &&
-              (await dispatcher.dispatchOne(
-                lifetime,
-                (next) => {
-                  deadline = next;
-                },
-                dispatchLane,
+              (await accountUpgradeAdmission.run(() =>
+                dispatcher.dispatchOne(
+                  lifetime,
+                  (next) => {
+                    deadline = next;
+                  },
+                  dispatchLane,
+                ),
               )));
           if (!progressed)
             await dispatchWake.wait(

@@ -332,7 +332,16 @@ export class AllRiceHttpServer extends Server {
   terminalGateway = null;
   nativeFollowGateway = null;
   dEntryNativeGateway = null;
+  #upgradeSockets = new Set();
+  closeUpgrades() {
+    for (const socket of this.#upgradeSockets) socket.destroy();
+  }
   emit(event, ...args) {
+    if (event === 'upgrade') {
+      const socket = args[1];
+      this.#upgradeSockets.add(socket);
+      socket.once('close', () => this.#upgradeSockets.delete(socket));
+    }
     if (
       event === 'upgrade' &&
       this.listenerCount('upgrade', rejectHttpOnlyUpgrade)
