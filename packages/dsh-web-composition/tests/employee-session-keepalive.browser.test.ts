@@ -716,21 +716,21 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           });
         for (const reducedMotion of ['no-preference', 'reduce'] as const) {
           await page.emulateMedia({ reducedMotion });
+          await page.mouse.move(700, 60);
           await row.hover();
-          await page.evaluate(
-            () =>
-              new Promise<void>((done) =>
-                requestAnimationFrame(() =>
-                  requestAnimationFrame(() => done()),
-                ),
-              ),
-          );
+          await expect
+            .poll(async () => (await geometry()).scroll)
+            .toBeGreaterThan(8);
+          // Select while the native marquee is still displaced under the pointer.
+          await row.press('Enter');
+          await row.and(page.locator('[aria-selected="true"]')).waitFor();
           expect(await geometry()).toMatchObject({
             scroll: 0,
             overflow: 'ellipsis',
           });
           expect((await geometry()).gap).toBeGreaterThanOrEqual(0);
-          await row.click();
+          await page.mouse.move(700, 60);
+          await row.hover();
           await history(6);
           expect(await geometry()).toMatchObject({
             scroll: 0,
@@ -988,6 +988,14 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         );
         expect(parked).toBeDefined();
         const parkedId = seeds[parked!]!.sessionId;
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__sessionKeepalive.state(id)?.openState,
+              parkedId,
+            ),
+          )
+          .toBe('open');
         await page.evaluate(
           (index) => window.__sessionKeepaliveFixture.revoke(index),
           parked!,
@@ -1062,6 +1070,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         );
         expect(
           referenceErrors.filter((error) => !abandoned.includes(error)),
+          JSON.stringify(
+            seeds.map(({ sessionId, title }) => ({ sessionId, title })),
+          ),
         ).toEqual([]);
       } finally {
         await browser.close();

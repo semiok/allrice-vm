@@ -1081,6 +1081,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       }
 
       let revision = 0;
+      let selectionOrder = 0;
       let publishedRevision = 0;
       const directoryReads = new Set<Promise<void>>();
       function reserveDirectoryRevision() {
@@ -1094,7 +1095,6 @@ export function createStageAAccountWorkbenchOwner(input: {
           },
         };
       }
-      let selectionOrder = 0;
       let activeSelection: DEntrySelectionInput = initial;
       let activeRoot = root;
       let creationSourceThread: string | undefined;

@@ -11034,6 +11034,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               guideReads.push(url.pathname);
           };
           page.on('request', recordNewGuideRead);
+          const originalViewport = page.viewportSize()!;
+          const widthPreference = 'dsh.conversation.contentWidth';
+          const originalWidthPreference = await page.evaluate((key) => {
+            const previous = localStorage.getItem(key);
+            localStorage.setItem(key, '1000');
+            return previous;
+          }, widthPreference);
+          const wideViewport = { ...originalViewport, width: 1700 };
+          const compactViewport = { ...originalViewport, width: 1000 };
+          await page.setViewportSize(wideViewport);
+          await page.waitForFunction((id) => {
+            const content = document.querySelector(
+              `[data-conversation-content][data-conversation-session="${id}"]`,
+            );
+            if (!content) return false;
+            const width = parseFloat(
+              getComputedStyle(content).getPropertyValue(
+                '--dsh-chat-user-width',
+              ),
+            );
+            return width === 1000;
+          }, pendingB.nativeSessionId);
           const previousBottom = await composerBottom(page);
           const previousUrl = page.url();
           const newSessionFrames = await recordComposerFrames(page);
@@ -11165,9 +11187,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await welcome.getByRole('heading').count()).toBe(0);
             expect(await welcome.getByRole('button').count()).toBe(0);
             expect(await welcome.getByRole('textbox').count()).toBe(0);
-            const pendingWidth = (await welcome
-              .locator('[data-guide-pages]')
-              .boundingBox())!.width;
+            const pendingCards = welcome.locator('[data-guide-pages]');
+            const pendingCardWidth = () =>
+              pendingCards.evaluate(
+                (node) =>
+                  new Promise<number>((resolve) =>
+                    requestAnimationFrame(() =>
+                      requestAnimationFrame(() =>
+                        resolve(node.getBoundingClientRect().width),
+                      ),
+                    ),
+                  ),
+              );
+            const widePendingWidth = await pendingCardWidth();
+            await page.setViewportSize(compactViewport);
+            // The native desktop frame collapses the sidebar on resize.
+            await page.locator('[data-sidebar-collapsed]').first().waitFor();
+            const compactPendingWidth = await pendingCardWidth();
+            expect(widePendingWidth - compactPendingWidth).toBeGreaterThan(100);
             expect(await composer(pendingB).isVisible()).toBe(false);
             expect(await editor(created).count()).toBe(0);
             const presented = await page.evaluate(() =>
@@ -11194,6 +11231,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await welcome.getAttribute('data-allrice-new-session-pending'),
             ).toBe('');
             expect(await editor(created).count()).toBe(0);
+            await page.setViewportSize(wideViewport);
+            const pendingWidth = await pendingCardWidth();
+            expect(pendingWidth).toBe(widePendingWidth);
             releaseGuide.resolve();
             await page.waitForURL(
               (url) => url.searchParams.get('threadId') === created.threadId,
@@ -11208,6 +11248,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(Math.abs(readyWidth - pendingWidth)).toBeLessThanOrEqual(
               0.5,
             );
+            await page.setViewportSize(compactViewport);
+            await expect
+              .poll(async () => {
+                const width = (await guide
+                  .locator('[data-guide-pages]')
+                  .boundingBox())!.width;
+                return Math.abs(width - compactPendingWidth);
+              })
+              .toBeLessThanOrEqual(0.5);
+            await page.evaluate(
+              ({ key, previous }) => {
+                if (previous === null) localStorage.removeItem(key);
+                else localStorage.setItem(key, previous);
+              },
+              { key: widthPreference, previous: originalWidthPreference },
+            );
+            await page.setViewportSize(originalViewport);
             const plus = page.getByRole('button', {
               name: /和 产品策划 开新会话/,
             });
